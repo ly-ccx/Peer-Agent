@@ -208,6 +208,12 @@
   max-height: 16rem;
   overflow: auto;
 }
+
+/* The active option is the visual focus indicator inside the rounded popup. */
+.pa-dropdown-menu .pa-dropdown-list[role="listbox"]:focus {
+  outline: none;
+}
+
 .pa-dropdown-group {
   padding: 6px 8px 2px;
   font-size: 0.68rem;

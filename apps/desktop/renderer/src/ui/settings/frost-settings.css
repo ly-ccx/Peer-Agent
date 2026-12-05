@@ -86,17 +86,9 @@
 /* Existing complex forms keep their controls, while using the same group surfaces. */
 .settings-content :is(.settings-card, .llm-instructions-card, .remote-access-card, .llm-provider-group) { border-radius: var(--ui-radius-panel); border: 1px solid var(--chrome-hairline); background: var(--paper-raised); box-shadow: none; }
 .settings-content :is(.shortcut-group, .llm-instructions-card) { padding: 0; gap: 0; }
-.settings-content :is(.shortcut-group-heading, .llm-instructions-header, .llm-group-header) { padding: var(--settings-heading-padding); background: color-mix(in srgb, var(--paper-raised) 82%, var(--paper-sheet)); border-bottom: 1px solid var(--chrome-hairline); border-radius: calc(var(--ui-radius-panel) - 1px) calc(var(--ui-radius-panel) - 1px) 0 0; }
-.settings-content :is(.shortcut-group-heading h3, .llm-instructions-header strong, .llm-group-header strong) { font-size: .9375rem; font-weight: 400; color: var(--graphite-base); }
-.settings-content :is(.shortcut-group-heading p, .shortcut-description, .llm-instructions-hint) { font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
-.settings-content .shortcut-row { padding: var(--settings-row-padding); }
-.settings-content .shortcut-title { font-size: .875rem; font-weight: 600; }
-.settings-content :is(.shortcut-status, .shortcut-reset, .shortcut-error) { font-size: var(--ui-font-control); }
-.settings-content .shortcut-recorder { min-height: var(--ui-control-height); border-radius: var(--ui-radius-control); border-color: transparent; background: var(--control-fill); box-shadow: none; }
-.settings-content .shortcut-recorder:hover { background: var(--control-fill-hover); }
-.settings-content .shortcut-recorder:active { background: var(--control-fill-active); }
-.settings-content .shortcut-recorder.is-recording { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: var(--ui-focus-offset); }
-.settings-content .shortcut-recorder kbd { font-size: .875rem; }
+.settings-content :is(.llm-instructions-header, .llm-group-header) { padding: var(--settings-heading-padding); background: color-mix(in srgb, var(--paper-raised) 82%, var(--paper-sheet)); border-bottom: 1px solid var(--chrome-hairline); border-radius: calc(var(--ui-radius-panel) - 1px) calc(var(--ui-radius-panel) - 1px) 0 0; }
+.settings-content :is(.llm-instructions-header strong, .llm-group-header strong) { font-size: .9375rem; font-weight: 400; color: var(--graphite-base); }
+.settings-content :is(.llm-instructions-hint) { font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 .settings-content .llm-instructions-card > :is(.llm-instructions-hint, textarea, .llm-instructions-actions) { margin: 12px var(--settings-group-inset); width: auto; }
 .settings-content .settings-help-links { padding: var(--settings-row-padding); }
 .settings-content .appearance-group { padding: 0; gap: 0; }
@@ -129,7 +121,7 @@
 
 :is(.pa-dropdown-menu, .pa-cascading-menu-panel, .pa-cascading-submenu, .reasoning-effort-panel) { border-radius: var(--ui-radius-modal); box-shadow: var(--shadow-popover); }
 @supports (corner-shape: superellipse(1.4)) {
-  :is(.frost-settings-group, .frost-group-heading, .settings-card, .llm-instructions-card, .remote-access-card, .llm-provider-group, .shortcut-group-heading, .llm-instructions-header, .llm-group-header, .settings-nav-item, .settings-nav-search, .general-bot-time, .shortcut-recorder, .pa-dropdown-trigger, .pa-cascading-trigger, .pa-dropdown-menu, .pa-cascading-menu-panel, .pa-cascading-submenu, .reasoning-effort-panel) { corner-shape: var(--control-corner); }
+  :is(.frost-settings-group, .frost-group-heading, .settings-card, .llm-instructions-card, .remote-access-card, .llm-provider-group, .llm-instructions-header, .llm-group-header, .settings-nav-item, .settings-nav-search, .general-bot-time, .shortcut-recorder, .pa-dropdown-trigger, .pa-cascading-trigger, .pa-dropdown-menu, .pa-cascading-menu-panel, .pa-cascading-submenu, .reasoning-effort-panel) { corner-shape: var(--control-corner); }
 }
 @media (forced-colors: active) {
   :is(.settings-content, .bot-drawer-body) :is(.pa-dropdown-trigger, .pa-cascading-trigger, .general-bot-time, .shortcut-recorder, input) { border-color: ButtonText; }

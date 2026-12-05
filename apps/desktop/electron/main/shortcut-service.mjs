@@ -1,77 +1,77 @@
-export const DEFAULT_SHORTCUTS = Object.freeze({
-  newTask: 'CommandOrControl+N',
-  // Appshots: no default global shortcut while double-⌘ is deferred (user decision
-  // 2026-07-30: wait for developer signing). Capture remains available via settings
-  // "Test capture" only — do not occupy ⌘⇧A or any other accelerator.
-});
+import { FIXED_SHORTCUTS, WINDOW_SHORTCUTS, normalizeAccelerator } from '../shared/desktop-shortcuts.mjs';
 
-const RESERVED_SHORTCUTS = new Set(
-  process.platform === 'darwin'
-    ? ['Command+Space', 'Command+Tab', 'Command+Option+Escape']
-    : ['Alt+Tab', 'Control+Alt+Delete', 'Meta+L'],
-);
+const primary = 'CommandOrControl+';
+const nativeKeys = [
+  ...['A', 'C', 'H', 'M', 'Q', 'R', 'V', 'W', 'X', 'Z', 'Shift+H', 'Shift+V', 'Shift+Z',
+    'Shift+R', 'Alt+Shift+R', 'Alt+I', 'Shift+I', 'Alt+H'].map(key => primary + key),
+  'F11', 'Alt+Tab', 'Control+Alt+Delete', 'Command+Space', 'Command+Tab', 'Command+Alt+Escape',
+];
+const reservedKeys = [
+  ...nativeKeys, FIXED_SHORTCUTS.back, FIXED_SHORTCUTS.forward, FIXED_SHORTCUTS.settings,
+  FIXED_SHORTCUTS.stop, ...FIXED_SHORTCUTS.switchBot,
+  primary + 'Enter',
+];
 
-export function normalizeShortcut(value) {
-  if (typeof value !== 'string') return '';
-  return value
-    .split('+')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join('+');
-}
+/** Owns only desktop shortcut preferences. Unknown and retired settings are retained on disk. */
+export function createShortcutService({ settingsStore, isMac = process.platform === 'darwin' }) {
+  const reserved = new Set(reservedKeys.map(key => normalizeAccelerator(key, isMac)).filter(Boolean));
 
-export function validateShortcut(value) {
-  const accelerator = normalizeShortcut(value);
-  if (!accelerator) return { valid: false, reason: 'empty' };
-  const parts = accelerator.split('+');
-  const modifiers = new Set(['Command', 'Cmd', 'CommandOrControl', 'CmdOrCtrl', 'Control', 'Ctrl', 'Alt', 'Option', 'Shift', 'Super', 'Meta']);
-  const keys = parts.filter((part) => !modifiers.has(part));
-  if (keys.length !== 1 || parts.length < 2) return { valid: false, reason: 'modifier-required' };
-  if (RESERVED_SHORTCUTS.has(accelerator)) return { valid: false, reason: 'system-reserved' };
-  return { valid: true, accelerator };
-}
-
-/** Settings for shortcuts handled inside the desktop window. */
-export function createShortcutService({ settingsStore }) {
   function readShortcuts() {
-    const shortcuts = settingsStore.getAll().shortcuts;
-    return shortcuts && typeof shortcuts === 'object' && !Array.isArray(shortcuts) ? shortcuts : {};
+    const value = settingsStore.getAll().shortcuts;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   }
 
-  function status() {
-    const configured = normalizeShortcut(readShortcuts().newTask) || DEFAULT_SHORTCUTS.newTask;
-    return {
-      newTask: {
-        configured,
-        active: configured,
-        registered: true,
-        error: null,
-        isDefault: configured === DEFAULT_SHORTCUTS.newTask,
-      },
-      // Appshot has no global hotkey while double-⌘ is deferred.
-      appshot: {
-        configured: '',
-        active: null,
-        registered: false,
-        error: null,
-        isDefault: true,
-      },
-    };
+  function validate(action, value, bindings) {
+    const accelerator = normalizeAccelerator(value, isMac);
+    if (!accelerator) return { error: 'invalid' };
+    if (reserved.has(accelerator)) return { error: 'system-reserved' };
+    if (Object.entries(WINDOW_SHORTCUTS).some(([other, original]) =>
+      other !== action && (original === accelerator || bindings[other]?.accelerator === accelerator))) {
+      return { error: 'conflict' };
+    }
+    return { accelerator };
   }
 
-  function update(action, accelerator) {
-    if (action !== 'newTask') return { success: false, error: 'unknown-action', ...status() };
-    const validation = validateShortcut(accelerator);
-    if (!validation.valid) return { success: false, error: validation.reason, ...status() };
+  function status(shortcuts = readShortcuts()) {
+    const bindings = {};
+    for (const [action, original] of Object.entries(WINDOW_SHORTCUTS)) {
+      const { accelerator = original } = validate(action, shortcuts[action], bindings);
+      bindings[action] = { accelerator, isDefault: accelerator === original };
+    }
+    return { bindings, sendMessage: shortcuts.sendMessage === 'mod-enter' ? 'mod-enter' : 'enter' };
+  }
 
-    settingsStore.merge({
-      shortcuts: { ...readShortcuts(), newTask: validation.accelerator },
-    });
-    return { success: true, error: null, ...status() };
+  function commit(shortcuts) {
+    const saved = settingsStore.merge({ shortcuts });
+    return { success: true, error: null, snapshot: status(saved.shortcuts) };
+  }
+
+  function failure(error, snapshot = status()) {
+    return { success: false, error, snapshot };
+  }
+
+  function update(action, value) {
+    const shortcuts = readShortcuts();
+    if (action === 'sendMessage') {
+      if (value !== 'enter' && value !== 'mod-enter') return failure('invalid');
+      return commit({ ...shortcuts, sendMessage: value });
+    }
+    if (!Object.hasOwn(WINDOW_SHORTCUTS, action)) return failure('unknown-action');
+    const snapshot = status(shortcuts);
+    const { accelerator, error } = validate(action, value, snapshot.bindings);
+    if (error) return failure(error, snapshot);
+    return commit({ ...shortcuts, [action]: accelerator });
   }
 
   function reset(action) {
-    return update(action, DEFAULT_SHORTCUTS.newTask);
+    if (action !== 'all' && !Object.hasOwn(WINDOW_SHORTCUTS, action)) return failure('unknown-action');
+    const shortcuts = { ...readShortcuts() };
+    if (action === 'all') {
+      for (const id of [...Object.keys(WINDOW_SHORTCUTS), 'sendMessage']) delete shortcuts[id];
+    } else {
+      delete shortcuts[action];
+    }
+    return commit(shortcuts);
   }
 
   return { update, reset, status };

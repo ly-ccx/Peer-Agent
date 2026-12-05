@@ -133,7 +133,18 @@ contextBridge.exposeInMainWorld('peerAgent', {
   },
   getShortcutStatus: () => ipcRenderer.invoke('shortcuts:status'),
   updateShortcut: (action, accelerator) => ipcRenderer.invoke('shortcuts:update', action, accelerator),
+  setShortcutRecording: (active) => ipcRenderer.invoke('shortcuts:recording', active),
   resetShortcut: (action) => ipcRenderer.invoke('shortcuts:reset', action),
+  onShortcutsChanged: (fn) => {
+    const handler = (_event, value) => fn(value);
+    ipcRenderer.on('shortcuts:changed', handler);
+    return () => ipcRenderer.removeListener('shortcuts:changed', handler);
+  },
+  onShortcutAction: (fn) => {
+    const handler = (_event, action) => fn(action);
+    ipcRenderer.on('shortcuts:action', handler);
+    return () => ipcRenderer.removeListener('shortcuts:action', handler);
+  },
   // Appshots（P0a：用户手势捕获前台窗口，ADR 59）
   appshotCapture: () => ipcRenderer.invoke('appshot:capture'),
   appshotPermissionStatus: () => ipcRenderer.invoke('appshot:permission-status'),

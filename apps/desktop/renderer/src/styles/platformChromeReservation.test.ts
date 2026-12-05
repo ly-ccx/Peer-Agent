@@ -127,41 +127,37 @@ test('the expanded Bot first row clears traffic lights horizontally only on darw
   assert.equal(leftOverrides.length, 1);
   assert.equal(leftOverrides[0][1].replace(/\/\*[\s\S]*?\*\//g, '').trim(), ":root[data-os='darwin'] .bot-sidebar-utilbar");
   assert.match(leftOverrides[0][2], /padding-left:\s*68px;/);
-  assert.match(botShell, /inert=\{nav\.sidebarCollapsed \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">[\s\S]*?className="bot-util-btn bot-new"[\s\S]*?<UpgradeBanner[\s\S]*?<BotList/);
+  assert.match(botShell, /inert=\{sidebarHidden \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">\{!sidebarHidden \? sidebarTools : null\}/);
 });
 
-test('collapsed Bot navigation keeps an outer inset without doubling the glass gap', () => {
+test('collapsed Bot navigation uses an outer rail and a complete paper inset', () => {
   const layout = '.bot-resource-layout';
   const collapsed = `${layout}[data-resource-navigation-collapsed='true']`;
   assert.match(ruleBody(resourceCss, `${collapsed} .bot-column`), /display:\s*none;/);
-  assert.match(ruleBody(resourceCss, `${collapsed} .bot-main`), /margin-inline-start:\s*var\(--resource-collapsed-inline-gap\);/);
   assert.match(ruleBody(resourceCss, `:root:not([data-vibrancy='true']) ${layout}`), /--resource-collapsed-inline-gap:\s*var\(--space-2, 8px\);/);
   assert.match(ruleBody(resourceCss, `html[data-vibrancy='true'] ${layout}`), /--resource-collapsed-inline-gap:\s*0px;/);
   const botCss = readFileSync(join(stylesDir, '../project-agent/styles/bot-list.css'), 'utf8');
   assert.match(ruleBody(botCss, "html[data-vibrancy='true'] .bot-shell"), /padding:\s*var\(--bot-float-gap\);/);
   assert.match(ruleBody(botCss, "html[data-vibrancy='true'] .bot-column:not(.is-collapsed)"), /margin:\s*calc\(-1 \* var\(--bot-float-gap\)\)/);
-  assert.doesNotMatch(botCss, /html\[data-vibrancy='true'\] \.bot-column\s*\{[^}]*margin:/);
-  assert.match(ruleBody(botCss, '.bot-shell.is-sidebar-collapsed .bot-main'), /margin-inline-start:\s*var\(--resource-collapsed-inline-gap,/);
-  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-shell.is-sidebar-collapsed .bot-main-head"), /padding-left:\s*78px;/);
+  assert.match(ruleBody(botCss, '.bot-shell.is-sidebar-collapsed .bot-main'), /margin:\s*38px 8px 8px 8px;/);
+  const rail = ruleBody(botCss, '.bot-collapsed-chrome-bar');
+  assert.match(rail, /position:\s*absolute;/);
+  assert.match(rail, /height:\s*38px;/);
+  assert.match(rail, /-webkit-app-region:\s*drag;/);
+  assert.match(rail, /padding:\s*0 14px;/);
+  assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /-webkit-app-region:\s*no-drag;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar"), /padding-left:\s*76px;/);
+  assert.doesNotMatch(botCss + resourceCss, /(?:is-sidebar-collapsed|resource-navigation-collapsed)[^{]*\.bot-main-head/);
 });
 
-test('a single visible Bot sidebar control handles manual and automatic collapse', () => {
+test('one shared Bot toolbar follows manual and resource-driven collapse', () => {
   const botShell = readFileSync(join(stylesDir, '../project-agent/BotListShell.tsx'), 'utf8');
   const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
-  assert.match(botShell, /const sidebarExpandButton = nav\.sidebarCollapsed \|\| resources\?\.navigationCollapsed/);
-  assert.match(botShell, /if \(resources\?\.navigationCollapsed\) resources\.close\(\);\s*setNav\(\(current\) => toggleSidebarCollapsed\(current, false\)\);/);
-  assert.match(botShell, /\{\(pageOverride \|\| !opened \|\| group\) && sidebarExpandButton/, 'the non-conversation header exposes the entry');
-  assert.match(botShell, /\{!visibleUtility && sidebarExpandButton\}/, 'the conversation entry is removed while its directory covers it');
-  assert.match(botShell, /sidebarControl=\{sidebarExpandButton\}/, 'the work directory header exposes the same entry');
+  assert.match(botShell, /const sidebarHidden = nav\.sidebarCollapsed \|\| Boolean\(resources\?\.navigationCollapsed\)/);
+  assert.match(botShell, /if \(resources\?\.navigationCollapsed\) resources\.close\(\);\s*setNav\(current => toggleSidebarCollapsed\(current, !sidebarHidden\)\);/);
+  assert.match(botShell, /bot-collapsed-chrome-bar motion-enter-rise">\{sidebarTools\}/);
+  assert.doesNotMatch(botShell, /sidebarExpandButton/);
   assert.match(layout, /getPropertyValue\('--peer-bot-list-width'\)/, 'measurement uses the preferred width even during manual collapse');
-});
-
-test('collapsed bot navigation shifts the conversation title right of the traffic lights', () => {
-  const selector = ":root[data-os='darwin'] .bot-resource-layout[data-resource-navigation-collapsed='true']:not([data-resource-full='true']) .bot-main-head";
-  const body = ruleBody(resourceCss, selector);
-  assert.match(body, /padding-left:\s*78px/);
-  assert.doesNotMatch(body, /padding-top:/);
-  assert.doesNotMatch(resourceCss, /\[data-resource-full='false'\]\s+\.bot-main-head/);
 });
 
 test('collapsed chat-header left reservation is darwin-only, windowed and fullscreen', () => {

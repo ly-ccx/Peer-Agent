@@ -10,15 +10,15 @@
   height: 26px;
   padding: 0 var(--space-2);
   border-radius: var(--ui-radius-control);
-  border: 1px solid var(--chrome-hairline);
-  background: var(--paper-sheet);
+  border: 0;
+  background: transparent;
   color: var(--graphite-base);
   font-size: 0.9rem;
   line-height: 1;
   cursor: pointer;
 }
 .pa-overflow-trigger:hover {
-  background: var(--chrome-hairline);
+  background: var(--chrome-hover);
 }
 .pa-overflow-menu {
   position: absolute;
@@ -39,16 +39,17 @@
   width: 100%;
   text-align: left;
   padding: var(--space-2) var(--space-3);
-  border: none;
+  border: 0;
   border-radius: var(--ui-radius-control);
-  background: none;
+  background: transparent;
   color: var(--graphite-base);
   font-size: 0.78rem;
   cursor: pointer;
   white-space: nowrap;
 }
-.pa-overflow-menu button:hover:not(:disabled) {
-  background: var(--chrome-hairline);
+.pa-overflow .pa-overflow-menu button[role="menuitem"]:focus-visible { outline: none; }
+.pa-overflow-menu button:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--chrome-hover);
 }
 .pa-overflow-menu button.danger {
   color: var(--state-danger);

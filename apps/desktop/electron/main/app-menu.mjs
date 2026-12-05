@@ -1,4 +1,41 @@
 import { Menu } from 'electron';
+import { FIXED_SHORTCUTS, acceleratorFromInput } from '../shared/desktop-shortcuts.mjs';
+
+const isMac = process.platform === 'darwin';
+const ACCELERATOR_LABELS = {
+  'zh-CN': {
+    globalSearch: '全局搜索', toggleSidebar: '收起或展开侧栏', newConversation: '新建对话',
+    newBot: '新建机器人', toggleDrawer: '机器人档案与任务抽屉', filterBots: '筛选侧栏机器人', settings: '设置',
+  },
+  en: {
+    globalSearch: 'Global Search', toggleSidebar: 'Toggle Sidebar', newConversation: 'New Conversation',
+    newBot: 'New Bot', toggleDrawer: 'Bot Profile and Tasks', filterBots: 'Filter Sidebar Bots', settings: 'Settings',
+  },
+};
+
+let windowAccelerators = new Set();
+const shortcutRecorders = new WeakMap();
+
+export function setShortcutRecording(sender, recording) {
+  if (typeof recording !== 'boolean' || !shortcutRecorders.has(sender)) return false;
+  shortcutRecorders.set(sender, recording);
+  sender.setIgnoreMenuShortcuts(recording);
+  return true;
+}
+
+export function installShortcutMenuRouting(window) {
+  const contents = window.webContents;
+  shortcutRecorders.set(contents, false);
+  const release = () => setShortcutRecording(contents, false);
+  window.on('blur', release);
+  contents.on('did-start-loading', release);
+  contents.on('before-input-event', (_event, input) => {
+    // Preserve Renderer focus, IME, and recorder priority for our window commands.
+    // The native menu still handles its standard Edit and Window roles.
+    contents.setIgnoreMenuShortcuts(shortcutRecorders.get(contents) || windowAccelerators.has(acceleratorFromInput(input, isMac)));
+  });
+}
+
 
 // ── 自定义应用菜单（见方案 B / ADR：⌘R 收归刷新内嵌浏览器页）──
 //
@@ -68,9 +105,8 @@ function resolveLabels(locale) {
  * @param {() => void} opts.onReloadBrowser ⌘R 点击回调：刷新当前活跃 webview
  * @returns {import('electron').Menu}
  */
-export function buildAppMenu({ isDev = false, locale = 'en', hasActiveBrowser = false, onReloadBrowser } = {}) {
+export function buildAppMenu({ isDev = false, locale = 'en', hasActiveBrowser = false, onReloadBrowser, mainWindow, shortcuts } = {}) {
   const t = resolveLabels(locale);
-  const isMac = process.platform === 'darwin';
 
   /** @type {import('electron').MenuItemConstructorOptions[]} */
   const template = [];
@@ -80,6 +116,27 @@ export function buildAppMenu({ isDev = false, locale = 'en', hasActiveBrowser = 
     template.push({
       role: 'appMenu',
     });
+  }
+
+  if (shortcuts) {
+    const labels = locale === 'zh-CN' ? ACCELERATOR_LABELS['zh-CN'] : ACCELERATOR_LABELS.en;
+    const bindings = Object.entries(shortcuts.bindings).map(([action, binding]) => [action, binding.accelerator]);
+    bindings.push(['settings', FIXED_SHORTCUTS.settings]);
+    windowAccelerators = new Set(bindings.map(([, accelerator]) => accelerator));
+    template.push({
+      label: locale === 'zh-CN' ? '操作' : 'Actions',
+      submenu: bindings.map(([action, accelerator]) => ({
+        label: labels[action],
+        accelerator,
+        registerAccelerator: false,
+        click: () => {
+          if (!mainWindow?.isDestroyed() && mainWindow?.isFocused()) {
+            mainWindow.webContents.send('shortcuts:action', action);
+          }
+        },
+      })),
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('shortcuts:changed', shortcuts);
   }
 
   // 编辑菜单：全部用 role，保证 macOS 下 ⌘C/⌘V/⌘X/⌘A/撤销/重做正常

@@ -1,3 +1,5 @@
+import { displayShortcut, isMacShortcuts, useDesktopShortcuts, useStopReplyShortcut } from '../../app/state/desktopShortcuts';
+import { FIXED_SHORTCUTS, SEND_SHORTCUTS, isComposerSendKey } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import { useInputPrediction } from '../../chat/hooks/useInputPrediction';
 import { ComposerInputSuggestion } from '../../chat/components/ComposerInputSuggestion';
 import { ResourceFeedbackCards } from './ResourceFeedbackCards';
@@ -84,6 +86,12 @@ export function BotComposer({
   const prompt = i18n.t('projectAgent.chat.placeholder', { name: botName });
   const modelWaitId = useId();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const { sendMessage } = useDesktopShortcuts();
+  const sendHint = sendMessage === 'enter' && isMacShortcuts ? i18n.t('projectAgent.chat.hint') : i18n.t('shortcuts.composerHint', {
+    send: displayShortcut(SEND_SHORTCUTS[sendMessage]),
+    newline: displayShortcut(sendMessage === 'enter' ? 'Shift+Enter' : 'Enter'),
+  });
+  useStopReplyShortcut(onStop, generating && !stopping && !trayOpen, textareaRef);
   const prediction = useInputPrediction({ textareaRef, text, setText, surface: 'desktop_bot',
     workspaceId: predictionContext?.workspaceId ?? '', conversationId: predictionContext?.conversationId ?? '',
     contextVersion: predictionContext?.version ?? '', quoteMessageId: predictionContext?.quoteMessageId,
@@ -180,7 +188,7 @@ export function BotComposer({
           rows={1}
           placeholder={prediction.isPresented ? '' : prompt}
           aria-label={prompt}
-          title={i18n.t('projectAgent.chat.hint')}
+          title={sendHint}
           aria-invalid={tooLong}
           aria-describedby={tooLong ? 'bot-input-error' : undefined}
           onChange={prediction.onChange}
@@ -197,9 +205,9 @@ export function BotComposer({
           onKeyDown={(event) => {
             if (composition.keyDown(event.nativeEvent)) return;
             if (prediction.onKeyDown(event)) return;
-            if (event.key === 'Enter' && !event.shiftKey) {
+            if (isComposerSendKey(event.nativeEvent, sendMessage, isMacShortcuts)) {
               event.preventDefault();
-              send();
+              if (!event.repeat) send();
             }
           }}
         />
@@ -212,7 +220,7 @@ export function BotComposer({
         <div className="bot-composer-leading">
           <button type="button" className="bot-attach-button" aria-label={i18n.t('projectAgent.chat.attach')}
             title={i18n.t('projectAgent.chat.attach')} disabled={!ready} onClick={() => fileInput.current?.click()}><PeerIcon name="plus" size={18} /></button>
-          {!modelControls ? <p>{i18n.t('projectAgent.chat.hint')}</p> : null}
+          {!modelControls ? <p>{sendHint}</p> : null}
           {permissionControls?.(setPermissionSaving)}
           {branchPill}
         </div>
@@ -220,7 +228,7 @@ export function BotComposer({
           {waitingForModel ? <span className="bot-model-wait" id={modelWaitId} role="status">
             {i18n.t('globalBot.connect.waiting')}
           </span> : modelControls}
-          {generating ? <button type="button" className="bot-stop-response" disabled={stopping} title={i18n.t('projectAgent.chat.stopHint')} aria-label={i18n.t(stopping ? 'projectAgent.chat.stopping' : 'projectAgent.chat.stop')} onClick={onStop}><PeerIcon name="stop" size={15} /></button> : null}
+          {generating ? <button type="button" className="bot-stop-response" disabled={stopping} title={`${i18n.t('projectAgent.chat.stopHint')} (${displayShortcut(FIXED_SHORTCUTS.stop)})`} aria-label={i18n.t(stopping ? 'projectAgent.chat.stopping' : 'projectAgent.chat.stop')} onClick={onStop}><PeerIcon name="stop" size={15} /></button> : null}
           {!generating || hasContent ? <button type="submit" disabled={!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.reading || modelUpdating || permissionSaving} aria-label={i18n.t('projectAgent.chat.send')} title={i18n.t(waitingForModel ? 'globalBot.connect.waiting' : 'projectAgent.chat.send')} aria-describedby={waitingForModel ? modelWaitId : undefined}><PeerIcon name="send" size={17} /></button> : null}
         </div>
       </div>

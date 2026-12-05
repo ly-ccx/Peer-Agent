@@ -851,7 +851,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
           <div className="skill-grid mcp-card-grid">
             {servers.map((server) => {
               const id = serverIdOf(server);
-              const failed = server.enabled !== false && (server.health?.status === 'failed' || Boolean(server.lastError));
+              const unverified = server.enabled !== false && (server.health?.status !== 'ok' || Boolean(server.lastError));
               return (
                 <div
                   key={String(id)}
@@ -866,7 +866,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                     <div className="skill-card-title-row">
                       <strong className="skill-card-name">{labelForServer(server)}</strong>
                       <span className="skill-card-actions">
-                        {failed ? <span className="mcp-card-badge">{i18n.t('capabilities.connectionNotReady')}</span> : null}
+                        {unverified ? <span className="mcp-health mcp-health--unverified">{i18n.t('mcp.verify')}</span> : null}
                         <Switch
                           checked={server.enabled !== false}
                           disabled={busy}
@@ -896,20 +896,25 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
               <header className="mcp-detail-header">
                 <div>
                   <h3>{labelForServer(selected)}</h3>
-                  <p><span className={`mcp-health mcp-health--${selected.enabled === false ? 'disabled' : selected.health?.status}`}>
+                  <p><span className={`mcp-health mcp-health--${selected.enabled === false ? 'disabled' : selected.health?.status === 'ok' ? 'ok' : selected.health?.status === 'failed' ? 'failed' : 'unverified'}`}>
                     {selected.enabled === false ? i18n.t('mcp.disabled') : selected.health?.status === 'ok' ? i18n.t('mcp.connected') : selected.health?.status === 'failed' ? i18n.t('mcp.failed') : i18n.t('mcp.verify')}
                   </span> · {selected.manifestUpdatedAt ? i18n.t('mcp.lastSync', { date: formatDateTime(i18n.locale, selected.manifestUpdatedAt) }) : i18n.t('mcp.neverSynced')}</p>
                   <small>{roster.value ? i18n.t('mcp.availableBots', { count: roster.value.filter(bot => selected.enabled !== false && selected.health?.status === 'ok' && selected.policy?.trusted !== false
                     && resolveBotMcpEnabled(bot.profile.capabilityPolicy, String(serverIdOf(selected)), true)).length }) : i18n.t('mcp.unknownBots')}</small>
                 </div>
                 <div className="mcp-service-actions">
-                <button type="button" className="ui-button" disabled={busy} onClick={() => void runServerAction(i18n.t('mcp.syncTools'), () => clientApi.mcpRefreshManifest({ serverId: serverIdOf(selected) }))}>{i18n.t('mcp.syncTools')}</button>
-                <button type="button" className="ui-button" onClick={() => setEditing(true)}>{i18n.t('mcp.edit')}</button>
-                <OverflowMenu zh={i18n.locale === 'zh-CN'} label={i18n.t('mcp.more')} items={[{key:'remove',label:i18n.t('mcp.remove'),danger:true,disabled:busy,onSelect:async () => {
-                  if (await confirm({title:i18n.t('mcp.remove'), message:i18n.t('mcp.confirmRemove', { name: labelForServer(selected) }), confirmText:i18n.t('mcp.remove'),tone:'danger'})) {
-                    await runServerAction(i18n.t('mcp.remove'), () => clientApi.mcpUninstall({serverId: serverIdOf(selected)}));
-                  }
-                }}]} /></div>
+                  <OverflowMenu zh={i18n.locale === 'zh-CN'} label={i18n.t('mcp.more')} items={[
+                    { key: 'sync', label: i18n.t('mcp.syncTools'), disabled: busy, onSelect: () => {
+                      void runServerAction(i18n.t('mcp.syncTools'), () => clientApi.mcpRefreshManifest({ serverId: serverIdOf(selected) }));
+                    } },
+                    { key: 'edit', label: i18n.t('mcp.edit'), onSelect: () => setEditing(true) },
+                    { key: 'remove', label: i18n.t('mcp.remove'), danger: true, disabled: busy, onSelect: async () => {
+                      if (await confirm({ title: i18n.t('mcp.remove'), message: i18n.t('mcp.confirmRemove', { name: labelForServer(selected) }), confirmText: i18n.t('mcp.remove'), tone: 'danger' })) {
+                        await runServerAction(i18n.t('mcp.remove'), () => clientApi.mcpUninstall({ serverId: serverIdOf(selected) }));
+                      }
+                    } },
+                  ]} />
+                </div>
               </header>
 
               {(selected.auth?.mode === 'oauth2' || selectedNeedsAuth) && <div className="settings-actions settings-actions--wrap mcp-detail-actions">
