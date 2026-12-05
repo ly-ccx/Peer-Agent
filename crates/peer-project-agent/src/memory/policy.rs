@@ -19,7 +19,8 @@ use std::{
 };
 
 const LIMIT: u64 = 4 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_millis(750);
+const TIMEOUT: Duration = Duration::from_millis(2500);
+const OS_LOCK_TIMEOUT: Duration = Duration::from_millis(750);
 const MISSING: &str = "missing";
 const UNAVAILABLE: &str = "unavailable";
 
@@ -259,10 +260,6 @@ pub struct PolicyGate {
 }
 
 impl PolicyGate {
-    pub(crate) fn acquire(root: &Path) -> Result<Self, ProjectError> {
-        Self::acquire_mode(root, Mode::Write, Instant::now() + TIMEOUT)
-    }
-
     fn acquire_mode(root: &Path, mode: Mode, deadline: Instant) -> Result<Self, ProjectError> {
         let unavailable = || ProjectError::code("memory_policy_unavailable");
         let directory = device_directory(root, "project-runtime/memory-policy")?;
@@ -274,6 +271,9 @@ impl PolicyGate {
             Mode::Read => MemoryMigrationLock::acquire_shared,
             Mode::Write => MemoryMigrationLock::acquire,
         };
+        // Local queue contention gets more room. Keep a competing process's
+        // lock on the existing fail-closed budget within that overall deadline.
+        let deadline = deadline.min(Instant::now() + OS_LOCK_TIMEOUT);
         let lock = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -357,13 +357,6 @@ impl PolicyGate {
         Ok(Some(policy))
     }
 
-    pub(super) fn permits_legacy_read(&self, workspace: &str) -> bool {
-        valid_scope(workspace)
-            && self
-                .evaluate(workspace)
-                .is_ok_and(|policy| policy.allows_legacy_read())
-    }
-
     /// The caller keeps this gate through a synchronous effect or transport initiation.
     pub fn open(
         root: &Path,
@@ -372,7 +365,7 @@ impl PolicyGate {
         if !valid_scope(workspace) {
             return Err(ProjectError::code("invalid_memory_scope"));
         }
-        let gate = Self::acquire(root)?;
+        let gate = Self::acquire_mode(root, Mode::Write, Instant::now() + TIMEOUT)?;
         let policy = gate.evaluate(workspace)?;
         Ok((gate, policy))
     }
@@ -384,18 +377,50 @@ impl PolicyGate {
         root: &Path,
         workspace: &str,
     ) -> Result<(Self, EffectiveMemoryPolicy), ProjectError> {
+        let (gate, policy, _) = Self::open_read_scopes(root, workspace, &[])?;
+        Ok((gate, policy))
+    }
+
+    /// Observe the owner and each legacy search scope under one shared guard.
+    /// Record cold revisions together before opening any corpus, then retry
+    /// the shared snapshot. Invalid secondary scopes are omitted.
+    pub(super) fn open_read_scopes(
+        root: &Path,
+        workspace: &str,
+        others: &[String],
+    ) -> Result<(Self, EffectiveMemoryPolicy, Vec<EffectiveMemoryPolicy>), ProjectError> {
         if !valid_scope(workspace) {
             return Err(ProjectError::code("invalid_memory_scope"));
         }
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let gate = Self::acquire_mode(root, Mode::Read, deadline)?;
-            if let Some(policy) = gate.evaluate_mode(workspace)? {
-                return Ok((gate, policy));
+            let policy = gate.evaluate_mode(workspace)?;
+            let mut needs_observation = Vec::new();
+            let mut additional = Vec::new();
+            if let Some(policy) = policy {
+                if policy.allows_legacy_read() {
+                    for scope in others.iter().map(String::as_str) {
+                        match gate.evaluate_mode(scope) {
+                            Ok(Some(policy)) if policy.allows_legacy_read() => {
+                                additional.push(policy)
+                            }
+                            Ok(None) => needs_observation.push(scope),
+                            _ => {}
+                        }
+                    }
+                }
+                if needs_observation.is_empty() {
+                    return Ok((gate, policy, additional));
+                }
+            } else {
+                needs_observation.push(workspace);
             }
             drop(gate);
             let writer = Self::acquire_mode(root, Mode::Write, deadline)?;
-            writer.evaluate(workspace)?;
+            for scope in needs_observation {
+                writer.evaluate(scope)?;
+            }
         }
     }
 }

@@ -25,7 +25,10 @@ pub use approvals::{
 pub use evidence::{EvidenceIndexStore, HostToolEvidence};
 pub use model_config::{ModelConfigSnapshot, ModelConfigStore, ModelConfigTransaction};
 #[cfg(windows)]
-pub use platform::{windows_process_creation_filetime, windows_system_directory};
+pub use platform::{
+    WindowsProcessStart, windows_live_process_start, windows_process_creation_filetime,
+    windows_system_directory,
+};
 mod interactive_result;
 mod resources;
 mod working_plan;

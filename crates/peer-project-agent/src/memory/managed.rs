@@ -60,21 +60,14 @@ pub fn legacy_reply_rows(
         .into_iter()
         .filter_map(|item| crate::matter::memory::legacy_ref(&item).map(|r| (r, item)))
         .collect();
-    let missing = |file: &str| {
-        std::fs::symlink_metadata(home.join("project-runtime").join(file))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    let usage = if items.is_empty() {
+        None
+    } else if let Some(db) = super::migration::open_governance_for_read(home)? {
+        let refs = items.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+        Some(db.legacy_page_usage(&refs).map_err(error)?)
+    } else {
+        None
     };
-    let usage =
-        if items.is_empty() || missing("memory-governance.sqlite") && missing("memory-purge.key") {
-            None
-        } else {
-            let refs = items.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
-            Some(
-                proposal::existing_governance(home)?
-                    .legacy_page_usage(&refs)
-                    .map_err(error)?,
-            )
-        };
     let mut rows = Vec::new();
     for (r, item) in items {
         if wanted
@@ -116,7 +109,8 @@ pub fn records(
     if !proposal::available(policy) || policy.allows_legacy_read() {
         return Err(ProjectError::code("memory_disabled"));
     }
-    let db = proposal::existing_governance(home)?;
+    let db = super::migration::open_governance_for_read(home)?
+        .ok_or_else(|| ProjectError::code("memory_governance_unavailable"))?;
     let owner = bot_memory_scope(home, &policy.workspace_id)?;
     let query = params["query"].as_str().map(str::to_lowercase);
     let wanted: Option<Vec<MemoryRef>> = params

@@ -941,7 +941,7 @@ impl MemoryStore {
         let Some(workspace) = workspace_id else {
             return self.search_items(query, limit, self.visible_search_items(None));
         };
-        let Ok(admission) = policy::PolicyGate::open(&self.data_home, workspace) else {
+        let Ok(admission) = policy::PolicyGate::open_read(&self.data_home, workspace) else {
             return Ok(Vec::new());
         };
         self.search_admitted(&admission, query, limit)
@@ -1129,13 +1129,40 @@ impl MemoryStore {
         Ok(rows)
     }
 
-    /// Fresh corpus admission for the CLI and Desktop search indexes.
-    pub fn visible_search_items(&self, workspace: Option<&str>) -> Vec<MemoryItem> {
-        let Ok(gate) = policy::PolicyGate::acquire(&self.data_home) else {
+    fn legacy_search_projects(
+        &self,
+        workspace: Option<&str>,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        if workspace.is_some() {
+            return Vec::new();
+        }
+        let Ok(entries) = fs::read_dir(self.data_home.join("projects")) else {
             return Vec::new();
         };
-        let owner = workspace.unwrap_or("global");
-        if !gate.permits_legacy_read(owner) {
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let scope = entry.file_name().into_string().ok()?;
+                (eligible(&scope)
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && self.project_file(&scope).is_ok_and(|file| file.is_file()))
+                .then_some(scope)
+            })
+            .collect()
+    }
+
+    /// Fresh corpus admission for the CLI and Desktop search indexes.
+    pub fn visible_search_items(&self, workspace: Option<&str>) -> Vec<MemoryItem> {
+        let projects = self.legacy_search_projects(workspace, |_| true);
+        let Ok((_gate, policy, additional)) = policy::PolicyGate::open_read_scopes(
+            &self.data_home,
+            workspace.unwrap_or("global"),
+            &projects,
+        ) else {
+            return Vec::new();
+        };
+        if !policy.allows_legacy_read() {
             return Vec::new();
         }
         let now = parse_iso_ms(&now_iso()).unwrap_or_default();
@@ -1173,7 +1200,6 @@ impl MemoryStore {
         let mut project = |ws: &str| {
             if let Ok(file) = self.project_file(ws)
                 && file.is_file()
-                && gate.permits_legacy_read(ws)
                 && let Ok(scope) = MemoryScopeKey::project(ws)
                 && let Some(rows) = admitted(&file, &scope)
             {
@@ -1182,13 +1208,9 @@ impl MemoryStore {
         };
         if let Some(ws) = workspace {
             project(ws);
-        } else if let Ok(entries) = fs::read_dir(self.data_home.join("projects")) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ty| ty.is_dir())
-                    && let Some(ws) = entry.file_name().to_str()
-                {
-                    project(ws);
-                }
+        } else {
+            for policy in additional {
+                project(&policy.workspace_id);
             }
         }
         items

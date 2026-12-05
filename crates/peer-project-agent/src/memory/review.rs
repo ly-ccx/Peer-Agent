@@ -150,7 +150,13 @@ pub fn list(home: &Path, policy: &EffectiveMemoryPolicy) -> Result<Value, Projec
         return Err(ProjectError::code("memory_disabled"));
     }
     let scope = bot_memory_scope(home, &policy.workspace_id)?;
-    let db = open_memory_governance(home)?;
+    let Some(db) = super::migration::open_governance_for_read(home)? else {
+        return if policy.allows_legacy_read() {
+            Ok(json!({"ok":true,"pendingCount":0,"candidates":[]}))
+        } else {
+            Err(ProjectError::code("memory_governance_unavailable"))
+        };
+    };
     let today = day(current_ms())?;
     let (pending_count, rows) = db.pending_review_page(&scope, today, |r| {
         let p = r.payload.as_ref()?;
