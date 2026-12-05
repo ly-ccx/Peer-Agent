@@ -338,7 +338,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     const result = await recovery.session.send({ quoteRefs, answerTo });
     if (generationRef.current === ticket && result.code === 'QUESTION_CLOSED') {
       const draft = recovery.session.getSnapshot().draft;
-      if (draft.text || draft.quote || draft.attachments.length || draft.taskRefs?.length || draft.resourceFeedback?.length) {
+      if (draft.text || draft.quote || draft.attachments.length || draft.taskRefs?.length || draft.resourceFeedback?.length || draft.runtimeOverride) {
         setRestoredNotice('projectAgent.chat.restoredClosedQuestionNotice');
       }
     }

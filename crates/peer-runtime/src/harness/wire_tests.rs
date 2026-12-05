@@ -419,3 +419,45 @@ async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
         assert!(!tree.parent().unwrap().join("escape.txt").exists());
     }
 }
+
+#[tokio::test]
+async fn codex_probe_allows_cold_start_but_bounds_a_stalled_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let slow = install(
+        &home,
+        "codex-slow",
+        r#"#!/bin/sh
+sleep 0.65
+if [ "$2" = "--stdio" ]; then
+    read -r message
+    printf '%s\n' '{"id":1,"result":{"userAgent":"fixture/slow"}}'
+    read -r message
+else
+    mkdir -p schema/v2
+    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{}}}' > schema/v2/ThreadStartParams.json
+    printf '%s\n' '{"properties":{"threadId":{},"input":{},"model":{},"effort":{}}}' > schema/v2/TurnStartParams.json
+fi
+"#,
+    );
+    let (handshake, schema) = tokio::join!(
+        super::codex::handshake(&slow, &home),
+        super::codex::schema(&slow, &home)
+    );
+    handshake.unwrap();
+    assert!(schema.unwrap().supports_direct_chat);
+
+    let stalled_home = home.join("stalled");
+    fs::create_dir(&stalled_home).unwrap();
+    let stalled = install(&home, "codex-stalled", "#!/bin/sh\nexec sleep 30\n");
+    let (handshake, schema) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            super::codex::handshake(&stalled, &stalled_home),
+            super::codex::schema(&stalled, &stalled_home)
+        )
+    })
+    .await
+    .expect("both probe attempts must stop inside their hard deadlines");
+    assert_eq!(handshake.unwrap_err(), "runtime_probe_timeout");
+    assert_eq!(schema.unwrap_err(), "runtime_probe_timeout");
+}

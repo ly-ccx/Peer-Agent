@@ -1,3 +1,4 @@
+import type { RuntimeBinding, RuntimeKind } from './project.ts';
 import type { ResourceFeedback } from './resource-feedback.ts';
 import type { ProjectInputAttachment, ProjectAgentSubmitInputResult, WorkSessionStatus } from './delegation.ts';
 
@@ -10,6 +11,7 @@ export interface InputDraftTaskRef {
   readonly anchorMessageId?: string;
 }
 export interface InputDraftValue {
+  readonly runtimeOverride?: RuntimeBinding | null;
   readonly text: string;
   readonly quote: InputDraftQuote | null;
   readonly attachments: readonly ProjectInputAttachment[];
@@ -18,6 +20,7 @@ export interface InputDraftValue {
 }
 /** User intent only. Presence here never means the input was received or executed. */
 export interface UnconfirmedProjectInput {
+  readonly runtimeOverride?: RuntimeBinding;
   readonly inputId: string;
   readonly text: string;
   readonly quoteRefs: readonly string[];
@@ -27,6 +30,33 @@ export interface UnconfirmedProjectInput {
   readonly resourceFeedback?: readonly ResourceFeedback[];
   readonly createdAt: string;
 }
+const RUNTIME_KINDS: ReadonlySet<string> = new Set<RuntimeKind>(['peer', 'codex', 'claude_code', 'acp']);
+const RUNTIME_BINDING_FIELDS = ['model', 'effort', 'profileOverride', 'acpProductId'] as const;
+
+/** Mirrors Rust RuntimeBinding validation for the compatibility draft and input stores. */
+export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBinding | undefined {
+  if (value == null) return undefined;
+  const invalid = Object.assign(new TypeError('INVALID_INPUT'), { code: 'INVALID_INPUT' });
+  if (typeof value !== 'object' || Array.isArray(value)) throw invalid;
+  const record = value as Record<string, unknown>;
+  const kind = record.kind;
+  if (typeof kind !== 'string' || !RUNTIME_KINDS.has(kind)) throw invalid;
+  const fields: Partial<Record<typeof RUNTIME_BINDING_FIELDS[number], string>> = {};
+  for (const key of Object.keys(record)) {
+    if (key !== 'kind' && !RUNTIME_BINDING_FIELDS.some(field => field === key)) throw invalid;
+  }
+  for (const field of RUNTIME_BINDING_FIELDS) {
+    const id = record[field];
+    if (id == null) continue;
+    if (typeof id !== 'string' || id.length > 256 || !/^[A-Za-z0-9]/.test(id)
+      || /[^A-Za-z0-9.:_/-]/.test(id) || id.split('/').some(part => !part || part === '.' || part === '..')
+      || (field === 'profileOverride' && /[/:]/.test(id))) throw invalid;
+    fields[field] = id;
+  }
+  if ((kind === 'acp') !== (fields.acpProductId !== undefined)) throw invalid;
+  return { kind: kind as RuntimeKind, ...fields };
+}
+
 export interface ProjectInputDraftSnapshot {
   readonly revision: number;
   readonly draft: InputDraftValue;
@@ -56,6 +86,9 @@ export const DEFINITE_PROJECT_INPUT_REJECTION_CODES: ReadonlySet<string> = new S
   'QUESTION_CLOSED',
   'INVALID_INPUT',
   'INVALID_INPUT_ID',
+  'RUNTIME_BINDING_REJECTED',
+  'RUNTIME_ADMISSION_BLOCKED',
+  'invalid_runtime_binding',
   'INVALID_RESOURCE_FEEDBACK',
   'RESOURCE_FEEDBACK_RECIPIENT_CHANGED',
   'RESOURCE_FEEDBACK_ATTACHMENT_LIMIT',

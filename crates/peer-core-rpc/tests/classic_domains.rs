@@ -603,6 +603,10 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
     );
     let native = client.call("runtime.probe", json!({"kind":"peer"})).await;
     assert_eq!(native["result"]["capabilities"]["supportsDirectChat"], true);
+    assert_eq!(native["result"]["admitted"], true);
+    let reserved = client.call("runtime.probe", json!({"kind":"acp"})).await;
+    assert_eq!(reserved["result"]["admitted"], false);
+    assert_eq!(reserved["result"]["admissionCode"], "runtime_kind_reserved");
 
     let cache = client.call("classic.usage.cacheHitRate", json!({})).await["result"].clone();
     assert_eq!(cache["byForm"]["first"]["count"], 1);

@@ -690,6 +690,12 @@ export type TranslationKey =
   | 'projectAgent.chat.discardUnconfirmedHint'
   | 'projectAgent.chat.restoreDraftOccupied'
   | 'projectAgent.chat.restoredUnconfirmedNotice'
+  | 'projectAgent.composer.runtimeOverride.label'
+  | 'projectAgent.composer.runtimeOverride.active'
+  | 'projectAgent.composer.runtimeOverride.clear'
+  | 'projectAgent.composer.runtimeOverride.checking'
+  | 'projectAgent.composer.runtimeOverride.unavailable'
+  | 'projectAgent.composer.runtimeOverride.refresh'
   | 'projectAgent.chat.restoredClosedQuestionNotice'
   | 'projectAgent.chat.inputRejected'
   | 'projectAgent.chat.inputRejectedQuestionClosed'
@@ -2742,6 +2748,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.discardUnconfirmedHint': '仅移除本地提示，若后台已收到仍会正常处理。',
     'projectAgent.chat.restoreDraftOccupied': '输入框已有草稿，请先清空或发送后再放回。',
     'projectAgent.chat.restoredUnconfirmedNotice': '已放回输入框；若原消息已送达后台，不会被撤回。',
+    'projectAgent.composer.runtimeOverride.label': '本轮执行引擎',
+    'projectAgent.composer.runtimeOverride.active': '本轮：{engine}',
+    'projectAgent.composer.runtimeOverride.clear': '清除本轮引擎，使用默认值',
+    'projectAgent.composer.runtimeOverride.checking': '正在读取引擎准入状态…',
+    'projectAgent.composer.runtimeOverride.unavailable': '尚未确认此引擎可以运行。',
+    'projectAgent.composer.runtimeOverride.refresh': '重新检测引擎',
     'projectAgent.chat.restoredClosedQuestionNotice': '原问题已关闭，内容已放回输入框，可直接作为新消息发送。',
     'projectAgent.chat.inputRejected': '消息未被接收，请修改后重发。',
     'projectAgent.chat.inputRejectedQuestionClosed': '原问题已关闭，未发送。',
@@ -4532,6 +4544,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.discardUnconfirmedHint': 'Removes only the local notice. If already received, processing will continue.',
     'projectAgent.chat.restoreDraftOccupied': 'Input already has a draft. Clear or send it before moving this back.',
     'projectAgent.chat.restoredUnconfirmedNotice': 'Moved back to input. If the original message already arrived, it will not be recalled.',
+    'projectAgent.composer.runtimeOverride.label': 'Engine for this turn',
+    'projectAgent.composer.runtimeOverride.active': 'This turn: {engine}',
+    'projectAgent.composer.runtimeOverride.clear': 'Clear the engine override and use the default',
+    'projectAgent.composer.runtimeOverride.checking': 'Checking engine admission…',
+    'projectAgent.composer.runtimeOverride.unavailable': 'Core has not confirmed this engine can run.',
+    'projectAgent.composer.runtimeOverride.refresh': 'Probe engines again',
     'projectAgent.chat.restoredClosedQuestionNotice': 'The original question is closed. Your content was moved back to input so you can send it as a new message.',
     'projectAgent.chat.inputRejected': 'Message was rejected. Edit and send again.',
     'projectAgent.chat.inputRejectedQuestionClosed': 'The original question is closed; message was not sent.',

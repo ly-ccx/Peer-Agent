@@ -55,3 +55,42 @@ test('delegation admits only explicit anchor feedback and rejects conflicting id
   assert.throws(() => resourceFeedbackFromMessages([...messages, { id: 'conflict', role: 'user', resourceFeedback: [{ ...feedback, excerpt: 'changed' }] }], ['chosen', 'conflict']), /ID_CONFLICT/);
   assert.deepEqual(resourceFeedbackFromMessages([{ id: 'assistant', role: 'assistant', resourceFeedback: [feedback] }], ['assistant']), []);
 });
+
+test('compatibility draft and feedback queue retain the same engine through restart', t => {
+  const dir = root(t);
+  const binding = { kind: 'codex', model: 'test-model', effort: 'high' };
+  const pending = { inputId: 'intent-runtime', text: 'review this selection', createdAt: feedback.capturedAt,
+    quoteRefs: [], attachmentIds: [], resourceFeedback: [feedback], runtimeOverride: binding };
+  const draft = { text: '', quote: null, attachmentIds: [], runtimeOverride: { kind: 'peer' } };
+  const request = { ...address, revision: 0, draft, pending: [pending], uploads: [] };
+  const store = createProjectInputDraftStore({ rootDir: dir });
+  assert.deepEqual(store.write(request), { ok: true, revision: 1 });
+  const saved = createProjectInputDraftStore({ rootDir: dir }).read(address);
+  assert.deepEqual(saved.snapshot.draft.runtimeOverride, draft.runtimeOverride);
+  assert.deepEqual(saved.snapshot.pending[0].runtimeOverride, binding);
+  assert.deepEqual(saved.snapshot.pending[0].resourceFeedback, [feedback]);
+  const file = path.join(dir, 'bot/input-drafts/desktop.json');
+  const bytes = readFileSync(file, 'utf8');
+  for (const invalid of [{ kind: 'codex', executable: '/path' }, { kind: 'codex', model: ' ' }, { kind: 'acp' }]) {
+    assert.deepEqual(store.write({ ...request, revision: 1, pending: [{ ...pending, runtimeOverride: invalid }] }),
+      { ok: false, code: 'INVALID_INPUT' });
+    assert.equal(readFileSync(file, 'utf8'), bytes);
+  }
+
+  const messages = [];
+  const queueOptions = { rootDir: dir, resolveConversationId: () => 'conversation-a',
+    hasMessage: () => false, appendMessage: (_conversation, update) => messages.push(update) };
+  const input = { ...address, ...saved.snapshot.pending[0] };
+  const first = createInputQueue(queueOptions).submitInput(input);
+  const reopened = createInputQueue(queueOptions);
+  assert.deepEqual(reopened.submitInput(input), first);
+  assert.throws(() => reopened.submitInput({ ...input, runtimeOverride: { kind: 'peer' } }), /input_runtime_conflict/);
+  assert.deepEqual(reopened.findSubmission('bot', input.inputId).runtimeOverride, binding);
+  assert.deepEqual(reopened.consume('bot'), { consumed: [], skipped: 'runtime-host-required' });
+  assert.deepEqual(messages, []);
+  assert.equal(reopened.cursor('bot'), null);
+  const rows = readFileSync(path.join(dir, 'bot/input-queue.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].runtimeOverride, binding);
+  assert.deepEqual(rows[0].resourceFeedback, [feedback]);
+});

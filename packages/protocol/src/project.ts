@@ -147,6 +147,9 @@ export interface RuntimeCapabilities {
 }
 
 export interface RuntimeProbeResult {
+  /** Admission of the engine's default binding for a new direct turn. */
+  readonly admitted: boolean;
+  readonly admissionCode?: string;
   readonly kind: RuntimeKind;
   readonly instanceId: string;
   readonly version: string | null;

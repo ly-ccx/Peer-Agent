@@ -1,6 +1,6 @@
 use crate::protocol::RpcError;
 use peer_protocol::runtime_harness::RuntimeKind;
-use peer_runtime::harness::RuntimeCatalog;
+use peer_runtime::harness::{HarnessRole, RuntimeCatalog};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,7 +16,8 @@ pub(super) async fn probe(
 ) -> Result<Value, RpcError> {
     let query: Probe = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("invalid runtime probe"))?;
-    let mut probe = RuntimeCatalog::probe(query.kind).await;
+    let (mut probe, admission) =
+        RuntimeCatalog::probe_admission(query.kind, HarnessRole::Direct).await;
     if query.kind == RuntimeKind::Peer
         && let Some(capabilities) = &mut probe.capabilities
     {
@@ -34,7 +35,13 @@ pub(super) async fn probe(
             Err(e) => probe.diagnostic = Some(e.code.into()),
         }
     }
-    Ok(json!(probe))
+    let mut response = json!(probe);
+    response["admitted"] = json!(admission.is_ok() && probe.diagnostic.is_none());
+    if let Err(denial) = admission {
+        response["admissionCode"] = json!(probe.diagnostic.as_deref().unwrap_or(denial.code));
+        response["admissionBlockers"] = json!(denial.blockers);
+    }
+    Ok(response)
 }
 pub(super) fn list(params: Value) -> Result<Value, RpcError> {
     if !params.is_null() && params != json!({}) {

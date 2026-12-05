@@ -519,7 +519,7 @@ test('retry groups use the frozen identity of the specific reply turn', () => {
   assert.equal(conversationRuntimeKind({ ...group, message: reply('unknown') }), undefined);
 });
 
-test('approval receipts, work rows and Matter subruns render only their own frozen identity', () => {
+test('task list, task detail, approvals and Matter history keep their frozen engine after a Bot rebind', () => {
   const { ApprovalReceipt } = loadComponent<typeof import('./conversation/ApprovalReceipt')>('./conversation/ApprovalReceipt.tsx', {
     '../ExecutorIcon': executors, '../../ui/icons': icons, './approvalPresentation': {},
   });
@@ -529,20 +529,30 @@ test('approval receipts, work rows and Matter subruns render only their own froz
     './matterState': { matterRunKey: () => 'run' }, '../state/taskExecutionDuration': {},
   });
   for (const external of [true, false]) {
-    const identity = external ? { runRuntimeKind: 'claude_code' as const } : undefined;
-    const session = readDrawerSession({ sessionId: 'run', status: 'running', runtimeIdentity: identity, runtimeBinding: { kind: 'codex' } })!;
-    const work = indexBotWork([session], true);
-    const rows = sidebarActiveSessionsOf({} as BotListItem, [session]);
-    const run = { state: 'completed', runtimeIdentity: identity, runtimeBinding: { kind: 'codex' } } as unknown as protocol.MatterRun;
-    for (const element of [
-      createElement(ApprovalReceipt, { card: { cardId: 'decision', kind: 'approval', content: 'review', runtimeIdentity: identity }, i18n }),
-      createElement(BotWorkSessionRow, { row: workPanelState.workPanelGroups(null, work).doing[0], now: 1, i18n, onOpen() {} }),
-      createElement(BotSidebarTasks, { workspaceId: 'ws', botName: 'Peer', tasks: rows.items, total: rows.total, activeSessionId: null, expandedMore: false, i18n, onOpenTask() {}, onToggleMore() {} }),
-      createElement(MatterRunDock, { runs: [run], prs: [], workIndex: work, onRun() {}, onPr() {}, i18n }),
-    ]) {
-      const markup = renderToStaticMarkup(element);
-      assert.equal(markup.includes('data-executor-kind="claude-code"'), external);
-      assert.doesNotMatch(markup, /data-executor-kind="codex"/);
+    const runtimeIdentity = external ? { runRuntimeKind: 'codex' as const } : undefined;
+    const frozenSession = { sessionId: 'run', status: 'running', runtimeIdentity };
+    const frozenRun = { state: 'completed', runtimeIdentity };
+    const frozenApproval = { cardId: 'decision', kind: 'approval' as const, content: 'review', runtimeIdentity };
+    let profile = { runtimeBinding: { kind: 'codex' as protocol.RuntimeKind } };
+    const read = () => {
+      const session = readDrawerSession({ ...frozenSession, ...profile })!;
+      const work = indexBotWork([session], true);
+      const rows = sidebarActiveSessionsOf({ profile } as BotListItem, [session]);
+      const run = { ...frozenRun, ...profile } as unknown as protocol.MatterRun;
+      return [
+        createElement(ApprovalReceipt, { card: { ...frozenApproval, ...profile }, i18n }),
+        createElement(BotWorkSessionRow, { row: workPanelState.workPanelGroups(null, work).doing[0], now: 1, i18n, onOpen() {} }),
+        createElement(BotSidebarTasks, { workspaceId: 'ws', botName: 'Peer', tasks: rows.items, total: rows.total, activeSessionId: null, expandedMore: false, i18n, onOpenTask() {}, onToggleMore() {} }),
+        createElement(MatterRunDock, { runs: [run], prs: [], workIndex: work, onRun() {}, onPr() {}, i18n }),
+      ].map(element => renderToStaticMarkup(element));
+    };
+    const original = read();
+    profile = { runtimeBinding: { kind: 'peer' } };
+    const rebound = read();
+    for (const [i, markup] of rebound.entries()) {
+      assert.equal(original[i]?.includes('data-executor-kind="codex"'), external);
+      assert.equal(markup.includes('data-executor-kind="codex"'), external);
+      assert.doesNotMatch(markup, /data-executor-kind="peer"/);
     }
   }
 });

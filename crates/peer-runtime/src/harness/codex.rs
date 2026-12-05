@@ -12,7 +12,7 @@ pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str
 }
 
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
-    let result = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+    let result = tokio::time::timeout(std::time::Duration::from_millis(2_500), async {
         cli.send(&json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{
             "clientInfo":{"name":"peer-core","version":env!("CARGO_PKG_VERSION")},"capabilities":{}
         }})).await.ok()?;
@@ -47,7 +47,7 @@ pub(super) async fn schema(
     .await
     .map_err(|_| "runtime_schema_unavailable")?;
     let generated =
-        tokio::time::timeout(std::time::Duration::from_millis(500), cli.wait_silent()).await;
+        tokio::time::timeout(std::time::Duration::from_millis(3_000), cli.wait_silent()).await;
     cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
     generated
         .map_err(|_| "runtime_probe_timeout")?
