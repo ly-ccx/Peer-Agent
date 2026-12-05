@@ -228,6 +228,7 @@ impl SessionSupervisor {
                 .to_owned(),
             kind: origin["kind"].as_str().unwrap_or("other").to_owned(),
             read_only,
+            resource_tags: crate::bot_bus::declared_tags(origin.get("resourceTags"))?,
             required_capabilities: serde_json::from_value(origin["requiredCapabilities"].clone())
                 .unwrap_or_default(),
             success_criteria: serde_json::from_value(old["successCriteria"].clone())

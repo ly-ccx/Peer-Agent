@@ -9,6 +9,7 @@
 
 pub mod acceptance;
 pub mod attachments;
+pub mod bot_bus;
 pub mod bot_search;
 pub mod cards;
 pub mod circuit_breaker;

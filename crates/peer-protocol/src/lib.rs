@@ -83,6 +83,7 @@ pub use execution_identity::{
     normalize_session_execution_identity,
 };
 
+pub mod bot_bus;
 mod bounded_json;
 pub mod interactive_result;
 mod permission_digest;

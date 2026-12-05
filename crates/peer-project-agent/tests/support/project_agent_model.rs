@@ -279,6 +279,7 @@ pub(crate) fn spawn_autonomy_fixture(
                 brief: "Check whether readme.md exists.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("readme".into()),

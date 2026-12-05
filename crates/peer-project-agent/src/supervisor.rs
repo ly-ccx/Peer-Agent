@@ -514,6 +514,7 @@ pub struct SpawnSessionRequest {
     pub brief: String,
     pub kind: String,
     pub read_only: bool,
+    pub resource_tags: Vec<String>,
     pub required_capabilities: Vec<String>,
     pub success_criteria: Vec<SpawnCriterion>,
     pub priority: String,
@@ -2577,6 +2578,7 @@ impl SessionSupervisor {
             "surface": req.surface,
             "kind": req.kind,
             "readOnly": req.read_only,
+            "resourceTags": crate::bot_bus::validate_tags(&req.resource_tags)?,
             "requiredCapabilities": req.required_capabilities,
             "capabilityAdmission": {
                 "required": declared_caps,
@@ -3036,6 +3038,31 @@ impl SessionSupervisor {
             let mut plan = self.read_plan(&plan_id)?;
             self.check_execution_isolation(&mut plan)?;
             plan
+        };
+        let registration = crate::bot_bus::worker(&plan, workspace_id, session_id);
+        let Some(_host_resource_permit) = self.scheduler.bus()?.register(registration)? else {
+            let _transition = self.transition_lock()?;
+            let mut current = self.read_plan(&plan_id)?;
+            if owns_lease()
+                && current["delegationOrigin"]["phase"] == "running"
+                && current["delegationOrigin"]["followUpEpoch"]
+                    == plan["delegationOrigin"]["followUpEpoch"]
+            {
+                current["delegationOrigin"]["phase"] = json!("queued");
+                current["status"] = json!("accepted");
+                current["updatedAt"] = json!(now_iso());
+                self.write_plan(&current)?;
+            }
+            return Ok(EpisodeOutcome {
+                status: "queued",
+                content: String::new(),
+                tool_calls: 0,
+                stop: json!({"status":"queued","reason":"host_lease_waiting"}),
+                failure_detail: None,
+                usage: peer_runtime::usage_accounting::RuntimeUsageAccounting::default().snapshot(),
+                lifetime_usage: None,
+                context_accounting: json!({}),
+            });
         };
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
         let (outcome, worker_conv_id) = if is_legacy_coordinated {
@@ -5246,6 +5273,7 @@ mod tests {
                     brief: "Create hello.txt".into(),
                     kind: "code".into(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("c1".into()),
@@ -5730,6 +5758,7 @@ mod tests {
                         path: None,
                         expect: None,
                     }],
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["read_file".into()],
                     depends_on: vec![],
                     priority: "normal".into(),
@@ -5821,6 +5850,7 @@ mod tests {
                         path: None,
                         expect: None,
                     }],
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["read_file".into()],
                     depends_on: vec![],
                     priority: "normal".into(),
@@ -5881,6 +5911,7 @@ mod tests {
                         path: None,
                         expect: None,
                     }],
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     depends_on: vec![],
                     priority: "normal".into(),

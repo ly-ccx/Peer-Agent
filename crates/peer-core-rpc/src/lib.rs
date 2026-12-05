@@ -5,6 +5,7 @@
 //! Exposes the local Rust runtime to thin UI shells (`peer core --stdio`) while
 //! keeping capability projection, permission gates, storage and Evidence local.
 
+mod bot_bus_rpc;
 mod browser_control;
 pub mod classic;
 mod classic_conversations;

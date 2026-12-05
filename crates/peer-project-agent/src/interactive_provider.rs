@@ -1347,6 +1347,7 @@ mod tests {
             brief: "Publish a filterable OpenUI card".to_owned(),
             kind: "ui".to_owned(),
             read_only,
+            resource_tags: Vec::new(),
             required_capabilities: caps.into_iter().map(str::to_owned).collect(),
             success_criteria: vec![SpawnCriterion {
                 id: Some("c-1".into()),

@@ -170,6 +170,8 @@ pub enum MemorySourceOrigin {
     DaemonRoutine,
     MatterDelivery,
     ExternalToolOutput,
+    InterBotMail,
+    HostBroadcast,
     #[default]
     #[serde(other)]
     Unknown,

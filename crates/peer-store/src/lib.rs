@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod approvals;
+pub mod bot_bus_store;
 mod coordination;
 mod coordination_fence;
 pub use coordination::{CoordinationError, CoordinationSnapshot, CoordinationStore};

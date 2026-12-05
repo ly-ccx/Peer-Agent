@@ -277,7 +277,7 @@ impl ConversationStore {
                             && metadata["parentConversationId"].is_null()
                             && matches!(mode, Some("project_agent" | "chat"))
                     }
-                    Some("matter_thread" | "group_speaker" | "routine_run") => {
+                    Some("matter_thread" | "group_speaker" | "bus_delivery" | "routine_run") => {
                         metadata["parentConversationId"] == bot && mode == Some("project_agent")
                     }
                     _ => false,

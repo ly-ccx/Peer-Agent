@@ -1268,3 +1268,6 @@ async fn browser_direct_approval_shows_only_the_live_reviewed_origin() {
 #[cfg(unix)]
 #[path = "browser_soak.rs"]
 mod browser_soak;
+
+#[path = "adr151.rs"]
+mod adr151;

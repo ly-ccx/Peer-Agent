@@ -6,6 +6,7 @@
 //! delegated worker episodes with live `PermissionInput` gating (`BotApprovalPermissionInput`),
 //! periodic maintenance, and graceful shutdown draining.
 
+mod bot_bus;
 mod foreground_slice;
 mod groups;
 pub(crate) mod presence;
@@ -1268,6 +1269,9 @@ impl ProjectHostRuntime {
             wake.runtime
                 .run_single_tick(&wake.workspace_id, &cancel, Some(wake.generation))
                 .await;
+            if let Some(bus) = wake.runtime.host.supervisor().scheduler().existing_bus() {
+                bus.turn_finished(&wake.workspace_id);
+            }
         }
     }
 

@@ -356,6 +356,7 @@ impl MemoryCurator {
 
             let raw_val = serde_json::to_value(&cand).unwrap_or(Value::Null);
             let ctx = AdmissionContext {
+                source_origin: episode.memory_source_origin,
                 learn_preferences,
                 resolvable_refs: resolvable.clone(),
                 evidence_texts: episode.evidence_texts.clone(),
