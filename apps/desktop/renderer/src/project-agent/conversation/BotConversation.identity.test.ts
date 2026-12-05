@@ -6,6 +6,7 @@ import { isGlobalBotProfile, type BotInputDeliveryRead } from '@peer-agent/proto
 import * as jsxRuntime from 'react/jsx-runtime';
 import type { ReactElement } from 'react';
 import ts from 'typescript';
+import { DEFAULT_SHORTCUT_SNAPSHOT } from '../../../../electron/shared/desktop-shortcuts.mjs';
 
 type ConversationChild = ReactElement<{
   workspaceId?: string;
@@ -30,6 +31,11 @@ test('conversation siblings keep distinct identities while loading, recovering a
     },
     'react/jsx-runtime': jsxRuntime,
     '@peer-agent/protocol': { isGlobalBotProfile },
+    '../../app/state/desktopShortcuts': {
+      useDesktopShortcuts: () => DEFAULT_SHORTCUT_SNAPSHOT,
+      useDesktopShortcutHandler() {},
+      displayShortcut: (accelerator: string) => accelerator,
+    },
     './BrowserEvidenceLink': { BrowserEvidenceContext: { Provider: component('EvidenceProvider') } },
     './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },

@@ -190,10 +190,10 @@ function verifyCliEvidence(episodes) {
   run('bun', ['scripts/native-cli/episode-conformance.ts', episodes]);
 }
 
-function runRustTests(selection, targetSelector, env) {
+function runRustTests(selection, targetSelector, env, testArgs = []) {
   const { packages, features } = rustShards[selection] ?? { features: workspaceFeatures };
   const scope = packages ? packages.flatMap(name => ['-p', name]) : ['--workspace'];
-  run('cargo', ['test', '--locked', ...scope, targetSelector, '--features', features], { NO_PROXY: '*', ...env });
+  run('cargo', ['test', '--locked', ...scope, targetSelector, '--features', features, ...testArgs], { NO_PROXY: '*', ...env });
 }
 
 function verifyReleaseAndPty() {
@@ -277,9 +277,15 @@ switch (phase) {
     runRustTests(phase, '--doc');
     break;
   }
-  case 'rust-integration-rpc':
-    runRustTests(phase, '--all-targets');
+  case 'rust-integration-rpc': {
+    // Measure durable broadcast latency in its own test process before the
+    // rest of the RPC shard starts its disk and CPU workloads.
+    const broadcastBenchmark = 'bot_bus::tests::adr151_p01_p02';
+    run('cargo', ['test', '--locked', '-p', 'peer-project-agent', '--lib', '--features', rustShards[phase].features,
+      broadcastBenchmark, '--', '--exact', '--nocapture', '--test-threads=1'], { NO_PROXY: '*' });
+    runRustTests(phase, '--all-targets', undefined, ['--', '--skip', broadcastBenchmark]);
     runRustTests(phase, '--doc');
     break;
+  }
 }
 if (!dryRun) writeFileSync(1, `Native verification passed (${phase}). Evidence: ${output}\n`);

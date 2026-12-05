@@ -223,19 +223,44 @@ impl BusTransaction<'_> {
 }
 
 fn shared_envelope_json(envelope: &BotBusDeliveryEnvelope) -> Result<Vec<u8>> {
-    // Derive common fields from the canonical wire type so new shared fields
-    // are serialized automatically. The target struct supplies these four keys.
-    let mut value = serde_json::to_value(envelope).map_err(|_| wire::INVALID)?;
-    let object = value.as_object_mut().ok_or(wire::INVALID)?;
-    for key in [
-        "deliveryId",
-        "recipientBotId",
-        "recipientSnapshot",
-        "coalescedCount",
-    ] {
-        object.shift_remove(key);
+    // An exhaustive pattern makes additions to the canonical envelope an
+    // explicit choice between shared fields and EnvelopeTarget.
+    macro_rules! encode_shared_fields {
+        ($($field:ident: $kind:ty),+ $(,)?) => {{
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SharedEnvelope<'a> {
+                $($field: &'a $kind),+
+            }
+            let BotBusDeliveryEnvelope {
+                delivery_id: _,
+                recipient_bot_id: _,
+                recipient_snapshot: _,
+                coalesced_count: _,
+                $($field),+
+            } = envelope;
+            serde_json::to_vec(&SharedEnvelope { $($field),+ }).map_err(|_| wire::INVALID.into())
+        }};
     }
-    serde_json::to_vec(&value).map_err(|_| wire::INVALID.into())
+    encode_shared_fields!(
+        envelope_kind: wire::EnvelopeKind,
+        mail_kind: wire::MailKind,
+        verified_sender: wire::VerifiedSender,
+        topic: Option<wire::BroadcastTopic>,
+        correlation_id: String,
+        in_reply_to: Option<String>,
+        requested_action: wire::RequestedAction,
+        lease_context: Option<wire::LeaseContext>,
+        reply_contract: wire::ReplyContract,
+        content_trust: wire::ContentTrustBoundary,
+        title: String,
+        summary: String,
+        structured_payload: Option<serde_json::Value>,
+        artifact_refs: Vec<String>,
+        attempt: u8,
+        received_at_ms: i64,
+        expires_at_ms: i64,
+    )
 }
 
 fn append_envelope(

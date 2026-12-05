@@ -46,6 +46,7 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
   const formatValue = (value: number) => cost ? formatMoney(value, currency, locale) : formatTokens(value, 'en-US');
   const sessionLabel = (sessions: number) => t('projectAgent.usageQuota.sessions', { count: sessions.toLocaleString(locale) });
   const dates = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const dayLabelFormat = new Intl.ListFormat(locale, { type: 'unit' });
   const dateLabel = (day: UsageDailyBucket) => dates.format(new Date(`${day.date}T00:00:00Z`));
   const valueLabel = (value: ActivityTotals) => {
     if (!cost) return formatTokens(value.tokens, 'en-US');
@@ -104,7 +105,7 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
               key={value.date}
               type="button"
               className="usage-quota-day"
-              aria-label={`${dateLabel(value)} · ${sessionLabel(total.sessions)} · ${valueLabel(total)}`}
+              aria-label={dayLabelFormat.format([dateLabel(value), sessionLabel(total.sessions), valueLabel(total)])}
               aria-describedby={current === index ? 'usage-quota-day-tooltip' : undefined}
               data-focus={current === index}
               data-cost={cost || undefined}
