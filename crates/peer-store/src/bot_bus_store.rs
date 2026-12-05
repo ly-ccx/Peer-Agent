@@ -160,9 +160,14 @@ impl BotBusStore {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => tx.execute_batch(include_str!("bot_bus_schema.sql"))?,
-            1 => tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);",
-            )?,
+            1 => {
+                // The unique (message, recipient) index already covers message
+                // lookups and foreign key checks. Avoid writing both indexes.
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);
+                     DROP INDEX IF EXISTS delivery_message;",
+                )?;
+            }
             _ => return Err("BUS_SCHEMA_UNSUPPORTED".into()),
         }
         root.check_current().map_err(|_| "BUS_STORAGE_CHANGED")?;
@@ -425,6 +430,41 @@ mod wal_tests {
             .unwrap();
         assert!(
             plan.contains("USING COVERING INDEX delivery_inbox"),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn bot_bus_existing_schema_drops_redundant_delivery_message_index() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BotBusStore::open(home.path()).unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE INDEX delivery_message ON bus_deliveries(message)")
+            .unwrap();
+        drop(store);
+
+        let store = BotBusStore::open(home.path()).unwrap();
+        let connection = store.connection.lock().unwrap();
+        let has_redundant_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='delivery_message')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_redundant_index);
+        let plan: String = connection
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM bus_deliveries WHERE message=?1",
+                ["message"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("USING COVERING INDEX") && plan.contains("(message=?)"),
             "{plan}"
         );
     }
