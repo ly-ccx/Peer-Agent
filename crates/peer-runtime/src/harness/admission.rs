@@ -22,6 +22,31 @@ pub struct RuntimeDenied {
 }
 impl RuntimeCatalog {
     pub async fn admit(binding: &RuntimeBinding, role: HarnessRole) -> Result<(), RuntimeDenied> {
+        if binding.validate().is_err() || binding.kind == RuntimeKind::Peer {
+            return Self::admit_observed(binding, role, None);
+        }
+        Self::admit_observed(binding, role, Some(&Self::probe(binding.kind).await))
+    }
+
+    /// Observe the same installation once for diagnostics and default-binding admission.
+    pub async fn probe_admission(
+        kind: RuntimeKind,
+        role: HarnessRole,
+    ) -> (RuntimeProbeResult, Result<(), RuntimeDenied>) {
+        let probe = Self::probe(kind).await;
+        let binding = RuntimeBinding {
+            kind,
+            ..RuntimeBinding::default()
+        };
+        let admission = Self::admit_observed(&binding, role, Some(&probe));
+        (probe, admission)
+    }
+
+    fn admit_observed(
+        binding: &RuntimeBinding,
+        role: HarnessRole,
+        probe: Option<&RuntimeProbeResult>,
+    ) -> Result<(), RuntimeDenied> {
         let denied = |code| RuntimeDenied {
             code,
             role,
@@ -33,7 +58,9 @@ impl RuntimeCatalog {
         if binding.kind == RuntimeKind::Peer {
             return Self::validate_binding(binding).map_err(denied);
         }
-        let mut probe = Self::probe(binding.kind).await;
+        let mut probe = probe
+            .cloned()
+            .ok_or_else(|| denied("runtime_probe_failed"))?;
         if let Some(caps) = &probe.capabilities {
             let mut require = |ok: bool, capability: &str, reason: &str| {
                 if !ok

@@ -649,7 +649,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 value.clone(),
             ) {
                 Ok(binding) if binding.validate().is_ok() => Some(binding),
-                _ => return Ok(ok_fail("invalid_runtime_binding")),
+                _ => return Ok(ok_fail("INVALID_INPUT")),
             }
         }
     };

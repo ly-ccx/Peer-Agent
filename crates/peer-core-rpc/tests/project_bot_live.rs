@@ -2006,6 +2006,7 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
         .find(|card| card["refs"]["approvalId"] == open_ap_id)
         .unwrap();
     assert_eq!(card["content"], "Plan Gate Worker");
+    assert_eq!(card["runtimeIdentity"]["runRuntimeKind"], "peer");
     let attention = client
         .call("project.bot.listAttention", json!({"workspaceId":ws_id}))
         .await;

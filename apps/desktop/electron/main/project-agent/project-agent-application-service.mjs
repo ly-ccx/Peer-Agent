@@ -678,6 +678,7 @@ export function createProjectAgentApplicationService({
             const existing = inputQueue.findSubmission?.(payload.workspaceId, payload.inputId);
             if (existing) {
               return classicCoreBridge.projectBotSubmitInput({
+                ...(existing.runtimeOverride ? { runtimeOverride: existing.runtimeOverride } : {}),
                 ...override,
                 workspaceId: payload.workspaceId,
                 inputId: existing.inputId,
@@ -694,6 +695,7 @@ export function createProjectAgentApplicationService({
             }
           }
           const persisted = inputQueue.submitInput({
+            ...override,
             workspaceId: payload.workspaceId,
             inputId: payload.inputId,
             surface: payload.surface || 'desktop',
@@ -712,7 +714,7 @@ export function createProjectAgentApplicationService({
             ? compactDraftBackedAttachments(payload.workspaceId, rpcSurface, payload.attachments)
             : undefined;
           return classicCoreBridge.projectBotSubmitInput({
-            ...override,
+            ...(persisted.runtimeOverride ? { runtimeOverride: persisted.runtimeOverride } : {}),
             workspaceId: payload.workspaceId,
             inputId: persisted.inputId,
             surface: rpcSurface,
@@ -798,7 +800,7 @@ export function createProjectAgentApplicationService({
       }
       return { ok: true, input, delivery };
     } catch (error) {
-      return { ok: false, code: ['RESOURCE_FEEDBACK_RECIPIENT_CHANGED', 'INVALID_RESOURCE_FEEDBACK'].includes(error?.code) ? error.code : 'INVALID_INPUT', message: error?.message || 'invalid input' };
+      return { ok: false, code: ['RESOURCE_FEEDBACK_RECIPIENT_CHANGED', 'INVALID_RESOURCE_FEEDBACK', 'INPUT_RUNTIME_UNAVAILABLE'].includes(error?.code) ? error.code : 'INVALID_INPUT', message: error?.message || 'invalid input' };
     }
   }
 

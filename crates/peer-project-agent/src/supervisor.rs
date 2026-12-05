@@ -1873,7 +1873,7 @@ impl SessionSupervisor {
         summaries
     }
 
-    fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
+    pub(crate) fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
         type PlanEntry = (PathBuf, String, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);

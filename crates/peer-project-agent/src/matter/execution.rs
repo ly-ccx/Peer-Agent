@@ -234,13 +234,16 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("SESSION_NOT_SETTLED"));
             }
-            let run = json!({
+            let mut run = json!({
                 "sessionId":claim.session_id, "followUpEpoch":epoch, "role":"worker",
                 "state":"settled", "executionMode": if origin["readOnly"] == true { "read_only_review" } else { "write" },
                 "briefRevision":null,
                 "supersedesSessionId":origin["supersedes"],"startedAt":run_started_at(plan, epoch),
                 "endedAt":plan["updatedAt"], "git":git_lineage(plan),
             });
+            if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
+                run["runtimeIdentity"] = identity.clone();
+            }
             tx.link_run(&id, &claim.session_id, epoch, &run)?;
             let activity = op.record(tx, &doc, "session_claimed", "", json!({
                 "sessionId":claim.session_id,"followUpEpoch":epoch,
@@ -779,6 +782,9 @@ pub(super) fn run_fact(
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
+    if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
+        run["runtimeIdentity"] = identity.clone();
+    }
     if let Some(mut binding) = crate::session_projection::session_delivery_binding(plan) {
         binding["branch"] = plan["deliveryBinding"]["branch"].clone();
         binding["baselineCommit"] = plan["deliveryBinding"]["baselineCommit"].clone();
@@ -809,6 +815,194 @@ pub(super) fn run_fact(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn frozen_engine_survives_profile_rebinding_in_sessions_approvals_and_matter() {
+        use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+        use peer_store::{ApprovalStore, HostApproval};
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Runtime history"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let parent = profile.agent_conversation_id.as_deref().unwrap();
+        // Imported fixture simulates a frozen external run without admitting one on this machine.
+        let profile_path = host.profiles().profile_file(scope);
+        let mut imported = json!(profile);
+        imported["runtimeBinding"] = json!({"kind":"codex"});
+        std::fs::write(&profile_path, imported.to_string()).unwrap();
+        assert_eq!(
+            host.profiles()
+                .read(scope)
+                .unwrap()
+                .runtime_binding
+                .unwrap()
+                .kind,
+            RuntimeKind::Codex
+        );
+
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create",
+                Brief {
+                    title: "Preserve the executor".into(),
+                    goal: "Read the recorded engine from history".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Review recorded runs".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let frozen = json!({
+            "runRuntimeKind":"codex","runtimeInstanceId":"local:codex","model":"fixture-model",
+            "effort":"high","runId":"plan-frozen","turnId":"turn","attemptId":"attempt"
+        });
+        let at = "2026-12-05T00:00:00.000Z";
+        for (plan_id, session_id) in [
+            ("plan-frozen", "run-frozen"),
+            ("plan-old", "run-old"),
+            ("plan-bad", "run-bad"),
+        ] {
+            let mut plan = json!({
+                "planId":plan_id,"title":session_id,"status":"in_progress","createdAt":at,"updatedAt":at,
+                "tasks":[],"runner":{"status":"running"},
+                "delegationOrigin":{"workspaceId":scope,"sessionId":session_id,"parentConversationId":parent,
+                    "phase":"running","matterId":matter,"matterExecutionMode":"read_only_review","matterBriefRevision":1,"followUpEpoch":0},
+            });
+            if plan_id == "plan-frozen" {
+                plan["delegationOrigin"]["runtimeAdmission"] = json!({"epoch":0,"identity":frozen});
+            } else if plan_id == "plan-bad" {
+                plan["delegationOrigin"]["runtimeAdmission"] =
+                    json!({"identity":{"runRuntimeKind":""}});
+            }
+            host.supervisor().save_plan_json(&plan).unwrap();
+            ApprovalStore::new(home.path())
+                .open(
+                    &HostApproval {
+                        approval_id: session_id,
+                        workspace_id: Some(scope),
+                        conversation_id: parent,
+                        stream_id: "turn",
+                        plan_id: Some(plan_id),
+                        session_id: Some(session_id),
+                        capability_id: "local.shell.exec",
+                        args_digest: &"0".repeat(64),
+                        policy_revision: "revision",
+                        created_at: at,
+                        deadline_at: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            let run = run_fact(
+                &plan,
+                &host.supervisor().summarize(&plan),
+                "read_only_review",
+                1,
+            );
+            service
+                .store
+                .write(scope, |tx| tx.link_run(matter, session_id, 0, &run))
+                .unwrap();
+        }
+
+        for expected_kind in [RuntimeKind::Codex, RuntimeKind::Peer] {
+            assert_eq!(
+                host.profiles()
+                    .read(scope)
+                    .unwrap()
+                    .runtime_binding
+                    .unwrap()
+                    .kind,
+                expected_kind
+            );
+            let sessions = crate::session_projection::list_sessions_projected(
+                home.path(),
+                Some(scope),
+                None,
+                None,
+                None,
+                None,
+            );
+            let cards = crate::cards::project_workspace_cards(home.path(), scope, &[], at).unwrap();
+            let attention = host
+                .directory()
+                .list_attention(
+                    Some(scope),
+                    &std::collections::HashMap::from([(
+                        scope.clone(),
+                        host.supervisor().list_bot_sessions(scope),
+                    )]),
+                )
+                .unwrap();
+            let matter_detail = MatterService::new(home.path())
+                .get(scope, matter, &DetailPage::default())
+                .unwrap();
+            for (session_id, expected) in [
+                ("run-frozen", Some(&frozen)),
+                ("run-old", None),
+                ("run-bad", None),
+            ] {
+                let summary = sessions
+                    .iter()
+                    .find(|row| row["sessionId"] == session_id)
+                    .unwrap();
+                let detail = crate::session_projection::get_session_projected(
+                    home.path(),
+                    session_id,
+                    Some("report"),
+                )
+                .unwrap();
+                let card = cards
+                    .iter()
+                    .find(|row| row["refs"]["approvalId"] == session_id)
+                    .unwrap();
+                let run = matter_detail["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["sessionId"] == session_id)
+                    .unwrap();
+                let attention_card = attention
+                    .iter()
+                    .find_map(|item| {
+                        item.card
+                            .as_ref()
+                            .filter(|card| card["refs"]["approvalId"] == session_id)
+                    })
+                    .unwrap();
+                assert_eq!(card, attention_card);
+                for row in [summary, &detail, card, run] {
+                    assert_eq!(row.get("runtimeIdentity"), expected, "{row}");
+                }
+            }
+            if expected_kind == RuntimeKind::Codex {
+                host.profiles()
+                    .set_runtime_binding(scope, Some(RuntimeBinding::default()))
+                    .unwrap();
+            }
+        }
+        let mut plan = host
+            .supervisor()
+            .find_plan_by_session(scope, "run-frozen")
+            .unwrap();
+        plan["delegationOrigin"]["followUpEpoch"] = json!(1);
+        let next = run_fact(
+            &plan,
+            &host.supervisor().summarize(&plan),
+            "read_only_review",
+            1,
+        );
+        assert!(
+            next.get("runtimeIdentity").is_none(),
+            "queued follow-up must wait for its own admission"
+        );
+    }
 
     #[test]
     fn invalid_execution_criteria_leave_no_reservation_and_recover_old_rejections() {

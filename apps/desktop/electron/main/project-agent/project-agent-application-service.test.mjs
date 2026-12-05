@@ -1324,3 +1324,37 @@ test('Core receives runtime binding patches, explicit clears and single-input ov
   assert.equal((await service.updateProfile(profile)).code, 'peer_core_not_ready');
   assert.equal((await service.submitInput({ workspaceId: 'w', runtimeOverride: runtime })).code, 'peer_core_not_ready');
 });
+
+test('compatibility feedback submission retains its override before forwarding to Core', async t => {
+  const rootDir = mkdtempSync(path.join(os.tmpdir(), 'peer-runtime-feedback-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const calls = [];
+  const queue = () => createInputQueue({ rootDir, resolveConversationId: () => 'parent' });
+  const service = () => createProjectAgentApplicationService({
+    enabled: () => true, inputQueue: queue(),
+    classicCoreBridge: {
+      isAvailable: () => true, isProjectBotHostActive: () => true,
+      projectBotSubmitInput: async request => {
+        calls.push(request);
+        const input = queue().findSubmission(request.workspaceId, request.inputId);
+        assert.deepEqual(input.runtimeOverride, request.runtimeOverride);
+        return { ok: true, input };
+      },
+    },
+  });
+  const hash = 'sha256:' + 'a'.repeat(64);
+  const request = {
+    workspaceId: 'w', inputId: 'stable-id', text: 'Review the selection', runtimeOverride: { kind: 'codex', effort: 'high' },
+    resourceFeedback: [{
+      id: 'feedback', recipient: { workspaceId: 'w', conversationId: 'parent' }, capturedAt: '2026-12-05T00:00:00Z',
+      resource: { kind: 'document', mode: 'preview', reference: { workspaceId: 'w', path: '/repo/readme.md', kind: 'file' } },
+      version: { kind: 'content', resourceId: hash, contentVersion: hash },
+      excerpt: 'selected lines', selection: { kind: 'discussion' },
+    }],
+  };
+  assert.equal((await service().submitInput(request)).ok, true);
+  assert.equal((await service().submitInput(request)).ok, true);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal((await service().submitInput({ ...request, runtimeOverride: { kind: 'peer' } })).code, 'INVALID_INPUT');
+  assert.equal(calls.length, 2);
+});

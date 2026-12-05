@@ -1,8 +1,11 @@
-import { engineLabel } from '../../settings/runtimeCatalog';
+import { engineLabel, probeRuntime, runtimeReason, useRuntimeObservations } from '../../settings/runtimeCatalog';
+import { Dropdown } from '../../app/components/Dropdown';
+import { PeerIcon } from '../../ui/icons';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
+import type { ProjectInputRecovery } from '@peer-agent/runtime-core';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef } from '@peer-agent/protocol';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef, type RuntimeBinding, type RuntimeKind } from '@peer-agent/protocol';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { quoteRefsFor } from '../state/botConversationState';
 import { composerDraftKeys, composerStatusKeys } from '../state/inputRecoveryProjection';
 import { replyAnchorsForMessages } from '../state/replyReferenceState';
@@ -25,6 +28,91 @@ export interface CiteTaskRequest {
   readonly ref: InputDraftTaskRef;
   readonly prefillText?: string;
 }
+
+const COMPOSER_RUNTIME_KINDS: readonly RuntimeKind[] = ['peer', 'codex', 'claude_code'];
+
+const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session, binding, i18n }: {
+  readonly session: ProjectInputRecovery;
+  readonly binding: RuntimeBinding | undefined;
+  readonly i18n: I18nRuntime;
+}) {
+  const readOverride = useCallback(() => session.getSnapshot().draft.runtimeOverride, [session]);
+  const active = useSyncExternalStore(session.subscribe, readOverride);
+  const observations = useRuntimeObservations();
+  const toolbar = useRef<HTMLDivElement>(null);
+  const zh = i18n.locale.startsWith('zh');
+  const shown = active ?? binding;
+  const label = i18n.t('projectAgent.composer.runtimeOverride.label');
+  const clearLabel = i18n.t('projectAgent.composer.runtimeOverride.clear');
+  const kinds = shown?.kind === 'acp' ? [...COMPOSER_RUNTIME_KINDS, 'acp' as const] : COMPOSER_RUNTIME_KINDS;
+  const admitted = (kind: RuntimeKind) => !observations[kind]?.busy && observations[kind]?.result?.admitted === true;
+  const probe = (refresh = false) => {
+    for (const kind of kinds) {
+      if (refresh || !observations[kind]) void probeRuntime(kind);
+    }
+  };
+  const options = kinds.map(kind => {
+    const observation = observations[kind];
+    const result = observation?.result;
+    const code = observation?.error || result?.diagnostic || result?.admissionCode;
+    const description = observation?.busy || !observation
+      ? i18n.t('projectAgent.composer.runtimeOverride.checking')
+      : result?.admissionBlockers?.length
+        ? result.admissionBlockers.map(blocker => blocker.reason).join(' ')
+        : code ? runtimeReason(code, zh) : !admitted(kind)
+          ? i18n.t('projectAgent.composer.runtimeOverride.unavailable') : undefined;
+    return {
+      value: kind,
+      label: [engineLabel(kind, zh), result?.version].filter(Boolean).join(' · '),
+      icon: <ExecutorIcon kind={executorKindFromRuntime(kind)} size={14} />,
+      description,
+      disabled: !admitted(kind),
+    };
+  });
+  const name = shown ? engineLabel(shown.kind, zh) : '';
+  const triggerLabel = active ? i18n.t('projectAgent.composer.runtimeOverride.active', { engine: name }) : label;
+  const shownIcon = shown && (active || shown.kind !== 'peer')
+    ? <ExecutorIcon kind={executorKindFromRuntime(shown.kind, shown.acpProductId)} size={14} />
+    : <PeerIcon name="agentOrbit" size={14} />;
+  return <div
+    ref={toolbar}
+    className={`bot-composer-runtime${active ? ' has-override' : ''}`}
+    onFocusCapture={event => {
+      if (event.target.classList.contains('pa-dropdown-trigger')) probe();
+    }}
+  >
+    <Dropdown
+      className="bot-composer-runtime-picker"
+      ariaLabel={triggerLabel}
+      title={label}
+      menuPlacement="up"
+      value={active?.kind ?? ''}
+      triggerLabel={!active && shown?.kind !== 'peer' ? name : ''}
+      prefix={active ? <>
+        <span>{i18n.t('projectAgent.composer.runtimeOverride.active', { engine: '' }).trim()}</span>
+        {shownIcon}
+        <span>{name}</span>
+      </> : shownIcon}
+      options={options}
+      onChange={value => {
+        const kind = kinds.find(item => item === value);
+        if (kind && kind !== 'acp' && admitted(kind)) session.edit({ runtimeOverride: { kind } });
+      }}
+      footerAction={{
+        label: i18n.t('projectAgent.composer.runtimeOverride.refresh'),
+        disabled: kinds.some(kind => observations[kind]?.busy),
+        onSelect: () => probe(true),
+      }}
+    />
+    {active && <button type="button" className="bot-composer-runtime-clear" title={clearLabel} aria-label={clearLabel}
+      onClick={() => {
+        toolbar.current?.querySelector<HTMLButtonElement>('.pa-dropdown-trigger')?.focus();
+        session.edit({ runtimeOverride: null });
+      }}>
+      <PeerIcon name="close" size={14} />
+    </button>}
+  </div>;
+});
 
 const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   workspaceId,
@@ -235,10 +323,7 @@ export function BotConversationComposer({
 
   const modelControlsNode = useMemo(() => (
     <div className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
-      {profile.runtimeBinding && profile.runtimeBinding.kind !== 'peer' && <small className="bot-composer-runtime">
-        <ExecutorIcon kind={executorKindFromRuntime(profile.runtimeBinding.kind, profile.runtimeBinding.acpProductId)} size={14} />
-        {engineLabel(profile.runtimeBinding.kind, i18n.locale.startsWith('zh'))}
-      </small>}
+      <ComposerRuntimeOverride session={session} binding={profile.runtimeBinding} i18n={i18n} />
       <BotModelControls
         role="project_agent"
         compact
@@ -254,6 +339,7 @@ export function BotConversationComposer({
       />
     </div>
   ), [
+    session,
     modelControls,
     profile.modelPolicy,
     profile.runtimeBinding,

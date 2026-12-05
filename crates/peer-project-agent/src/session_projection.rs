@@ -1776,6 +1776,70 @@ struct SessionMaterialization<'a> {
     index: Option<&'a peer_store::ConversationIndexSnapshot>,
 }
 
+/// Only the execution admission owns a session's engine identity. A newly
+/// queued follow-up can still carry the previous epoch's admission on its plan.
+pub(crate) fn frozen_runtime_identity(plan: &Value) -> Option<&Value> {
+    let origin = plan.get("delegationOrigin")?;
+    let admission = origin.get("runtimeAdmission")?;
+    let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+    if admission["epoch"]
+        .as_u64()
+        .is_some_and(|admitted| admitted != epoch)
+    {
+        return None;
+    }
+    if let Some(generation) = origin["executionGeneration"].as_str()
+        && admission["generation"]
+            .as_str()
+            .is_some_and(|admitted| admitted != generation)
+    {
+        return None;
+    }
+    let identity = admission.get("identity")?;
+    let frozen: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
+        serde::Deserialize::deserialize(identity).ok()?;
+    if frozen.runtime_instance_id.trim().is_empty()
+        || plan["planId"].as_str() != Some(frozen.run_id.as_str())
+        || frozen.turn_id.trim().is_empty()
+        || frozen.attempt_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+pub(crate) fn approval_runtime_identity<'a>(
+    plan: &'a Value,
+    approval: &Value,
+) -> Option<&'a Value> {
+    let origin = &plan["delegationOrigin"];
+    if approval["planId"]
+        .as_str()
+        .is_some_and(|id| plan["planId"] != id)
+        || approval["sessionId"]
+            .as_str()
+            .is_some_and(|id| origin["sessionId"] != id)
+    {
+        return None;
+    }
+    if let Some(previous) = origin["followUpEpoch"]
+        .as_u64()
+        .and_then(|epoch| epoch.checked_sub(1))
+    {
+        let archived_at = origin["followUpHistory"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["epoch"].as_u64() == Some(previous))?["archivedAt"]
+            .as_str()
+            .and_then(parse_iso_ms)?;
+        let created_at = approval["createdAt"].as_str().and_then(parse_iso_ms)?;
+        if created_at < archived_at {
+            return None;
+        }
+    }
+    frozen_runtime_identity(plan)
+}
+
 fn project_session_value(
     supervisor: &SessionSupervisor,
     plan: &Value,
@@ -1840,6 +1904,9 @@ fn project_session_value(
     session.insert("workspaceId".into(), json!(workspace_id));
     session.insert("title".into(), json!(summary.title));
     session.insert("planId".into(), json!(summary.plan_id));
+    if let Some(identity) = frozen_runtime_identity(plan) {
+        session.insert("runtimeIdentity".into(), identity.clone());
+    }
     session.insert("status".into(), json!(lc.status));
     session.insert("actionRight".into(), json!(lc.action_right));
     session.insert("nextAction".into(), json!(lc.next_action));
