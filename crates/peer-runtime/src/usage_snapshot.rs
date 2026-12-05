@@ -183,7 +183,9 @@ pub async fn snapshot(
         let at = now();
         match vendor::fetch(home, ch, cancel).await {
             Ok(official) => {
-                if !official.windows.is_empty() {
+                if !official.windows.is_empty() && l3["status"] == "observed" {
+                    l3["vendor"] = json!({"status":"observed","source":"official_api","freshness":"current","observedAt":at,"windows":official.windows});
+                } else if !official.windows.is_empty() {
                     l3 = json!({"status":"observed","source":"official_api","freshness":"current","observedAt":at,"windows":official.windows});
                 }
                 l4["vendor"] = json!({"source":"official_api","status":if official.balances.is_empty() && official.spend.is_empty() {"unavailable"}else{"observed"},

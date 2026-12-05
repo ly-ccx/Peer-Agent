@@ -2781,6 +2781,45 @@ impl SessionSupervisor {
         detail: &str,
         holds_lease: bool,
     ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(workspace_id, session_id, code, detail, holds_lease, None)
+    }
+
+    pub fn fail_runtime_admission(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        denied: &peer_runtime::harness::RuntimeDenied,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        let message = denied
+            .blockers
+            .iter()
+            .map(|b| b.reason.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            denied.code,
+            if message.is_empty() {
+                denied.code
+            } else {
+                &message
+            },
+            holds_lease,
+            Some(denied),
+        )
+    }
+
+    fn fail_session_with_receipt(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        code: &str,
+        detail: &str,
+        holds_lease: bool,
+        denied: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -2788,10 +2827,16 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
-        self.fail_plan(&mut plan, code, detail)
+        self.fail_plan(&mut plan, code, detail, denied)
     }
 
-    fn fail_plan(&self, plan: &mut Value, code: &str, detail: &str) -> Result<bool, ProjectError> {
+    fn fail_plan(
+        &self,
+        plan: &mut Value,
+        code: &str,
+        detail: &str,
+        denied: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2810,6 +2855,9 @@ impl SessionSupervisor {
             "message": detail,
             "at": at,
         });
+        if let Some(receipt) = denied {
+            plan["failure"]["runtimeAdmission"] = json!(receipt);
+        }
         let mut failed_tasks = 0usize;
         if let Some(tasks) = plan["tasks"].as_array_mut() {
             for t in tasks {
@@ -2859,6 +2907,7 @@ impl SessionSupervisor {
                 error
                     .failure_message()
                     .unwrap_or("The host could not run the delegated task."),
+                None,
             )?;
             return Ok(());
         }

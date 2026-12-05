@@ -1801,6 +1801,25 @@ impl ProjectHostRuntime {
                     .await
                     .ok()
                     .map(|(m, _)| m);
+                let rebound = plan["delegationOrigin"]["runtimeOverride"].is_object()
+                    || self
+                        .host
+                        .profiles()
+                        .read(workspace_id)
+                        .is_some_and(|p| p.runtime_binding.is_some());
+                if verifier_model.is_none()
+                    && rebound
+                    && !plan["delegationOrigin"]["coordinationBinding"].is_object()
+                {
+                    let _ = self.host.supervisor().fail_session(
+                        workspace_id,
+                        session_id,
+                        "VERIFIER_MODEL_UNAVAILABLE",
+                        "The independent verifier could not load its own role model.",
+                        self.host.holds_lease(workspace_id),
+                    );
+                    return;
+                }
                 let plan_id = plan["planId"].as_str().unwrap_or_default().to_owned();
                 let mut permission = BotApprovalPermissionInput {
                     workspace_id: workspace_id.to_owned(),
@@ -1848,19 +1867,23 @@ impl ProjectHostRuntime {
             }
             Err(failure) => {
                 if !cancel.is_cancelled() {
-                    let (code, detail) = match failure {
-                        RoleLoadFailure::Runtime(denied) => {
-                            (denied.code, json!(denied).to_string())
-                        }
-                        RoleLoadFailure::Model(detail) => ("WORKER_MODEL_UNAVAILABLE", detail),
+                    let supervisor = self.host.supervisor();
+                    let lease = self.host.holds_lease(workspace_id);
+                    let _ = match failure {
+                        RoleLoadFailure::Runtime(denied) => supervisor.fail_runtime_admission(
+                            workspace_id,
+                            session_id,
+                            &denied,
+                            lease,
+                        ),
+                        RoleLoadFailure::Model(detail) => supervisor.fail_session(
+                            workspace_id,
+                            session_id,
+                            "WORKER_MODEL_UNAVAILABLE",
+                            &detail,
+                            lease,
+                        ),
                     };
-                    let _ = self.host.supervisor().fail_session(
-                        workspace_id,
-                        session_id,
-                        code,
-                        &detail,
-                        self.host.holds_lease(workspace_id),
-                    );
                 }
             }
         }
@@ -1930,7 +1953,25 @@ impl ProjectHostRuntime {
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|_| RoleLoadFailure::Model("invalid_runtime_binding".into()))?;
-        let frozen = frozen_worker_selection(origin);
+        let saved = frozen_worker_selection(origin);
+        let recovered;
+        let frozen = if !legacy && has_identity {
+            let identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
+                serde_json::from_value(admission["identity"].clone())
+                    .map_err(|_| RoleLoadFailure::Model("invalid_runtime_identity".into()))?;
+            if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
+                return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
+            }
+            if let Some(id) = identity.model_provider_id {
+                recovered = json!({"modelProviderId":id,"modelId":identity.model,
+                    "reasoningEffort":identity.effort,"fastMode":saved.is_some_and(|s|s["fastMode"] == true)});
+                Some(&recovered)
+            } else {
+                saved
+            }
+        } else {
+            saved
+        };
         if !legacy && !has_identity {
             let profile = self
                 .host
@@ -2693,6 +2734,47 @@ mod yielded_turn_tests {
                 (Some("worker-entry".into()), None, true),
             ]
         );
+        origin["runtimeAdmission"] = json!({"generation":"g","epoch":0,"identity":{
+            "runRuntimeKind":"peer","runtimeInstanceId":"local:peer","modelProviderId":"recovery-entry",
+            "model":"test-model","effort":"low","runId":"run","turnId":"turn","attemptId":"attempt"}});
+        engine
+            .project_host
+            .load_worker_model("worker-workspace", &origin, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.lock().unwrap().last(),
+            Some(&(Some("recovery-entry".into()), Some("low".into()), true))
+        );
+        let blocked = json!({"kind":"acp","acpProductId":"future"});
+        let binding = serde_json::from_value(blocked.clone()).unwrap();
+        for err in [
+            engine
+                .project_host
+                .prepare_role_model(
+                    "worker-workspace",
+                    "project_agent",
+                    Some(&binding),
+                    true,
+                    &cancel,
+                )
+                .await
+                .err()
+                .unwrap(),
+            engine
+                .project_host
+                .load_worker_model(
+                    "worker-workspace",
+                    &json!({"runtimeOverride":blocked}),
+                    &cancel,
+                )
+                .await
+                .err()
+                .unwrap(),
+        ] {
+            assert_eq!(err.code(), "runtime_kind_reserved");
+        }
+        assert_eq!(calls.lock().unwrap().len(), 3);
         let resolved = engine
             .project_host
             .worker_selection_json("worker-workspace", &cancel)

@@ -61,7 +61,15 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
     );
     for mode in ["normal", "disconnect"] {
         let conversation = conversation(&scope);
-        let transcript = || super::HarnessTranscript::new(&scope, &conversation, "bot", None);
+        let transcript = || {
+            super::HarnessTranscript::new(
+                &scope,
+                &conversation,
+                "bot",
+                None,
+                super::HarnessRole::Direct,
+            )
+        };
         let mut h = CodexAppServerHarness::connect(&exe, &scope, &scope)
             .await
             .unwrap();
@@ -176,7 +184,8 @@ async fn claude_stream_through_real_private_helper() {
         .await
         .unwrap();
         let cid = conversation(&scope);
-        let transcript = super::HarnessTranscript::new(&scope, &cid, "bot", None);
+        let transcript =
+            super::HarnessTranscript::new(&scope, &cid, "bot", None, super::HarnessRole::Direct);
         let token = crate::CancellationToken::new();
         if mode == "cancel" {
             let t = token.clone();
@@ -341,7 +350,13 @@ async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
             .drive(Op::Start {
                 identity: Box::new(frozen.clone()),
                 input: mode.into(),
-                transcript: Box::new(super::HarnessTranscript::new(&home, &cid, "bot", None)),
+                transcript: Box::new(super::HarnessTranscript::new(
+                    &home,
+                    &cid,
+                    "bot",
+                    None,
+                    super::HarnessRole::Worker,
+                )),
             })
             .await
             .unwrap();

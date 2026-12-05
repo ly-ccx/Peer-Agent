@@ -40,6 +40,11 @@ fn id(v: &Value) -> Option<String> {
 fn n(v: &Value) -> Result<u64, ()> {
     v.as_u64().filter(|&n| n <= 9_007_199_254_740_991).ok_or(())
 }
+fn price(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|n| n.is_finite() && *n >= 0.)
+}
 fn optional(v: &Value) -> Result<u64, ()> {
     if v.is_null() { Ok(0) } else { n(v) }
 }
@@ -111,9 +116,7 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.output_tokens = n(&v["outputTokens"])?;
             f.cache_read_tokens = optional(&v["cacheReadTokens"])?;
             f.cache_write_tokens = optional(&v["cacheWriteTokens"])?;
-            f.estimated_cost_usd = v["estimatedCostUsd"]
-                .as_f64()
-                .filter(|n| n.is_finite() && *n >= 0.0);
+            f.estimated_cost_usd = price(&v["estimatedCostUsd"]);
             let details = v["requestBreakdown"].as_array();
             f.detail_count = details.map_or(0, Vec::len);
             if f.detail_count as u64 > count {
@@ -124,7 +127,7 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
                     count
                         - details
                             .iter()
-                            .filter(|detail| !detail["estimatedCostUsd"].is_null())
+                            .filter(|detail| price(&detail["estimatedCostUsd"]).is_some())
                             .count() as u64,
                 )
             } else if f.estimated_cost_usd.is_none() {

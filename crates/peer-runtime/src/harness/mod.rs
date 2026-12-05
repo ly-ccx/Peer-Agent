@@ -327,6 +327,9 @@ esac
                 Some("codex_app_server"),
                 "{observed:?}"
             );
+            if samples.is_empty() {
+                println!("installed_probe={}", serde_json::json!(observed));
+            }
             samples.push(start.elapsed().as_micros());
         }
         samples.sort();

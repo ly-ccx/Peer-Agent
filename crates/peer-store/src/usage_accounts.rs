@@ -178,6 +178,12 @@ impl UsageAccounts {
         if !current {
             return Err("account_changed".into());
         }
+        let valid_until = chrono::DateTime::parse_from_rfc3339(reset)
+            .ok()
+            .map(|d| d.timestamp());
+        if used > 100 || valid_until.is_none_or(|end| end <= at) {
+            return Ok(None);
+        }
         let prev: Option<(i64, u8)> = tx.query_row(
             "SELECT observed,CAST(used AS INTEGER) FROM samples WHERE instance='local:peer'
              AND channel=?1 AND scope=?2 AND revision=?3 AND window=?4 AND unit='percent' AND reset=?5",
@@ -196,11 +202,14 @@ impl UsageAccounts {
             return Ok(None);
         };
         let elapsed = at.saturating_sub(previous_at);
-        if elapsed > 1200 || used <= previous_used || used > 100 {
+        if elapsed > 1200 || used <= previous_used {
             return Ok(None);
         }
         let projected =
             at.saturating_add(elapsed * i64::from(100 - used) / i64::from(used - previous_used));
+        if valid_until.is_none_or(|end| projected >= end) {
+            return Ok(None);
+        }
         Ok(Some(serde_json::json!({
             "kind": "prediction", "sampleStart": previous_at, "sampleEnd": at, "estimatedLimitAt": projected
         })))
@@ -218,12 +227,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            db.subscription_sample("c", &a, "5h", "reset-a", 1, 5)
+            db.subscription_sample("c", &a, "5h", "1970-01-01T00:15:00Z", 1, 5)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            db.subscription_sample("c", &a, "5h", "reset-a", 11, 15)
+            db.subscription_sample("c", &a, "5h", "1970-01-01T00:15:00Z", 11, 15)
                 .unwrap()
                 .is_some()
         );
@@ -245,11 +254,11 @@ mod tests {
         assert!(db.interruptions("c", &a).unwrap().is_empty());
         assert!(db.interruptions("c", &b).unwrap().is_empty());
         assert!(
-            db.subscription_sample("c", &a, "5h", "reset-a", 21, 30)
+            db.subscription_sample("c", &a, "5h", "1970-01-01T00:15:00Z", 21, 30)
                 .is_err()
         );
         assert!(
-            db.subscription_sample("c", &b, "5h", "reset-a", 21, 30)
+            db.subscription_sample("c", &b, "5h", "1970-01-01T00:15:00Z", 21, 30)
                 .unwrap()
                 .is_none()
         );
@@ -260,7 +269,7 @@ mod tests {
         assert_eq!(b.account_scope, b2.account_scope);
         assert_ne!(b.account_usage_revision, b2.account_usage_revision);
         assert!(
-            db.subscription_sample("c", &b, "5h", "reset-a", 31, 50)
+            db.subscription_sample("c", &b, "5h", "1970-01-01T00:15:00Z", 31, 50)
                 .is_err()
         );
     }

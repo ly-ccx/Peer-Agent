@@ -10,14 +10,22 @@ pub struct HarnessTranscript {
     conversation: String,
     bot: String,
     matter: Option<String>,
+    role: super::HarnessRole,
 }
 impl HarnessTranscript {
-    pub fn new(home: &Path, conversation: &str, bot: &str, matter: Option<&str>) -> Self {
+    pub fn new(
+        home: &Path,
+        conversation: &str,
+        bot: &str,
+        matter: Option<&str>,
+        role: super::HarnessRole,
+    ) -> Self {
         Self {
             store: ConversationStore::new(home),
             conversation: conversation.into(),
             bot: bot.into(),
             matter: matter.map(str::to_owned),
+            role,
         }
     }
     fn id(f: &RuntimeFrozenIdentity, phase: &str) -> Result<String, &'static str> {
@@ -93,7 +101,11 @@ impl HarnessTranscript {
         event: Option<&str>,
         usage: &peer_protocol::RuntimeTurnUsage,
     ) -> Result<(), &'static str> {
-        let mut attrs = json!({"id":Self::id(f,"usage")?,"streamId":f.turn_id,"role":"project_agent","workspaceId":self.bot,
+        let role = match self.role {
+            super::HarnessRole::Direct => "project_agent",
+            super::HarnessRole::Worker => "work_session",
+        };
+        let mut attrs = json!({"id":Self::id(f,"usage")?,"streamId":f.turn_id,"role":role,"workspaceId":self.bot,
             "model":f.model,"modelProviderId":f.runtime_instance_id,"providerName":f.runtime_instance_id});
         f.attribute(&mut attrs, &self.bot, self.matter.as_deref());
         if let Some(event) = event {
