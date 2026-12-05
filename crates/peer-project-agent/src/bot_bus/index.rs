@@ -96,25 +96,35 @@ impl BotRuntime {
                 }))
     }
 }
+type FileRevision = Option<(u64, std::time::SystemTime)>;
+
+fn file_revision(path: &Path) -> FileRevision {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
 #[derive(Default)]
 pub struct ActiveRuntimeIndex {
     pub(super) bots: HashMap<String, BotRuntime>,
-    revision: [Option<(u64, std::time::SystemTime)>; 2],
+    revision: [FileRevision; 2],
+    profiles: Vec<(PathBuf, FileRevision)>,
 }
 impl ActiveRuntimeIndex {
-    fn revision(home: &Path) -> [Option<(u64, std::time::SystemTime)>; 2] {
+    fn revision(home: &Path) -> [FileRevision; 2] {
         let registry = ProjectRegistry::new(home);
         [
             registry.file_path(),
             &home.join(crate::global_preferences::SETTINGS),
         ]
-        .map(|path| {
-            let metadata = std::fs::metadata(path).ok()?;
-            Some((metadata.len(), metadata.modified().ok()?))
-        })
+        .map(|path| file_revision(path))
     }
     pub(super) fn changed(&self, home: &Path) -> bool {
         self.revision != Self::revision(home)
+    }
+    pub(super) fn profiles_changed(&self) -> bool {
+        self.profiles
+            .iter()
+            .any(|(path, revision)| *revision != file_revision(path))
     }
     pub fn refresh(&mut self, home: &Path) -> Result<()> {
         let revision = Self::revision(home);
@@ -128,8 +138,12 @@ impl ActiveRuntimeIndex {
             .flat_map(|g| g.member_bot_ids.iter().map(move |id| (id.as_str(), g)))
             .collect();
         let mut bots = HashMap::new();
+        let mut profile_revisions = Vec::new();
         for project in registry.list()? {
             let id = project.workspace_id;
+            let path = profiles.profile_file(&id);
+            let stamp = file_revision(&path);
+            profile_revisions.push((path, stamp));
             let Some(p) = profiles.read_strict(&id)?.filter(|p| p.is_active()) else {
                 continue;
             };
@@ -163,6 +177,7 @@ impl ActiveRuntimeIndex {
         }
         self.bots = bots;
         self.revision = revision;
+        self.profiles = profile_revisions;
         Ok(())
     }
     pub(super) fn bind_workers(&mut self, workers: Vec<WorkerRegistration>) {

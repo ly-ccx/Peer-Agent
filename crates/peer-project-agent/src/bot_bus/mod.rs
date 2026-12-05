@@ -41,6 +41,8 @@ pub struct BotBus {
     pub leases: ActiveLeaseTable,
     lease_version: Mutex<Option<(u64, i64)>>,
     pub wake: Arc<Notify>,
+    #[cfg(test)]
+    last_commit: Arc<Mutex<Option<store::CommitTiming>>>,
     targets: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     changes: broadcast::Sender<store::AuditEvent>,
     instance: tempfile::NamedTempFile,
@@ -56,7 +58,15 @@ impl BotBus {
         let signal = wake.clone();
         let due = targets.clone();
         let events = changes.clone();
-        store.on_commit(move |batch| {
+        #[cfg(test)]
+        let last_commit = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let observed_commit = last_commit.clone();
+        store.on_commit(move |batch, _timing| {
+            #[cfg(test)]
+            {
+                *observed_commit.lock().unwrap() = Some(_timing);
+            }
             if !batch.wakes.is_empty() {
                 let mut targets = due.lock().unwrap_or_else(|e| e.into_inner());
                 for (bot, at) in batch.wakes {
@@ -84,6 +94,8 @@ impl BotBus {
             leases: ActiveLeaseTable::default(),
             lease_version: Default::default(),
             wake,
+            #[cfg(test)]
+            last_commit,
             targets,
             changes,
             instance,
@@ -122,12 +134,15 @@ impl BotBus {
             .index
             .lock()
             .map_err(|_| reject("BUS_INDEX_UNAVAILABLE"))?;
-        if guard
+        let due = guard
             .1
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-            || guard.0.changed(&self.home)
-        {
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        let changed =
+            guard.1.is_none() || guard.0.changed(&self.home) || (due && guard.0.profiles_changed());
+        if changed {
             guard.0.refresh(&self.home)?;
+        }
+        if due || changed {
             guard.1 = Some(Instant::now());
         }
         Ok(guard)

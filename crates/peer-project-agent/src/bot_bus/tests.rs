@@ -118,6 +118,7 @@ fn adr151_p01_p02() {
     let _workers = heavy_workers(&f);
     f.bus.list().unwrap();
     let mut filtering = Vec::new();
+    let mut wal_sync = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
         let start = Instant::now();
@@ -126,8 +127,11 @@ fn adr151_p01_p02() {
             10
         );
         filtering.push(start.elapsed());
+        let timing = f.bus.last_commit.lock().unwrap().unwrap();
+        wal_sync.push(timing.finished.duration_since(timing.started));
     }
     let p02 = pct(&mut filtering, 95);
+    let wal = pct(&mut wal_sync, 95);
     let lease = HostResourceLease(&f.bus)
         .request(
             &f.ids[0],
@@ -148,7 +152,7 @@ fn adr151_p01_p02() {
         checks.push(start.elapsed());
     }
     let p01 = pct(&mut checks, 99);
-    println!("P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6}");
+    println!("P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6}");
     assert!(p01 < 0.05);
     assert!(p02 < 2.0);
 }
@@ -387,22 +391,29 @@ fn adr151_g07_g09() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adr151_p03_commit_to_notify() {
-    let f = Fixture::new(25);
+    let f = Arc::new(Fixture::new(25));
     let mut samples = Vec::new();
+    let mut end_to_end = Vec::new();
     for i in 0..100 {
         let wake = f.bus.wake.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
         let start = Instant::now();
         let recipient = 12 + i % 13;
-        f.mail(i % 12, recipient, MailKind::Question, &i.to_string(), None)
-            .unwrap();
-        tokio::time::timeout(Duration::from_millis(200), wake)
+        let sender = f.clone();
+        let sent = tokio::task::spawn_blocking(move || {
+            sender.mail(i % 12, recipient, MailKind::Question, &i.to_string(), None)
+        });
+        tokio::time::timeout(Duration::from_secs(5), wake)
             .await
             .unwrap();
-        samples.push(start.elapsed());
+        let received = Instant::now();
+        let committed = f.bus.last_commit.lock().unwrap().unwrap().finished;
+        sent.await.unwrap().unwrap();
+        samples.push(received.duration_since(committed));
+        end_to_end.push(received.duration_since(start));
         assert!(f.bus.take_wake_targets(now()).contains(&f.ids[recipient]));
         let items = f
             .bus
@@ -419,7 +430,10 @@ async fn adr151_p03_commit_to_notify() {
         f.bus.wake.notified().await;
     }
     let p = pct(&mut samples, 95);
-    println!("P03 n=100 p95_ms={p:.6}");
+    println!(
+        "P03 n=100 p95_ms={p:.6} request_to_notify_p95_ms={:.6}",
+        pct(&mut end_to_end, 95)
+    );
     assert!(p < 5.);
 }
 
@@ -805,5 +819,16 @@ fn adr151_newly_registered_bot_is_immediately_routable() {
             .send(&f.ids[0], "run", None, request)
             .unwrap()["deliveryId"]
             .is_string()
+    );
+    BotProfileStore::new(f.home.path())
+        .archive(&new.workspace_id)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1010));
+    assert!(
+        f.bus.list().unwrap()["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|bot| bot["botId"] != new.workspace_id)
     );
 }

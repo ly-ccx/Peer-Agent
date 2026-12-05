@@ -9,7 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub type Result<T> = std::result::Result<T, BusError>;
@@ -59,12 +59,19 @@ pub struct CommittedBusChanges {
     pub events: Vec<AuditEvent>,
     pub wakes: Vec<(String, i64)>,
 }
+/// Monotonic times bounding the actual SQLite COMMIT, before releasing admission.
+#[derive(Clone, Copy)]
+pub struct CommitTiming {
+    pub started: Instant,
+    pub finished: Instant,
+}
+
 pub struct BotBusStore {
     root: BoundDirectory,
     identity: crate::sqlite_file::SqliteFile,
     writer: Arc<Mutex<()>>,
     connection: Mutex<Connection>,
-    listener: Option<Box<dyn Fn(CommittedBusChanges) + Send + Sync>>,
+    listener: Option<Box<dyn Fn(CommittedBusChanges, CommitTiming) + Send + Sync>>,
 }
 pub struct BusTransaction<'a> {
     sql: &'a Transaction<'a>,
@@ -164,7 +171,10 @@ impl BotBusStore {
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
     }
-    pub fn on_commit(&mut self, listener: impl Fn(CommittedBusChanges) + Send + Sync + 'static) {
+    pub fn on_commit(
+        &mut self,
+        listener: impl Fn(CommittedBusChanges, CommitTiming) + Send + Sync + 'static,
+    ) {
         self.listener = Some(Box::new(listener));
     }
     pub fn transaction<T>(&self, f: impl FnOnce(&BusTransaction<'_>) -> Result<T>) -> Result<T> {
@@ -189,11 +199,16 @@ impl BotBusStore {
         self.identity
             .check_current()
             .map_err(|_| "BUS_STORAGE_CHANGED")?;
+        let started = Instant::now();
         tx.commit()?;
+        let timing = CommitTiming {
+            started,
+            finished: Instant::now(),
+        };
         drop(db);
         drop(guard);
         if let Some(listener) = &self.listener {
-            listener(changes);
+            listener(changes, timing);
         }
         Ok(value)
     }
