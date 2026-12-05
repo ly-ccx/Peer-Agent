@@ -25,10 +25,14 @@ git('init', '--quiet'); git('add', '.'); git('-c', 'user.name=Collaboration Fixt
 const toolCallId = 'collaboration-fixture';
 const evidenceRef = `tool-result://${toolCallId}`, artifactRef = pathToFileURL(file).href;
 const sessionId = 'collaboration-session';
+const model = { providerId: 'test', modelId: 'test', modelProviderId: 'test', family: 'test' };
 const plan = createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') }).createPlan({
   planId: 'collaboration-plan', conversationId: bot.conversationId, title: '协作验收', goal: '确认原始正文',
-  delegationOrigin: { workspaceId: bot.workspaceId, sessionId, parentConversationId: bot.conversationId },
+  delegationOrigin: { workspaceId: bot.workspaceId, sessionId, parentConversationId: bot.conversationId,
+    anchorMessageId: 'collaboration-anchor', inputId: 'collaboration-input',
+    modelSelection: { worker: model, explorer: model, verifier: model, source: { worker: 'global' }, resolvedAt: new Date().toISOString() } },
 });
+assert.equal(plan.delegationOrigin.workspaceId, bot.workspaceId);
 writeBotShellHistory(home, bot.conversationId, [fixtureFileRead({ toolCallId, file,
   label: '协作验收文档', body: 'Synthetic canonical evidence body' })]);
 const conversation = path.join(home, 'conversations', bot.conversationId + '.jsonl'), originalHistory = readFileSync(conversation);
