@@ -1,0 +1,342 @@
+{
+  "baselight": {
+    "theme": "light",
+    "width": 1440,
+    "height": 900,
+    "dpr": 2,
+    "reduce": true,
+    "shell": [
+      [
+        ".bot-column",
+        {
+          "x": 0,
+          "y": 0,
+          "width": 292,
+          "height": 900
+        }
+      ],
+      [
+        ".bot-main",
+        {
+          "x": 302,
+          "y": 10,
+          "width": 1128,
+          "height": 880
+        }
+      ],
+      [
+        ".bot-main-head",
+        {
+          "x": 303,
+          "y": 11,
+          "width": 1126,
+          "height": 52
+        }
+      ],
+      [
+        ".bot-main-stage-convo",
+        {
+          "x": 303,
+          "y": 63,
+          "width": 1126,
+          "height": 826
+        }
+      ],
+      [
+        ".bot-main-title",
+        {
+          "x": 370,
+          "y": 26,
+          "width": 56,
+          "height": 21
+        }
+      ],
+      [
+        ".bot-settings-button",
+        {
+          "x": 10,
+          "y": 851,
+          "width": 51,
+          "height": 30
+        }
+      ],
+      [
+        ".bot-composer",
+        {
+          "x": 467,
+          "y": 770,
+          "width": 798,
+          "height": 102
+        }
+      ]
+    ],
+    "cat": {
+      "x": 19,
+      "y": 276.875,
+      "width": 34,
+      "height": 34
+    }
+  },
+  "headlight": {
+    "theme": "light",
+    "width": 1440,
+    "height": 900,
+    "dpr": 2,
+    "reduce": true,
+    "shell": [
+      [
+        ".bot-column",
+        {
+          "x": 0,
+          "y": 0,
+          "width": 292,
+          "height": 900
+        }
+      ],
+      [
+        ".bot-main",
+        {
+          "x": 302,
+          "y": 10,
+          "width": 1128,
+          "height": 880
+        }
+      ],
+      [
+        ".bot-main-head",
+        {
+          "x": 303,
+          "y": 11,
+          "width": 1126,
+          "height": 52
+        }
+      ],
+      [
+        ".bot-main-stage-convo",
+        {
+          "x": 303,
+          "y": 63,
+          "width": 1126,
+          "height": 826
+        }
+      ],
+      [
+        ".bot-main-title",
+        {
+          "x": 370,
+          "y": 26,
+          "width": 56,
+          "height": 21
+        }
+      ],
+      [
+        ".bot-settings-button",
+        {
+          "x": 10,
+          "y": 851,
+          "width": 51,
+          "height": 30
+        }
+      ],
+      [
+        ".bot-composer",
+        {
+          "x": 467,
+          "y": 770,
+          "width": 798,
+          "height": 102
+        }
+      ]
+    ],
+    "cat": {
+      "x": 19,
+      "y": 276.875,
+      "width": 34,
+      "height": 34
+    },
+    "badge": {
+      "x": 39,
+      "y": 244.625,
+      "width": 14,
+      "height": 14
+    },
+    "card": {
+      "padding": "12px 14px",
+      "border": "1px",
+      "background": "rgb(255, 255, 255)"
+    },
+    "usageColumns": 2,
+    "stale": "Core 暂不可达 · 显示上次权威快照 · 2026/12/5 16:00:00 · 陈旧",
+    "keyboard": "Enter opens, aria-selected identifies saved choice, Escape restores trigger focus"
+  },
+  "basedark": {
+    "theme": "dark",
+    "width": 1440,
+    "height": 900,
+    "dpr": 2,
+    "reduce": true,
+    "shell": [
+      [
+        ".bot-column",
+        {
+          "x": 0,
+          "y": 0,
+          "width": 292,
+          "height": 900
+        }
+      ],
+      [
+        ".bot-main",
+        {
+          "x": 302,
+          "y": 10,
+          "width": 1128,
+          "height": 880
+        }
+      ],
+      [
+        ".bot-main-head",
+        {
+          "x": 303,
+          "y": 11,
+          "width": 1126,
+          "height": 52
+        }
+      ],
+      [
+        ".bot-main-stage-convo",
+        {
+          "x": 303,
+          "y": 63,
+          "width": 1126,
+          "height": 826
+        }
+      ],
+      [
+        ".bot-main-title",
+        {
+          "x": 370,
+          "y": 26,
+          "width": 56,
+          "height": 21
+        }
+      ],
+      [
+        ".bot-settings-button",
+        {
+          "x": 10,
+          "y": 851,
+          "width": 51,
+          "height": 30
+        }
+      ],
+      [
+        ".bot-composer",
+        {
+          "x": 467,
+          "y": 770,
+          "width": 798,
+          "height": 102
+        }
+      ]
+    ],
+    "cat": {
+      "x": 19,
+      "y": 276.875,
+      "width": 34,
+      "height": 34
+    }
+  },
+  "headdark": {
+    "theme": "dark",
+    "width": 1440,
+    "height": 900,
+    "dpr": 2,
+    "reduce": true,
+    "shell": [
+      [
+        ".bot-column",
+        {
+          "x": 0,
+          "y": 0,
+          "width": 292,
+          "height": 900
+        }
+      ],
+      [
+        ".bot-main",
+        {
+          "x": 302,
+          "y": 10,
+          "width": 1128,
+          "height": 880
+        }
+      ],
+      [
+        ".bot-main-head",
+        {
+          "x": 303,
+          "y": 11,
+          "width": 1126,
+          "height": 52
+        }
+      ],
+      [
+        ".bot-main-stage-convo",
+        {
+          "x": 303,
+          "y": 63,
+          "width": 1126,
+          "height": 826
+        }
+      ],
+      [
+        ".bot-main-title",
+        {
+          "x": 370,
+          "y": 26,
+          "width": 56,
+          "height": 21
+        }
+      ],
+      [
+        ".bot-settings-button",
+        {
+          "x": 10,
+          "y": 851,
+          "width": 51,
+          "height": 30
+        }
+      ],
+      [
+        ".bot-composer",
+        {
+          "x": 467,
+          "y": 770,
+          "width": 798,
+          "height": 102
+        }
+      ]
+    ],
+    "cat": {
+      "x": 19,
+      "y": 276.875,
+      "width": 34,
+      "height": 34
+    },
+    "badge": {
+      "x": 39,
+      "y": 244.625,
+      "width": 14,
+      "height": 14
+    },
+    "card": {
+      "padding": "12px 14px",
+      "border": "1px",
+      "background": "rgb(33, 33, 37)"
+    },
+    "usageColumns": 2,
+    "stale": "Core 暂不可达 · 显示上次权威快照 · 2026/12/5 16:00:00 · 陈旧",
+    "keyboard": "Enter opens, aria-selected identifies saved choice, Escape restores trigger focus"
+  }
+}

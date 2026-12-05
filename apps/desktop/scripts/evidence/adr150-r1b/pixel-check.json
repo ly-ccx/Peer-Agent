@@ -1,0 +1,120 @@
+{
+  "baseline": "81e445cc917c364ae6fa49432277790350009140",
+  "regions": {
+    "light-peer-cat": {
+      "pixelsCompared": 4624,
+      "differentPixels": 0,
+      "boundingBox": null
+    },
+    "light-shell-header": {
+      "pixelsCompared": 299520,
+      "differentPixels": 0,
+      "boundingBox": null
+    },
+    "light-shell": {
+      "pixelsCompared": 5184000,
+      "differentPixels": 692,
+      "boundingBox": [
+        78,
+        489,
+        106,
+        517
+      ],
+      "externalBadgeRegion": [
+        76,
+        487,
+        108,
+        520
+      ],
+      "outsideBadgeDifferentPixels": 0,
+      "outsideBadgeBounds": null
+    },
+    "dark-peer-cat": {
+      "pixelsCompared": 4624,
+      "differentPixels": 0,
+      "boundingBox": null
+    },
+    "dark-shell-header": {
+      "pixelsCompared": 299520,
+      "differentPixels": 0,
+      "boundingBox": null
+    },
+    "dark-shell": {
+      "pixelsCompared": 5184000,
+      "differentPixels": 692,
+      "boundingBox": [
+        78,
+        489,
+        106,
+        517
+      ],
+      "externalBadgeRegion": [
+        76,
+        487,
+        108,
+        520
+      ],
+      "outsideBadgeDifferentPixels": 0,
+      "outsideBadgeBounds": null
+    }
+  },
+  "screenshots": {
+    "01-shell-avatars-dark.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "87742495367581fe2e456bd00bbc4c8fa84695768bbe24fde3630d1b2a15db43"
+    },
+    "01-shell-avatars-light.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "641ce733c266b008214c4db0aded14a29b4a6ead04a4880f4794a94180b9f511"
+    },
+    "02-settings-engines-dark.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "43939757e60b4a9747dc0fb5c5c8dd183397fbb2de6f3ac4b55d6a4cfbf679cc"
+    },
+    "02-settings-engines-light.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "7d354f8a8496a1e3e86fe67f8f7bddac4bd66ec540a095037b6abc6cf84e3b60"
+    },
+    "03-bot-drawer-runtime-dark.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "05c69ef1ff866c038c803648a7454bcba6ac0dab85613be99afa6b0c03eb8c5c"
+    },
+    "03-bot-drawer-runtime-light.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "7dd2798a445c7820ada9d17b20d12c095ab637a345ed409fef6cecef53577b06"
+    },
+    "04-usage-4layer-dark.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "0501c11177bd62256d5f77d6a13baa357f5a28e4fdd144a8ca78edef82bc4a31"
+    },
+    "04-usage-4layer-light.png": {
+      "size": [
+        2880,
+        1800
+      ],
+      "sha256": "5968dcf80ab21f03815057d1d0c208448bb3f8e262f4b38bde9111d79e5b66f8"
+    }
+  },
+  "candidate": "07808a15026926fd8b26825c9ea1496ab67ab8fe"
+}

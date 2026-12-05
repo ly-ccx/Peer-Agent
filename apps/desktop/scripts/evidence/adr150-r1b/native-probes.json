@@ -1,0 +1,45 @@
+{
+  "observations": [
+    {
+      "kind": "peer",
+      "version": "0.1.0-rc.51",
+      "protocol": "peer",
+      "diagnostic": null,
+      "admissionBlockers": []
+    },
+    {
+      "kind": "codex",
+      "version": "0.174.0",
+      "protocol": "codex_app_server",
+      "diagnostic": null,
+      "admissionBlockers": [
+        {
+          "code": "runtime_hard_round_limit_unverified",
+          "missingCapability": "pre_dispatch_round_limit",
+          "reason": "Codex 0.174.0 exposes token budgets but no enforced model-round ceiling."
+        },
+        {
+          "code": "runtime_tree_containment_unverified",
+          "missingCapability": "process_tree_containment",
+          "reason": "Codex shell tools can create a separate Unix session outside the managed process group."
+        }
+      ]
+    },
+    {
+      "kind": "claude_code",
+      "version": null,
+      "protocol": null,
+      "diagnostic": "runtime_not_installed",
+      "admissionBlockers": []
+    }
+  ],
+  "usage": {
+    "observedAt": "2026-12-05T09:06:33.518235Z",
+    "l2": [],
+    "l3": {
+      "status": "unavailable",
+      "freshness": "unavailable",
+      "missingReason": "refresh_not_requested"
+    }
+  }
+}
