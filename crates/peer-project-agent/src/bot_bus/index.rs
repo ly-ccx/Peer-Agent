@@ -116,7 +116,7 @@ impl ActiveRuntimeIndex {
             registry.file_path(),
             &home.join(crate::global_preferences::SETTINGS),
         ]
-        .map(|path| file_revision(path))
+        .map(file_revision)
     }
     pub(super) fn changed(&self, home: &Path) -> bool {
         self.revision != Self::revision(home)

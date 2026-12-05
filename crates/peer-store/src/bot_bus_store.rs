@@ -226,7 +226,11 @@ impl BotBusStore {
             .connection
             .lock()
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
-        db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(PASSIVE);")?;
+        // Release scan pages after the six-hour retention pass so an idle host
+        // does not keep memory populated solely by maintenance.
+        db.execute_batch(
+            "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;",
+        )?;
         Ok(())
     }
 }
