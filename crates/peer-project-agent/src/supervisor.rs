@@ -530,7 +530,7 @@ pub struct SpawnSessionRequest {
 /// Default per-episode turn budget for delegated worker sessions.
 /// Sized to comfortably cover real multi-file inspection, editing, build/typecheck,
 /// and final reporting without tripping premature `agent_loop_exhausted` failures.
-pub const DEFAULT_WORKER_MAX_TURNS: usize = 64;
+pub const DEFAULT_WORKER_MAX_TURNS: Option<usize> = None;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2956,7 +2956,7 @@ impl SessionSupervisor {
         session_id: &str,
         worker_model: &NativeModel,
         permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
         holds_lease: bool,
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -2966,7 +2966,7 @@ impl SessionSupervisor {
             worker_model,
             None,
             permission,
-            max_turns,
+            max_turns.into(),
             cancel,
             holds_lease,
         ))
@@ -2981,7 +2981,7 @@ impl SessionSupervisor {
         worker_model: &NativeModel,
         verifier_model: Option<&NativeModel>,
         permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
         holds_lease: bool,
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -2992,7 +2992,7 @@ impl SessionSupervisor {
             verifier_model,
             permission,
             None,
-            max_turns,
+            max_turns.into(),
             cancel,
             || holds_lease,
         ))
@@ -3008,7 +3008,7 @@ impl SessionSupervisor {
         verifier_model: Option<&NativeModel>,
         permission: &mut impl PermissionInput,
         mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
-        max_turns: usize,
+        max_turns: Option<usize>,
         cancel: &CancellationToken,
         owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -3019,6 +3019,13 @@ impl SessionSupervisor {
         let plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        // A stored limit may be user-authorized or from a legacy caller. Keep
+        // it unless the caller explicitly supplies a replacement.
+        let max_turns = max_turns.or_else(|| {
+            plan["delegationOrigin"]["workerTurnLimit"]
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+        });
         let plan_id = plan["planId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
@@ -3202,16 +3209,19 @@ impl SessionSupervisor {
                     prompt.push_str(&format!("- [{kind}] {desc}\n"));
                 }
             }
-            let remaining_turns = max_turns.max(1).saturating_sub(
-                plan["delegationOrigin"]["workerTurnsUsed"]
-                    .as_u64()
-                    .unwrap_or(0) as usize,
-            );
-            if remaining_turns == 0 {
-                return Err(ProjectError::code("worker_budget_exhausted"));
+            let effective_max_turns = max_turns.map(|limit| {
+                limit.saturating_sub(
+                    plan["delegationOrigin"]["workerTurnsUsed"]
+                        .as_u64()
+                        .unwrap_or(0) as usize,
+                )
+            });
+            if let Some(remaining) = effective_max_turns {
+                if remaining == 0 {
+                    return Err(ProjectError::code("worker_budget_exhausted"));
+                }
+                prompt.push_str(&format!("\nTurn budget: {remaining} turns.\n"));
             }
-            let effective_max_turns = remaining_turns;
-            prompt.push_str(&format!("\nTurn budget: {effective_max_turns} turns.\n"));
             let anchor_ids: Vec<String> = plan["delegationOrigin"]["anchorMessageIds"]
                 .as_array()
                 .map(|arr| {
@@ -3437,7 +3447,7 @@ impl SessionSupervisor {
                 follow_up_prompt: follow_up
                     .map(crate::direct_handoff::task_text)
                     .map(str::to_owned),
-                turn_budget: Some(effective_max_turns),
+                turn_budget: effective_max_turns,
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
@@ -3629,7 +3639,7 @@ impl SessionSupervisor {
                                 .unwrap_or("default"),
                         persist_model_selection: false,
                         allowlist: Some(&session_profile.allowlist),
-                        max_turns: Some(effective_max_turns),
+                        max_turns: effective_max_turns,
                     },
                     worker_model,
                     permission,
@@ -3703,7 +3713,7 @@ impl SessionSupervisor {
             if conv_out.error == Some("agent_loop_exhausted")
                 && !conv_out.exhausted_after_input_rejection
                 && !cancel.is_cancelled()
-                && effective_max_turns >= 2
+                && effective_max_turns.is_some_and(|limit| limit >= 2)
             {
                 let wrap_prompt = "You have reached the tool-turn limit for this delegated task. Tools are now disabled. Write your concise, factual final report directly in plain text summarizing only verified edits, file checks, and command results observed in this session (clearly note anything still unverified). Do not emit tool-call markup.";
                 if let Ok(wrap_out) = Box::pin(runtime.execute_delegated(
@@ -3839,7 +3849,7 @@ impl SessionSupervisor {
                 .unwrap_or(0)
                 .saturating_add(outcome.tool_calls as u64);
             updated["delegationOrigin"]["workerTurnsUsed"] = json!(turns_used);
-            updated["delegationOrigin"]["workerTurnLimit"] = json!(max_turns.max(1));
+            updated["delegationOrigin"]["workerTurnLimit"] = json!(max_turns);
             if let Some(conversation) = worker_conv_id.as_deref() {
                 self.bind_browser_review(&mut updated, conversation)?;
             }

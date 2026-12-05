@@ -15,6 +15,8 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "comment_matter",
         "create_matter",
         "create_page",
+        "create_routine",
+        "delete_routine",
         "dispatch_matter_run",
         "edit_file",
         "get_session",
@@ -24,6 +26,7 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "list_local_bots",
         "list_matters",
         "list_pages",
+        "list_routines",
         "list_sessions",
         "memory_search",
         "memory_propose",
@@ -36,13 +39,16 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "release_host_lease",
         "reply_to_bot",
         "request_host_lease",
+        "run_routine_now",
         "search_conversation",
         "search_files",
         "send_bot_mail",
         "shell_stop",
         "spawn_session",
+        "toggle_routine",
         "update_matter",
         "update_page",
+        "update_routine",
         "wait_for_sessions",
         "web_fetch",
         "web_search",
@@ -226,6 +232,9 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
 async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    for file in ["criteria.txt", "reference.txt", "rollout.txt"] {
+        fs::write(workspace.path().join(file), format!("Review {file}")).unwrap();
+    }
     let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Direct"))
@@ -250,9 +259,9 @@ async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
             )
         }),
         Box::new(|_| sse_tool_call("read-one", "read_file", &json!({"path":"marker.txt"}))),
-        Box::new(|_| sse_tool_call("read-two", "read_file", &json!({"path":"marker.txt"}))),
-        Box::new(|_| sse_tool_call("read-three", "read_file", &json!({"path":"marker.txt"}))),
-        Box::new(|_| sse_tool_call("read-four", "read_file", &json!({"path":"marker.txt"}))),
+        Box::new(|_| sse_tool_call("read-two", "read_file", &json!({"path":"criteria.txt"}))),
+        Box::new(|_| sse_tool_call("read-three", "read_file", &json!({"path":"reference.txt"}))),
+        Box::new(|_| sse_tool_call("read-four", "read_file", &json!({"path":"rollout.txt"}))),
         Box::new(|_| sse_text("The marker was written and verified.")),
     ]);
     let outcome = host

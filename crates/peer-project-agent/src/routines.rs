@@ -19,11 +19,30 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, ProjectError>;
+
+pub type RoutineClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+pub type RoutineChanged = Arc<dyn Fn(String, u64) + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct RoutineToolHooks {
+    pub(crate) clock: RoutineClock,
+    pub(crate) changed: Option<RoutineChanged>,
+}
+
+impl Default for RoutineToolHooks {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(Utc::now),
+            changed: None,
+        }
+    }
+}
 
 pub struct RoutineService {
     home: PathBuf,
@@ -51,12 +70,32 @@ impl RoutineService {
     }
 
     pub fn list(&self, filters: &Value, page: &IndexPage) -> Result<Value> {
+        self.list_scoped(filters, page, None)
+    }
+
+    pub(crate) fn list_scoped(
+        &self,
+        filters: &Value,
+        page: &IndexPage,
+        actor: Option<&RoutineActor>,
+    ) -> Result<Value> {
         let (entries, globally_paused) = self.store.transaction(|tx| -> Result<_> {
             let complete = cutover_complete(tx)?;
             let entries = tx
                 .list()?
                 .into_iter()
                 .filter(|entry| complete || !entry.legacy_needs_cutover)
+                .filter(|entry| {
+                    actor.is_none_or(|actor| {
+                        actor
+                            .authorize(
+                                &self.home,
+                                entry.routine.definition.target_kind,
+                                &entry.routine.definition.target_id,
+                            )
+                            .is_ok()
+                    })
+                })
                 .map(|entry| {
                     let latest = tx.latest_run(&entry.routine.id)?;
                     let active = tx.active_run(&entry.routine.id)?;
@@ -76,18 +115,29 @@ impl RoutineService {
                 {
                     return None;
                 }
+                if actor.is_some()
+                    && let Some(prompt) = wire["prompt"].as_str()
+                {
+                    wire["prompt"] = json!(prompt.chars().take(512).collect::<String>());
+                }
                 wire["sourceKind"] = json!(if entry.legacy.is_some() {
                     "legacy_automation"
                 } else {
                     "routine"
                 });
-                if let Some(legacy) = entry.legacy {
+                if let Some(legacy) = entry.legacy.filter(|_| actor.is_none()) {
                     wire["legacyDefinition"] = legacy;
                 }
-                if let Some(run) = active_run {
+                if let Some(mut run) = active_run {
+                    if actor.is_some() {
+                        run.snapshot = None;
+                    }
                     wire["activeRun"] = json!(run);
                 }
-                if let Some(run) = latest_run {
+                if let Some(mut run) = latest_run {
+                    if actor.is_some() {
+                        run.snapshot = None;
+                    }
                     wire["latestRun"] = json!(run);
                 }
                 if let Some(diagnostic) = entry.diagnostic {
@@ -96,13 +146,14 @@ impl RoutineService {
                 Some(wire)
             })
             .collect();
-        if filters["targetKind"].is_null()
+        if actor.is_none()
+            && filters["targetKind"].is_null()
             && filters["targetId"].is_null()
             && filters["enabled"] != true
         {
             items.extend(crate::routine_migration::pending_legacy(&self.home)?);
         }
-        if filters["targetKind"].is_null() || filters["targetKind"] == "bot" {
+        if actor.is_none() && (filters["targetKind"].is_null() || filters["targetKind"] == "bot") {
             items.extend(self.watch_projections(filters)?);
         }
         let mut reply = json!(workspace_index::window(items, filters, page)?);
@@ -173,30 +224,48 @@ impl RoutineService {
         definition: RoutineDefinition,
         now: DateTime<Utc>,
     ) -> Result<Value> {
+        self.create_scoped(operation_id, definition, now, None)
+    }
+
+    pub(crate) fn create_scoped(
+        &self,
+        operation_id: &str,
+        definition: RoutineDefinition,
+        now: DateTime<Utc>,
+        actor: Option<&RoutineActor>,
+    ) -> Result<Value> {
         let operation = Operation::new("create", "", operation_id, &definition)?;
-        self.write(&operation, |tx| {
-            self.validate(&definition)?;
-            let schedule = RoutineSchedule::compile(&definition.trigger, now)?;
-            let entry = RoutineEntry {
-                routine: Routine {
-                    id: Uuid::new_v4().to_string(),
-                    next_run_at: schedule.next_after(now).map(timestamp),
-                    definition,
-                    last_run_status: None,
-                    last_run_summary: None,
-                    consecutive_failures: 0,
-                    revision: 1,
-                    archived: false,
-                },
-                created_at: timestamp(now),
-                backoff_until: None,
-                legacy: None,
-                legacy_needs_cutover: false,
-                diagnostic: None,
-            };
-            tx.put(&entry)?;
-            Ok(json!({"ok":true,"routine":entry.routine}))
-        })
+        self.write_guarded(
+            &operation,
+            |_| self.authorize(actor, &definition),
+            |tx| {
+                self.validate(&definition)?;
+                let schedule = RoutineSchedule::compile(&definition.trigger, now)?;
+                let next_run_at = schedule.next_after(now).map(timestamp);
+                if matches!(schedule, RoutineSchedule::Once(_)) && next_run_at.is_none() {
+                    return Err(ProjectError::code("ROUTINE_ONCE_IN_PAST"));
+                }
+                let entry = RoutineEntry {
+                    routine: Routine {
+                        id: Uuid::new_v4().to_string(),
+                        next_run_at,
+                        definition: definition.clone(),
+                        last_run_status: None,
+                        last_run_summary: None,
+                        consecutive_failures: 0,
+                        revision: 1,
+                        archived: false,
+                    },
+                    created_at: timestamp(now),
+                    backoff_until: None,
+                    legacy: None,
+                    legacy_needs_cutover: false,
+                    diagnostic: None,
+                };
+                tx.put(&entry)?;
+                Ok(json!({"ok":true,"routine":entry.routine}))
+            },
+        )
     }
 
     pub fn create_compatibility(&self, request: &Value, now: DateTime<Utc>) -> Result<Value> {
@@ -290,62 +359,87 @@ impl RoutineService {
     }
 
     pub fn mutate(&self, method: &str, request: &Value, now: DateTime<Utc>) -> Result<Value> {
+        self.mutate_scoped(method, request, now, None)
+    }
+
+    pub(crate) fn mutate_scoped(
+        &self,
+        method: &str,
+        request: &Value,
+        now: DateTime<Utc>,
+        actor: Option<&RoutineActor>,
+    ) -> Result<Value> {
         let id = string(request, "routineId")?;
         let operation = Operation::new(method, id, string(request, "operationId")?, request)?;
         let expected = revision(request)?;
-        self.write(&operation, |tx| {
-            let mut entry = entry(tx, id, expected)?;
-            check_cutover(tx, &entry)?;
-            match method {
-                "update" => {
-                    let mut shape = json!(entry.routine.definition);
-                    let patch = request["patch"].as_object().ok_or_else(invalid)?;
-                    if patch.is_empty() {
-                        return Err(invalid());
-                    }
-                    for (key, value) in patch {
-                        if shape.get(key).is_none() {
+        self.write_guarded(
+            &operation,
+            |tx| self.authorize_existing(tx, id, actor),
+            |tx| {
+                let mut entry = entry(tx, id, expected)?;
+                check_cutover(tx, &entry)?;
+                match method {
+                    "update" => {
+                        let mut shape = json!(entry.routine.definition);
+                        let patch = request["patch"].as_object().ok_or_else(invalid)?;
+                        if patch.is_empty() {
                             return Err(invalid());
                         }
-                        shape[key] = value.clone();
-                    }
-                    let definition = serde_json::from_value(shape).map_err(|_| invalid())?;
-                    self.validate(&definition)?;
-                    if entry.diagnostic.is_some() && definition.enabled {
-                        return Err(ProjectError::code("LEGACY_ROUTINE_REVIEW_REQUIRED"));
-                    }
-                    entry.routine.definition = definition;
-                    entry.routine.consecutive_failures = 0;
-                    entry.backoff_until = None;
-                }
-                "toggle" => {
-                    let enabled = request["enabled"].as_bool().ok_or_else(invalid)?;
-                    if enabled {
-                        if entry.diagnostic.is_some() {
+                        for (key, value) in patch {
+                            if shape.get(key).is_none() {
+                                return Err(invalid());
+                            }
+                            shape[key] = value.clone();
+                        }
+                        let definition = serde_json::from_value(shape).map_err(|_| invalid())?;
+                        self.authorize(actor, &definition)?;
+                        self.validate(&definition)?;
+                        if entry.diagnostic.is_some() && definition.enabled {
                             return Err(ProjectError::code("LEGACY_ROUTINE_REVIEW_REQUIRED"));
                         }
-                        self.validate(&entry.routine.definition)?;
+                        entry.routine.definition = definition;
+                        entry.routine.consecutive_failures = 0;
+                        entry.backoff_until = None;
                     }
-                    entry.routine.definition.enabled = enabled;
+                    "toggle" => {
+                        let enabled = request["enabled"].as_bool().ok_or_else(invalid)?;
+                        if enabled {
+                            if entry.diagnostic.is_some() {
+                                return Err(ProjectError::code("LEGACY_ROUTINE_REVIEW_REQUIRED"));
+                            }
+                            self.validate(&entry.routine.definition)?;
+                        }
+                        entry.routine.definition.enabled = enabled;
+                    }
+                    "delete" if request["confirmed"] == true => {
+                        entry.routine.archived = true;
+                        entry.routine.definition.enabled = false;
+                    }
+                    _ => return Err(invalid()),
                 }
-                "delete" if request["confirmed"] == true => {
-                    entry.routine.archived = true;
-                    entry.routine.definition.enabled = false;
+                entry.routine.revision = next_revision(entry.routine.revision)?;
+                let schedule = schedule(&entry)?;
+                let horizon = entry
+                    .backoff_until
+                    .as_deref()
+                    .map(instant)
+                    .transpose()?
+                    .map_or(now, |until| until.max(now));
+                entry.routine.next_run_at = schedule.next_after(horizon).map(timestamp);
+                if entry.routine.definition.enabled
+                    && matches!(schedule, RoutineSchedule::Once(_))
+                    && entry.routine.next_run_at.is_none()
+                {
+                    return Err(ProjectError::code("ROUTINE_ONCE_IN_PAST"));
                 }
-                _ => return Err(invalid()),
-            }
-            entry.routine.revision = next_revision(entry.routine.revision)?;
-            let schedule = schedule(&entry)?;
-            let horizon = entry
-                .backoff_until
-                .as_deref()
-                .map(instant)
-                .transpose()?
-                .map_or(now, |until| until.max(now));
-            entry.routine.next_run_at = schedule.next_after(horizon).map(timestamp);
-            tx.put(&entry)?;
-            Ok(json!({"ok":true,"routine":entry.routine}))
-        })
+                tx.put(&entry)?;
+                let mut receipt = json!({"ok":true,"routine":entry.routine});
+                if let Some(active) = tx.active_run(id)? {
+                    receipt["activeRun"] = json!(active);
+                }
+                Ok(receipt)
+            },
+        )
     }
 
     pub fn runs(&self, id: &str, page: &IndexPage) -> Result<Value> {
@@ -393,50 +487,66 @@ impl RoutineService {
     }
 
     pub fn run_now(&self, request: &Value, now: DateTime<Utc>) -> Result<Value> {
+        self.run_now_scoped(request, now, None)
+    }
+
+    pub(crate) fn run_now_scoped(
+        &self,
+        request: &Value,
+        now: DateTime<Utc>,
+        actor: Option<&RoutineActor>,
+    ) -> Result<Value> {
         let id = string(request, "routineId")?;
         let operation_id = string(request, "operationId")?;
         let operation = Operation::new("run_now", id, operation_id, request)?;
         let expected = revision(request)?;
-        self.write(&operation, |tx| {
-            let entry = entry(tx, id, expected)?;
-            check_cutover(tx, &entry)?;
-            if entry.diagnostic.is_some() {
-                return Err(ProjectError::code("LEGACY_ROUTINE_REVIEW_REQUIRED"));
-            }
-            if entry
-                .backoff_until
-                .as_deref()
-                .map(instant)
-                .transpose()?
-                .is_some_and(|until| until > now)
-            {
-                return Err(ProjectError::code("ROUTINE_BACKOFF"));
-            }
-            self.validate_execution(&entry)?;
-            let retry = request["retryOf"].as_str();
-            if let Some(retry) = retry
-                && !tx.run(retry)?.is_some_and(|run| {
-                    run.routine_id == id
-                        && matches!(
-                            run.status,
-                            RoutineRunStatus::Failed
-                                | RoutineRunStatus::Blocked
-                                | RoutineRunStatus::TimedOut
-                        )
-                })
-            {
-                return Err(ProjectError::code("INVALID_ROUTINE_LINEAGE"));
-            }
-            let target = target_key(&entry.routine.definition);
-            let mut run = make_run(&entry, now);
-            run.retry_of = retry.map(str::to_owned);
-            if tx.busy(id, &target)? {
-                run.status = RoutineRunStatus::Skipped;
-                run.reason = Some("ROUTINE_TARGET_BUSY".into());
-            }
-            tx.insert_run(&run, &operation.key, &target, None)?;
-            Ok(json!({"ok":true,"runId":run.id,"status":run.status,"run":run}))
-        })
+        self.write_guarded(
+            &operation,
+            |tx| self.authorize_existing(tx, id, actor),
+            |tx| {
+                let entry = entry(tx, id, expected)?;
+                check_cutover(tx, &entry)?;
+                if entry.diagnostic.is_some() {
+                    return Err(ProjectError::code("LEGACY_ROUTINE_REVIEW_REQUIRED"));
+                }
+                if entry
+                    .backoff_until
+                    .as_deref()
+                    .map(instant)
+                    .transpose()?
+                    .is_some_and(|until| until > now)
+                {
+                    return Err(ProjectError::code("ROUTINE_BACKOFF"));
+                }
+                self.validate_execution(&entry)?;
+                let retry = request["retryOf"].as_str();
+                if let Some(retry) = retry
+                    && !tx.run(retry)?.is_some_and(|run| {
+                        run.routine_id == id
+                            && matches!(
+                                run.status,
+                                RoutineRunStatus::Failed
+                                    | RoutineRunStatus::Blocked
+                                    | RoutineRunStatus::TimedOut
+                            )
+                    })
+                {
+                    return Err(ProjectError::code("INVALID_ROUTINE_LINEAGE"));
+                }
+                let target = target_key(&entry.routine.definition);
+                let mut run = make_run(&entry, now);
+                if let Some(snapshot) = &mut run.snapshot {
+                    snapshot["manual"] = json!(true);
+                }
+                run.retry_of = retry.map(str::to_owned);
+                if tx.busy(id, &target)? {
+                    run.status = RoutineRunStatus::Skipped;
+                    run.reason = Some("ROUTINE_TARGET_BUSY".into());
+                }
+                tx.insert_run(&run, &operation.key, &target, None)?;
+                Ok(json!({"ok":true,"runId":run.id,"status":run.status,"run":run}))
+            },
+        )
     }
 
     pub fn claim_due(&self, now: DateTime<Utc>) -> Result<DueRoutines> {
@@ -474,6 +584,13 @@ impl RoutineService {
                 };
                 let target = target_key(&entry.routine.definition);
                 let mut run = make_run(&entry, slot.scheduled_for);
+                let once = matches!(
+                    entry.routine.definition.trigger,
+                    peer_protocol::routine::RoutineTrigger::Once { .. }
+                );
+                if once && let Some(snapshot) = &mut run.snapshot {
+                    snapshot["consumeOnce"] = json!(true);
+                }
                 let legacy = entry
                     .legacy
                     .as_ref()
@@ -526,6 +643,10 @@ impl RoutineService {
                     } else {
                         entry.routine.last_run_status = Some(run.status);
                         entry.routine.last_run_summary.clone_from(&run.reason);
+                        if once && run.status == RoutineRunStatus::Skipped {
+                            entry.routine.definition.enabled = false;
+                            entry.routine.revision = next_revision(entry.routine.revision)?;
+                        }
                         batch.changed.push((id.clone(), entry.routine.revision));
                     }
                 }
@@ -594,6 +715,23 @@ impl RoutineService {
         })
     }
 
+    pub fn revalidate_run(&self, run: &RoutineRun) -> Result<()> {
+        self.store.transaction(|tx| {
+            let entry = entry(tx, &run.routine_id, run.definition_revision)?;
+            check_cutover(tx, &entry)?;
+            let live = tx.run(&run.id)?.ok_or(StoreError::NotFound)?;
+            if live.status != RoutineRunStatus::Preparing {
+                return Err(ProjectError::code("STALE_ROUTINE_RUN"));
+            }
+            self.validate_execution(&entry)
+        })
+    }
+
+    pub(crate) fn authorize_id(&self, id: &str, actor: &RoutineActor) -> Result<()> {
+        self.store
+            .transaction(|tx| self.authorize_existing(tx, id, Some(actor)))
+    }
+
     pub fn recover(&self) -> Result<()> {
         self.store.transaction(|tx| {
             for mut run in tx
@@ -656,6 +794,23 @@ impl RoutineService {
                 }
                 _ => {}
             }
+            if run
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot["consumeOnce"] == true)
+                && !matches!(
+                    run.status,
+                    RoutineRunStatus::Running
+                        | RoutineRunStatus::WaitingPermission
+                        | RoutineRunStatus::WaitingUser
+                )
+            {
+                if entry.routine.definition.enabled {
+                    entry.routine.revision = next_revision(entry.routine.revision)?;
+                    entry.routine.definition.enabled = false;
+                }
+                entry.routine.next_run_at = None;
+            }
             tx.put(&entry)?;
             Ok(entry.routine)
         })
@@ -666,7 +821,17 @@ impl RoutineService {
         operation: &Operation,
         action: impl FnOnce(&RoutineTransaction<'_>) -> Result<Value>,
     ) -> Result<Value> {
+        self.write_guarded(operation, |_| Ok(()), action)
+    }
+
+    fn write_guarded(
+        &self,
+        operation: &Operation,
+        guard: impl FnOnce(&RoutineTransaction<'_>) -> Result<()>,
+        action: impl FnOnce(&RoutineTransaction<'_>) -> Result<Value>,
+    ) -> Result<Value> {
         self.store.transaction(|tx| {
+            guard(tx)?;
             if let Some(replay) = tx.operation(&operation.key)? {
                 if replay["fingerprint"] == operation.fingerprint {
                     return Ok(replay["receipt"].clone());
@@ -680,6 +845,31 @@ impl RoutineService {
             )?;
             Ok(receipt)
         })
+    }
+
+    fn authorize(
+        &self,
+        actor: Option<&RoutineActor>,
+        definition: &RoutineDefinition,
+    ) -> Result<()> {
+        actor.map_or(Ok(()), |actor| {
+            actor.authorize(&self.home, definition.target_kind, &definition.target_id)
+        })
+    }
+
+    fn authorize_existing(
+        &self,
+        tx: &RoutineTransaction<'_>,
+        id: &str,
+        actor: Option<&RoutineActor>,
+    ) -> Result<()> {
+        if actor.is_none() {
+            return Ok(());
+        }
+        let entry = tx
+            .get(id)?
+            .ok_or_else(|| ProjectError::code("ROUTINE_TARGET_FORBIDDEN"))?;
+        self.authorize(actor, &entry.routine.definition)
     }
 
     fn validate_execution(&self, entry: &RoutineEntry) -> Result<()> {
@@ -816,7 +1006,7 @@ fn schedule(entry: &RoutineEntry) -> Result<RoutineSchedule> {
         .as_ref()
         .and_then(|legacy| crate::routine_migration::legacy_once(&legacy["schedule"]))
     {
-        return Ok(RoutineSchedule::LegacyOnce(instant));
+        return Ok(RoutineSchedule::Once(instant));
     }
     RoutineSchedule::compile(
         &entry.routine.definition.trigger,
@@ -868,6 +1058,45 @@ fn entry(tx: &RoutineTransaction<'_>, id: &str, expected: u64) -> Result<Routine
         return Err(ProjectError::code("ROUTINE_ARCHIVED"));
     }
     Ok(entry)
+}
+
+pub(crate) struct RoutineActor(pub(crate) String);
+
+impl RoutineActor {
+    pub(crate) fn authorize(
+        &self,
+        home: &Path,
+        kind: RoutineTargetKind,
+        target: &str,
+    ) -> Result<()> {
+        let denied = || ProjectError::code("ROUTINE_TARGET_FORBIDDEN");
+        if kind != RoutineTargetKind::Bot {
+            return Err(denied());
+        }
+        let active = |id: &str| {
+            BotProfileStore::new(home)
+                .read_strict(id)
+                .ok()
+                .flatten()
+                .filter(|p| p.workspace_id == id && p.is_active())
+                .filter(|p| {
+                    !p.is_global()
+                        || crate::global_bot_preferences(home).is_ok_and(|prefs| prefs.visible)
+                })
+                .filter(|_| {
+                    crate::ProjectRegistry::new(home)
+                        .get(id)
+                        .is_ok_and(|entry| entry.is_some())
+                })
+        };
+        let actor = active(&self.0).ok_or_else(denied)?;
+        if target != actor.workspace_id
+            && (!actor.is_global() || !active(target).is_some_and(|p| !p.is_global()))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
 }
 
 struct Operation {

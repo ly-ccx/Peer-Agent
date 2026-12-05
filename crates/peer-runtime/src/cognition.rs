@@ -43,6 +43,9 @@ pub(crate) trait CognitionHost {
     fn allow_remote_input_count(&self) -> bool {
         true
     }
+    fn compact_from_wire_estimate(&self) -> bool {
+        false
+    }
     fn is_inherited_input(&self, _content: &str) -> bool {
         false
     }
@@ -321,6 +324,7 @@ impl ContextPipeline {
             } else {
                 Ok(None)
             };
+            let counted_current_request = matches!(&counted, Ok(Some(_)));
             Self::guard(host, f)?;
             self.capacity
                 .built(
@@ -331,11 +335,14 @@ impl ContextPipeline {
                 )
                 .map_err(HostError)?;
             let history = self.persist_for_host(host, &store, &history, "request_preflight")?;
-            if self
+            let should_compact = self
                 .capacity
                 .decision()
-                .is_some_and(|v| v["shouldCompact"] == true)
-            {
+                .is_some_and(|decision| decision["shouldCompact"] == true)
+                || (host.compact_from_wire_estimate()
+                    && !counted_current_request
+                    && prepared.project_context_pressure());
+            if should_compact {
                 if compacted {
                     return Err(HostError("native_context_pressure").into());
                 }

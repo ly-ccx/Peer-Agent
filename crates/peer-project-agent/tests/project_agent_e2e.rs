@@ -3572,6 +3572,194 @@ async fn delegated_verifier_corrects_an_invalid_line_range_and_returns_a_verdict
 }
 
 #[tokio::test]
+async fn adr152_g03_worker_and_independent_verifier_cross_old_hard_limits() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    for index in 0..136 {
+        fs::write(
+            ws.path().join(format!("sample-{index}.md")),
+            format!("Confirmed sample {index}"),
+        )
+        .unwrap();
+    }
+    fs::write(ws.path().join("readme.md"), "peer phase 3\nsecond line\n").unwrap();
+
+    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("VerifierBot")).unwrap();
+    assert!(matches!(
+        host.ensure_lease(&entry.workspace_id).unwrap(),
+        LeaseStatus::Acquired { .. }
+    ));
+    let conv_id = profile.agent_conversation_id.unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "in-ver-range",
+        "Review readme.md",
+        None,
+    )
+    .unwrap();
+    host.inputs()
+        .consume(&entry.workspace_id, &conv_id, host.conversations(), true)
+        .unwrap();
+    let spawned = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: entry.workspace_id.clone(),
+                workspace_path: ws.path().to_path_buf(),
+                parent_conversation_id: conv_id,
+                anchor_message_ids: vec![input_message_id("in-ver-range").unwrap()],
+                input_id: "in-ver-range".into(),
+                surface: "tui".into(),
+                title: "Review readme lines".into(),
+                brief: "Read readme.md and confirm its contents without mutating files.".into(),
+                kind: "research".into(),
+                read_only: true,
+                resource_tags: Vec::new(),
+                required_capabilities: vec!["local.file.read".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("c-review".into()),
+                    kind: "model_review".into(),
+                    command: None,
+                    path: None,
+                    expect: None,
+                    description: "Verify readme mentions phase 3".into(),
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "none".into(),
+                target_repo: None,
+                base_ref: None,
+                worker_model_selection: json!({
+                    "providerId": "openai",
+                    "modelId": "gpt-5.2"
+                }),
+            },
+            true,
+        )
+        .unwrap();
+    opt_into_independent_verifier(host.supervisor(), &spawned.plan_id);
+
+    assert_eq!(
+        host.supervisor()
+            .promote_queued(&entry.workspace_id, true)
+            .unwrap()
+            .start,
+        vec![spawned.session_id.clone()]
+    );
+
+    let mut worker_rounds: Vec<ScriptHandler> = (0..65)
+        .map(|i| {
+            Box::new(move |_: &Value| {
+                sse_tool_call(
+                    &format!("worker-{i}"),
+                    "read_file",
+                    &json!({"path":format!("sample-{i}.md")}),
+                )
+            }) as ScriptHandler
+        })
+        .collect();
+    worker_rounds.push(Box::new(|_| {
+        sse_text("All 65 samples were read and verified.")
+    }));
+    let worker_server = start_mock_server(worker_rounds);
+    let mut verifier_rounds: Vec<ScriptHandler> = (0..8).map(|round| {
+        Box::new(move |request: &Value| {
+            if round > 0 {
+                let results = request["messages"].as_array().unwrap().iter().filter(|row| row["role"] == "tool").count();
+                assert_eq!(results, round*17);
+            }
+            let calls: Vec<_> = (0..17).map(|index| {
+                let file = round * 17 + index;
+                json!({"index":index,"id":format!("verify-{file}"),"type":"function","function":{
+                    "name":"read_file","arguments":json!({"path":format!("sample-{file}.md")}).to_string()
+                }})
+            }).collect();
+            let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+            format!("data: {chunk}\n\ndata: [DONE]\n\n")
+        }) as ScriptHandler
+    }).collect();
+    verifier_rounds.push(Box::new(|request| {
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.iter().filter(|row| row["role"] == "tool").count(),
+            136
+        );
+        let refs: Vec<String> = messages
+            .iter()
+            .filter_map(|row| row["content"].as_str())
+            .flat_map(str::lines)
+            .find_map(|line| line.strip_prefix("Known Worker Evidence Refs: "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .expect("Worker evidence in verifier prompt");
+        sse_text(
+            &json!({"passed":true,"failedCriteria":[],"missingEvidence":[],"risks":[],
+            "evidenceRefs":[refs[0]],"summary":"Verified 136 observations."})
+            .to_string(),
+        )
+    }));
+    let verifier_server = start_mock_server(verifier_rounds);
+
+    let worker_model = NativeModel::new(
+        ModelConfig {
+            endpoint: worker_server.endpoint.clone(),
+            model: "gpt-5.2".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let verifier_model = NativeModel::new(
+        ModelConfig {
+            endpoint: verifier_server.endpoint.clone(),
+            model: "claude-sonnet-4-6".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    let mut perm = AutoAllowPermission;
+    let ep = host
+        .run_promoted_session(
+            &entry.workspace_id,
+            &spawned.session_id,
+            &worker_model,
+            Some(&verifier_model),
+            &mut perm,
+            peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep.status, "completed");
+    assert_eq!(worker_server.requests.lock().unwrap().len(), 66);
+    assert_eq!(verifier_server.requests.lock().unwrap().len(), 9);
+    let detail = host
+        .supervisor()
+        .read_verification_detail(&entry.workspace_id, &spawned.session_id)
+        .unwrap();
+    assert_eq!(detail["verificationReport"]["passed"], true);
+    assert_eq!(detail["verdict"]["independentVerifier"], "passed");
+    let reviews = detail["modelReviews"]
+        .as_array()
+        .expect("modelReviews array");
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["criterionId"], "c-review");
+    assert_eq!(reviews[0]["passed"], true);
+    host.close();
+}
+
+#[tokio::test]
 async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -5960,12 +6148,15 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
 const YIELD_OPENING: &str = "I will inspect the project before answering.";
 const YIELD_PRIVATE: &str = "PRIVATE_YIELD_REASONING";
 
-fn yield_tool_rounds() -> Vec<ScriptHandler> {
+fn yield_tool_rounds(workspace: &std::path::Path) -> Vec<ScriptHandler> {
+    for index in 0..14 {
+        fs::create_dir(workspace.join(format!("read-{index}"))).unwrap();
+    }
     (0..14)
         .map(|idx| {
             Box::new(move |_: &Value| {
                 let id = format!("yield-checkpoint-call-{idx}");
-                let args = json!({"path": "."});
+                let args = json!({"path":format!("read-{idx}")});
                 if idx == 0 {
                     let private = json!({"choices":[{"index":0,"delta":{
                         "reasoning_content": YIELD_PRIVATE
@@ -5996,7 +6187,7 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
     let input_id = "yield-continuation";
     let cancel = CancellationToken::new();
     let store = peer_store::ConversationStore::new(home.path());
-    let mut handlers = yield_tool_rounds();
+    let mut handlers = yield_tool_rounds(ws.path());
     let answer = "Here is the final project answer.";
     handlers.push(Box::new(move |_| sse_text(answer)));
     handlers.push(Box::new(|_| sse_text("Independent reply.")));
@@ -6108,7 +6299,7 @@ async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
         .unwrap();
     let ws_id = &entry.workspace_id;
     let cancel = CancellationToken::new();
-    let server = start_mock_server(yield_tool_rounds());
+    let server = start_mock_server(yield_tool_rounds(ws.path()));
     let model = mock_model(&server.endpoint);
     host.submit_user_input(ws_id, "yield-stop", "Inspect this project", None)
         .unwrap();
@@ -6149,155 +6340,255 @@ async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
 }
 
 #[tokio::test]
-async fn cooperative_yield_cap_synthesizes_without_tools_and_recovers_from_dsml_leak() {
+async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
-    fs::write(ws.path().join("README.md"), "# Test repo\n").unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    let (entry, profile) = host.bind_workspace(ws.path(), Some("SynthBot")).unwrap();
-    let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
-    assert!(matches!(
-        host.ensure_lease(&ws_id).unwrap(),
-        LeaseStatus::Acquired { .. }
-    ));
-
-    let cancel = CancellationToken::new();
-    let input_id = "in-synth-dsml-1";
-    host.submit_user_input(&ws_id, input_id, "Inspect repository", None)
+    let (entry, profile) = host
+        .bind_workspace(ws.path(), Some("Long inspection"))
         .unwrap();
-
-    let mut handlers: Vec<ScriptHandler> = (0..42)
+    let workspace = &entry.workspace_id;
+    let input = "adr152-long-inspection";
+    let cancel = CancellationToken::new();
+    host.submit_user_input(workspace, input, "Inspect 43 directories and report.", None)
+        .unwrap();
+    let mut handlers: Vec<ScriptHandler> = (0..43)
         .map(|idx| {
+            fs::create_dir(ws.path().join(format!("target-{idx}"))).unwrap();
             Box::new(move |req: &Value| {
-                if idx % 14 == 13 {
-                    let sys_text = req["messages"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|m| m["role"] == "system")
-                        .filter_map(|m| m["content"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                assert!(
+                    tool_names_from_request(req)
+                        .iter()
+                        .any(|name| name == "list_files")
+                );
+                if idx > 0 {
+                    let previous = format!("target-{}", idx - 1);
+                    let messages = req["messages"].as_array().unwrap();
+                    let id = messages
+                        .iter()
+                        .flat_map(|row| row["tool_calls"].as_array().into_iter().flatten())
+                        .find(|call| {
+                            call["function"]["arguments"]
+                                .as_str()
+                                .is_some_and(|args| args.contains(&format!("\"{previous}\"")))
+                        })
+                        .and_then(|call| call["id"].as_str())
+                        .expect("latest assistant call");
                     assert!(
-                        sys_text.contains("FINAL TOOL ROUND NOTICE"),
-                        "final tool round must receive FINAL TOOL ROUND NOTICE: {sys_text}"
+                        messages.iter().any(|row| row["tool_call_id"] == id),
+                        "pair missing at round {idx}"
                     );
                 }
                 sse_tool_call(
-                    &format!("tc-synth-{idx}"),
+                    &format!("inspect-{idx}"),
                     "list_files",
-                    &json!({"path": "."}),
+                    &json!({"path":format!("target-{idx}")}),
                 )
             }) as ScriptHandler
         })
         .collect();
-    // After three slices: Synthesis attempt 1 sees disabled tools + explicit synthesis prompt, simulates DeepSeek DSML leak.
-    handlers.push(Box::new(|req| {
-        assert!(
-            req.get("tools")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty),
-            "synthesis request must not advertise tools: {:?}",
-            req.get("tools")
-        );
-        let msgs = req["messages"].as_array().expect("messages array");
-        let sys_text = msgs
-            .iter()
-            .filter(|m| m["role"] == "system")
-            .filter_map(|m| m["content"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            sys_text.contains("FINAL SYNTHESIS OVERRIDE"),
-            "synthesis system prompt override missing: {sys_text}"
-        );
-        assert!(
-            sys_text.contains("Do NOT mention internal tool names"),
-            "synthesis system prompt must prohibit leaking internal tool names: {sys_text}"
-        );
-        let last_user = msgs
-            .iter()
-            .rev()
-            .find(|m| m["role"] == "user")
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("");
-        assert!(
-            last_user.contains("tools are disabled"),
-            "synthesis prompt must tell model tools are disabled: {last_user}"
-        );
-        sse_text(
-            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">README.md</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
-        )
-    }));
-    // Request 16: Synthesis attempt 2 must use flattened plain-text history (zero tool/tool_calls entries).
-    handlers.push(Box::new(|req| {
-        let msgs = req["messages"].as_array().expect("messages array");
-        assert!(
-            !msgs.iter().any(|m| m["role"] == "tool"),
-            "flattened synthesis retry must strip role=tool messages"
-        );
-        assert!(
-            !msgs.iter().any(|m| m
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())),
-            "flattened synthesis retry must strip assistant tool_calls"
-        );
-        let flattened_obs = msgs
-            .iter()
-            .filter(|m| m["role"] == "user")
-            .filter_map(|m| m["content"].as_str())
-            .any(|c| c.contains("[Tool execution observations") && c.contains("list_files"));
-        assert!(
-            flattened_obs,
-            "flattened synthesis retry must preserve compact tool observations"
-        );
-        sse_text("已查看工作区根目录（README.md），已达到单轮工具上限。")
-    }));
-
+    handlers.push(Box::new(|_| sse_text("All 43 directories were inspected.")));
     let server = start_mock_server(handlers);
     let model = mock_model(&server.endpoint);
-    for _ in 0..2 {
+    for _ in 0..3 {
         let slice = host
-            .tick_foreground(&ws_id, &model, json!({}), &cancel)
+            .tick_foreground(workspace, &model, json!({}), &cancel)
             .await
             .unwrap();
         assert_eq!(slice.last_turn.unwrap().end, TurnEndKind::Yielded);
-        assert!(host.inputs().has_pending(&ws_id));
+        assert!(host.inputs().has_pending(workspace));
     }
     let report = host
-        .tick_foreground(&ws_id, &model, json!({}), &cancel)
+        .tick_foreground(workspace, &model, json!({}), &cancel)
         .await
         .unwrap();
-    assert_eq!(report.bot_turns_run, 1);
-    assert_eq!(server.requests.lock().unwrap().len(), 44);
     assert!(matches!(
-        report.last_turn.as_ref().map(|t| &t.end),
-        Some(TurnEndKind::ReplyCommitted { .. })
+        report.last_turn.unwrap().end,
+        TurnEndKind::ReplyCommitted { .. }
     ));
-
-    let reply = host
-        .find_reply_for_input(&ws_id, input_id)
-        .unwrap()
-        .expect("clean reply persisted");
+    assert_eq!(server.requests.lock().unwrap().len(), 44);
     assert_eq!(
-        reply["content"],
-        "已查看工作区根目录（README.md），已达到单轮工具上限。"
+        host.find_reply_for_input(workspace, input)
+            .unwrap()
+            .unwrap()["content"],
+        "All 43 directories were inspected."
     );
+    let history = host
+        .conversations()
+        .read_committed(
+            &profile.agent_conversation_id.unwrap(),
+            None,
+            8 * 1024 * 1024,
+        )
+        .unwrap();
+    let observations = history
+        .history
+        .messages
+        .iter()
+        .filter(|row| row["kind"] == "execution_progress")
+        .count();
+    assert_eq!(observations, 43);
+    assert!(!host.inputs().has_pending(workspace));
+}
 
-    let store = peer_store::ConversationStore::new(home.path());
-    let snap = store.read_committed(&conv_id, None, 1024 * 1024).unwrap();
+#[tokio::test]
+async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_pairs() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    fs::write(
+        home.path().join("settings.json"),
+        json!({"memory":{"enabled":false}}).to_string(),
+    )
+    .unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(workspace.path(), Some("Compact long inspection"))
+        .unwrap();
+    let workspace_id = &entry.workspace_id;
+    let intent = "Check each sample and preserve this acceptance target.";
+    let mut responses: Vec<ScriptHandler> = (0..24)
+        .map(|i| {
+            fs::write(
+                workspace.path().join(format!("sample-{i}")),
+                format!("Unique fact {i} {}", "x".repeat(3500)),
+            )
+            .unwrap();
+            Box::new(move |request: &Value| {
+                let messages = request["messages"].as_array().unwrap();
+                assert!(messages.iter().any(|row| {
+                    row["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(intent))
+                }));
+                for pair in messages.iter().filter(|row| row["role"] == "tool") {
+                    assert!(
+                        messages
+                            .iter()
+                            .flat_map(|row| row["tool_calls"].as_array().into_iter().flatten())
+                            .any(|call| call["id"] == pair["tool_call_id"])
+                    );
+                }
+                sse_tool_call(
+                    &format!("compact-{i}"),
+                    "read_file",
+                    &json!({"path":format!("sample-{i}")}),
+                )
+            }) as ScriptHandler
+        })
+        .collect();
+    responses.insert(0, Box::new(|_| sse_text("Fixture calibrated.")));
+    responses.push(Box::new(|_| sse_text("All 24 samples checked.")));
+    let server = start_mock_server(responses);
+    let model = mock_model(&server.endpoint);
+    let cancel = CancellationToken::new();
+    host.submit_user_input(workspace_id, "calibrate-context", "Readiness check.", None)
+        .unwrap();
+    let baseline = host
+        .tick_foreground(workspace_id, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        baseline.last_turn.unwrap().end,
+        TurnEndKind::ReplyCommitted { .. }
+    ));
+    // Size the fixture above the actual fixed prompt and tool schema so the
+    // 85% boundary is crossed by growing history rather than setup.
+    let baseline_bytes = server.requests.lock().unwrap()[0].to_string().len() as u64;
+    let baseline_tokens = baseline_bytes.div_ceil(3) + 4096;
+    let window = baseline_tokens * 100 / 85 + 2_500;
+    let model = model.with_context_window(Some(window));
+    host.submit_user_input(workspace_id, "long-compact", intent, None)
+        .unwrap();
+    let first = host
+        .tick_foreground(workspace_id, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.last_turn.unwrap().end,
+        TurnEndKind::Yielded,
+        "processed {} provider requests",
+        server.requests.lock().unwrap().len(),
+    );
+    let second = host
+        .tick_foreground(workspace_id, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        second.last_turn.unwrap().end,
+        TurnEndKind::ReplyCommitted { .. }
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 26);
+    let history = host
+        .conversations()
+        .read_committed(
+            &profile.agent_conversation_id.unwrap(),
+            None,
+            8 * 1024 * 1024,
+        )
+        .unwrap();
     assert!(
-        snap.history
+        history
+            .history
             .messages
             .iter()
-            .filter(|m| m["kind"] == "agent_reply")
-            .all(|m| !m["content"].as_str().unwrap_or("").contains("<｜DSML｜")),
-        "no persisted agent_reply may contain raw DSML markup"
+            .filter(|row| row["_compaction"].is_object())
+            .count()
+            >= 2
     );
+}
 
-    host.close();
+#[tokio::test]
+async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("Stall")).unwrap();
+    let workspace = &entry.workspace_id;
+    let cancel = CancellationToken::new();
+    host.submit_user_input(workspace, "stall-input", "Inspect the workspace.", None)
+        .unwrap();
+    let requests: Vec<ScriptHandler> = (0..4)
+        .map(|idx| {
+            Box::new(move |request: &Value| {
+                assert_eq!(
+                    request
+                        .to_string()
+                        .matches("Host execution progress notice")
+                        .count(),
+                    usize::from(idx == 3)
+                );
+                sse_tool_call(&format!("stall-{idx}"), "list_files", &json!({"path":"."}))
+            }) as ScriptHandler
+        })
+        .collect();
+    let server = start_mock_server(requests);
+    let report = host
+        .tick_foreground(workspace, &mock_model(&server.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.last_turn.unwrap().end,
+        TurnEndKind::Failed {
+            code: "execution_stalled".into()
+        }
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    let history = host
+        .conversations()
+        .read_committed(&profile.agent_conversation_id.unwrap(), None, 1024 * 1024)
+        .unwrap();
+    let diagnostics: Vec<_> = history
+        .history
+        .messages
+        .iter()
+        .filter(|row| row["kind"] == "execution_progress" && row["diagnostic"].is_object())
+        .map(|row| &row["diagnostic"])
+        .collect();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics[0]["phase"], "reminder");
+    assert_eq!(diagnostics[1]["phase"], "stopped");
+    assert!(diagnostics[1]["lastProgress"]["callId"].is_string());
+    assert!(diagnostics[1]["repeatedCall"]["callId"].is_string());
 }
 
 #[tokio::test]
@@ -11042,64 +11333,33 @@ async fn completed_delivery_fixture(
     report.summary
 }
 
-fn budget_exhausting_wake_requests() -> Vec<ScriptHandler> {
-    (0..4)
+fn progressing_wake_requests(workspace: &std::path::Path) -> Vec<ScriptHandler> {
+    (0..9)
         .map(|round| {
+            for index in 0..2 {
+                fs::write(workspace.join(format!("wake-{round}-{index}.md")), format!("New fact {round}/{index}")).unwrap();
+            }
             Box::new(move |request: &Value| {
-                let messages = request["messages"].as_array().unwrap();
                 assert!(request["tools"].is_array());
-                assert!(messages.iter().any(|msg| {
-                    msg["content"]
-                        .as_str()
-                        .is_some_and(|content| content.contains("WORKER_RESULT:"))
-                }));
-                let nudge: Vec<_> = messages
-                    .iter()
-                    .filter_map(|msg| msg["content"].as_str())
-                    .filter(|text| text.contains("approaching its safety limit"))
-                    .collect();
-                if round == 3 {
-                    assert_eq!(nudge.len(), 1);
-                    assert!(nudge[0].contains("message_session"));
-                } else {
-                    assert!(nudge.is_empty());
-                }
-                let calls: Vec<_> = (0..4).map(|index| json!({
-                "index": index,
-                "id": format!("budget-{round}-{index}"),
-                "type": "function",
-                "function": {"name": "read_file", "arguments": "{\"path\":\"readme.md\"}"}
-            })).collect();
-                let chunk = json!({"choices": [{
-                    "index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"
-                }]});
+                assert!(request["messages"].as_array().unwrap().iter().any(|row|
+                    row["content"].as_str().is_some_and(|content| content.contains("WORKER_RESULT:"))
+                ));
+                let calls: Vec<_> = (0..2).map(|index| {
+                    let path = format!("wake-{round}-{index}.md");
+                    json!({
+                        "index":index, "id":format!("wake-{round}-{index}"), "type":"function",
+                        "function":{"name":"read_file","arguments":json!({"path":path}).to_string()}
+                    })
+                }).collect();
+                let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
                 format!("data: {chunk}\n\ndata: [DONE]\n\n")
             }) as ScriptHandler
         })
         .collect()
 }
 
-fn assert_wake_synthesis_request(request: &Value) {
-    assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
-    let messages = request["messages"].as_array().unwrap();
-    assert_eq!(
-        messages
-            .iter()
-            .filter_map(|msg| msg["content"].as_str())
-            .filter(|text| text.contains("approaching its safety limit"))
-            .count(),
-        1
-    );
-    assert!(
-        messages.last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("Deliver the pending Worker result")
-    );
-}
-
 #[tokio::test]
-async fn wake_delivery_tool_budget_wraps_up_and_accepts_after_queued_receipt() {
+async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -11110,9 +11370,9 @@ async fn wake_delivery_tool_budget_wraps_up_and_accepts_after_queued_receipt() {
     let conv = profile.agent_conversation_id.unwrap();
     let session = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
 
-    let mut requests = budget_exhausting_wake_requests();
+    let mut requests = progressing_wake_requests(workspace.path());
     requests.push(Box::new(|request| {
-        assert_wake_synthesis_request(request);
+        assert!(!tool_names_from_request(request).is_empty());
         sse_text("The README says Delivery fixture.")
     }));
     let server = start_mock_server(requests);
@@ -11121,8 +11381,8 @@ async fn wake_delivery_tool_budget_wraps_up_and_accepts_after_queued_receipt() {
         .tick_foreground(&ws, &mock_model(&server.endpoint), json!({}), &cancel)
         .await
         .unwrap();
-    assert_eq!(tick.last_turn.unwrap().tool_calls, 16);
-    assert_eq!(server.requests.lock().unwrap().len(), 5);
+    assert_eq!(tick.last_turn.unwrap().tool_calls, 18);
+    assert_eq!(server.requests.lock().unwrap().len(), 10);
     let plan = host.supervisor().read_plan(&session.plan_id).unwrap();
     assert_eq!(plan["resultAcceptance"]["acceptedBy"], "policy");
     let messages = host
@@ -11161,9 +11421,9 @@ async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
     let ws = entry.workspace_id;
     let conv = profile.agent_conversation_id.unwrap();
     let session = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
-    let mut requests = budget_exhausting_wake_requests();
+    let mut requests = progressing_wake_requests(workspace.path());
     requests.push(Box::new(|request| {
-        assert_wake_synthesis_request(request);
+        assert!(!tool_names_from_request(request).is_empty());
         sse_text("NO_REPLY")
     }));
     let server = start_mock_server(requests);
@@ -11195,7 +11455,7 @@ async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
             .wake_turns_run,
         0
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 5);
+    assert_eq!(server.requests.lock().unwrap().len(), 10);
     let messages = host
         .conversations()
         .read_committed(&conv, None, 1024 * 1024)
@@ -11344,56 +11604,50 @@ async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_t
 }
 
 #[tokio::test]
-async fn wake_delivery_round_limit_wraps_up_before_the_tool_limit() {
+async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
     let home = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
+    let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
-        .bind_workspace(workspace.path(), Some("Wake Rounds"))
+        .bind_workspace(ws.path(), Some("Wake deadline"))
         .unwrap();
-    let ws = entry.workspace_id;
-    let conv = profile.agent_conversation_id.unwrap();
-    let session = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
-
-    let mut requests: Vec<ScriptHandler> = (0..8)
-        .map(|round| {
-            Box::new(move |request: &Value| {
-                assert!(!tool_names_from_request(request).is_empty());
-                let nudge_count = request["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|msg| msg["content"].as_str())
-                    .filter(|text| text.contains("approaching its safety limit"))
-                    .count();
-                assert_eq!(nudge_count, usize::from(round >= 5));
-                sse_tool_call(
-                    &format!("round-{round}"),
-                    "read_file",
-                    &json!({"path": "readme.md"}),
-                )
-            }) as ScriptHandler
-        })
-        .collect();
-    requests.push(Box::new(|request| {
-        assert_wake_synthesis_request(request);
-        sse_text("The root README check is complete.")
-    }));
-    let server = start_mock_server(requests);
-    let report = host
-        .tick_foreground(
-            &ws,
-            &mock_model(&server.endpoint),
-            json!({}),
-            &CancellationToken::new(),
-        )
+    let workspace = &entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    completed_delivery_fixture(&host, workspace, &conversation, ws.path()).await;
+    host.runner().set_wake_timeout(Duration::from_millis(100));
+    let slow = || {
+        std::thread::sleep(Duration::from_millis(300));
+        sse_text("Interactive result.")
+    };
+    let server = start_mock_server(vec![Box::new(move |_| slow()), Box::new(move |_| slow())]);
+    let model = mock_model(&server.endpoint);
+    let cancel = CancellationToken::new();
+    let wake = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
         .await
         .unwrap();
-    assert_eq!(report.last_turn.unwrap().tool_calls, 8);
-    assert_eq!(server.requests.lock().unwrap().len(), 9);
     assert_eq!(
-        host.supervisor().read_plan(&session.plan_id).unwrap()["resultAcceptance"]["acceptedBy"],
-        "policy"
+        wake.last_turn.unwrap().end,
+        TurnEndKind::Failed {
+            code: "WAKE_TIMEOUT".into()
+        }
+    );
+    assert!(!cancel.is_cancelled());
+    host.submit_user_input(workspace, "after-deadline", "Continue interactively.", None)
+        .unwrap();
+    let user = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        user.last_turn.unwrap().end,
+        TurnEndKind::ReplyCommitted { .. }
+    ));
+    assert_eq!(
+        host.find_reply_for_input(workspace, "after-deadline")
+            .unwrap()
+            .unwrap()["content"],
+        "Interactive result."
     );
 }
 

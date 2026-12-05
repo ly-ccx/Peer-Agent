@@ -11,7 +11,11 @@ use peer_protocol::{
     pages::PageUpdated,
     routine::{RoutineOutputMode, RoutineRun, RoutineRunStatus, RoutineTargetKind},
 };
-use peer_runtime::{CancellationToken, session_host::LocalPermissionDecision};
+use peer_runtime::{
+    CancellationToken,
+    background_deadline::{BackgroundDeadline, UNATTENDED_TIMEOUT},
+    session_host::LocalPermissionDecision,
+};
 use serde_json::{Value, json};
 use std::{cell::RefCell, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Notify;
@@ -103,6 +107,9 @@ impl ProjectHostRuntime {
             cancel.cancel();
         }
     }
+    pub(crate) fn set_routine_timeout(&self, timeout: Duration) {
+        let _ = self.routine_timeout.set(timeout);
+    }
     pub(crate) fn set_routine_clock(&self, clock: crate::server::RoutineClock) {
         let _ = self.routine_clock.set(clock);
     }
@@ -112,6 +119,30 @@ impl ProjectHostRuntime {
             .get()
             .map_or_else(Utc::now, |clock| clock())
     }
+    pub(crate) fn bind_routine_tools(self: &Arc<Self>, wake: Arc<Notify>) {
+        let owner = Arc::downgrade(self);
+        let clock = Arc::new(move || {
+            owner
+                .upgrade()
+                .map_or_else(Utc::now, |owner| owner.routine_now())
+        });
+        let peer = self.peer.clone();
+        let spawner = self.spawner.clone();
+        let changed = Arc::new(move |id, revision| {
+            wake.notify_one();
+            let peer = peer.clone();
+            spawner.spawn_send(async move {
+                let _ = peer
+                    .notify(
+                        "routine.changed",
+                        json!({"routineId":id,"revision":revision}),
+                    )
+                    .await;
+            });
+        });
+        self.host.runner().set_routine_tool_hooks(clock, changed);
+    }
+
     pub(crate) fn start_routines(self: &Arc<Self>, wake: Arc<Notify>) {
         let runtime = Arc::clone(self);
         let shutdown = self.peer.shutdown_child_token();
@@ -206,12 +237,34 @@ impl ProjectHostRuntime {
         let mut run = job.run;
         let owner = definition.target_id.clone();
         let lock = self.workspace_lock(&owner);
-        let Ok(_workspace) = lock.try_lock() else {
+        let manual = run
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot["manual"] == true);
+        let _workspace = if manual {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    run.status = RoutineRunStatus::Cancelled;
+                    self.publish_routine(&service, &run).await;
+                    return;
+                }
+                guard = lock.lock() => guard,
+            }
+        } else if let Ok(guard) = lock.try_lock() {
+            guard
+        } else {
             run.status = RoutineRunStatus::Skipped;
             run.reason = Some("ROUTINE_TARGET_BUSY".into());
             self.publish_routine(&service, &run).await;
             return;
         };
+        if let Err(error) = service.revalidate_run(&run) {
+            run.status = RoutineRunStatus::Blocked;
+            run.reason = Some(error.code.into());
+            self.publish_routine(&service, &run).await;
+            return;
+        }
         let mut prompt = definition.prompt;
         let expected_page = if definition.output_mode == RoutineOutputMode::UpdatePage {
             let page = definition.target_page_id.as_deref().unwrap_or("");
@@ -260,24 +313,17 @@ impl ProjectHostRuntime {
             return;
         }
         let id = run.id.clone();
-        let finished = CancellationToken::new();
-        let timeout = legacy.as_ref().map(|limits| {
-            let cancel = cancel.clone();
-            let finished = finished.clone();
-            let timeout_ms = limits.timeout_ms;
-            tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = finished.cancelled() => false,
-                    _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
-                        cancel.cancel();
-                        true
-                    }
-                }
-            })
+        let configured = self
+            .routine_timeout
+            .get()
+            .copied()
+            .unwrap_or(UNATTENDED_TIMEOUT);
+        let timeout = legacy.as_ref().map_or(configured, |limits| {
+            configured.min(Duration::from_millis(limits.timeout_ms))
         });
-        let (outcome, mut run, page) = CURRENT_ROUTINE
-            .scope(
+        let deadline = BackgroundDeadline::new(&cancel, timeout);
+        let (outcome, mut run, page) = deadline
+            .run(CURRENT_ROUTINE.scope(
                 RoutineExecution {
                     run: RefCell::new(run),
                     page: RefCell::new(None),
@@ -304,7 +350,7 @@ impl ProjectHostRuntime {
                                 },
                             },
                             &model,
-                            &cancel,
+                            deadline.token(),
                         )
                         .await;
                     CURRENT_ROUTINE.with(|active| {
@@ -315,14 +361,8 @@ impl ProjectHostRuntime {
                         )
                     })
                 },
-            )
+            ))
             .await;
-        finished.cancel();
-        let timed_out = if let Some(timeout) = timeout {
-            timeout.await.unwrap_or(false)
-        } else {
-            false
-        };
         match outcome.map(|outcome| outcome.end) {
             Ok(TurnEndKind::ReplyCommitted { message_id }) if message_id == "silent" => {
                 run.status = RoutineRunStatus::Succeeded;
@@ -341,8 +381,24 @@ impl ProjectHostRuntime {
                     .as_ref()
                     .and_then(|row| row["content"].as_str())
                     .map(|text| text.chars().take(2000).collect());
-                run.message_id = Some(message_id);
                 run.status = RoutineRunStatus::Succeeded;
+                run.message_id = Some(message_id);
+                if definition.output_mode != RoutineOutputMode::UpdatePage {
+                    let delivery = public
+                        .as_ref()
+                        .and_then(|row| row["content"].as_str())
+                        .ok_or(peer_project_agent::ProjectError::code(
+                            "ROUTINE_REPLY_UNAVAILABLE",
+                        ))
+                        .and_then(|text| self.deliver_routine_reply(&owner, &run, text));
+                    match delivery {
+                        Ok(()) => {}
+                        Err(error) => {
+                            run.status = RoutineRunStatus::Blocked;
+                            run.reason = Some(error.code.into());
+                        }
+                    }
+                }
             }
             Ok(TurnEndKind::UserStopped | TurnEndKind::Preempted) => {
                 run.status = RoutineRunStatus::Cancelled
@@ -367,7 +423,7 @@ impl ProjectHostRuntime {
         if run.reason.as_deref() == Some("ROUTINE_PERMISSION_DENIED") {
             run.status = RoutineRunStatus::Blocked;
         }
-        if timed_out {
+        if deadline.timed_out() && run.status != RoutineRunStatus::Succeeded {
             run.status = RoutineRunStatus::TimedOut;
             run.reason = Some("ROUTINE_TIMEOUT".into());
         }
@@ -414,15 +470,28 @@ impl ProjectHostRuntime {
             return;
         }
         let id = run.id.clone();
-        let (outcome, mut run, page) = CURRENT_ROUTINE
-            .scope(
+        let deadline = BackgroundDeadline::new(
+            &cancel,
+            self.routine_timeout
+                .get()
+                .copied()
+                .unwrap_or(UNATTENDED_TIMEOUT),
+        );
+        let (outcome, mut run, page) = deadline
+            .run(CURRENT_ROUTINE.scope(
                 RoutineExecution {
                     run: RefCell::new(run),
                     page: RefCell::new(None),
                 },
                 async {
                     let result = self
-                        .run_group_routine(&definition.target_id, &id, &prompt, &expected, &cancel)
+                        .run_group_routine(
+                            &definition.target_id,
+                            &id,
+                            &prompt,
+                            &expected,
+                            deadline.token(),
+                        )
                         .await;
                     CURRENT_ROUTINE.with(|active| {
                         (
@@ -432,7 +501,7 @@ impl ProjectHostRuntime {
                         )
                     })
                 },
-            )
+            ))
             .await;
         match outcome {
             Ok(reply) => {
@@ -456,8 +525,37 @@ impl ProjectHostRuntime {
         if run.reason.as_deref() == Some("ROUTINE_PERMISSION_DENIED") {
             run.status = RoutineRunStatus::Blocked;
         }
+        if deadline.timed_out() && run.status != RoutineRunStatus::Succeeded {
+            run.status = RoutineRunStatus::TimedOut;
+            run.reason = Some("ROUTINE_TIMEOUT".into());
+        }
         apply_page_result(&self.data_home, &mut run, expected, page);
         self.publish_routine(&service, &run).await;
+    }
+
+    fn deliver_routine_reply(
+        &self,
+        owner: &str,
+        run: &RoutineRun,
+        text: &str,
+    ) -> Result<(), peer_project_agent::ProjectError> {
+        let profile = self
+            .host
+            .profiles()
+            .read_strict(owner)?
+            .filter(|profile| profile.is_active())
+            .ok_or_else(|| peer_project_agent::ProjectError::code("ROUTINE_TARGET_UNAVAILABLE"))?;
+        let conversation = profile
+            .agent_conversation_id
+            .ok_or_else(|| peer_project_agent::ProjectError::code("ROUTINE_TARGET_UNAVAILABLE"))?;
+        let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.host.conversations().append_message_idempotent(&conversation, &json!({
+            "id":format!("routine-reply-{}",run.id), "role":"assistant","kind":"agent_reply",
+            "content":text, "createdAt":at, "memorySourceOrigin":peer_protocol::memory::MemorySourceOrigin::DaemonRoutine,
+            "memorySourceAdmission":"blocked","meta":{"routineId":run.routine_id,"runId":run.id,"routineConversationId":run.conversation_id},
+        }), &at, None)?;
+        self.emit_conversation_changed(owner, Some(&conversation));
+        Ok(())
     }
 
     async fn publish_routine(&self, service: &RoutineService, run: &RoutineRun) -> bool {

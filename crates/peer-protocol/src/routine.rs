@@ -18,6 +18,9 @@ pub enum RoutineTrigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor_at: Option<String>,
     },
+    Once {
+        at: String,
+    },
     Event,
 }
 

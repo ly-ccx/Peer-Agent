@@ -33,6 +33,7 @@ pub struct ProjectAgentContextInput<'a> {
     pub mounted_capabilities_summary: Option<&'a str>,
     pub host_surface: &'a str,
     pub interactive_publishing_available: bool,
+    pub routine_capable: bool,
     pub interactive_catalog_prompt: Option<&'a str>,
 }
 
@@ -263,6 +264,16 @@ fn assemble(
             "L5_TOOL_RULES",
             38,
             catalog.to_owned(),
+            "runtime",
+        ));
+    }
+
+    if input.routine_capable {
+        sections.push(section(
+            "project-agent.routine-capabilities",
+            "L4_CAPABILITIES",
+            19,
+            "Peer has native Routine scheduling. Use the Routine tools to list, create, update, pause, archive, or manually run a schedule. For conditional checks use silent_on_no_reply and instruct the future run to respond exactly NO_REPLY when the condition is unmet. Do not instruct the user to create LaunchAgents or edit crontab for Routine scheduling.".into(),
             "runtime",
         ));
     }
@@ -571,6 +582,7 @@ mod tests {
             mounted_capabilities_summary: None,
             host_surface: "desktop",
             interactive_publishing_available: false,
+            routine_capable: false,
             interactive_catalog_prompt: None,
         }
     }

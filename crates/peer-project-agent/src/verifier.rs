@@ -1084,7 +1084,7 @@ pub(crate) async fn run_independent_verifier_with_interactive(
         } else {
             Some(profile.allowlist.as_slice())
         };
-        let max_turns = if is_repair { Some(1) } else { Some(12) };
+        let max_turns = is_repair.then_some(1);
         let mut extra_providers: Vec<Box<dyn CapabilityProvider>> = Vec::new();
         let mut context_extensions: Vec<Value> = Vec::new();
         if !is_repair

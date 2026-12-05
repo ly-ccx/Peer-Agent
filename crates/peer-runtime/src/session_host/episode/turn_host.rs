@@ -25,6 +25,7 @@ pub(super) struct GoalTurnHost<'a, 'f> {
     pub binding: &'a Value,
     pub usage: &'a mut RuntimeUsageAccounting,
     pub system: Option<Value>,
+    pub reminder: Option<String>,
 }
 impl GoalTurnHost<'_, '_> {
     fn reject_invalid_input(
@@ -96,6 +97,46 @@ impl GoalTurnHost<'_, '_> {
 }
 
 impl TurnHost for GoalTurnHost<'_, '_> {
+    fn load_progress(&mut self) -> Result<Option<crate::progress::StallDetector>, HostError> {
+        let (progress, _) = ConversationStore::new(&self.host.home).fold_committed(
+            self.frame.billing.conversation,
+            crate::progress::StallDetector::default,
+            |state, row, _| {
+                if row["kind"] == "execution_progress"
+                    && row["planId"] == self.frame.plan
+                    && row["workId"] == self.frame.budget.work.as_str()
+                    && let Ok(saved) = serde_json::from_value(row["hostProgress"].clone())
+                {
+                    *state = saved;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Some(progress))
+    }
+
+    fn report_progress(
+        &mut self,
+        state: &crate::progress::StallDetector,
+        decision: crate::progress::ProgressDecision,
+    ) -> Result<(), HostError> {
+        let mut row = json!({
+            "id":format!("progress-{}",uuid::Uuid::new_v4()),
+            "kind":"execution_progress","role":"assistant","content":"","createdAt":now(),
+            "streamId":self.stream,"planId":self.frame.plan,"workId":self.frame.budget.work.as_str(),
+            "hostProgress":state,
+        });
+        if decision != crate::progress::ProgressDecision::Continue {
+            row["diagnostic"] = state.diagnostic();
+        }
+        self.host
+            .append_episode_message(self.frame.billing.conversation, &row)
+    }
+
+    fn apply_progress_reminder(&mut self, reminder: String) {
+        self.reminder = Some(reminder);
+    }
+
     async fn request(&mut self) -> Result<ModelTurn, TurnError> {
         let f = self.frame;
         if self.host.has_work_background_shells() {
@@ -126,9 +167,11 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             owned: f.owned,
             external: f.external,
         };
+        let reminder = self.reminder.take();
         let mut host = crate::session_host::cognition_host::GoalCognitionHost {
             host: self.host,
             frame: f,
+            reminder: reminder.as_deref(),
         };
         let response = self
             .pipeline
@@ -559,7 +602,13 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             return Err(error);
         }
 
-        Ok(ToolStep::Continue(call_id))
+        let fact = (!background_started)
+            .then(|| crate::progress::ProgressFact::settled(&call.name, &args, &result, &call_id))
+            .flatten();
+        Ok(match fact {
+            Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+            None => ToolStep::Continue(call_id),
+        })
     }
     async fn completed(
         &mut self,

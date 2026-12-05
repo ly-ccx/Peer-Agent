@@ -3107,6 +3107,9 @@ impl CognitionHost for Host<'_> {
     fn allow_remote_input_count(&self) -> bool {
         self.delegated_memory.is_none()
     }
+    fn compact_from_wire_estimate(&self) -> bool {
+        self.surface == ExecutionSurface::DelegatedWork
+    }
     fn is_inherited_input(&self, content: &str) -> bool {
         self.delegated_memory
             .as_ref()
@@ -3298,8 +3301,60 @@ impl Host<'_> {
 }
 
 impl crate::turn_loop::TurnHost for Host<'_> {
-    fn is_delegated_verification(&self) -> bool {
-        matches!(self.surface, ExecutionSurface::DelegatedVerification)
+    fn load_progress(&mut self) -> Result<Option<crate::progress::StallDetector>, HostError> {
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| !worker.lease.is_verifier())
+            && !matches!(
+                self.surface,
+                ExecutionSurface::DelegatedWork | ExecutionSurface::DelegatedVerification
+            )
+        {
+            return Ok(None);
+        }
+        let (detector, source) = self.store.fold_committed(
+            &self.identity.conversation_id,
+            crate::progress::StallDetector::default,
+            |state, row, _| {
+                if self
+                    .worker
+                    .as_ref()
+                    .is_none_or(|worker| worker.includes(&row))
+                    && row["hostProgressSurface"] == format!("{:?}", self.surface)
+                    && let Ok(saved) = serde_json::from_value(row["hostProgress"].clone())
+                {
+                    *state = saved;
+                }
+                Ok(())
+            },
+        )?;
+        if !source.same_execution_source(&self.expected) {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
+        Ok(Some(detector))
+    }
+
+    fn report_progress(
+        &mut self,
+        state: &crate::progress::StallDetector,
+        decision: crate::progress::ProgressDecision,
+    ) -> Result<(), HostError> {
+        let mut record = json!({
+            "id": format!("progress-{}", uuid::Uuid::new_v4()),
+            "kind":"execution_progress","role":"assistant","content":"",
+            "streamId":self.identity.stream_id,"createdAt":now(),
+            "hostProgressSurface": format!("{:?}",self.surface),
+            "hostProgress":state,
+        });
+        if decision != crate::progress::ProgressDecision::Continue {
+            record["diagnostic"] = state.diagnostic();
+        }
+        self.append(&record)
+    }
+
+    fn apply_progress_reminder(&mut self, reminder: String) {
+        self.pending_guard_input = Some(reminder);
     }
 
     fn ingest_pending_user_input(&mut self) -> Result<bool, HostError> {
