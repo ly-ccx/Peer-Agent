@@ -156,6 +156,9 @@ impl ConversationExecution {
             "pricingSource",
         ];
         if self.attribution.as_object().unwrap().iter().any(|(k, v)| {
+            if crate::RUNTIME_USAGE_FIELDS.contains(&k.as_str()) {
+                return !crate::valid_runtime_usage_attribution(&self.attribution);
+            }
             !allowed.contains(&k.as_str())
                 || !v.is_null()
                     && if k == "estimatedCostUsd" {

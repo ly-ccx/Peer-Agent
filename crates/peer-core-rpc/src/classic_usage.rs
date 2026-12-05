@@ -1,9 +1,7 @@
 //! Classic Usage statistics & cache hit rate RPC handlers (`classic.usage.*`).
 
 use crate::{protocol::RpcError, server::ServerContext};
-use peer_store::usage_queries::{
-    collect_cache_hit_rate, collect_usage_daily, collect_usage_day, collect_usage_stats,
-};
+use peer_runtime::usage_snapshot::{ClassicProjection, Query, snapshot};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -36,51 +34,76 @@ struct DayParams {
     local_offset_minutes: i32,
 }
 
-pub fn handle_stats(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
+async fn project(ctx: &ServerContext, projection: ClassicProjection) -> Result<Value, RpcError> {
+    let query = Query {
+        classic: Some(projection),
+        ..Query::default()
+    };
+    snapshot(
+        &ctx.config.data_home,
+        query,
+        &ctx.peer.shutdown_child_token(),
+    )
+    .await
+    .map_err(RpcError::internal_error)?
+    .classic
+    .ok_or_else(|| RpcError::internal_error("usage_projection_unavailable"))
+}
+
+pub async fn handle_stats(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let params: StatsParams = if params_val.is_null() {
         StatsParams::default()
     } else {
         serde_json::from_value(params_val)
             .map_err(|err| RpcError::invalid_params(format!("Invalid usage.stats params: {err}")))?
     };
-    Ok(collect_usage_stats(
-        &ctx.config.data_home,
-        params.generated_at.as_deref(),
-    ))
+    project(
+        ctx,
+        ClassicProjection::Stats {
+            generated_at: params.generated_at,
+        },
+    )
+    .await
 }
 
-pub fn handle_daily(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
+pub async fn handle_daily(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let params: DailyParams = if params_val.is_null() {
         DailyParams::default()
     } else {
         serde_json::from_value(params_val)
             .map_err(|err| RpcError::invalid_params(format!("Invalid usage.daily params: {err}")))?
     };
-    Ok(collect_usage_daily(
-        &ctx.config.data_home,
-        params.range.as_deref(),
-        params.now.as_deref(),
-        params.local_offset_minutes,
-    ))
+    project(
+        ctx,
+        ClassicProjection::Daily {
+            range: params.range,
+            now: params.now,
+            local_offset_minutes: params.local_offset_minutes,
+        },
+    )
+    .await
 }
 
-pub fn handle_day(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
+pub async fn handle_day(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let params: DayParams = if params_val.is_null() {
         DayParams::default()
     } else {
         serde_json::from_value(params_val)
             .map_err(|err| RpcError::invalid_params(format!("Invalid usage.day params: {err}")))?
     };
-    Ok(collect_usage_day(
-        &ctx.config.data_home,
-        params.date.as_deref(),
-        params.now.as_deref(),
-        params.local_offset_minutes,
-    ))
+    project(
+        ctx,
+        ClassicProjection::Day {
+            date: params.date,
+            now: params.now,
+            local_offset_minutes: params.local_offset_minutes,
+        },
+    )
+    .await
 }
 
-pub fn handle_cache_hit_rate(ctx: &ServerContext) -> Result<Value, RpcError> {
-    Ok(collect_cache_hit_rate(&ctx.config.data_home))
+pub async fn handle_cache_hit_rate(ctx: &ServerContext) -> Result<Value, RpcError> {
+    project(ctx, ClassicProjection::CacheHitRate).await
 }
 
 #[derive(Deserialize)]
@@ -98,16 +121,30 @@ struct ChannelBudgetUpdate {
     config: peer_protocol::ChannelSpendBudgetConfig,
 }
 
-pub fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub async fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let query: ChannelBudgetQuery = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("Invalid channel budget query"))?;
-    let budget = peer_store::channel_budget::channel_budget(
+    let snapshot = snapshot(
         &ctx.config.data_home,
-        &query.group_id,
-        query.now_utc.as_deref(),
+        Query {
+            budget_at: query.now_utc,
+            filters: peer_store::usage_index::Filter {
+                group_id: Some(query.group_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &ctx.peer.shutdown_child_token(),
     )
-    .map_err(|err| RpcError::invalid_params(err.code()))?;
-    serde_json::to_value(budget).map_err(|_| RpcError::internal_error("channel_budget_unavailable"))
+    .await
+    .map_err(RpcError::invalid_params)?;
+    snapshot.l4.get("budget").cloned().ok_or_else(|| {
+        RpcError::invalid_params(
+            snapshot.l4["missingReason"]
+                .as_str()
+                .unwrap_or("channel_budget_unavailable"),
+        )
+    })
 }
 
 pub fn handle_save_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

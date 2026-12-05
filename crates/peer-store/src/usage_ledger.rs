@@ -163,11 +163,35 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
             row[key] = v;
         }
     }
+    if peer_protocol::RUNTIME_USAGE_FIELDS
+        .iter()
+        .any(|key| attribution.get(*key).is_some())
+    {
+        row["schemaVersion"] = json!(2);
+        for key in peer_protocol::RUNTIME_USAGE_FIELDS {
+            if let Some(value) = attribution.get(*key) {
+                row[*key] = value.clone();
+            }
+        }
+    }
     row["totalTokens"] = total(&row)?;
     validate_row(&row)?;
     Ok(row)
 }
 fn validate_row(row: &Value) -> Result<()> {
+    match row.get("schemaVersion").and_then(Value::as_u64) {
+        None if row.get("schemaVersion").is_none() => (),
+        Some(1) => (),
+        Some(2) if peer_protocol::valid_runtime_usage_attribution(row) => (),
+        _ => return Err(invalid()),
+    }
+    if row.get("schemaVersion").and_then(Value::as_u64) != Some(2)
+        && peer_protocol::RUNTIME_USAGE_FIELDS
+            .iter()
+            .any(|key| row.get(*key).is_some())
+    {
+        return Err(invalid());
+    }
     if row["usageScope"] != "runtime_turn"
         || text(&row["id"]).is_null()
         || text(&row["conversationId"]).is_null()
@@ -352,7 +376,14 @@ fn recover(
     intent: &mut Value,
 ) -> Result<()> {
     let prefix = integer(&intent["prefixBytes"])?;
-    if integer(&intent["schemaVersion"])? != SCHEMA_VERSION
+    if !matches!(integer(&intent["schemaVersion"])?, 1 | 2)
+        || intent["schemaVersion"].as_u64()
+            != Some(
+                intent["ledgerRow"]
+                    .get("schemaVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+            )
         || intent["ledgerRelative"] != relative
         || !intent["prefixBytes"].is_number()
         || !intent["prefixSha256"].as_str().is_some_and(|s| {
@@ -573,7 +604,11 @@ impl ConversationStore {
                 "pricingSource",
                 "role",
                 "workspaceId",
-            ] {
+            ]
+            .iter()
+            .chain(peer_protocol::RUNTIME_USAGE_FIELDS)
+            .copied()
+            {
                 if !row[key].is_null() && !equal(&old[key], &row[key])? {
                     return Err(StoreError::UsageConflict);
                 }
@@ -583,7 +618,7 @@ impl ConversationStore {
             ));
         }
         let ledger_line = format!("{}\n", javascript_json_string(&row).map_err(|_| invalid())?);
-        let mut intent = json!({"schemaVersion":SCHEMA_VERSION,"ledgerRelative":LEDGER_RELATIVE,"conversationId":id,"before":counters(&rows[pos]),"after":next(&rows[pos],&row)?,"ledgerRow":row,"ledgerLine":ledger_line,"prefixBytes":s.length,"prefixSha256":s.sha256});
+        let mut intent = json!({"schemaVersion":row["schemaVersion"].as_u64().unwrap_or(SCHEMA_VERSION),"ledgerRelative":LEDGER_RELATIVE,"conversationId":id,"before":counters(&rows[pos]),"after":next(&rows[pos],&row)?,"ledgerRow":row,"ledgerLine":ledger_line,"prefixBytes":s.length,"prefixSha256":s.sha256});
         let encoded = encode(&intent, INTENT_BYTES)?;
         log::check_cancel(cancel)?;
         log::replace(transaction, &encoded, cancel)?;

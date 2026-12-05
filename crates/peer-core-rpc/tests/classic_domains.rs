@@ -583,6 +583,27 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
         .clone();
     assert_eq!(day["hours"][2]["requestCount"], 2);
 
+    let snapshot = client
+        .call("usage.snapshot", json!({"schemaVersion":1}))
+        .await["result"]
+        .clone();
+    assert_eq!(snapshot["schemaVersion"], 1);
+    let totals = &snapshot["l1"]["page"]["totals"];
+    assert_eq!(
+        totals["providerRequestCount"],
+        day["hours"][2]["requestCount"]
+    );
+    assert_eq!(totals["inputTokens"], 150);
+    assert_eq!(totals["outputTokens"], 30);
+    assert_eq!(totals["unknownRequestCounts"], 0);
+    let catalog = client.call("runtime.list", json!({})).await;
+    assert_eq!(
+        catalog["result"]["kinds"],
+        json!(["peer", "codex", "claude_code"])
+    );
+    let native = client.call("runtime.probe", json!({"kind":"peer"})).await;
+    assert_eq!(native["result"]["capabilities"]["supportsDirectChat"], true);
+
     let cache = client.call("classic.usage.cacheHitRate", json!({})).await["result"].clone();
     assert_eq!(cache["byForm"]["first"]["count"], 1);
     assert_eq!(cache["byForm"]["steady"]["count"], 1);

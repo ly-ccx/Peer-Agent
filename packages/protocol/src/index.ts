@@ -88,6 +88,9 @@ export type {
   RuntimeTurnUsage,
   NativeRuntimeUsageSnapshot,
   NativeUsageRecoveryProgress,
+  UnifiedUsageQuery,
+  UnifiedUsageSnapshot,
+  UsageObservationPage,
   UsageAmounts,
   UsageScope,
 } from './usage-accounting.ts';

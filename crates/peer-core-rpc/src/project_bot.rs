@@ -220,8 +220,23 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
     };
     let ws = obj.get("workspaceId").and_then(Value::as_str).unwrap_or("");
     let store = BotProfileStore::new(&ctx.config.data_home);
-    let Some(existing) = store.read(ws) else {
-        return Ok(ok_fail("NOT_FOUND"));
+    let existing = match store.read_strict(ws) {
+        Ok(Some(profile)) => profile,
+        Ok(None) => return Ok(ok_fail("NOT_FOUND")),
+        Err(error) => return Ok(ok_fail(error.code)),
+    };
+    let binding = match obj.get("runtimeBinding") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => {
+            let Ok(binding) = serde_json::from_value(value.clone()) else {
+                return Ok(ok_fail("invalid_runtime_binding"));
+            };
+            if let Err(code) = peer_runtime::harness::RuntimeCatalog::validate_binding(&binding) {
+                return Ok(ok_fail(code));
+            }
+            Some(Some(binding))
+        }
     };
     if existing.status == "archived" {
         return Ok(ok_fail("NOT_FOUND"));
@@ -452,6 +467,11 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         }
     }
 
+    if let Some(patch) = binding
+        && let Err(error) = store.set_runtime_binding(ws, patch)
+    {
+        return Ok(ok_fail(error.code));
+    }
     if model_changed {
         let host = ctx.project_host.host();
         host.clear_workspace_failure_holds(ws);

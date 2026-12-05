@@ -619,6 +619,19 @@ impl ProjectAgentRunner {
     ) -> TurnEndKind {
         let formatted = err.format_diagnostic();
         if !cancel.is_cancelled() {
+            if let Some(frozen) = ctx.runtime
+                && let Some(receipt) = crate::runtime_binding::interruption(
+                    &self.data_home,
+                    ctx.model_provider,
+                    frozen,
+                    ctx.conversation_id,
+                    ctx.matter_id,
+                    err,
+                )
+                && let Ok(mut latest) = ctx.interruption.lock()
+            {
+                *latest = Some(receipt);
+            }
             let signal = if err.code == ModelError::AUTH_REJECTED {
                 Some(FailureHoldSignal::AuthRejected)
             } else if err.is_usage_limit() {
@@ -675,7 +688,7 @@ impl ProjectAgentRunner {
             Ok(out) => (out.tripped, out.open_until),
             Err(_) => (false, None),
         };
-        let (content, meta) = if tripped {
+        let (content, mut meta) = if tripped {
             let mut m = json!({
                 "circuitOpenUntil": open_until,
                 "errorCode": code,
@@ -706,6 +719,11 @@ impl ProjectAgentRunner {
             }
             (format!("代理暂时不可用：{reason}"), m)
         };
+        if let Ok(mut interruption) = ctx.interruption.lock()
+            && let Some(receipt) = interruption.take()
+        {
+            meta["usageInterruption"] = receipt;
+        }
         let at = now_iso();
         let card = ctx.conv_store.append_message_idempotent(
             ctx.conversation_id,
@@ -748,6 +766,10 @@ impl ProjectAgentRunner {
 }
 
 struct TurnFailureCtx<'a> {
+    runtime: Option<&'a peer_protocol::runtime_harness::RuntimeFrozenIdentity>,
+    model_provider: &'a str,
+    matter_id: Option<&'a str>,
+    interruption: Mutex<Option<Value>>,
     conv_store: &'a ConversationStore,
     workspace_id: &'a str,
     conversation_id: &'a str,
@@ -2672,7 +2694,7 @@ impl ProjectAgentRunner {
         } else {
             Vec::new()
         };
-        let profile = BotProfileStore::new(&self.data_home).read(opts.workspace_id);
+        let profile = BotProfileStore::new(&self.data_home).read_strict(opts.workspace_id)?;
         let global = profile.as_ref().is_some_and(BotProfile::is_global);
         let non_git_global = global
             && opts
@@ -2813,6 +2835,74 @@ impl ProjectAgentRunner {
                     .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))
             })
             .transpose()?;
+        let requested = opts
+            .user_inputs
+            .first()
+            .and_then(|input| input.runtime_override.as_ref())
+            .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
+        let mut selected = None;
+        if direct_reissue.is_none()
+            && let Some(binding) = requested
+        {
+            crate::runtime_binding::admit(binding, peer_runtime::harness::HarnessRole::Direct)
+                .await?;
+            if binding.model.is_some() || binding.effort.is_some() {
+                let exact = peer_runtime::model_catalog::resolve_harness_model(
+                    &self.data_home,
+                    "project_agent",
+                    profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                    binding,
+                )
+                .map_err(|e| ProjectError::new(e.code, e.detail))?;
+                selected = Some(
+                    peer_runtime::model_config::load_model(
+                        &self.data_home,
+                        &exact.selection,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|e| ProjectError::code(e.code))?,
+                );
+            }
+        }
+        let model = selected.as_ref().unwrap_or(model);
+        let frozen_runtime = if direct_reissue.is_some() {
+            let snapshot = conv_store.read_committed_message(
+                opts.conversation_id,
+                &direct_recovery::intake_id(&turn_id),
+            )?;
+            snapshot
+                .history
+                .messages
+                .iter()
+                .find_map(|m| m.get("runtimeIdentity"))
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))
+                .and_then(
+                    |identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity>| {
+                        if let Some(snapshot) = &identity {
+                            if snapshot.turn_id != turn_id {
+                                return Err(ProjectError::code("frozen_runtime_unavailable"));
+                            }
+                            crate::runtime_binding::validate_frozen(
+                                &self.data_home,
+                                snapshot,
+                                model,
+                            )?;
+                        }
+                        Ok(identity)
+                    },
+                )?
+        } else {
+            Some(crate::runtime_binding::freeze_direct(
+                &self.data_home,
+                profile.as_ref(),
+                model,
+                &turn_id,
+            )?)
+        };
         if direct_reissue.is_none() && !cancel.is_cancelled() {
             direct_recovery::record_intake(
                 &conv_store,
@@ -2820,6 +2910,9 @@ impl ProjectAgentRunner {
                 &turn_id,
                 &intake_digest,
                 matter_context.as_ref(),
+                frozen_runtime
+                    .as_ref()
+                    .ok_or_else(|| ProjectError::code("runtime_identity_required"))?,
             )?;
         }
         let provider_scope = match &thread {
@@ -4037,6 +4130,10 @@ impl ProjectAgentRunner {
             None => (None, Vec::new()),
         };
         let failure_ctx = TurnFailureCtx {
+            runtime: frozen_runtime.as_ref(),
+            model_provider: model.provider_id(),
+            matter_id: matter_context.as_ref().and_then(|m| m["matterId"].as_str()),
+            interruption: Mutex::default(),
             conv_store: &conv_store,
             workspace_id: opts.workspace_id,
             conversation_id: opts.conversation_id,
@@ -4106,8 +4203,10 @@ impl ProjectAgentRunner {
                 recovered_call_id = Some(call_id);
                 Some(peer_runtime::model::ModelTurn::recovered_tool_call(call))
             } else {
-                match self
-                    .call_model_with_retry(
+                use peer_runtime::harness::{HarnessRuntime, RuntimeCatalog};
+                match RuntimeCatalog::native_driver(frozen_runtime.as_ref())
+                    .map_err(ProjectError::code)?
+                    .drive(self.call_model_with_retry(
                         model,
                         opts.workspace_id,
                         opts.conversation_id,
@@ -4121,7 +4220,7 @@ impl ProjectAgentRunner {
                         cancel,
                         (&context_id, compaction_epoch, &fingerprints),
                         &memory_send,
-                    )
+                    ))
                     .await
                 {
                     Ok(t) => Some(t),
@@ -5350,7 +5449,7 @@ impl ProjectAgentRunner {
                         model.provider_id().to_owned()
                     }
                 });
-            let attribution = json!({
+            let mut attribution = json!({
                 "id": format!("bot_turn_{turn_id}"),
                 "streamId": turn_id,
                 "role": "project_agent",
@@ -5359,6 +5458,13 @@ impl ProjectAgentRunner {
                 "providerName": model.provider(),
                 "modelProviderId": model_provider_id,
             });
+            if let Some(identity) = &frozen_runtime {
+                identity.attribute(
+                    &mut attribution,
+                    opts.workspace_id,
+                    matter_context.as_ref().and_then(|m| m["matterId"].as_str()),
+                );
+            }
             let settle = || {
                 conv_store.record_runtime_turn_usage(
                     opts.conversation_id,
@@ -5542,6 +5648,7 @@ impl ProjectAgentRunner {
             "workId": work_id,
             "traceSummary": trace_summary,
             "diagnosticTiming": diagnostic_timing,
+            "runtimeIdentity": frozen_runtime,
         });
         if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield {
             meta["yieldCount"] = json!(yield_count + 1);
