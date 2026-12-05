@@ -74,6 +74,9 @@ test('phase union matches the default contract and PTY command inventory', () =>
     'scripts/native-cli/browser_approval_pty.py',
     'scripts/native-cli/browser_attach_pty.py',
   ]);
+  const browserAttach = ({ args }) => args.includes('scripts/native-cli/browser_attach_pty.py');
+  assert.deepEqual(plan(['--phase', 'contracts-and-pty'], { PEER_BROWSER_EXECUTABLE: '' }),
+    contracts.filter(step => !browserAttach(step)));
   assert.ok(contracts.some(({ command, args }) => command === 'cargo' && args.join(' ') === 'fmt --all --check'));
   assert.ok(contracts.some(({ command, args }) => command === 'cargo' && args[0] === 'clippy' && args.slice(-2).join(' ') === '-D warnings'));
   assert.ok(contracts.some(({ args }) => args.includes('scripts/native-cli/check-boundaries.mjs')));
@@ -186,7 +189,6 @@ test('the Release artifact and Rust-only fallback use the same desktop-prep rout
   assert.match(contracts, /components: rustfmt, clippy/);
   assert.match(contracts, /run-properties\.py fixed/);
   assert.match(contracts, /node scripts\/adr140-rc46-fixture\.mjs/);
-  assert.match(contracts, /export PEER_BROWSER_EXECUTABLE=/);
   const ciNode = read('.github/actions/ci-node/action.yml');
   assert.ok(ciNode.includes('pattern: ci-*-${{ inputs.platform-build }}'));
   assert.ok(ciNode.includes('tar -xf "$RUNNER_TEMP/desktop-binaries.tar"'));

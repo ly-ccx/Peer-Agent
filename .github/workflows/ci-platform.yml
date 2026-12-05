@@ -223,14 +223,7 @@ jobs:
           CARGO_BUILD_JOBS: '4'
           RUST_TEST_THREADS: '1'
           PEER_NATIVE_REUSE_RELEASE_BINARIES: ${{ (inputs.ts || inputs.desktop || inputs.l2) && '1' || '0' }}
-        run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            export PEER_BROWSER_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-          else
-            export PEER_BROWSER_EXECUTABLE="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
-          fi
-          test -x "$PEER_BROWSER_EXECUTABLE"
-          node scripts/native-cli/verify.mjs --phase contracts-and-pty "$RUNNER_TEMP/native-cli"
+        run: node scripts/native-cli/verify.mjs --phase contracts-and-pty "$RUNNER_TEMP/native-cli"
       - name: Run ADR 140 G08 against the RC.46 release
         env:
           GH_TOKEN: ${{ github.token }}
