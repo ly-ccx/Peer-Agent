@@ -83,14 +83,23 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   await composer.locator('.bot-attachment-remove').click();
   await input.fill('');
   await composer.locator('.bot-attach-button').focus();
-  await page.keyboard.press('Tab');
-  assert.equal(await composer.locator('.bot-access-picker > button').evaluate(node => node === document.activeElement), true);
-  await page.keyboard.press('Tab');
-  assert.equal(await composer.locator('.bot-model-picker > .model-selection-trigger').evaluate(node => node === document.activeElement), true);
+  const model = composer.locator('.bot-model-picker > .model-selection-trigger');
+  for (const selector of [
+    '.bot-access-picker > button',
+    '.bot-composer-runtime-picker .pa-dropdown-trigger',
+    '.bot-model-picker > .model-selection-trigger',
+  ]) {
+    const control = composer.locator(selector);
+    assert.equal(await control.isVisible(), true, selector);
+    await page.keyboard.press('Tab');
+    assert.equal(await control.evaluate(node => node === document.activeElement), true, selector);
+  }
   await page.keyboard.press('Enter');
-  await page.locator('.model-selection-panel').waitFor();
+  const modelPanel = page.locator('.model-selection-panel');
+  await modelPanel.waitFor();
   await page.keyboard.press('Escape');
-  assert.equal(await composer.locator('.bot-model-picker > .model-selection-trigger').evaluate(node => node === document.activeElement), true);
+  await modelPanel.waitFor({ state: 'hidden' });
+  assert.equal(await model.evaluate(node => node === document.activeElement), true);
   await input.fill(originalText);
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);

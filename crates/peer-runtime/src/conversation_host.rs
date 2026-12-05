@@ -471,6 +471,8 @@ pub struct DelegatedCriterionFact {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DelegatedTaskContract {
     pub session_id: String,
+    /// Host-owned Plan binding for Tool Result provenance.
+    pub plan_id: Option<String>,
     pub title: String,
     pub goal: String,
     pub success_criteria: Vec<DelegatedCriterionFact>,

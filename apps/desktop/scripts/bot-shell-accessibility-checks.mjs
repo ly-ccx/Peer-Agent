@@ -9,8 +9,9 @@ import { checkScopedOverlayDismissal } from './bot-work-panel-checks.mjs';
 export async function checkQuickChatShortcutSettingsAbsent({ page, report }) {
   await page.locator('.settings-nav').getByRole('button', { name: /^(快捷键|Keyboard shortcuts)$/ }).click();
   const shortcuts = page.locator('.shortcuts-panel');
-  await shortcuts.locator('[data-action="newTask"]').waitFor();
-  assert.equal(await shortcuts.locator('.shortcut-row').count(), 1);
+  await shortcuts.locator('[data-action="newBot"]').waitFor();
+  assert.deepEqual(await shortcuts.locator('[data-action]').evaluateAll(rows => rows.map(row => row.dataset.action).sort()),
+    ['filterBots', 'globalSearch', 'newBot', 'newConversation', 'toggleDrawer', 'toggleSidebar']);
   assert.equal(await shortcuts.getByText(/Quick Chat|快速会话|全局快捷键/).count(), 0);
   report.quickChatRetirement = { ...report.quickChatRetirement, settingsEntryAbsent: true };
 }

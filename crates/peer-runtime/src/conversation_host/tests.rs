@@ -1253,6 +1253,7 @@ fn read_only_bot_at_level(
     NativeConversationRuntime::new(root.path(), access).with_delegated_contract(
         DelegatedTaskContract {
             session_id: "read-scope-task".into(),
+            plan_id: Some("read-scope-plan".into()),
             title: "Observe paths".into(),
             goal: "Report which paths contain a repository.".into(),
             read_only: true,
@@ -1350,6 +1351,10 @@ async fn adr152_g07_batch_search_shares_authorized_walks_and_skips_generated_dir
     let committed = canonical_tool(data.path(), &outcome.session_id);
     let call = committed["segments"][0]["toolCallId"].as_str().unwrap();
     let reference = format!("tool-result://{call}");
+    assert_eq!(
+        committed["segments"][0]["result"]["evidence"]["hostPlanId"],
+        "read-scope-plan"
+    );
     assert!(
         store
             .owns_tool_references(&outcome.session_id, &[&reference])

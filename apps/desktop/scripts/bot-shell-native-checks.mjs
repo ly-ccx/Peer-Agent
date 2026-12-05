@@ -314,6 +314,18 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   assert.equal(segment.result.evidence.toolCallId, segment.toolCallId);
   assert.equal(segment.result.evidence.permissionGrantId, grant.grantId);
   assert.equal(segment.result.evidence.hostPlanId, child.planId);
+  // ADR 152 D1 resolves the committed Tool Call, Result and Grant through the owning Plan.
+  const evidenceRef = `tool-result://${segment.toolCallId}`;
+  const context = { workspaceId: bot.workspaceId, matterId, task: { planId: child.planId, sessionId: child.sessionId } };
+  const evidence = await page.evaluate(params => window.peerAgent.projectAgentReadEvidence(params), { evidenceRef, context });
+  assert.equal(evidence.deliveryStatus, 'available', JSON.stringify(evidence));
+  assert.equal(evidence.source?.evidenceRef, evidenceRef);
+  assert.equal(evidence.source?.toolName, 'read_file');
+  const forged = await page.evaluate(params => window.peerAgent.projectAgentReadEvidence(params), {
+    evidenceRef, context: { ...context, task: { ...context.task, sessionId: 'forged-session' } },
+  });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.code, 'SCOPE_DENIED');
   const reference = thread(page).locator(`.bot-reply-task-references [data-session-id="${child.sessionId}"]`).last();
   const original = '返回主会话后保留草稿';
   await composer.fill(original);

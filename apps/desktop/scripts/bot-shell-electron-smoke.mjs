@@ -635,23 +635,29 @@ async function checkRetiredQuickChat({ legacySettings = false } = {}) {
     candidates.filter(accelerator => globalShortcut.isRegistered(accelerator)), accelerators);
   assert.deepEqual(registered, [], 'no default or previously configured Quick Chat accelerator is registered');
 
-  const intercepted = await page.evaluate(() => {
-    const target = document.activeElement ?? document.body;
-    return [{ metaKey: true }, { ctrlKey: true }].some(modifiers =>
-      !target.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'N', shiftKey: true, bubbles: true, cancelable: true, ...modifiers,
-      })));
-  });
-  assert.equal(intercepted, false, 'the renderer leaves the former accelerator available');
+  const primary = process.platform === 'darwin' ? 'Meta' : 'Control';
+  const sheet = page.getByRole('dialog').and(page.locator('.bot-new-sheet'));
+  assert.equal(await sheet.count(), 0);
+  await page.keyboard.press(`${primary}+Shift+N`);
+  await sheet.waitFor();
   assert.equal(app.windows().some(window =>
     ['quick-chat', 'quick-chat-popover'].includes(new URL(window.url()).searchParams.get('window'))), false);
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'detached' });
   report.quickChatRetirement = {
     ...report.quickChatRetirement,
     globalAcceleratorReleased: true,
-    rendererAcceleratorReleased: true,
+    rendererAcceleratorOpensNewBot: true,
     windowsAbsent: true,
   };
   if (legacySettings) {
+    const intercepted = await page.evaluate(({ key, isMac }) => {
+      const target = document.activeElement ?? document.body;
+      return !target.dispatchEvent(new KeyboardEvent('keydown', {
+        key, shiftKey: true, metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true,
+      }));
+    }, { key: legacyQuickChatAccelerator.split('+').at(-1), isMac: primary === 'Meta' });
+    assert.equal(intercepted, false, 'the renderer leaves the previously configured Quick Chat chord available');
     const shortcuts = await page.evaluate(async () => (await window.peerAgent.getSettings()).shortcuts);
     assert.equal(Object.hasOwn(shortcuts, 'quickChat'), false);
     assert.equal(shortcuts.newTask, 'CommandOrControl+T');
@@ -659,7 +665,7 @@ async function checkRetiredQuickChat({ legacySettings = false } = {}) {
     await page.locator('.bot-settings-button').click();
     await checkQuickChatShortcutSettingsAbsent({ page, report });
   }
-  report.checks.push('former Quick Chat accelerator is released and no floating window is created');
+  report.checks.push('Quick Chat global accelerators are released and the window shortcut opens only the New Bot sheet');
 }
 const attentionNative = createAttentionNativeController({ commandFile: attentionCommand, receiptFile: attentionReceipt, until });
 const checkTypography = async () => {

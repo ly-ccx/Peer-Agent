@@ -737,8 +737,14 @@ impl Host<'_> {
             .await
             .map_err(|_| HostError("artifact_unavailable"))?
             .map_err(HostError)?;
-        if let Some(worker) = &self.worker {
-            result["evidence"]["hostPlanId"] = json!(worker.lease.plan_id());
+        let plan_id = self
+            .worker
+            .as_ref()
+            .map(|worker| worker.lease.plan_id())
+            .or_else(|| self.delegated_contract.as_ref()?.plan_id.as_deref())
+            .map(str::to_owned);
+        if let Some(plan_id) = &plan_id {
+            result["evidence"]["hostPlanId"] = json!(plan_id);
         }
         let all_grants = std::iter::once(grant.facts.clone())
             .chain(grant.additional.clone())
@@ -759,7 +765,7 @@ impl Host<'_> {
         // that reference when handing off to a potentially slow output port.
         let evidence_ref = (HostToolEvidence {
             conversation_id: &self.identity.conversation_id,
-            plan_id: self.worker.as_ref().map(|worker| worker.lease.plan_id()),
+            plan_id: plan_id.as_deref(),
             stream_id: Some(&self.identity.stream_id),
             tool_name: &name,
             capability_id: &capability,
