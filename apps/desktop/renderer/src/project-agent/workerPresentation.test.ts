@@ -11,6 +11,7 @@ import { createI18n } from '@peer-agent/i18n';
 import { canCancelTask, indexBotWork, replyTaskReferences, replyWork, workProgress } from './state/botWorkState.ts';
 import { recencyBucketOf, sidebarActiveSessionsOf, summarizeActiveSessions } from './state/botNavigationState.ts';
 import type { BotListItem, BotProfile } from '@peer-agent/protocol';
+import { conversationRuntimeKind } from './state/frozenRuntime.ts';
 import { normalizeBotMessage } from './state/botConversationState.ts';
 import { readDrawerSession } from './state/drawerState.ts';
 import * as status from './state/workerStatus.ts';
@@ -49,6 +50,7 @@ const icons = {
   PeerIcon: ({ name, className }: { name: string; className?: string }) => createElement('svg', { 'data-icon': name, className }),
 };
 const { BotSidebarTasks } = loadComponent<{ BotSidebarTasks: typeof SidebarTree }>('./BotSidebarTasks.tsx', {
+  './ExecutorIcon': executors,
   './state/botListState': { formatBotListTime },
   './state/sidebarSubtasks': { sidebarSubtaskOwner },
   './state/workerStatus': status,
@@ -488,4 +490,59 @@ test('withdrawal uses the shared confirmation before invoking cancel and leaves 
   assert.deepEqual(rpcCalls[1], { workspaceId: 'ws', sessionId: 'check', reason: 'user_cancelled' });
   assert.equal(prompts.length, 2);
   assert.equal(refreshes, 2);
+});
+
+test('frozen runtime identity survives message, approval, task and Matter rendering independently of bot settings', () => {
+  const identity = { runRuntimeKind: 'claude_code' as const };
+  const msg = normalizeBotMessage({ id: 'turn', kind: 'agent_turn', meta: { runtimeIdentity: identity },
+    cards: [{ kind: 'approval', cardId: 'approval', runtimeIdentity: identity }] });
+  assert.equal(msg?.meta.runtimeIdentity?.runRuntimeKind, 'claude_code');
+  assert.equal(msg?.cards[0]?.runtimeIdentity?.runRuntimeKind, 'claude_code');
+  const session = readDrawerSession({ sessionId: 'run', runtimeIdentity: identity, status: 'running' });
+  const badge = (value?: typeof session) => renderToStaticMarkup(createElement(executors.FrozenExecutorBadge, { identity: value?.runtimeIdentity }));
+  assert.match(badge(session), /data-executor-kind="claude-code"/);
+  assert.equal(badge(readDrawerSession({ sessionId: 'old', runtimeBinding: { kind: 'codex' } })), '');
+  assert.equal(badge(readDrawerSession({ sessionId: 'old', runtimeIdentity: { runRuntimeKind: 'future' } })), '');
+  assert.equal(executors.executorKindFromRuntime('acp', 'gemini-cli'), 'gemini-cli');
+  assert.equal(executors.executorKindFromRuntime('acp', 'opencode'), 'opencode');
+  assert.equal(executors.executorKindFromRuntime('acp', 'unregistered'), 'acp');
+});
+
+test('retry groups use the frozen identity of the specific reply turn', () => {
+  const turn = (id: string, kind: string | undefined) => normalizeBotMessage({
+    id, kind: 'agent_turn', meta: kind ? { runtimeIdentity: { runRuntimeKind: kind } } : {},
+  })!;
+  const messages = [turn('old', 'codex'), turn('current', 'claude_code')];
+  const group = { type: 'reply' as const, id: 'aggregate', messages, aliases: [], replyTo: [], paragraphs: [] };
+  const reply = (turnId: string) => normalizeBotMessage({ id: 'reply', kind: 'agent_reply', turnId })!;
+  assert.equal(conversationRuntimeKind({ ...group, message: reply('current') }), 'claude_code');
+  assert.equal(conversationRuntimeKind({ ...group, message: reply('unknown') }), undefined);
+});
+
+test('approval receipts, work rows and Matter subruns render only their own frozen identity', () => {
+  const { ApprovalReceipt } = loadComponent<typeof import('./conversation/ApprovalReceipt')>('./conversation/ApprovalReceipt.tsx', {
+    '../ExecutorIcon': executors, '../../ui/icons': icons, './approvalPresentation': {},
+  });
+  const { MatterRunDock } = loadComponent<typeof import('./matter/MatterRunDock')>('./matter/MatterRunDock.tsx', {
+    '../ExecutorIcon': executors, '../../ui/icons': icons, '../state/TaskCancellation': {},
+    './MatterPrimitives': { runSession: () => null, matterRunRole: () => 'worker', matterRunStatusLabel: () => 'completed' },
+    './matterState': { matterRunKey: () => 'run' }, '../state/taskExecutionDuration': {},
+  });
+  for (const external of [true, false]) {
+    const identity = external ? { runRuntimeKind: 'claude_code' as const } : undefined;
+    const session = readDrawerSession({ sessionId: 'run', status: 'running', runtimeIdentity: identity, runtimeBinding: { kind: 'codex' } })!;
+    const work = indexBotWork([session], true);
+    const rows = sidebarActiveSessionsOf({} as BotListItem, [session]);
+    const run = { state: 'completed', runtimeIdentity: identity, runtimeBinding: { kind: 'codex' } } as unknown as protocol.MatterRun;
+    for (const element of [
+      createElement(ApprovalReceipt, { card: { cardId: 'decision', kind: 'approval', content: 'review', runtimeIdentity: identity }, i18n }),
+      createElement(BotWorkSessionRow, { row: workPanelState.workPanelGroups(null, work).doing[0], now: 1, i18n, onOpen() {} }),
+      createElement(BotSidebarTasks, { workspaceId: 'ws', botName: 'Peer', tasks: rows.items, total: rows.total, activeSessionId: null, expandedMore: false, i18n, onOpenTask() {}, onToggleMore() {} }),
+      createElement(MatterRunDock, { runs: [run], prs: [], workIndex: work, onRun() {}, onPr() {}, i18n }),
+    ]) {
+      const markup = renderToStaticMarkup(element);
+      assert.equal(markup.includes('data-executor-kind="claude-code"'), external);
+      assert.doesNotMatch(markup, /data-executor-kind="codex"/);
+    }
+  }
 });

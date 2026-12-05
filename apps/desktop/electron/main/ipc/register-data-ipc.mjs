@@ -7,7 +7,7 @@ function owner(owner, register) {
   return Object.freeze({ owner, register });
 }
 
-export function createDataIpcRegistrations({ conversations, promptSnapshots, usage } = {}) {
+export function createDataIpcRegistrations({ conversations, promptSnapshots, runtime, usage } = {}) {
   const conversation = {
     list: assertFunction(conversations?.list, 'conversations.list'),
     search: assertFunction(conversations?.search, 'conversations.search'),
@@ -59,6 +59,7 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, usa
     ),
   };
   const usagePorts = {
+    snapshot: assertFunction(usage?.snapshot, 'usage.snapshot'),
     stats: assertFunction(usage?.stats, 'usage.stats'),
     daily: assertFunction(usage?.daily, 'usage.daily'),
     day: assertFunction(usage?.day, 'usage.day'),
@@ -116,7 +117,12 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, usa
           limit: params?.limit,
         }));
     }),
+    owner('runtime-ipc', (ipc) => {
+      ipc.handle('runtime:list', () => runtime.list());
+      ipc.handle('runtime:probe', (_event, params) => runtime.probe(params));
+    }),
     owner('usage-ipc', (ipc) => {
+      ipc.handle('usage:snapshot', (_event, query = {}) => usagePorts.snapshot(query));
       ipc.handle('usage:stats', () => usagePorts.stats());
       ipc.handle('usage:daily', (_event, params) => usagePorts.daily({ range: params?.range }));
       ipc.handle('usage:day', (_event, params) => usagePorts.day({ date: params?.date }));

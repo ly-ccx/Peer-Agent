@@ -878,6 +878,15 @@ test('E2E: Node bridge <-> peer-native core --stdio handles Classic peripheral d
   try {
     await client.start();
 
+    const engines = await bridge.runtimeList();
+    assert.deepEqual(engines.instances.map(i => i.kind), ['peer', 'codex', 'claude_code']);
+    assert.equal((await bridge.runtimeProbe({ kind: 'peer' })).kind, 'peer');
+    const unified = await bridge.usageGetSnapshot({ window: 'daily', localLogs: [] });
+    assert.equal(unified.schemaVersion, 1);
+    assert.ok(Number.isFinite(Date.parse(unified.observedAt)));
+    assert.deepEqual(unified.l2, []);
+    assert.equal(unified.l3.missingReason, 'refresh_not_requested');
+
     // 1. Conversations
     const conv = await bridge.createConversation({
       title: '',
@@ -1776,6 +1785,14 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
     assert.equal(updated.profile.planApproval, 'always');
     assert.equal(updated.profile.acceptancePolicy, 'confirm');
 
+    const binding = await appService.updateProfile({ workspaceId, runtimeBinding: { kind: 'peer' } });
+    assert.equal(binding.profile.runtimeBinding.kind, 'peer');
+    const rejected = await appService.updateProfile({ workspaceId, runtimeBinding: { kind: 'codex' } });
+    assert.equal(rejected.ok, false);
+    assert.ok(['runtime_not_installed', 'runtime_hard_round_limit_unverified'].includes(rejected.code));
+    const cleared = await appService.updateProfile({ workspaceId, runtimeBinding: null });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.profile.runtimeBinding ?? null, null);
     const imgUploaded = await appService.updateProfile({ workspaceId, chooseAvatar: true });
     assert.equal(imgUploaded.ok, true);
     assert.equal(imgUploaded.profile.avatar.kind, 'image');

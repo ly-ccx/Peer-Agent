@@ -24,6 +24,7 @@ export interface NavigationState {
 }
 
 export interface SidebarTaskEntry {
+  readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly sessionId: string;
   readonly title: string;
   readonly status: string;
@@ -194,6 +195,7 @@ export function sessionAttentionRank(status: string, followUp?: FollowUpProjecti
 function fromBotListSession(session: BotListSession): SidebarTaskEntry | null {
   if (!session.sessionId) return null;
   return {
+    ...(session.runtimeIdentity ? { runtimeIdentity: session.runtimeIdentity } : {}),
     sessionId: session.sessionId,
     title: session.title || session.sessionId,
     status: session.status,
@@ -209,6 +211,7 @@ function fromBotListSession(session: BotListSession): SidebarTaskEntry | null {
 
 function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
   return {
+    ...(session.runtimeIdentity ? { runtimeIdentity: session.runtimeIdentity } : {}),
     sessionId: session.sessionId,
     title: session.title || session.sessionId,
     status: session.status,

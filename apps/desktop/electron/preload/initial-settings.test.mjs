@@ -42,3 +42,27 @@ test('fresh getSettings uses the async settings transport', async () => {
   assert.equal((await refreshed).projectAgent.shell, 'classic');
   assert.deepEqual(calls, ['settings:get-sync', 'settings:get', 'settings:get']);
 });
+
+test('generated preload forwards runtime bindings, one-turn overrides, explicit probes and usage filters', async () => {
+  const calls = [];
+  let api;
+  vm.runInNewContext(readFileSync(new URL('./preload.cjs', import.meta.url), 'utf8'), {
+    require: () => ({
+      contextBridge: { exposeInMainWorld: (_key, value) => { api = value; } },
+      ipcRenderer: { invoke: async (...args) => { calls.push(args); return 'receipt'; } },
+    }),
+  });
+  const binding = { kind: 'codex', model: 'engine-model', effort: 'high' };
+  const query = { localLogs: ['codex'], filters: { botId: 'local' } };
+  const cases = [
+    ['runtimeList', 'runtime:list'],
+    ['runtimeProbe', 'runtime:probe', { kind: 'codex' }],
+    ['usageGetSnapshot', 'usage:snapshot', query],
+    ['projectAgentUpdateProfile', 'project-agent:update-profile', { workspaceId: 'local', runtimeBinding: binding }],
+    ['projectAgentUpdateProfile', 'project-agent:update-profile', { workspaceId: 'local', runtimeBinding: null }],
+    ['projectAgentSubmitInput', 'project-agent:submit-input', { workspaceId: 'local', inputId: 'a', runtimeOverride: binding }],
+    ['projectAgentSubmitInput', 'project-agent:submit-input', { workspaceId: 'local', inputId: 'b' }],
+  ];
+  for (const [method, , ...args] of cases) assert.equal(await api[method](...args), 'receipt');
+  assert.deepEqual(calls, cases.map(([, ...args]) => args));
+});

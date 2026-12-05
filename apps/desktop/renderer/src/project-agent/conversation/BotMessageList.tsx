@@ -1,3 +1,5 @@
+import { conversationRuntimeKind } from '../state/frozenRuntime';
+import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
@@ -209,7 +211,7 @@ export function BotMessageList({
             && row.message.kind === 'user_input' && (['sending', 'received'].includes(row.message.pending ?? '') || followingNewInput)}
           className={`bot-thread-row${row.type === 'message' && isRetiredRecovery(row.message.cards) && !row.narration?.length ? ' is-recovery-history' : ''}`}>
         {conversationRowShowsAuthor(row) ? (
-          <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
+          <div className="bot-message-author"><BotAvatar executorKind={executorKindFromRuntime(conversationRuntimeKind(row))} avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
         ) : null}
         {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
@@ -223,7 +225,7 @@ export function BotMessageList({
             <span aria-hidden="true">{i18n.t('globalBot.conversation.boundary')}</span>
           </div>
         ) : row.message.kind === 'user_input' ? (
-          <UserBubble
+          <><FrozenExecutorBadge identity={row.message.meta.runtimeIdentity} /><UserBubble
             key={conversationRowKey(row)}
             message={row.message}
             workspaceId={workspaceId}
@@ -239,7 +241,7 @@ export function BotMessageList({
             onDiscard={onDiscard}
             onRestoreToDraft={onRestoreToDraft}
             onLocateSession={onLocateSession}
-          />
+          /></>
         ) : row.message.kind === 'agent_turn' ? (
           <article className="bot-reply" id={`bot-msg-${row.message.id}`}>
             <BotNarration segments={row.narration ?? []} />

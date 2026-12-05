@@ -1,3 +1,4 @@
+import { BotRuntimeBinding } from './BotRuntimeBinding';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { ReactNode } from 'react';
@@ -39,7 +40,8 @@ export function BotApprovalFields({ profile, busy, i18n, onChange }: PolicyProps
 }
 
 /** Controlled project policy form. All writes and validation belong to update-profile. */
-export function BotPolicyFields({ profile, models, views, busy, feedback, modelFeedback, i18n, onChange }: PolicyProps & {
+export function BotPolicyFields({ profile, models, views, busy, feedback, modelFeedback, i18n, onProfile, onChange }: PolicyProps & {
+  onProfile: (profile: BotProfile) => void;
   models: readonly ModelRoutingMenuOption[];
   views: BotModelViews;
   feedback?: ReactNode;
@@ -74,7 +76,9 @@ export function BotPolicyFields({ profile, models, views, busy, feedback, modelF
   };
   return <>
     <SettingsGroup className="bot-settings-section bot-policy-fields" title={i18n.t('projectAgent.policy.models')}>
-      {roleField('project_agent')}
+      <BotRuntimeBinding key={profile.workspaceId} profile={profile} onProfile={onProfile} zh={i18n.locale.startsWith('zh')} busy={busy}>
+        {roleField('project_agent')}
+      </BotRuntimeBinding>
     </SettingsGroup>
     <MotionDetails className="bot-settings-disclosure bot-model-advanced">
       <summary>{i18n.t('projectAgent.drawer.settings.advancedModels')}<PeerIcon name="chevronDown" size={14} /></summary>

@@ -1,3 +1,4 @@
+import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { createContext, useCallback, useContext, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotApprovalDecision } from '@peer-agent/protocol';
@@ -111,6 +112,7 @@ export function VaultApproval({
     : card.allowedDecisions?.includes('allow_once') ? singleApprovalScope(zh, highRisk) : undefined;
   return (
     <section className="bot-card approval-card" data-tone={review.tone} aria-busy={busy} data-card-id={card.cardId}>
+      <FrozenExecutorBadge identity={card.runtimeIdentity} />
       <DirectApprovalReview review={review} i18n={i18n}>
         {scope && !always && <small className="ws-approval-scope">{i18n.t('workspace.approval.scope', { scope })}</small>}
         {busy && <small role="status">{zh ? '正在提交' : 'Submitting'}</small>}

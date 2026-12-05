@@ -1677,6 +1677,11 @@ export function createClassicCoreBridge({
     autoArchiveConversations,
     deleteConversation,
     addConversationUsage,
+    runtimeList: async () => isAvailable()
+      ? requireClient().request('runtime.list', {})
+      : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },
+    runtimeProbe: async params => requireClient().request('runtime.probe', params),
+    usageGetSnapshot: async query => requireClient().request('usage.snapshot', query, { timeoutMs: 60_000 }),
     getUsageStats,
     getUsageDaily,
     getUsageDay,

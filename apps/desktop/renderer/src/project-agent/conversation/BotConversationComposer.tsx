@@ -1,3 +1,5 @@
+import { engineLabel } from '../../settings/runtimeCatalog';
+import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef } from '@peer-agent/protocol';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -233,6 +235,10 @@ export function BotConversationComposer({
 
   const modelControlsNode = useMemo(() => (
     <div className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
+      {profile.runtimeBinding && profile.runtimeBinding.kind !== 'peer' && <small className="bot-composer-runtime">
+        <ExecutorIcon kind={executorKindFromRuntime(profile.runtimeBinding.kind, profile.runtimeBinding.acpProductId)} size={14} />
+        {engineLabel(profile.runtimeBinding.kind, i18n.locale.startsWith('zh'))}
+      </small>}
       <BotModelControls
         role="project_agent"
         compact
@@ -250,6 +256,7 @@ export function BotConversationComposer({
   ), [
     modelControls,
     profile.modelPolicy,
+    profile.runtimeBinding,
     conversation.activeModelSelection,
     conversation.generating,
     i18n,

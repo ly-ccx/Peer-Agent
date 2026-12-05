@@ -19,7 +19,7 @@ import { VersionBadge } from '../app/components/VersionBadge';
 import { AttentionSheet } from './AttentionSheet';
 import { HistorySheet } from './HistorySheet';
 import { BotAvatar } from './BotAvatar';
-import { ExecutorIcon } from './ExecutorIcon';
+import { ExecutorIcon, executorKindFromRuntime } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
 import { BotList } from './BotList';
 import { NewBotSheet } from './NewBotSheet';
@@ -934,7 +934,7 @@ export function BotListShell({
                       <span>{opened.profile.displayName}</span>
                     </button>
                     <PeerIcon name="chevronRight" size={14} className="bot-crumb-sep" />
-                    <ExecutorIcon className="bot-crumb-cli" />
+                    <ExecutorIcon kind={executorKindFromRuntime(activeTaskSession?.runtimeIdentity?.runRuntimeKind)} className="bot-crumb-cli" />
                     <h1 ref={taskTitleRef} id={taskTitleId} tabIndex={-1} className="bot-crumb-current" title={activeTaskTitle}>{activeTaskTitle}</h1>
                     {activeTaskSession ? <TaskExecutionDuration surface="header" timing={activeTaskSession} i18n={i18n} /> : null}
                     {verdict?.tone ? (
@@ -983,7 +983,7 @@ export function BotListShell({
                       setDrawerMemory(current => current.open && !inspect && detailsVisible
                         ? closeDrawer(current) : openDrawer(current, 'general'));
                     }}>
-                    <BotAvatar avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
+                    <BotAvatar executorKind={executorKindFromRuntime(opened.profile.runtimeBinding?.kind, opened.profile.runtimeBinding?.acpProductId)} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
                       animate mood={openedAvatarMood} />
                     <span className="bot-main-title">{opened.profile.displayName}</span>
                   </button>
@@ -1181,7 +1181,7 @@ export function BotListShell({
                         >
                           <div className="bot-main-pick-top">
                             <BotAvatar
-                              avatar={item.profile.avatar}
+                              executorKind={executorKindFromRuntime(item.profile.runtimeBinding?.kind, item.profile.runtimeBinding?.acpProductId)} avatar={item.profile.avatar}
                               label={item.profile.displayName}
                               workspaceId={item.workspaceId}
                               animate={cardMood !== 'idle'}

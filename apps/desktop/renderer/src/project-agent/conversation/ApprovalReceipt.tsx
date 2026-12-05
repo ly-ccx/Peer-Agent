@@ -1,3 +1,4 @@
+import { FrozenExecutorBadge } from '../ExecutorIcon';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
 import { approvalPresentation } from './approvalPresentation';
@@ -36,6 +37,7 @@ export function ApprovalReceipt({ card, i18n, notice, planTitle, status, once, d
     <span className="bot-approval-receipt-icon" data-state={state}>
       <PeerIcon name={state === 'approved' ? 'check' : state === 'denied' ? 'close' : 'history'} size={12} />
     </span>
+    <FrozenExecutorBadge identity={card.runtimeIdentity} />
     <strong className="bot-approval-receipt-state">{settled}</strong>
     <span aria-hidden="true">·</span>
     <span className="bot-approval-receipt-excerpt">

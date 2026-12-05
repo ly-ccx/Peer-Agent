@@ -23,6 +23,7 @@ let states: unknown[] = [];
 const modules: Record<string, unknown> = {
   react: { useId: () => 'disclosure', useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
   'react/jsx-runtime': jsx,
+  '../ExecutorIcon': { FrozenExecutorBadge: 'frozen-executor' },
   '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
   '../../ui/resources/useResourceState': { useResourceRead: () => ({}) },

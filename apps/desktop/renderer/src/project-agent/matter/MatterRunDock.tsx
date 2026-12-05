@@ -1,3 +1,4 @@
+import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { useEffect, useId, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterDeliverable, MatterRun } from '@peer-agent/protocol';
@@ -45,7 +46,7 @@ export function MatterRunDock({ runs, workIndex, prs, onPr, onRun, loadMore, i18
   return <div className="matter-dock">
     <div className="matter-dock-bar">{ranked.slice(0, 3).map(row => <div className="matter-run-chip" data-active={row.active} key={matterRunKey(row.run)}>
       <button type="button" className="matter-run-open" data-matter-run={matterRunKey(row.run)} title={row.title + ' · ' + row.status}
-        onClick={() => onRun(row.run)}>{mark(row)}<strong>{row.title}</strong>{!row.active && !row.done && <small>{row.status}</small>}{row.active && <small>{row.elapsed}</small>}</button>
+        onClick={() => onRun(row.run)}>{mark(row)}<FrozenExecutorBadge identity={row.run.runtimeIdentity} /><strong>{row.title}</strong>{!row.active && !row.done && <small>{row.status}</small>}{row.active && <small>{row.elapsed}</small>}</button>
       {row.session && <TaskCancelButton compact task={row.session} i18n={i18n} />}
     </div>)}
       {prs.map(pr => <button type="button" className="matter-pr-chip" key={pr.deliverableId} onClick={() => onPr(pr)}>
@@ -59,7 +60,7 @@ export function MatterRunDock({ runs, workIndex, prs, onPr, onRun, loadMore, i18
       const branch = !row.run.liveIsolationLost && row.run.git?.taskBranch;
       return <div className="matter-run-tile-wrap" key={matterRunKey(row.run)}>
         <button type="button" className="matter-run-tile" data-matter-run={matterRunKey(row.run)} onClick={() => onRun(row.run)}>
-        <span>{mark(row)}<strong title={row.title}>{row.title}</strong><small>{row.elapsed}</small></span>
+        <span>{mark(row)}<FrozenExecutorBadge identity={row.run.runtimeIdentity} /><strong title={row.title}>{row.title}</strong><small>{row.elapsed}</small></span>
         <span><small title={branch || undefined}>{branch || (zh ? `第 ${row.run.followUpEpoch + 1} 轮续办` : `Follow-up round ${row.run.followUpEpoch + 1}`)}</small><small>{row.status}</small></span>
         </button>
         {index >= 3 && row.session && <TaskCancelButton compact task={row.session} i18n={i18n} />}
