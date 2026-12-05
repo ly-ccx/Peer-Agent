@@ -577,16 +577,29 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
         results[5]["error"]["reasonCode"],
         "command_outside_execution_scope"
     );
-    let temporary = PathBuf::from(results[denied]["output"]["stdout"].as_str().unwrap().trim());
-    assert!(temporary.is_dir());
-    assert_eq!(results[denied]["status"], "success");
-    assert_eq!(results[denied + 1]["status"], "success");
+    let temp_probe = results[denied];
+    assert_eq!(
+        temp_probe["status"], "success",
+        "printenv TMPDIR: {temp_probe}"
+    );
+    let temporary = PathBuf::from(
+        temp_probe["output"]["stdout"]
+            .as_str()
+            .unwrap_or_else(|| panic!("printenv TMPDIR did not return stdout: {temp_probe}"))
+            .trim(),
+    );
+    assert!(
+        temporary.is_dir(),
+        "TMPDIR is not a directory: {temporary:?}"
+    );
+    assert_eq!(temp_file.parent(), Some(temporary.as_path()));
+    let cwd_probe = results[denied + 1];
+    assert_eq!(cwd_probe["status"], "success", "pwd: {cwd_probe}");
     assert_eq!(
         results[denied + 4]["output"]["commitSha"],
         git(worktree, &["rev-parse", "HEAD"])
     );
     assert_eq!(results[denied + 5]["status"], "success");
-    assert_eq!(temp_file.parent(), Some(temporary.as_path()));
     assert_eq!(fs::read(temp_file).unwrap(), b"task temporary file");
     assert_eq!(git(worktree, &["show", "HEAD:isolated.txt"]), "worker-only");
     let approvals: Vec<_> = permission

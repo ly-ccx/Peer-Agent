@@ -20,6 +20,12 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+#[cfg(windows)]
+pub fn windows_system_directory() -> Option<std::path::PathBuf> {
+    let directory = std::path::PathBuf::from(winsafe::GetSystemDirectory().ok()?);
+    directory.is_absolute().then_some(directory)
+}
+
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

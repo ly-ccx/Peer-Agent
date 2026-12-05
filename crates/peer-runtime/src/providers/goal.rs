@@ -161,7 +161,9 @@ fn goal_mutation(
         let runtime = tokio::runtime::Handle::current();
         let mut worker = tokio::task::spawn_blocking(move || {
             publish(&call, &projector, &flag, &|| {
-                runtime.block_on(port.check()).map_err(|error| error.0)
+                runtime
+                    .block_on(port.admit_goal_publication())
+                    .map_err(|error| error.0)
             })
         });
         let observed = tokio::select! {

@@ -12,6 +12,7 @@ const NO_PROGRESS_LIMIT: usize = 3;
 pub(super) struct Runner {
     pub lease: OrdinaryRunner,
     pub frame: Option<(LocalGoalIntake, Value)>,
+    pub publishing_goal: bool,
     tick: Option<Tick>,
     verification: Option<VerifierReceipt>,
     pub visual_report: Option<Value>,
@@ -22,6 +23,7 @@ impl Runner {
         Self {
             lease,
             frame: None,
+            publishing_goal: false,
             tick: None,
             verification: None,
             visual_report: None,
@@ -93,13 +95,7 @@ impl Host<'_> {
                 return Ok(Some(RunnerOutcome::Waiting(report(&plan))));
             }
         };
-        self.runner = Some(Runner {
-            lease: lease.clone(),
-            tick: None,
-            frame: None,
-            verification: None,
-            visual_report: None,
-        });
+        self.runner = Some(Runner::new(lease.clone()));
         self.mode = RuntimeMode::Goal;
         self.projection = projection;
         self.advance_goal(&store, &lease, max_turns)
@@ -386,7 +382,7 @@ impl Host<'_> {
             let store = GoalStore::new(&self.home);
             if let Some((source, _)) = &runner.frame {
                 store.check_local_intake(source)?;
-            } else {
+            } else if !runner.publishing_goal {
                 store.read_ordinary_runner(&runner.lease)?;
             }
         }
