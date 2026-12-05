@@ -314,35 +314,36 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         .await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let reference = loop {
-            let (reference, _) = sources
-                .fold_committed(
-                    conversation,
-                    || None,
-                    |value, row, _| {
-                        if row["kind"] != "direct_tool_step" {
-                            return Ok(());
+            let read = sources.fold_committed(
+                conversation,
+                || None,
+                |value, row, _| {
+                    if row["kind"] != "direct_tool_step" {
+                        return Ok(());
+                    }
+                    for segment in row["segments"].as_array().into_iter().flatten() {
+                        let result = &segment["result"];
+                        if result["capabilityId"] == "local.file.read"
+                            && result["status"] == "success"
+                            && result["output"]["path"] == "proof.txt"
+                        {
+                            *value = peer_protocol::collect_tool_result_evidence_refs(
+                                segment["toolCallId"].as_str(),
+                                result,
+                            )
+                            .unwrap()
+                            .into_iter()
+                            .find(|reference| reference.starts_with("tool-result://"));
                         }
-                        for segment in row["segments"].as_array().into_iter().flatten() {
-                            let result = &segment["result"];
-                            if result["capabilityId"] == "local.file.read"
-                                && result["status"] == "success"
-                                && result["output"]["path"] == "proof.txt"
-                            {
-                                *value = peer_protocol::collect_tool_result_evidence_refs(
-                                    segment["toolCallId"].as_str(),
-                                    result,
-                                )
-                                .unwrap()
-                                .into_iter()
-                                .find(|reference| reference.starts_with("tool-result://"));
-                            }
-                        }
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            if let Some(reference) = reference {
-                break reference;
+                    }
+                    Ok(())
+                },
+            );
+            match read {
+                Ok((Some(reference), _)) => break reference,
+                // A lock-free read can cross a daemon append before its index commit.
+                Ok((None, _)) | Err(peer_store::StoreError::CommitUncertain) => {}
+                Err(error) => panic!("main tool Evidence read failed for {id}: {error}"),
             }
             assert!(
                 tokio::time::Instant::now() < deadline,

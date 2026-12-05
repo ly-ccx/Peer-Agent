@@ -1,8 +1,8 @@
 use peer_core_rpc::{CoreServerConfig, ModelLoader, PROTOCOL_VERSION, ResolvedTurnModel, serve_io};
 use peer_project_agent::{
-    BotProfileStore, NativeProjectHost, SpawnCriterion, SpawnSessionRequest, build_session_report,
-    host_resource_plan_from_plan, input_message_id, project_completion_review_for_plan,
-    reconcile_unknown_outcome, sha256_hex,
+    BotProfileStore, InputQueue, NativeProjectHost, SpawnCriterion, SpawnSessionRequest,
+    build_session_report, host_resource_plan_from_plan, input_message_id,
+    project_completion_review_for_plan, reconcile_unknown_outcome, sha256_hex,
 };
 use peer_protocol::{
     HostSurface, LocalAccessLevel, javascript_json_digest, javascript_json_string,
@@ -4162,20 +4162,30 @@ async fn external_lease_preserves_pending_echo_and_cursor_faults_stay_visible() 
     assert!(broken.get("pendingInputs").is_none());
     assert_eq!(broken["pendingInputsErrorCode"], "CORRUPT_INPUT_CURSOR");
     fs::remove_file(cursor).unwrap();
+    let queue = InputQueue::new(home.path());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let page = client
             .call("project.bot.readConversation", query.clone())
             .await;
-        if page["messages"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|m| m["id"] == "input-receipt"))
+        // The pending projection can race the daemon's cursor write even when
+        // the later history read already sees the committed receipt.
+        let pending_error = page.get("pendingInputsErrorCode");
+        if let Some(code) = pending_error {
+            assert_eq!(code, "INPUT_QUEUE_UNAVAILABLE", "{page}");
+        } else if queue.read_cursor(&ws).unwrap().as_deref() == Some("receipt")
+            && page["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|m| m["id"] == "input-receipt"))
         {
+            assert_eq!(page["ok"], true);
             assert_eq!(page["pendingInputs"], json!([]));
+            assert_eq!(page["pendingInputsTotal"], 0);
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "receipt was not delivered"
+            "receipt and recovered pending queue were not visible together: {page}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

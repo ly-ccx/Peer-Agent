@@ -3444,6 +3444,7 @@ impl SessionSupervisor {
                 .collect();
             let contract = DelegatedTaskContract {
                 session_id: session_id.to_owned(),
+                plan_id: Some(plan_id.clone()),
                 title: plan["title"].as_str().unwrap_or("").to_owned(),
                 goal: goal.to_owned(),
                 success_criteria,
