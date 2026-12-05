@@ -1,5 +1,6 @@
 use super::*;
 use crate::{BotProfileStore, CreateBotProfile, NativeProjectHost, ProjectRegistry};
+use std::io::Write;
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -204,6 +205,8 @@ fn adr151_p01_p02() {
     let mut filtering = Vec::new();
     let mut wal_sync = Vec::new();
     let mut outside_commit = Vec::new();
+    let mut before_admission = Vec::new();
+    let mut transaction_body = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
         let start = Instant::now();
@@ -217,10 +220,14 @@ fn adr151_p01_p02() {
         filtering.push(elapsed);
         wal_sync.push(commit);
         outside_commit.push(elapsed.saturating_sub(commit));
+        before_admission.push(timing.admitted.duration_since(start));
+        transaction_body.push(timing.started.duration_since(timing.admitted));
     }
     let p02 = pct(&mut filtering, 95);
     let wal = pct(&mut wal_sync, 95);
     let non_commit = pct(&mut outside_commit, 95);
+    let admission = pct(&mut before_admission, 95);
+    let transaction = pct(&mut transaction_body, 95);
     let lease = HostResourceLease(&f.bus)
         .request(
             &f.ids[0],
@@ -241,9 +248,8 @@ fn adr151_p01_p02() {
         checks.push(start.elapsed());
     }
     let p01 = pct(&mut checks, 99);
-    println!(
-        "P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6} outside_commit_p95_ms={non_commit:.6}"
-    );
+    // Preserve the measured numbers in CI logs on successful runs as well.
+    writeln!(std::io::stdout().lock(), "P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6} outside_commit_p95_ms={non_commit:.6} before_admission_p95_ms={admission:.6} transaction_body_p95_ms={transaction:.6}").unwrap();
     assert!(p01 < 0.05);
     // ADR 151 §6.2 allows a separate ceiling for NTFS debug builds.
     let p02_limit = if cfg!(all(windows, debug_assertions)) {

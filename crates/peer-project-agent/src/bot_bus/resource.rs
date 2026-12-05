@@ -116,7 +116,6 @@ fn notify_change(
                     envelope: &mut env,
                     can_wake: true,
                     priority: 3,
-                    window_ms: None,
                 },
             )?;
         }

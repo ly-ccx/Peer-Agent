@@ -283,7 +283,6 @@ impl BotMailHub<'_> {
                         envelope: &mut env,
                         can_wake: r.mail_kind != MailKind::Status,
                         priority: 1,
-                        window_ms: None,
                     },
                 )?;
                 tx.audit(at, "mail_sent", &id, bot)?;
@@ -448,7 +447,6 @@ pub(super) fn publish_notice(
             envelope: &mut env,
             can_wake: wakes,
             priority: 2,
-            window_ms: None,
         },
     );
     match delivery {
@@ -579,22 +577,31 @@ impl HostBroadcastBus<'_> {
                         refs: &r.artifact_refs,
                     },
                 );
-                let mut edges = Vec::new();
-                let mut new_wake = false;
+                let mut targets = Vec::new();
                 for recipient in cat.bots.values() {
                     let active = workers.get(&recipient.sender.bot_id);
-                    if !recipient.matches(active, issuer, &r, &routing.mutes, lease.as_ref()) {
-                        continue;
+                    if recipient.matches(active, issuer, &r, &routing.mutes, lease.as_ref()) {
+                        targets.push((recipient, active));
                     }
+                }
+                let recipient_ids: Vec<_> = targets
+                    .iter()
+                    .map(|(bot, _)| bot.sender.bot_id.as_str())
+                    .collect();
+                let mut coalescing =
+                    tx.broadcast_coalescing(&recipient_ids, &env, wake, self.0.window_ms)?;
+                let mut edges = Vec::with_capacity(targets.len());
+                let mut new_wake = false;
+                for (recipient, active) in targets {
                     delivery.address(&mut env, recipient, active)?;
-                    let write = tx.deliver(
+                    let write = tx.deliver_broadcast(
                         &id,
                         OutboxDelivery {
                             envelope: &mut env,
                             can_wake: wake,
                             priority,
-                            window_ms: Some(self.0.window_ms),
                         },
+                        &mut coalescing,
                     )?;
                     let merged = write == store::DeliveryWrite::Merged;
                     edges.push((recipient.sender.bot_id.as_str(), merged));

@@ -63,9 +63,10 @@ pub struct CommittedBusChanges {
     pub events: Vec<AuditEvent>,
     pub wakes: Vec<(String, i64)>,
 }
-/// Monotonic times bounding the actual SQLite COMMIT, before releasing admission.
+/// Monotonic times for writer admission and SQLite COMMIT.
 #[derive(Clone, Copy)]
 pub struct CommitTiming {
+    pub admitted: Instant,
     pub started: Instant,
     pub finished: Instant,
 }
@@ -98,7 +99,10 @@ pub struct OutboxDelivery<'a> {
     pub envelope: &'a mut BotBusDeliveryEnvelope,
     pub can_wake: bool,
     pub priority: u8,
-    pub window_ms: Option<u16>,
+}
+pub struct BroadcastCoalescing {
+    ready: i64,
+    pending: HashMap<String, (String, u32)>,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum DeliveryWrite {
@@ -142,7 +146,9 @@ impl BotBusStore {
             crate::sqlite_file::SqliteFile::existing(&file).map_err(|_| "BUS_STORAGE_CHANGED")?;
         let mut db = Connection::open_with_flags(
             file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         db.set_prepared_statement_cache_capacity(64);
         db.busy_timeout(Duration::from_secs(5))?;
@@ -203,6 +209,7 @@ impl BotBusStore {
             .lock()
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let admitted = Instant::now();
         let batch = BusTransaction {
             sql: &tx,
             changes: Default::default(),
@@ -222,6 +229,7 @@ impl BotBusStore {
         let started = Instant::now();
         tx.commit()?;
         let timing = CommitTiming {
+            admitted,
             started,
             finished: Instant::now(),
         };
@@ -305,30 +313,87 @@ impl BusTransaction<'_> {
         });
         Ok(seq)
     }
+    /// Find the earliest still-coalescible envelope per target while the
+    /// caller holds the same IMMEDIATE transaction that writes the fan-out.
+    pub fn broadcast_coalescing(
+        &self,
+        targets: &[&str],
+        envelope: &BotBusDeliveryEnvelope,
+        can_wake: bool,
+        window_ms: u16,
+    ) -> Result<BroadcastCoalescing> {
+        let topic = envelope.topic.ok_or(wire::INVALID)?.as_str();
+        if !(250..=1000).contains(&window_ms) {
+            return Err(wire::INVALID.into());
+        }
+        let now = envelope.received_at_ms;
+        let mut pending = HashMap::new();
+        if !targets.is_empty() {
+            let targets = serde_json::to_string(targets).map_err(|_| wire::INVALID)?;
+            let mut query = self.sql.prepare_cached(
+                "SELECT d.recipient,d.id,d.coalesced
+                 FROM json_each(?1) AS target CROSS JOIN bus_deliveries d INDEXED BY delivery_merge
+                 JOIN bus_messages m ON m.id=d.message
+                 WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
+                   AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
+                   AND m.issuer=?6 ORDER BY d.ready,d.id",
+            )?;
+            let mut rows = query.query(params![
+                targets,
+                topic,
+                envelope.correlation_id,
+                now,
+                can_wake,
+                envelope.verified_sender.bot_id
+            ])?;
+            while let Some(row) = rows.next()? {
+                pending
+                    .entry(row.get(0)?)
+                    .or_insert((row.get(1)?, row.get(2)?));
+            }
+        }
+        Ok(BroadcastCoalescing {
+            ready: now.saturating_add(i64::from(window_ms)),
+            pending,
+        })
+    }
+
     pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<DeliveryWrite> {
+        self.write_delivery(message, delivery, None)
+    }
+
+    pub fn deliver_broadcast(
+        &self,
+        message: &str,
+        delivery: OutboxDelivery<'_>,
+        coalescing: &mut BroadcastCoalescing,
+    ) -> Result<DeliveryWrite> {
+        self.write_delivery(message, delivery, Some(coalescing))
+    }
+
+    fn write_delivery(
+        &self,
+        message: &str,
+        delivery: OutboxDelivery<'_>,
+        coalescing: Option<&mut BroadcastCoalescing>,
+    ) -> Result<DeliveryWrite> {
         let env = delivery.envelope;
         let now = env.received_at_ms;
         let topic = env.topic.as_ref().map(wire::BroadcastTopic::as_str);
-        let ready = now.saturating_add(i64::from(delivery.window_ms.unwrap_or(0)));
+        let ready = coalescing.as_ref().map_or(now, |batch| batch.ready);
         let mut bytes = self.delivery_bytes.borrow_mut();
-        if let Some(window) = delivery.window_ms {
-            if !(250..=1000).contains(&window) || topic.is_none() {
-                return Err(wire::INVALID.into());
-            }
-            let prior: Option<(String,u32)>=self.query_row(
-                "SELECT d.id,d.coalesced FROM bus_deliveries d INDEXED BY delivery_merge JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.topic=?2 AND d.correlation=?3 AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4 AND m.issuer=?6 ORDER BY d.ready LIMIT 1",
-                params![env.recipient_bot_id,topic,env.correlation_id,now,delivery.can_wake,env.verified_sender.bot_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            if let Some((mut id, count)) = prior {
-                let count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
-                std::mem::swap(&mut env.delivery_id, &mut id);
-                let original_count = std::mem::replace(&mut env.coalesced_count, count);
-                let encoded = encode_delivery(env, &mut bytes);
-                std::mem::swap(&mut env.delivery_id, &mut id);
-                env.coalesced_count = original_count;
-                encoded?;
-                self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes.as_slice(),count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
-                return Ok(DeliveryWrite::Merged);
-            }
+        if let Some((mut id, count)) =
+            coalescing.and_then(|batch| batch.pending.remove(&env.recipient_bot_id))
+        {
+            let count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
+            std::mem::swap(&mut env.delivery_id, &mut id);
+            let original_count = std::mem::replace(&mut env.coalesced_count, count);
+            let encoded = encode_delivery(env, &mut bytes);
+            std::mem::swap(&mut env.delivery_id, &mut id);
+            env.coalesced_count = original_count;
+            encoded?;
+            self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes.as_slice(),count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
+            return Ok(DeliveryWrite::Merged);
         }
         encode_delivery(env, &mut bytes)?;
         let recipient = &env.recipient_bot_id;
