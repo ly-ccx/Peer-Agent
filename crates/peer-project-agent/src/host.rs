@@ -1995,7 +1995,7 @@ impl NativeProjectHost {
         )?;
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
-            if observed {
+            if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
                 matter_service
                     .settle_wakes(workspace_id, &rendered)
                     .map_err(|error| error.project_error())?;

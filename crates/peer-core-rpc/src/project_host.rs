@@ -1213,9 +1213,12 @@ impl ProjectHostRuntime {
         let Some(wake) = self.claim_wake(workspace_id) else {
             return;
         };
-        // Ownership travels with the job even if the spawner rejects or drops it.
-        let _ = self.spawner.spawn(move |_guard| {
-            tokio::task::spawn_local(Self::pump_workspace(wake));
+        // Shutdown must drain the pump through the execution journal's stop commit.
+        let _ = self.spawner.spawn(move |guard| {
+            tokio::task::spawn_local(async move {
+                let _guard = guard;
+                Self::pump_workspace(wake).await;
+            });
         });
     }
 
@@ -1532,9 +1535,14 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
+                let matter_wake_pending = report
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.has_pending_matter_wake());
                 if ended_in_failure
                     && !held
                     && !delivery_retry_scheduled
+                    && !matter_wake_pending
                     && !report.continue_user_inputs
                 {
                     let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();

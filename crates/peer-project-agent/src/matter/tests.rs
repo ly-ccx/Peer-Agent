@@ -17,6 +17,113 @@ fn versions(revision: u64, brief: u64) -> MatterVersions {
     }
 }
 
+#[tokio::test]
+async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receipt() {
+    use crate::test_model::{mock_model, sse_text, start_mock_server};
+    use crate::{NativeProjectHost, TurnEndKind};
+    use peer_runtime::CancellationToken;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    for (kind, interrupted) in [
+        ("matter_run_accepted", false),
+        ("matter_run_gate_settled", false),
+        ("matter_run_accepted", true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let host = NativeProjectHost::new(home.path(), "before-restart", Some(1)).unwrap();
+        let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+        let scope = &entry.workspace_id;
+        let created = service.create_user(scope, "create", brief()).unwrap();
+        let matter = created.receipt["matterId"].as_str().unwrap();
+        let activity = created.receipt["activityId"].as_str().unwrap();
+        service
+            .store
+            .write(scope, |tx| {
+                tx.enqueue(
+                    matter,
+                    activity,
+                    "wake_matter_thread",
+                    &json!({"wakeKind": kind}),
+                )
+            })
+            .unwrap();
+        let events = service.wake_events(scope).unwrap();
+        assert_eq!(events.len(), 1);
+        let event_id = &events[0]["eventId"];
+        let receipts = |host: &NativeProjectHost| {
+            host.conversations()
+                .fold_committed(matter, Vec::new, |receipts, row, _| {
+                    receipts.extend(row["meta"].get("matterWakeEventIds").cloned());
+                    Ok(())
+                })
+                .unwrap()
+                .0
+        };
+        let cancel = CancellationToken::new();
+        let report = if interrupted {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+            let model = mock_model(&endpoint);
+            let (report, _socket) = tokio::join!(
+                host.tick_foreground(scope, &model, json!({}), &cancel),
+                async {
+                    let (socket, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    cancel.cancel();
+                    socket
+                },
+            );
+            report
+        } else {
+            let server = start_mock_server(vec![Box::new(|_| sse_text(""))]);
+            host.tick_foreground(scope, &mock_model(&server.endpoint), json!({}), &cancel)
+                .await
+        };
+        let turn = report.unwrap().last_turn.unwrap();
+        assert!(receipts(&host).is_empty(), "{kind}: {:?}", turn.end);
+        assert_eq!(service.wake_events(scope).unwrap(), events);
+        assert!(turn.has_pending_matter_wake());
+        assert_eq!(
+            turn.end,
+            if interrupted {
+                TurnEndKind::UserStopped
+            } else {
+                TurnEndKind::Failed {
+                    code: "model_empty_response".into(),
+                }
+            }
+        );
+        host.release_all_leases();
+        drop(host);
+
+        let restarted = NativeProjectHost::new(home.path(), "after-restart", Some(1)).unwrap();
+        let server = start_mock_server(vec![Box::new(move |request| {
+            assert!(request["messages"].to_string().contains(kind));
+            sse_text("NO_REPLY")
+        })]);
+        let turn = restarted
+            .tick_foreground(
+                scope,
+                &mock_model(&server.endpoint),
+                json!({}),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .last_turn
+            .unwrap();
+        assert!(matches!(turn.end, TurnEndKind::QuietSettled { .. }));
+        assert!(service.wake_events(scope).unwrap().is_empty());
+        assert_eq!(receipts(&restarted), [json!([event_id])]);
+    }
+}
+
 #[test]
 fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
     let home = tempfile::tempdir().unwrap();

@@ -142,7 +142,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: '4'
     steps:
