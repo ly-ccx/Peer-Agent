@@ -48,24 +48,25 @@ impl GateQueue {
         if mode == Mode::Write {
             state.waiting_writers += 1;
         }
-        let (mut state, _) = self
+        let blocked = |state: &State| {
+            state.writer_active
+                || match mode {
+                    Mode::Read => state.waiting_writers != 0,
+                    Mode::Write => state.active_readers != 0,
+                }
+        };
+        let (mut state, waited) = self
             .changed
             .wait_timeout_while(
                 state,
                 deadline.saturating_duration_since(Instant::now()),
-                |state| {
-                    state.writer_active
-                        || match mode {
-                            Mode::Read => state.waiting_writers != 0,
-                            Mode::Write => state.active_readers != 0,
-                        }
-                },
+                |state| blocked(state),
             )
             .unwrap_or_else(PoisonError::into_inner);
         if mode == Mode::Write {
             state.waiting_writers -= 1;
         }
-        if Instant::now() >= deadline {
+        if waited.timed_out() || blocked(&state) || Instant::now() >= deadline {
             // If the last waiting writer leaves, readers can join active readers again.
             if mode == Mode::Write && state.waiting_writers == 0 {
                 self.changed.notify_all();
