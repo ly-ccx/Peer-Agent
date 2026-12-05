@@ -508,13 +508,32 @@ impl HostBroadcastBus<'_> {
                 )?;
                 let id = wire::new_id()?;
                 let deadline = r.reply_deadline_ms.map(|d| at + d);
+                // These topics require an active worker regardless of the
+                // target filter. Start from the transaction's worker index.
+                let requires_worker = matches!(
+                    r.topic,
+                    wire::BroadcastTopic::GpuExclusive
+                        | wire::BroadcastTopic::HeavyBuild
+                        | wire::BroadcastTopic::AudioExclusive
+                        | wire::BroadcastTopic::PortConflict
+                );
+                let active = requires_worker
+                    .then(|| workers.active())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(id, registrations)| Some((cat.bots.get(id)?, registrations)));
+                let all = (!requires_worker)
+                    .then(|| cat.bots.values())
+                    .into_iter()
+                    .flatten()
+                    .map(|recipient| (recipient, workers.get(&recipient.sender.bot_id)));
                 let mut targets = Vec::new();
-                for recipient in cat.bots.values() {
-                    let active = workers.get(&recipient.sender.bot_id);
-                    if recipient.matches(active, issuer, &r, &routing.mutes, lease.as_ref()) {
+                for (recipient, registrations) in active.chain(all) {
+                    if recipient.matches(registrations, issuer, &r, &routing.mutes, lease.as_ref())
+                    {
                         targets.push(BroadcastRecipient {
                             bot_id: &recipient.sender.bot_id,
-                            snapshot: worker_snapshot(active, at),
+                            snapshot: worker_snapshot(registrations, at),
                         });
                     }
                 }

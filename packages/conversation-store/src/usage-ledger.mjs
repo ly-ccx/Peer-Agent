@@ -176,6 +176,39 @@ function validateRow(row) {
   if (row.requestBreakdown !== undefined && !validConversationSpend(row.requestBreakdown)) fail('USAGE_LEDGER_INVALID');
   encode(row, USAGE_LEDGER_LIMITS.rowBytes - 1);
 }
+function attributionCostBasis(row) {
+  return row.source === 'runtime_protocol' && ['codex', 'claude_code'].includes(row.runtimeKind)
+    ? 'subscription_equivalent' : 'api_actual';
+}
+function decimalKey(value) {
+  const [, whole, fraction = '', exponent = '0'] = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(value));
+  const digits = (whole + fraction).replace(/^0+/, '');
+  const coefficient = digits.replace(/0+$/, '');
+  return coefficient ? `${coefficient}e${Number(exponent) - fraction.length + digits.length - coefficient.length}` : '0';
+}
+function comparableRequestSpend(request) {
+  const { estimatedCost, estimatedCostUsd, currency, costBasis, ...facts } = request;
+  const cost = estimatedCost ?? estimatedCostUsd;
+  return {
+    ...facts,
+    costBasis: costBasis ?? 'api_actual',
+    currency: cost == null ? null : currency ?? 'USD',
+    cost: cost == null ? null : decimalKey(cost),
+  };
+}
+function sameRequestSpend(saved, incoming) {
+  if (saved !== undefined && !validConversationSpend(saved)) return false;
+  return isDeepStrictEqual((saved ?? []).map(comparableRequestSpend), (incoming ?? []).map(comparableRequestSpend));
+}
+function sameTurnPrice(saved, incoming) {
+  const savedUsd = saved.estimatedCostUsd ?? (
+    (saved.currency == null || saved.currency === 'USD') && saved.estimatedCost != null
+      ? Number(saved.estimatedCost) : null
+  );
+  return (incoming.estimatedCostUsd == null || savedUsd === incoming.estimatedCostUsd)
+    && (incoming.pricingSource == null || saved.pricingSource === incoming.pricingSource)
+    && (incoming.costBasis == null || (saved.costBasis ?? attributionCostBasis(saved)) === incoming.costBasis);
+}
 function makeRow(id, usage, attribution) {
   if (usage?.usageScope !== 'runtime_turn') throw Object.assign(new TypeError('recordRuntimeTurnUsage requires usageScope=runtime_turn'), { code: 'USAGE_LEDGER_INVALID' });
   if (integer(usage.providerRequestCount) < 1) fail('USAGE_LEDGER_INVALID');
@@ -185,11 +218,13 @@ function makeRow(id, usage, attribution) {
   if (cost != null && (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)) fail('USAGE_LEDGER_INVALID');
   const attributionFields = USAGE_LEDGER_CONTRACT.runtimeAttributionFields.filter(key => Object.hasOwn(attribution, key));
   const frozen = Object.fromEntries(attributionFields.map(key => [key, attribution[key]]));
+  const costBasis = attributionCostBasis(attribution);
   return { ...(attributionFields.length ? { schemaVersion: 2, ...frozen } : {}), id: text(attribution.id) ?? `runtime_turn_${Date.now()}_${randomUUID()}`, at: text(attribution.at) ?? new Date().toISOString(), conversationId: id,
     streamId: text(attribution.streamId), modelProviderId: provider,
     groupId: text(attribution.groupId) ?? (provider?.includes('::') ? text(provider.split('::')[0]) : null),
     model: text(attribution.model), providerName: text(attribution.providerName), usageScope: 'runtime_turn', providerRequestCount: usage.providerRequestCount,
     ...tokens, totalTokens: sum(Object.values(tokens)), estimatedCostUsd: cost ?? null, pricingSource: text(attribution.pricingSource),
+    ...(costBasis === 'subscription_equivalent' && !usage.requestBreakdown?.length ? { costBasis } : {}),
     ...(usage.requestBreakdown !== undefined ? { requestBreakdown: usage.requestBreakdown } : {}),
     ...(text(attribution.role) ? { role: text(attribution.role) } : {}), ...(text(attribution.workspaceId) ? { workspaceId: text(attribution.workspaceId) } : {}) };
 }
@@ -260,9 +295,10 @@ export function recordRuntimeTurnUsage({ storeDir, usageLogFile, conversationId,
       for (const key of ['id', 'conversationId', 'usageScope', 'providerRequestCount', ...amounts, 'totalTokens']) {
         if (!isDeepStrictEqual(scan.found[key], row[key])) fail('USAGE_LEDGER_CONFLICT');
       }
-      for (const key of ['streamId', 'modelProviderId', 'groupId', 'model', 'providerName', 'estimatedCostUsd', 'pricingSource', 'role', 'workspaceId', 'requestBreakdown', ...USAGE_LEDGER_CONTRACT.runtimeAttributionFields]) {
+      for (const key of ['streamId', 'modelProviderId', 'groupId', 'model', 'providerName', 'role', 'workspaceId', ...USAGE_LEDGER_CONTRACT.runtimeAttributionFields]) {
         if (row[key] != null && !isDeepStrictEqual(scan.found[key], row[key])) fail('USAGE_LEDGER_CONFLICT');
       }
+      if (!sameRequestSpend(scan.found.requestBreakdown, row.requestBreakdown) || !sameTurnPrice(scan.found, row)) fail('USAGE_LEDGER_CONFLICT');
       return { lifetimeUsage: lifetime(meta), ledgerRow: scan.found };
     }
     const intent = { schemaVersion: row.schemaVersion ?? 1, ledgerRelative: relative, conversationId, before: counters(meta), after: nextCounters(meta, row), ledgerRow: row,

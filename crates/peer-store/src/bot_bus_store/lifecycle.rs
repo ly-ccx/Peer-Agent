@@ -208,11 +208,12 @@ impl BusTransaction<'_> {
         let bindings = params![sender, correlation, edges];
         let looped: bool = self.query_row(
             "SELECT EXISTS(
-                SELECT issuer FROM bus_routes WHERE recipient=?1 AND correlation=?2
-                AND issuer IN (SELECT value ->> 0 FROM json_each(?3))
-                GROUP BY issuer HAVING count(*) >= 6
-                AND EXISTS (SELECT 1 FROM bus_routes forward WHERE forward.issuer=?1
-                    AND forward.recipient=bus_routes.issuer AND forward.correlation=?2
+                SELECT 1 FROM json_each(?3) AS edge
+                WHERE EXISTS (SELECT 1 FROM bus_routes
+                    WHERE correlation=?2 AND issuer=edge.value ->> 0 AND recipient=?1
+                    LIMIT 1 OFFSET 5)
+                AND EXISTS (SELECT 1 FROM bus_routes
+                    WHERE correlation=?2 AND issuer=?1 AND recipient=edge.value ->> 0
                     LIMIT 1 OFFSET 5))",
             bindings,
             |row| row.get(0),

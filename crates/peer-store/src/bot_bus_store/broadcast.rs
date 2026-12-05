@@ -4,6 +4,7 @@ use rusqlite::{
     ToSql, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
+use serde::Serializer as _;
 use std::{fmt::Write, ops::Range};
 
 // Bound both SQLite parameter count and packet memory when a topic reaches
@@ -11,24 +12,23 @@ use std::{fmt::Write, ops::Range};
 const FANOUT_CHUNK_SIZE: usize = 16;
 static FANOUT_INSERTS: LazyLock<[String; FANOUT_CHUNK_SIZE]> = LazyLock::new(|| {
     std::array::from_fn(|slot| {
-        let mut placeholders = String::new();
+        let mut sql = String::from(
+            "INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope) VALUES ",
+        );
         for row in 0..=slot {
-            let first = 12 + row * 3;
-            write!(placeholders, ",(?{first},?{},?{})", first + 1, first + 2)
-                .expect("formatting a String cannot fail");
+            if row > 0 {
+                sql.push(',');
+            }
+            let first = 11 + row * 3;
+            write!(
+                sql,
+                "(?{first},?1,?{},?2,?3,'pending',?4,?5,?6,?7,?8,?9,?10,?{})",
+                first + 1,
+                first + 2
+            )
+            .expect("formatting a String cannot fail");
         }
-        format!(
-            "WITH fanout(id,recipient,envelope) AS (VALUES {})
-             INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope)
-             SELECT id,?1,recipient,?2,?3,'pending',?4,?5,?6,?7,?8,?9,?10,envelope
-             FROM fanout
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM fanout target WHERE EXISTS (
-                     SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox
-                     WHERE recipient=target.recipient AND expires>?11
-                       AND state IN ('pending','delivering','awaiting_async_reply') LIMIT 1 OFFSET 63))",
-            &placeholders[1..],
-        )
+        sql
     })
 });
 
@@ -76,7 +76,7 @@ impl BusTransaction<'_> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let mut prior = self.broadcast_merge_candidates(targets, &delivery, topic)?;
+        let mut prior = self.admit_broadcast_targets(targets, &delivery, topic)?;
         let now = envelope.received_at_ms;
         let ready = now.saturating_add(i64::from(window_ms));
         let body = shared_envelope_json(envelope)?;
@@ -127,27 +127,37 @@ impl BusTransaction<'_> {
         Ok(edges)
     }
 
-    /// Find the earliest still-coalescible envelope per target under the
-    /// same IMMEDIATE transaction that writes the fan-out.
-    fn broadcast_merge_candidates(
+    /// Resolve coalescing and inbox capacity together before binding any
+    /// envelope bytes. A merge uses its existing slot even in a full inbox.
+    fn admit_broadcast_targets(
         &self,
         targets: &[BroadcastRecipient<'_>],
         delivery: &OutboxDelivery<'_>,
         topic: &str,
     ) -> Result<HashMap<String, (String, u32)>> {
         let env = delivery.envelope;
-        let ids: Vec<_> = targets.iter().map(|t| t.bot_id).collect();
-        let targets = serde_json::to_string(&ids).map_err(|_| wire::INVALID)?;
+        let mut ids = Vec::new();
+        serde_json::Serializer::new(&mut ids)
+            .collect_seq(targets.iter().map(|target| target.bot_id))
+            .map_err(|_| wire::INVALID)?;
+        let ids = std::str::from_utf8(&ids).map_err(|_| wire::INVALID)?;
         let mut query = self.sql.prepare_cached(
-            "SELECT d.recipient,d.id,d.coalesced
-             FROM json_each(?1) AS target CROSS JOIN bus_deliveries d INDEXED BY delivery_merge
-             JOIN bus_messages m ON m.id=d.message
-             WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
-               AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
-               AND m.issuer=?6 ORDER BY d.ready,d.id",
+            "SELECT target.value, existing.id, existing.coalesced,
+                    existing.id IS NULL AND EXISTS (
+                        SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox
+                        WHERE recipient=target.value AND expires>?4
+                          AND state IN ('pending','delivering','awaiting_async_reply')
+                        LIMIT 1 OFFSET 63)
+             FROM json_each(?1) AS target
+             LEFT JOIN bus_deliveries existing ON existing.id=(
+                 SELECT d.id FROM bus_deliveries d INDEXED BY delivery_merge
+                 JOIN bus_messages m ON m.id=d.message
+                 WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
+                   AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
+                   AND m.issuer=?6 ORDER BY d.ready,d.id LIMIT 1)",
         )?;
         let mut rows = query.query(params![
-            targets,
+            ids,
             topic,
             env.correlation_id,
             env.received_at_ms,
@@ -156,9 +166,12 @@ impl BusTransaction<'_> {
         ])?;
         let mut pending = HashMap::new();
         while let Some(row) = rows.next()? {
-            pending
-                .entry(row.get(0)?)
-                .or_insert((row.get(1)?, row.get(2)?));
+            if row.get(3)? {
+                return Err("BUS_INBOX_FULL".into());
+            }
+            if let Some(id) = row.get(1)? {
+                pending.insert(row.get(0)?, (id, row.get(2)?));
+            }
         }
         Ok(pending)
     }
@@ -173,8 +186,7 @@ impl BusTransaction<'_> {
         bytes: &[u8],
     ) -> Result<()> {
         let env = delivery.envelope;
-        let mut values = Vec::with_capacity(11 + rows.len() * 3);
-        values.extend([
+        let common = [
             ValueRef::Text(message.as_bytes()),
             ValueRef::Text(topic.as_bytes()),
             ValueRef::Text(env.correlation_id.as_bytes()),
@@ -187,20 +199,19 @@ impl BusTransaction<'_> {
                 .map_or(ValueRef::Null, ValueRef::Integer),
             ValueRef::Integer(i64::from(env.attempt)),
             ValueRef::Integer(i64::from(env.coalesced_count)),
-            ValueRef::Integer(env.received_at_ms),
-        ]);
-        for row in rows {
-            values.extend([
+        ];
+        let targets = rows.iter().flat_map(|row| {
+            [
                 ValueRef::Text(row.id.as_bytes()),
                 ValueRef::Text(row.recipient.as_bytes()),
                 ValueRef::Blob(&bytes[row.bytes.clone()]),
-            ]);
-        }
+            ]
+        });
         let sql = &FANOUT_INSERTS[rows.len() - 1];
-        if self.execute(sql, params_from_iter(values.into_iter().map(BorrowedValue)))? != rows.len()
-        {
-            return Err("BUS_INBOX_FULL".into());
-        }
+        self.execute(
+            sql,
+            params_from_iter(common.into_iter().chain(targets).map(BorrowedValue)),
+        )?;
         if delivery.can_wake {
             self.changes
                 .borrow_mut()

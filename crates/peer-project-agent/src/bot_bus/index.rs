@@ -235,6 +235,12 @@ impl WorkersByBot {
     pub(super) fn get(&self, bot: &str) -> &[WorkerRegistration] {
         self.0.get(bot).map(Vec::as_slice).unwrap_or_default()
     }
+
+    pub(super) fn active(&self) -> impl Iterator<Item = (&str, &[WorkerRegistration])> {
+        self.0
+            .iter()
+            .map(|(bot, workers)| (bot.as_str(), workers.as_slice()))
+    }
 }
 
 pub(super) struct RoutingSnapshot {

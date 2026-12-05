@@ -35,6 +35,8 @@ pub(super) struct GoalCognitionHost<'a, 'f> {
     pub frame: &'a GoalRequestFrame<'f>,
     pub reminder: Option<&'a str>,
 }
+// Goal requests use provider counts or observations for proactive compaction.
+// When capacity is unknown, provider overflow triggers the recovery path.
 impl CognitionHost for GoalCognitionHost<'_, '_> {
     fn authority(&self) -> Result<(), HostError> {
         let host = &*self.host;
@@ -69,9 +71,6 @@ impl CognitionHost for GoalCognitionHost<'_, '_> {
     }
     fn admit_request(&mut self, _capacity_bearing: bool) -> Result<(), HostError> {
         self.frame.budget.request(self.host, &now())
-    }
-    fn compact_from_wire_estimate(&self) -> bool {
-        true
     }
     fn request_input(&self, projected: &Value) -> Option<(usize, &str)> {
         self.reminder

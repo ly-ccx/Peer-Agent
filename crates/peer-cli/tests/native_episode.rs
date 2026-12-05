@@ -1140,7 +1140,10 @@ fn foreground_timeout_reaps_the_claimed_shell_and_allows_recovery_bash_calls() {
         String::from_utf8_lossy(&r.stderr)
     );
     let history = f.history();
-    let result = &history[1]["segments"][0]["result"];
+    // ADR 152 persists execution progress between tool receipts.
+    let calls: Vec<_> = history.iter().filter(|row| has_tool_call(row)).collect();
+    assert_eq!(calls.len(), 2);
+    let result = &calls[0]["segments"][0]["result"];
     assert_eq!(result["status"], "failed");
     assert_eq!(result["error"]["code"], "shell_timeout");
     assert_eq!(result["output"]["timedOut"], true);
@@ -1154,7 +1157,7 @@ fn foreground_timeout_reaps_the_claimed_shell_and_allows_recovery_bash_calls() {
         rustix::process::test_kill_process_group(pid),
         Err(rustix::io::Errno::SRCH)
     );
-    let second_result = &history[2]["segments"][0]["result"];
+    let second_result = &calls[1]["segments"][0]["result"];
     assert_eq!(second_result["status"], "success");
     assert_eq!(second_result["output"]["stdout"], "recovered-after-timeout");
     let budget = f.budget(|_| {});
