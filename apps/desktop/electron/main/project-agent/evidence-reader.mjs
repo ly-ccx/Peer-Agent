@@ -1,6 +1,6 @@
 import { evidenceBodyFromRecord, evidenceBodyFromHistory, evidenceSourceDescription } from '@peer-agent/runtime-node';
 
-/** Local, read-only retrieval. Source lists never read conversations or artifacts. */
+/** Local, read-only retrieval scoped to the host's conversation or Plan. */
 export function createEvidenceReader({ findRecords, readMessages, readArtifact, readExternal = () => null, readScopedExternal, projectDeliveries, resolveScopedRecord }) {
   return (evidenceRef, { metadataOnly = false, context } = {}) => {
     let record, resolved;
@@ -10,7 +10,7 @@ export function createEvidenceReader({ findRecords, readMessages, readArtifact, 
         code: error?.code === 'interactive_scope_denied' ? 'SCOPE_DENIED' : 'READ_FAILED' }; }
     }
     try {
-      record = resolved?.record ?? findRecords([evidenceRef])?.[0];
+      record = resolved?.record ?? findRecords([evidenceRef], context)?.[0];
       if (!record) return context !== undefined ? readScopedExternal?.(evidenceRef, context, { metadataOnly })
         ?? { availability: 'not_found', deliveryStatus: 'unavailable' } : metadataOnly ? null : readExternal(evidenceRef);
     } catch { return { availability: 'unavailable' }; }

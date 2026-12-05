@@ -1,0 +1,1090 @@
+//! Rebuildable accounting projection. Only bounded, normalized usage facts and
+//! hashed source identities enter SQLite. A scan owns the cursor transaction.
+mod facts;
+mod source;
+
+use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono_tz::Tz;
+use peer_protocol::model_pricing::{CostBasis, catalog_digest, catalog_version};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const BATCH: u64 = 4 * 1024 * 1024;
+const LINE: usize = 256 * 1024;
+const PROJECTION_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Peer,
+    Codex,
+    #[serde(rename = "claude_code")]
+    Claude,
+}
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::Codex => "codex",
+            Self::Claude => "claude_code",
+        }
+    }
+    fn directories(self) -> &'static [&'static str] {
+        match self {
+            Self::Peer => &["usage"],
+            Self::Codex => &[".codex", "sessions"],
+            Self::Claude => &[".claude", "projects"],
+        }
+    }
+}
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coverage {
+    pub files: usize,
+    pub scanned_bytes: u64,
+    pub damaged_lines: u64,
+    pub gaps: u64,
+    pub partial: bool,
+}
+pub struct UsageIndex {
+    db: Connection,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Filter {
+    pub runtime_kind: Option<String>,
+    pub bot_id: Option<String>,
+    pub matter_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub group_id: Option<String>,
+    pub account_scope: Option<String>,
+    pub account_usage_revision: Option<String>,
+    pub from: Option<String>,
+    pub until: Option<String>,
+    pub offset: u32,
+    pub limit: Option<u32>,
+}
+#[derive(Default, Deserialize, Serialize)]
+struct Cursor {
+    device: u64,
+    inode: u64,
+    generation: u64,
+    offset: u64,
+    skip_to: u64,
+    prefix: String,
+    boundary: String,
+    #[serde(default)]
+    codex_totals: Option<[u64; 3]>,
+    #[serde(default)]
+    codex_model: Option<String>,
+    #[serde(default)]
+    codex_session: Option<String>,
+    damaged: u64,
+    gaps: u64,
+}
+const MATCHED: &str = "WITH ranked AS (
+            SELECT stream,event,fact,row_number() OVER (
+              PARTITION BY coalesce(json_extract(fact,'$.upstreamKey'),stream||':'||event)
+              ORDER BY fact->>'at' DESC,stream,event) AS ordinal
+            FROM observations observed WHERE source=?1
+            AND (source='peer' OR json_extract(fact,'$.upstreamKey') IS NULL OR NOT EXISTS (
+              SELECT 1 FROM observations native WHERE native.source='peer' AND
+              json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
+            matched AS (SELECT * FROM ranked WHERE ordinal=1
+            AND (?2 IS NULL OR fact->>'runtimeKind'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
+            AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
+            AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
+            AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
+            AND (?10 IS NULL OR fact->>'at'<?10))";
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTotals {
+    pub cost_by_currency: BTreeMap<String, f64>,
+    pub api_actual_by_currency: BTreeMap<String, f64>,
+    pub subscription_equivalent_by_currency: BTreeMap<String, f64>,
+}
+
+impl CostTotals {
+    fn record(&mut self, basis: CostBasis, currency: &str, amount: f64) {
+        *self
+            .cost_by_currency
+            .entry(currency.to_owned())
+            .or_default() += amount;
+        let selected = match basis {
+            CostBasis::ApiActual => &mut self.api_actual_by_currency,
+            CostBasis::SubscriptionEquivalent => &mut self.subscription_equivalent_by_currency,
+        };
+        *selected.entry(currency.to_owned()).or_default() += amount;
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (basis, totals) in [
+            (CostBasis::ApiActual, &other.api_actual_by_currency),
+            (
+                CostBasis::SubscriptionEquivalent,
+                &other.subscription_equivalent_by_currency,
+            ),
+        ] {
+            for (currency, amount) in totals {
+                self.record(basis, currency, *amount);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyBucket {
+    pub date: String,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(flatten)]
+    pub costs: CostTotals,
+    pub missing_prices: u64,
+    pub sessions: usize,
+    pub observations: u64,
+    pub by_source: BTreeMap<Source, DailySourceBucket>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailySourceBucket {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(flatten)]
+    pub costs: CostTotals,
+    pub missing_prices: u64,
+    pub sessions: usize,
+    pub observations: u64,
+}
+
+#[derive(Default)]
+struct DailySourceActivity {
+    bucket: DailySourceBucket,
+    sessions: HashSet<String>,
+}
+
+impl DailySourceActivity {
+    fn record(&mut self, stream: String, fact: facts::Fact) {
+        let bucket = &mut self.bucket;
+        bucket.observations += 1;
+        bucket.input_tokens += fact.input_tokens;
+        bucket.output_tokens += fact.output_tokens;
+        bucket.cache_read_tokens += fact.cache_read_tokens;
+        bucket.cache_write_tokens += fact.cache_write_tokens;
+        bucket.total_tokens += fact.input_tokens
+            + fact.output_tokens
+            + fact.cache_read_tokens
+            + fact.cache_write_tokens;
+        for cost in &fact.costs {
+            bucket
+                .costs
+                .record(cost.basis, &cost.currency, cost.amount.as_f64());
+        }
+        bucket.estimated_cost_usd = bucket.costs.api_actual_by_currency.get("USD").copied();
+        bucket.missing_prices += fact.missing_prices.unwrap_or_default();
+        self.sessions.insert(fact.conversation_id.unwrap_or(stream));
+        bucket.sessions = self.sessions.len();
+    }
+}
+
+fn parse_date(input: &Option<String>) -> Result<Option<DateTime<Utc>>> {
+    input
+        .as_deref()
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|date| date.to_utc())
+                .map_err(Into::into)
+        })
+        .transpose()
+}
+
+fn format_date(date: DateTime<Utc>) -> String {
+    date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn local_day_start(zone: Tz, date: NaiveDate) -> Option<DateTime<Utc>> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    (0..=1440).find_map(|minute| {
+        zone.from_local_datetime(&(midnight + TimeDelta::minutes(minute)))
+            .earliest()
+            .map(|start| start.to_utc())
+    })
+}
+
+fn sample(file: &mut File, end: u64, first: bool) -> Result<String> {
+    let length = end.min(128);
+    file.seek(SeekFrom::Start(if first { 0 } else { end - length }))?;
+    let mut bytes = [0; 128];
+    file.read_exact(&mut bytes[..length as usize])?;
+    Ok(format!("{:x}", Sha256::digest(&bytes[..length as usize])))
+}
+impl UsageIndex {
+    pub fn open(data_home: &Path) -> Result<Self> {
+        let dir = data_home.canonicalize()?.join("usage");
+        fs::create_dir_all(&dir)?;
+        crate::path_dev_ino(&dir)?;
+        let mut db = Connection::open_with_flags(
+            dir.join("runtime-usage.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS usage_projection(id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL);")?;
+        let version = format!(
+            "{PROJECTION_VERSION}:{}:{}",
+            catalog_version(),
+            catalog_digest()
+        );
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT version FROM usage_projection WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let valid_shape = tx
+            .prepare(
+                "SELECT o.stream, o.source, o.event, o.fact, c.stream, c.source, c.state
+             FROM observations o CROSS JOIN cursors c LIMIT 0",
+            )
+            .is_ok();
+        if current.as_deref() != Some(&version) || !valid_shape {
+            tx.execute_batch("DROP TABLE IF EXISTS observations;
+                DROP TABLE IF EXISTS cursors;
+                CREATE TABLE cursors(stream TEXT PRIMARY KEY,source TEXT NOT NULL,state TEXT NOT NULL);
+                CREATE TABLE observations(stream TEXT NOT NULL,source TEXT NOT NULL,event TEXT NOT NULL,fact TEXT NOT NULL,
+                   PRIMARY KEY(stream,event));
+                CREATE INDEX observations_protocol_key ON observations(source,json_extract(fact,'$.upstreamKey'));")?;
+            tx.execute(
+                "INSERT INTO usage_projection(id,version) VALUES(1,?1)
+                ON CONFLICT(id) DO UPDATE SET version=excluded.version",
+                [version],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Self { db })
+    }
+
+    /// Base is the local data home for Peer, or the OS user's home for an
+    /// explicitly requested CLI. Subdirectories and log formats are fixed.
+    pub fn refresh(&mut self, base: &Path, kind: Source) -> Result<Coverage> {
+        let base = base.canonicalize()?;
+        let mut root = base.clone();
+        let mut relative_root = std::path::PathBuf::new();
+        for part in kind.directories() {
+            root.push(part);
+            relative_root.push(part);
+            crate::path_dev_ino(&root)?;
+        }
+        let files = source::discover(&root, kind)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut coverage = Coverage::default();
+        let mut remaining = 128 * 1024 * 1024;
+        for rel in files {
+            let stream = format!(
+                "{:x}",
+                Sha256::digest(root.join(&rel).as_os_str().as_encoded_bytes())
+            );
+            seen.insert(stream.clone());
+            let (mut file, identity) = match source::open(&base, &relative_root.join(&rel)) {
+                Ok(v) => v,
+                Err(_) => {
+                    coverage.gaps += 1;
+                    coverage.partial = true;
+                    continue;
+                }
+            };
+            coverage.files += 1;
+            loop {
+                let budget = remaining.min(BATCH);
+                if budget == 0 {
+                    coverage.partial = true;
+                    break;
+                }
+                let (bytes, done, trailing, damaged, gaps) =
+                    self.scan(&mut file, identity, &stream, kind, budget)?;
+                remaining -= bytes;
+                coverage.scanned_bytes += bytes;
+                if done || bytes == 0 {
+                    coverage.partial |= trailing || damaged > 0 || gaps > 0;
+                    coverage.damaged_lines += damaged;
+                    coverage.gaps += gaps;
+                    break;
+                }
+            }
+        }
+        let mut old = self
+            .db
+            .prepare("SELECT stream FROM cursors WHERE source=?1")?;
+        for stream in old.query_map([kind.name()], |row| row.get::<_, String>(0))? {
+            if !seen.contains(&stream?) {
+                coverage.gaps += 1;
+                coverage.partial = true;
+            }
+        }
+        Ok(coverage)
+    }
+
+    fn scan(
+        &mut self,
+        file: &mut File,
+        identity: (u64, u64),
+        stream: &str,
+        kind: Source,
+        budget: u64,
+    ) -> Result<(u64, bool, bool, u64, u64)> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let size = file.metadata()?.len();
+        let saved: Option<String> = tx
+            .query_row("SELECT state FROM cursors WHERE stream=?1", [stream], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let mut c = match saved {
+            Some(s) => serde_json::from_str::<Cursor>(&s)?,
+            None => Cursor::default(),
+        };
+        let end = c.offset.max(c.skip_to);
+        if !c.prefix.is_empty()
+            && (identity != (c.device, c.inode)
+                || size < end
+                || sample(file, c.offset, true)? != c.prefix
+                || sample(file, end, false)? != c.boundary)
+        {
+            tx.execute("DELETE FROM observations WHERE stream=?1", [stream])?;
+            c = Cursor {
+                generation: c.generation + 1,
+                gaps: c.gaps + 1,
+                ..Cursor::default()
+            };
+        }
+        (c.device, c.inode) = identity;
+        let start = c.offset.max(c.skip_to);
+        file.seek(SeekFrom::Start(start))?;
+        let mut position = start;
+        let mut line = Vec::new();
+        let mut skipping = c.skip_to > c.offset;
+        let mut reader =
+            BufReader::with_capacity(64 * 1024, (&mut *file).take((size - start).min(budget)));
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO observations(stream,source,event,fact) VALUES (?1,?2,?3,?4)
+            ON CONFLICT(stream,event) DO UPDATE SET fact=excluded.fact",
+        )?;
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            let nl = buf.iter().position(|b| *b == b'\n');
+            let take = nl.unwrap_or(buf.len());
+            if !skipping {
+                if line.len() + take > LINE {
+                    skipping = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(&buf[..take]);
+                }
+            }
+            let consumed = take + usize::from(nl.is_some());
+            reader.consume(consumed);
+            position += consumed as u64;
+            if nl.is_none() {
+                continue;
+            }
+            if skipping {
+                c.damaged += 1;
+            } else if !line.is_empty() {
+                match serde_json::from_slice(&line).map_err(|_| ()).and_then(|v| {
+                    if kind == Source::Codex {
+                        facts::codex_context(&v, &mut c.codex_model, &mut c.codex_session);
+                    }
+                    facts::project(kind, &v)
+                }) {
+                    Ok(Some(mut f)) => {
+                        let key = if kind == Source::Codex {
+                            let totals = [f.input_tokens, f.cache_read_tokens, f.output_tokens];
+                            match c.codex_totals.replace(totals) {
+                                Some(previous)
+                                    if previous.iter().zip(totals).all(|(a, b)| *a <= b) =>
+                                {
+                                    f.input_tokens -= previous[0];
+                                    f.cache_read_tokens -= previous[1];
+                                    f.output_tokens -= previous[2];
+                                    f.model.clone_from(&c.codex_model);
+                                    f.conversation_id.clone_from(&c.codex_session);
+                                    if let (Some(session), Some(event)) =
+                                        (&f.conversation_id, &f.event_id)
+                                    {
+                                        f.upstream_key = Some(
+                                            serde_json::json!(["local:codex", session, event])
+                                                .to_string(),
+                                        );
+                                    }
+                                    if previous == totals {
+                                        None
+                                    } else {
+                                        f.price_subscription(kind, Default::default());
+                                        Some(format!("{}:{position}", c.generation))
+                                    }
+                                }
+                                _ => {
+                                    c.gaps += 1;
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(serde_json::to_string(&(&f.conversation_id, &f.event_id))?)
+                        };
+                        if let Some(key) = key {
+                            upsert.execute(params![
+                                stream,
+                                kind.name(),
+                                key,
+                                serde_json::to_string(&f)?
+                            ])?;
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(()) => c.damaged += 1,
+                }
+            }
+            c.offset = position;
+            c.skip_to = 0;
+            skipping = false;
+            line.clear();
+        }
+        drop(upsert);
+        if skipping {
+            c.skip_to = position;
+        }
+        c.prefix = sample(file, c.offset, true)?;
+        c.boundary = sample(file, c.offset.max(c.skip_to), false)?;
+        let state = serde_json::to_string(&c)?;
+        tx.execute("INSERT INTO cursors(stream,source,state) VALUES(?1,?2,?3) ON CONFLICT(stream) DO UPDATE SET state=excluded.state",
+            params![stream,kind.name(),state])?;
+        tx.commit()?;
+        Ok((
+            position - start,
+            position == size,
+            c.offset < size,
+            c.damaged,
+            c.gaps,
+        ))
+    }
+
+    pub fn page(&self, kind: Source, q: &Filter) -> Result<serde_json::Value> {
+        let limit = q.limit.unwrap_or(100);
+        if !(1..=500).contains(&limit) {
+            return Err("invalid usage page".into());
+        }
+        let from = parse_date(&q.from)?.map(format_date);
+        let until = parse_date(&q.until)?.map(format_date);
+        let tx = self.db.unchecked_transaction()?;
+        let filters = params![
+            kind.name(),
+            q.runtime_kind,
+            q.bot_id,
+            q.matter_id,
+            q.workspace_id,
+            q.group_id,
+            q.account_scope,
+            q.account_usage_revision,
+            from,
+            until
+        ];
+        let totals: String=tx.query_row(&format!("{MATCHED} SELECT json_object(
+            'observations',count(*),'turns',sum(fact->>'turns'),'providerRequestCount',sum(fact->>'providerRequestCount'),
+            'unknownRequestCounts',count(*)-count(fact->>'providerRequestCount'),'detailCount',sum(fact->>'detailCount'),
+            'missingPrices',sum(fact->>'missingPrices'),'inputTokens',sum(fact->>'inputTokens'),
+            'outputTokens',sum(fact->>'outputTokens'),'cacheReadTokens',sum(fact->>'cacheReadTokens'),
+            'cacheWriteTokens',sum(fact->>'cacheWriteTokens'),'from',min(fact->>'at'),'until',max(fact->>'at')
+            ) FROM matched"),filters,|row|row.get(0))?;
+        let mut costs = CostTotals::default();
+        let mut statement = tx.prepare(&format!("{MATCHED}
+            SELECT cost.value->>'basis', cost.value->>'currency', sum(CAST(cost.value->>'amount' AS REAL))
+            FROM matched, json_each(matched.fact, '$.costs') AS cost GROUP BY 1,2
+        "))?;
+        let mut rows = statement.query(filters)?;
+        while let Some(row) = rows.next()? {
+            let basis = match row.get::<_, String>(0)?.as_str() {
+                "api_actual" => CostBasis::ApiActual,
+                "subscription_equivalent" => CostBasis::SubscriptionEquivalent,
+                _ => continue,
+            };
+            costs.record(basis, &row.get::<_, String>(1)?, row.get(2)?);
+        }
+        drop(rows);
+        drop(statement);
+        let mut stmt=tx.prepare(&format!("{MATCHED} SELECT fact FROM matched ORDER BY fact->>'at' DESC,stream,event LIMIT ?11 OFFSET ?12"))?;
+        let mut result = Vec::new();
+        for row in stmt.query_map(
+            params![
+                kind.name(),
+                q.runtime_kind,
+                q.bot_id,
+                q.matter_id,
+                q.workspace_id,
+                q.group_id,
+                q.account_scope,
+                q.account_usage_revision,
+                from,
+                until,
+                limit + 1,
+                q.offset
+            ],
+            |row| row.get::<_, String>(0),
+        )? {
+            result.push(serde_json::from_str::<serde_json::Value>(&row?)?);
+        }
+        drop(stmt);
+        tx.commit()?;
+        let mut totals: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&totals)?;
+        let cost_fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::to_value(costs)?)?;
+        totals.extend(cost_fields);
+        let more = result.len() > limit as usize;
+        result.truncate(limit as usize);
+        Ok(
+            serde_json::json!({"rows":result,"totals":totals,"nextOffset":more.then_some(u64::from(q.offset)+u64::from(limit))}),
+        )
+    }
+    /// Project the latest contiguous local days in the query, independently of
+    /// its detail-page size and offset. Read all selected sources on one SQLite
+    /// snapshot so a concurrent refresh cannot change L1/L2 dedup mid-query.
+    pub fn daily(&self, sources: &[Source], q: &Filter, zone: &str) -> Result<Vec<DailyBucket>> {
+        let zone: Tz = zone.parse()?;
+        let explicit_from = parse_date(&q.from)?;
+        let explicit_until = parse_date(&q.until)?;
+        let until = explicit_until.unwrap_or_else(Utc::now);
+        let last_instant = until - TimeDelta::nanoseconds(1);
+        let last_day = last_instant.with_timezone(&zone).date_naive();
+        let bounded = explicit_from.is_some() && explicit_until.is_some();
+        let horizon = if bounded { 90 } else { 30 };
+        let first_day = last_day - TimeDelta::days(horizon - 1);
+        let horizon_start = local_day_start(zone, first_day).ok_or("invalid_usage_period")?;
+        if bounded
+            && let Some(from) = explicit_from
+            && (from >= until || until - from > TimeDelta::days(366))
+        {
+            return Err("invalid_usage_period".into());
+        }
+        let from = explicit_from.map_or(horizon_start, |date| date.max(horizon_start));
+        if from >= until {
+            return Ok(Vec::new());
+        }
+        let first_day = from.with_timezone(&zone).date_naive();
+        let mut days: BTreeMap<_, BTreeMap<_, DailySourceActivity>> = first_day
+            .iter_days()
+            .take_while(|day| *day <= last_day)
+            .map(|day| (day, BTreeMap::new()))
+            .collect();
+        let transaction = self.db.unchecked_transaction()?;
+        let mut statement =
+            transaction.prepare(&format!("{MATCHED} SELECT stream,fact FROM matched"))?;
+        let from = format_date(from);
+        let until = format_date(until);
+        for source in sources.iter().copied().collect::<BTreeSet<_>>() {
+            let mut rows = statement.query(params![
+                source.name(),
+                q.runtime_kind,
+                q.bot_id,
+                q.matter_id,
+                q.workspace_id,
+                q.group_id,
+                q.account_scope,
+                q.account_usage_revision,
+                from,
+                until
+            ])?;
+            while let Some(row) = rows.next()? {
+                let fact: facts::Fact = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let day = DateTime::parse_from_rfc3339(&fact.at)?
+                    .with_timezone(&zone)
+                    .date_naive();
+                if let Some(activity) = days.get_mut(&day) {
+                    activity
+                        .entry(source)
+                        .or_default()
+                        .record(row.get(0)?, fact);
+                }
+            }
+        }
+        drop(statement);
+        transaction.commit()?;
+        Ok(days
+            .into_iter()
+            .map(|(date, activity)| {
+                let by_source: BTreeMap<_, _> = activity
+                    .into_iter()
+                    .map(|(source, activity)| (source, activity.bucket))
+                    .collect();
+                let mut costs = CostTotals::default();
+                for bucket in by_source.values() {
+                    costs.merge(&bucket.costs);
+                }
+                DailyBucket {
+                    date: date.to_string(),
+                    total_tokens: by_source.values().map(|bucket| bucket.total_tokens).sum(),
+                    estimated_cost_usd: costs.api_actual_by_currency.get("USD").copied(),
+                    costs,
+                    missing_prices: by_source.values().map(|bucket| bucket.missing_prices).sum(),
+                    sessions: by_source.values().map(|bucket| bucket.sessions).sum(),
+                    observations: by_source.values().map(|bucket| bucket.observations).sum(),
+                    by_source,
+                }
+            })
+            .collect())
+    }
+}
+
+pub fn resolve_window(
+    q: &mut Filter,
+    window: Option<&str>,
+    zone: Option<&str>,
+) -> std::result::Result<(), &'static str> {
+    let zone = zone
+        .unwrap_or("UTC")
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| "invalid_usage_timezone")?;
+    if let Some(window) = window {
+        if q.from.is_some() || q.until.is_some() {
+            return Err("invalid_usage_period");
+        }
+        let end = Utc::now();
+        let local = end.with_timezone(&zone);
+        let start = match window {
+            "5h" => end - TimeDelta::hours(5),
+            "daily" | "weekly" | "monthly" | "7d" | "30d" => {
+                let day = local.date_naive();
+                let day = match window {
+                    "weekly" => {
+                        day - TimeDelta::days(i64::from(local.weekday().num_days_from_monday()))
+                    }
+                    "monthly" => day.with_day(1).ok_or("invalid_usage_period")?,
+                    "7d" => day - TimeDelta::days(6),
+                    "30d" => day - TimeDelta::days(29),
+                    _ => day,
+                };
+                local_day_start(zone, day).ok_or("invalid_usage_period")?
+            }
+            _ => return Err("invalid_usage_period"),
+        };
+        q.from = Some(start.to_rfc3339());
+        q.until = Some(end.to_rfc3339());
+    }
+    let parse = |s: &Option<String>| {
+        s.as_ref()
+            .map(|v| chrono::DateTime::parse_from_rfc3339(v))
+            .transpose()
+            .map_err(|_| "invalid_usage_period")
+    };
+    if matches!((parse(&q.from)?,parse(&q.until)?),(Some(f),Some(t)) if f>=t) {
+        return Err("invalid_usage_period");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    fn msg(id: &str) -> String {
+        format!(
+            "{}\n",
+            json!({"type":"assistant","timestamp":"2026-12-05T01:00:00Z","sessionId":"s",
+            "message":{"id":id,"usage":{"input_tokens":3,"output_tokens":2},"content":"private fixture text"}})
+        )
+    }
+    fn fixture(root: &Path) -> std::path::PathBuf {
+        let dir = root.join(".claude/projects/test");
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("01234567-89ab-4cde-a123-456789abcdef.jsonl")
+    }
+    #[test]
+    fn resumes_only_after_newline_rebuilds_and_reports_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = fixture(root);
+        let a = msg("a");
+        let b = msg("b");
+        fs::write(&path, format!("{a}bad\n{}", &b[..20])).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let first = index.refresh(root, Source::Claude).unwrap();
+        assert_eq!(first.damaged_lines, 1);
+        assert!(first.partial);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", b[20..].trim_end()).unwrap();
+        file.write_all(b.as_bytes()).unwrap();
+        index.refresh(root, Source::Claude).unwrap();
+        let q = Filter::default();
+        let page = index.page(Source::Claude, &q).unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 2);
+        assert!(!page.to_string().contains("private fixture"));
+        drop(index);
+        fs::remove_file(root.join("usage/runtime-usage.sqlite")).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        index.refresh(root, Source::Claude).unwrap();
+        assert_eq!(index.page(Source::Claude, &q).unwrap(), page);
+        fs::write(&path, msg("c")).unwrap();
+        assert_eq!(index.refresh(root, Source::Claude).unwrap().gaps, 1);
+        assert_eq!(
+            index.page(Source::Claude, &q).unwrap()["rows"][0]["eventId"],
+            "c"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rejects_link_and_special_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = fixture(root);
+        let target = root.join("credentials.json");
+        fs::write(&target, msg("private")).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        assert_eq!(index.refresh(root, Source::Claude).unwrap().files, 0);
+        assert_eq!(
+            index.page(Source::Claude, &Filter::default()).unwrap()["rows"],
+            json!([])
+        );
+    }
+    #[test]
+    fn codex_counts_confirmed_deltas_after_restart_and_resets() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-session.jsonl");
+        let sample = |input: u64| {
+            serde_json::json!({"timestamp":"2026-12-05T01:00:00Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":1}}}})
+        };
+        fs::write(&path, format!("{}\n{}\n", sample(20), sample(25))).unwrap();
+        UsageIndex::open(root.path())
+            .unwrap()
+            .refresh(root.path(), Source::Codex)
+            .unwrap();
+        let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(log, "{}\n{}\n{}", sample(25), sample(2), sample(6)).unwrap();
+        let mut index = UsageIndex::open(root.path()).unwrap();
+        let coverage = index.refresh(root.path(), Source::Codex).unwrap();
+        assert_eq!(coverage.gaps, 2);
+        let page = index.page(Source::Codex, &Filter::default()).unwrap();
+        assert_eq!(page["totals"]["inputTokens"], 9);
+        assert_eq!(page["totals"]["observations"], 2);
+        assert!(page["totals"]["providerRequestCount"].is_null());
+    }
+    #[test]
+    fn counts_matched_protocol_requests_once_across_logs_and_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = fixture(root);
+        fs::write(&path, format!("{}{}", msg("verified"), msg("unattributed"))).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let fact = json!({"schemaVersion":2,"runtimeKind":"claude_code","source":"runtime_protocol",
+            "runId":"run","attemptId":"attempt","botId":"bot","runtimeInstanceId":"local:claude",
+            "upstreamEventId":"verified","upstreamSessionId":"s","id":"peer-billing","conversationId":"peer-chat",
+            "at":"2026-12-05T01:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,"inputTokens":3,"outputTokens":2});
+        fs::write(root.join("usage/requests.jsonl"), format!("{fact}\n")).unwrap();
+        index.refresh(root, Source::Peer).unwrap();
+        index.refresh(root, Source::Claude).unwrap();
+        let q = Filter::default();
+        let local = index.page(Source::Claude, &q).unwrap();
+        assert_eq!(local["rows"][0]["eventId"], "unattributed");
+        assert_eq!(local["totals"]["providerRequestCount"], 1);
+        assert_eq!(index.page(Source::Peer, &q).unwrap()["totals"]["turns"], 1);
+        assert!(local["rows"][0]["botId"].is_null());
+    }
+    #[test]
+    fn rolling_windows_cover_local_calendar_days() {
+        let zone = chrono_tz::America::New_York;
+        for (name, length) in [("7d", 7), ("30d", 30)] {
+            let mut filters = Filter::default();
+            resolve_window(&mut filters, Some(name), Some(zone.name())).unwrap();
+            let from = parse_date(&filters.from).unwrap().unwrap();
+            let until = parse_date(&filters.until).unwrap().unwrap();
+            let first = from.with_timezone(&zone).date_naive();
+            let last = until.with_timezone(&zone).date_naive();
+            assert_eq!(from, local_day_start(zone, first).unwrap());
+            assert_eq!((last - first).num_days() + 1, length);
+            assert!(resolve_window(&mut filters, Some(name), Some(zone.name())).is_err());
+        }
+        let spring = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        assert_eq!(
+            local_day_start(zone, spring.succ_opt().unwrap()).unwrap()
+                - local_day_start(zone, spring).unwrap(),
+            TimeDelta::hours(23)
+        );
+        assert!(resolve_window(&mut Filter::default(), Some("8d"), Some(zone.name())).is_err());
+        assert!(resolve_window(&mut Filter::default(), Some("7d"), Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn daily_respects_local_dates_boundaries_dedup_and_missing_prices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let claude = fixture(root);
+        fs::write(
+            &claude,
+            format!(
+                "{}{}{}",
+                msg("matched"),
+                msg("other"),
+                msg("last").replace("2026-12-05T01:00:00Z", "2026-12-07T05:00:00Z")
+            ),
+        )
+        .unwrap();
+        let codex_dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let sample = |input| {
+            json!({"timestamp":"2026-12-05T01:00:00Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":0}}}})
+        };
+        fs::write(
+            codex_dir.join("rollout-session.jsonl"),
+            format!("{}\n{}\n{}\n", sample(2), sample(7), sample(9)),
+        )
+        .unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let fact = json!({"schemaVersion":2,"runtimeKind":"claude_code","source":"runtime_protocol",
+            "runId":"run","attemptId":"attempt","botId":"bot","runtimeInstanceId":"local:claude",
+            "upstreamEventId":"matched","upstreamSessionId":"s","id":"peer-billing","conversationId":"peer-chat",
+            "at":"2026-12-05T01:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,
+            "inputTokens":3,"outputTokens":2,"cacheReadTokens":2,"cacheWriteTokens":1,"estimatedCostUsd":0.0});
+        fs::write(root.join("usage/requests.jsonl"), format!("{fact}\n")).unwrap();
+        for source in [Source::Peer, Source::Claude, Source::Codex] {
+            index.refresh(root, source).unwrap();
+        }
+        let query = Filter {
+            from: Some("2026-12-04T05:00:00Z".into()),
+            until: Some("2026-12-07T05:00:00Z".into()),
+            limit: Some(1),
+            offset: 99,
+            ..Filter::default()
+        };
+        let days = index
+            .daily(
+                &[Source::Peer, Source::Claude, Source::Codex, Source::Claude],
+                &query,
+                "America/New_York",
+            )
+            .unwrap();
+        assert_eq!(
+            days.iter().map(|day| day.date.as_str()).collect::<Vec<_>>(),
+            ["2026-12-04", "2026-12-05", "2026-12-06"]
+        );
+        assert_eq!(days[0].total_tokens, 20);
+        assert_eq!(days[0].observations, 4);
+        assert_eq!(days[0].sessions, 3);
+        assert_eq!(days[0].missing_prices, 3);
+        assert_eq!(days[0].estimated_cost_usd, Some(0.0));
+        assert_eq!(days[0].by_source[&Source::Claude].observations, 1);
+        assert_eq!(days[0].by_source[&Source::Codex].sessions, 1);
+        assert_eq!(
+            serde_json::to_value(&days[0]).unwrap()["bySource"]["claude_code"]["estimatedCostUsd"],
+            serde_json::Value::Null
+        );
+        assert!(days[1].by_source.is_empty());
+        assert_eq!(days[2].total_tokens, 0);
+        let local = index
+            .daily(&[Source::Claude], &query, "America/New_York")
+            .unwrap();
+        assert_eq!(local[0].estimated_cost_usd, None);
+        assert_eq!(local[0].total_tokens, 5);
+    }
+
+    #[test]
+    fn priced_cli_deltas_and_multicurrency_totals_rebuild_without_touching_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let claude = fixture(root);
+        let mut claude_event: serde_json::Value = serde_json::from_str(&msg("c")).unwrap();
+        claude_event["message"]["model"] = json!("claude-sonnet-4-5-20250929");
+        fs::write(&claude, format!("{claude_event}\n")).unwrap();
+        let codex_dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex = codex_dir.join("rollout-session.jsonl");
+        let context = json!({"type":"turn_context", "payload":{"model":"openai/gpt_5_3_codex"}});
+        let sample = |input| {
+            json!({"timestamp":"2026-12-05T01:00:00Z", "type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens": input, "output_tokens": 0}}}})
+        };
+        fs::write(&codex, format!("{context}\n{}\n", sample(100))).unwrap();
+        fs::create_dir_all(root.join("usage")).unwrap();
+        let peer = root.join("usage/requests.jsonl");
+        let api = |id, amount, currency| {
+            json!({"id":id,"conversationId":"peer","at":"2026-12-05T01:00:00Z",
+            "inputTokens":3,"outputTokens":2,"estimatedCost":amount,"currency":currency,"costBasis":"api_actual"})
+        };
+        let mut usd = api("api-usd", "2", "USD");
+        usd["estimatedCostUsd"] = json!(2);
+        fs::write(&peer, format!("{usd}\n{}\n", api("api-cny", "11", "CNY"))).unwrap();
+
+        let q = Filter {
+            from: Some("2026-12-05T00:00:00Z".into()),
+            until: Some("2026-12-06T00:00:00Z".into()),
+            ..Filter::default()
+        };
+        let sources = [Source::Peer, Source::Claude, Source::Codex];
+        let mut index = UsageIndex::open(root).unwrap();
+        for source in sources {
+            index.refresh(root, source).unwrap();
+        }
+        drop(index);
+        let mut log = fs::OpenOptions::new().append(true).open(&codex).unwrap();
+        writeln!(log, "{}", sample(1_000_100)).unwrap();
+        drop(log);
+        let mut index = UsageIndex::open(root).unwrap();
+        index.refresh(root, Source::Codex).unwrap();
+        for (source, model) in [
+            (Source::Claude, "claude-sonnet-4-5-20250929"),
+            (Source::Codex, "openai/gpt_5_3_codex"),
+        ] {
+            let page = index.page(source, &q).unwrap();
+            let observed = &page["rows"][0];
+            assert_eq!(observed["model"], model);
+            assert_eq!(observed["currency"], "USD");
+            assert_eq!(observed["costBasis"], "subscription_equivalent");
+            assert_eq!(observed["missingPrices"], 0);
+            assert!(observed["estimatedCostUsd"].as_f64().unwrap() > 0.0);
+            assert!(page["totals"]["apiActualByCurrency"]["USD"].is_null());
+        }
+        let day = index.daily(&sources, &q, "UTC").unwrap().remove(0);
+        assert_eq!(day.costs.api_actual_by_currency["CNY"], 11.0);
+        assert_eq!(day.costs.api_actual_by_currency["USD"], 2.0);
+        assert!(day.costs.subscription_equivalent_by_currency["USD"] > 1.75);
+        assert_eq!(day.missing_prices, 0);
+        let original = [&peer, &claude, &codex].map(|path| fs::read(path).unwrap());
+        index
+            .db
+            .execute(
+                "UPDATE usage_projection SET version='old-catalog' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        drop(index);
+        let mut rebuilt = UsageIndex::open(root).unwrap();
+        assert_eq!(rebuilt.page(Source::Peer, &q).unwrap()["rows"], json!([]));
+        for source in sources {
+            rebuilt.refresh(root, source).unwrap();
+        }
+        let rebuilt_day = rebuilt.daily(&sources, &q, "UTC").unwrap().remove(0);
+        assert_eq!(
+            day.costs.api_actual_by_currency,
+            rebuilt_day.costs.api_actual_by_currency
+        );
+        assert_eq!(
+            day.costs.subscription_equivalent_by_currency,
+            rebuilt_day.costs.subscription_equivalent_by_currency
+        );
+        assert_eq!(
+            original,
+            [&peer, &claude, &codex].map(|path| fs::read(path).unwrap())
+        );
+        rebuilt
+            .db
+            .execute(
+                "ALTER TABLE observations RENAME COLUMN fact TO old_fact",
+                [],
+            )
+            .unwrap();
+        drop(rebuilt);
+        let mut rebuilt = UsageIndex::open(root).unwrap();
+        rebuilt.refresh(root, Source::Peer).unwrap();
+        assert_eq!(
+            rebuilt.page(Source::Peer, &q).unwrap()["totals"]["apiActualByCurrency"]["CNY"],
+            11.0
+        );
+    }
+
+    #[test]
+    fn daily_bounds_explicit_and_default_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = UsageIndex::open(dir.path()).unwrap();
+        assert_eq!(
+            index.daily(&[], &Filter::default(), "UTC").unwrap().len(),
+            30
+        );
+        let mut query = Filter {
+            from: Some("2026-01-01T00:00:00Z".into()),
+            until: Some("2026-12-01T00:00:00Z".into()),
+            ..Filter::default()
+        };
+        assert_eq!(index.daily(&[], &query, "UTC").unwrap().len(), 90);
+        query.until = Some("2027-02-01T00:00:00Z".into());
+        assert!(index.daily(&[], &query, "UTC").is_err());
+    }
+    #[test]
+    #[ignore = "100 MiB offline incremental scan benchmark"]
+    fn incremental_p95_and_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = fixture(root);
+        let mut file = fs::File::create(&path).unwrap();
+        let padding = format!("{{\"type\":\"user\",\"body\":\"{}\"}}\n", "x".repeat(1000));
+        let line = padding.repeat(1024);
+        while file.metadata().unwrap().len() < 100 * 1024 * 1024 {
+            file.write_all(line.as_bytes()).unwrap();
+        }
+        file.write_all(msg("baseline").as_bytes()).unwrap();
+        file.flush().unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let t = std::time::Instant::now();
+        let first = index.refresh(root, Source::Claude).unwrap();
+        let cold = t.elapsed();
+        let mut ms = Vec::new();
+        for i in 0..30 {
+            let row = msg(&format!("increment-{i}"));
+            file.write_all(row.as_bytes()).unwrap();
+            file.flush().unwrap();
+            let t = std::time::Instant::now();
+            let result = index.refresh(root, Source::Claude).unwrap();
+            ms.push(t.elapsed().as_micros());
+            assert_eq!(result.scanned_bytes, row.len() as u64);
+        }
+        let q = Filter::default();
+        let page = index.page(Source::Claude, &q).unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 31);
+        assert_eq!(
+            rows.iter()
+                .map(|v| v["inputTokens"].as_u64().unwrap())
+                .sum::<u64>(),
+            93
+        );
+        drop(index);
+        fs::remove_file(root.join("usage/runtime-usage.sqlite")).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        index.refresh(root, Source::Claude).unwrap();
+        assert_eq!(index.page(Source::Claude, &q).unwrap(), page);
+        ms.sort_unstable();
+        println!(
+            "bytes={} cold_ms={} increments=30 p95_us={} rebuilt_rows=31",
+            first.scanned_bytes,
+            cold.as_millis(),
+            ms[28]
+        );
+        assert!(ms[28] <= 150_000);
+    }
+}

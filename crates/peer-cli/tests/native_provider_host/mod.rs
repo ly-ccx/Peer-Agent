@@ -241,12 +241,15 @@ fn explicit_exit_in_bash_command_returns_exit_code_and_keeps_shell_alive() {
         String::from_utf8_lossy(&output.stderr)
     );
     let history = f.history();
-    let first = &history[1]["segments"][0]["result"];
+    // ADR 152 persists execution progress between tool receipts.
+    let calls: Vec<_> = history.iter().filter(|row| has_tool_call(row)).collect();
+    assert_eq!(calls.len(), 2);
+    let first = &calls[0]["segments"][0]["result"];
     assert_eq!(first["status"], "failed");
     assert!(first["error"].is_null());
     assert_eq!(first["output"]["exitCode"], 7);
     assert_eq!(first["output"]["stderr"], "actual error");
-    let second = &history[2]["segments"][0]["result"];
+    let second = &calls[1]["segments"][0]["result"];
     assert_eq!(second["status"], "success");
     assert_eq!(second["output"]["exitCode"], 0);
     assert_eq!(second["output"]["stdout"], "still-alive");

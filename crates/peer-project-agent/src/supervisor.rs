@@ -41,9 +41,8 @@ use peer_runtime::{
 };
 use peer_store::delegation_handoff::{DelegationHandoff, split_legacy_handoff};
 use peer_store::{
-    ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, DirectoryLock,
-    EvidenceIndexStore, HostApproval, HostToolEvidence, NewConversation, NewProjectConversation,
-    WorkingPlanStore,
+    ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, DirectoryLock, HostApproval,
+    HostToolEvidence, NewConversation, NewProjectConversation, ToolProvenance, WorkingPlanStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -64,6 +63,7 @@ mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
+mod runtime_identity;
 mod verification;
 mod worktree_lifecycle;
 pub(crate) use worktree_lifecycle::{
@@ -513,6 +513,7 @@ pub struct SpawnSessionRequest {
     pub brief: String,
     pub kind: String,
     pub read_only: bool,
+    pub resource_tags: Vec<String>,
     pub required_capabilities: Vec<String>,
     pub success_criteria: Vec<SpawnCriterion>,
     pub priority: String,
@@ -528,7 +529,7 @@ pub struct SpawnSessionRequest {
 /// Default per-episode turn budget for delegated worker sessions.
 /// Sized to comfortably cover real multi-file inspection, editing, build/typecheck,
 /// and final reporting without tripping premature `agent_loop_exhausted` failures.
-pub const DEFAULT_WORKER_MAX_TURNS: usize = 64;
+pub const DEFAULT_WORKER_MAX_TURNS: Option<usize> = None;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -629,6 +630,12 @@ impl<'a> SessionDependencies<'a> {
         }
         failed.then(|| "dependency_failed".into())
     }
+}
+fn supervisor_completion_refs(rows: Vec<Value>) -> HashSet<String> {
+    rows.into_iter()
+        .filter(|row| row["capabilityId"] != peer_protocol::WORKING_PLAN_CAPABILITY)
+        .filter_map(|row| row["evidenceRef"].as_str().map(str::to_owned))
+        .collect()
 }
 
 pub struct SessionSupervisor {
@@ -1871,7 +1878,7 @@ impl SessionSupervisor {
         summaries
     }
 
-    fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
+    pub(crate) fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
         type PlanEntry = (PathBuf, String, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);
@@ -2576,6 +2583,7 @@ impl SessionSupervisor {
             "surface": req.surface,
             "kind": req.kind,
             "readOnly": req.read_only,
+            "resourceTags": crate::bot_bus::validate_tags(&req.resource_tags)?,
             "requiredCapabilities": req.required_capabilities,
             "capabilityAdmission": {
                 "required": declared_caps,
@@ -2780,6 +2788,45 @@ impl SessionSupervisor {
         detail: &str,
         holds_lease: bool,
     ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(workspace_id, session_id, code, detail, holds_lease, None)
+    }
+
+    pub fn fail_runtime_admission(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        denied: &peer_runtime::harness::RuntimeDenied,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        let message = denied
+            .blockers
+            .iter()
+            .map(|b| b.reason.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            denied.code,
+            if message.is_empty() {
+                denied.code
+            } else {
+                &message
+            },
+            holds_lease,
+            Some(denied),
+        )
+    }
+
+    fn fail_session_with_receipt(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        code: &str,
+        detail: &str,
+        holds_lease: bool,
+        denied: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -2787,10 +2834,16 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
-        self.fail_plan(&mut plan, code, detail)
+        self.fail_plan(&mut plan, code, detail, denied)
     }
 
-    fn fail_plan(&self, plan: &mut Value, code: &str, detail: &str) -> Result<bool, ProjectError> {
+    fn fail_plan(
+        &self,
+        plan: &mut Value,
+        code: &str,
+        detail: &str,
+        denied: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2809,6 +2862,9 @@ impl SessionSupervisor {
             "message": detail,
             "at": at,
         });
+        if let Some(receipt) = denied {
+            plan["failure"]["runtimeAdmission"] = json!(receipt);
+        }
         let mut failed_tasks = 0usize;
         if let Some(tasks) = plan["tasks"].as_array_mut() {
             for t in tasks {
@@ -2858,6 +2914,7 @@ impl SessionSupervisor {
                 error
                     .failure_message()
                     .unwrap_or("The host could not run the delegated task."),
+                None,
             )?;
             return Ok(());
         }
@@ -2904,7 +2961,7 @@ impl SessionSupervisor {
         session_id: &str,
         worker_model: &NativeModel,
         permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
         holds_lease: bool,
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -2914,7 +2971,7 @@ impl SessionSupervisor {
             worker_model,
             None,
             permission,
-            max_turns,
+            max_turns.into(),
             cancel,
             holds_lease,
         ))
@@ -2929,7 +2986,7 @@ impl SessionSupervisor {
         worker_model: &NativeModel,
         verifier_model: Option<&NativeModel>,
         permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
         holds_lease: bool,
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -2940,7 +2997,7 @@ impl SessionSupervisor {
             verifier_model,
             permission,
             None,
-            max_turns,
+            max_turns.into(),
             cancel,
             || holds_lease,
         ))
@@ -2956,7 +3013,7 @@ impl SessionSupervisor {
         verifier_model: Option<&NativeModel>,
         permission: &mut impl PermissionInput,
         mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
-        max_turns: usize,
+        max_turns: Option<usize>,
         cancel: &CancellationToken,
         owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
@@ -2967,6 +3024,13 @@ impl SessionSupervisor {
         let plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        // A stored limit may be user-authorized or from a legacy caller. Keep
+        // it unless the caller explicitly supplies a replacement.
+        let max_turns = max_turns.or_else(|| {
+            plan["delegationOrigin"]["workerTurnLimit"]
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+        });
         let plan_id = plan["planId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
@@ -2986,6 +3050,31 @@ impl SessionSupervisor {
             let mut plan = self.read_plan(&plan_id)?;
             self.check_execution_isolation(&mut plan)?;
             plan
+        };
+        let registration = crate::bot_bus::worker(&plan, workspace_id, session_id);
+        let Some(_host_resource_permit) = self.scheduler.bus()?.register(registration)? else {
+            let _transition = self.transition_lock()?;
+            let mut current = self.read_plan(&plan_id)?;
+            if owns_lease()
+                && current["delegationOrigin"]["phase"] == "running"
+                && current["delegationOrigin"]["followUpEpoch"]
+                    == plan["delegationOrigin"]["followUpEpoch"]
+            {
+                current["delegationOrigin"]["phase"] = json!("queued");
+                current["status"] = json!("accepted");
+                current["updatedAt"] = json!(now_iso());
+                self.write_plan(&current)?;
+            }
+            return Ok(EpisodeOutcome {
+                status: "queued",
+                content: String::new(),
+                tool_calls: 0,
+                stop: json!({"status":"queued","reason":"host_lease_waiting"}),
+                failure_detail: None,
+                usage: peer_runtime::usage_accounting::RuntimeUsageAccounting::default().snapshot(),
+                lifetime_usage: None,
+                context_accounting: json!({}),
+            });
         };
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
         let (outcome, worker_conv_id) = if is_legacy_coordinated {
@@ -3077,10 +3166,11 @@ impl SessionSupervisor {
                     return Err(ProjectError::code("INVALID_PLAN"));
                 }
             };
-            let bot_cap_policy = self
-                .profiles
-                .read(workspace_id)
-                .and_then(|p| p.capability_policy);
+            let profile = self.profiles.read_strict(workspace_id)?;
+            let frozen_runtime = self
+                .worker_runtime_identity(&plan, profile.as_ref(), worker_model, &owns_lease)
+                .await?;
+            let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
                 &target_ws,
@@ -3124,16 +3214,19 @@ impl SessionSupervisor {
                     prompt.push_str(&format!("- [{kind}] {desc}\n"));
                 }
             }
-            let remaining_turns = max_turns.max(1).saturating_sub(
-                plan["delegationOrigin"]["workerTurnsUsed"]
-                    .as_u64()
-                    .unwrap_or(0) as usize,
-            );
-            if remaining_turns == 0 {
-                return Err(ProjectError::code("worker_budget_exhausted"));
+            let effective_max_turns = max_turns.map(|limit| {
+                limit.saturating_sub(
+                    plan["delegationOrigin"]["workerTurnsUsed"]
+                        .as_u64()
+                        .unwrap_or(0) as usize,
+                )
+            });
+            if let Some(remaining) = effective_max_turns {
+                if remaining == 0 {
+                    return Err(ProjectError::code("worker_budget_exhausted"));
+                }
+                prompt.push_str(&format!("\nTurn budget: {remaining} turns.\n"));
             }
-            let effective_max_turns = remaining_turns;
-            prompt.push_str(&format!("\nTurn budget: {effective_max_turns} turns.\n"));
             let anchor_ids: Vec<String> = plan["delegationOrigin"]["anchorMessageIds"]
                 .as_array()
                 .map(|arr| {
@@ -3351,6 +3444,7 @@ impl SessionSupervisor {
                 .collect();
             let contract = DelegatedTaskContract {
                 session_id: session_id.to_owned(),
+                plan_id: Some(plan_id.clone()),
                 title: plan["title"].as_str().unwrap_or("").to_owned(),
                 goal: goal.to_owned(),
                 success_criteria,
@@ -3359,7 +3453,7 @@ impl SessionSupervisor {
                 follow_up_prompt: follow_up
                     .map(crate::direct_handoff::task_text)
                     .map(str::to_owned),
-                turn_budget: Some(effective_max_turns),
+                turn_budget: effective_max_turns,
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
@@ -3367,6 +3461,11 @@ impl SessionSupervisor {
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
+                .with_worker_runtime(
+                    frozen_runtime.clone(),
+                    workspace_id,
+                    origin["matterId"].as_str(),
+                )
                 .with_delegated_attachments(input_attachments, move |attachment| {
                     crate::attachments::resolve_workspace_image_data_url(
                         &image_home,
@@ -3546,7 +3645,7 @@ impl SessionSupervisor {
                                 .unwrap_or("default"),
                         persist_model_selection: false,
                         allowlist: Some(&session_profile.allowlist),
-                        max_turns: Some(effective_max_turns),
+                        max_turns: effective_max_turns,
                     },
                     worker_model,
                     permission,
@@ -3573,6 +3672,26 @@ impl SessionSupervisor {
                     return Err(err.into());
                 }
             };
+            if let Some(error) = &conv_out.model_error
+                && let Some(receipt) = crate::runtime_binding::interruption(
+                    &self.data_home,
+                    worker_model.provider_id(),
+                    &frozen_runtime,
+                    &conv_out.session_id,
+                    origin["matterId"].as_str(),
+                    error,
+                )
+            {
+                let _guard = self.transition_lock()?;
+                let mut latest = self.read_plan(&plan_id)?;
+                if owns_lease()
+                    && latest["delegationOrigin"]["runtimeAdmission"]["identity"]["attemptId"]
+                        == frozen_runtime.attempt_id
+                {
+                    latest["delegationOrigin"]["usageInterruption"] = receipt;
+                    self.write_plan(&latest)?;
+                }
+            }
             if conv_out.error == Some("execution_resource_waiting") {
                 let _transition = self.transition_lock()?;
                 let mut current = self.read_plan(&plan_id)?;
@@ -3600,7 +3719,7 @@ impl SessionSupervisor {
             if conv_out.error == Some("agent_loop_exhausted")
                 && !conv_out.exhausted_after_input_rejection
                 && !cancel.is_cancelled()
-                && effective_max_turns >= 2
+                && effective_max_turns.is_some_and(|limit| limit >= 2)
             {
                 let wrap_prompt = "You have reached the tool-turn limit for this delegated task. Tools are now disabled. Write your concise, factual final report directly in plain text summarizing only verified edits, file checks, and command results observed in this session (clearly note anything still unverified). Do not emit tool-call markup.";
                 if let Ok(wrap_out) = Box::pin(runtime.execute_delegated(
@@ -3736,7 +3855,7 @@ impl SessionSupervisor {
                 .unwrap_or(0)
                 .saturating_add(outcome.tool_calls as u64);
             updated["delegationOrigin"]["workerTurnsUsed"] = json!(turns_used);
-            updated["delegationOrigin"]["workerTurnLimit"] = json!(max_turns.max(1));
+            updated["delegationOrigin"]["workerTurnLimit"] = json!(max_turns);
             if let Some(conversation) = worker_conv_id.as_deref() {
                 self.bind_browser_review(&mut updated, conversation)?;
             }
@@ -3949,8 +4068,8 @@ impl SessionSupervisor {
     }
 
     /// Host-owned deterministic criterion evaluator (never trusts worker prose):
-    /// checks confined `file-exists` and `file-contains` criteria on disk and registers
-    /// host verification Evidence in `EvidenceIndexStore`.
+    /// Checks confined `file-exists` and `file-contains` criteria on disk and registers
+    /// the host verification observation in the Plan.
     fn evaluate_deterministic_criteria(&self, plan: &mut Value) {
         let Some(plan_id) = plan["planId"].as_str().map(str::to_owned) else {
             return;
@@ -3975,7 +4094,6 @@ impl SessionSupervisor {
         if criteria.is_empty() {
             return;
         }
-        let evidence_store = EvidenceIndexStore::new(&self.data_home);
         let mut results = Vec::new();
         let mut deterministic_count = 0usize;
         let mut all_deterministic_passed = true;
@@ -4035,23 +4153,20 @@ impl SessionSupervisor {
                     "artifactRefs": [],
                 }
             });
-            let registered = evidence_store
-                .register(
-                    &HostToolEvidence {
-                        conversation_id: &conv_id,
-                        plan_id: Some(&plan_id),
-                        stream_id: Some("host-verifier"),
-                        tool_name: "host_verify_criterion",
-                        capability_id: "local.verify.criterion",
-                        tool_call_id: &call_id,
-                        grant: &grant,
-                        result: &result_rec,
-                    },
-                    None,
-                )
-                .unwrap_or_default();
-            let ev_refs: Vec<String> = registered
-                .into_iter()
+            let observed = (HostToolEvidence {
+                conversation_id: &conv_id,
+                plan_id: Some(&plan_id),
+                stream_id: Some("host-verifier"),
+                tool_name: "host_verify_criterion",
+                capability_id: "local.verify.criterion",
+                tool_call_id: &call_id,
+                grant: &grant,
+                result: &result_rec,
+            })
+            .project(&self.data_home, None)
+            .unwrap_or_default();
+            let ev_refs: Vec<String> = observed
+                .iter()
                 .filter_map(|r| r["evidenceRef"].as_str().map(str::to_owned))
                 .collect();
             let mut entry = json!({
@@ -4059,6 +4174,7 @@ impl SessionSupervisor {
                 "passed": passed,
                 "status": if passed { "passed" } else { "failed" },
                 "evidenceRefs": ev_refs,
+                "hostToolProvenance": observed,
                 "checkedAt": checked_at,
             });
             if let Some(first_ref) = ev_refs.first() {
@@ -4104,27 +4220,49 @@ impl SessionSupervisor {
     }
 
     pub fn indexed_evidence_refs(&self, plan_id: &str) -> HashSet<String> {
-        EvidenceIndexStore::new(&self.data_home)
-            .refs_for_plan_and_conversations(Some(plan_id), &[], None)
+        ToolProvenance::new(&self.data_home)
+            .list_for_plan(plan_id, None)
+            .map(supervisor_completion_refs)
             .unwrap_or_default()
     }
 
     pub fn indexed_evidence_refs_for_plan(&self, plan: &Value) -> HashSet<String> {
-        let plan_id = plan["planId"]
-            .as_str()
-            .filter(|s| !peer_protocol::javascript_trim(s).is_empty() && s.len() <= 200);
-        let conv_ids: Vec<&str> = [
-            plan["conversationId"].as_str(),
-            plan["delegationOrigin"]["workerConversationId"].as_str(),
-            plan["delegationOrigin"]["verifierConversationId"].as_str(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !peer_protocol::javascript_trim(s).is_empty() && s.len() <= 200)
-        .collect();
-        EvidenceIndexStore::new(&self.data_home)
-            .refs_for_plan_and_conversations(plan_id, &conv_ids, None)
-            .unwrap_or_default()
+        let mut refs = ToolProvenance::new(&self.data_home)
+            .list_for_plan_record(plan, None)
+            .map(supervisor_completion_refs)
+            .unwrap_or_default();
+        let origin = &plan["delegationOrigin"];
+        let (Some(workspace), Some(parent), Some(plan_id), Some(session)) = (
+            origin["workspaceId"].as_str(),
+            origin["parentConversationId"].as_str(),
+            plan["planId"].as_str(),
+            origin["sessionId"].as_str(),
+        ) else {
+            return refs;
+        };
+        for reference in crate::matter::result_evidence(plan).into_iter().take(1024) {
+            let Some(locator) =
+                peer_protocol::interactive_result::InteractiveResultReference::parse(&reference)
+            else {
+                continue;
+            };
+            if locator.owner.workspace_id != workspace || locator.owner.conversation_id != parent {
+                continue;
+            }
+            if peer_store::read_interactive_result(&self.data_home, &locator).is_ok_and(|result| {
+                result.source.plan_id == plan_id
+                    && result.source.session_id == session
+                    && [
+                        Some(parent),
+                        plan["conversationId"].as_str(),
+                        origin["workerConversationId"].as_str(),
+                    ]
+                    .contains(&Some(result.source.conversation_id.as_str()))
+            }) {
+                refs.insert(reference);
+            }
+        }
+        refs
     }
 
     pub(crate) fn transition_lock_for_matter(
@@ -5170,6 +5308,7 @@ mod tests {
                     brief: "Create hello.txt".into(),
                     kind: "code".into(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("c1".into()),
@@ -5654,6 +5793,7 @@ mod tests {
                         path: None,
                         expect: None,
                     }],
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["read_file".into()],
                     depends_on: vec![],
                     priority: "normal".into(),
@@ -5745,6 +5885,7 @@ mod tests {
                         path: None,
                         expect: None,
                     }],
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["read_file".into()],
                     depends_on: vec![],
                     priority: "normal".into(),
@@ -5805,6 +5946,7 @@ mod tests {
                         path: None,
                         expect: None,
                     }],
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     depends_on: vec![],
                     priority: "normal".into(),

@@ -44,6 +44,48 @@ fn fields(v: &Value, list: &Value) -> bool {
         })
     })
 }
+pub const RUNTIME_USAGE_FIELDS: &[&str] = &[
+    "runtimeKind",
+    "runtimeInstanceId",
+    "upstreamSessionId",
+    "upstreamEventId",
+    "botId",
+    "matterId",
+    "accountScope",
+    "accountUsageRevision",
+    "runId",
+    "turnId",
+    "attemptId",
+    "source",
+];
+
+/// Only bounded opaque identifiers from the admitted run belong in billing.
+pub fn valid_runtime_usage_attribution(value: &Value) -> bool {
+    matches!(
+        value["runtimeKind"].as_str(),
+        Some("peer" | "codex" | "claude_code" | "acp")
+    ) && matches!(
+        value["source"].as_str(),
+        Some("peer_provider" | "runtime_protocol")
+    ) && ["runId", "attemptId"]
+        .iter()
+        .all(|key| value[*key].is_string())
+        && value.get("accountScope").is_some() == value.get("accountUsageRevision").is_some()
+        && value.get("upstreamEventId").is_some() == value.get("upstreamSessionId").is_some()
+        && (value.get("upstreamEventId").is_none()
+            || (value["source"] == "runtime_protocol" && value["runtimeInstanceId"].is_string()))
+        && RUNTIME_USAGE_FIELDS.iter().all(|key| {
+            value.get(*key).is_none_or(|v| {
+                v.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.len() <= 256
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
+                })
+            })
+        })
+}
+
 pub fn normalize_native_usage_snapshot(
     v: &Value,
     work: &str,
@@ -51,7 +93,7 @@ pub fn normalize_native_usage_snapshot(
 ) -> Option<NativeUsageSnapshot> {
     if javascript_json_string(v).ok()?.len() > CONTRACT["snapshotBytes"].as_u64()? as usize
         || !fields(v, &CONTRACT["snapshotFields"])
-        || integer(&v["schemaVersion"]) != Some(CONTRACT["schemaVersion"].as_u64()?)
+        || !matches!(integer(&v["schemaVersion"]), Some(1 | 2))
         || v["knownAmountsOnly"] != true
         || v["workId"] != work
     {
@@ -69,7 +111,15 @@ pub fn normalize_native_usage_snapshot(
         return None;
     }
     let a = &v["attribution"];
-    if !fields(a, &CONTRACT["attributionFields"])
+    let allowed = if v["schemaVersion"] == 2 {
+        if !valid_runtime_usage_attribution(a) {
+            return None;
+        }
+        &CONTRACT["attributionFieldsV2"]
+    } else {
+        &CONTRACT["attributionFields"]
+    };
+    if !fields(a, allowed)
         || a["role"] != CONTRACT["role"]
         || a["workspaceId"] != workspace
         || !text(&a["id"], 200)

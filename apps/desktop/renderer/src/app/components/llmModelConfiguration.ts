@@ -87,7 +87,10 @@ export function modelMetadataPatch(
     metadataSource: enrichedByModelsDev ? 'models.dev' : source,
     metadataSyncedAt: syncedAt,
   };
-  if (model.pricingSource) patch.pricingSource = model.pricingSource;
+  if (model.pricingSource) {
+    patch.pricingSource = model.pricingSource;
+    patch.currency = model.currency ?? null;
+  }
   const label = meaningfulLabel(model);
   if (label) patch.modelLabel = label;
   if (typeof model.contextWindow === 'number') patch.contextWindow = model.contextWindow;
@@ -185,7 +188,10 @@ export function modelCatalogMetadataDiffers(
   const comparable: Record<string, unknown> = {};
   const label = meaningfulLabel(model);
   if (label) comparable.modelLabel = label;
-  if (model.pricingSource) comparable.pricingSource = model.pricingSource;
+  if (model.pricingSource) {
+    comparable.pricingSource = model.pricingSource;
+    comparable.currency = model.currency;
+  }
   if (typeof model.contextWindow === 'number') comparable.contextWindow = model.contextWindow;
   if (typeof model.maxOutputTokens === 'number') comparable.maxOutputTokens = model.maxOutputTokens;
   if (typeof model.inputPrice === 'number') comparable.inputPrice = model.inputPrice;
@@ -202,7 +208,7 @@ export function modelCatalogMetadataDiffers(
   if (model.modelOptions) comparable.modelOptions = model.modelOptions;
   if (configured.pricingSource === 'manual') {
     for (const key of Object.keys(comparable)) {
-      if (key === 'pricingSource' || /Price$|^longContext/.test(key)) delete comparable[key];
+      if (key === 'pricingSource' || key === 'currency' || /Price$|^longContext/.test(key)) delete comparable[key];
     }
   }
   return Object.entries(comparable).some(([key, value]) => (

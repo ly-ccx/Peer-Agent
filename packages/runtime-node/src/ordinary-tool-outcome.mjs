@@ -1,4 +1,3 @@
-import { collectToolEvidenceRefs } from '@peer-agent/runtime-core';
 import { toolResultEvidencePreview } from './project-agent/tool-result-evidence-preview.mjs';
 
 /** Adapt the actual Node Provider's grant to the shared retained-message shape. */
@@ -14,19 +13,15 @@ export function ordinaryToolGrant(call, grant) {
 }
 
 /** Publish only the Host's actual tool observation, then settle against durable Evidence. */
-export function commitOrdinaryToolOutcome({ prepared, execution, identity, toolName, evidenceIndex, completedAt }) {
+export function commitOrdinaryToolOutcome({ prepared, execution, completedAt }) {
   const { permissionGrant, ...observed } = execution.result;
   const grant = ordinaryToolGrant(observed, permissionGrant);
+  const bodyPreview = toolResultEvidencePreview(execution);
   const result = JSON.parse(JSON.stringify({
     ...observed, status: observed.status === 'completed' ? 'success' : observed.status, completedAt,
+    ...(observed.evidence ? { evidence: { ...observed.evidence, permissionGrantId: grant.grantId,
+      ...(bodyPreview ? { bodyPreview } : {}) } } : {}),
   }));
   prepared.publishResult(result, grant);
-  const evidenceRefs = collectToolEvidenceRefs({ toolCallId: result.toolCallId, execution });
-  evidenceIndex.recordEvidenceRefs({
-    conversationId: identity.conversationId, streamId: identity.streamId, toolName,
-    toolCallId: result.toolCallId, capabilityId: result.capabilityId,
-    evidenceRefs, artifactRefs: evidenceRefs.filter(ref => !ref.startsWith('tool-result://')),
-    bodyPreview: toolResultEvidencePreview(execution), createdAt: completedAt,
-  }, { durable: true, protectToolOrigin: true });
   prepared.settle();
 }

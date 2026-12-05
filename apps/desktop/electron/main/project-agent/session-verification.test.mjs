@@ -292,7 +292,8 @@ test('semantic review is bound to indexed evidence and the current report, overr
       successCriteria: [{ id: 'c1', kind: 'model_review', description: 'Explain project' }],
       tasks: [{ taskId: 'read', status: 'completed', result: 'Actual findings', evidenceRefs: ['ev-read'] }],
       delegationOrigin: origin(), hostVerification: { independentVerifier: 'missing' } });
-    store.recordEvidenceRefs({ planId: plan.planId, evidenceRef: 'ev-read', toolName: 'read_file', capabilityId: 'local.file.read' });
+    store.recordEvidenceRefs({ planId: plan.planId, conversationId: plan.conversationId,
+      evidenceRef: 'ev-read', toolName: 'read_file', capabilityId: 'local.file.read' });
     const firstReview = createSessionVerification({ goalPlanStore: store, verifySession: async () => ({ passed: false, evidenceRefs: ['ev-read'] }) });
     await firstReview.run({ sessionId: 'session-1' });
     const rejectedAttempt = store.getPlan(plan.planId).runner.verifierRuns.at(-1).verifierRunId;

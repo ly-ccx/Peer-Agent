@@ -202,6 +202,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
+      '@peer-agent/conversation-store':
+        specifier: workspace:*
+        version: link:../conversation-store
       '@peer-agent/interactive-content':
         specifier: workspace:*
         version: link:../interactive-content

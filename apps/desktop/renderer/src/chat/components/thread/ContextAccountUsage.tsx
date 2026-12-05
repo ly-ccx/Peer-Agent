@@ -1,3 +1,6 @@
+import { useUnifiedUsage } from '../../../settings/unifiedUsage';
+import { AccountLayerDetails } from '../../../settings/UsageAccountLayers';
+import { accountUsageViewIdentity } from '../../../app/components/accountUsageIdentity';
 import type { LlmProviderConfigView } from '@peer-agent/protocol';
 import { useEffect, useRef, useState } from 'react';
 import { contextAccountUsageSummary } from './contextAccountUsageSummary';
@@ -6,6 +9,7 @@ import { createContextAccountUsageRequest, type ContextAccountUsageState } from 
 
 /** Mounted only inside the open panel, keyed by account identity by its caller. */
 export function ContextAccountUsage({ provider, isZh }: { provider: LlmProviderConfigView; isZh: boolean }) {
+  const unified = useUnifiedUsage({ filters: { groupId: provider.groupId || provider.id } }, accountUsageViewIdentity(provider), false);
   const [state, setState] = useState<ContextAccountUsageState>({ loading: true });
   const request = useRef<ReturnType<typeof createContextAccountUsageRequest> | null>(null);
   useEffect(() => {
@@ -27,6 +31,8 @@ export function ContextAccountUsage({ provider, isZh }: { provider: LlmProviderC
     };
   }, []);
   return <div className="ctx-usage-panel-notes" role="status" aria-busy={state.loading}>
+    <AccountLayerDetails read={unified.read} zh={isZh} />
+    <button type="button" className="ui-button" disabled={unified.read.loading} onClick={() => void unified.load(true)}>{isZh ? '刷新官方配额' : 'Refresh quotas'}</button>
     {contextAccountUsageSummary(state.quota, state.loading, isZh, now).map((line, index) => <p key={index}>{line}</p>)}
   </div>;
 }

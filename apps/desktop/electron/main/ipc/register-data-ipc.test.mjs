@@ -38,7 +38,9 @@ function createHarness() {
       listContextEpochEvents: port('prompt.listContextEpochEvents'),
       getContextEpochChain: port('prompt.getContextEpochChain'),
     },
+    runtime: { list: port('runtime.list'), probe: port('runtime.probe') },
     usage: {
+      snapshot: port('usage.snapshot'),
       stats: port('usage.stats'),
       daily: port('usage.daily'),
       day: port('usage.day'),
@@ -82,12 +84,13 @@ const CONVERSATION_CHANNELS = [
   'conversations:update-title',
 ];
 
-test('data owners register the exact 27 invoke channels', () => {
+test('data owners register the catalogued invoke channels', () => {
   const { handlers, owners } = createHarness();
   assert.deepEqual(owners, [
     'conversations-ipc',
     'prompt-snapshots-ipc',
     'prompt-context-epochs-ipc',
+    'runtime-ipc',
     'usage-ipc',
   ]);
   assert.deepEqual([...handlers.keys()].sort(), [
@@ -97,6 +100,9 @@ test('data owners register the exact 27 invoke channels', () => {
     'prompt-context-epochs:list',
     'prompt-snapshots:get',
     'prompt-snapshots:list',
+    'runtime:list',
+    'runtime:probe',
+    'usage:snapshot',
     'usage:daily',
     'usage:day',
     'usage:stats',

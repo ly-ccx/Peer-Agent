@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizeResourceFeedbackList, restoreResourceFeedbackTransport, encodeResourceFeedbackTransport, isInteractiveFeedbackAttachment } from '@peer-agent/protocol';
+import { normalizeProjectInputRuntimeOverride, normalizeResourceFeedbackList, restoreResourceFeedbackTransport, encodeResourceFeedbackTransport, isInteractiveFeedbackAttachment } from '@peer-agent/protocol';
 /**
  * 项目输入队列。所有入口把用户输入追加到 input-queue.jsonl。
  * 只有宿主按游标消费：写入机器人对话（消息 id 由 inputId 派生），再推进游标，然后通知唤醒。
@@ -25,7 +25,7 @@ const WORKSPACE_DIR = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const INPUT_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const SURFACES = new Set(['desktop', 'quick_chat', 'tui', 'remote']);
 const STORED_INPUT_FIELDS = new Set(['inputId', 'workspaceId', 'surface', 'text', 'anchorRefs', 'quoteRefs', 'attachmentRefs',
-  'attachments', 'resourceFeedback', 'createdAt', 'answerTo', 'historyRef', 'historySnapshotId', 'historyConfirmed']);
+  'attachments', 'resourceFeedback', 'runtimeOverride', 'createdAt', 'answerTo', 'historyRef', 'historySnapshotId', 'historyConfirmed']);
 
 export function inputMessageId(inputId) {
   const text = typeof inputId === 'string' ? inputId.trim() : '';
@@ -62,6 +62,7 @@ export function createInputQueue({
     anchorRefs: [...input.anchorRefs], quoteRefs: [...input.quoteRefs], attachmentRefs: [...input.attachmentRefs],
     ...(input.attachments ? { attachments: input.attachments.map(item => ({ ...item })) } : {}),
     ...(input.resourceFeedback ? { resourceFeedback: normalizeResourceFeedbackList(input.resourceFeedback) } : {}),
+    ...(input.runtimeOverride ? { runtimeOverride: { ...input.runtimeOverride } } : {}),
   }));
   function root() {
     return rootDir || pathOf('projectRuntime');
@@ -136,7 +137,7 @@ export function createInputQueue({
         seen.add(input.inputId);
         inputs.push(input);
       } catch (error) {
-        if (strict || line.includes('peer-interactive-selection-') || /INTERACTIVE_FEEDBACK|INTERACTIVE_INPUT/.test(error.code ?? error.message ?? '')) throw error;
+        if (strict || line.includes('peer-interactive-selection-') || /INTERACTIVE_FEEDBACK|INTERACTIVE_INPUT|INPUT_RUNTIME_UNAVAILABLE/.test(error.code ?? error.message ?? '')) throw error;
         // Legacy malformed rows keep their old behavior. Recognized selections never skip ahead.
       }
     }
@@ -201,7 +202,8 @@ export function createInputQueue({
     return withLock(id, () => {
       const pending = executionState(id, [], Array.isArray(repliedTo) ? repliedTo : []);
       if (pending.some(input => input.resourceFeedback?.some(row => row.recipient.conversationId !== resolveConversationId?.(id)))) throw new Error('RESOURCE_FEEDBACK_RECIPIENT_CHANGED');
-      return pending;
+      const nativeOnly = pending.findIndex(input => input.runtimeOverride);
+      return nativeOnly === -1 ? pending : pending.slice(0, nativeOnly);
     });
   }
 
@@ -218,7 +220,12 @@ export function createInputQueue({
     const normalized = normalizeSubmission(input, workspaceId, stamp());
     return withLock(workspaceId, () => {
       const existing = readInputs(workspaceId).find((item) => item.inputId === normalized.inputId);
-      if (existing) return existing;
+      if (existing) {
+        if (normalized.runtimeOverride && JSON.stringify(normalized.runtimeOverride) !== JSON.stringify(existing.runtimeOverride)) {
+          throw Object.assign(new TypeError('input_runtime_conflict'), { code: 'INVALID_INPUT' });
+        }
+        return existing;
+      }
       admit(normalized, workspaceId);
       if (normalized.resourceFeedback?.length) {
         const conversationId = typeof resolveConversationId === 'function' ? resolveConversationId(workspaceId) : null;
@@ -263,7 +270,9 @@ export function createInputQueue({
       }
       const targetId = conversationId.trim();
       const consumed = [];
+      let skipped = null;
       for (const input of pendingAfter(dirName)) {
+        if (input.runtimeOverride) { skipped = 'runtime-host-required'; break; }
         if (input.resourceFeedback?.some(row => row.recipient.conversationId !== targetId)) throw new Error('RESOURCE_FEEDBACK_RECIPIENT_CHANGED');
         const messageId = inputMessageId(input.inputId);
         const duplicateMessage = hasMessage(targetId, messageId) === true;
@@ -295,7 +304,7 @@ export function createInputQueue({
       }
       return {
         consumed,
-        skipped: null,
+        skipped,
         committed: consumed.length > 0
           ? { workspaceId: dirName, conversationId: targetId, inputs: consumed }
           : null,
@@ -388,6 +397,7 @@ function normalizeSubmission(input, workspaceId, createdAt, { stored = false } =
   if (!text && attachments.length === 0 && !resourceFeedback.some(row => row.resource.kind === 'interactive' || row.selection.kind === 'design')) throw new TypeError('text or attachments are required');
   if (text.length > 100_000) throw new TypeError('text is too long');
   const suppliedAt = Date.parse(input?.createdAt);
+  const runtimeOverride = normalizeProjectInputRuntimeOverride(input?.runtimeOverride);
   const normalized = {
     inputId,
     workspaceId,
@@ -398,6 +408,7 @@ function normalizeSubmission(input, workspaceId, createdAt, { stored = false } =
     attachmentRefs: stringRefs(input?.attachmentRefs),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(resourceFeedback.length > 0 ? { resourceFeedback } : {}),
+    ...(runtimeOverride ? { runtimeOverride } : {}),
     createdAt: Number.isFinite(suppliedAt) ? new Date(suppliedAt).toISOString() : createdAt,
   };
   const answerTo = optionalAnswer(input?.answerTo);
@@ -416,6 +427,7 @@ function normalizeStored(value, workspaceId) {
   try {
     return normalizeSubmission(value, workspaceId, value.createdAt || new Date().toISOString(), { stored: true });
   } catch (error) {
+    if (value.runtimeOverride != null) throw Object.assign(Error('INPUT_RUNTIME_UNAVAILABLE'), { code: 'INPUT_RUNTIME_UNAVAILABLE', cause: error });
     if (value.resourceFeedback?.some?.(row => row?.resource?.kind === 'interactive') || value.attachments?.some?.(isInteractiveFeedbackAttachment)) {
       throw Object.assign(Error('INTERACTIVE_INPUT_UNAVAILABLE'), { code: 'INTERACTIVE_INPUT_UNAVAILABLE', cause: error });
     }

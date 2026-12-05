@@ -9,7 +9,7 @@
 
 给代码仓库或工作目录绑定自己的 **项目 Bot**，让它延续项目规则、关键决定和历史。Bot 可按当前授权使用文件、命令、网页以及已连接的 Skill 和 MCP 工具，直接处理或委派给后台执行者。
 
-> 本指南介绍 0.1 预览版。本分支准备的候选版本为 beta 通道 **`0.1.0-rc.51`**。稳定版 `0.0.18` 使用经典界面。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
+> 本指南介绍 0.1 预览版。本分支准备的候选版本为 beta 通道 **`0.1.0-rc.52`**。稳定版 `0.0.18` 使用经典界面。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
 
 <a id="-任务流流转继承追问"></a>
 
@@ -17,7 +17,9 @@
 
 单个项目可交给项目 Bot，跨项目协作可邀请两至六个 Bot 参加**群聊**。在群聊顶栏查看成员、辨认发言者并管理成员。
 
-在桌面对话旁打开**工作现场**，可跟进任务，进入「产出与文档」或「自动化」。Pages 汇集任务手册、Markdown 文档和沙箱 HTML 画布。本机后台服务调度例行任务，并展示只读守望。长期审批规则可在「设置 → 规则与授权」或机器人设置里管理。
+同一台机器上的 Bot 可通过异步邮箱提问、交接、回复和汇报状态，按主题向符合条件的 Bot 广播，或排队获取重型构建等独占资源的租约。在桌面端和原生 TUI 可查看协作记录和租约，也可静音。[Bot 协作指南](docs/docs.html#bot-coordination)
+
+在桌面对话旁打开**工作现场**，可跟进任务，进入「产出与文档」或「自动化」。Pages 汇集任务手册、Markdown 文档和沙箱 HTML 画布。本机后台服务调度例行任务，并展示只读守望。可让 Bot 创建、查看、修改或触发一次性或周期任务。长期审批规则可在「设置 → 规则与授权」或机器人设置里管理。
 
 ### 从立单到有据交付
 
@@ -69,7 +71,7 @@ peer browser revoke <selection-id> --json
 3. 需要专属项目 Bot 时，可绑定目录或创建托管项目。可以从具体要求开始，例如「找出启动慢的原因。能保留公共 API 就直接修复，并给我看回归检查。」
 4. 要在同一项目发起新任务书，直接在当前 Bot 的主对话里交代新目标，再到 **工作现场** 跟进。
 
-在项目 Bot 视图，macOS 按 `Cmd+N`，Windows 和 Linux 按 `Ctrl+N`，可打开新建项目 Bot 面板。
+桌面端用 `⌘N` 新开对话，`⌘⇧N` 新建 Bot，`⌘K` 搜索，`⌘⇧P` 切换右侧工作现场。Windows 和 Linux 使用 Ctrl 作为主修饰键。在「设置 → 快捷键」可修改六项窗口快捷键和发送键。
 
 桌面端提供 macOS、Windows 和 Linux x64 安装包。Linux 可选 `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`。AppImage 预览版通过 `beta-linux.yml` 检查更新，提供 Linux 更新的稳定版使用 `latest-linux.yml`。
 
@@ -122,7 +124,9 @@ peer skills save-from-prompt --help
 
 文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
-Gemini API Key 渠道支持设置本地月度支出预算，可通过独立账单窗口同步 AI Studio 支出，或手动输入金额校准估算。[模型设置与预算](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#model)
+为 Bot 选择 Peer 内置引擎、本机 Codex App-Server、本机 Claude Code 或已配置的 ACP 代理。可在桌面输入区为下一轮临时切换可用引擎，Claude Code 工具操作可在 Peer 中审批。[执行引擎指南](docs/docs.html#execution-engines)
+
+点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」，查看配额窗口、重置时间、活动图与渠道预算。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](docs/docs.html#usage-quotas)
 
 ## 开发与扩展
 

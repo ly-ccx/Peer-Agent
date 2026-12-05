@@ -62,13 +62,13 @@ export function createDelegationRetention({ goalPlanStore, resultStore, stateSto
     if (!owner || !messages?.conversationIds?.includes(owner.conversationId) || !messages.delegatedSessions
       || typeof goalPlanStore?.getStoreDir !== 'function' || !current())
       throw problem('interactive_retention_unavailable');
-    const dir = goalPlanStore.getStoreDir(), evidenceFile = path.join(dir, 'evidence-index.jsonl');
+    const dir = goalPlanStore.getStoreDir();
     const list = () => {
       const names = readdirSync(dir).filter(name => name.endsWith('.json')).sort();
       if (names.length > MAX_PLANS) throw problem('interactive_delegation_limit');
       return names;
     };
-    const names = list(), versions = new Map(), evidence = fileRevision(evidenceFile, true);
+    const names = list(), versions = new Map();
     const conversations = new Set(messages.conversationIds), references = new Map(), followupIds = new Set(), sessions = new Set();
     const pin = reference => {
       if (!same(reference.owner, owner)) throw problem('interactive_delegation_corrupt');
@@ -118,7 +118,7 @@ export function createDelegationRetention({ goalPlanStore, resultStore, stateSto
           }
         } else if (ref.startsWith('interactive-inspection://')) {
           if (!isInteractiveInspectionEvidenceRef(ref)) throw problem('interactive_delegation_corrupt');
-          const [record] = goalPlanStore.findEvidenceIndexRecords([ref]);
+          const [record] = goalPlanStore.findEvidenceIndexRecords([ref], plan);
           const receipt = normalizeInteractiveInspectionReceipt(record?.interactiveInspection);
           if (!receipt || interactiveInspectionEvidenceRef(receipt.evidenceId) !== ref || record.evidenceRef !== ref
             || record.planId !== plan.planId || record.conversationId !== plan.conversationId || record.capabilityId !== INTERACTIVE_INSPECT_CAPABILITY
@@ -138,12 +138,12 @@ export function createDelegationRetention({ goalPlanStore, resultStore, stateSto
     }
     const assertCurrent = () => {
       try {
-        return current() && same(names, list()) && fileRevision(evidenceFile, true)?.version === evidence?.version
+        return current() && same(names, list())
           && [...versions].every(([name, version]) => fileRevision(path.join(dir, name)).version === version);
       } catch { return false; }
     };
     if (!assertCurrent()) throw problem('interactive_retention_stale');
-    return { revision: jsonDigest([messages.revision, [...versions], evidence?.version ?? null]), references: [...references.values()],
+    return { revision: jsonDigest([messages.revision, [...versions]]), references: [...references.values()],
       followupIds: [...followupIds].sort(), unsettledPlans, assertCurrent };
   };
 }

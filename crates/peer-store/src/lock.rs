@@ -543,6 +543,21 @@ impl DirectoryLock {
         fs::remove_dir(&self.path).map_err(|_| StoreError::LockOwnershipChanged)
     }
 
+    /// Permanently reserve a retired writer pathname. The unknown marker
+    /// prevents older recovery implementations from reclaiming the directory.
+    pub(crate) fn seal(mut self, marker: &str) -> Result<(), StoreError> {
+        self.check_owned()?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(marker))
+            .map_err(|_| StoreError::ReadFailed)?;
+        self.owned = false;
+        file.sync_all().map_err(|_| StoreError::ReadFailed)?;
+        crate::durable_jsonl::sync_dir(&self.path)?;
+        crate::durable_jsonl::sync_dir(self.path.parent().ok_or(StoreError::InvalidInput)?)
+    }
+
     pub fn release(mut self) -> Result<(), StoreError> {
         self.unlock()
     }

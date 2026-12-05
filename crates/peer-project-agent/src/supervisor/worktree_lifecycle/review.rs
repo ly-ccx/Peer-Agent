@@ -109,30 +109,26 @@ impl SessionSupervisor {
                 "artifactRefs":[],
             }
         });
-        let row = EvidenceIndexStore::new(&self.data_home)
-            .register(
-                &HostToolEvidence {
-                    conversation_id: conversation,
-                    plan_id: Some(plan_id),
-                    stream_id: Some("host-verifier"),
-                    tool_name: "host_verify_delivery_diff",
-                    capability_id: DIFF_CAPABILITY,
-                    tool_call_id: &call,
-                    grant: &grant,
-                    result: &result,
-                },
-                None,
-            )
-            .ok()?
-            .into_iter()
-            .next()?;
-        let reference = row["evidenceRef"].as_str()?.to_owned();
+        let observed = (HostToolEvidence {
+            conversation_id: conversation,
+            plan_id: Some(plan_id),
+            stream_id: Some("host-verifier"),
+            tool_name: "host_verify_delivery_diff",
+            capability_id: DIFF_CAPABILITY,
+            tool_call_id: &call,
+            grant: &grant,
+            result: &result,
+        })
+        .project(&self.data_home, None)
+        .ok()?;
+        let reference = observed.first()?["evidenceRef"].as_str()?.to_owned();
         if let Some(tip) = &snapshot.target_tip {
             plan["deliveryBinding"]["expectedTargetTip"] = json!(tip);
         }
         plan["deliveryReview"] = json!({
             "snapshot": snapshot, "diffArtifact": artifact, "diffEvidenceRef": reference,
             "verificationEvidenceRefs": refs, "recordedAt": at,
+            "hostToolProvenance": observed,
             "generation": operation_generation(plan),
         });
         Some(reference)
@@ -174,9 +170,16 @@ impl SessionSupervisor {
         if refs.is_empty() || refs.len() > 1023 || !refs.insert(diff_ref.to_owned()) {
             return None;
         }
-        let rows = EvidenceIndexStore::new(&self.data_home)
-            .find(&refs.into_iter().collect::<Vec<_>>(), None)
-            .ok()?;
+        let rows: Vec<_> = ToolProvenance::new(&self.data_home)
+            .list_for_plan_record(plan, None)
+            .ok()?
+            .into_iter()
+            .filter(|row| {
+                row["evidenceRef"]
+                    .as_str()
+                    .is_some_and(|reference| refs.contains(reference))
+            })
+            .collect();
         if rows.len() != review["verificationEvidenceRefs"].as_array()?.len() + 1 {
             return None;
         }

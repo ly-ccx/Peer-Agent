@@ -173,7 +173,7 @@ async fn sixth_read(phase: &'static str, mutation: &'static str) {
         })
         .collect();
     assert_eq!(tools.len(), 6);
-    let evidence = EvidenceIndexStore::new(home.path())
+    let evidence = ToolProvenance::new(home.path())
         .list_for_conversation(cid, None)
         .unwrap();
     for (i, (message, tool)) in tools.iter().take(if completes { 6 } else { 5 }).enumerate() {
@@ -462,7 +462,7 @@ async fn parent_steer_and_cursor_during_worker_mailbox_cache_miss() {
         .filter(|s| s["type"] == "tool-call")
         .collect();
     assert_eq!(tools.len(), 6);
-    let evidence = EvidenceIndexStore::new(home.path())
+    let evidence = ToolProvenance::new(home.path())
         .list_for_conversation(cid, None)
         .unwrap();
     let page =

@@ -5,6 +5,7 @@ use crate::{
     capability::CapabilityError,
     input_diagnostic::InputDiagnostic,
     model::{ModelContinuation, ModelError, ModelToolCall, ModelTurn},
+    progress::{ProgressDecision, ProgressFact, STALLED, StallDetector},
 };
 
 /// Inference failures retain their diagnostics through the host loop. Local
@@ -56,9 +57,19 @@ impl From<TurnError> for CapabilityError {
 }
 
 pub(crate) trait TurnHost {
-    fn is_delegated_verification(&self) -> bool {
-        false
+    fn load_progress(&mut self) -> Result<Option<StallDetector>, CapabilityError> {
+        Ok(None)
     }
+
+    fn report_progress(
+        &mut self,
+        _state: &StallDetector,
+        _decision: ProgressDecision,
+    ) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+
+    fn apply_progress_reminder(&mut self, _reminder: String) {}
 
     fn ingest_pending_user_input(&mut self) -> Result<bool, CapabilityError> {
         Ok(false)
@@ -85,6 +96,7 @@ pub(crate) trait TurnHost {
 
 pub(crate) enum ToolStep {
     Continue(String),
+    Settled(String, Box<ProgressFact>),
     RejectedInput(String, InputDiagnostic),
     UserInputUnavailable,
     RequestedUserInput,
@@ -151,17 +163,35 @@ pub(crate) async fn run(
     if max_turns == Some(0) {
         return Err(CapabilityError("invalid_max_turns").into());
     }
+    let mut progress = host.load_progress()?;
+    let mut pending_reminder = progress
+        .as_ref()
+        .is_some_and(StallDetector::reminder_pending);
     let mut turns = 0usize;
     let mut tool_calls = 0usize;
     let mut content = String::new();
     let mut input_rejection = None;
     while max_turns.is_none_or(|limit| turns < limit) {
         current(owned, external)?;
+        if progress.as_ref().is_some_and(StallDetector::stalled) {
+            return Err(CapabilityError(STALLED).into());
+        }
+        if pending_reminder && let Some(progress) = &progress {
+            host.apply_progress_reminder(progress.reminder());
+            pending_reminder = false;
+        }
         let mut turn = host.request().await?;
         current(owned, external)?;
-        turns = turns
-            .checked_add(1)
-            .ok_or(CapabilityError("runtime_counter_limit"))?;
+        if turn.calls.is_empty()
+            || turn
+                .calls
+                .iter()
+                .any(|call| call.name != "read_tool_result")
+        {
+            turns = turns
+                .checked_add(1)
+                .ok_or(CapabilityError("runtime_counter_limit"))?;
+        }
         if !turn.content.is_empty() || !turn.thinking.is_empty() {
             host.record_assistant(&turn).await?;
             content = std::mem::take(&mut turn.content);
@@ -180,22 +210,24 @@ pub(crate) async fn run(
                 input_rejection: None,
             });
         }
-        // ADR 88: reject the whole oversized batch before dispatching any part of it.
-        if host.is_delegated_verification()
-            && (turn.calls.len() > 16 || tool_calls.saturating_add(turn.calls.len()) > 128)
-        {
-            return Err(CapabilityError("verifier_tool_budget_exhausted").into());
-        }
         let mut ids = Vec::with_capacity(turn.calls.len());
+        let mut observations = Vec::new();
         input_rejection = None;
         for call in std::mem::take(&mut turn.calls) {
             current(owned, external)?;
+            let supplement = call.name == "read_tool_result";
             let step = host.execute_call(call).await?;
-            tool_calls = tool_calls
-                .checked_add(1)
-                .ok_or(CapabilityError("runtime_counter_limit"))?;
+            if !supplement {
+                tool_calls = tool_calls
+                    .checked_add(1)
+                    .ok_or(CapabilityError("runtime_counter_limit"))?;
+            }
             match step {
                 ToolStep::Continue(id) => ids.push(id),
+                ToolStep::Settled(id, fact) => {
+                    ids.push(id);
+                    observations.push(*fact);
+                }
                 ToolStep::RejectedInput(id, diagnostic) => {
                     input_rejection = Some(diagnostic);
                     ids.push(id);
@@ -232,6 +264,18 @@ pub(crate) async fn run(
             input_rejection.is_none() || native.wire != crate::model::wire::Wire::Gemini
         });
         host.completed(continuation, &ids).await?;
+        current(owned, external)?;
+        if let Some(progress) = &mut progress
+            && !observations.is_empty()
+        {
+            let decision = progress.settle_round(observations);
+            host.report_progress(progress, decision)?;
+            match decision {
+                ProgressDecision::Continue => {}
+                ProgressDecision::Remind => pending_reminder = true,
+                ProgressDecision::Stalled => return Err(CapabilityError(STALLED).into()),
+            }
+        }
     }
     Ok(LoopOutcome {
         stop: LoopStop::MaxTurns,

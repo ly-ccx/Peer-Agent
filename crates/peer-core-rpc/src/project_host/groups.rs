@@ -324,7 +324,7 @@ impl ProjectHostRuntime {
                 _ = speaker_cancel.cancelled() => continue,
                 model = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT,
                     self.load_model_for_role(&speaker, "project_agent", &speaker_cancel)) =>
-                    model.map_err(|_| "MODEL_PREPARATION_TIMEOUT")?.map_err(|_| "MODEL_UNAVAILABLE")?.0,
+                    model.map_err(|_| "MODEL_PREPARATION_TIMEOUT")?.map_err(|failure| failure.code())?.0,
             };
             let conversation = uuid::Uuid::new_v4().to_string();
             if background.is_some()
@@ -358,6 +358,7 @@ impl ProjectHostRuntime {
                                     text: &input.text,
                                     attachments,
                                     context: IsolatedBotContext {
+                                        bus_origin: None,
                                         public_history: Some(context),
                                         background: background.is_some(),
                                         allow_quiet: true,

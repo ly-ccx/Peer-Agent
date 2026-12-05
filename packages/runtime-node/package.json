@@ -1,6 +1,6 @@
 {
   "name": "@peer-agent/runtime-node",
-  "version": "0.1.0-rc.51",
+  "version": "0.1.0-rc.52",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -50,6 +50,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@peer-agent/conversation-store": "workspace:*",
     "@peer-agent/protocol": "workspace:*",
     "@peer-agent/runtime-core": "workspace:*",
     "@peer-agent/runtime-sdk": "workspace:*",

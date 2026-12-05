@@ -1,5 +1,8 @@
 //! ADR 56 amounts and explicit scopes. Billing totals are never context capacity.
-use crate::Usd;
+use crate::{
+    DecimalAmount, Usd,
+    model_pricing::{CostBasis, valid_currency, valid_pricing_source},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -61,6 +64,47 @@ pub struct RequestSpend {
     pub estimated_cost_usd: Option<Usd>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_cost: Option<DecimalAmount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<CostBasis>,
+}
+
+impl RequestSpend {
+    pub fn money(&self) -> Option<(&str, DecimalAmount)> {
+        match (&self.currency, self.estimated_cost, self.estimated_cost_usd) {
+            (Some(currency), Some(amount), _) => Some((currency, amount)),
+            (None, None, Some(amount)) => Some(("USD", amount)),
+            _ => None,
+        }
+    }
+
+    fn valid_price(&self) -> bool {
+        let money = self.money();
+        money.is_some() == self.pricing_source.is_some()
+            && self
+                .pricing_source
+                .as_deref()
+                .is_none_or(valid_pricing_source)
+            && self.currency.as_deref().is_none_or(valid_currency)
+            && self
+                .catalog_version
+                .as_ref()
+                .is_none_or(|v| !v.is_empty() && v.len() <= 128)
+            && (self.estimated_cost.is_some() == self.currency.is_some())
+            && match money {
+                Some(("USD", amount)) => self.estimated_cost_usd == Some(amount),
+                Some(_) => self.estimated_cost_usd.is_none(),
+                None => self.estimated_cost_usd.is_none(),
+            }
+            && (money.is_none()
+                || self.usage.is_some()
+                || self.pricing_source.as_deref() == Some("provider_actual"))
+    }
 }
 
 impl RuntimeTurnUsage {
@@ -94,17 +138,7 @@ impl RuntimeTurnUsage {
                     && r.model_version.as_ref().is_none_or(|v| v.len() <= 128)
                     && r.raw_prompt_tokens
                         .is_none_or(|n| n <= 9_007_199_254_740_991)
-                    && r.estimated_cost_usd.is_some() == r.pricing_source.is_some()
-                    && r.pricing_source.as_deref().is_none_or(|s| {
-                        matches!(
-                            s,
-                            "manual"
-                                | "provider"
-                                | "gemini-official-reference"
-                                | "models.dev-reference"
-                        )
-                    })
-                    && (r.estimated_cost_usd.is_none() || r.usage.is_some())
+                    && r.valid_price()
                     && r.usage.as_ref().is_none_or(|u| {
                         [
                             u.input_tokens,

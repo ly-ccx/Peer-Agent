@@ -120,7 +120,62 @@ export interface BotCapabilityPolicy {
   readonly disabledMcpIds?: readonly string[];
 }
 
+export type RuntimeKind = 'peer' | 'codex' | 'claude_code' | 'acp';
+
+export interface RuntimeBinding {
+  readonly kind: RuntimeKind;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly profileOverride?: string;
+  readonly acpProductId?: string;
+}
+
+export interface RuntimeCapabilities {
+  readonly supportsDirectChat: boolean;
+  readonly supportsPersistentThread: boolean;
+  readonly supportsMidTurnSteer: boolean;
+  readonly supportsApprovalBridge: 'host' | 'callback' | 'sandbox' | 'read_only';
+  readonly supportsMcpPassthrough: boolean;
+  readonly supportsBrowserNative: boolean;
+  readonly supportsResume: boolean;
+  readonly supportsCancel: boolean;
+  readonly supportsPreDispatchRoundLimit: boolean;
+  readonly supportsProcessTreeContainment: boolean;
+  readonly quotaSource: 'subscription' | 'api_ledger' | 'log' | 'combined';
+  readonly models: readonly string[];
+  readonly efforts: readonly string[];
+}
+
+export interface RuntimeProbeResult {
+  /** Admission of the engine's default binding for a new direct turn. */
+  readonly admitted: boolean;
+  readonly admissionCode?: string;
+  readonly kind: RuntimeKind;
+  readonly instanceId: string;
+  readonly version: string | null;
+  readonly protocol: string | null;
+  readonly capabilities: RuntimeCapabilities | null;
+  readonly admissionBlockers: readonly { code: string; missingCapability: string; reason: string }[];
+  readonly diagnostic: string | null;
+}
+
+export interface RuntimeFrozenIdentity {
+  readonly runRuntimeKind: RuntimeKind;
+  readonly modelProviderId?: string;
+  readonly runtimeInstanceId: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly profileRevision: string | null;
+  readonly accountScope: string | null;
+  readonly accountUsageRevision: string | null;
+  readonly worktreeId: string | null;
+  readonly runId: string;
+  readonly turnId: string;
+  readonly attemptId: string;
+}
+
 export interface BotProfile {
+  readonly runtimeBinding?: RuntimeBinding;
   readonly kind?: 'project' | 'global';
   readonly workspaceId: string;
   readonly displayName: string;
@@ -348,6 +403,7 @@ export type ProjectAgentStopResponseResult =
   | { readonly ok: false; readonly code: 'PROJECT_AGENT_DISABLED' | 'NOT_FOUND' | 'HOST_OFFLINE' | 'STALE_TURN' | 'INVALID_INPUT' };
 
 export interface BotListSession {
+  readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
   readonly matterId?: string;
   readonly matterNumber?: number;
   readonly followUpEpoch?: number;

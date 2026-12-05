@@ -6,12 +6,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launchElectronTest } from './electron-test-launch.mjs';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createBotLifecycle, createGoalPlanStore, createMemoryStore, createProjectRegistry } from '@peer-agent/runtime-node';
-import { assertIsolatedHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
+import { createBotLifecycle, createMemoryStore, createProjectRegistry } from '@peer-agent/runtime-node';
+import { assertIsolatedHome, fixtureFileRead, writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { captureDocumentFrost, measureFrostPanel, assertFrostTheme } from './file-preview-frost-capture.mjs';
 
-function seedBotFilePreview({ root, home, workspace, conversationId, messages }) {
+function seedBotFilePreview({ root, workspace, messages }) {
   const report = path.join(root, 'Documents', 'Peer-Agent-remote-branch-resume-audit-2026-12-01-final.json');
   const notes = path.join(root, 'report.md');
   const restricted = path.join(root, 'Documents', 'follow-up.md');
@@ -41,12 +41,8 @@ function seedBotFilePreview({ root, home, workspace, conversationId, messages })
   git('-c', 'user.name=Preview Fixture', '-c', 'user.email=preview@example.invalid', 'commit', '--quiet', '-m', 'Preview fixture baseline');
   const commit = git('rev-parse', 'HEAD');
   writeFileSync(document, markdown);
-  const evidenceRef = 'tool-result://document-frost-fixture';
-  createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') }).recordEvidenceRefs({
-    evidenceRefs: [evidenceRef], conversationId, capabilityId: 'local.file.read', toolName: 'read_file',
-    bodyPreview: { kind: 'file', text: '已核对标签切换、证据返回与工作区外预览。' },
-    userArtifacts: [{ kind: 'file', ref: pathToFileURL(document).href, path: document, label: '验收记录.md' }],
-  });
+  const toolCallId = 'document-frost-fixture';
+  const evidenceRef = `tool-result://${toolCallId}`;
   writeFileSync(report, JSON.stringify({
     report: 'Peer Agent remote branch resume audit',
     verifiedBranches: 144,
@@ -57,6 +53,7 @@ function seedBotFilePreview({ root, home, workspace, conversationId, messages })
   writeFileSync(notes, '# 清理摘要\n\n已完成逐条核对。\n');
   writeFileSync(restricted, '# 确认后已打开\n\n该文件的正文来自隔离测试目录。\n');
   messages.push({ id: 'preview-input', role: 'user', kind: 'user_input', content: '核对远端分支，并把逐条结果和清理摘要发给我。', createdAt: new Date().toISOString() });
+  messages.push(fixtureFileRead({ toolCallId, file: document, label: '验收记录.md', body: '已核对标签切换、证据返回与工作区外预览。' }));
   const markdownPath = value => value.split(path.sep).join('/');
   messages.push({ id: 'preview-reply', role: 'assistant', kind: 'agent_reply', createdAt: new Date().toISOString(),
     replyTo: ['preview-input'], meta: { evidenceRefs: [evidenceRef] }, content: '已核对 144 条远端分支。完整报告包含每条分支的原提交号和处理结果。\n\n'
@@ -132,9 +129,12 @@ async function checkBotFilePreview({ page, until, fixture, bot, report, captureD
   assert.ok(await gate.getAttribute('data-document-preview-confirm'));
   await shot('06-dark-restricted-gate.png');
   await theme('light');
+  if (!await gate.isVisible()) await open('查看后续记录');
+  await gate.waitFor();
   audit.lightGate = await measureFrostPanel(panel);
   assertFrostTheme(audit.lightGate, 'light');
   await theme('dark');
+  if (!await gate.isVisible()) await open('查看后续记录');
   await gate.click();
   await activeDocument.getByRole('heading', { name: '确认后已打开', exact: true }).waitFor();
   await selectMode('源码');
@@ -156,7 +156,7 @@ const source = fileURLToPath(new URL('../../..', import.meta.url));
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-file-preview-'));
 const home = assertIsolatedHome(path.join(root, 'data'));
 const workspace = path.join(root, 'Documents', 'Develop', 'peer-dev');
-const nativeCore = path.join(source, 'target/release/peer-native');
+const nativeCore = process.env.PEER_SMOKE_CORE_PATH ?? path.join(source, 'target/release/peer-native');
 const fixtureVault = path.join(source, 'target/debug/examples/vault-fixture');
 assert.ok(existsSync(nativeCore) && existsSync(fixtureVault), 'Build the L1 native binary and vault fixture first.');
 mkdirSync(home, { recursive: true });
@@ -170,7 +170,7 @@ const { ok, profile } = lifecycle.ensureBot(workspaceId);
 assert.equal(ok, true);
 const conversationId = profile.agentConversationId;
 const history = [];
-const fixture = seedBotFilePreview({ root, home, workspace, conversationId, messages: history });
+const fixture = seedBotFilePreview({ root, workspace, messages: history });
 writeBotShellHistory(home, conversationId, history);
 writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
   schemaVersion: 3, locale: 'zh-CN', appearance: { mode: 'system' }, memory: { enabled: false },

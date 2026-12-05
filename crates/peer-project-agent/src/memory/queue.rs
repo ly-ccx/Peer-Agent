@@ -3,7 +3,7 @@ use super::{MemoryEpisode, migration::open_memory_governance};
 use crate::{ProjectError, bot_memory_scope, now_iso, parse_iso_ms};
 use peer_protocol::memory::MemorySourceOrigin;
 use peer_store::{
-    EvidenceIndexStore,
+    ToolProvenance,
     memory_governance::{CandidateChannel, CandidateRecord, CandidateState},
 };
 use serde_json::{Value, json};
@@ -59,28 +59,41 @@ pub(super) fn evidence_quote(home: &Path, row: &Value) -> Option<String> {
     None
 }
 
+pub(super) fn task_evidence_rows(
+    home: &Path,
+    workspace: &str,
+    sessions: &[String],
+    refs: &[String],
+) -> Vec<Value> {
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    let supervisor = crate::SessionSupervisor::new(home, None);
+    let provenance = ToolProvenance::new(home);
+    sessions
+        .iter()
+        .filter_map(|session| supervisor.find_plan_by_session(workspace, session))
+        .filter(|plan| plan["delegationOrigin"]["workspaceId"] == workspace)
+        .filter_map(|plan| provenance.list_for_plan_record(&plan, None).ok())
+        .flatten()
+        .filter(|row| {
+            row["status"] == "success"
+                && row["evidenceRef"]
+                    .as_str()
+                    .is_some_and(|reference| refs.iter().any(|wanted| wanted == reference))
+        })
+        .collect()
+}
+
 fn rebind_evidence(home: &Path, ep: &mut MemoryEpisode) -> Result<(), ProjectError> {
-    let rows = EvidenceIndexStore::new(home).find(&ep.evidence_refs, None)?;
+    let rows = task_evidence_rows(home, &ep.workspace_id, &ep.session_ids, &ep.evidence_refs);
     ep.evidence_refs.clear();
     ep.evidence_texts.clear();
-    let supervisor = crate::SessionSupervisor::new(home, None);
     for row in rows {
-        let plan = row["planId"]
-            .as_str()
-            .and_then(|id| supervisor.read_plan(id).ok());
-        let owner = row["workspaceId"]
-            .as_str()
-            .or_else(|| plan.as_ref()?["delegationOrigin"]["workspaceId"].as_str());
-        let session = row["sessionId"]
-            .as_str()
-            .or_else(|| plan.as_ref()?["delegationOrigin"]["sessionId"].as_str());
-        if owner != Some(&ep.workspace_id)
-            || session.is_some_and(|id| !ep.session_ids.iter().any(|s| s == id))
-        {
-            continue;
-        }
         if let Some(id) = row["evidenceRef"].as_str() {
-            ep.evidence_refs.push(id.into());
+            if !ep.evidence_refs.iter().any(|reference| reference == id) {
+                ep.evidence_refs.push(id.into());
+            }
             if let Some(text) = evidence_quote(home, &row) {
                 ep.evidence_texts.insert(id.into(), text);
             }

@@ -56,11 +56,14 @@ fn validate_groups(groups: &[BotTeam]) -> Result<(), ProjectError> {
     Ok(())
 }
 
+pub(crate) fn read_teams(home: &std::path::Path) -> Result<BotTeams, ProjectError> {
+    let (settings, _) = global_preferences::settings(&home.join(global_preferences::SETTINGS))?;
+    snapshot(&settings)
+}
+
 impl NativeProjectHost {
     pub fn bot_teams(&self) -> Result<BotTeams, ProjectError> {
-        let (settings, _) =
-            global_preferences::settings(&self.data_home().join(global_preferences::SETTINGS))?;
-        snapshot(&settings)
+        read_teams(self.data_home())
     }
 
     pub fn update_bot_teams(

@@ -44,9 +44,9 @@ export async function checkLongHistoryRender({ page, until, report, model }) {
     const tick = (now) => {
       globalThis.rcFrameGaps.push({ gap: Math.round((now - last) * 10) / 10, at: now });
       last = now;
-      requestAnimationFrame(tick);
+      globalThis.rcFrameRequest = requestAnimationFrame(tick);
     };
-    requestAnimationFrame(tick);
+    globalThis.rcFrameRequest = requestAnimationFrame(tick);
   });
   const mark = name => page.evaluate(name => { globalThis.rcFrameMarks[name] = performance.now(); }, name);
   const composer = page.locator('.bot-composer textarea');
@@ -88,7 +88,10 @@ export async function checkLongHistoryRender({ page, until, report, model }) {
     fromBottom: node.scrollHeight - node.clientHeight - node.scrollTop,
     text: node.innerText,
   }));
-  const frames = await page.evaluate(() => ({ gaps: globalThis.rcFrameGaps, marks: globalThis.rcFrameMarks }));
+  const frames = await page.evaluate(() => {
+    cancelAnimationFrame(globalThis.rcFrameRequest);
+    return { gaps: globalThis.rcFrameGaps, marks: globalThis.rcFrameMarks };
+  });
   const between = (start, end) => frames.gaps.filter(sample => sample.at >= start && sample.at < end).map(sample => sample.gap);
   const during = between(frames.marks.operationStart, frames.marks.operationEnd);
   const after = between(frames.marks.operationEnd, frames.marks.paintEnd);

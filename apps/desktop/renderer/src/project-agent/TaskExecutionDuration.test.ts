@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
+import { subscribeVisibleClock } from '../app/state/visibleClock.ts';
 
 const sourceRoot = new URL('./', import.meta.url).href;
 // Node's test runner strips .ts types but does not transform JSX. Keep the
@@ -73,7 +74,7 @@ test('sidebar uses known execution time and falls back to a known update timesta
   for (const index of [1, 3]) assert.doesNotMatch(rows[index][2], /bot-sidebar-task-duration/);
 });
 
-test('style and refresh contracts keep labels visible and timers local', () => {
+test('style and refresh contracts keep labels visible and subscribe only while executing', () => {
   const source = (path: string) => readFileSync(new URL(path, sourceRoot), 'utf8');
   const sidebarCss = source('styles/sidebar-subtasks.css');
   for (const [css, durationSelector, titleSelector] of [
@@ -92,6 +93,33 @@ test('style and refresh contracts keep labels visible and timers local', () => {
   assert.equal(timedColumns, `${sidebarColumns} max-content`);
   const timer = source('TaskExecutionDuration.tsx');
   assert.match(timer, /function LiveExecutionDuration[\s\S]*?\? 1000 : 15000/);
-  assert.match(timer, /clearInterval\(timer\)/);
+  assert.match(timer, /return subscribeVisibleClock\([\s\S]*?return intervalMs/);
   assert.match(timer, /isExecutionTicking\(timing\)\s*\? <LiveExecutionDuration/);
+});
+
+test('the execution clock pauses when hidden, refreshes on reveal and unsubscribes', (t) => {
+  const view = Object.assign(new EventTarget(), { hidden: false });
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: view });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let ticks = 0;
+  const unsubscribe = subscribeVisibleClock(() => { ticks += 1; return 1000; });
+  assert.equal(ticks, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(ticks, 2);
+  view.hidden = true;
+  view.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(15_000);
+  assert.equal(ticks, 2);
+  view.hidden = false;
+  view.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(ticks, 3);
+  unsubscribe();
+  view.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(15_000);
+  assert.equal(ticks, 3);
 });

@@ -59,6 +59,6 @@ export function MatterDeliveryCard({ workspaceId, anchor, i18n, onOpen, onEviden
       </button>
     </div>
     <p>{activity.body}</p>
-    <MatterEvidence i18n={i18n} owner={target.title} refs={refs} onOpen={onEvidence} />
+    <MatterEvidence i18n={i18n} owner={target.title} refs={refs} onOpen={onEvidence} context={{ workspaceId, matterId }} />
   </article>;
 }

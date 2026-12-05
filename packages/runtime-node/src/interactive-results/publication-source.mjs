@@ -54,11 +54,14 @@ export function createInteractivePublicationSource({ resultStore, goalPlanStore,
     const { publicationStatus, ...metadata } = descriptor;
     if (original?.publicationStatus !== 'published' || original.unchanged || !same(original.reference, target)
       || !same(original.metadata, metadata)) throw problem('interactive_publication_unavailable');
-    const record = goalPlanStore.findEvidenceIndexRecords([descriptor.evidenceRef]).find(row => row.evidenceRef === descriptor.evidenceRef);
+    const record = directBot ? original.indexEntry
+      : goalPlanStore.findEvidenceIndexRecords([descriptor.artifactRef], sourcePlan)[0];
+    const executionConversation = sourcePlan?.delegationOrigin?.workerConversationId;
     const artifact = record?.userArtifacts?.map(normalizeInteractiveUserArtifact).find(row => row?.ref === descriptor.artifactRef);
     const expected = original.indexEntry?.userArtifacts?.map(normalizeInteractiveUserArtifact).find(row => row?.ref === descriptor.artifactRef);
     if (!record || !artifact || !expected || !same(artifact, expected) || !same(artifact.reference, target)
-      || record.planId !== source.planId || record.conversationId !== source.conversationId || record.toolCallId !== source.toolCallId
+      || record.planId !== source.planId || record.toolCallId !== source.toolCallId
+      || (record.conversationId !== source.conversationId && record.conversationId !== executionConversation)
       || record.capabilityId !== INTERACTIVE_PUBLISH_CAPABILITY || record.toolName !== INTERACTIVE_PUBLISH_TOOL
       || record.evidenceRef !== descriptor.artifactRef || record.createdAt !== descriptor.createdAt) throw problem('interactive_publication_unavailable');
     return { descriptor, sourcePlan, directBot, record, artifact };
@@ -135,8 +138,8 @@ export function createInteractivePublicationSource({ resultStore, goalPlanStore,
       try { proof = publicationProof(target, owner, requestPlan, operation, alias); }
       catch (error) {
         if (!reference || error.code !== 'interactive_result_unavailable') throw error;
-        const portable = readPortableSummary?.(reference);
-        if (!portable) throw error;
+        const portable = readPortableSummary?.(reference, requestPlan?.planId);
+        if (!portable) throw requestPlan ? problem('interactive_scope_denied') : error;
         const { record, summary } = portable;
         if ((requestPlan && requestPlan.planId !== record.planId) || !same(ownerFor(context.workspaceId), owner)) throw problem('interactive_scope_denied');
         return { record, body: { kind: 'observation', interactiveAvailability: 'origin_only', text: summary.textFallback, truncated: summary.truncated } };

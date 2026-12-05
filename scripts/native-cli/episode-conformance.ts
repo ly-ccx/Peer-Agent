@@ -77,10 +77,35 @@ for(const receipt of roots){const root=receipt.root;assert.ok(existsSync(join(ro
   const db=new Database(join(root,'project-runtime/execution-resources.sqlite'),{readonly:true});try{
    assert.equal(resources.revision(),(db.query('SELECT COALESCE(MAX(revision),0) AS revision FROM resource_events').get() as any).revision);
    const active=db.query("SELECT value FROM claims WHERE state!='released' ORDER BY id").all().map((r:any)=>JSON.parse(r.value));assert.deepEqual(resources.snapshot().sort((a,b)=>a.claimId.localeCompare(b.claimId)),active.sort((a,b)=>a.claimId.localeCompare(b.claimId)));
-   for(const event of db.query("SELECT resource,operationId FROM resource_events WHERE operationId LIKE 'tool-result://%'").all() as any[]){
-    const id=event.operationId.slice('tool-result://'.length);const indexed=readFileSync(join(root,'goal-plans/evidence-index.jsonl'),'utf8').trim().split('\n').map(s=>JSON.parse(s)).find(e=>e.evidenceRef===event.operationId);assert.ok(indexed);assert.equal(indexed.toolCallId,id);
-    const paired=conversations.getPersistedConversationHistory(indexed.conversationId);const segment=paired.messages.flatMap((m:any)=>m.segments||[]).find((s:any)=>s.toolCallId===id);assert.equal(segment?.result?.status,'success');assert.equal(segment?.tool,'write_file');
-    const claim:any=db.query('SELECT value FROM claims WHERE resource=?').get(event.resource);assert.ok(claim);assert.notEqual(JSON.parse(claim.value).identity,'missing');cases++;
+   const resourceClaims = db.query<{ planId: string; value: string }, [string]>(
+    'SELECT planId,value FROM claims WHERE resource=?',
+   );
+   for (const event of db.query<{ resource: string; operationId: string }, []>(
+    "SELECT resource,operationId FROM resource_events WHERE operationId LIKE 'tool-result://%'",
+   ).all()) {
+    const id = event.operationId.slice('tool-result://'.length);
+    // The recovery fixture can materialize a file in a later plan and conversation.
+    const owned = new Set<string>();
+    for (const claim of resourceClaims.all(event.resource)) {
+     if (JSON.parse(claim.value).identity === 'missing') continue;
+     const owner = plans.getPlan(claim.planId);
+     assert.equal(owner?.planId, claim.planId);
+     for (const conversationId of [owner.conversationId, owner.delegationOrigin?.workerConversationId]) {
+      if (conversationId) owned.add(conversationId);
+     }
+    }
+    const paired = [...owned].flatMap(conversationId =>
+     conversations.getPersistedConversationHistory(conversationId).messages.flatMap((message: any) =>
+      (message.segments ?? []).filter((segment: any) => segment.toolCallId === id)
+       .map((segment: any) => ({ message, segment }))));
+    assert.equal(paired.length, 1, `Expected one receipt for ${event.operationId} in ${receipt.case}`);
+    const [{ message, segment }] = paired;
+    assert.equal(segment.result?.status, 'success');
+    assert.equal(segment.tool, 'write_file');
+    assert.equal(segment.result.evidence.toolCallId, id);
+    assert.ok(message.permissionGrants.some((grant: any) => grant.toolCallId === id && grant.granted === true
+      && grant.grantId === segment.result.evidence.permissionGrantId));
+    cases++;
    }
    if(receipt.case?.includes('created_file_can_be_read')){assert.equal(projected.messages.filter(m=>m.role==='tool').length,4);assert.ok(db.query("SELECT 1 FROM resource_events WHERE operationId LIKE 'tool-result://%'").get());cases++;}
    cases++;
@@ -95,7 +120,9 @@ for(const receipt of roots){const root=receipt.root;assert.ok(existsSync(join(ro
   for(const message of history.messages as any[]){for(const segment of message.segments||[]){if(!segment.tool?.startsWith('mcp__')||!segment.result)continue;
    const original=rawMessages.flatMap((m:any)=>m.segments||[]).find((s:any)=>s.toolCallId===segment.toolCallId);assert.deepEqual(segment.result,original.result);
    assert.equal(segment.result.evidence.evidenceKind,'local_mcp_tool_call');assert.equal(segment.result.evidence.serverId,'s');assert.ok(segment.result.evidence.projectionId);assert.ok(segment.result.evidence.permissionGrantId);
-   const indexed=readFileSync(join(root,'goal-plans/evidence-index.jsonl'),'utf8').trim().split('\n').map(s=>JSON.parse(s));assert.ok(indexed.some((row:any)=>row.evidenceRef===`tool-result://${segment.toolCallId}`));cases++;
+   assert.equal(segment.result.evidence.toolCallId, segment.toolCallId);
+   assert.ok(message.permissionGrants?.some((grant: any) => grant.toolCallId === segment.toolCallId
+     && grant.grantId === segment.result.evidence.permissionGrantId));cases++;
   }}
   for(const secret of ['fixture-sensitive-secret','oauth-refreshed-secret','oauth-new-refresh-secret','registered-client-secret'])assert.ok(!JSON.stringify(history).includes(secret),`Credential redaction: ${receipt.case}`);cases++;
  }

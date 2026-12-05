@@ -74,6 +74,7 @@ pub struct CoreServerConfig {
     pub reverse_request_timeout: Duration,
     pub model_loader: Option<ModelLoader>,
     pub routine_clock: Option<RoutineClock>,
+    pub routine_timeout: Duration,
 }
 
 impl fmt::Debug for CoreServerConfig {
@@ -95,6 +96,7 @@ impl CoreServerConfig {
             reverse_request_timeout: DEFAULT_REVERSE_TIMEOUT,
             model_loader: None,
             routine_clock: None,
+            routine_timeout: peer_runtime::background_deadline::UNATTENDED_TIMEOUT,
         }
     }
 }
@@ -813,7 +815,12 @@ impl CoreEngine {
         if let Some(clock) = config.routine_clock.clone() {
             project_host.set_routine_clock(clock);
         }
+        project_host.set_routine_timeout(config.routine_timeout);
+        project_host.bind_routine_tools(Arc::clone(&routine_wake));
         if daemon_meta.is_some() {
+            project_host
+                .start_bot_bus()
+                .map_err(|e| io::Error::other(e.detail))?;
             project_host.start_groups();
             project_host.start_routines(Arc::clone(&routine_wake));
         }
@@ -1104,6 +1111,30 @@ impl ServerContext {
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::not_initialized());
         }
+        if method == "browser.host.checkObservation" && params.get("artifactRef").is_some() {
+            let image: peer_store::vault_rules::browser::GoalImagePresentation =
+                serde_json::from_value(params)
+                    .map_err(|_| RpcError::invalid_params("Invalid goal image scope"))?;
+            let connection = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|slot| slot.desktop_browser.as_ref())
+                .map(|host| host.generation().to_owned())
+                .ok_or_else(|| RpcError::unauthorized("Registered Desktop host required"))?;
+            let home = self.config.data_home.clone();
+            let current = tokio::task::spawn_blocking(move || {
+                peer_store::PolicyStore::new(&home)
+                    .verify_desktop_goal_image(&connection, &image)
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            return Ok(json!({"current":current}));
+        }
         if matches!(
             method,
             "browser.host.checkObservation" | "browser.host.revokeObservation"
@@ -1282,7 +1313,9 @@ impl ServerContext {
                     snapshot.metadata.is_some_and(|meta| {
                         matches!(
                             meta["role"].as_str(),
-                            Some("matter_thread" | "group_speaker" | "routine_run")
+                            Some(
+                                "matter_thread" | "group_speaker" | "bus_delivery" | "routine_run"
+                            )
                         )
                     })
                 })
@@ -1292,6 +1325,15 @@ impl ServerContext {
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if method.starts_with("bus.") || method.starts_with("lease.") {
+            let ctx = self.clone();
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                crate::bot_bus_rpc::handle(&ctx, &method, params)
+            })
+            .await
+            .map_err(|_| RpcError::internal_error("BUS_STORAGE_UNAVAILABLE"))?;
+        }
         if let Some(method) = method.strip_prefix("routine.") {
             let ctx = Arc::clone(self);
             let method = method.to_owned();
@@ -1426,14 +1468,19 @@ impl ServerContext {
             "classic.conversations.addUsage" => {
                 classic_conversations::handle_add_usage(self, params)
             }
-            "classic.usage.stats" => classic_usage::handle_stats(self, params),
-            "classic.usage.daily" => classic_usage::handle_daily(self, params),
-            "classic.usage.day" => classic_usage::handle_day(self, params),
-            "classic.usage.channelBudget" => classic_usage::handle_channel_budget(self, params),
+            "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
+            "runtime.list" => crate::runtime_rpc::list(params),
+            "runtime.probe" => crate::runtime_rpc::probe(self, params).await,
+            "classic.usage.stats" => classic_usage::handle_stats(self, params).await,
+            "classic.usage.daily" => classic_usage::handle_daily(self, params).await,
+            "classic.usage.day" => classic_usage::handle_day(self, params).await,
+            "classic.usage.channelBudget" => {
+                classic_usage::handle_channel_budget(self, params).await
+            }
             "classic.usage.saveChannelBudget" => {
                 classic_usage::handle_save_channel_budget(self, params)
             }
-            "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self),
+            "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self).await,
             "classic.skills.list" => classic_skills::handle_list(self, params),
             "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),
             "classic.skills.saveFromPrompt" => {
@@ -1527,6 +1574,13 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    match crate::daemon::lock_daemon_lifetime(&config.data_home) {
+        Ok(_lock) => crate::daemon::retire_legacy_evidence(&config.data_home),
+        Err(error) => eprintln!(
+            "peer core evidence retirement deferred ({:?})",
+            error.kind()
+        ),
+    }
     let engine = CoreEngine::new(config, shutdown, None)?;
     let conn_result = serve_connection(Arc::clone(&engine), reader, writer).await;
     engine.shutdown_and_drain().await;

@@ -648,7 +648,7 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
         }
     }
     assert_eq!(results[denied + 2]["status"], "success");
-    let evidence = EvidenceIndexStore::new(&supervisor.data_home)
+    let evidence = peer_store::ToolProvenance::new(&supervisor.data_home)
         .list_for_conversation(cid, None)
         .unwrap();
     assert!(results.iter().all(|result| {

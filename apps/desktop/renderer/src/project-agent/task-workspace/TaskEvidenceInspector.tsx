@@ -194,7 +194,8 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
           </div>
         ) : activeTab === 'verdict' ? (
           session.verification ? (
-            <TaskVerification detail={session.verification} i18n={i18n} />
+            <TaskVerification detail={session.verification} i18n={i18n} workspaceId={workspaceId}
+              task={session.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined} matterId={session.matterId ?? undefined} />
           ) : (
             <p className="bot-inspector-empty">
               {isZh ? '还没有独立检查的结论。' : 'No independent verification verdict yet.'}

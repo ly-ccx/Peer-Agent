@@ -1,0 +1,166 @@
+//! A dispatch receipt is committed in the owning conversation before sending
+//! the first byte. Completion requires an upstream terminal event.
+use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
+use peer_store::ConversationStore;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub struct HarnessTranscript {
+    store: ConversationStore,
+    conversation: String,
+    bot: String,
+    matter: Option<String>,
+    role: super::HarnessRole,
+}
+impl HarnessTranscript {
+    pub fn new(
+        home: &Path,
+        conversation: &str,
+        bot: &str,
+        matter: Option<&str>,
+        role: super::HarnessRole,
+    ) -> Self {
+        Self {
+            store: ConversationStore::new(home),
+            conversation: conversation.into(),
+            bot: bot.into(),
+            matter: matter.map(str::to_owned),
+            role,
+        }
+    }
+    fn id(f: &RuntimeFrozenIdentity, phase: &str) -> Result<String, &'static str> {
+        let key = peer_protocol::javascript_json_digest(&json!([
+            f.runtime_instance_id,
+            f.run_id,
+            f.attempt_id
+        ]))
+        .map_err(|_| "runtime_invalid_identity")?;
+        Ok(format!("harness-{phase}-{key}"))
+    }
+    fn write(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        phase: &str,
+        state: &str,
+        session: &str,
+    ) -> Result<bool, &'static str> {
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| "runtime_clock_unavailable")?;
+        let message = json!({"id":Self::id(f,phase)?,"kind":"direct_tool_step","role":"assistant","content":"",
+            "turnId":f.turn_id,"runtimeIdentity":f,"runtimeProtocol":{"phase":phase,"status":state,"sessionId":session}});
+        self.store
+            .append_message_idempotent(&self.conversation, &message, &at, None)
+            .map(|commit| !commit.already_committed)
+            .map_err(|_| "runtime_receipt_unconfirmed")
+    }
+    pub(super) fn begin(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+    ) -> Result<(), &'static str> {
+        if self.write(f, "dispatch", "dispatched", session)? {
+            Ok(())
+        } else {
+            Err("runtime_attempt_previously_dispatched")
+        }
+    }
+    pub(super) fn finish(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        state: &str,
+        session: &str,
+    ) -> Result<(), &'static str> {
+        self.write(f, "terminal", state, session).map(|_| ())
+    }
+    pub fn receipt(&self, f: &RuntimeFrozenIdentity) -> Result<Option<Value>, &'static str> {
+        for phase in ["terminal", "dispatch"] {
+            let name = Self::id(f, phase)?;
+            let entries = self
+                .store
+                .read_committed_message(&self.conversation, &name)
+                .map_err(|_| "runtime_receipt_unavailable")?;
+            if let Some(row) = entries
+                .history
+                .messages
+                .into_iter()
+                .find(|v| v["id"] == name)
+            {
+                if row["runtimeIdentity"] != json!(f) {
+                    return Err("runtime_receipt_identity_conflict");
+                }
+                return Ok(Some(row["runtimeProtocol"].clone()));
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn progress(
+        &self,
+        f: &RuntimeFrozenIdentity,
+    ) -> Result<crate::progress::StallDetector, &'static str> {
+        self.store
+            .fold_committed(
+                &self.conversation,
+                crate::progress::StallDetector::default,
+                |state, row, _| {
+                    if row["kind"] == "execution_progress"
+                        && row["runtimeIdentity"]["runId"] == f.run_id
+                        && row["workspaceId"] == self.bot
+                        && let Ok(saved) = serde_json::from_value(row["hostProgress"].clone())
+                    {
+                        *state = saved;
+                    }
+                    Ok(())
+                },
+            )
+            .map(|(state, _)| state)
+            .map_err(|_| "runtime_receipt_unavailable")
+    }
+
+    pub(super) fn record_progress(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        state: &crate::progress::StallDetector,
+        decision: crate::progress::ProgressDecision,
+    ) -> Result<(), &'static str> {
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| "runtime_clock_unavailable")?;
+        let mut row = json!({"id":format!("harness-progress-{}",uuid::Uuid::new_v4()),
+            "role":"assistant","kind":"execution_progress","content":"","createdAt":at,
+            "workspaceId":self.bot,"runtimeIdentity":f,"hostProgress":state,
+        });
+        if decision != crate::progress::ProgressDecision::Continue {
+            row["diagnostic"] = state.diagnostic();
+        }
+        self.store
+            .append_message_idempotent(&self.conversation, &row, &at, None)
+            .map(|_| ())
+            .map_err(|_| "runtime_receipt_unconfirmed")
+    }
+
+    pub(super) fn settle_usage(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+        event: Option<&str>,
+        usage: &peer_protocol::RuntimeTurnUsage,
+    ) -> Result<(), &'static str> {
+        let role = match self.role {
+            super::HarnessRole::Direct => "project_agent",
+            super::HarnessRole::Worker => "work_session",
+        };
+        let mut attrs = json!({"id":Self::id(f,"usage")?,"streamId":f.turn_id,"role":role,"workspaceId":self.bot,
+            "model":f.model,"modelProviderId":f.runtime_instance_id,"providerName":f.runtime_instance_id});
+        f.attribute(&mut attrs, &self.bot, self.matter.as_deref());
+        if let Some(event) = event {
+            attrs["upstreamSessionId"] = json!(session);
+            attrs["upstreamEventId"] = json!(event);
+        }
+        self.store
+            .record_runtime_turn_usage(&self.conversation, usage, &attrs, None)
+            .map_err(|_| "runtime_usage_unsettled")?
+            .ok_or("runtime_usage_unsettled")
+            .map(|_| ())
+    }
+}

@@ -335,6 +335,7 @@ impl ConversationStore {
                     | "work_session"
                     | "matter_thread"
                     | "group_speaker"
+                    | "bus_delivery"
                     | "routine_run"
             )
             || !matches!(input.mode, "chat" | "plan" | "goal" | "project_agent")

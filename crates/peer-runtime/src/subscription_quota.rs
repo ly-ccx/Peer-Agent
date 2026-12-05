@@ -12,10 +12,12 @@ use std::{path::Path, time::Duration};
 const MAX_QUOTA_BODY_BYTES: usize = 512 * 1024;
 const QUOTA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubscriptionQuotaSnapshot {
     pub provider_id: String,
     pub auth_method: String,
+    pub window: String,
     pub remaining_percent: u8,
     pub used_percent: u8,
     pub plan_label: Option<String>,
@@ -97,6 +99,17 @@ pub async fn fetch_subscription_quota(
     provider_id: &str,
     cancel: &CancellationToken,
 ) -> Option<SubscriptionQuotaSnapshot> {
+    fetch_subscription_windows(home, provider_id, cancel)
+        .await?
+        .into_iter()
+        .next()
+}
+
+pub async fn fetch_subscription_windows(
+    home: &Path,
+    provider_id: &str,
+    cancel: &CancellationToken,
+) -> Option<Vec<SubscriptionQuotaSnapshot>> {
     let target = find_quota_target(home, provider_id)?;
     let config = model_config::read(&home.join("llm-providers.json")).ok()?;
     let binding = model_config::ModelBinding::new(
@@ -136,7 +149,21 @@ pub async fn fetch_subscription_quota(
             )
             .await?;
             let val = decode_bounded_json(&bytes)?;
-            parse_chatgpt_usage(provider_id, &val)
+            let limits = val.get("rate_limit").or_else(|| val.get("rateLimit"))?;
+            let mut windows = Vec::new();
+            for (snake, camel) in [
+                ("primary_window", "primaryWindow"),
+                ("secondary_window", "secondaryWindow"),
+            ] {
+                if let Some(window) = limits.get(snake).or_else(|| limits.get(camel)) {
+                    let payload = json!({"plan_type":val.get("plan_type").or_else(||val.get("planType")),"rate_limit":{"primary_window":window}});
+                    if let Some(mut parsed) = parse_chatgpt_usage(provider_id, &payload) {
+                        parsed.window = snake.to_owned();
+                        windows.push(parsed);
+                    }
+                }
+            }
+            (!windows.is_empty()).then_some(windows)
         }
         "oauth_grok" => {
             let headers = vec![
@@ -167,13 +194,13 @@ pub async fn fetch_subscription_quota(
                 cancel,
             )
             .await?;
-            parse_grok_grpc_web(provider_id, &bytes)
+            parse_grok_grpc_web(provider_id, &bytes).map(|w| vec![w])
         }
         _ => None,
     }
 }
 
-async fn request_bytes(
+pub(crate) async fn request_bytes(
     network: &Network,
     method: Method,
     raw_url: &str,
@@ -187,6 +214,7 @@ async fn request_bytes(
         .await
         .ok()?
         .builder
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(QUOTA_REQUEST_TIMEOUT)
         .build()
@@ -220,7 +248,7 @@ async fn request_bytes(
     Some(out)
 }
 
-fn decode_bounded_json(bytes: &[u8]) -> Option<Value> {
+pub(crate) fn decode_bounded_json(bytes: &[u8]) -> Option<Value> {
     decode_json_bounded(
         bytes,
         JsonLimits {
@@ -275,6 +303,7 @@ pub(crate) fn parse_chatgpt_usage(
     Some(SubscriptionQuotaSnapshot {
         provider_id: provider_id.to_owned(),
         auth_method: "oauth_chatgpt".to_owned(),
+        window: "primary_window".to_owned(),
         remaining_percent: remaining,
         used_percent: used,
         plan_label,
@@ -404,6 +433,7 @@ pub(crate) fn parse_grok_grpc_web(
     Some(SubscriptionQuotaSnapshot {
         provider_id: provider_id.to_owned(),
         auth_method: "oauth_grok".to_owned(),
+        window: "credits".to_owned(),
         remaining_percent: 100u8.saturating_sub(used),
         used_percent: used,
         plan_label: None,

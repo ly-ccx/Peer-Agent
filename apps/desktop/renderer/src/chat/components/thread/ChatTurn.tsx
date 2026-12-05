@@ -1,3 +1,4 @@
+import { subscribeVisibleClock } from '../../../app/state/visibleClock';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { formatDuration, formatTime } from '../../state/format';
@@ -44,10 +45,12 @@ function StreamingElapsedTime({ startedAt, isZh }: { readonly startedAt: number 
       setElapsedMs(0);
       return;
     }
-    const tick = () => setElapsedMs(Math.max(0, Date.now() - startedAt));
-    tick();
-    const timer = window.setInterval(tick, 1_000);
-    return () => window.clearInterval(timer);
+    return subscribeVisibleClock(now => {
+      const elapsed = Math.max(0, now - startedAt);
+      setElapsedMs(elapsed);
+      const interval = elapsed < 3_600_000 ? 1_000 : 60_000;
+      return interval - elapsed % interval;
+    });
   }, [startedAt]);
 
   return (

@@ -62,7 +62,7 @@ fn redact_text(text: &str) -> String {
     secret.replace_all(&text, REDACTED).into_owned()
 }
 
-pub(super) fn redacted_observation_reply(text: &str) -> String {
+pub(crate) fn redacted_observation_reply(text: &str) -> String {
     redact_text(utf16_prefix(text, SCAN_LIMIT).0)
 }
 

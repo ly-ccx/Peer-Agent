@@ -1,4 +1,5 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
+import type { ProjectAgentEvidenceReadRequest } from '@peer-agent/protocol';
 import { CraftedObjectIcon, PeerIcon, resolveCraftedObjectKind, type CraftedObjectKind } from '../../ui/icons';
 import { evidenceLabel, evidenceTime } from '../drawer/EvidenceView';
 import { useEvidenceSources } from '../conversation/useEvidenceSources';
@@ -12,10 +13,11 @@ export function MatterObjectCard({ kind, title, meta, onOpen }: {
     : <span className="matter-evidence" title={title}>{body}</span>;
 }
 
-export function MatterEvidence({ refs, onOpen, owner, i18n }: {
+export function MatterEvidence({ refs, onOpen, owner, i18n, context }: {
   i18n: I18nRuntime; owner: string; refs: readonly string[]; onOpen?: (reference: string) => void;
+  context: ProjectAgentEvidenceReadRequest['context'];
 }) {
-  const sources = useEvidenceSources(refs);
+  const sources = useEvidenceSources(refs, context);
   const byRef = new Map((sources.value ?? []).map(source => [source.evidenceRef, source]));
   return refs.length ? <div className="matter-object-grid">{refs.map(ref => {
     const source = byRef.get(ref);

@@ -1,3 +1,4 @@
+import { subscribeVisibleClock } from '../app/state/visibleClock';
 import { useEffect, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isExecutionTicking, taskExecutionLabel, taskExecutionTitle, type TaskExecutionTiming } from './state/taskExecutionDuration.ts';
@@ -23,8 +24,10 @@ function LiveExecutionDuration(props: Props & { title?: string }) {
   const [now, setNow] = useState(Date.now);
   const intervalMs = props.surface === 'header' ? 1000 : 15000;
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
+    return subscribeVisibleClock(now => {
+      setNow(now);
+      return intervalMs;
+    });
   }, [intervalMs]);
   return <DurationLabel {...props} now={now} />;
 }

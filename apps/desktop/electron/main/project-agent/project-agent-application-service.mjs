@@ -363,12 +363,14 @@ export function createProjectAgentApplicationService({
         ...(typeof payload.proactivity === 'string' ? { proactivity: payload.proactivity } : {}),
         ...(typeof payload.communicationStyle === 'string' ? { communicationStyle: payload.communicationStyle } : {}),
         ...(avatarSourcePath ? { avatarSourcePath } : {}),
+        ...(payload.runtimeBinding !== undefined ? { runtimeBinding: payload.runtimeBinding } : {}),
         ...policy.patch,
       };
       const result = await classicCoreBridge.projectProfileUpdate(rpcParams);
       if (result?.ok) queueChanged(workspaceId);
       return result;
     }
+    if (payload.runtimeBinding !== undefined) return { ok: false, code: 'peer_core_not_ready' };
     const current = profileStore?.read?.(workspaceId);
     if (!current || current.status === 'archived') return { ok: false, code: 'NOT_FOUND' };
     const policy = profilePolicyPatch(payload, listModels(), current.modelPolicy ?? null);
@@ -645,6 +647,8 @@ export function createProjectAgentApplicationService({
 
   async function submitInput(payload = {}) {
     if (!open()) return disabled();
+    if (payload.runtimeOverride !== undefined && !rustBotHostActive()) return { ok: false, code: 'peer_core_not_ready' };
+    const override = payload.runtimeOverride === undefined ? {} : { runtimeOverride: payload.runtimeOverride };
     try {
       if (Array.isArray(payload.resourceFeedback) && payload.resourceFeedback.some(row => row?.selection?.kind === 'design')) {
         if (!rustBotHostActive() || payload.matterId !== undefined || payload.resourceFeedback.length > 8
@@ -674,6 +678,8 @@ export function createProjectAgentApplicationService({
             const existing = inputQueue.findSubmission?.(payload.workspaceId, payload.inputId);
             if (existing) {
               return classicCoreBridge.projectBotSubmitInput({
+                ...(existing.runtimeOverride ? { runtimeOverride: existing.runtimeOverride } : {}),
+                ...override,
                 workspaceId: payload.workspaceId,
                 inputId: existing.inputId,
                 surface: existing.surface || payload.surface || 'desktop',
@@ -689,6 +695,7 @@ export function createProjectAgentApplicationService({
             }
           }
           const persisted = inputQueue.submitInput({
+            ...override,
             workspaceId: payload.workspaceId,
             inputId: payload.inputId,
             surface: payload.surface || 'desktop',
@@ -707,6 +714,7 @@ export function createProjectAgentApplicationService({
             ? compactDraftBackedAttachments(payload.workspaceId, rpcSurface, payload.attachments)
             : undefined;
           return classicCoreBridge.projectBotSubmitInput({
+            ...(persisted.runtimeOverride ? { runtimeOverride: persisted.runtimeOverride } : {}),
             workspaceId: payload.workspaceId,
             inputId: persisted.inputId,
             surface: rpcSurface,
@@ -724,6 +732,7 @@ export function createProjectAgentApplicationService({
           ? compactDraftBackedAttachments(payload.workspaceId, rpcSurface, payload.attachments)
           : undefined;
         return classicCoreBridge.projectBotSubmitInput({
+          ...override,
           workspaceId: payload.workspaceId,
           ...(payload.inputId ? { inputId: payload.inputId } : {}),
           ...(payload.matterId === undefined ? {} : { matterId: payload.matterId }),
@@ -791,7 +800,7 @@ export function createProjectAgentApplicationService({
       }
       return { ok: true, input, delivery };
     } catch (error) {
-      return { ok: false, code: ['RESOURCE_FEEDBACK_RECIPIENT_CHANGED', 'INVALID_RESOURCE_FEEDBACK'].includes(error?.code) ? error.code : 'INVALID_INPUT', message: error?.message || 'invalid input' };
+      return { ok: false, code: ['RESOURCE_FEEDBACK_RECIPIENT_CHANGED', 'INVALID_RESOURCE_FEEDBACK', 'INPUT_RUNTIME_UNAVAILABLE'].includes(error?.code) ? error.code : 'INVALID_INPUT', message: error?.message || 'invalid input' };
     }
   }
 

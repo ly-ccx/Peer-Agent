@@ -1,3 +1,4 @@
+import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 /**
  * 档案抽屉的纯状态。打开、定位和布局不碰 IPC。
@@ -45,6 +46,7 @@ export interface DrawerStore {
 }
 
 export interface DrawerSession {
+  readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
   readonly matterId?: string | null;
@@ -363,11 +365,13 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     && Number.isSafeInteger(progress.observationCount) && progress.observationCount >= 0
     && Number.isFinite(Date.parse(progress.startedAt)) && Number.isFinite(Date.parse(progress.lastProgressAt))
     && ['ready', 'requesting', 'tools', 'completed'].includes(progress.phase);
+  const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
   const epoch = record.followUpEpoch;
   const workingPlan = readWorkingPlan(record.workingPlan);
   const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
   return {
     sessionId,
+    ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(record.matterId === null || typeof record.matterId === 'string' ? { matterId: record.matterId } : {}),
     ...(workingPlan ? { workingPlan } : {}),
     ...(deliveryBinding ? { deliveryBinding } : {}),

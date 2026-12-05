@@ -501,3 +501,82 @@ test('concurrent send while discard is writing waits until the new input is pers
   assert.equal(session.getSnapshot().pending.length, 0);
   assert.equal(f.stored().pending.length, 0);
 });
+
+const codexOverride = { kind: 'codex', model: 'fixture-model', effort: 'high' } as const;
+
+test('crash before the receipt replays the persisted engine and input identity', async () => {
+  const f = fixture(), first = f.make();
+  await first.load();
+  first.edit({ text: 'keep this target', runtimeOverride: codexOverride });
+  f.port.submit = async input => {
+    assert.equal(f.stored().draft.runtimeOverride, undefined);
+    assert.deepEqual(f.stored().pending[0]?.runtimeOverride, codexOverride);
+    f.calls.push(input);
+    throw Error('receipt lost');
+  };
+  assert.equal((await first.send()).code, 'INPUT_OUTCOME_UNKNOWN');
+  const reopened = f.make();
+  await reopened.load();
+  assert.equal(f.calls.length, 1);
+  const pending = reopened.getSnapshot().pending[0]!;
+  assert.equal(pending.inputId, f.calls[0]?.inputId);
+  f.port.submit = async input => {
+    f.calls.push(input);
+    return f.received(input);
+  };
+  assert.equal((await reopened.retry(pending.inputId)).ok, true);
+  assert.deepEqual(f.calls[1], f.calls[0]);
+  assert.equal(reopened.getSnapshot().pending.length, 0);
+});
+
+test('one send consumes the chosen override without changing the next draft or quick answers', async () => {
+  const f = fixture(), session = f.make();
+  await session.load();
+  session.edit({ text: 'one turn', runtimeOverride: codexOverride });
+  assert.equal((await session.send({ text: 'answer option', useDraft: false })).ok, true);
+  assert.equal(f.calls[0]?.runtimeOverride, undefined);
+  assert.deepEqual(session.getSnapshot().draft.runtimeOverride, codexOverride);
+  const explicit = { kind: 'peer' } as const;
+  assert.equal((await session.send({ runtimeOverride: explicit })).ok, true);
+  assert.deepEqual(f.calls[1]?.runtimeOverride, explicit);
+  assert.deepEqual(session.getSnapshot().draft, emptyInputDraft());
+  session.edit({ text: 'default engine' });
+  assert.equal((await session.send()).ok, true);
+  assert.equal(f.calls[2]?.runtimeOverride, undefined);
+});
+
+test('restoring an unconfirmed input restores its override in the same persisted draft', async () => {
+  const f = fixture(), session = f.make();
+  await session.load();
+  session.edit({ text: 'restore me', runtimeOverride: codexOverride });
+  f.lose();
+  await session.send();
+  const inputId = f.calls[0]!.inputId;
+  const reopened = f.make();
+  await reopened.load();
+  reopened.edit({ runtimeOverride: { kind: 'peer' } });
+  assert.deepEqual(await reopened.restoreToDraft(inputId), { ok: false, code: 'DRAFT_NOT_EMPTY' });
+  assert.deepEqual(await reopened.restoreToDraft(inputId, { replaceDraft: true }), { ok: true });
+  assert.equal(f.stored().pending.length, 0);
+  assert.equal(f.stored().draft.text, 'restore me');
+  assert.deepEqual(f.stored().draft.runtimeOverride, codexOverride);
+});
+
+test('pre-enqueue engine denials keep the override editable and respect matching receipts', async () => {
+  for (const code of ['RUNTIME_BINDING_REJECTED', 'RUNTIME_ADMISSION_BLOCKED']) {
+    const f = fixture(), session = f.make();
+    f.port.submit = async () => ({ ok: false, code });
+    await session.load();
+    session.edit({ text: 'blocked target', runtimeOverride: codexOverride });
+    assert.equal((await session.send()).code, code);
+    const input = session.getSnapshot().pending[0]!;
+    assert.equal(session.getSnapshot().rejected[input.inputId], code);
+    assert.deepEqual(await session.restoreToDraft(input.inputId), { ok: true });
+    assert.deepEqual(session.getSnapshot().draft.runtimeOverride, codexOverride);
+    assert.deepEqual(session.getSnapshot().rejected, {});
+    f.port.submit = async intent => ({ ...f.received(intent), ok: false, code });
+    await session.send();
+    assert.equal(session.getSnapshot().pending.length, 0);
+    assert.deepEqual(session.getSnapshot().rejected, {});
+  }
+});

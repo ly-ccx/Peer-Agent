@@ -138,17 +138,27 @@ export function validConversationSpend(value: unknown): boolean {
   if (!Array.isArray(value) || value.length > 1000 || new TextEncoder().encode(JSON.stringify(value)).length > 128 * 1024) return false;
   const ids = new Set<string>();
   return value.every(row => {
-    if (!object(row) || !keys(row, ['id', 'at', 'groupId', 'model', 'modelVersion', 'rawPromptTokens', 'usage', 'estimatedCostUsd', 'pricingSource'])
+    if (!object(row) || !keys(row, ['id', 'at', 'groupId', 'model', 'modelVersion', 'rawPromptTokens', 'usage', 'estimatedCostUsd', 'pricingSource', 'estimatedCost', 'currency', 'costBasis', 'catalogVersion'])
       || typeof row.id !== 'string' || !text(row.id, 64) || ids.has(row.id)
       || !text(row.at, 64) || !text(row.groupId, 200) || !text(row.model, 512)
       || row.modelVersion !== undefined && !text(row.modelVersion, 128)
       || row.rawPromptTokens !== undefined && !safe(row.rawPromptTokens)) return false;
-    if (row.estimatedCostUsd === null) {
-      if (row.pricingSource !== undefined) return false;
-    } else if (typeof row.estimatedCostUsd !== 'string' || row.estimatedCostUsd.length > 64
-      || !/^\d+(?:\.\d+)?$/.test(row.estimatedCostUsd)
-      || !['manual', 'provider', 'gemini-official-reference', 'models.dev-reference'].some(s => s === row.pricingSource)
-      || row.usage === null) return false;
+    const decimal = (value: unknown) => typeof value === 'string'
+      && value.length <= 64 && /^\d+(?:\.\d+)?$/.test(value);
+    const amount = (value: unknown) => decimal(value) || typeof value === 'number' && Number.isFinite(value) && value >= 0;
+    const modern = row.estimatedCost != null;
+    const priced = modern || row.estimatedCostUsd !== null;
+    if (row.estimatedCostUsd !== null && !decimal(row.estimatedCostUsd)
+      || modern !== (row.currency !== undefined)
+      || modern && (!amount(row.estimatedCost) || typeof row.currency !== 'string' || !/^[A-Z]{3}$/.test(row.currency))
+      || modern && (row.currency === 'USD' ? !decimal(row.estimatedCostUsd)
+        || String(row.estimatedCost).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '') !== row.estimatedCostUsd
+        : row.estimatedCostUsd !== null)
+      || row.catalogVersion !== undefined && !text(row.catalogVersion, 128)
+      || row.costBasis !== undefined && row.costBasis !== 'api_actual' && row.costBasis !== 'subscription_equivalent'
+      || priced !== (row.pricingSource !== undefined)
+      || priced && !['manual', 'provider', 'provider_actual', 'official_tiered', 'gemini-official-reference', 'models.dev-reference'].some(s => s === row.pricingSource)
+      || priced && row.usage === null && row.pricingSource !== 'provider_actual') return false;
     const usage = row.usage;
     if (usage !== null && (!object(usage) || !keys(usage, [...amountKeys, 'totalTokens'])
       || !amountKeys.every(k => safe(usage[k])) || !safe(usage.totalTokens)

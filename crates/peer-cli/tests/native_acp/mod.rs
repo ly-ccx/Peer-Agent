@@ -6,6 +6,24 @@ use std::{
     sync::mpsc,
 };
 
+fn fixture_conversation(home: &Path, workspace: &Path) -> String {
+    let workspace = workspace.canonicalize().unwrap();
+    let rows = std::fs::read_to_string(home.join("conversations/index.jsonl")).unwrap();
+    let mut matches = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| {
+            row["workspacePath"].as_str().is_some_and(|value| {
+                Path::new(value)
+                    .canonicalize()
+                    .is_ok_and(|value| value == workspace)
+            })
+        });
+    let id = matches.next().unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(matches.next().is_none());
+    id
+}
+
 struct Client {
     child: Child,
     input: Option<ChildStdin>,
@@ -335,7 +353,8 @@ fn native_acp_two_prompts_keep_permission_and_conversation_isolated() {
         "only once"
     );
     assert!(!dirs[1].join("effect.txt").exists());
-    let evidence = peer_store::EvidenceIndexStore::new(root.path().join("data"));
+    let home = root.path().join("data");
+    let evidence = peer_store::ToolProvenance::new(&home);
     let write = write_update.unwrap();
     let detail = write["content"][0]["content"]["text"].as_str().unwrap();
     let recorded: Value = serde_json::from_str(detail).unwrap();
@@ -346,9 +365,14 @@ fn native_acp_two_prompts_keep_permission_and_conversation_isolated() {
         write["_meta"]["peer"]["evidenceRef"],
         format!("tool-result://{}", calls[&sessions[0]])
     );
-    for call in calls.values() {
+    for (directory, session) in dirs.iter().zip(&sessions) {
+        let call = &calls[session];
         let rows = evidence
-            .find(&[format!("tool-result://{call}")], None)
+            .find_for_conversation(
+                &fixture_conversation(&home, directory),
+                &[format!("tool-result://{call}")],
+                None,
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["toolCallId"], *call);
@@ -448,8 +472,8 @@ fn native_acp_eof_after_background_start_reaps_the_published_task_and_keeps_evid
         .unwrap()
         .unwrap();
     assert!(run.permits_new_run() && run.usage_committed && run.handles.is_empty());
-    let evidence = peer_store::EvidenceIndexStore::new(home)
-        .find(&[format!("tool-result://{call}")], None)
+    let evidence = peer_store::ToolProvenance::new(home)
+        .find_for_conversation(conversation, &[format!("tool-result://{call}")], None)
         .unwrap();
     assert_eq!(evidence[0]["capabilityId"], "local.shell.exec");
 }
@@ -1191,8 +1215,13 @@ fn native_acp_skill_uses_the_ordinary_host_and_keeps_evidence() {
     assert!(!requests[0].to_string().contains("ACP-SKILL-BODY"));
     assert!(requests[1].to_string().contains("ACP-SKILL-BODY"));
     let id = call.unwrap();
-    let evidence = peer_store::EvidenceIndexStore::new(root.path().join("data"))
-        .find(&[format!("tool-result://{id}")], None)
+    let home = root.path().join("data");
+    let evidence = peer_store::ToolProvenance::new(&home)
+        .find_for_conversation(
+            &fixture_conversation(&home, &workspace),
+            &[format!("tool-result://{id}")],
+            None,
+        )
         .unwrap();
     assert_eq!(evidence[0]["capabilityId"], "local.skill.notes");
 }
@@ -1241,9 +1270,14 @@ fn native_acp_hook_ask_uses_real_editor_approval_and_canonical_evidence() {
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].to_string().contains("APPROVED-ACP-FIXTURE"));
-    let store = peer_store::EvidenceIndexStore::new(root.path().join("data"));
+    let home = root.path().join("data");
+    let store = peer_store::ToolProvenance::new(&home);
     let records = store
-        .find(&[format!("tool-result://{call}")], None)
+        .find_for_conversation(
+            &fixture_conversation(&home, &workspace),
+            &[format!("tool-result://{call}")],
+            None,
+        )
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["capabilityId"], "local.file.read");
@@ -1277,15 +1311,21 @@ fn native_acp_settles_an_unavailable_question_and_accepts_a_later_prompt() {
     );
     assert_eq!(update["toolCallId"], call["toolCallId"]);
     let reference = update["_meta"]["peer"]["evidenceRef"].as_str().unwrap();
-    let rows = peer_store::EvidenceIndexStore::new(root.path().join("data"))
-        .find(&[reference.to_owned()], None)
+    // The tool update precedes the turn's last durable history revision.
+    let end = client.next();
+    assert_eq!(end["id"], 3);
+    assert_eq!(end["result"]["stopReason"], "end_turn");
+    let home = root.path().join("data");
+    let rows = peer_store::ToolProvenance::new(&home)
+        .find_for_conversation(
+            &fixture_conversation(&home, root.path()),
+            &[reference.to_owned()],
+            None,
+        )
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["toolCallId"], call["toolCallId"]);
 
-    let end = client.next();
-    assert_eq!(end["id"], 3);
-    assert_eq!(end["result"]["stopReason"], "end_turn");
     client.prompt(4, &session, "Run the next task");
     assert_eq!(
         client.next()["params"]["update"]["content"]["text"],

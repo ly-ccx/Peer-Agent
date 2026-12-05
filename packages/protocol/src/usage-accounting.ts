@@ -9,6 +9,12 @@ export type UsageScope =
   | 'runtime_turn'
   | 'conversation_lifetime';
 
+/**
+ * OTel GenAI mapping: inputTokens + cacheReadTokens + cacheWriteTokens → gen_ai.usage.input_tokens;
+ * outputTokens → gen_ai.usage.output_tokens; cacheReadTokens → gen_ai.usage.cache_read.input_tokens;
+ * cacheWriteTokens → gen_ai.usage.cache_creation.input_tokens.
+ * Peer stores the three input buckets disjointly, while OTel input includes cache tokens.
+ */
 export interface UsageAmounts {
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -25,6 +31,28 @@ export interface ProviderRequestUsage extends UsageAmounts {
   readonly requestFingerprint?: string;
 }
 
+/** Model identity normalized by Core for catalog lookup. */
+export interface CanonicalModelKey {
+  readonly provider: string | null;
+  readonly model: string;
+}
+
+export type UsageCostBasis = 'api_actual' | 'subscription_equivalent';
+export type UsagePricingSource = 'provider_actual' | 'manual' | 'provider' | 'official_tiered'
+  | 'gemini-official-reference' | 'models.dev-reference';
+export type UsageCurrencyTotals = Readonly<Partial<Record<string, number>>>;
+
+export interface UsageCostTotals {
+  readonly costByCurrency?: UsageCurrencyTotals;
+  readonly apiActualByCurrency?: UsageCurrencyTotals;
+  readonly subscriptionEquivalentByCurrency?: UsageCurrencyTotals;
+}
+
+/**
+ * model and modelVersion map to gen_ai.request.model and gen_ai.response.model.
+ * Peer extensions: peer.usage.currency, peer.usage.cost_basis, peer.usage.pricing_source,
+ * and peer.usage.catalog_version. Older ledger entries use estimatedCostUsd alone.
+ */
 export interface RequestSpend {
   readonly id: string;
   readonly at: string;
@@ -34,7 +62,11 @@ export interface RequestSpend {
   readonly rawPromptTokens?: number;
   readonly usage: UsageAmounts | null;
   readonly estimatedCostUsd: string | null;
-  readonly pricingSource?: 'manual' | 'provider' | 'gemini-official-reference' | 'models.dev-reference';
+  readonly pricingSource?: UsagePricingSource;
+  readonly currency?: string;
+  readonly estimatedCost?: string | number | null;
+  readonly catalogVersion?: string;
+  readonly costBasis?: UsageCostBasis;
 }
 
 /** Billable sum of every provider request executed by one user/runtime turn. */
@@ -46,7 +78,7 @@ export interface RuntimeTurnUsage extends UsageAmounts {
 
 /** ADR131 canonical billing snapshot. It never seeds context or proves execution. */
 export interface NativeRuntimeUsageSnapshot {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly knownAmountsOnly: true;
   readonly workId: string;
   readonly execution: SessionExecutionIdentity;
@@ -55,6 +87,18 @@ export interface NativeRuntimeUsageSnapshot {
   readonly attribution: {
     readonly id: string; readonly streamId: string; readonly at: string;
     readonly modelProviderId: string; readonly model: string; readonly groupId?: string | null;
+    readonly runtimeKind?: import('./project.ts').RuntimeKind;
+    readonly runtimeInstanceId?: string;
+    readonly upstreamEventId?: string;
+    readonly upstreamSessionId?: string;
+    readonly botId?: string;
+    readonly matterId?: string;
+    readonly accountScope?: string;
+    readonly accountUsageRevision?: string;
+    readonly runId?: string;
+    readonly turnId?: string;
+    readonly attemptId?: string;
+    readonly source?: 'peer_provider' | 'runtime_protocol';
     readonly role: 'work_session'; readonly workspaceId: string;
     readonly providerName?: string | null; readonly estimatedCostUsd?: number | null; readonly pricingSource?: string | null;
   };
@@ -93,4 +137,118 @@ export interface ConversationLifetimeUsage extends UsageAmounts {
    * legacy "lifetime totals × current price" estimate).
    */
   readonly byModel?: Readonly<Record<string, ConversationLifetimeModelUsage>>;
+}
+
+export interface UnifiedUsageQuery {
+  readonly schemaVersion?: 1;
+  readonly filters?: {
+    readonly runtimeKind?: import('./project.ts').RuntimeKind;
+    readonly botId?: string;
+    readonly matterId?: string;
+    readonly workspaceId?: string;
+    readonly groupId?: string;
+    readonly accountScope?: string;
+    readonly accountUsageRevision?: string;
+    readonly from?: string;
+    readonly until?: string;
+    readonly offset?: number;
+    readonly limit?: number;
+  };
+  readonly localLogs?: readonly ('codex' | 'claude_code')[];
+  readonly window?: '5h' | 'daily' | 'weekly' | 'monthly' | '7d' | '30d';
+  readonly includeDaily?: boolean;
+  readonly timezone?: string;
+  readonly refreshSubscription?: boolean;
+  readonly refreshVendor?: boolean;
+}
+
+export interface UsageObservationPage {
+  readonly source?: 'peer' | 'codex' | 'claude_code';
+  readonly status: 'observed' | 'partial' | 'unavailable';
+  readonly freshness: 'current' | 'unavailable';
+  readonly missingReason?: string;
+  readonly observedAt?: string;
+  readonly unit?: 'tokens';
+  readonly coverage?: { files: number; scannedBytes: number; damagedLines: number; gaps: number; partial: boolean };
+  readonly page?: {
+    readonly rows: readonly UsageObservationRow[];
+    readonly totals: UsageObservationTotals;
+    readonly nextOffset: number | null;
+  };
+}
+export interface UsageObservationRow extends Readonly<Record<string, unknown>> {
+  readonly at: string;
+  readonly model?: string | null;
+  readonly currency?: string | null;
+  readonly estimatedCost?: string | number | null;
+  readonly estimatedCostUsd?: number | null;
+  readonly costBasis?: UsageCostBasis | null;
+  readonly pricingSource?: UsagePricingSource | 'mixed' | null;
+  readonly catalogVersion?: string | null;
+}
+
+export interface UsageObservationTotals extends UsageCostTotals {
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheWriteTokens?: number | null;
+  readonly observations?: number | null;
+  readonly turns?: number | null;
+  readonly providerRequestCount?: number | null;
+  readonly unknownRequestCounts?: number | null;
+  readonly detailCount?: number | null;
+  readonly missingPrices?: number | null;
+  readonly from?: string | null;
+  readonly until?: string | null;
+}
+export interface UsageDailySourceBucket extends UsageAmounts, UsageCostTotals {
+  readonly estimatedCostUsd: number | null;
+  readonly missingPrices: number;
+  readonly sessions: number;
+  readonly observations: number;
+}
+
+export interface UsageDailyBucket extends UsageCostTotals {
+  readonly date: string;
+  readonly totalTokens: number;
+  readonly estimatedCostUsd: number | null;
+  readonly missingPrices: number;
+  readonly sessions: number;
+  readonly observations: number;
+  readonly bySource: Readonly<Partial<Record<'peer' | 'codex' | 'claude_code', UsageDailySourceBucket>>>;
+}
+
+export interface UnifiedUsageSnapshot {
+  readonly schemaVersion: 1;
+  readonly observedAt: string;
+  readonly account: { readonly accountScope: string; readonly accountUsageRevision: string } | null;
+  readonly catalogVersion?: string;
+  readonly daily?: readonly UsageDailyBucket[];
+  readonly l1: UsageObservationPage;
+  readonly l2: readonly { readonly source: 'codex' | 'claude_code'; readonly observation: UsageObservationPage }[];
+  readonly l3: {
+    readonly status: 'observed' | 'unavailable';
+    readonly source?: 'official_subscription' | 'official_api';
+    readonly missingReason?: string;
+    readonly observedAt?: number | string;
+    readonly windows?: readonly Readonly<Record<string, unknown>>[];
+    readonly vendor?: {
+      readonly observedAt?: string;
+      readonly windows: readonly Readonly<Record<string, unknown>>[];
+    };
+  };
+  readonly l4: {
+    readonly status: 'observed' | 'unavailable';
+    readonly source?: 'channel_spend_budget';
+    readonly currency?: 'USD';
+    readonly missingReason?: string;
+    readonly warning?: 'local_budget_warning' | null;
+    readonly budget?: import('./spend-budget.ts').ChannelBudgetView;
+    readonly vendor?: { readonly status: 'observed' | 'unavailable'; readonly missingReason?: string;
+      readonly balances?: readonly { currency: string | null; total: string }[];
+      readonly spend?: readonly { currency: string; period: string; amount: string }[] };
+  };
+  readonly interruptions: readonly { readonly kind: 'quota_exhausted' | 'usage_limit_unknown' | 'rate_limited';
+    readonly observedAt: string; readonly retryAfterMs: number | null; readonly runtimeIdentity: import('./project.ts').RuntimeFrozenIdentity;
+    readonly conversationId: string; readonly matterId: string | null; readonly resumePolicy: 'reconcile_attempt' }[];
 }

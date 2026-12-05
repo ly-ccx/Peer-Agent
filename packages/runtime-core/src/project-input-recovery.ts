@@ -1,6 +1,6 @@
 import { encodeResourceFeedbackTransport, normalizeResourceFeedbackList, emptyInputDraft, isDefiniteProjectInputRejection, projectInputWasReceived, type InputDraftValue, type LocalInputSurface,
   type ProjectAgentSubmitInputResult, type ProjectInputDraftSnapshot, type ProjectInputMutationResult, type ProjectInputRecoveryPort,
-  type UnconfirmedProjectInput } from '@peer-agent/protocol';
+  type RuntimeBinding, type UnconfirmedProjectInput } from '@peer-agent/protocol';
 
 export interface InputRecoveryView extends ProjectInputDraftSnapshot {
   readonly ready: boolean;
@@ -64,9 +64,9 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
   const mutatingIds = new Set<string>();
   const publish = (patch: Partial<InputRecoveryView>) => { view = { ...view, ...patch }; for (const fn of listeners) fn(); };
   const isDraftEmpty = (draft: InputDraftValue) => !draft.text && !draft.quote && !draft.attachments.length
-    && !draft.taskRefs?.length && !draft.resourceFeedback?.length;
+    && !draft.taskRefs?.length && !draft.resourceFeedback?.length && !draft.runtimeOverride;
   const hasComposedContent = (input: UnconfirmedProjectInput) => Boolean(
-    input.attachments.length || input.quoteRefs.length || input.taskRefs?.length || input.resourceFeedback?.length,
+    input.attachments.length || input.quoteRefs.length || input.taskRefs?.length || input.resourceFeedback?.length || input.runtimeOverride,
   );
   const omitRejected = (ids: readonly string[]): Readonly<Record<string, string>> => {
     if (!ids.some(id => Object.prototype.hasOwnProperty.call(view.rejected, id))) return view.rejected;
@@ -100,6 +100,7 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
       text: input.text,
       quote: quoteForRestore(input),
       attachments: input.attachments,
+      ...(input.runtimeOverride ? { runtimeOverride: input.runtimeOverride } : {}),
       ...(input.taskRefs?.length ? { taskRefs: input.taskRefs } : {}),
       ...(keepResourceFeedback ? { resourceFeedback: input.resourceFeedback } : {}),
     };
@@ -232,20 +233,13 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
     }
     changed++; publish({ pending, ...(rejected !== view.rejected ? { rejected } : {}) }); void flush();
   }
-  function recoverClosedDraft(input: UnconfirmedProjectInput, originalQuote: InputDraftValue['quote']) {
+  function recoverClosedDraft(input: UnconfirmedProjectInput) {
     if (!view.pending.some(item => item.inputId === input.inputId)) return;
     const rejected = omitRejected([input.inputId]);
     if (isDraftEmpty(view.draft)) {
       const pending = view.pending.filter(item => item.inputId !== input.inputId);
-      const restored: InputDraftValue = {
-        text: input.text,
-        quote: originalQuote,
-        attachments: input.attachments,
-        ...(input.taskRefs?.length ? { taskRefs: input.taskRefs } : {}),
-        ...(input.resourceFeedback?.length ? { resourceFeedback: input.resourceFeedback } : {}),
-      };
-      changed++; publish({ pending, draft: restored, ...(rejected !== view.rejected ? { rejected } : {}) }); void flush();
-      return;
+      const restored = buildRestoredDraft(input);
+      changed++; publish({ pending, draft: restored, ...(rejected !== view.rejected ? { rejected } : {}) }); void flush(); return;
     }
     const pending = view.pending.map(item => {
       if (item.inputId !== input.inputId || !item.answerTo) return item;
@@ -328,9 +322,8 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
               if (optionOrigins.has(input.inputId) && !hasComposedContent(input)) {
                 dismiss([input.inputId]);
               } else if (draftOrigins.has(input.inputId)) {
-                const originalQuote = draftOrigins.get(input.inputId) ?? null;
+                recoverClosedDraft(input);
                 draftOrigins.delete(input.inputId);
-                recoverClosedDraft(input, originalQuote);
               } else {
                 markRejected(input.inputId, code);
               }
@@ -360,7 +353,7 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
     })();
     active.set(input.inputId, job); return job;
   }
-  async function send(options: { text?: string; quoteRefs?: readonly string[]; taskRefs?: readonly import('@peer-agent/protocol').InputDraftTaskRef[]; answerTo?: string; useDraft?: boolean } = {}): Promise<ProjectAgentSubmitInputResult> {
+  async function send(options: { text?: string; quoteRefs?: readonly string[]; taskRefs?: readonly import('@peer-agent/protocol').InputDraftTaskRef[]; answerTo?: string; useDraft?: boolean; runtimeOverride?: RuntimeBinding | null } = {}): Promise<ProjectAgentSubmitInputResult> {
     if (!view.ready && !await load()) return { ok: false, code: view.error || 'DRAFT_UNAVAILABLE' };
     const useDraft = options.useDraft !== false, draft = view.draft;
     const text = (options.text ?? draft.text).trim(), attachments = useDraft ? draft.attachments : [];
@@ -381,8 +374,9 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
     if (resourceFeedback.some(item => item.recipient.workspaceId !== workspaceId)) return { ok: false, code: 'RESOURCE_FEEDBACK_RECIPIENT_CHANGED' };
     try { encodeResourceFeedbackTransport(resourceFeedback, attachments); }
     catch (error) { return { ok: false, code: (error as { code?: string }).code ?? 'INVALID_RESOURCE_FEEDBACK' }; }
-    const input = { inputId: createId(), text, attachments, ...(resourceFeedback.length ? { resourceFeedback } : {}), ...(taskRefs.length ? { taskRefs } : {}), createdAt: now(), quoteRefs: options.quoteRefs ?? [],
-      ...(options.answerTo ? { answerTo: options.answerTo } : {}) };
+    const runtimeOverride = options.runtimeOverride === undefined ? (useDraft ? draft.runtimeOverride : undefined) : options.runtimeOverride;
+    const input: UnconfirmedProjectInput = { inputId: createId(), text, attachments, ...(resourceFeedback.length ? { resourceFeedback } : {}), ...(taskRefs.length ? { taskRefs } : {}), createdAt: now(), quoteRefs: options.quoteRefs ?? [],
+      ...(options.answerTo ? { answerTo: options.answerTo } : {}), ...(runtimeOverride ? { runtimeOverride } : {}) };
     if (useDraft) draftOrigins.set(input.inputId, draft.quote);
     else if (options.answerTo) optionOrigins.add(input.inputId);
     changed++; publish({ pending: [...view.pending, input], ...(useDraft ? { draft: emptyInputDraft() } : {}) });
@@ -405,6 +399,7 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
         && !item.attachments.length
         && !item.taskRefs?.length
         && !item.resourceFeedback?.length
+        && !item.runtimeOverride
         && !item.quoteRefs.length
         && answered.some(entry => entry.answerTo === item.answerTo && entry.text.trim() === item.text.trim()),
       );

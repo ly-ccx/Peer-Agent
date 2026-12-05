@@ -14,7 +14,7 @@ use peer_runtime::{
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::TcpListener,
     sync::{Arc, Mutex},
     time::Duration,
@@ -82,6 +82,29 @@ pub(crate) fn sse_text(text: &str) -> String {
     format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
 }
 
+fn read_http_request(mut reader: impl Read) -> io::Result<Value> {
+    let mut header = Vec::new();
+    let mut byte = [0];
+    while !header.ends_with(b"\r\n\r\n") {
+        reader.read_exact(&mut byte)?;
+        header.push(byte[0]);
+        assert!(header.len() < 65536);
+    }
+    let header = String::from_utf8(header).unwrap();
+    let len = header
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body)?;
+    Ok(serde_json::from_slice(&body).unwrap_or_else(|_| json!({})))
+}
+
 pub(crate) fn start_http_mock_server(handlers: Vec<HttpScriptHandler>) -> MockModelServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
@@ -94,28 +117,23 @@ pub(crate) fn start_http_mock_server(handlers: Vec<HttpScriptHandler>) -> MockMo
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut header = Vec::new();
-            let mut b = [0u8; 1];
-            while !header.ends_with(b"\r\n\r\n") {
-                socket.read_exact(&mut b).unwrap();
-                header.push(b[0]);
-                assert!(header.len() < 65536);
-            }
-            let header_str = String::from_utf8(header).unwrap();
-            let len: usize = header_str
-                .lines()
-                .find_map(|l| {
-                    let lower = l.to_ascii_lowercase();
-                    lower
-                        .strip_prefix("content-length:")
-                        .and_then(|v| v.trim().parse().ok())
-                })
-                .unwrap_or(0);
-            let mut body = vec![0u8; len];
-            if len > 0 {
-                socket.read_exact(&mut body).unwrap();
-            }
-            let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let req_json = match read_http_request(&mut socket) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    queue.push_front(handler);
+                    continue;
+                }
+                other => other.unwrap(),
+            };
             captured.lock().unwrap().push(req_json.clone());
             let (status, content_type, resp_body) = handler(&req_json);
             let reason = if status == 200 { "OK" } else { "Error" };
@@ -124,8 +142,14 @@ pub(crate) fn start_http_mock_server(handlers: Vec<HttpScriptHandler>) -> MockMo
                 resp_body.len(),
                 resp_body
             );
-            socket.write_all(resp.as_bytes()).unwrap();
-            let _ = socket.flush();
+            match socket.write_all(resp.as_bytes()) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) => {}
+                other => other.unwrap(),
+            }
         }
     });
     MockModelServer {
@@ -279,6 +303,7 @@ pub(crate) fn spawn_autonomy_fixture(
                 brief: "Check whether readme.md exists.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("readme".into()),

@@ -1057,6 +1057,7 @@ impl BrowserEffect {
                         )?;
                         goal = Some(
                             json!({"planId":plan_id,"width":info.model_width,"height":info.model_height,
+                            "artifactHash":format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&png)),
                             "image":STANDARD.encode(png),"sensitivity":"D2","contentFingerprint":peer_protocol::javascript_json_digest(&json!(obs.text)).map_err(|_|BrowserError::Protocol)?}),
                         );
                     }
@@ -1091,9 +1092,27 @@ impl BrowserEffect {
                         document_epoch: obs.document_epoch,
                         plan_id: plan_id.ok_or(BrowserError::Protocol)?.to_owned(),
                         artifact_ref: reference.clone(),
+                        artifact_hash: goal
+                            .as_ref()
+                            .and_then(|value| value["artifactHash"].as_str())
+                            .ok_or(BrowserError::Protocol)?
+                            .to_owned(),
+                        desktop_connection: target
+                            .desktop_connection()
+                            .ok_or(BrowserError::Disconnected)?
+                            .to_owned(),
                     };
+                    let current = Arc::downgrade(&target);
                     image_gate(&policy, &owner, &self.workspace)?
-                        .bind_goal_image(&binding, &artifacts)
+                        .bind_goal_image(
+                            &binding,
+                            &artifacts,
+                            Arc::new(move || {
+                                let target = current.upgrade()?;
+                                let generation = target.guest_generation()?.to_owned();
+                                Some((generation, target.supervisor.document_epoch().ok()?))
+                            }),
+                        )
                         .map_err(|_| BrowserError::OriginDenied)?;
                     record["goalTargetGeneration"] = json!(generation);
                     record["goalArtifactRef"] = json!(reference);

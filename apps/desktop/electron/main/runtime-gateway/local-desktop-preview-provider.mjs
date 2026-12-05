@@ -8,9 +8,9 @@ import { createVisualRequestReceiptStore } from './visual-request-receipts.mjs';
 import { registerDesktopPreviewObservation } from './desktop-preview-service.mjs';
 import { createPermissionGrant, createFailedClientToolResult, nowIso } from './tool-result-factory.mjs';
 
-export function createLocalDesktopPreviewProvider({ workspaceRoot, userDataPath, goalPlanStore, nativeImage, adapter, hostVisualReview } = {}) {
+export function createLocalDesktopPreviewProvider({ workspaceRoot, userDataPath, goalPlanStore, nativeImage, adapter, hostVisualReview, verifyGoalImage } = {}) {
   const previews = adapter ?? createDesktopPreviewAdapter({ workspaceRoot });
-  const artifacts = createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot, goalPlanStore });
+  const artifacts = createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot, goalPlanStore, verifyGoalImage });
   const authority = createUiDeliveryAuthority({ userDataPath, goalPlanStore, artifacts, currentIdentity: (conversationId, host) => {
     // 网页要求由浏览器 provider 自己解析身份；这里只答桌面宿主，避免用桌面实例冒充网页。
     if (host === 'web') return null;
@@ -35,7 +35,13 @@ export function createLocalDesktopPreviewProvider({ workspaceRoot, userDataPath,
     if (!observation || !requirement || ['instanceId', 'buildFingerprint', 'requirementRevision'].some(
       field => requirement[field] !== observation[field])) throw new Error('preview-source-stale');
     if ((visual.scene ?? 'application') !== (observation.scene ?? 'application')) throw new Error('preview-source-scene');
-    return artifacts.read(visual.artifactRef, plan, withoutAdmission(observation));
+    return observation.host === 'web'
+      ? artifacts.readMetadata(visual.artifactRef, plan, withoutAdmission(observation))
+      : artifacts.read(visual.artifactRef, plan, withoutAdmission(observation));
+  }
+  async function verifyVisualSource(visual, source) {
+    const stored = validateVisualSource(visual, source);
+    if (stored.host === 'web') await artifacts.assertCurrentGoalImage(stored.artifactRef, stored);
   }
   function persistPrepareFailure(planId, token, error) {
     const reason = typeof error?.message === 'string' ? error.message : '';
@@ -81,28 +87,42 @@ export function createLocalDesktopPreviewProvider({ workspaceRoot, userDataPath,
     const plan = goalPlanStore.getPlan(planId);
     if (!plan?.conversationId || !verifierRunId) throw new Error('visual-review-plan-missing');
     let token;
-    try {
-      const review = authority.beginReview(planId, verifierRunId, signal);
-      token = review.token;
-      const stored = artifacts.read(review.observation.artifactRef, plan, withoutAdmission(review.observation));
-      const id = artifactIdFromRef(stored.artifactRef);
-      const { bytes } = readPreviewFile(userDataPath, `ui-delivery/artifacts/${id}.png`, 8 * 1024 * 1024);
-      if (createHash('sha256').update(bytes).digest('hex') !== stored.artifactHash) throw new Error('visual-review-image-changed');
-      const visual = { kind: 'desktop_preview', mediaType: 'image/png', artifactRef: stored.artifactRef, scene: stored.scene ?? 'application',
-        dataUrl: `data:image/png;base64,${bytes.toString('base64')}`, width: stored.width, height: stored.height };
-      registerDesktopPreviewObservation(visual, stored.toolCallId,
-        { planId, conversationId: plan.conversationId, workspaceRoot, goalPlanStore });
-      signal?.throwIfAborted();
-      return createDesktopVisualReview({ plan, verifierRunId, workspacePath: workspaceRoot, goalPlanStore, visual, signal, reviewToken: token,
-        finish: (response, scope) => authority.finishReview(planId, token, response, scope),
-        cancel: () => authority.cancelReview(planId, token),
-        recordFailure: (reason) => authority.recordReviewFailure(planId, token, reason) });
-    } catch (error) {
+    const failed = error => {
       persistPrepareFailure(planId, token, error);
       if (token && !(typeof error?.message === 'string' && error.message.startsWith('visual-review-'))) {
         authority.cancelReview(planId, token);
       }
       throw error;
+    };
+    try {
+      const review = authority.beginReview(planId, verifierRunId, signal);
+      token = review.token;
+      const observation = withoutAdmission(review.observation);
+      const prepare = (stored, bytes) => {
+        if (createHash('sha256').update(bytes).digest('hex') !== stored.artifactHash) throw new Error('visual-review-image-changed');
+        const visual = { kind: 'desktop_preview', mediaType: 'image/png', artifactRef: stored.artifactRef, scene: stored.scene ?? 'application',
+          dataUrl: "data:image/png;base64," + bytes.toString("base64"), width: stored.width, height: stored.height };
+        registerDesktopPreviewObservation(visual, stored.toolCallId,
+          { planId, conversationId: plan.conversationId, workspaceRoot, goalPlanStore });
+        signal?.throwIfAborted();
+        return createDesktopVisualReview({ plan, verifierRunId, workspacePath: workspaceRoot, goalPlanStore, visual, signal, reviewToken: token,
+          finish: async (response, scope) => {
+            if (stored.host === 'web') await artifacts.assertCurrentGoalImage(stored.artifactRef, plan, observation);
+            return authority.finishReview(planId, token, response, scope);
+          },
+          cancel: () => authority.cancelReview(planId, token),
+          recordFailure: (reason) => authority.recordReviewFailure(planId, token, reason) });
+      };
+      if (observation.host === 'web') {
+        return artifacts.readVerified(observation.artifactRef, plan, observation)
+          .then(stored => prepare(stored, stored.bytes)).catch(failed);
+      }
+      const stored = artifacts.read(observation.artifactRef, plan, observation);
+      const id = artifactIdFromRef(stored.artifactRef);
+      const { bytes } = readPreviewFile(userDataPath, "ui-delivery/artifacts/" + id + ".png", 8 * 1024 * 1024);
+      return prepare(stored, bytes);
+    } catch (error) {
+      return failed(error);
     }
   }
   const busy = new Set();
@@ -194,5 +214,5 @@ export function createLocalDesktopPreviewProvider({ workspaceRoot, userDataPath,
     } finally { busy.delete(conversationId); }
   }
   return { providerId: 'local.desktop.preview', capabilityIds: [capabilityId], executeCapability, authority,
-    artifacts, requestReceipts, validateVisualSource, prepareVisualReview, hostVisualReview, dispose: previews.closeAll };
+    artifacts, requestReceipts, validateVisualSource, verifyVisualSource, prepareVisualReview, hostVisualReview, dispose: previews.closeAll };
 }

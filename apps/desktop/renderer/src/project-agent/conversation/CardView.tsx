@@ -1,3 +1,4 @@
+import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
@@ -235,6 +236,7 @@ function CardItem({
       : ordered.some(action => action.id === 'allow') ? singleApprovalScope(zh, highRisk) : undefined;
     return <section className="bot-card approval-card" data-tone={review.tone} data-card-id={card.cardId}
       data-turn-id={directApproval ? card.refs?.turnId : undefined} aria-busy={busy}>
+      <FrozenExecutorBadge identity={card.runtimeIdentity} />
       <DirectApprovalReview review={display} i18n={i18n}>
         {workerApproval && !card.approvalReview && <>
           <p>{i18n.t('projectAgent.direct.missingReview')}</p>
@@ -270,6 +272,7 @@ function CardItem({
     <section ref={dismissal.ref} aria-busy={busy} inert={question && resolved ? true : undefined} aria-hidden={question && resolved ? true : undefined}
       aria-label={planApproval ? [planLabel, planTitle].filter(Boolean).join(' · ') : undefined}
       className={`bot-card${card.kind === 'agent_stopped' ? ' bot-stopped-reply' : ''}${card.kind === 'agent_unavailable' ? ' bot-unavailable-reply' : ''}${question ? ' bot-question' : ''}${planApproval ? ' bot-plan-approval' : ''}${resolved ? ' is-resolved' : ''}${projectCreation ? ' bot-direct-approval bot-project-creation-approval' : ''}`} data-card-id={card.cardId} data-turn-id={directApproval ? card.refs?.turnId : undefined}>
+      {(planApproval || card.kind === 'approval') && <FrozenExecutorBadge identity={card.runtimeIdentity} />}
       {planApproval ? (
         openWork && !previewPlan ? <button type="button" className="bot-plan-approval-heading bot-plan-approval-link" onClick={openWork}
           title={i18n.t('projectAgent.chat.work.open')}>{planHeading}</button>

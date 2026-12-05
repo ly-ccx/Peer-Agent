@@ -58,6 +58,17 @@ test('every workspace member has exactly one all-targets and one doctest shard',
 const vaultExample = ({ command, args }) => command === 'cargo' && args[0] === 'build' && args.includes('vault-fixture');
 const coordinationExample = ({ command, args }) => command === 'cargo' && args[0] === 'build' && args.includes('coordination-conformance');
 
+test('the RPC shard runs the ADR 151 broadcast benchmark once in isolation', () => {
+  const benchmark = 'bot_bus::tests::adr151_p01_p02';
+  const steps = cargoTests(planByPhase['rust-integration-rpc']);
+  assert.deepEqual(steps.filter(step => step.args.includes(benchmark)).map(step => step.args), [
+    ['test', '--locked', '-p', 'peer-project-agent', '--lib', '--features', 'peer-project-agent/test-fixtures',
+      benchmark, '--', '--exact', '--nocapture', '--test-threads=1'],
+    ['test', '--locked', '-p', 'peer-core-rpc', '-p', 'peer-project-agent', '--all-targets',
+      '--features', 'peer-project-agent/test-fixtures', '--', '--skip', benchmark],
+  ]);
+});
+
 test('phase union matches the default contract and PTY command inventory', () => {
   const nonTestCommands = steps => steps
     .filter(step => !cargoTests([step]).length && !vaultExample(step) && !coordinationExample(step))

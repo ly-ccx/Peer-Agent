@@ -255,6 +255,9 @@ impl CdpTransport for HostBridgeCdpTransport {
     fn guest_generation(&self) -> Option<&str> {
         Some(&self.endpoint.lease.generation)
     }
+    fn desktop_connection(&self) -> Option<&str> {
+        Some(&self.endpoint.lease.connection)
+    }
     async fn begin_observation(&self, cancel: &CancellationToken) -> Result<Option<String>> {
         let receipt = self
             .endpoint

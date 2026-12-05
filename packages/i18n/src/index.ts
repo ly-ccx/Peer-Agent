@@ -1,3 +1,4 @@
+import { botBusZh, botBusEn, type BotBusTranslationKey } from './bot-bus.ts';
 import { skillMarketZh, skillMarketEn, type SkillMarketTranslationKey } from './skill-market.ts';
 import { mcpZh, mcpEn, type McpTranslationKey } from './mcp.ts';
 import { persistentWorkspaceZh, persistentWorkspaceEn, type PersistentWorkspaceKey } from './persistent-workspace.ts';
@@ -16,6 +17,51 @@ export const DEFAULT_LOCALE: LocaleCode = 'zh-CN';
 export const AVAILABLE_LOCALES = ['zh-CN', 'en-US'] as const satisfies readonly LocaleCode[];
 
 export type TranslationKey =
+  | 'shortcuts.title'
+  | 'shortcuts.description'
+  | 'shortcuts.filter'
+  | 'shortcuts.resetAll'
+  | 'shortcuts.reset'
+  | 'shortcuts.windowGroup'
+  | 'shortcuts.inputGroup'
+  | 'shortcuts.navigationGroup'
+  | 'shortcuts.globalSearch'
+  | 'shortcuts.globalSearch.description'
+  | 'shortcuts.toggleSidebar'
+  | 'shortcuts.toggleSidebar.description'
+  | 'shortcuts.newConversation'
+  | 'shortcuts.newConversation.description'
+  | 'shortcuts.newBot'
+  | 'shortcuts.newBot.description'
+  | 'shortcuts.toggleDrawer'
+  | 'shortcuts.toggleDrawer.description'
+  | 'shortcuts.filterBots'
+  | 'shortcuts.filterBots.description'
+  | 'shortcuts.send'
+  | 'shortcuts.newline'
+  | 'shortcuts.composerHint'
+  | 'shortcuts.stop'
+  | 'shortcuts.switchBots'
+  | 'shortcuts.history'
+  | 'shortcuts.openSettings'
+  | 'shortcuts.closeLayer'
+  | 'shortcuts.back'
+  | 'shortcuts.forward'
+  | 'shortcuts.expandSidebar'
+  | 'shortcuts.collapseSidebar'
+  | 'shortcuts.record'
+  | 'shortcuts.recording'
+  | 'shortcuts.recordingHelp'
+  | 'shortcuts.conflict'
+  | 'shortcuts.available'
+  | 'shortcuts.loading'
+  | 'shortcuts.conflictDetail'
+  | 'shortcuts.reserved'
+  | 'shortcuts.invalid'
+  | 'shortcuts.saveFailed'
+  | 'shortcuts.retry'
+  | 'shortcuts.noMatches'
+  | BotBusTranslationKey
   | PersistentWorkspaceKey
   | 'workspace.scheduleDetails'
   | GlobalBotTranslationKey
@@ -42,8 +88,6 @@ export type TranslationKey =
   | 'searchChats.workspace.unassigned'
   | 'searchChats.empty'
   | 'searchChats.untitled'
-  | 'searchChats.newTask'
-  | 'searchChats.shortcut'
   | 'app.search'
   | 'app.plugins'
   | 'app.agents'
@@ -224,6 +268,74 @@ export type TranslationKey =
   | 'projectAgent.list.creating'
   | 'projectAgent.list.createFailed'
   | 'projectAgent.list.nameExhausted'
+  | 'projectAgent.usageQuota.title'
+  | 'projectAgent.usageQuota.period'
+  | 'projectAgent.usageQuota.days30'
+  | 'projectAgent.usageQuota.days7'
+  | 'projectAgent.usageQuota.today'
+  | 'projectAgent.usageQuota.overview'
+  | 'projectAgent.usageQuota.engines'
+  | 'projectAgent.usageQuota.peer'
+  | 'projectAgent.usageQuota.vendor'
+  | 'projectAgent.usageQuota.peerTitle'
+  | 'projectAgent.usageQuota.cliTitle'
+  | 'projectAgent.usageQuota.vendorTitle'
+  | 'projectAgent.usageQuota.logsOff'
+  | 'projectAgent.usageQuota.disabled'
+  | 'projectAgent.usageQuota.logsTitle'
+  | 'projectAgent.usageQuota.logsBeforePath'
+  | 'projectAgent.usageQuota.logsAfterPath'
+  | 'projectAgent.usageQuota.enableLogs'
+  | 'projectAgent.usageQuota.saveFailed'
+  | 'projectAgent.usageQuota.total'
+  | 'projectAgent.usageQuota.totalsNote'
+  | 'projectAgent.usageQuota.sessions'
+  | 'projectAgent.usageQuota.settings'
+  | 'projectAgent.usageQuota.refresh'
+  | 'projectAgent.usageQuota.refreshing'
+  | 'projectAgent.usageQuota.fresh'
+  | 'projectAgent.usageQuota.updatedAt'
+  | 'projectAgent.usageQuota.stale'
+  | 'projectAgent.usageQuota.close'
+  | 'projectAgent.usageQuota.unavailable'
+  | 'projectAgent.usageQuota.accountsPartial'
+  | 'projectAgent.usageQuota.quotaEmpty'
+  | 'projectAgent.usageQuota.interruptions'
+  | 'projectAgent.usageQuota.budget'
+  | 'projectAgent.usageQuota.balance'
+  | 'projectAgent.usageQuota.spend'
+  | 'projectAgent.usageQuota.lifetimeSpend'
+  | 'projectAgent.usageQuota.currencyUnknown'
+  | 'projectAgent.usageQuota.window'
+  | 'projectAgent.usageQuota.weekly'
+  | 'projectAgent.usageQuota.fiveHours'
+  | 'projectAgent.usageQuota.session'
+  | 'projectAgent.usageQuota.steady'
+  | 'projectAgent.usageQuota.available'
+  | 'projectAgent.usageQuota.fast'
+  | 'projectAgent.usageQuota.low'
+  | 'projectAgent.usageQuota.budgetUsed'
+  | 'projectAgent.usageQuota.budgetAvailable'
+  | 'projectAgent.usageQuota.partial'
+  | 'projectAgent.usageQuota.cost'
+  | 'projectAgent.usageQuota.currency'
+  | 'projectAgent.usageQuota.catalog'
+  | 'projectAgent.usageQuota.subscriptionNote'
+  | 'projectAgent.usageQuota.subscriptionTotal'
+  | 'projectAgent.usageQuota.subscriptionEquivalent'
+  | 'projectAgent.usageQuota.apiActual'
+  | 'projectAgent.usageQuota.metric'
+  | 'projectAgent.usageQuota.activity'
+  | 'projectAgent.usageQuota.noActivity'
+  | 'projectAgent.usageQuota.noDailyCost'
+  | 'projectAgent.usageQuota.unpriced'
+  | 'projectAgent.usageQuota.unknownPrice'
+  | 'projectAgent.usageQuota.dayTotal'
+  | 'projectAgent.usageQuota.ledgerSource'
+  | 'projectAgent.usageQuota.logsSource'
+  | 'projectAgent.usageQuota.noLogsSource'
+  | 'projectAgent.usageQuota.localOnly'
+  | 'projectAgent.usageQuota.currencySeparate'
   | 'projectAgent.list.columnResize'
   | 'projectAgent.list.backToBots'
   | 'projectAgent.list.close'
@@ -690,6 +802,12 @@ export type TranslationKey =
   | 'projectAgent.chat.discardUnconfirmedHint'
   | 'projectAgent.chat.restoreDraftOccupied'
   | 'projectAgent.chat.restoredUnconfirmedNotice'
+  | 'projectAgent.composer.runtimeOverride.label'
+  | 'projectAgent.composer.runtimeOverride.active'
+  | 'projectAgent.composer.runtimeOverride.clear'
+  | 'projectAgent.composer.runtimeOverride.checking'
+  | 'projectAgent.composer.runtimeOverride.unavailable'
+  | 'projectAgent.composer.runtimeOverride.refresh'
   | 'projectAgent.chat.restoredClosedQuestionNotice'
   | 'projectAgent.chat.inputRejected'
   | 'projectAgent.chat.inputRejectedQuestionClosed'
@@ -1802,6 +1920,50 @@ type TranslationValues = Record<string, string | number>;
 
 const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
   'zh-CN': {
+    'shortcuts.title': '快捷键',
+    'shortcuts.description': "管理窗口内的快捷键与发送方式。",
+    'shortcuts.filter': "筛选操作或按键",
+    'shortcuts.resetAll': "全部恢复默认",
+    'shortcuts.reset': "恢复默认",
+    'shortcuts.windowGroup': "常用与窗口",
+    'shortcuts.inputGroup': "对话与输入",
+    'shortcuts.navigationGroup': "导航与快速切换",
+    'shortcuts.globalSearch': "全局搜索",
+    'shortcuts.globalSearch.description': "搜索机器人、对话、任务和记忆。",
+    'shortcuts.toggleSidebar': "收起或展开侧栏",
+    'shortcuts.toggleSidebar.description': "显示或隐藏机器人侧栏。",
+    'shortcuts.newConversation': "新建对话",
+    'shortcuts.newConversation.description': "在 Peer 新开对话，或聚焦项目机器人的输入框。",
+    'shortcuts.newBot': "新建机器人",
+    'shortcuts.newBot.description': "打开新建机器人面板。",
+    'shortcuts.toggleDrawer': "机器人档案与任务抽屉",
+    'shortcuts.toggleDrawer.description': "打开或关闭当前机器人的档案与任务抽屉。",
+    'shortcuts.filterBots': "筛选侧栏机器人",
+    'shortcuts.filterBots.description': "聚焦侧栏筛选。",
+    'shortcuts.send': "发送消息",
+    'shortcuts.newline': "当前换行快捷键：{key}",
+    'shortcuts.composerHint': "{send} 发送，{newline} 换行",
+    'shortcuts.stop': "停止当前回复",
+    'shortcuts.switchBots': "切换列表前 9 个机器人",
+    'shortcuts.history': "后退或前进",
+    'shortcuts.openSettings': "打开设置",
+    'shortcuts.closeLayer': "关闭当前抽屉或浮层",
+    'shortcuts.back': "后退",
+    'shortcuts.forward': "前进",
+    'shortcuts.expandSidebar': "展开侧栏",
+    'shortcuts.collapseSidebar': "收起侧栏",
+    'shortcuts.record': "录制{action}的快捷键",
+    'shortcuts.recording': "按下快捷键…",
+    'shortcuts.recordingHelp': "按下新的快捷键组合，Esc 取消。",
+    'shortcuts.conflict': "冲突",
+    'shortcuts.available': "可用",
+    'shortcuts.loading': "读取中…",
+    'shortcuts.conflictDetail': "此组合与其他操作冲突。请选择另一组按键。",
+    'shortcuts.reserved': "此组合已由系统或固定操作使用。",
+    'shortcuts.invalid': "请按下有效的修饰键和按键组合。",
+    'shortcuts.saveFailed': "快捷键未保存，请重试。",
+    'shortcuts.retry': "快捷键读取失败，重试",
+    'shortcuts.noMatches': "没有匹配的快捷键。",
     "projectAgent.chat.taskFallback": "这个任务",
     "projectAgent.chat.inputTooLong": "消息太长。请缩短后再发送（最多 100000 个 UTF-16 单元，部分字符占两个单元）。",
     "projectAgent.background.title": "后台运行",
@@ -1832,6 +1994,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'workspace.approval.allow_always': '始终允许',
     'workspace.approval.openRule': '查看授权',
     ...globalBotZh,
+    ...botBusZh,
     ...skillMarketZh,
     ...mcpZh,
     ...formsZh,
@@ -1852,8 +2015,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'searchChats.workspace.unassigned': '未关联工作区',
     'searchChats.empty': '未找到相关任务',
     'searchChats.untitled': '未命名任务',
-    'searchChats.newTask': '新建任务',
-    'searchChats.shortcut': '⌘K',
     'app.search': '搜索',
     'app.plugins': '插件',
     'app.agents': '助手',
@@ -2276,6 +2437,74 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.creating': '正在建立',
     'projectAgent.list.createFailed': '没有建成',
     'projectAgent.list.nameExhausted': '这个名字已经用得太多了',
+    'projectAgent.usageQuota.title': '额度与用量',
+    'projectAgent.usageQuota.period': '统计周期',
+    'projectAgent.usageQuota.days30': '近 30 天',
+    'projectAgent.usageQuota.days7': '近 7 天',
+    'projectAgent.usageQuota.today': '今天',
+    'projectAgent.usageQuota.overview': '总览',
+    'projectAgent.usageQuota.engines': '运行引擎与服务商',
+    'projectAgent.usageQuota.peer': 'Peer 内置引擎',
+    'projectAgent.usageQuota.vendor': 'API 余额服务商',
+    'projectAgent.usageQuota.peerTitle': 'Peer 内置引擎 · L1 账本',
+    'projectAgent.usageQuota.cliTitle': '{name} · 订阅配额与本机日志',
+    'projectAgent.usageQuota.vendorTitle': 'API 余额服务商 · L4 账户',
+    'projectAgent.usageQuota.logsOff': '未开启本机日志',
+    'projectAgent.usageQuota.disabled': '未开启',
+    'projectAgent.usageQuota.logsTitle': '尚未开启 {name} 本机日志读取',
+    'projectAgent.usageQuota.logsBeforePath': '开启后仅在本机增量只读扫描',
+    'projectAgent.usageQuota.logsAfterPath': '，对话与凭据均不上传。',
+    'projectAgent.usageQuota.enableLogs': '开启本机统计',
+    'projectAgent.usageQuota.saveFailed': '无法保存本机日志设置',
+    'projectAgent.usageQuota.total': '合计 · {period}',
+    'projectAgent.usageQuota.totalsNote': '{tokens} Tokens · {sessions} 个会话',
+    'projectAgent.usageQuota.sessions': '{count} 个会话',
+    'projectAgent.usageQuota.settings': '预算与统计设置',
+    'projectAgent.usageQuota.refresh': '刷新',
+    'projectAgent.usageQuota.refreshing': '正在读取…',
+    'projectAgent.usageQuota.fresh': '更新于刚刚',
+    'projectAgent.usageQuota.updatedAt': '更新于 {time}',
+    'projectAgent.usageQuota.stale': '上次快照 · 已过期',
+    'projectAgent.usageQuota.close': '关闭',
+    'projectAgent.usageQuota.unavailable': '用量暂不可读，请刷新重试。',
+    'projectAgent.usageQuota.accountsPartial': '部分渠道暂不可用',
+    'projectAgent.usageQuota.quotaEmpty': '暂无官方订阅配额或渠道预算 · 可在「服务商 / 使用统计」配置或刷新',
+    'projectAgent.usageQuota.interruptions': '{count} 次额度中断待复核',
+    'projectAgent.usageQuota.budget': '月预算',
+    'projectAgent.usageQuota.balance': '官方余额',
+    'projectAgent.usageQuota.spend': '官方消费',
+    'projectAgent.usageQuota.lifetimeSpend': '累计',
+    'projectAgent.usageQuota.currencyUnknown': '币种未知',
+    'projectAgent.usageQuota.window': '订阅窗口',
+    'projectAgent.usageQuota.weekly': 'Weekly',
+    'projectAgent.usageQuota.fiveHours': '5h 窗口',
+    'projectAgent.usageQuota.session': 'Session',
+    'projectAgent.usageQuota.steady': '节奏平稳',
+    'projectAgent.usageQuota.available': '额度充足',
+    'projectAgent.usageQuota.fast': '消耗较快',
+    'projectAgent.usageQuota.low': '余额吃紧',
+    'projectAgent.usageQuota.budgetUsed': '已用 {percent}%',
+    'projectAgent.usageQuota.budgetAvailable': '预算充裕',
+    'projectAgent.usageQuota.partial': '部分覆盖',
+    'projectAgent.usageQuota.cost': '费用',
+    'projectAgent.usageQuota.currency': '图表币种',
+    'projectAgent.usageQuota.catalog': '定价目录 {version} · models.dev + genai-prices',
+    'projectAgent.usageQuota.subscriptionNote': '按统一模型目录 API 标价折算（订阅制参考）',
+    'projectAgent.usageQuota.subscriptionTotal': '含订阅折算 ≈ {amount}',
+    'projectAgent.usageQuota.subscriptionEquivalent': '订阅折算',
+    'projectAgent.usageQuota.apiActual': 'API 实耗',
+    'projectAgent.usageQuota.metric': '活动指标',
+    'projectAgent.usageQuota.activity': '每日活动',
+    'projectAgent.usageQuota.noActivity': '此周期暂无活动',
+    'projectAgent.usageQuota.noDailyCost': '此周期暂无已定价活动',
+    'projectAgent.usageQuota.unpriced': '不含 {count} 条未定价记录',
+    'projectAgent.usageQuota.unknownPrice': '未定价',
+    'projectAgent.usageQuota.dayTotal': '当日合计',
+    'projectAgent.usageQuota.ledgerSource': '来源 · Peer 内置账本（L1）',
+    'projectAgent.usageQuota.logsSource': '本机 {names} 只读日志（L2 · {damaged} 损坏行）',
+    'projectAgent.usageQuota.noLogsSource': '本机 CLI 日志未开启',
+    'projectAgent.usageQuota.localOnly': '用量统计仅本机留存',
+    'projectAgent.usageQuota.currencySeparate': '分币种独立记账',
     'projectAgent.list.columnResize': '调整列表宽度',
     'projectAgent.list.backToBots': '返回机器人',
     'projectAgent.list.close': '关闭',
@@ -2742,6 +2971,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.discardUnconfirmedHint': '仅移除本地提示，若后台已收到仍会正常处理。',
     'projectAgent.chat.restoreDraftOccupied': '输入框已有草稿，请先清空或发送后再放回。',
     'projectAgent.chat.restoredUnconfirmedNotice': '已放回输入框；若原消息已送达后台，不会被撤回。',
+    'projectAgent.composer.runtimeOverride.label': '本轮执行引擎',
+    'projectAgent.composer.runtimeOverride.active': '本轮：{engine}',
+    'projectAgent.composer.runtimeOverride.clear': '清除本轮引擎，使用默认值',
+    'projectAgent.composer.runtimeOverride.checking': '正在读取引擎准入状态…',
+    'projectAgent.composer.runtimeOverride.unavailable': '尚未确认此引擎可以运行。',
+    'projectAgent.composer.runtimeOverride.refresh': '重新检测引擎',
     'projectAgent.chat.restoredClosedQuestionNotice': '原问题已关闭，内容已放回输入框，可直接作为新消息发送。',
     'projectAgent.chat.inputRejected': '消息未被接收，请修改后重发。',
     'projectAgent.chat.inputRejectedQuestionClosed': '原问题已关闭，未发送。',
@@ -3592,6 +3827,50 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'header.capabilities.status.unavailable': '不可用',
   },
   'en-US': {
+    'shortcuts.title': 'Keyboard shortcuts',
+    'shortcuts.description': "Manage window shortcuts and message sending.",
+    'shortcuts.filter': "Filter by action or key",
+    'shortcuts.resetAll': "Reset all",
+    'shortcuts.reset': "Reset",
+    'shortcuts.windowGroup': "General and window",
+    'shortcuts.inputGroup': "Conversation and input",
+    'shortcuts.navigationGroup': "Navigation and switching",
+    'shortcuts.globalSearch': "Global search",
+    'shortcuts.globalSearch.description': "Find bots, conversations, tasks, and memories.",
+    'shortcuts.toggleSidebar': "Toggle sidebar",
+    'shortcuts.toggleSidebar.description': "Show or hide the bot sidebar.",
+    'shortcuts.newConversation': "New conversation",
+    'shortcuts.newConversation.description': "Start a new conversation in Peer or focus the project bot composer.",
+    'shortcuts.newBot': "New bot",
+    'shortcuts.newBot.description': "Open the new bot panel.",
+    'shortcuts.toggleDrawer': "Bot profile and tasks",
+    'shortcuts.toggleDrawer.description': "Open or close the current bot’s profile and tasks.",
+    'shortcuts.filterBots': "Filter sidebar bots",
+    'shortcuts.filterBots.description': "Focus the sidebar filter.",
+    'shortcuts.send': "Send message",
+    'shortcuts.newline': "New line shortcut: {key}",
+    'shortcuts.composerHint': "{send} to send, {newline} for a new line",
+    'shortcuts.stop': "Stop current reply",
+    'shortcuts.switchBots': "Switch to one of the first 9 bots",
+    'shortcuts.history': "Back or forward",
+    'shortcuts.openSettings': "Open settings",
+    'shortcuts.closeLayer': "Close the current drawer or popover",
+    'shortcuts.back': "Back",
+    'shortcuts.forward': "Forward",
+    'shortcuts.expandSidebar': "Expand sidebar",
+    'shortcuts.collapseSidebar': "Collapse sidebar",
+    'shortcuts.record': "Record shortcut for {action}",
+    'shortcuts.recording': "Press shortcut…",
+    'shortcuts.recordingHelp': "Press a shortcut combination or press Esc to cancel.",
+    'shortcuts.conflict': "Conflict",
+    'shortcuts.available': "Available",
+    'shortcuts.loading': "Loading…",
+    'shortcuts.conflictDetail': "This combination conflicts with another action. Choose different keys.",
+    'shortcuts.reserved': "This combination is used by the system or a fixed action.",
+    'shortcuts.invalid': "Press a supported modifier and key combination.",
+    'shortcuts.saveFailed': "The shortcut could not be saved. Try again.",
+    'shortcuts.retry': "Could not load shortcuts. Retry",
+    'shortcuts.noMatches': "No matching shortcuts.",
     "projectAgent.chat.taskFallback": "that task",
     "projectAgent.chat.inputTooLong": "Messages support up to 100000 UTF-16 units. Shorten the draft before sending.",
     "projectAgent.background.title": "Background runs",
@@ -3622,6 +3901,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'workspace.approval.allow_always': 'Always allow',
     'workspace.approval.openRule': 'View permission',
     ...globalBotEn,
+    ...botBusEn,
     ...skillMarketEn,
     ...mcpEn,
     ...formsEn,
@@ -3642,8 +3922,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'searchChats.workspace.unassigned': 'Unassigned workspace',
     'searchChats.empty': 'No tasks found',
     'searchChats.untitled': 'Untitled',
-    'searchChats.newTask': 'New task',
-    'searchChats.shortcut': '⌘K',
     'app.search': 'Search',
     'app.plugins': 'Plugins',
     'app.agents': 'Agents',
@@ -4066,6 +4344,74 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.creating': 'Creating',
     'projectAgent.list.createFailed': 'Could not create it',
     'projectAgent.list.nameExhausted': 'Too many folders already use this name',
+    'projectAgent.usageQuota.title': 'Usage & Quotas',
+    'projectAgent.usageQuota.period': 'Usage period',
+    'projectAgent.usageQuota.days30': 'Last 30 days',
+    'projectAgent.usageQuota.days7': 'Last 7 days',
+    'projectAgent.usageQuota.today': 'Today',
+    'projectAgent.usageQuota.overview': 'Overview',
+    'projectAgent.usageQuota.engines': 'Engines & Providers',
+    'projectAgent.usageQuota.peer': 'Peer engine',
+    'projectAgent.usageQuota.vendor': 'API balance providers',
+    'projectAgent.usageQuota.peerTitle': 'Peer engine · L1 ledger',
+    'projectAgent.usageQuota.cliTitle': '{name} · Quotas & local logs',
+    'projectAgent.usageQuota.vendorTitle': 'API balance providers · L4 accounts',
+    'projectAgent.usageQuota.logsOff': 'Local logs off',
+    'projectAgent.usageQuota.disabled': 'Off',
+    'projectAgent.usageQuota.logsTitle': '{name} local logs are off',
+    'projectAgent.usageQuota.logsBeforePath': 'Enable incremental read-only scanning of',
+    'projectAgent.usageQuota.logsAfterPath': ' on this device. Conversations and credentials stay local.',
+    'projectAgent.usageQuota.enableLogs': 'Enable local stats',
+    'projectAgent.usageQuota.saveFailed': 'Could not save local log settings',
+    'projectAgent.usageQuota.total': 'Total · {period}',
+    'projectAgent.usageQuota.totalsNote': '{tokens} tokens · {sessions} sessions',
+    'projectAgent.usageQuota.sessions': '{count} sessions',
+    'projectAgent.usageQuota.settings': 'Budget & usage settings',
+    'projectAgent.usageQuota.refresh': 'Refresh',
+    'projectAgent.usageQuota.refreshing': 'Reading…',
+    'projectAgent.usageQuota.fresh': 'Updated just now',
+    'projectAgent.usageQuota.updatedAt': 'Updated at {time}',
+    'projectAgent.usageQuota.stale': 'Last snapshot · stale',
+    'projectAgent.usageQuota.close': 'Close',
+    'projectAgent.usageQuota.unavailable': 'Usage is unavailable. Refresh to try again.',
+    'projectAgent.usageQuota.accountsPartial': 'Some channels are unavailable',
+    'projectAgent.usageQuota.quotaEmpty': 'No official quotas or channel budgets yet · Configure in Providers / Usage or refresh',
+    'projectAgent.usageQuota.interruptions': '{count} quota interruptions to reconcile',
+    'projectAgent.usageQuota.budget': 'Monthly budget',
+    'projectAgent.usageQuota.balance': 'Official balance',
+    'projectAgent.usageQuota.spend': 'Official spend',
+    'projectAgent.usageQuota.lifetimeSpend': 'Lifetime',
+    'projectAgent.usageQuota.currencyUnknown': 'Unknown currency',
+    'projectAgent.usageQuota.window': 'Subscription window',
+    'projectAgent.usageQuota.weekly': 'Weekly',
+    'projectAgent.usageQuota.fiveHours': '5h window',
+    'projectAgent.usageQuota.session': 'Session',
+    'projectAgent.usageQuota.steady': 'Steady pace',
+    'projectAgent.usageQuota.available': 'Plenty left',
+    'projectAgent.usageQuota.fast': 'Burning fast',
+    'projectAgent.usageQuota.low': 'Running low',
+    'projectAgent.usageQuota.budgetUsed': '{percent}% used',
+    'projectAgent.usageQuota.budgetAvailable': 'Budget on track',
+    'projectAgent.usageQuota.partial': 'Partial coverage',
+    'projectAgent.usageQuota.cost': 'Cost',
+    'projectAgent.usageQuota.currency': 'Chart currency',
+    'projectAgent.usageQuota.catalog': 'Pricing catalog {version} · models.dev + genai-prices',
+    'projectAgent.usageQuota.subscriptionNote': 'Estimated at catalog API rates for subscription reference',
+    'projectAgent.usageQuota.subscriptionTotal': 'Subscription equivalent ≈ {amount}',
+    'projectAgent.usageQuota.subscriptionEquivalent': 'Subscription equivalent',
+    'projectAgent.usageQuota.apiActual': 'API spend',
+    'projectAgent.usageQuota.metric': 'Activity metric',
+    'projectAgent.usageQuota.activity': 'Daily activity',
+    'projectAgent.usageQuota.noActivity': 'No activity in this period',
+    'projectAgent.usageQuota.noDailyCost': 'No priced activity in this period',
+    'projectAgent.usageQuota.unpriced': 'Excludes {count} unpriced observations',
+    'projectAgent.usageQuota.unknownPrice': 'Unpriced',
+    'projectAgent.usageQuota.dayTotal': 'Daily total',
+    'projectAgent.usageQuota.ledgerSource': 'Source · Peer ledger (L1)',
+    'projectAgent.usageQuota.logsSource': 'Local {names} read-only logs (L2 · {damaged} damaged lines)',
+    'projectAgent.usageQuota.noLogsSource': 'Local CLI logs off',
+    'projectAgent.usageQuota.localOnly': 'Usage stays on this device',
+    'projectAgent.usageQuota.currencySeparate': 'Currencies tracked separately',
     'projectAgent.list.columnResize': 'Resize the bot list',
     'projectAgent.list.backToBots': 'Back to bots',
     'projectAgent.list.close': 'Close',
@@ -4532,6 +4878,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.discardUnconfirmedHint': 'Removes only the local notice. If already received, processing will continue.',
     'projectAgent.chat.restoreDraftOccupied': 'Input already has a draft. Clear or send it before moving this back.',
     'projectAgent.chat.restoredUnconfirmedNotice': 'Moved back to input. If the original message already arrived, it will not be recalled.',
+    'projectAgent.composer.runtimeOverride.label': 'Engine for this turn',
+    'projectAgent.composer.runtimeOverride.active': 'This turn: {engine}',
+    'projectAgent.composer.runtimeOverride.clear': 'Clear the engine override and use the default',
+    'projectAgent.composer.runtimeOverride.checking': 'Checking engine admission…',
+    'projectAgent.composer.runtimeOverride.unavailable': 'Core has not confirmed this engine can run.',
+    'projectAgent.composer.runtimeOverride.refresh': 'Probe engines again',
     'projectAgent.chat.restoredClosedQuestionNotice': 'The original question is closed. Your content was moved back to input so you can send it as a new message.',
     'projectAgent.chat.inputRejected': 'Message was rejected. Edit and send again.',
     'projectAgent.chat.inputRejectedQuestionClosed': 'The original question is closed; message was not sent.',

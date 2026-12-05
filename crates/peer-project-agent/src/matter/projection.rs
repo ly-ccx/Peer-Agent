@@ -507,12 +507,10 @@ impl MatterService {
                 .map(|a| a.seq)
                 .unwrap_or(0);
             let mut runs = read.runs(id, 0, 8, false)?;
-            let mut references: Vec<_> = runs.iter().flat_map(|run| run["evidenceRefs"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str).map(str::to_owned).take(100).collect();
-            references.sort();
-            references.dedup();
-            let indexed = peer_store::EvidenceIndexStore::new(&self.home).find(&references, None).unwrap_or_default();
+            let provenance = peer_store::ToolProvenance::new(&self.home);
             for run in &mut runs {
+                let indexed = run["planId"].as_str()
+                    .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();
                 run["evidenceCatalog"] = json!(indexed.iter()
                     .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
                             || row["planId"].is_null() && run["workerConversationId"].is_string()

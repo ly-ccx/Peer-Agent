@@ -1154,7 +1154,37 @@ pub fn project_workspace_cards(
     build_handoff_cards(language, &handoffs, &mut built);
     build_objective_proposal_cards(language, data_home, workspace_id, &mut built);
 
-    Ok(finish_projected_cards(built, &resolutions))
+    let approvals_by_id: HashMap<_, _> = approval_refs
+        .iter()
+        .filter_map(|approval| Some((approval["approvalId"].as_str()?, *approval)))
+        .collect();
+    let plans_by_id: HashMap<_, _> = plans
+        .iter()
+        .map(|(summary, plan)| (summary.plan_id.as_str(), plan.as_ref()))
+        .collect();
+    let mut cards = finish_projected_cards(built, &resolutions);
+    for card in &mut cards {
+        if !matches!(card["kind"].as_str(), Some("approval" | "plan_approval")) {
+            continue;
+        }
+        if let Some(approval) = card["refs"]["approvalId"]
+            .as_str()
+            .and_then(|id| approvals_by_id.get(id))
+            && let Some(plan) = approval["sessionId"]
+                .as_str()
+                .and_then(|id| plan_by_session.get(id).copied())
+                .or_else(|| {
+                    approval["planId"]
+                        .as_str()
+                        .and_then(|id| plans_by_id.get(id).copied())
+                })
+            && let Some(identity) =
+                crate::session_projection::approval_runtime_identity(plan, approval)
+        {
+            card["runtimeIdentity"] = identity.clone();
+        }
+    }
+    Ok(cards)
 }
 
 struct HandoffFact {

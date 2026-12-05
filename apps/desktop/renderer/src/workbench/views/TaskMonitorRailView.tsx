@@ -206,6 +206,8 @@ export function TaskMonitorRailView({
   const workbench = useWorkbenchOptional();
   // 复用 Provider 的单一轮询 reader，避免第二套 poller 重复打主进程。
   const runsReader = useBackgroundRunsContext();
+  const observeRuns = runsReader?.observe;
+  useEffect(() => active ? observeRuns?.() : undefined, [active, observeRuns]);
   const environment = useMemo(
     () => projectTaskMonitorEnvironment({
       workspacePath,

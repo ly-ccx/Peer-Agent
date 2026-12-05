@@ -151,6 +151,7 @@ pub struct ExecutionScheduler {
     runtime_root: PathBuf,
     global_turns: Arc<Semaphore>,
     concurrency: usize,
+    bus: std::sync::OnceLock<Arc<crate::bot_bus::BotBus>>,
 }
 
 impl ExecutionScheduler {
@@ -160,7 +161,24 @@ impl ExecutionScheduler {
             runtime_root: data_home.as_ref().join("project-runtime"),
             global_turns: Arc::new(Semaphore::new(limit)),
             concurrency: limit,
+            bus: Default::default(),
         }
+    }
+
+    pub fn existing_bus(&self) -> Option<&Arc<crate::bot_bus::BotBus>> {
+        self.bus.get()
+    }
+
+    pub fn bus(&self) -> Result<&Arc<crate::bot_bus::BotBus>, ProjectError> {
+        if let Some(bus) = self.bus.get() {
+            return Ok(bus);
+        }
+        let home = self
+            .runtime_root
+            .parent()
+            .ok_or_else(|| ProjectError::code("INVALID_WORKSPACE"))?;
+        let instance = Arc::new(crate::bot_bus::BotBus::open(home)?);
+        Ok(self.bus.get_or_init(|| instance))
     }
 
     pub fn concurrency(&self) -> usize {
@@ -277,6 +295,17 @@ impl ExecutionScheduler {
         }
         let origin = &plan["delegationOrigin"];
         let ws = origin["workspaceId"].as_str().unwrap_or("");
+        if self
+            .bus
+            .get()
+            .is_some_and(|bus| bus.gate(&crate::bot_bus::worker(plan, ws, "")))
+        {
+            return ScheduleDecision {
+                allowed: false,
+                reason: Some("host_lease_waiting".into()),
+                queued_behind: Vec::new(),
+            };
+        }
         let same_project: Vec<&Value> = all_plans
             .iter()
             .filter(|p| p["delegationOrigin"]["workspaceId"].as_str() == Some(ws))
@@ -448,6 +477,13 @@ impl ExecutionScheduler {
         workspace_id: &str,
         plans: &[Value],
     ) -> Result<SelectionOutcome, ProjectError> {
+        if self
+            .runtime_root
+            .parent()
+            .is_some_and(|p| p.join("coordination/bot-bus.sqlite").is_file())
+        {
+            self.bus()?.refresh_leases()?;
+        }
         let queue = self.reconcile(workspace_id, plans)?;
         let meta: HashMap<&str, &QueueEntry> =
             queue.iter().map(|e| (e.session_id.as_str(), e)).collect();
@@ -502,6 +538,12 @@ impl ExecutionScheduler {
             ) {
                 blocked.push(sid);
                 continue;
+            }
+            if dec.reason.as_deref() == Some("host_lease_waiting") {
+                let worker = crate::bot_bus::worker(cand, workspace_id, &sid);
+                self.bus()?
+                    .store
+                    .transaction(|tx| tx.worker_admissible(&worker))?;
             }
             if dec.allowed {
                 let pid = cand["planId"].as_str().unwrap_or("");

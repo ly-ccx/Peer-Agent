@@ -2,7 +2,7 @@
 //
 // 作用：plan 完成迁移时（goal-plan-store onPlanCompleted seam）把验收报告
 // markdown 落盘到 `~/.peer-agent/goal-reports/<planId>.md`。事实全部来自
-// store 的证据索引与 runner.verifierRuns，报告是证据视图而非新证据。
+// 所属 Plan 的宿主执行记录与 runner.verifierRuns，报告是证据视图而非新证据。
 // 写盘失败只记日志，绝不影响已完成的 plan 状态。
 
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -18,12 +18,10 @@ export function createGoalAcceptanceReportWriter({
   const dir = reportsDir ?? path.join(getDataHome(), 'goal-reports');
 
   function listPlanEvidence(planId) {
-    const listAll = goalPlanStore?.listEvidenceIndex;
-    if (typeof listAll !== 'function') return [];
     try {
-      return listAll().filter((record) => record?.planId === planId);
+      return goalPlanStore?.listEvidenceIndexForPlan?.(planId) ?? [];
     } catch (error) {
-      log(`[goal-report] evidence index read failed for ${planId}: ${error?.message || error}`);
+      log(`[goal-report] plan provenance read failed for ${planId}: ${error?.message || error}`);
       return [];
     }
   }

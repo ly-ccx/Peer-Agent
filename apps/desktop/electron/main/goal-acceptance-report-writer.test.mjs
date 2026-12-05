@@ -27,6 +27,7 @@ test('acceptance-report-writer/completed迁移时落盘报告到临时目录', (
     store.recordEvidenceRefs({
       evidenceRef: 'ev-shot-1',
       planId: plan.planId,
+      conversationId: plan.conversationId,
       capabilityId: 'desktop_preview',
       toolName: 'desktop_preview',
       artifactRefs: ['local-desktop-preview-artifact://shot-1.png'],
@@ -47,7 +48,7 @@ test('acceptance-report-writer/completed迁移时落盘报告到临时目录', (
 
 test('acceptance-report-writer/非completed计划拒绝写入', () => {
   const writer = createGoalAcceptanceReportWriter({
-    goalPlanStore: { listEvidenceIndex: () => [] },
+    goalPlanStore: { listEvidenceIndexForPlan: () => [] },
     reportsDir: tempDir('peer-report-skip-'),
   });
   const result = writer.writeForPlan({ planId: 'plan-x', status: 'executing' });
@@ -57,7 +58,7 @@ test('acceptance-report-writer/非completed计划拒绝写入', () => {
 test('acceptance-report-writer/无截图证据时产出降级警告', () => {
   const reportsDir = tempDir('peer-report-warn-');
   const writer = createGoalAcceptanceReportWriter({
-    goalPlanStore: { listEvidenceIndex: () => [], isUiDeliveryRequired: () => false },
+    goalPlanStore: { listEvidenceIndexForPlan: () => [], isUiDeliveryRequired: () => false },
     reportsDir,
   });
   const result = writer.writeForPlan({

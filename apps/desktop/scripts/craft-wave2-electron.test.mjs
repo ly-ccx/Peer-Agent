@@ -215,7 +215,8 @@ test(
       await page.waitForFunction(
         () => document.querySelector('[aria-label*="search_documents"]').getAttribute('aria-checked') === 'false',
       );
-      await button('编辑连接', detail).click();
+      await button('更多连接操作', detail).click();
+      await page.getByRole('menuitem', { name: '编辑连接' }).click();
       const editor = dialog('编辑连接');
       assert.equal(await editor.getByLabel('服务地址').inputValue(), 'https://docs.example.test/mcp');
       await editor.getByLabel('名称').fill('产品文档');
@@ -236,7 +237,8 @@ test(
     await button('Cancel').click();
     await page.locator('.mcp-card').click();
     const englishDetail = dialog(/MCP details/);
-    await button('Edit connection', englishDetail).click();
+    await button('More connection actions', englishDetail).click();
+    await page.getByRole('menuitem', { name: 'Edit connection' }).click();
     assert.equal(await dialog('Edit connection').getByLabel('Service address').inputValue(), 'https://docs.example.test/mcp');
     await open('mcp');
     await button('添加连接').click();

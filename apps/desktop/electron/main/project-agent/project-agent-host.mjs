@@ -170,7 +170,20 @@ export function registerDesktopProjectAgent({
       readWatchBody: ref => objectiveWatches?.readEvidenceBody(ref) }),
     projectDeliveries: createEvidenceDeliveryProjection({ getConversationId: id => profileStore.read(id)?.agentConversationId,
       getPlan: id => goalPlanStore.getPlan(id), getSession: id => supervisor.get({ sessionId: id, detail: 'report' }) }),
-    findRecords: refs => goalPlanStore.findEvidenceIndexRecords?.(refs),
+    findRecords: (refs, context) => {
+      const bot = context && profileStore.read(context.workspaceId);
+      if (!bot?.agentConversationId) return [];
+      if (context.task) {
+        const plan = goalPlanStore.getPlan(context.task.planId);
+        const origin = plan?.delegationOrigin;
+        return origin?.workspaceId === context.workspaceId && origin.sessionId === context.task.sessionId
+          && origin.matterId === context.matterId
+          ? goalPlanStore.findEvidenceIndexRecords(refs, plan)
+          : [];
+      }
+      if (context.matterId) return [];
+      return goalPlanStore.findConversationEvidenceRecords(refs, bot.agentConversationId);
+    },
     readMessages: id => conversationStore.getPersistedConversationHistory(id)?.messages ?? [],
     readArtifact: (ref, record) => readRegisteredArtifact(dataHome, ref, record),
     readExternal: ref => objectiveWatches?.readEvidenceBody(ref) || null,
@@ -311,10 +324,15 @@ export function registerDesktopProjectAgent({
   objectiveService = createObjectiveService({store:objectiveStore,actions:objectiveActions,readSessions:workspaceId=>supervisor.sessionsForProject(workspaceId),canManageWorkspace:ownsProject,resolveConversationId,
     readConversation: readCanonicalMessages,
     readSession: id => { const session=supervisor.get({sessionId:id,detail:'report'}); return session ? {...session,evidenceRefs:session.report?.evidenceRefs || []} : null; },
-    resolveEvidence: ref => {
-      const record=goalPlanStore.findEvidenceIndexRecords?.([ref])?.[0];
-      const plan=record?.planId ? goalPlanStore.getPlan?.(record.planId) : null;
-      return plan?.delegationOrigin ? {...record,workspaceId:plan.delegationOrigin.workspaceId,sessionId:plan.delegationOrigin.sessionId} : objectiveWatches?.resolveEvidence(ref) || null;
+    resolveEvidence: (ref, context) => {
+      for (const session of context?.sessions ?? []) {
+        const plan = goalPlanStore.getPlan(session.planId ?? session.report?.planId);
+        const origin = plan?.delegationOrigin;
+        if (origin?.workspaceId !== context.workspaceId || origin.sessionId !== session.sessionId) continue;
+        const [record] = goalPlanStore.findEvidenceIndexRecords([ref], plan);
+        if (record) return { ...record, workspaceId: origin.workspaceId, sessionId: origin.sessionId };
+      }
+      return objectiveWatches?.resolveEvidence(ref) || null;
     },
     decorateView:(workspaceId,item)=>{const view=objectiveWatches?.decorateView(workspaceId,item)||item;return {...view,usage:{...view.usage,autoSessions:objectiveActions.usage(workspaceId,item.objectiveId)}};},
     onChanged: workspaceId => { if(typeof broadcast==='function')broadcast('project-agent:changed',{workspaceIds:[workspaceId]});objectiveWatches?.changed(workspaceId); },
@@ -481,12 +499,21 @@ export function registerDesktopProjectAgent({
     resolveTurnRoster: scope => supervisor.summaries(scope),
     reconcileSessions: () => (rustBotHostOwned() ? Promise.resolve() : supervisor.reconcile()),
     reconcileVerification: input => verification.reconcileInterrupted(input),
-    findEvidenceRecords: refs => goalPlanStore.findEvidenceIndexRecords(refs),
+    findEvidenceRecords: (refs, conversationId, workspaceId) =>
+      conversationId === profileStore.read(workspaceId)?.agentConversationId
+        ? goalPlanStore.findConversationEvidenceRecords(refs, conversationId)
+        : [],
     readResourceClaims: workspaceId => executionScheduler.resourceSnapshot().filter(row => row.workspaceId === workspaceId),
     resourceWaits: supervisor.resourceWaits,
     ...createProjectLifecycleEffects({ objectiveService,profileStore, lifecycle, supervisor, conversationStore, resolveConversationId, broadcast,
       memoryEnabled: () => false,
-      resolveEvidence: ref => readEvidenceBody(ref)?.text || '' }),
+      resolveEvidence: (ref, { workspaceId, sessionId }) => {
+        const session = supervisor.get({ sessionId, detail: 'report' });
+        const planId = session?.planId ?? session?.report?.planId;
+        return session?.workspaceId === workspaceId && planId
+          ? readEvidenceBody(ref, { context: { workspaceId, task: { sessionId, planId } } })?.text || ''
+          : '';
+      } }),
     executeTurn: async (input) => {
       const history = typeof conversationStore.readInteractionContext === 'function'
         ? (await conversationStore.readInteractionContext(input.conversationId))?.messages || []

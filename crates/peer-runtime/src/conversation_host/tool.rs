@@ -1,7 +1,6 @@
 //! Durable intent precedes effects; only actual Provider outcomes and local
 //! decisions become canonical Tool Result/Grant/Evidence facts.
 use super::*;
-use crate::turn_loop::TurnHost;
 use crate::{
     capability::ProviderPermission,
     input_diagnostic::{InputDiagnostic, PrepareError},
@@ -10,7 +9,7 @@ use crate::{
     turn_loop::ToolStep,
 };
 use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool};
-use peer_store::{EvidenceIndexStore, HostToolEvidence};
+use peer_store::HostToolEvidence;
 use sha2::{Digest, Sha256};
 
 struct UnpreparedRejection<'a> {
@@ -133,8 +132,7 @@ impl Host<'_> {
         // run. These rejections happen before any intent, grant or dispatch
         // exists; policy, admission and capability rejections stay terminal
         // (ADR 137 D3).
-        let verification_args = self
-            .is_delegated_verification()
+        let verification_args = (self.surface == ExecutionSurface::DelegatedVerification)
             .then(|| call.arguments.clone());
         let unprojected_detail = delegated_args.as_ref().map(|_| {
             let names = projection.tool_names();
@@ -256,11 +254,14 @@ impl Host<'_> {
                             | "git_query_invalid_input"
                             | "git_query_path_limit"
                     )
-                    && let Some(capability) = projection.capability(&call.name) =>
+                    && projection.capability(&call.name).is_some() =>
             {
                 let argument_error = error.error.0;
                 let args = verification_args.expect("checked verification_args");
-                let capability = capability.to_owned();
+                let capability = projection
+                    .capability(&call.name)
+                    .expect("checked projection")
+                    .to_owned();
                 let detail = (argument_error == "invalid_line_range").then_some(
                     "`start_line` and `end_line` are 1-based positive integers with `end_line` >= `start_line`; omit both to read the whole file.",
                 );
@@ -600,6 +601,28 @@ impl Host<'_> {
             None
         };
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",name,outcome.status),"artifactRefs":outcome.artifacts}});
+        if capability == "local.browser.observe" && result["output"]["goalArtifactRef"].is_string()
+        {
+            result["evidence"]["visualEpoch"] = json!({
+                "goalPlanId": result["output"]["goalPlanId"],
+                "documentEpoch": result["output"]["documentEpoch"],
+                "goalTargetGeneration": result["output"]["goalTargetGeneration"],
+                "goalArtifactRef": result["output"]["goalArtifactRef"],
+            });
+        }
+        if capability == peer_protocol::interactive_result::INTERACTIVE_PUBLISH_CAPABILITY
+            && let Some(artifacts) = result["output"]
+                .as_object_mut()
+                .and_then(|output| output.remove("userArtifacts"))
+        {
+            result["evidence"]["userArtifacts"] = artifacts;
+            if let Some(created_at) = result["output"]
+                .as_object_mut()
+                .and_then(|output| output.remove("publicationCreatedAt"))
+            {
+                result["evidence"]["publicationCreatedAt"] = created_at;
+            }
+        }
         if let Some(extra) = evidence.filter(|_| grant.read_path_error.is_none()) {
             result["evidence"]
                 .as_object_mut()
@@ -610,17 +633,13 @@ impl Host<'_> {
                         .ok_or(HostError("evidence_invalid"))?
                         .clone(),
                 );
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["status"] = json!(outcome.status);
         }
-        if is_user_input || grant.admission.is_some() {
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
-        }
+        result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
         }
         if let Some(error) = grant.read_path_error {
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["summary"] =
                 json!(format!("{}: not dispatched ({})", name, error.0));
         }
@@ -641,7 +660,6 @@ impl Host<'_> {
         }
         if let Some(binding) = self.foreground_shell_evidence(&call_id, &dispatch)? {
             result["evidence"]["shellSession"] = binding;
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         }
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;
@@ -715,10 +733,19 @@ impl Host<'_> {
                 .map_err(|error| error.0)?;
             Ok::<_, &'static str>(result)
         });
-        let result = task
+        let mut result = task
             .await
             .map_err(|_| HostError("artifact_unavailable"))?
             .map_err(HostError)?;
+        let plan_id = self
+            .worker
+            .as_ref()
+            .map(|worker| worker.lease.plan_id())
+            .or_else(|| self.delegated_contract.as_ref()?.plan_id.as_deref())
+            .map(str::to_owned);
+        if let Some(plan_id) = &plan_id {
+            result["evidence"]["hostPlanId"] = json!(plan_id);
+        }
         let all_grants = std::iter::once(grant.facts.clone())
             .chain(grant.additional.clone())
             .collect::<Vec<_>>();
@@ -736,23 +763,20 @@ impl Host<'_> {
         super::fixture_fault(&self.home, "after_tool_facts");
         // The first entry is the canonical tool-result reference. Keep just
         // that reference when handing off to a potentially slow output port.
-        let evidence_ref = EvidenceIndexStore::new(&self.home)
-            .register(
-                &HostToolEvidence {
-                    conversation_id: &self.identity.conversation_id,
-                    plan_id: self.worker.as_ref().map(|worker| worker.lease.plan_id()),
-                    stream_id: Some(&self.identity.stream_id),
-                    tool_name: &name,
-                    capability_id: &capability,
-                    tool_call_id: &call_id,
-                    grant: &grant.facts,
-                    result: &result,
-                },
-                None,
-            )?
-            .into_iter()
-            .next()
-            .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
+        let evidence_ref = (HostToolEvidence {
+            conversation_id: &self.identity.conversation_id,
+            plan_id: plan_id.as_deref(),
+            stream_id: Some(&self.identity.stream_id),
+            tool_name: &name,
+            capability_id: &capability,
+            tool_call_id: &call_id,
+            grant: &grant.facts,
+            result: &result,
+        })
+        .project(&self.home, None)?
+        .into_iter()
+        .next()
+        .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
         if let Some(error) = hook_unproven {
             return Err(error);
         }
@@ -817,11 +841,17 @@ impl Host<'_> {
                     .map_err(|_| HostError("coordination_question_invalid"))?,
             });
         }
-        if outcome.status == "denied" && (self.is_delegated_verification() || self.repairing_goal())
+        if outcome.status == "denied"
+            && (self.surface == ExecutionSurface::DelegatedVerification || self.repairing_goal())
         {
             return Err(HostError("permission_denied"));
         }
-        Ok(ToolStep::Continue(call_id))
+        Ok(
+            match crate::progress::ProgressFact::settled(&name, &args, &result, &call_id) {
+                Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+                None => ToolStep::Continue(call_id),
+            },
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn tool_facts(
@@ -1166,23 +1196,20 @@ impl Host<'_> {
             &result,
             std::slice::from_ref(&grant_facts),
         )?;
-        let evidence_ref = EvidenceIndexStore::new(&self.home)
-            .register(
-                &HostToolEvidence {
-                    conversation_id: &self.identity.conversation_id,
-                    plan_id: None,
-                    stream_id: Some(&self.identity.stream_id),
-                    tool_name,
-                    capability_id: capability,
-                    tool_call_id: &call_id,
-                    grant: &grant_facts,
-                    result: &result,
-                },
-                None,
-            )?
-            .into_iter()
-            .next()
-            .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
+        let evidence_ref = (HostToolEvidence {
+            conversation_id: &self.identity.conversation_id,
+            plan_id: None,
+            stream_id: Some(&self.identity.stream_id),
+            tool_name,
+            capability_id: capability,
+            tool_call_id: &call_id,
+            grant: &grant_facts,
+            result: &result,
+        })
+        .project(&self.home, None)?
+        .into_iter()
+        .next()
+        .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
         let receipt =
             self.store
                 .settle_conversation_tool(&mut self.run, &call_id, &message_id, &now())?;
@@ -1202,7 +1229,15 @@ impl Host<'_> {
         }
         Ok(match rejection.input {
             Some(input) => ToolStep::RejectedInput(call_id, input),
-            None => ToolStep::Continue(call_id),
+            None => match crate::progress::ProgressFact::settled(
+                tool_name,
+                &json!({}),
+                &result,
+                &call_id,
+            ) {
+                Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+                None => ToolStep::Continue(call_id),
+            },
         })
     }
 }

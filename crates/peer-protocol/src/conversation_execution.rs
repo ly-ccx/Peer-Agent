@@ -156,6 +156,9 @@ impl ConversationExecution {
             "pricingSource",
         ];
         if self.attribution.as_object().unwrap().iter().any(|(k, v)| {
+            if crate::RUNTIME_USAGE_FIELDS.contains(&k.as_str()) {
+                return !crate::valid_runtime_usage_attribution(&self.attribution);
+            }
             !allowed.contains(&k.as_str())
                 || !v.is_null()
                     && if k == "estimatedCostUsd" {
@@ -172,8 +175,10 @@ impl ConversationExecution {
         }
         match self.attribution["role"].as_str() {
             None | Some("chat") => (),
-            Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
-                if self.engine == "peer-native" && self.attribution["workspaceId"].is_string() => {}
+            Some(
+                "project_agent" | "matter_thread" | "group_speaker" | "bus_delivery"
+                | "routine_run",
+            ) if self.engine == "peer-native" && self.attribution["workspaceId"].is_string() => {}
             _ => return false,
         }
         if let Some(usage) = &self.usage {
@@ -242,7 +247,11 @@ impl ConversationExecution {
                         || matches!(
                             self.attribution["role"].as_str(),
                             Some(
-                                "project_agent" | "matter_thread" | "group_speaker" | "routine_run"
+                                "project_agent"
+                                    | "matter_thread"
+                                    | "group_speaker"
+                                    | "bus_delivery"
+                                    | "routine_run"
                             )
                         ) && self.attribution["workspaceId"] != a.workspace_id
                 })

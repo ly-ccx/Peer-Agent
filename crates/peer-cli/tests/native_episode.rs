@@ -573,12 +573,9 @@ fn native_model_file_shell_result_evidence_and_pause_use_the_public_composition_
     assert_eq!(plan["status"], "paused");
     assert_eq!(plan["delegationOrigin"]["phase"], "paused");
     assert_eq!(plan["tasks"][0]["status"], "pending");
-    assert!(
-        f.root
-            .path()
-            .join("goal-plans/evidence-index.jsonl")
-            .is_file()
-    );
+    let observations = peer_store::ToolProvenance::new(f.root.path())
+        .list_for_conversation("c", None)
+        .unwrap();
     let history = f.history();
     let tools: Vec<_> = history
         .iter()
@@ -588,6 +585,11 @@ fn native_model_file_shell_result_evidence_and_pause_use_the_public_composition_
     for m in tools {
         assert_ne!(m["segments"][0]["toolCallId"], "upstream-id");
         assert_eq!(m["segments"][0]["result"]["status"], "success");
+        assert!(
+            observations
+                .iter()
+                .any(|row| row["toolCallId"] == m["segments"][0]["toolCallId"])
+        );
     }
     assert_eq!(server.requests.lock().unwrap().len(), 4);
 }
@@ -1138,7 +1140,10 @@ fn foreground_timeout_reaps_the_claimed_shell_and_allows_recovery_bash_calls() {
         String::from_utf8_lossy(&r.stderr)
     );
     let history = f.history();
-    let result = &history[1]["segments"][0]["result"];
+    // ADR 152 persists execution progress between tool receipts.
+    let calls: Vec<_> = history.iter().filter(|row| has_tool_call(row)).collect();
+    assert_eq!(calls.len(), 2);
+    let result = &calls[0]["segments"][0]["result"];
     assert_eq!(result["status"], "failed");
     assert_eq!(result["error"]["code"], "shell_timeout");
     assert_eq!(result["output"]["timedOut"], true);
@@ -1152,7 +1157,7 @@ fn foreground_timeout_reaps_the_claimed_shell_and_allows_recovery_bash_calls() {
         rustix::process::test_kill_process_group(pid),
         Err(rustix::io::Errno::SRCH)
     );
-    let second_result = &history[2]["segments"][0]["result"];
+    let second_result = &calls[1]["segments"][0]["result"];
     assert_eq!(second_result["status"], "success");
     assert_eq!(second_result["output"]["stdout"], "recovered-after-timeout");
     let budget = f.budget(|_| {});

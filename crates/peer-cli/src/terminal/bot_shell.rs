@@ -12,6 +12,7 @@
 
 mod approval;
 mod browser;
+mod bus;
 mod concierge;
 mod coordination;
 mod foreground;
@@ -136,6 +137,7 @@ fn is_transient_nav_command(raw: &str) -> bool {
         parse_project_command(raw),
         ProjectCommand::Classic
             | ProjectCommand::Quit
+            | ProjectCommand::Bus(_)
             | ProjectCommand::Help
             | ProjectCommand::Version
             | ProjectCommand::TogglePanel
@@ -165,6 +167,7 @@ struct BotShellState<'a> {
     active_workspace_id: Option<String>,
     active_bot_name: Option<String>,
     lease_banner: Option<String>,
+    bot_bus: bus::BusPanel,
     messages: Vec<BotMessageView>,
     process: BotProcessDisclosure,
     tasks: Vec<BotTaskRow>,
@@ -294,6 +297,7 @@ impl<'a> BotShellState<'a> {
             }
         }));
         let mut state = Self {
+            bot_bus: bus::BusPanel::new(&home),
             home,
             workspace,
             launch_workspace,
@@ -1878,6 +1882,14 @@ impl<'a> BotShellState<'a> {
             return self.handle_attach_command(trimmed);
         }
         match parse_project_command(text) {
+            ProjectCommand::Bus(command) => {
+                self.composer.accepted();
+                self.clear_persisted_draft();
+                self.bot_bus
+                    .command(&self.home, &self.bots, command, self.prefs.locale.is_zh())
+                    .await;
+                None
+            }
             ProjectCommand::NewConversation => {
                 self.composer.accepted();
                 self.clear_persisted_draft();
@@ -2544,6 +2556,15 @@ impl<'a> BotShellState<'a> {
             self.notice.as_deref(),
         );
         frost.host_notice = host_notice.as_deref();
+        let bus_badge = self.bot_bus.badge(&self.bots, zh);
+        frost.host_lease = bus_badge.as_ref().map(|badge| badge.view());
+        frost.bus_muted = self.bot_bus.muted();
+        if let Some(lines) = self.bot_bus.report.as_deref() {
+            frost.overlay = Some(peer_tui::frost::FrostOverlay::Bus {
+                lines,
+                scroll: self.bot_bus.scroll,
+            });
+        }
         let mut composer = &self.composer;
         if self.screen == BotScreen::Conversation {
             composer = self.matter_panel.composer().unwrap_or(composer);
@@ -2863,6 +2884,7 @@ impl<'a> BotShellState<'a> {
                 self.coordination.leave();
             }
             let mut dirty = self.coordination.receive(&self.home).await;
+            dirty |= self.bot_bus.refresh();
             dirty |= self.poll_model_connection().await;
             dirty |= self.directory.refresh_group(&self.home, &self.bots).await;
             if self
@@ -3132,6 +3154,9 @@ impl<'a> BotShellState<'a> {
                         dirty = true;
                     }
                     Event::Paste(pasted) => {
+                        if self.bot_bus.report.is_some() {
+                            continue;
+                        }
                         if self.directory.active()
                             && self.current_approval().is_none()
                             && !self.matter_panel.is_picking()
@@ -3161,6 +3186,34 @@ impl<'a> BotShellState<'a> {
                         }
                     }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if self.bot_bus.report.is_some()
+                            && !matches!(
+                                (key.code, key.modifiers),
+                                (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                            )
+                        {
+                            match key.code {
+                                KeyCode::Esc => self.bot_bus.report = None,
+                                KeyCode::Up => {
+                                    self.bot_bus.scroll = self.bot_bus.scroll.saturating_sub(1)
+                                }
+                                KeyCode::Down => {
+                                    let bound = self
+                                        .bot_bus
+                                        .report
+                                        .as_ref()
+                                        .map_or(0, |lines| lines.len().saturating_sub(1));
+                                    self.bot_bus.scroll = self
+                                        .bot_bus
+                                        .scroll
+                                        .saturating_add(1)
+                                        .min(u16::try_from(bound).unwrap_or(u16::MAX));
+                                }
+                                _ => {}
+                            }
+                            self.draw(terminal)?;
+                            continue;
+                        }
                         let reviewing = (self.current_approval().is_some()
                             && !self.direct_approval_hidden)
                             || self.directory.review_focused();

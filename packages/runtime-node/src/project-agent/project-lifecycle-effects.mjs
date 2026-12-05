@@ -14,7 +14,7 @@ export function createProjectLifecycleEffects({ profileStore, lifecycle, supervi
       if (memoryEnabled(workspaceId) === true && familiar?.sessionId && !familiar.memoryRecorded && message.sources?.includes(familiar.sessionId)) {
         const decision = supervisor.acceptance(familiar.sessionId);
         const sourceRefs = typeof resolveEvidence === 'function'
-          ? (decision?.verdict.evidenceRefs || []).filter(ref => Boolean(resolveEvidence(ref))) : [];
+          ? (decision?.verdict.evidenceRefs || []).filter(ref => Boolean(resolveEvidence(ref, { workspaceId, sessionId: familiar.sessionId }))) : [];
         if (decision?.verdict.outcome === 'passed' && decision.verdict.checks.every((check) => check.passed)
           && sourceRefs.length) {
           const written = lifecycle.recordVerifiedFindings(workspaceId, [{ text: message.content, sourceRefs }]);

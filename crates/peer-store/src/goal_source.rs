@@ -138,6 +138,8 @@ impl GoalSourceStore {
                 "createdAt",
                 "updatedAt",
                 "delegationOrigin",
+                "criterionResults",
+                "deliveryReview",
             ],
             max_source_bytes,
             cancelled,

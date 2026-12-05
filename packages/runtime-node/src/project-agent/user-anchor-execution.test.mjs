@@ -30,7 +30,7 @@ test('A5 allowed image delegation reaches the real GoalRunner and governed file 
   await store.prepare();
   store.saveWork({ workId: 'goal', parentConversationId: parent.id, state: 'runnable' });
   const release = registerWorkBudget('w', store);
-  const approvals = [], executions = []; let turns = 0, finish, fail;
+  const approvals = [], executions = []; let turns = 0, finish, fail, workerPlanId;
   const completed = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
   const deadline = setTimeout(() => fail(Error('worker did not reach governed execution')), 8000);
   const bundle = createNodeProviderBundle({ workspaceRoot: root, mode: 'goal', requestPermission: prompt => {
@@ -40,6 +40,7 @@ test('A5 allowed image delegation reaches the real GoalRunner and governed file 
     chatRuntime: { async runGoalTurn({ planId }) {
       try {
         turns++;
+        workerPlanId = planId;
         const run = async (capabilityId, args, id) => {
           const execution = await bundle.runtime.execute({ sessionId: plans.getPlan(planId).conversationId,
             projectionId: bundle.projection.createdAt, call: { toolCallId: id, capabilityId, arguments: args } });
@@ -87,7 +88,7 @@ test('A5 allowed image delegation reaches the real GoalRunner and governed file 
     assert.equal(readFileSync(body, 'utf8'), '正文保留\n');
     assert.deepEqual(['en', 'fr', 'ja', 'ko'].map(locale => readFileSync(path.join(root, `meta.${locale}.json`), 'utf8')), beforeOther);
     assert.deepEqual(store.read().mandates.goal.rootInputIds, ['remove']);
-    assert.ok(plans.listEvidenceIndex().some(entry => entry.toolCallId === 'write-nav'));
+    assert.ok(plans.listEvidenceIndex(workerPlanId).some(entry => entry.toolCallId === 'write-nav'));
   } finally {
     clearTimeout(deadline); await bundle.dispose(); release(); store.close();
     if (previousHome === undefined) delete process.env.PEER_AGENT_HOME; else process.env.PEER_AGENT_HOME = previousHome;

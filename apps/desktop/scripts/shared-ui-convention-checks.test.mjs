@@ -18,7 +18,7 @@ test('UI fixtures persist a paused receipt and an actual renamed Git file', t =>
   const plans = createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') });
   const [plan] = plans.listPlanDetailsByConversation(classic.conversationId);
   assert.equal(plan.status, 'completed');
-  assert.ok(plans.findEvidenceIndexRecords(plan.evidenceRefs)[0].userArtifacts[0].preview.diffLines.some(line => line === 'rename from old-name.ts'));
+  assert.ok(plans.findEvidenceIndexRecords(plan.evidenceRefs, plan)[0].userArtifacts[0].preview.diffLines.some(line => line === 'rename from old-name.ts'));
   assert.match(execFileSync('git', ['-C', classic.workspacePath, 'diff', '--find-renames', plan.baseCommit, 'HEAD'], { encoding: 'utf8' }), /rename to new-name.ts/);
   const image = readFileSync(path.join(classic.workspacePath, 'preview.png'));
   assert.equal(image.readUInt32BE(16), 320);

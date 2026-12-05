@@ -33,5 +33,6 @@ test('hidden chat and workbench layers suspend their global shortcuts', async ()
   assert.match(chatSurface, /readonly isPageActive: boolean/);
   assert.ok((chatSurface.match(/if \(!isPageActive/g) ?? []).length >= 3);
   assert.match(workbench, /readonly isPageActive: boolean/);
-  assert.ok((workbench.match(/if \(!isPageActive/g) ?? []).length >= 2);
+  assert.match(workbench, /useDesktopShortcutHandler\(action => \{\s*if \(action !== 'toggleSidebar'\) return;[\s\S]*?\}, isPageActive && !resourceMode\);/);
+  assert.match(workbench, /useBrowserWindowReturn\(\{ conversationId, active: isPageActive,/);
 });

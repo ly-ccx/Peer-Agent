@@ -69,13 +69,17 @@ function draftWithTasks() {
   };
 }
 
+function ownedDraftWithTasks() {
+  return { ...draftWithTasks(), conversationId: 'conversation-owner' };
+}
+
 // 创建并批准一个计划，返回已批准（approved）的计划。
 // 批准闸门（见 goal-plan-store recordTaskEvidence 的 Layer B 护栏与
 // derivePlanStatus 规则 1）要求：只有 approved 之后，子任务才能进入执行态
 // （running / completed / failed / waiting_user）。凡是需要把任务标成执行态的
 // 测试，都应先经过本辅助批准，模拟真实的「先批准、再开工」调用路径。
 function approvedPlanWithTasks() {
-  const plan = store.createPlan(draftWithTasks());
+  const plan = store.createPlan(ownedDraftWithTasks());
   store.recordApproval(plan.planId, { decision: 'approve' });
   return store.getPlan(plan.planId);
 }
@@ -119,9 +123,10 @@ function acceptCompletedPlan(planId, acceptedAt = '2026-08-08T00:00:00.000Z') {
 }
 
 test('recordEvidenceRefs 不让 goal_update_task 包装记录覆盖原工具元数据', () => {
-  const plan = store.createPlan(draftWithTasks());
+  const plan = store.createPlan(ownedDraftWithTasks());
   store.recordEvidenceRefs({
     planId: plan.planId,
+    conversationId: plan.conversationId,
     evidenceRefs: ['tool-result://original'],
     artifactRefs: ['local-browser-artifact://shot-1/screenshot'],
     toolCallId: 'call-original',
@@ -140,16 +145,16 @@ test('recordEvidenceRefs 不让 goal_update_task 包装记录覆盖原工具元�
       },
     }],
   });
-  store.recordEvidenceRefs({
+  assert.throws(() => store.recordEvidenceRefs({
     planId: plan.planId,
     conversationId: 'conversation-owner',
     evidenceRefs: ['tool-result://original'],
     artifactRefs: [],
     toolCallId: 'call-wrapper',
     toolName: 'goal_update_task',
-  });
+  }), { code: 'conversation_execution_evidence_conflict' });
 
-  const [record] = store.findEvidenceIndexRecords(['tool-result://original']);
+  const [record] = store.findEvidenceIndexRecords(['tool-result://original'], plan);
   assert.equal(record.toolName, 'browser_screenshot');
   assert.equal(record.capabilityId, 'browser.screenshot');
   assert.equal(record.toolCallId, 'call-original');
@@ -170,25 +175,27 @@ test('recordEvidenceRefs 不让 goal_update_task 包装记录覆盖原工具元�
   assert.deepEqual(record.userArtifacts, expectedUserArtifacts);
 
   const reloadedStore = createGoalPlanStore();
-  const [reloadedRecord] = reloadedStore.findEvidenceIndexRecords(['tool-result://original']);
+  const [reloadedRecord] = reloadedStore.findEvidenceIndexRecords(['tool-result://original'], plan);
   assert.equal(reloadedRecord.toolName, 'browser_screenshot');
   assert.deepEqual(reloadedRecord.artifactRefs, ['local-browser-artifact://shot-1/screenshot']);
   assert.deepEqual(reloadedRecord.userArtifacts, expectedUserArtifacts);
 });
 
-test('findEvidenceIndexRecords 按引用读取追加式索引并复用内存缓存', () => {
-  const plan = store.createPlan(draftWithTasks());
+test('findEvidenceIndexRecords 按引用读取所属 Plan 的事实', () => {
+  const plan = store.createPlan(ownedDraftWithTasks());
   const [record] = store.recordEvidenceRefs({
     planId: plan.planId,
+    conversationId: plan.conversationId,
     evidenceRefs: ['tool-result://wanted'],
     artifactRefs: ['local-shell-artifact://shell-wanted/stdout'],
     toolCallId: 'call-wanted',
     toolName: 'bash',
   });
   const reopened = createGoalPlanStore();
-  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://wanted']), [record]);
-  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://wanted']), [record]);
-  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://missing']), []);
+  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://wanted'], plan), [record]);
+  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://wanted'], plan), [record]);
+  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://missing'], plan), []);
+  assert.deepEqual(reopened.findEvidenceIndexRecords(['tool-result://wanted']), []);
 });
 
 test('aggregateProgress 只统计叶子任务（父任务不计数）', () => {
@@ -434,7 +441,7 @@ test('derivePlanStatus: executing + 嵌套子树全终态 → 收尾（completed
 });
 
 test('recordTaskEvidence: 最后一个子任务完成后，executing 计划自动收尾为 completed', () => {
-  const created = store.createPlan(draftWithTasks());
+  const created = store.createPlan(ownedDraftWithTasks());
   store.setPlanStatus(created.planId, 'executing');
 
   // 叶子 = t1, t2a, t2b；逐个完成
@@ -1162,7 +1169,7 @@ test('onChange: 每个写操作（含 AI 工具路径的 create/recordTaskEviden
   const events = [];
   const watched = createGoalPlanStore({ onChange: (e) => events.push(e) });
 
-  const plan = watched.createPlan(draftWithTasks());
+  const plan = watched.createPlan(ownedDraftWithTasks());
   assert.equal(events.length, 1, 'createPlan 应触发一次');
   assert.equal(events[0].reason, 'persist');
   assert.equal(events[0].planId, plan.planId);
@@ -1172,24 +1179,26 @@ test('onChange: 每个写操作（含 AI 工具路径的 create/recordTaskEviden
   assert.equal(events.length, 2, 'approve 应再触发一次');
 
   registerEvidenceRefsFor(watched, plan.planId, ['artifact://x']);
+  assert.equal(events.length, 3, 'Plan provenance persistence triggers one change');
+  assert.equal(events[2].planId, plan.planId);
   watched.recordTaskEvidence(plan.planId, 't1', {
     status: 'completed',
     evidenceRefs: ['artifact://x'],
   });
-  assert.equal(events.length, 3, 'recordTaskEvidence 应再触发一次');
+  assert.equal(events.length, 4, 'recordTaskEvidence 应再触发一次');
 
   watched.setPlanStatus(plan.planId, 'executing');
   watched.revisePlan(plan.planId, { goal: '新目标' });
-  assert.equal(events.length, 5, 'setStatus/revise 各触发一次');
+  assert.equal(events.length, 6, 'setStatus/revise 各触发一次');
 
   watched.deletePlan(plan.planId);
-  assert.equal(events.length, 6, 'deletePlan 也应触发');
-  assert.equal(events[5].reason, 'delete');
-  assert.equal(events[5].planId, plan.planId);
+  assert.equal(events.length, 7, 'deletePlan 也应触发');
+  assert.equal(events[6].reason, 'delete');
+  assert.equal(events[6].planId, plan.planId);
   assert.equal(events[0].conversationId, plan.conversationId ?? null);
   assert.equal(events[0].changeKind, 'persist');
-  assert.equal(events[5].changeKind, 'delete');
-  assert.equal(events[5].conversationId, plan.conversationId ?? null);
+  assert.equal(events[6].changeKind, 'delete');
+  assert.equal(events[6].conversationId, plan.conversationId ?? null);
 });
 
 test('onChange: 回调抛错不影响写盘事实（Evidence 已落盘）', () => {
@@ -2188,7 +2197,7 @@ test('recordManualConfirmation: 只能确认计划内 manual successCriteria', (
 
 test('recordCriterionResults: 只接受已声明的 criterionId 并按 id 合并', () => {
   const plan = store.createPlan({
-    ...draftWithTasks(),
+    ...ownedDraftWithTasks(),
     successCriteria: [
       { id: 'c1', kind: 'command', description: 'build', command: 'npm run build' },
       { id: 'c2', kind: 'test', description: 'tests', command: 'npm test' },
@@ -2837,7 +2846,8 @@ test('setPlanStatus timing ledger: executing → paused → resume → completed
 });
 
 test('markRequestedUserInput reopens a completed intake as waiting_user', () => {
-  const plan = store.createIntakeContract('conv-finished-question', {
+  const plan = store.createIntakeContract({
+    conversationId: 'conv-finished-question',
     title: '确认隐藏范围',
     goal: '确认隐藏范围',
   });
@@ -3094,7 +3104,7 @@ test('revisePlan 拒绝在成功标准缺可解析证据时写入 resultAcceptan
 });
 
 test('revisePlan 在每条标准都有已登记 evidenceRef 时允许验收', () => {
-  const plan = store.createPlan(draftWithTasks());
+  const plan = store.createPlan(ownedDraftWithTasks());
   store.setPlanStatus(plan.planId, 'completed', { changedBy: 'system:test' });
   const accepted = acceptCompletedPlan(plan.planId, '2026-08-22T00:00:00.000Z');
   assert.equal(accepted.resultAcceptance?.acceptedAt, '2026-08-22T00:00:00.000Z');

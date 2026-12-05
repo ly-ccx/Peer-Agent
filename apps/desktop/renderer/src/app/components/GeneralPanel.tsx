@@ -1,3 +1,4 @@
+import { BusMuteSetting } from '../../project-agent/bot-bus/BusMuteSetting';
 import { GlobalBotPreferenceRows } from '../../project-agent/GlobalBotPreferenceRows';
 import { InputPredictionPanel } from './settings/InputPredictionPanel';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
@@ -238,6 +239,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
             <Switch checked={interactiveResults} disabled={controlsDisabled} aria-label={i18n.t('settings.bots.interactiveResults')}
               onCheckedChange={value => { void saveBots({ interactiveResults: value }); }} />
           </div>
+          <BusMuteSetting i18n={i18n} variant="general" />
       </SettingsGroup>
       <InputPredictionPanel i18n={i18n} />
       {(!lastField || lastField === 'locale') && feedback}

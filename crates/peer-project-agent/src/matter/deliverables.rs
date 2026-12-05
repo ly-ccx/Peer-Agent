@@ -1,6 +1,6 @@
 //! Typed resource identities projected from host Git and indexed Evidence.
 use super::*;
-use peer_store::EvidenceIndexStore;
+use peer_store::ToolProvenance;
 
 impl MatterService {
     pub(super) fn project_deliverables(
@@ -95,9 +95,21 @@ impl MatterService {
             .map(str::to_owned)
             .take(100)
             .collect();
-        let indexed = EvidenceIndexStore::new(&self.home)
-            .find(&refs, None)
+        let provenance = ToolProvenance::new(&self.home);
+        let mut indexed = provenance
+            .list_for_conversation(id, None)
             .unwrap_or_default();
+        for plan_id in runs
+            .iter()
+            .filter(|run| {
+                run["sessionId"] == delivery["sessionId"]
+                    && run["followUpEpoch"] == delivery["followUpEpoch"]
+                    && run["workspaceId"] == scope
+            })
+            .filter_map(|run| run["planId"].as_str())
+        {
+            indexed.extend(provenance.list_for_plan(plan_id, None).unwrap_or_default());
+        }
         let run_ref = if delivery["sessionId"].is_string() {
             json!({"matterId":id,"sessionId":delivery["sessionId"],"followUpEpoch":delivery["followUpEpoch"]})
         } else {
@@ -310,11 +322,24 @@ impl MatterService {
             Some("file" | "screenshot") => {
                 let artifact = source["artifactRef"].as_str().ok_or_else(unavailable)?;
                 let reference = source["evidenceRef"].as_str().ok_or_else(unavailable)?;
-                let indexed = EvidenceIndexStore::new(&self.home)
-                    .find(&[reference.to_owned()], None)
-                    .map_err(|_| unavailable())?
+                let provenance = ToolProvenance::new(&self.home);
+                let matter = item["runRef"]["matterId"]
+                    .as_str()
+                    .or_else(|| source["matterId"].as_str())
+                    .ok_or_else(unavailable)?;
+                let mut rows = provenance
+                    .list_for_conversation(matter, None)
+                    .unwrap_or_default();
+                if let Some(plan) = run.and_then(|value| value["planId"].as_str()) {
+                    rows.extend(
+                        provenance
+                            .list_for_plan(plan, None)
+                            .map_err(|_| unavailable())?,
+                    );
+                }
+                let indexed = rows
                     .into_iter()
-                    .next()
+                    .find(|row| row["evidenceRef"] == reference)
                     .ok_or_else(unavailable)?;
                 let (media, captured) =
                     artifact_bytes(&self.home, &indexed, artifact).ok_or_else(unavailable)?;

@@ -13,6 +13,7 @@ pub(super) struct ChatStream {
     pub(super) text: String,
     calls: BTreeMap<usize, Call>,
     pub(super) usage: Option<Value>,
+    pub(super) spend_facts: super::pricing::SpendFacts,
     reason: Option<String>,
     done: bool,
     pub(super) thought: String,
@@ -57,6 +58,7 @@ impl ChatStream {
             return Err(ModelError::new("model_stream_invalid"));
         }
         let v = decode(bytes, 1024 * 1024)?;
+        self.spend_facts.api(&v);
         if let Some(u) = v.get("usage").filter(|v| !v.is_null()) {
             if self.usage.is_some() {
                 return Err(ModelError::new("model_usage_invalid"));

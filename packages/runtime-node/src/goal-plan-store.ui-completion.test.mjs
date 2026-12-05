@@ -93,11 +93,18 @@ for (const activation of ['intake', 'accepted_goal']) {
         state.judgments[0].evidenceRef = 'foreign-judgment';
         return state;
       } });
-      if (scope !== 'unindexed') store.recordEvidenceRefs({
-        planId: scope === 'other-plan' ? 'foreign-plan' : f.id,
-        conversationId: scope === 'other-conversation' ? 'foreign-conversation' : 'c',
-        evidenceRefs: ['foreign-judgment'],
-      });
+      if (scope !== 'unindexed') {
+        const conversationId = scope === 'other-conversation' ? 'foreign-conversation' : 'c';
+        const foreign = f.store.createPlan({
+          planId: 'foreign-plan', conversationId, title: 'Foreign plan', goal: 'Review another result',
+        });
+        const entry = { conversationId, evidenceRefs: ['foreign-judgment'] };
+        f.store.recordEvidenceRefs({ ...entry, planId: foreign.planId });
+        assert.equal(f.store.findEvidenceIndexRecords(entry.evidenceRefs, foreign).length, 1);
+        if (scope === 'other-conversation') {
+          assert.throws(() => f.store.recordEvidenceRefs({ ...entry, planId: f.id }), { code: 'evidence_plan_required' });
+        }
+      }
       f.finish();
       assert.equal(store.setPlanStatus(f.id, 'completed').status, 'executing');
     });

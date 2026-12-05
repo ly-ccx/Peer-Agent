@@ -232,6 +232,27 @@ pub static BOT_SLASH_ITEMS: &[SlashItem] = &[
         keywords: "exit 退出",
         shortcut: "",
     },
+    SlashItem {
+        command: "/leases",
+        desc_zh: "查看宿主机租约与最近协调记录",
+        desc_en: "View host leases and recent coordination",
+        keywords: "bus gpu 租约 总线",
+        shortcut: "",
+    },
+    SlashItem {
+        command: "/lease release ",
+        desc_zh: "按序号或租约 ID 和代次强制释放",
+        desc_en: "Force release by index or lease ID and token",
+        keywords: "lease release 强释",
+        shortcut: "",
+    },
+    SlashItem {
+        command: "/bus mute ",
+        desc_zh: "切换全机或单个 Bot 的通信静音",
+        desc_en: "Toggle bus mute globally or for one bot",
+        keywords: "mute 静音",
+        shortcut: "",
+    },
 ];
 
 pub static CLASSIC_SLASH_ITEMS: &[SlashItem] = &[

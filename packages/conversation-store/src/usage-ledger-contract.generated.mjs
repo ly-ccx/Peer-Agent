@@ -37,5 +37,23 @@ export const USAGE_LEDGER_CONTRACT = {
     "at"
   ],
   "usageScope": "runtime_turn",
-  "recovery": "Verify prefix and counter before/after; only append exact missing suffix; never truncate unknown bytes."
+  "recovery": "Verify prefix and counter before/after; only append exact missing suffix; never truncate unknown bytes.",
+  "readableVersions": [
+    1,
+    2
+  ],
+  "runtimeAttributionFields": [
+    "runtimeKind",
+    "runtimeInstanceId",
+    "upstreamSessionId",
+    "upstreamEventId",
+    "botId",
+    "matterId",
+    "accountScope",
+    "accountUsageRevision",
+    "runId",
+    "turnId",
+    "attemptId",
+    "source"
+  ]
 };

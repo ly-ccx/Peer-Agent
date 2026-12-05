@@ -1,6 +1,19 @@
+import type { RuntimeKind } from '@peer-agent/protocol';
 import { useId } from 'react';
 
-export type ExecutorKind = 'peer' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli';
+export type ExecutorKind = 'peer' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli' | 'acp';
+
+export function executorKindFromRuntime(kind?: RuntimeKind | null, acpProductId?: string | null): ExecutorKind {
+  if (kind === 'claude_code') return 'claude-code';
+  if (kind === 'acp' && (acpProductId === 'opencode' || acpProductId === 'gemini-cli')) return acpProductId;
+  return kind ?? 'peer';
+}
+
+export function FrozenExecutorBadge({ identity }: { identity?: Pick<import('@peer-agent/protocol').RuntimeFrozenIdentity, 'runRuntimeKind'> }) {
+  if (!identity || identity.runRuntimeKind === 'peer') return null;
+  const kind = executorKindFromRuntime(identity.runRuntimeKind);
+  return <ExecutorIcon kind={kind} size={14} title={EXECUTOR_NAMES[kind]} />;
+}
 
 export interface ExecutorIconProps {
   readonly kind?: ExecutorKind;
@@ -14,6 +27,7 @@ const EXECUTOR_NAMES: Record<ExecutorKind, string> = {
   peer: 'Peer Native CLI',
   'claude-code': 'Claude Code',
   codex: 'Codex CLI',
+  acp: 'ACP',
   opencode: 'OpenCode',
   'gemini-cli': 'Gemini CLI',
 };
@@ -23,6 +37,7 @@ export function executorDisplayName(kind: ExecutorKind, isZh: boolean): string {
 }
 
 const EXTERNAL_MARKS = {
+  acp: <path d="m8 2 5 3v6l-5 3-5-3V5Zm-5 3 5 3 5-3M8 8v6" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />,
   'claude-code': <path d="M8 2v12M2 8h12M3.8 3.8l8.4 8.4m0-8.4-8.4 8.4" stroke="#D97757" strokeWidth="1.6" strokeLinecap="round" />,
   codex: <path d="M8 5a3 3 0 1 0-3 5h3m0 1a3 3 0 1 0 3-5H8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />,
   opencode: <path d="m4 5 3 3-3 3m4 0h4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />,

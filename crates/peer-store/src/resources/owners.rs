@@ -525,6 +525,27 @@ impl ExecutionResourceStore {
         })
     }
 
+    /// An external file proposal can reuse only this Worker's live checkout
+    /// reservation. A file claim, direct turn, or another epoch cannot stand in.
+    pub fn admit_worker_checkout(
+        &self,
+        claim: &OwnedResourceClaim,
+        root: &std::path::Path,
+        attempt: &str,
+        lease: &str,
+    ) -> Result<(), ResourceError> {
+        self.read(|db| {
+            let record=owned(db,claim)?;
+            if !matches!(&record.owner,ExecutionResourceOwner::NativeWorker { execution,tool_call_id:None,host_epoch,.. }
+                if execution.stream_id==attempt && host_epoch==lease) {return Err(ResourceError::ClaimScope);}
+            let current=scopes::directory_resource(root,false)?;
+            if !record.resources.iter().any(|r|r.resource_ref==current.resource_ref && r.identity==current.identity) {
+                return Err(ResourceError::ClaimScope);
+            }
+            record.admit()
+        })
+    }
+
     pub fn admit_owned(&self, claim: &OwnedResourceClaim) -> Result<(), ResourceError> {
         self.read(|c| owned(c, claim)?.admit())
     }
@@ -670,14 +691,15 @@ impl ExecutionResourceStore {
                         false
                     }
                     Some(_) if record.phase == Phase::Active => true,
-                    Some(ref call) => crate::EvidenceIndexStore::new(home)
-                        .find(&[format!("tool-result://{call}")], None)
+                    Some(ref call) => crate::ToolProvenance::new(home)
+                        .list_for_conversation(&run.identity.conversation_id, None)
                         .map_err(|_| ResourceError::ReconciliationInvalid)?
                         .iter()
                         .any(|row| {
                             row["conversationId"] == run.identity.conversation_id
                                 && row["streamId"] == run.identity.stream_id
                                 && row["toolCallId"] == call.as_str()
+                                && row["evidenceRef"] == format!("tool-result://{call}")
                         }),
                 };
                 record.phase = if proven {

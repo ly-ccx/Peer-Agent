@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import { DEFAULT_SHORTCUT_SNAPSHOT } from '../../../../electron/shared/desktop-shortcuts.mjs';
 
 const repo = path.resolve(new URL('../../../../../../', import.meta.url).pathname);
 
@@ -266,9 +267,15 @@ test('real composer and markdown components keep long-history state local for ke
   const root = view.document.createElement('div');
   root.setAttribute('id', 'root');
   view.document.body.appendChild(root);
-  (view as unknown as { peerAgent: unknown }).peerAgent = new Proxy({}, {
-    get: (_target, name) => (..._args: unknown[]) => {
+  const shortcutsBridge = {
+    getShortcutStatus: async () => DEFAULT_SHORTCUT_SNAPSHOT,
+    onShortcutsChanged: () => () => {},
+    onShortcutAction: () => () => {},
+  };
+  (view as unknown as { peerAgent: unknown }).peerAgent = new Proxy(shortcutsBridge, {
+    get: (target, name) => (...args: unknown[]) => {
       calls.push(String(name));
+      if (Object.hasOwn(target, name)) return Reflect.apply(Reflect.get(target, name), target, args);
       if (name === 'getSettings') return new Promise(() => {});
       return Promise.resolve({ ok: false, code: 'NOT_SENT' });
     },

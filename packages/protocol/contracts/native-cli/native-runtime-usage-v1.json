@@ -68,5 +68,30 @@
     "totalTokens",
     "requestBreakdown"
   ],
-  "closedField": "nativeLoopFinished"
+  "closedField": "nativeLoopFinished",
+  "attributionFieldsV2": [
+    "id",
+    "streamId",
+    "at",
+    "modelProviderId",
+    "groupId",
+    "model",
+    "providerName",
+    "estimatedCostUsd",
+    "pricingSource",
+    "role",
+    "workspaceId",
+    "runtimeKind",
+    "runtimeInstanceId",
+    "upstreamSessionId",
+    "upstreamEventId",
+    "botId",
+    "matterId",
+    "accountScope",
+    "accountUsageRevision",
+    "runId",
+    "turnId",
+    "attemptId",
+    "source"
+  ]
 }

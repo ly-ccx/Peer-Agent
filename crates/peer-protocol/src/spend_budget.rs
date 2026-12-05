@@ -48,9 +48,11 @@ pub struct ChannelSpendBudgetConfig {
 
 /// Exact, nonnegative decimal USD. Serialized as a canonical decimal string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Usd(rust_decimal::Decimal);
+pub struct DecimalAmount(rust_decimal::Decimal);
 
-impl Usd {
+pub use DecimalAmount as Usd;
+
+impl DecimalAmount {
     pub const ZERO: Self = Self(rust_decimal::Decimal::ZERO);
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -92,13 +94,13 @@ impl Usd {
     }
 }
 
-impl Serialize for Usd {
+impl Serialize for DecimalAmount {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0.normalize().to_string())
     }
 }
 
-impl<'de> Deserialize<'de> for Usd {
+impl<'de> Deserialize<'de> for DecimalAmount {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -110,7 +112,7 @@ impl<'de> Deserialize<'de> for Usd {
             Input::Text(text) => Self::parse(&text),
             Input::Number(number) => Self::from_number(&number),
         }
-        .ok_or_else(|| serde::de::Error::custom("invalid decimal USD amount"))
+        .ok_or_else(|| serde::de::Error::custom("invalid nonnegative decimal amount"))
     }
 }
 

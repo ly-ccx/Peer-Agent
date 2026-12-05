@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "peer-browser"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "peer-cli"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "peer-core-rpc"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "chrono",
  "fs2",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "peer-credential-helper"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "peer-project-agent"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "peer-protocol"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "rust_decimal",
  "ryu-js",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "peer-runtime"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -2253,6 +2253,7 @@ dependencies = [
  "peer-protocol",
  "peer-store",
  "percent-encoding",
+ "process-wrap",
  "proptest",
  "regex",
  "reqwest 0.12.24",
@@ -2277,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "peer-store"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2286,6 +2287,7 @@ dependencies = [
  "iana-time-zone",
  "image",
  "peer-protocol",
+ "peer-store",
  "proptest",
  "regex",
  "rusqlite",
@@ -2305,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "peer-tui"
-version = "0.1.0-rc.51"
+version = "0.1.0-rc.52"
 dependencies = [
  "crossterm",
  "peer-protocol",

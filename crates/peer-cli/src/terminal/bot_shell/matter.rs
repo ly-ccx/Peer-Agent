@@ -542,6 +542,8 @@ impl MatterPanel {
             },
         });
         FrostView {
+            host_lease: None,
+            bus_muted: false,
             page,
             host_notice: None,
             work: &self.work,

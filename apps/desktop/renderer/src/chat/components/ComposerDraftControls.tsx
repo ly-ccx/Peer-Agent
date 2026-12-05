@@ -1,3 +1,5 @@
+import { displayShortcut, isMacShortcuts, useDesktopShortcuts, useStopReplyShortcut } from '../../app/state/desktopShortcuts';
+import { SEND_SHORTCUTS, isComposerSendKey } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import { createI18n } from '@peer-agent/i18n';
 import { useInputPrediction } from '../hooks/useInputPrediction';
 import { inputPredictionPreferences } from '../state/inputPredictionPreferences';
@@ -240,6 +242,11 @@ const ComposerDraftField = memo(function ComposerDraftField({
   const mentionQueryRef = useRef<string | null>(null);
   const mentionMenuRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const { sendMessage } = useDesktopShortcuts();
+  useStopReplyShortcut(() => {
+    const streamId = conversationStore.getSnapshot(conversationId).streamId;
+    if (streamId) void clientApi.chatAbort({ streamId }).catch(() => {});
+  }, isStreaming, textareaRef);
   const quoteFlowRef = useRef<HTMLDivElement>(null);
   // 引用文字流：覆盖层原点/字号/行高运行时取自 textarea 计算样式（兼容 home/compact 变体），
   // textarea 首行按覆盖层实测宽度做 text-indent，引用因此成为输入文字流的一部分。
@@ -647,6 +654,10 @@ const ComposerDraftField = memo(function ComposerDraftField({
       <div className="composer-input-field">
         <textarea
           ref={textareaRef}
+          title={predictionI18n.t('shortcuts.composerHint', {
+            send: displayShortcut(SEND_SHORTCUTS[sendMessage]),
+            newline: displayShortcut(sendMessage === 'enter' ? 'Shift+Enter' : 'Enter'),
+          })}
           value={draft}
           disabled={!hasProvider}
           placeholder={prediction.isPresented ? '' : hasProvider
@@ -746,14 +757,9 @@ const ComposerDraftField = memo(function ComposerDraftField({
               return;
             }
             // IME composition (Chinese/Japanese/etc.): Enter confirms candidate, must not send.
-            if (
-              event.key === 'Enter'
-              && !event.shiftKey
-              && !event.nativeEvent.isComposing
-              && event.keyCode !== 229
-            ) {
+            if (isComposerSendKey(event.nativeEvent, sendMessage, isMacShortcuts)) {
               event.preventDefault();
-              onPrimaryAction();
+              if (!event.repeat) onPrimaryAction();
             }
           }}
         />
