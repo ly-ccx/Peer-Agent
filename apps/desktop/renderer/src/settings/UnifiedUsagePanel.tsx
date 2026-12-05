@@ -6,7 +6,6 @@ import { Dropdown } from '../app/components/Dropdown';
 import { engineLabel } from './runtimeCatalog';
 import { BudgetAndBalances, OfficialWindows, UsageDeadline, UsageReadStatus } from './UsageAccountLayers';
 import { usageReason, useUnifiedUsage } from './unifiedUsage';
-import './unified-usage.css';
 
 type Logs = 'codex' | 'claude_code';
 type Choice = { value: string; label: string; revision?: string };
