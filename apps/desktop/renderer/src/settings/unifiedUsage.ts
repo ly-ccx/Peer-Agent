@@ -1,6 +1,55 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { UnifiedUsageQuery, UnifiedUsageSnapshot } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
+
+export type LocalUsageLog = NonNullable<UnifiedUsageQuery['localLogs']>[number];
+export const LOCAL_USAGE_LOGS = ['codex', 'claude_code'] as const satisfies readonly LocalUsageLog[];
+const optInKey = 'peer.usage.local-logs';
+const optInEvent = 'peer-usage-local-logs-changed';
+
+function readOptInValue() {
+  try { return localStorage.getItem(optInKey) ?? '[]'; } catch { return '[]'; }
+}
+
+function parseLocalUsageLogs(value: string): LocalUsageLog[] {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? LOCAL_USAGE_LOGS.filter(log => parsed.includes(log)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function readLocalUsageLogsOptIn(): LocalUsageLog[] {
+  return parseLocalUsageLogs(readOptInValue());
+}
+
+export function writeLocalUsageLogsOptIn(logs: readonly LocalUsageLog[]): boolean {
+  try {
+    localStorage.setItem(optInKey, JSON.stringify(LOCAL_USAGE_LOGS.filter(log => logs.includes(log))));
+  } catch {
+    return false;
+  }
+  window.dispatchEvent(new Event(optInEvent));
+  return true;
+}
+
+function subscribeLocalUsageLogs(onChange: () => void) {
+  const storage = (event: StorageEvent) => {
+    if (event.key === optInKey || event.key === null) onChange();
+  };
+  window.addEventListener(optInEvent, onChange);
+  window.addEventListener('storage', storage);
+  return () => {
+    window.removeEventListener(optInEvent, onChange);
+    window.removeEventListener('storage', storage);
+  };
+}
+
+export function useLocalUsageLogsOptIn() {
+  const value = useSyncExternalStore(subscribeLocalUsageLogs, readOptInValue, () => '[]');
+  return parseLocalUsageLogs(value);
+}
 
 export interface UsageRead {
   snapshot?: UnifiedUsageSnapshot;

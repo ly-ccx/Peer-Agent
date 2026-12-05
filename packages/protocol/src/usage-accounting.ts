@@ -123,7 +123,8 @@ export interface UnifiedUsageQuery {
     readonly limit?: number;
   };
   readonly localLogs?: readonly ('codex' | 'claude_code')[];
-  readonly window?: '5h' | 'daily' | 'weekly' | 'monthly';
+  readonly window?: '5h' | 'daily' | 'weekly' | 'monthly' | '7d' | '30d';
+  readonly includeDaily?: boolean;
   readonly timezone?: string;
   readonly refreshSubscription?: boolean;
   readonly refreshVendor?: boolean;
@@ -143,10 +144,28 @@ export interface UsageObservationPage {
     readonly nextOffset: number | null;
   };
 }
+export interface UsageDailySourceBucket extends UsageAmounts {
+  readonly estimatedCostUsd: number | null;
+  readonly missingPrices: number;
+  readonly sessions: number;
+  readonly observations: number;
+}
+
+export interface UsageDailyBucket {
+  readonly date: string;
+  readonly totalTokens: number;
+  readonly estimatedCostUsd: number | null;
+  readonly missingPrices: number;
+  readonly sessions: number;
+  readonly observations: number;
+  readonly bySource: Readonly<Partial<Record<'peer' | 'codex' | 'claude_code', UsageDailySourceBucket>>>;
+}
+
 export interface UnifiedUsageSnapshot {
   readonly schemaVersion: 1;
   readonly observedAt: string;
   readonly account: { readonly accountScope: string; readonly accountUsageRevision: string } | null;
+  readonly daily?: readonly UsageDailyBucket[];
   readonly l1: UsageObservationPage;
   readonly l2: readonly { readonly source: 'codex' | 'claude_code'; readonly observation: UsageObservationPage }[];
   readonly l3: {
@@ -155,6 +174,10 @@ export interface UnifiedUsageSnapshot {
     readonly missingReason?: string;
     readonly observedAt?: number | string;
     readonly windows?: readonly Readonly<Record<string, unknown>>[];
+    readonly vendor?: {
+      readonly observedAt?: string;
+      readonly windows: readonly Readonly<Record<string, unknown>>[];
+    };
   };
   readonly l4: {
     readonly status: 'observed' | 'unavailable';

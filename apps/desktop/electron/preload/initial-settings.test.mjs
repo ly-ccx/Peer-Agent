@@ -53,7 +53,7 @@ test('generated preload forwards runtime bindings, one-turn overrides, explicit 
     }),
   });
   const binding = { kind: 'codex', model: 'engine-model', effort: 'high' };
-  const query = { localLogs: ['codex'], filters: { botId: 'local' } };
+  const query = { window: '30d', timezone: 'America/New_York', includeDaily: true, localLogs: ['codex'], filters: { botId: 'local' } };
   const cases = [
     ['runtimeList', 'runtime:list'],
     ['runtimeProbe', 'runtime:probe', { kind: 'codex' }],

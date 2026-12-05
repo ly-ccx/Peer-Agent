@@ -47,6 +47,11 @@ export type PeerIconName =
   | 'userRound'
   | 'stop'
   | 'settings'
+  | 'usageChart'
+  | 'usagePeer'
+  | 'usageCodex'
+  | 'usageClaude'
+  | 'usageVendor'
   | 'history'
   | 'historyLog'
   | 'clock'
@@ -133,6 +138,11 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   // Lucide user-round (ISC); source and notice in LUCIDE-LICENSE.
   userRound: <g data-license={lucideLicense}><circle cx="12" cy="8" r="5" /><path d="M20 21a8 8 0 0 0-16 0" /></g>,
   settings: <><path d="M3 6h5m4 0h9M3 12h10m4 0h4M3 18h3m4 0h11" /><circle cx="10" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="8" cy="18" r="2" /></>,
+  usageChart: <><path d="M2.2 12.8h11.6" /><path d="M3.2 10.2l3-3.2 2.4 2 4-4.5" /><path d="M10.4 4.5h2.2v2.2" /></>,
+  usagePeer: <path d="M5 9 7 4l3.5 3h3L17 4l2 5c.6 1.5.5 4.2-.2 5.8C17.8 17.2 15.2 18.5 12 18.5s-5.8-1.3-6.8-3.7C4.5 13.2 4.4 10.5 5 9Z" strokeWidth={1.8} />,
+  usageCodex: <><circle cx="8" cy="8" r="5.5" strokeWidth={1.5} /><path d="M6.2 6 4.6 8l1.6 2m3.6-4 1.6 2-1.6 2" strokeWidth={1.4} /></>,
+  usageClaude: <path d="M8 2.4v11.2M2.4 8h11.2M4.1 4.1l7.8 7.8m0-7.8-7.8 7.8" />,
+  usageVendor: <><rect x="2.5" y="3.5" width="11" height="9" rx="2" /><path d="M2.5 6.8h11m-3.3 2.8h1.6" /></>,
   gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="6" r="2" /><path d="M6 7v10m12-9a7 7 0 0 1-7 7H6" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   listPanel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M8 9h8m-8 5h6" /></>,
@@ -205,15 +215,16 @@ export function PeerIcon({
   readonly name: PeerIconName;
   readonly size?: number;
 } & SVGProps<SVGSVGElement>) {
+  const compactUsageIcon = name === 'usageChart' || name === 'usageCodex' || name === 'usageClaude' || name === 'usageVendor';
   return (
     <svg
       className={['peer-icon', className].filter(Boolean).join(' ')}
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox={compactUsageIcon ? '0 0 16 16' : '0 0 24 24'}
       fill="none"
       stroke="currentColor"
-      strokeWidth={2}
+      strokeWidth={compactUsageIcon ? 1.45 : 2}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"

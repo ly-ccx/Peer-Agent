@@ -6,7 +6,7 @@ use crate::{CancellationToken, subscription_quota};
 pub use classic::ClassicProjection;
 use peer_store::{
     usage_accounts::{AccountGeneration, UsageAccounts},
-    usage_index::{Filter, Source, UsageIndex},
+    usage_index::{DailyBucket, Filter, Source, UsageIndex},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +23,8 @@ pub struct Query {
     pub local_logs: Vec<Source>,
     pub refresh_subscription: bool,
     pub refresh_vendor: bool,
+    #[serde(default)]
+    pub include_daily: bool,
     pub window: Option<String>,
     pub timezone: Option<String>,
 }
@@ -37,6 +39,8 @@ pub struct UnifiedUsageSnapshot {
     l3: Value,
     pub l4: Value,
     interruptions: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily: Option<Vec<DailyBucket>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classic: Option<Value>,
 }
@@ -110,7 +114,7 @@ pub async fn snapshot(
                 && query.filters.account_usage_revision.is_none()
     });
     let current_budget = current_budget.map(str::to_owned);
-    let (l1,l2,mut l4,classic) = tokio::task::spawn_blocking(move || {
+    let (l1,l2,mut l4,classic,daily) = tokio::task::spawn_blocking(move || {
         let mut index = UsageIndex::open(&home_local).ok();
         let l1 = match &mut index {
             Some(index) => layer(index, &home_local, Source::Peer, &query.filters),
@@ -118,13 +122,21 @@ pub async fn snapshot(
         };
         let mut l2 = Vec::new();
         let os_home = std::env::var_os(if cfg!(windows) {"USERPROFILE"} else {"HOME"}).map(PathBuf::from);
-        for kind in query.local_logs {
+        for &kind in &query.local_logs {
             let observation = match (&mut index, os_home.as_deref()) {
                 (Some(index), Some(home)) => layer(index, home, kind, &query.filters),
                 _ => unavailable("log_root_unavailable"),
             };
             l2.push(json!({"source":kind,"observation":observation}));
         }
+        let daily = match index.as_ref().filter(|_| query.include_daily) {
+            Some(index) => {
+                let sources: Vec<_> = std::iter::once(Source::Peer).chain(query.local_logs).collect();
+                Some(index.daily(&sources, &query.filters, query.timezone.as_deref().unwrap_or("UTC"))
+                    .map_err(|_| "usage_daily_query_failed")?)
+            }
+            None => None,
+        };
         let l4 = match current_budget.as_deref() {
             Some(id) => match peer_store::channel_budget::channel_budget(&home_local,id,query.budget_at.as_deref()) {
                 Ok(view) => json!({"status":if view.local_budget.is_some() {"observed"} else {"unavailable"},
@@ -134,8 +146,8 @@ pub async fn snapshot(
             None => unavailable("channel_required"),
         };
         let classic = query.classic.map(|view|view.collect(&home_local));
-        (l1,l2,l4,classic)
-    }).await.map_err(|_|"usage_index_unavailable")?;
+        Ok::<_, &'static str>((l1,l2,l4,classic,daily))
+    }).await.map_err(|_|"usage_index_unavailable")??;
     let mut l3 = unavailable(if query.refresh_subscription {
         "account_unverified"
     } else {
@@ -223,6 +235,45 @@ pub async fn snapshot(
         l3,
         l4,
         interruptions,
+        daily,
         classic,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daily_projection_is_opt_in_on_the_wire() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = root.path().join("usage");
+        std::fs::create_dir(&ledger).unwrap();
+        let at = (time::OffsetDateTime::now_utc() - time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        std::fs::write(ledger.join("requests.jsonl"), format!("{}\n", json!({
+            "id":"request", "conversationId":"chat", "at":at, "inputTokens":7, "outputTokens":3
+        }))).unwrap();
+        let cancel = CancellationToken::new();
+        for flag in [None, Some(false), Some(true)] {
+            let mut params = json!({"window":"7d","timezone":"UTC"});
+            if let Some(flag) = flag {
+                params["includeDaily"] = json!(flag);
+            }
+            let query = serde_json::from_value(params).unwrap();
+            let result =
+                serde_json::to_value(snapshot(root.path(), query, &cancel).await.unwrap()).unwrap();
+            if flag == Some(true) {
+                let days = result["daily"].as_array().unwrap();
+                assert_eq!(days.len(), 7);
+                assert_eq!(
+                    days.iter().find(|day| day["sessions"] == 1).unwrap()["totalTokens"],
+                    10
+                );
+            } else {
+                assert!(result.get("daily").is_none());
+            }
+        }
+    }
 }

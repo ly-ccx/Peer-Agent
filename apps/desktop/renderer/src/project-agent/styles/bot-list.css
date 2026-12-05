@@ -654,6 +654,43 @@
   color: var(--graphite-base);
 }
 
+.bot-usage-button {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-inline-start: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-soft);
+  cursor: pointer;
+}
+
+.bot-usage-button:hover {
+  background: var(--chrome-hover);
+  color: var(--graphite-base);
+}
+
+.bot-usage-button.is-active {
+  background: var(--chrome-active);
+  color: var(--graphite-base);
+}
+
+.bot-usage-alert {
+  position: absolute;
+  inset: 4px 4px auto auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--state-warning);
+  box-shadow: 0 0 0 1.5px var(--chrome-canvas);
+  pointer-events: none;
+}
+
 .bot-settings-icon {
   flex: none;
   stroke-width: 1.7;
@@ -707,6 +744,7 @@
 }
 
 .bot-settings-button:focus-visible,
+.bot-usage-button:focus-visible,
 .bot-sidebar-attention:focus-visible {
   outline: 2px solid var(--azure-seal);
   outline-offset: 2px;

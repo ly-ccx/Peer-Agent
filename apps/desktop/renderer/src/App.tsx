@@ -995,6 +995,7 @@ function MainApp() {
                   workspacePath={activeWorkspace ?? ''}
                   automationRunTarget={automationRunTarget}
                   onOpenSettings={trigger => openSettings('general', undefined, trigger)}
+                  onOpenUsageSettings={trigger => openSettings('usage', undefined, trigger)}
                   historyOpen={botHistoryOpen}
                   onCloseHistory={() => setBotHistoryOpen(false)}
                   onOpenRules={ruleId => openSettings('rules', ruleId)}

@@ -17,6 +17,7 @@ import { PeerIcon } from '../ui/icons';
 import { usePointerResize } from '../app/hooks/usePointerResize';
 import { AutomationCenter, CapabilitiesPanel } from '../app/components/deferredPanels';
 import { VersionBadge } from '../app/components/VersionBadge';
+import { UsageQuotaModal } from './usage/UsageQuotaModal';
 import { AttentionSheet } from './AttentionSheet';
 import { HistorySheet } from './HistorySheet';
 import { BotAvatar } from './BotAvatar';
@@ -109,6 +110,7 @@ export interface BotListShellProps {
   readonly activePage: BotPage;
   readonly workspacePath: string;
   readonly automationRunTarget: { automationId: string; runId: string } | null;
+  readonly onOpenUsageSettings: (trigger?: HTMLButtonElement) => void;
   readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
   readonly historyOpen: boolean;
   readonly onCloseHistory: () => void;
@@ -147,6 +149,7 @@ export function BotListShell({
   workspacePath,
   automationRunTarget,
   onOpenSettings,
+  onOpenUsageSettings,
   historyOpen,
   onCloseHistory,
   onOpenRules,
@@ -231,6 +234,9 @@ export function BotListShell({
     workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null; viewIdentity?: string;
   } | null>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
+  const usageButton = useRef<HTMLButtonElement>(null);
+  const [usageModalOpen, setUsageModalOpen] = useState(false);
+  const [usageAlert, setUsageAlert] = useState(false);
   const [busTimelineReveal, setBusTimelineReveal] = useState(0);
   const botNames = useMemo(() => new Map(list.catalog.map(bot => [bot.workspaceId, bot.profile.displayName])), [list.catalog]);
   const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'general', sessionId: null });
@@ -793,6 +799,19 @@ export function BotListShell({
             <PeerIcon className="bot-settings-icon" name="settings" size={14} />
             <span>{i18n.t('app.settings')}</span>
           </button>
+          <button
+            ref={usageButton}
+            type="button"
+            className={`bot-usage-button${usageModalOpen ? ' is-active' : ''}`}
+            title={i18n.t('projectAgent.usageQuota.title')}
+            aria-label={i18n.t('projectAgent.usageQuota.title')}
+            aria-haspopup="dialog"
+            aria-expanded={usageModalOpen}
+            onClick={() => setUsageModalOpen(true)}
+          >
+            <PeerIcon name="usageChart" size={15} strokeWidth={1.45} />
+            {usageAlert && <span className="bot-usage-alert" aria-hidden="true" />}
+          </button>
           <span className="bot-footer-spacer" aria-hidden="true" />
           <div className="ws-footer-version">
             <VersionBadge i18n={i18n} variant="bot-subtitle" />
@@ -1229,6 +1248,8 @@ export function BotListShell({
             openBotView(item.workspaceId);
           }
         }} /> : null}
+      {usageModalOpen && <UsageQuotaModal i18n={i18n} isZh={isZh} trigger={usageButton}
+        onClose={() => setUsageModalOpen(false)} onAlertChange={setUsageAlert} onOpenUsageSettings={onOpenUsageSettings} />}
       <HistorySheet
         open={historyOpen}
         restoreFocusRef={settingsButton}
