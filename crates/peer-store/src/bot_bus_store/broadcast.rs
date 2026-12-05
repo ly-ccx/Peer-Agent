@@ -149,12 +149,14 @@ impl BusTransaction<'_> {
                           AND state IN ('pending','delivering','awaiting_async_reply')
                         LIMIT 1 OFFSET 63)
              FROM json_each(?1) AS target
-             LEFT JOIN bus_deliveries existing ON existing.id=(
+             LEFT JOIN bus_deliveries existing ON existing.id=CASE WHEN EXISTS (
+                 SELECT 1 FROM bus_deliveries INDEXED BY delivery_merge
+                 WHERE topic=?2 AND correlation=?3 AND state='pending') THEN (
                  SELECT d.id FROM bus_deliveries d INDEXED BY delivery_merge
                  JOIN bus_messages m ON m.id=d.message
                  WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
                    AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
-                   AND m.issuer=?6 ORDER BY d.ready,d.id LIMIT 1)",
+                   AND m.issuer=?6 ORDER BY d.ready,d.id LIMIT 1) END",
         )?;
         let mut rows = query.query(params![
             ids,

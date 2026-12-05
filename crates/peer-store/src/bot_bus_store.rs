@@ -165,8 +165,26 @@ impl BotBusStore {
                 // lookups and foreign key checks. Avoid writing both indexes.
                 tx.execute_batch(
                     "CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);
+                     CREATE INDEX IF NOT EXISTS delivery_wake_ready ON bus_deliveries(recipient,ready)
+                     WHERE state='pending' AND can_wake=1;
+                     DROP INDEX IF EXISTS delivery_ready;
                      DROP INDEX IF EXISTS delivery_message;",
                 )?;
+                let has_merge_prefix: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_info('delivery_merge')
+                     WHERE seqno=0 AND name='topic')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_merge_prefix {
+                    // Pending deliveries are the only merge candidates. Lead
+                    // with the topic and correlation shared by the whole fanout.
+                    tx.execute_batch(
+                        "DROP INDEX IF EXISTS delivery_merge;
+                         CREATE INDEX delivery_merge ON bus_deliveries(topic,correlation,recipient,ready)
+                         WHERE state='pending';",
+                    )?;
+                }
             }
             _ => return Err("BUS_SCHEMA_UNSUPPORTED".into()),
         }
@@ -466,6 +484,66 @@ mod wal_tests {
         assert!(
             plan.contains("USING COVERING INDEX") && plan.contains("(message=?)"),
             "{plan}"
+        );
+    }
+
+    #[test]
+    fn bot_bus_existing_schema_updates_wake_and_merge_indexes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BotBusStore::open(home.path()).unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX delivery_wake_ready;
+                 CREATE INDEX delivery_ready ON bus_deliveries(recipient,state,can_wake,ready);
+                 DROP INDEX delivery_merge;
+                 CREATE INDEX delivery_merge ON bus_deliveries(recipient,topic,correlation,state,ready);
+                 INSERT INTO bus_messages VALUES('message','sender','key','correlation',1,X'');
+                 INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,
+                     priority,ready,expires,attempt,coalesced,envelope)
+                 VALUES('wake','message','bot','host.gpu.exclusive','correlation','pending',1,1,2,10,1,1,X''),
+                       ('passive','message','other','host.gpu.exclusive','correlation','pending',0,1,2,10,1,1,X'');",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = BotBusStore::open(home.path()).unwrap();
+        assert_eq!(store.transaction(|tx| tx.ready(3)).unwrap(), ["bot"]);
+        let connection = store.connection.lock().unwrap();
+        let preserved: u32 = connection.query_row(
+            "SELECT count(*) FROM bus_deliveries WHERE state='pending' AND correlation='correlation'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(preserved, 2);
+        let old_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='delivery_ready')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!old_index);
+        for (can_wake, expected) in [(1, "delivery_wake_ready"), (0, "delivery_inbox")] {
+            let plan: String = connection.query_row(
+                &format!("EXPLAIN QUERY PLAN SELECT envelope FROM bus_deliveries
+                 WHERE recipient=?1 AND state='pending' AND can_wake={can_wake} AND ready<=?2 AND expires>?2"),
+                params!["bot", 0], |row| row.get(3),
+            ).unwrap();
+            assert!(plan.contains(expected), "{plan}");
+        }
+        let merge_plan: String = connection
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM bus_deliveries INDEXED BY delivery_merge
+                 WHERE topic=?1 AND correlation=?2 AND state='pending'",
+                ["host.gpu.exclusive", "correlation"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            merge_plan.contains("INDEX delivery_merge (topic=? AND correlation=?)"),
+            "{merge_plan}"
         );
     }
 }

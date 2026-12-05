@@ -207,14 +207,14 @@ impl BusTransaction<'_> {
         let edges = serde_json::to_string(edges).map_err(|_| wire::INVALID)?;
         let bindings = params![sender, correlation, edges];
         let looped: bool = self.query_row(
-            "SELECT EXISTS(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM bus_routes WHERE correlation=?2) THEN EXISTS(
                 SELECT 1 FROM json_each(?3) AS edge
                 WHERE EXISTS (SELECT 1 FROM bus_routes
                     WHERE correlation=?2 AND issuer=edge.value ->> 0 AND recipient=?1
                     LIMIT 1 OFFSET 5)
                 AND EXISTS (SELECT 1 FROM bus_routes
                     WHERE correlation=?2 AND issuer=?1 AND recipient=edge.value ->> 0
-                    LIMIT 1 OFFSET 5))",
+                    LIMIT 1 OFFSET 5)) ELSE 0 END",
             bindings,
             |row| row.get(0),
         )?;
