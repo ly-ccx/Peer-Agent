@@ -129,10 +129,13 @@ impl BusTransaction<'_> {
     }
 
     pub fn mute(&self, scope: &str, enabled: bool, now: i64) -> Result<()> {
-        if enabled {
-            self.execute("INSERT OR IGNORE INTO bus_mutes VALUES(?1)", [scope])?;
+        let changed = if enabled {
+            self.execute("INSERT OR IGNORE INTO bus_mutes VALUES(?1)", [scope])?
         } else {
-            self.execute("DELETE FROM bus_mutes WHERE bot=?1", [scope])?;
+            self.execute("DELETE FROM bus_mutes WHERE bot=?1", [scope])?
+        };
+        if changed != 0 {
+            self.routing_changed.set(true);
         }
         self.audit(now, "mute_changed", scope, scope)?;
         Ok(())

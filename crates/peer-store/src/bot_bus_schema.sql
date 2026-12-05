@@ -28,6 +28,7 @@ CREATE TABLE bus_deliveries (
     UNIQUE(message,recipient)
 );
 CREATE INDEX delivery_ready ON bus_deliveries(recipient,state,can_wake,ready);
+CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);
 CREATE INDEX delivery_merge ON bus_deliveries(recipient,topic,correlation,state,ready);
 CREATE INDEX delivery_expiry ON bus_deliveries(state,expires);
 CREATE INDEX delivery_message ON bus_deliveries(message);

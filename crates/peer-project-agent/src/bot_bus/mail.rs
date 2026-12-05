@@ -47,6 +47,12 @@ impl Delivery<'_> {
         workers: &[WorkerRegistration],
         body: &Body<'_>,
     ) -> store::Result<Envelope> {
+        let mut envelope = self.envelope_template(sender, body);
+        self.address(&mut envelope, bot, workers)?;
+        Ok(envelope)
+    }
+
+    fn envelope_template(&self, sender: &wire::VerifiedSender, body: &Body<'_>) -> Envelope {
         let allowed = if self.deadline.is_some() {
             vec![
                 ReplyDisposition::AcceptedImmediate,
@@ -58,13 +64,13 @@ impl Delivery<'_> {
         } else {
             Vec::new()
         };
-        Ok(Envelope {
-            delivery_id: wire::new_id()?,
+        Envelope {
+            delivery_id: String::new(),
             envelope_kind: self.kind,
             mail_kind: self.mail,
             verified_sender: sender.clone(),
-            recipient_bot_id: bot.sender.bot_id.clone(),
-            recipient_snapshot: worker_snapshot(workers, self.at),
+            recipient_bot_id: String::new(),
+            recipient_snapshot: wire::RecipientLocalSnapshot::default(),
             topic: self.topic,
             correlation_id: self.correlation.into(),
             in_reply_to: self.parent.map(Into::into),
@@ -95,7 +101,19 @@ impl Delivery<'_> {
             attempt: 1,
             received_at_ms: self.at,
             expires_at_ms: self.expires,
-        })
+        }
+    }
+
+    fn address(
+        &self,
+        envelope: &mut Envelope,
+        bot: &BotRuntime,
+        workers: &[WorkerRegistration],
+    ) -> store::Result<()> {
+        envelope.delivery_id = wire::new_id()?;
+        envelope.recipient_bot_id.clone_from(&bot.sender.bot_id);
+        envelope.recipient_snapshot = worker_snapshot(workers, self.at);
+        Ok(())
     }
 }
 pub(super) fn signed(
@@ -248,7 +266,7 @@ impl BotMailHub<'_> {
                     at,
                     expires,
                 };
-                let env = delivery.envelope(
+                let mut env = delivery.envelope(
                     &sender,
                     recipient,
                     &tx.workers_for(&recipient.sender.bot_id)?,
@@ -262,7 +280,7 @@ impl BotMailHub<'_> {
                 tx.deliver(
                     &id,
                     OutboxDelivery {
-                        envelope: &env,
+                        envelope: &mut env,
                         can_wake: r.mail_kind != MailKind::Status,
                         priority: 1,
                         window_ms: None,
@@ -401,7 +419,7 @@ pub(super) fn publish_notice(
         packet: &packet,
     })?;
     let direct = n.reason == "reply";
-    let env = Delivery {
+    let mut env = Delivery {
         kind: if direct {
             EnvelopeKind::DirectMail
         } else {
@@ -427,7 +445,7 @@ pub(super) fn publish_notice(
     let delivery = tx.deliver(
         &id,
         OutboxDelivery {
-            envelope: &env,
+            envelope: &mut env,
             can_wake: wakes,
             priority: 2,
             window_ms: None,
@@ -453,16 +471,19 @@ impl HostBroadcastBus<'_> {
         mut r: wire::BroadcastPublishRequest,
     ) -> Result<Value> {
         r.validate().map_err(reject)?;
-        let at = now();
         let cat = Arc::clone(&self.0.index()?.0);
         let result = self
             .0
             .store
             .transaction(|tx| {
+                // Begin the coalescing window at writer admission, after a
+                // cold catalog load or a wait for another SQLite writer.
+                let at = now();
                 if let Some(id) = tx.replay(bot, &r.idempotency_key, at)? {
                     return Ok(json!({"broadcastId":id,"replayed":true}));
                 }
-                let workers = WorkersByBot::read(tx)?;
+                let routing = self.0.routing(tx)?;
+                let workers = &routing.workers;
                 let sender = signed(&cat, bot, Some(run))?;
                 let issuer = cat.bots.get(bot).ok_or("BUS_BOT_UNAVAILABLE")?;
                 let lease = r
@@ -525,58 +546,53 @@ impl HostBroadcastBus<'_> {
                     created: at,
                     packet: &wire::bounded(&record, wire::PACKET_BYTES)?,
                 })?;
-                let mutes = tx.mutes()?;
+                let wake = r.expects_reply
+                    && r.severity != wire::BroadcastSeverity::Advisory
+                    && r.topic != wire::BroadcastTopic::EnvChanged;
+                let priority = if r.severity == wire::BroadcastSeverity::Urgent {
+                    3
+                } else {
+                    1
+                };
+                let delivery = Delivery {
+                    kind: EnvelopeKind::Broadcast,
+                    mail: if wake {
+                        MailKind::Question
+                    } else {
+                        MailKind::Status
+                    },
+                    topic: Some(r.topic),
+                    action: r.requested_action,
+                    correlation: &corr,
+                    parent: previous.as_deref(),
+                    lease: lease.as_ref(),
+                    deadline: deadline.filter(|_| wake),
+                    at,
+                    expires: at + r.ttl_ms as i64,
+                };
+                let mut env = delivery.envelope_template(
+                    &sender,
+                    &Body {
+                        title: &r.title,
+                        summary: &r.summary,
+                        payload: r.structured_payload.as_ref(),
+                        refs: &r.artifact_refs,
+                    },
+                );
                 let mut edges = Vec::new();
                 let mut new_wake = false;
-                for recipient in cat.bots.values().filter(|b| {
-                    b.matches(
-                        workers.get(&b.sender.bot_id),
-                        issuer,
-                        &r,
-                        &mutes,
-                        lease.as_ref(),
-                    )
-                }) {
-                    let wake = r.expects_reply
-                        && r.severity != wire::BroadcastSeverity::Advisory
-                        && r.topic != wire::BroadcastTopic::EnvChanged;
-                    let env = Delivery {
-                        kind: EnvelopeKind::Broadcast,
-                        mail: if wake {
-                            MailKind::Question
-                        } else {
-                            MailKind::Status
-                        },
-                        topic: Some(r.topic),
-                        action: r.requested_action,
-                        correlation: &corr,
-                        parent: previous.as_deref(),
-                        lease: lease.as_ref(),
-                        deadline: deadline.filter(|_| wake),
-                        at,
-                        expires: at + r.ttl_ms as i64,
+                for recipient in cat.bots.values() {
+                    let active = workers.get(&recipient.sender.bot_id);
+                    if !recipient.matches(active, issuer, &r, &routing.mutes, lease.as_ref()) {
+                        continue;
                     }
-                    .envelope(
-                        &sender,
-                        recipient,
-                        workers.get(&recipient.sender.bot_id),
-                        &Body {
-                            title: &r.title,
-                            summary: &r.summary,
-                            payload: r.structured_payload.as_ref(),
-                            refs: &r.artifact_refs,
-                        },
-                    )?;
+                    delivery.address(&mut env, recipient, active)?;
                     let write = tx.deliver(
                         &id,
                         OutboxDelivery {
-                            envelope: &env,
+                            envelope: &mut env,
                             can_wake: wake,
-                            priority: if r.severity == wire::BroadcastSeverity::Urgent {
-                                3
-                            } else {
-                                1
-                            },
+                            priority,
                             window_ms: Some(self.0.window_ms),
                         },
                     )?;

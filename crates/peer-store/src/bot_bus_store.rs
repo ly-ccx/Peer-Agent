@@ -5,10 +5,14 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -71,11 +75,15 @@ pub struct BotBusStore {
     identity: crate::sqlite_file::SqliteFile,
     writer: Arc<Mutex<()>>,
     connection: Mutex<Connection>,
+    routing_revision: AtomicU64,
     listener: Option<Box<dyn Fn(CommittedBusChanges, CommitTiming) + Send + Sync>>,
 }
 pub struct BusTransaction<'a> {
     sql: &'a Transaction<'a>,
-    changes: std::cell::RefCell<CommittedBusChanges>,
+    changes: RefCell<CommittedBusChanges>,
+    routing_revision: u64,
+    routing_changed: Cell<bool>,
+    delivery_bytes: RefCell<Vec<u8>>,
 }
 
 pub struct OutboxMessage<'a> {
@@ -87,7 +95,7 @@ pub struct OutboxMessage<'a> {
     pub packet: &'a [u8],
 }
 pub struct OutboxDelivery<'a> {
-    pub envelope: &'a BotBusDeliveryEnvelope,
+    pub envelope: &'a mut BotBusDeliveryEnvelope,
     pub can_wake: bool,
     pub priority: u8,
     pub window_ms: Option<u16>,
@@ -148,15 +156,22 @@ impl BotBusStore {
              PRAGMA cache_size=-512;
              PRAGMA auto_vacuum=INCREMENTAL;
              PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;",
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA wal_autocheckpoint=4000;",
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => tx.execute_batch(include_str!("bot_bus_schema.sql"))?,
-            1 => {}
+            1 => tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);",
+            )?,
             _ => return Err("BUS_SCHEMA_UNSUPPORTED".into()),
         }
         root.check_current().map_err(|_| "BUS_STORAGE_CHANGED")?;
+        identity
+            .check_current()
+            .map_err(|_| "BUS_STORAGE_CHANGED")?;
         tx.commit()?;
         drop(guard);
         Ok(Self {
@@ -164,6 +179,7 @@ impl BotBusStore {
             root,
             identity,
             connection: Mutex::new(db),
+            routing_revision: AtomicU64::new(0),
             listener: None,
         })
     }
@@ -187,15 +203,16 @@ impl BotBusStore {
             .lock()
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        self.identity
-            .check_current()
-            .map_err(|_| "BUS_STORAGE_CHANGED")?;
         let batch = BusTransaction {
             sql: &tx,
             changes: Default::default(),
+            routing_revision: self.routing_revision.load(Ordering::Relaxed),
+            routing_changed: Cell::new(false),
+            delivery_bytes: RefCell::default(),
         };
         let value = f(&batch)?;
         let changes = batch.changes.into_inner();
+        let routing_changed = batch.routing_changed.get();
         self.root
             .check_current()
             .map_err(|_| "BUS_STORAGE_CHANGED")?;
@@ -208,6 +225,9 @@ impl BotBusStore {
             started,
             finished: Instant::now(),
         };
+        if routing_changed {
+            self.routing_revision.fetch_add(1, Ordering::Relaxed);
+        }
         drop(db);
         drop(guard);
         if let Some(listener) = &self.listener {
@@ -238,6 +258,17 @@ impl BotBusStore {
     }
 }
 impl BusTransaction<'_> {
+    /// Compare revisions on the same connection inside its IMMEDIATE transaction.
+    /// SQLite tracks commits by other connections. The local revision tracks
+    /// committed worker and mute changes made on this connection.
+    pub fn routing_revision(&self) -> Result<(u64, u64)> {
+        if self.routing_changed.get() {
+            return Err("BUS_ROUTING_ALREADY_CHANGED".into());
+        }
+        let external = self.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((external, self.routing_revision))
+    }
+
     fn query_row<T>(
         &self,
         sql: &str,
@@ -276,39 +307,37 @@ impl BusTransaction<'_> {
     }
     pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<DeliveryWrite> {
         let env = delivery.envelope;
-        let recipient = &env.recipient_bot_id;
         let now = env.received_at_ms;
-        let topic = env.topic.map(|t| {
-            serde_json::to_value(t)
-                .expect("topic")
-                .as_str()
-                .expect("string")
-                .to_owned()
-        });
+        let topic = env.topic.as_ref().map(wire::BroadcastTopic::as_str);
         let ready = now.saturating_add(i64::from(delivery.window_ms.unwrap_or(0)));
+        let mut bytes = self.delivery_bytes.borrow_mut();
         if let Some(window) = delivery.window_ms {
             if !(250..=1000).contains(&window) || topic.is_none() {
                 return Err(wire::INVALID.into());
             }
             let prior: Option<(String,u32)>=self.query_row(
                 "SELECT d.id,d.coalesced FROM bus_deliveries d INDEXED BY delivery_merge JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.topic=?2 AND d.correlation=?3 AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4 AND m.issuer=?6 ORDER BY d.ready LIMIT 1",
-                params![recipient,topic,env.correlation_id,now,delivery.can_wake,env.verified_sender.bot_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            if let Some((id, count)) = prior {
-                let mut merged = env.clone();
-                merged.delivery_id = id.clone();
-                merged.coalesced_count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
-                let bytes = wire::bounded(&merged, wire::PACKET_BYTES)?;
-                self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes,merged.coalesced_count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
+                params![env.recipient_bot_id,topic,env.correlation_id,now,delivery.can_wake,env.verified_sender.bot_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((mut id, count)) = prior {
+                let count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
+                std::mem::swap(&mut env.delivery_id, &mut id);
+                let original_count = std::mem::replace(&mut env.coalesced_count, count);
+                let encoded = encode_delivery(env, &mut bytes);
+                std::mem::swap(&mut env.delivery_id, &mut id);
+                env.coalesced_count = original_count;
+                encoded?;
+                self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes.as_slice(),count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
                 return Ok(DeliveryWrite::Merged);
             }
         }
-        let bytes = wire::bounded(env, wire::PACKET_BYTES)?;
+        encode_delivery(env, &mut bytes)?;
+        let recipient = &env.recipient_bot_id;
         let inserted = self.execute(
             "INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope)
              SELECT ?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13
-             WHERE NOT EXISTS(SELECT 1 FROM bus_deliveries WHERE recipient=?3 AND expires>?14
+             WHERE NOT EXISTS(SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox WHERE recipient=?3 AND expires>?14
                  AND state IN ('pending','delivering','awaiting_async_reply') LIMIT 1 OFFSET 63)",
-            params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,ready,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes,now],
+            params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,ready,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes.as_slice(),now],
         )?;
         if inserted == 0 {
             return Err("BUS_INBOX_FULL".into());
@@ -345,6 +374,16 @@ impl BusTransaction<'_> {
     }
 }
 
+fn encode_delivery(envelope: &BotBusDeliveryEnvelope, bytes: &mut Vec<u8>) -> Result<()> {
+    bytes.clear();
+    bytes.reserve(1024);
+    serde_json::to_writer(&mut *bytes, envelope).map_err(|_| wire::INVALID)?;
+    if bytes.len() > wire::PACKET_BYTES {
+        return Err(wire::TOO_LARGE.into());
+    }
+    Ok(())
+}
+
 mod leases;
 mod lifecycle;
 pub use leases::{LeaseChange, LeaseRequest, StoredLease, WorkerRegistration};
@@ -355,7 +394,7 @@ mod wal_tests {
     use super::*;
 
     #[test]
-    fn bot_bus_sets_normal_synchronous_on_each_connection() {
+    fn bot_bus_configures_wal_on_each_connection() {
         let home = tempfile::tempdir().unwrap();
         let first = BotBusStore::open(home.path()).unwrap();
         let second = BotBusStore::open(home.path()).unwrap();
@@ -367,8 +406,45 @@ mod wal_tests {
             let sync: u8 = connection
                 .pragma_query_value(None, "synchronous", |row| row.get(0))
                 .unwrap();
+            let temp_store: u8 = connection
+                .pragma_query_value(None, "temp_store", |row| row.get(0))
+                .unwrap();
+            let checkpoint_pages: u64 = connection
+                .pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))
+                .unwrap();
             assert_eq!(journal, "wal");
             assert_eq!(sync, 1);
+            assert_eq!(temp_store, 2);
+            assert_eq!(checkpoint_pages, 4000);
         }
+    }
+
+    #[test]
+    fn bot_bus_existing_schema_gets_covering_inbox_index() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BotBusStore::open(home.path()).unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP INDEX delivery_inbox")
+            .unwrap();
+        drop(store);
+
+        let store = BotBusStore::open(home.path()).unwrap();
+        let connection = store.connection.lock().unwrap();
+        let plan: String = connection
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM bus_deliveries
+                 WHERE recipient=?1 AND expires>?2
+                   AND state IN ('pending','delivering','awaiting_async_reply') LIMIT 1 OFFSET 63",
+                params!["bot", 0],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("USING COVERING INDEX delivery_inbox"),
+            "{plan}"
+        );
     }
 }

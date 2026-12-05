@@ -138,7 +138,9 @@ impl BusTransaction<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn finish_worker(&self, id: &str) -> Result<()> {
-        self.execute("DELETE FROM worker_registrations WHERE id=?1", [id])?;
+        if self.execute("DELETE FROM worker_registrations WHERE id=?1", [id])? != 0 {
+            self.routing_changed.set(true);
+        }
         Ok(())
     }
     /// Registration and lease reservation share the SQLite writer lock across hosts.
@@ -159,6 +161,7 @@ impl BusTransaction<'_> {
         let clear = self.worker_admissible(w)?;
         if clear {
             self.execute("INSERT INTO worker_registrations(id,bot,session,title,resource_tags,started,host) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![w.id,w.bot,w.session,w.title,serde_json::to_string(&w.resource_tags).map_err(|_|wire::INVALID)?,w.started,w.host])?;
+            self.routing_changed.set(true);
         }
         Ok(clear)
     }

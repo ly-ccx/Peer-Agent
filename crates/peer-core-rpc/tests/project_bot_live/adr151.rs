@@ -281,10 +281,14 @@ async fn adr151_g03_p06_model_wakes_from_twenty_updates() {
         "real-managed-registration",
     );
     let permit = bus.register(reg).unwrap().unwrap();
+    // Start the burst with the same warm 200-Bot catalog as a running host.
+    // Opening and reading the profiles is setup, outside the 500 ms window.
+    assert_eq!(bus.list().unwrap()["bots"].as_array().unwrap().len(), 200);
     let corr = new_id().unwrap();
+    let started = std::time::Instant::now();
 
     for i in 0..20 {
-        let r=HostBroadcastBus(&bus).publish(&issuer,"run",None,serde_json::from_value(json!({"topic":"host.gpu.exclusive","severity":"coordination","correlationId":corr,"idempotencyKey":i.to_string(),"targetFilter":{"activityStates":["running_heavy_worker"]},"requestedAction":"report_eta","title":"GPU","summary":"ETA?","expectsReply":true})).unwrap()).unwrap();
+        let r=HostBroadcastBus(&bus).publish(&issuer,"run",None,serde_json::from_value(json!({"topic":"host.gpu.exclusive","severity":"coordination","correlationId":corr,"idempotencyKey":i.to_string(),"targetFilter":{"activityStates":["running_heavy_worker"]},"requestedAction":"report_eta","title":"GPU","summary":"ETA?","expectsReply":true})).unwrap()).unwrap_or_else(|err| panic!("update {i} at {:?}: {err}", started.elapsed()));
         assert_eq!(r["recipients"], 1);
     }
     daemon

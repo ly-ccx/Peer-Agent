@@ -1,6 +1,7 @@
 use super::*;
 use crate::{BotProfileStore, CreateBotProfile, NativeProjectHost, ProjectRegistry};
 use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
 use wire::{BroadcastPublishRequest, HostResourceKind, MailKind};
 
@@ -129,6 +130,7 @@ fn adr151_g03_p06() {
         .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(200);
     let _workers = heavy_workers(&f);
+    f.bus.list().unwrap();
     let corr = wire::new_id().unwrap();
     let start = Instant::now();
     for i in 0..20 {
@@ -163,6 +165,35 @@ fn adr151_g03_p06() {
 }
 
 #[test]
+fn adr151_broadcast_routing_observes_local_and_external_commits() {
+    let f = Fixture::new(2);
+    let external = Arc::new(BotBus::open(f.home.path()).unwrap());
+    let corr = wire::new_id().unwrap();
+    let recipients = |key| f.publish(0, &corr, key, false).unwrap()["recipients"].clone();
+    let work = || worker(&plan(&f.ids[1], "build"), &f.ids[1], "build");
+
+    assert_eq!(recipients("idle"), 0);
+    let local_worker = f.bus.register(work()).unwrap().unwrap();
+    assert_eq!(recipients("local-worker"), 1);
+    f.bus
+        .store
+        .transaction(|tx| tx.mute("*", true, now()))
+        .unwrap();
+    assert_eq!(recipients("local-mute"), 0);
+    external
+        .store
+        .transaction(|tx| tx.mute("*", false, now()))
+        .unwrap();
+    assert_eq!(recipients("external-unmute"), 1);
+    drop(local_worker);
+    assert_eq!(recipients("local-finished"), 0);
+    let external_worker = external.register(work()).unwrap().unwrap();
+    assert_eq!(recipients("external-worker"), 1);
+    drop(external_worker);
+    assert_eq!(recipients("external-finished"), 0);
+}
+
+#[test]
 fn adr151_p01_p02() {
     let _stress = BUS_STRESS_WORKLOAD
         .lock()
@@ -172,6 +203,7 @@ fn adr151_p01_p02() {
     f.bus.list().unwrap();
     let mut filtering = Vec::new();
     let mut wal_sync = Vec::new();
+    let mut outside_commit = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
         let start = Instant::now();
@@ -179,12 +211,16 @@ fn adr151_p01_p02() {
             f.publish(0, &id, &format!("measure-{i}"), false).unwrap()["recipients"],
             10
         );
-        filtering.push(start.elapsed());
+        let elapsed = start.elapsed();
         let timing = f.bus.last_commit.lock().unwrap().unwrap();
-        wal_sync.push(timing.finished.duration_since(timing.started));
+        let commit = timing.finished.duration_since(timing.started);
+        filtering.push(elapsed);
+        wal_sync.push(commit);
+        outside_commit.push(elapsed.saturating_sub(commit));
     }
     let p02 = pct(&mut filtering, 95);
     let wal = pct(&mut wal_sync, 95);
+    let non_commit = pct(&mut outside_commit, 95);
     let lease = HostResourceLease(&f.bus)
         .request(
             &f.ids[0],
@@ -205,7 +241,9 @@ fn adr151_p01_p02() {
         checks.push(start.elapsed());
     }
     let p01 = pct(&mut checks, 99);
-    println!("P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6}");
+    println!(
+        "P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6} outside_commit_p95_ms={non_commit:.6}"
+    );
     assert!(p01 < 0.05);
     // ADR 151 §6.2 allows a separate ceiling for NTFS debug builds.
     let p02_limit = if cfg!(all(windows, debug_assertions)) {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{BotProfileStore, ProjectRegistry};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use wire::{BotActivityPredicate as Activity, BroadcastTopic as Topic};
 
 #[derive(Clone)]
@@ -108,30 +109,51 @@ fn file_revision(path: &Path) -> FileRevision {
 #[derive(Default)]
 pub struct ActiveRuntimeIndex {
     pub(super) bots: HashMap<String, BotRuntime>,
-    revision: [FileRevision; 2],
+    catalog_files: [(PathBuf, FileRevision); 2],
     profiles: Vec<(PathBuf, FileRevision)>,
 }
 impl ActiveRuntimeIndex {
-    fn revision(home: &Path) -> [FileRevision; 2] {
-        let registry = ProjectRegistry::new(home);
-        [
-            registry.file_path(),
-            &home.join(crate::global_preferences::SETTINGS),
-        ]
-        .map(file_revision)
-    }
-    pub(super) fn changed(&self, home: &Path) -> bool {
-        self.revision != Self::revision(home)
-    }
-    pub(super) fn profiles_changed(&self) -> bool {
-        self.profiles
+    pub(super) fn changed(&self) -> bool {
+        self.catalog_files
             .iter()
             .any(|(path, revision)| *revision != file_revision(path))
     }
+    pub(super) fn profiles_changed(&self, scan: &mut ProfileScan) -> bool {
+        const PERIOD: Duration = Duration::from_secs(1);
+        let now = Instant::now();
+        let count = self.profiles.len();
+        // Spread profile stats across frequent accesses. The first access after
+        // an idle interval still observes all profile changes made while idle.
+        let idle = now.duration_since(scan.last_access) >= PERIOD;
+        let elapsed = now.duration_since(scan.started).min(PERIOD);
+        let until = if idle {
+            count
+        } else {
+            (count as u128 * elapsed.as_nanos() / PERIOD.as_nanos()) as usize
+        };
+        let from = if idle { 0 } else { scan.checked };
+        let changed = self.profiles[from..until]
+            .iter()
+            .any(|(path, revision)| *revision != file_revision(path));
+        if until == count {
+            *scan = ProfileScan::new(now);
+        } else if !changed {
+            scan.checked = until;
+            scan.last_access = now;
+        }
+        changed
+    }
     pub fn refresh(&mut self, home: &Path) -> Result<()> {
-        let revision = Self::revision(home);
-        let global_visible = crate::global_bot_preferences(home)?.visible;
         let registry = ProjectRegistry::new(home);
+        let catalog_files = [
+            registry.file_path().to_path_buf(),
+            home.join(crate::global_preferences::SETTINGS),
+        ]
+        .map(|path| {
+            let revision = file_revision(&path);
+            (path, revision)
+        });
+        let global_visible = crate::global_bot_preferences(home)?.visible;
         let profiles = BotProfileStore::new(home);
         let teams = crate::bot_teams::read_teams(home)?;
         let members: HashMap<_, _> = teams
@@ -177,9 +199,25 @@ impl ActiveRuntimeIndex {
             );
         }
         self.bots = bots;
-        self.revision = revision;
+        self.catalog_files = catalog_files;
         self.profiles = profile_revisions;
         Ok(())
+    }
+}
+
+pub(super) struct ProfileScan {
+    started: Instant,
+    last_access: Instant,
+    checked: usize,
+}
+
+impl ProfileScan {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_access: now,
+            checked: 0,
+        }
     }
 }
 
@@ -196,6 +234,33 @@ impl WorkersByBot {
 
     pub(super) fn get(&self, bot: &str) -> &[WorkerRegistration] {
         self.0.get(bot).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
+pub(super) struct RoutingSnapshot {
+    pub(super) workers: WorkersByBot,
+    pub(super) mutes: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct RoutingCache {
+    snapshot: Option<((u64, u64), Arc<RoutingSnapshot>)>,
+}
+
+impl RoutingCache {
+    pub(super) fn read(&mut self, tx: &BusTransaction<'_>) -> store::Result<Arc<RoutingSnapshot>> {
+        let revision = tx.routing_revision()?;
+        if let Some((current, snapshot)) = &self.snapshot
+            && *current == revision
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        let snapshot = Arc::new(RoutingSnapshot {
+            workers: WorkersByBot::read(tx)?,
+            mutes: tx.mutes()?,
+        });
+        self.snapshot = Some((revision, Arc::clone(&snapshot)));
+        Ok(snapshot)
     }
 }
 

@@ -76,6 +76,21 @@ pub enum BroadcastTopic {
     LeaseReleased,
 }
 
+impl BroadcastTopic {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::GpuExclusive => "host.gpu.exclusive",
+            Self::HeavyBuild => "host.compute.heavy_build",
+            Self::AudioExclusive => "host.audio.exclusive",
+            Self::PortConflict => "host.port.conflict",
+            Self::EnvChanged => "host.env.changed",
+            Self::SharedRepo => "repo.shared.updated",
+            Self::ReleaseTrain => "release.train.status",
+            Self::LeaseReleased => "host.lease.released",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BroadcastSeverity {
