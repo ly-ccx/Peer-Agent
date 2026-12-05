@@ -44,6 +44,7 @@ impl Delivery<'_> {
         &self,
         sender: &wire::VerifiedSender,
         bot: &BotRuntime,
+        workers: &[WorkerRegistration],
         body: &Body<'_>,
     ) -> store::Result<Envelope> {
         let allowed = if self.deadline.is_some() {
@@ -63,7 +64,7 @@ impl Delivery<'_> {
             mail_kind: self.mail,
             verified_sender: sender.clone(),
             recipient_bot_id: bot.sender.bot_id.clone(),
-            recipient_snapshot: bot.snapshot(self.at),
+            recipient_snapshot: worker_snapshot(workers, self.at),
             topic: self.topic,
             correlation_id: self.correlation.into(),
             in_reply_to: self.parent.map(Into::into),
@@ -189,7 +190,7 @@ impl BotMailHub<'_> {
             }
             Some(at + wait)
         };
-        let mut cat = self.0.index()?;
+        let cat = self.0.index()?;
         let result = self
             .0
             .store
@@ -197,7 +198,6 @@ impl BotMailHub<'_> {
                 if let Some(id) = tx.replay(bot, &r.idempotency_key, at)? {
                     return Ok(json!({"messageId":id,"replayed":true}));
                 }
-                cat.0.bind_workers(tx.workers()?);
                 let sender = signed(&cat.0, bot, Some(run))?;
                 let recipient = cat
                     .0
@@ -251,6 +251,7 @@ impl BotMailHub<'_> {
                 let env = delivery.envelope(
                     &sender,
                     recipient,
+                    &tx.workers_for(&recipient.sender.bot_id)?,
                     &Body {
                         title: &r.title,
                         summary: &r.summary,
@@ -275,7 +276,7 @@ impl BotMailHub<'_> {
     }
     pub fn reply(&self, bot: &str, run: &str, ack: wire::BotBusAckAndReply) -> Result<Value> {
         ack.validate().map_err(reject)?;
-        let mut cat = self.0.index()?;
+        let cat = self.0.index()?;
         let at = now();
         let result = self
             .0
@@ -320,7 +321,6 @@ impl BotMailHub<'_> {
                         grant = tx.lease(&ctx.lease_id)?;
                     }
                 }
-                cat.0.bind_workers(tx.workers()?);
                 let sender = signed(&cat.0, bot, Some(run))?;
                 tx.check_route(bot, &env.verified_sender.bot_id, &env.correlation_id, at)?;
                 tx.rate(bot, false, at)?;
@@ -421,7 +421,7 @@ pub(super) fn publish_notice(
         at: n.at,
         expires: n.at + 600_000,
     }
-    .envelope(n.sender, recipient, &n.body)?;
+    .envelope(n.sender, recipient, &tx.workers_for(n.to)?, &n.body)?;
     let m = tx.mutes()?;
     let wakes = !m.contains("*") && !m.contains(n.to) && !m.contains(&n.sender.bot_id);
     let delivery = tx.deliver(
@@ -454,7 +454,7 @@ impl HostBroadcastBus<'_> {
     ) -> Result<Value> {
         r.validate().map_err(reject)?;
         let at = now();
-        let mut cat = self.0.index()?;
+        let cat = Arc::clone(&self.0.index()?.0);
         let result = self
             .0
             .store
@@ -462,9 +462,9 @@ impl HostBroadcastBus<'_> {
                 if let Some(id) = tx.replay(bot, &r.idempotency_key, at)? {
                     return Ok(json!({"broadcastId":id,"replayed":true}));
                 }
-                cat.0.bind_workers(tx.workers()?);
-                let sender = signed(&cat.0, bot, Some(run))?;
-                let issuer = cat.0.bots.get(bot).ok_or("BUS_BOT_UNAVAILABLE")?;
+                let workers = WorkersByBot::read(tx)?;
+                let sender = signed(&cat, bot, Some(run))?;
+                let issuer = cat.bots.get(bot).ok_or("BUS_BOT_UNAVAILABLE")?;
                 let lease = r
                     .lease_ref
                     .as_ref()
@@ -528,12 +528,15 @@ impl HostBroadcastBus<'_> {
                 let mutes = tx.mutes()?;
                 let mut edges = Vec::new();
                 let mut new_wake = false;
-                for recipient in cat
-                    .0
-                    .bots
-                    .values()
-                    .filter(|b| b.matches(issuer, &r, &mutes, lease.as_ref()))
-                {
+                for recipient in cat.bots.values().filter(|b| {
+                    b.matches(
+                        workers.get(&b.sender.bot_id),
+                        issuer,
+                        &r,
+                        &mutes,
+                        lease.as_ref(),
+                    )
+                }) {
                     let wake = r.expects_reply
                         && r.severity != wire::BroadcastSeverity::Advisory
                         && r.topic != wire::BroadcastTopic::EnvChanged;
@@ -556,6 +559,7 @@ impl HostBroadcastBus<'_> {
                     .envelope(
                         &sender,
                         recipient,
+                        workers.get(&recipient.sender.bot_id),
                         &Body {
                             title: &r.title,
                             summary: &r.summary,

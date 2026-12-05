@@ -101,6 +101,33 @@ impl BusTransaction<'_> {
         })?
         .collect::<rusqlite::Result<_>>()?)
     }
+    // Timeline rows carry a small text preview. Full packets and approval joins
+    // remain behind the explicit message and delivery lookups.
+    pub fn audit_subject(&self, id: &str) -> Result<Option<(&'static str, Option<String>)>> {
+        let title: Option<Option<String>> = self
+            .query_row(
+                "SELECT substr(json_extract(CAST(envelope AS TEXT), '$.title'), 1, 120)
+             FROM bus_deliveries WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(title) = title {
+            return Ok(Some(("delivery", title)));
+        }
+        let title: Option<Option<String>> = self
+            .query_row(
+                "SELECT substr(COALESCE(
+                json_extract(CAST(packet AS TEXT), '$.title'),
+                json_extract(CAST(packet AS TEXT), '$.request.title')
+             ), 1, 120) FROM bus_messages WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(title.map(|title| ("message", title)))
+    }
+
     pub fn mute(&self, scope: &str, enabled: bool, now: i64) -> Result<()> {
         if enabled {
             self.execute("INSERT OR IGNORE INTO bus_mutes VALUES(?1)", [scope])?;

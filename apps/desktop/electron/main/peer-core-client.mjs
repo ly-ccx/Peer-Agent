@@ -171,6 +171,7 @@ export function createPeerCoreClient(options = {}) {
     clientInfo = { name: 'peer-desktop', version: '0.0.0' },
     externalCapabilities = [],
     onNotification = null,
+    onReady = null,
     hostHandlers = {},
     embeddedBrowserHost = null,
     onUnexpectedExit = null,
@@ -660,6 +661,7 @@ export function createPeerCoreClient(options = {}) {
         ? [...initResult.capabilities.registeredExternalCapabilities]
         : [];
       state = 'ready';
+      reportReady();
       return initResult;
     } catch (error) {
       if (generation === childGeneration && state !== 'disposing' && state !== 'disposed') {
@@ -819,6 +821,7 @@ export function createPeerCoreClient(options = {}) {
         : [];
       daemonChannel.initialized = true;
       state = 'ready';
+      reportReady();
       for (const line of daemonChannel.startupFrames) {
         handleInboundMessage(daemonChannel, generation, line);
       }
@@ -1100,6 +1103,14 @@ export function createPeerCoreClient(options = {}) {
     }
     await start();
     return status();
+  }
+
+  function reportReady() {
+    try {
+      onReady?.();
+    } catch (error) {
+      logger?.warn?.('[peer-core] readiness handler threw:', error?.message || error);
+    }
   }
 
   function request(method, params = {}, optionsArg = {}) {

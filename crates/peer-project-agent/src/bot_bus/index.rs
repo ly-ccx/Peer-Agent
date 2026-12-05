@@ -8,30 +8,34 @@ pub struct BotRuntime {
     pub sender: wire::VerifiedSender,
     pub team: Option<String>,
     pub repos: Vec<String>,
-    pub workers: Vec<WorkerRegistration>,
 }
-impl BotRuntime {
-    pub fn snapshot(&self, now: i64) -> wire::RecipientLocalSnapshot {
-        wire::RecipientLocalSnapshot {
-            active_workers: self
-                .workers
-                .iter()
-                .map(|w| wire::ActiveWorkerSnapshot {
-                    run_id: w.session.clone(),
-                    task_title: w.title.clone(),
-                    elapsed_sec: now.saturating_sub(w.started).max(0) as u64 / 1000,
-                    resource_tags: w.resource_tags.clone(),
-                })
-                .collect(),
-        }
-    }
-    fn heavy(&self) -> bool {
-        self.workers
+pub(super) fn worker_snapshot(
+    workers: &[WorkerRegistration],
+    now: i64,
+) -> wire::RecipientLocalSnapshot {
+    wire::RecipientLocalSnapshot {
+        active_workers: workers
             .iter()
-            .any(|w| w.conflicts(wire::HostResourceKind::HeavyBuildSlots))
+            .map(|w| wire::ActiveWorkerSnapshot {
+                run_id: w.session.clone(),
+                task_title: w.title.clone(),
+                elapsed_sec: now.saturating_sub(w.started).max(0) as u64 / 1000,
+                resource_tags: w.resource_tags.clone(),
+            })
+            .collect(),
     }
+}
+
+fn heavy(workers: &[WorkerRegistration]) -> bool {
+    workers
+        .iter()
+        .any(|w| w.conflicts(wire::HostResourceKind::HeavyBuildSlots))
+}
+
+impl BotRuntime {
     pub fn matches(
         &self,
+        workers: &[WorkerRegistration],
         issuer: &Self,
         r: &wire::BroadcastPublishRequest,
         mutes: &HashSet<String>,
@@ -53,13 +57,11 @@ impl BotRuntime {
             return false;
         }
         let topic = match r.topic {
-            Topic::GpuExclusive => self
-                .workers
+            Topic::GpuExclusive => workers
                 .iter()
                 .any(|w| w.conflicts(wire::HostResourceKind::GpuExclusive)),
-            Topic::HeavyBuild => self.heavy(),
-            Topic::AudioExclusive => self
-                .workers
+            Topic::HeavyBuild => heavy(workers),
+            Topic::AudioExclusive => workers
                 .iter()
                 .any(|w| w.conflicts(wire::HostResourceKind::AudioRealtime)),
             Topic::PortConflict => {
@@ -72,7 +74,7 @@ impl BotRuntime {
                         .map(wire::HostResourceKind::LocalPort)
                 });
                 matches!(port, Some(wire::HostResourceKind::LocalPort(_)))
-                    && port.is_some_and(|kind| self.workers.iter().any(|w| w.conflicts(kind)))
+                    && port.is_some_and(|kind| workers.iter().any(|w| w.conflicts(kind)))
             }
             Topic::EnvChanged => true,
             Topic::SharedRepo => self.repos.iter().any(|p| issuer.repos.contains(p)),
@@ -83,16 +85,16 @@ impl BotRuntime {
             && (f.team_ids.is_empty()
                 || self.team.as_ref().is_some_and(|id| f.team_ids.contains(id)))
             && (f.resource_tags_any.is_empty()
-                || self.workers.iter().any(|w| {
+                || workers.iter().any(|w| {
                     w.resource_tags
                         .iter()
                         .any(|t| f.resource_tags_any.contains(t))
                 }))
             && (f.activity_states.is_empty()
                 || f.activity_states.iter().any(|a| match a {
-                    Activity::Idle => self.workers.is_empty(),
-                    Activity::RunningAnyWorker => !self.workers.is_empty(),
-                    Activity::RunningHeavyWorker => self.heavy(),
+                    Activity::Idle => workers.is_empty(),
+                    Activity::RunningAnyWorker => !workers.is_empty(),
+                    Activity::RunningHeavyWorker => heavy(workers),
                 }))
     }
 }
@@ -171,7 +173,6 @@ impl ActiveRuntimeIndex {
                     sender,
                     team: team.map(|t| t.id.clone()),
                     repos,
-                    workers: Vec::new(),
                 },
             );
         }
@@ -180,17 +181,24 @@ impl ActiveRuntimeIndex {
         self.profiles = profile_revisions;
         Ok(())
     }
-    pub(super) fn bind_workers(&mut self, workers: Vec<WorkerRegistration>) {
-        for bot in self.bots.values_mut() {
-            bot.workers.clear();
+}
+
+pub(super) struct WorkersByBot(HashMap<String, Vec<WorkerRegistration>>);
+
+impl WorkersByBot {
+    pub(super) fn read(tx: &BusTransaction<'_>) -> store::Result<Self> {
+        let mut workers = HashMap::<_, Vec<_>>::new();
+        for worker in tx.workers()? {
+            workers.entry(worker.bot.clone()).or_default().push(worker);
         }
-        for w in workers {
-            if let Some(bot) = self.bots.get_mut(&w.bot) {
-                bot.workers.push(w)
-            }
-        }
+        Ok(Self(workers))
+    }
+
+    pub(super) fn get(&self, bot: &str) -> &[WorkerRegistration] {
+        self.0.get(bot).map(Vec::as_slice).unwrap_or_default()
     }
 }
+
 #[derive(Clone, Default)]
 pub struct ActiveLeaseTable(Arc<RwLock<HashMap<wire::HostResourceKind, String>>>);
 impl ActiveLeaseTable {

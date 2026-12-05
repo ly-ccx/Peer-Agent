@@ -1,3 +1,5 @@
+import { InterBotTimeline } from '../bot-bus/InterBotTimeline';
+import type { BotNames } from '../bot-bus/presentation';
 import { isGlobalBotProfile } from '@peer-agent/protocol';
 import { createPortal } from 'react-dom';
 import { useBotDetailWorkspace } from './useBotDetailWorkspace';
@@ -81,6 +83,9 @@ export function BotProfileDrawer({
   taskContext,
   onTaskConversation,
   replayEntrance = true,
+  botBusNames,
+  botBusReveal = 0,
+  onBotBusRevealed,
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
@@ -110,6 +115,9 @@ export function BotProfileDrawer({
   readonly taskContext: TaskConversationContext | null;
   readonly onTaskConversation: (request: Omit<TaskConversationRequest, 'id'>) => void;
   readonly replayEntrance?: boolean;
+  readonly botBusNames?: BotNames;
+  readonly botBusReveal?: number;
+  readonly onBotBusRevealed?: () => void;
 }) {
   const detailTitle = inspect ? i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess') : profile.displayName;
   const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect);
@@ -413,6 +421,9 @@ export function BotProfileDrawer({
           }}
         />
       ) : null}
+      {visible && botBusNames && memory.tab === 'tasks' && !memory.sessionId && (
+        <InterBotTimeline i18n={i18n} names={botBusNames} reveal={botBusReveal} visible={!classicScene} onRevealed={onBotBusRevealed} />
+      )}
       {memory.tab === 'tasks' && memory.sessionId && taskDetail ? (
         <SessionDetail key={memory.sessionId}
           embedded={embedded}

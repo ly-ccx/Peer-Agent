@@ -1,3 +1,4 @@
+import { botBusZh, botBusEn, type BotBusTranslationKey } from './bot-bus.ts';
 import { skillMarketZh, skillMarketEn, type SkillMarketTranslationKey } from './skill-market.ts';
 import { mcpZh, mcpEn, type McpTranslationKey } from './mcp.ts';
 import { persistentWorkspaceZh, persistentWorkspaceEn, type PersistentWorkspaceKey } from './persistent-workspace.ts';
@@ -16,6 +17,7 @@ export const DEFAULT_LOCALE: LocaleCode = 'zh-CN';
 export const AVAILABLE_LOCALES = ['zh-CN', 'en-US'] as const satisfies readonly LocaleCode[];
 
 export type TranslationKey =
+  | BotBusTranslationKey
   | PersistentWorkspaceKey
   | 'workspace.scheduleDetails'
   | GlobalBotTranslationKey
@@ -1838,6 +1840,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'workspace.approval.allow_always': '始终允许',
     'workspace.approval.openRule': '查看授权',
     ...globalBotZh,
+    ...botBusZh,
     ...skillMarketZh,
     ...mcpZh,
     ...formsZh,
@@ -3634,6 +3637,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'workspace.approval.allow_always': 'Always allow',
     'workspace.approval.openRule': 'View permission',
     ...globalBotEn,
+    ...botBusEn,
     ...skillMarketEn,
     ...mcpEn,
     ...formsEn,

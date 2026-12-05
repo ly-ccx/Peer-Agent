@@ -13,6 +13,7 @@ use std::{
 use tokio::sync::{Notify, broadcast};
 mod index;
 pub use index::{ActiveLeaseTable, ActiveRuntimeIndex, BotRuntime};
+use index::{WorkersByBot, worker_snapshot};
 mod mail;
 mod resource;
 pub(crate) mod tools;
@@ -37,7 +38,7 @@ fn reject(code: &'static str) -> ProjectError {
 pub struct BotBus {
     pub store: BotBusStore,
     home: PathBuf,
-    index: Mutex<(ActiveRuntimeIndex, Option<Instant>)>,
+    index: Mutex<(Arc<ActiveRuntimeIndex>, Option<Instant>)>,
     pub leases: ActiveLeaseTable,
     lease_version: Mutex<Option<(u64, i64)>>,
     pub wake: Arc<Notify>,
@@ -129,7 +130,9 @@ impl BotBus {
             .insert(bot.into(), now());
         self.wake.notify_one();
     }
-    fn index(&self) -> Result<std::sync::MutexGuard<'_, (ActiveRuntimeIndex, Option<Instant>)>> {
+    fn index(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, (Arc<ActiveRuntimeIndex>, Option<Instant>)>> {
         let mut guard = self
             .index
             .lock()
@@ -140,7 +143,9 @@ impl BotBus {
         let changed =
             guard.1.is_none() || guard.0.changed(&self.home) || (due && guard.0.profiles_changed());
         if changed {
-            guard.0.refresh(&self.home)?;
+            let mut fresh = ActiveRuntimeIndex::default();
+            fresh.refresh(&self.home)?;
+            guard.0 = Arc::new(fresh);
         }
         if due || changed {
             guard.1 = Some(Instant::now());
@@ -179,11 +184,10 @@ impl BotBus {
         Ok(())
     }
     pub fn list(&self) -> Result<Value> {
-        let mut catalog = self.index()?;
-        catalog
-            .0
-            .bind_workers(self.store.transaction(|tx| tx.workers())?);
-        let mut bots:Vec<_>=catalog.0.bots.values().map(|b|json!({"botId":b.sender.bot_id,"displayName":b.sender.display_name,"teamId":b.team,"activeWorkers":b.snapshot(now()).active_workers})).collect();
+        let catalog = Arc::clone(&self.index()?.0);
+        let workers = self.store.transaction(WorkersByBot::read)?;
+        let at = now();
+        let mut bots:Vec<_>=catalog.bots.values().map(|b|json!({"botId":b.sender.bot_id,"displayName":b.sender.display_name,"teamId":b.team,"activeWorkers":worker_snapshot(workers.get(&b.sender.bot_id), at).active_workers})).collect();
         bots.sort_by(|a, b| a["botId"].as_str().cmp(&b["botId"].as_str()));
         Ok(json!({"bots":bots}))
     }

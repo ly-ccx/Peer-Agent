@@ -1,3 +1,4 @@
+import { HostLeasePill } from './bot-bus/HostLeasePill';
 import { getAutomationCopy } from '../automations/automationI18n';
 import { useWorkspaceDirectory } from './workspace/workspaceDirectory';
 import { WorkspaceWorkDirectory, type WorkDirectory } from './workspace/WorkspaceWorkDirectory';
@@ -223,6 +224,8 @@ export function BotListShell({
     workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null; viewIdentity?: string;
   } | null>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
+  const [busTimelineReveal, setBusTimelineReveal] = useState(0);
+  const botNames = useMemo(() => new Map(list.catalog.map(bot => [bot.workspaceId, bot.profile.displayName])), [list.catalog]);
   const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'general', sessionId: null });
   const drawerEntered = useRef(false);
   const replayDrawerEntrance = drawerMemory.open && !drawerEntered.current;
@@ -257,6 +260,15 @@ export function BotListShell({
   const work = useBotWorkSessions(switchView, switchGeneration, activePage === 'chat');
   const modelControls = useBotModels(opened?.workspaceId ?? null, opened?.profile ?? null, list.updateProfile, switchView, switchGeneration);
   const publishResourceOwner = useBotResourceOwner(opened?.workspaceId ?? null, onResourceOwnerChange, opened?.profile.agentConversationId, modelControls.path);
+  function openBusTimeline(trigger: HTMLButtonElement) {
+    drawerTriggerRef.current = trigger;
+    setInspect(null);
+    revealPrimary?.();
+    setSplit(null);
+    setSplitRun(false);
+    setDrawerMemory(current => ({ ...openDrawer(current, 'tasks'), sessionId: null }));
+    setBusTimelineReveal(current => current + 1);
+  }
   const currentDrawerMemory = drawerLoadedFor === opened?.workspaceId ? drawerMemory : closeDrawer(drawerMemory);
   const detailsVisible = inspect && resources ? resources.detailsVisible : currentDrawerMemory.open;
   const closeInspect = () => {
@@ -971,6 +983,7 @@ export function BotListShell({
                     <PeerIcon name="panelRight" size={15} />
                     <span>{isZh ? '任务详情' : 'Details'}</span>
                   </button>
+                  <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
                   <BotResourceButton isZh={isZh} />
                 </>
               ) : (
@@ -1020,6 +1033,7 @@ export function BotListShell({
                   >
                     <PeerIcon name="historyLog" size={16} />
                   </button>
+                  <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
                   <BotResourceButton isZh={isZh} />
                 </>
               )}
@@ -1259,6 +1273,9 @@ export function BotListShell({
           workspaceId={opened.workspaceId}
           profile={opened.profile}
           replayEntrance={replayDrawerEntrance}
+          botBusNames={botNames}
+          botBusReveal={busTimelineReveal}
+          onBotBusRevealed={() => setBusTimelineReveal(0)}
           modelControls={modelControls}
           capabilities={capabilities}
           memory={currentDrawerMemory}

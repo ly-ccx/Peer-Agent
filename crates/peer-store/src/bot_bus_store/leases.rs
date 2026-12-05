@@ -106,11 +106,25 @@ impl BusTransaction<'_> {
             .optional()?)
     }
     pub fn workers(&self) -> Result<Vec<WorkerRegistration>> {
-        let mut stmt = self.sql.prepare_cached(
+        self.read_workers(
             "SELECT id,bot,session,title,resource_tags,started,host FROM worker_registrations",
-        )?;
+            [],
+        )
+    }
+    pub fn workers_for(&self, bot: &str) -> Result<Vec<WorkerRegistration>> {
+        self.read_workers(
+            "SELECT id,bot,session,title,resource_tags,started,host FROM worker_registrations WHERE bot=?1",
+            [bot],
+        )
+    }
+    fn read_workers(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<WorkerRegistration>> {
+        let mut stmt = self.sql.prepare_cached(sql)?;
         Ok(stmt
-            .query_map([], |r| {
+            .query_map(params, |r| {
                 Ok(WorkerRegistration {
                     id: r.get(0)?,
                     bot: r.get(1)?,

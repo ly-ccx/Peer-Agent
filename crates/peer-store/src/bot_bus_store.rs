@@ -140,12 +140,15 @@ impl BotBusStore {
         db.busy_timeout(Duration::from_secs(5))?;
         // Each standalone host owns a connection. Bound the private page cache
         // independently of retention size and the shared WAL index.
+        // WAL NORMAL preserves committed transactions across process crashes.
+        // A power loss may roll back transactions since the last checkpoint.
         db.execute_batch(
             "PRAGMA trusted_schema=OFF;
              PRAGMA foreign_keys=ON;
              PRAGMA cache_size=-512;
              PRAGMA auto_vacuum=INCREMENTAL;
-             PRAGMA journal_mode=WAL;",
+             PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;",
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
@@ -346,3 +349,26 @@ mod leases;
 mod lifecycle;
 pub use leases::{LeaseChange, LeaseRequest, StoredLease, WorkerRegistration};
 pub use lifecycle::{AuditEvent, DeliveryAction};
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    #[test]
+    fn bot_bus_sets_normal_synchronous_on_each_connection() {
+        let home = tempfile::tempdir().unwrap();
+        let first = BotBusStore::open(home.path()).unwrap();
+        let second = BotBusStore::open(home.path()).unwrap();
+        for store in [&first, &second] {
+            let connection = store.connection.lock().unwrap();
+            let journal: String = connection
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            let sync: u8 = connection
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal, "wal");
+            assert_eq!(sync, 1);
+        }
+    }
+}
