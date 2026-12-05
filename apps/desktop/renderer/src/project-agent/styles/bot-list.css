@@ -626,18 +626,28 @@
   padding: 0 var(--bot-column-gutter);
 }
 
-/* Give localized labels and the full RC suffix priority over spare footer space. */
+/* Keep the English update label and full RC suffix readable at the minimum sidebar width. */
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) {
   --bot-footer-update-space: clamp(0px, calc(var(--peer-bot-list-width, 292px) - 240px), 6px);
-  padding-inline: clamp(5px, calc(var(--peer-bot-list-width, 292px) - 235px), var(--bot-column-gutter));
+  padding-inline: min(var(--bot-column-gutter), calc(var(--space-1) + var(--bot-footer-update-space)));
 }
 
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  gap: min(5px, calc(3px + var(--bot-footer-update-space)));
   padding-inline: min(var(--space-1), var(--bot-footer-update-space));
 }
 
-:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
-  min-width: var(--bot-footer-update-space);
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-usage-button {
+  width: min(26px, calc(24px + var(--bot-footer-update-space)));
+  margin-inline-start: min(2px, var(--bot-footer-update-space));
+}
+
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
+  gap: min(6px, calc(var(--space-1) + var(--bot-footer-update-space)));
+}
+
+:lang(en) .bot-column-footer .bot-upgrade:not(.is-progress, .is-error) {
+  padding-inline: min(7px, calc(var(--space-1) + var(--bot-footer-update-space)));
 }
 
 .bot-settings-button {
