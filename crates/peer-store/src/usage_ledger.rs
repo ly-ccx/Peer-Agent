@@ -163,6 +163,17 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
             row[key] = v;
         }
     }
+    if peer_protocol::RUNTIME_USAGE_FIELDS
+        .iter()
+        .any(|key| attribution.get(*key).is_some())
+    {
+        row["schemaVersion"] = json!(2);
+        for key in peer_protocol::RUNTIME_USAGE_FIELDS {
+            if let Some(value) = attribution.get(*key) {
+                row[*key] = value.clone();
+            }
+        }
+    }
     row["totalTokens"] = total(&row)?;
     validate_row(&row)?;
     Ok(row)
@@ -593,7 +604,11 @@ impl ConversationStore {
                 "pricingSource",
                 "role",
                 "workspaceId",
-            ] {
+            ]
+            .iter()
+            .chain(peer_protocol::RUNTIME_USAGE_FIELDS)
+            .copied()
+            {
                 if !row[key].is_null() && !equal(&old[key], &row[key])? {
                     return Err(StoreError::UsageConflict);
                 }
@@ -603,7 +618,7 @@ impl ConversationStore {
             ));
         }
         let ledger_line = format!("{}\n", javascript_json_string(&row).map_err(|_| invalid())?);
-        let mut intent = json!({"schemaVersion":SCHEMA_VERSION,"ledgerRelative":LEDGER_RELATIVE,"conversationId":id,"before":counters(&rows[pos]),"after":next(&rows[pos],&row)?,"ledgerRow":row,"ledgerLine":ledger_line,"prefixBytes":s.length,"prefixSha256":s.sha256});
+        let mut intent = json!({"schemaVersion":row["schemaVersion"].as_u64().unwrap_or(SCHEMA_VERSION),"ledgerRelative":LEDGER_RELATIVE,"conversationId":id,"before":counters(&rows[pos]),"after":next(&rows[pos],&row)?,"ledgerRow":row,"ledgerLine":ledger_line,"prefixBytes":s.length,"prefixSha256":s.sha256});
         let encoded = encode(&intent, INTENT_BYTES)?;
         log::check_cancel(cancel)?;
         log::replace(transaction, &encoded, cancel)?;

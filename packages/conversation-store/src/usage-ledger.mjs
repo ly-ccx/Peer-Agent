@@ -155,7 +155,8 @@ function findMeta(rows, id) {
   return found[0];
 }
 function validateRow(row) {
-  const version = Object.hasOwn(row ?? {}, 'schemaVersion') ? row.schemaVersion : 1;
+  if (!row || typeof row !== 'object' || Array.isArray(row)) fail('USAGE_LEDGER_INVALID');
+  const version = Object.hasOwn(row, 'schemaVersion') ? row.schemaVersion : 1;
   if (!USAGE_LEDGER_CONTRACT.readableVersions.includes(version)) fail('USAGE_LEDGER_INVALID');
   const keys = USAGE_LEDGER_CONTRACT.runtimeAttributionFields;
   if (version === 1 && keys.some(k => Object.hasOwn(row, k))) fail('USAGE_LEDGER_INVALID');
@@ -180,7 +181,9 @@ function makeRow(id, usage, attribution) {
   const provider = text(attribution.modelProviderId);
   const cost = attribution.estimatedCostUsd;
   if (cost != null && (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)) fail('USAGE_LEDGER_INVALID');
-  return { id: text(attribution.id) ?? `runtime_turn_${Date.now()}_${randomUUID()}`, at: text(attribution.at) ?? new Date().toISOString(), conversationId: id,
+  const attributionFields = USAGE_LEDGER_CONTRACT.runtimeAttributionFields.filter(key => Object.hasOwn(attribution, key));
+  const frozen = Object.fromEntries(attributionFields.map(key => [key, attribution[key]]));
+  return { ...(attributionFields.length ? { schemaVersion: 2, ...frozen } : {}), id: text(attribution.id) ?? `runtime_turn_${Date.now()}_${randomUUID()}`, at: text(attribution.at) ?? new Date().toISOString(), conversationId: id,
     streamId: text(attribution.streamId), modelProviderId: provider,
     groupId: text(attribution.groupId) ?? (provider?.includes('::') ? text(provider.split('::')[0]) : null),
     model: text(attribution.model), providerName: text(attribution.providerName), usageScope: 'runtime_turn', providerRequestCount: usage.providerRequestCount,
@@ -255,12 +258,12 @@ export function recordRuntimeTurnUsage({ storeDir, usageLogFile, conversationId,
       for (const key of ['id', 'conversationId', 'usageScope', 'providerRequestCount', ...amounts, 'totalTokens']) {
         if (!isDeepStrictEqual(scan.found[key], row[key])) fail('USAGE_LEDGER_CONFLICT');
       }
-      for (const key of ['streamId', 'modelProviderId', 'groupId', 'model', 'providerName', 'estimatedCostUsd', 'pricingSource', 'role', 'workspaceId', 'requestBreakdown']) {
+      for (const key of ['streamId', 'modelProviderId', 'groupId', 'model', 'providerName', 'estimatedCostUsd', 'pricingSource', 'role', 'workspaceId', 'requestBreakdown', ...USAGE_LEDGER_CONTRACT.runtimeAttributionFields]) {
         if (row[key] != null && !isDeepStrictEqual(scan.found[key], row[key])) fail('USAGE_LEDGER_CONFLICT');
       }
       return { lifetimeUsage: lifetime(meta), ledgerRow: scan.found };
     }
-    const intent = { schemaVersion: 1, ledgerRelative: relative, conversationId, before: counters(meta), after: nextCounters(meta, row), ledgerRow: row,
+    const intent = { schemaVersion: row.schemaVersion ?? 1, ledgerRelative: relative, conversationId, before: counters(meta), after: nextCounters(meta, row), ledgerRow: row,
       ledgerLine: JSON.stringify(row) + '\n', prefixBytes: scan.length, prefixSha256: scan.sha256 };
     replace(transaction, encode(intent, USAGE_LEDGER_LIMITS.intentBytes));
     try { recover(intent); } catch (e) { if (e.code?.startsWith('USAGE_LEDGER_')) throw e; fail('USAGE_LEDGER_COMMIT_UNCERTAIN'); }

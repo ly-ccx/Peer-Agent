@@ -32,6 +32,21 @@ check('existing retry may omit optional attribution while preserving the origina
  const f=fixture('retry-omitted'),first=f.store.recordRuntimeTurnUsage(f.id,f.input);
  f.input.attribution={id:'turn-one'};assert.deepEqual(native(f),{ok:true,value:first});assert.deepEqual(nodePeer(f),{ok:true,value:first});
 });
+for (const [name, writer, reader] of [['rust', native, nodePeer], ['js', nodePeer, native]]) {
+  check(`v2 ${name} writer freezes attribution and rejects conflicting retries`, () => {
+    const f = fixture('v2-write-' + name);
+    Object.assign(f.input.attribution, { runtimeKind: 'codex', source: 'runtime_protocol',
+      runId: 'run-a', attemptId: 'attempt-a', botId: 'bot-a', matterId: 'matter-a',
+      accountScope: 'scope-a', accountUsageRevision: 'rev-a' });
+    const first = writer(f);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.value.ledgerRow.schemaVersion, 2);
+    assert.equal(first.value.ledgerRow.attemptId, 'attempt-a');
+    assert.deepEqual(reader(f), first);
+    f.input.attribution.accountUsageRevision = 'rev-b';
+    assert.deepEqual(reader(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+  });
+}
 for (const [name, reader] of [['rust', native], ['js', nodePeer]]) {
   check(`cold ${name} reader finishes the exact v2 partial line and preserves the original counters`, () => {
     const f = fixture('v2-reader-' + name);
