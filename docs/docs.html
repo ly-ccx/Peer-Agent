@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Learn to use global Peer, Project Bots, Matters, group chats, the built-in browser and long-term memory."><link rel="icon" href="./favicon.png"><title>Peer documentation</title><script>try{var p=localStorage.getItem("peer-theme")||"system";document.documentElement.dataset.theme=p==="dark"||(p==="system"&&matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light";}catch(_){}</script><link rel="stylesheet" href="./site/site.css"></head><body data-docs="true">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Learn to configure Project Bot engines, coordinate local Bots, manage Routines and review usage and quotas."><link rel="icon" href="./favicon.png"><title>Peer documentation</title><script>try{var p=localStorage.getItem("peer-theme")||"system";document.documentElement.dataset.theme=p==="dark"||(p==="system"&&matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light";}catch(_){}</script><link rel="stylesheet" href="./site/site.css"></head><body data-docs="true">
 <a class="skip" href="#main" data-i18n="skip">Skip to content</a><header class="site-header">
     <div class="wrap header-row">
       <a class="brand" href="./" aria-label="Peer home"><img src="./logo-light.png" data-logo-light="./logo-light.png" data-logo-dark="./logo-dark.png" alt="" width="32" height="32">Peer</a>
@@ -31,7 +31,7 @@
 <a data-i18n="docs.evidence" href="#evidence">Delivery and evidence</a>
 <a data-i18n="docs.permissions" href="#permissions">Local permissions</a>
 <p data-i18n="docs.nav.extend">Reference</p>
-<a data-i18n="docs.model" href="#model">Connect a model</a>
+<a data-i18n="docs.model" href="#model">Models, engines and usage</a>
 <a data-i18n="docs.cli" href="#cli">Terminal and CLI</a>
 <a data-i18n="docs.runtime" href="#runtime">Rust Core and SDK</a>
 <a data-i18n="docs.capabilities" href="#capabilities">Capabilities</a>
@@ -67,7 +67,9 @@ peer</code></pre>
 <li data-i18n="docs.bot.3">Say what you want and where to ask you. For example, “Find the cause of the slow startup. Fix it if the public API can stay stable. Show me the regression check.”</li>
 <li data-i18n="docs.bot.4">To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the Work Panel to follow it.</li>
 </ol>
-<p data-i18n="docs.bot.newShortcut">In the Project Bot view, press Cmd+N on macOS or Ctrl+N on Windows and Linux to open the new Project Bot panel.</p>
+<h3 data-i18n="docs.desktop.shortcuts" id="desktop-shortcuts">Desktop shortcuts</h3>
+<p data-i18n="docs.desktop.shortcuts.body">In Settings → Shortcuts, search, change or reset six window shortcuts. On macOS, the defaults are Cmd+N for a new conversation, Cmd+Shift+N for a new Bot, Cmd+K for global search, Cmd+\ for the sidebar, Cmd+Shift+P for the Work Panel and Cmd+F to filter Bots. Windows and Linux use Ctrl in place of Cmd.</p>
+<p data-i18n="docs.desktop.shortcuts.send">Under Input, choose Enter or Cmd+Enter to send. Windows and Linux use Ctrl+Enter. Use Esc or the platform’s primary modifier plus the period key to stop generation.</p>
 <h3 data-i18n="docs.bot.appearanceHeading">Desktop appearance and document previews</h3>
 <p data-i18n="docs.bot.appearance">Change the theme in Settings → General. Open the avatar workshop in Bot Settings to choose a coat, headwear and neckwear, or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles.</p>
 <p data-i18n="docs.bot.preview">Open Markdown, source with line numbers or a Diff beside the conversation. For eligible file links outside the workspace, confirm a single-file, read-only preview. Peer resolves the real path and blocks links that escape the allowed boundary through symlinks.</p>
@@ -94,6 +96,11 @@ peer</code></pre>
 <h2 data-i18n="docs.workspace.heading">Group chats, Pages and Automations</h2>
 <p data-i18n="docs.workspace.group">Create a group chat from the Bot sidebar and add two to six Bots. The stacked avatars in the header identify the members. Use the header to edit the group, and check each message for its speaker.</p>
 <p data-i18n="docs.workspace.work">Open the Desktop Work Panel next to a Bot conversation. Use Outputs and documents for Pages, including Markdown and sandboxed interactive HTML canvases. Open Automations to see scheduled Routines or read-only Watches. Routines run through the local background service.</p>
+<h3 data-i18n="docs.workspace.routines" id="bot-routines">Ask a Bot to schedule work</h3>
+<p data-i18n="docs.workspace.routines.body">Ask the Bot to create, inspect, edit or trigger a one-time or recurring Routine. For example, ask it to check every weekday and report when there’s a change. Review the schedule and past runs under Automations. Unattended scheduled runs have a 30-minute deadline.</p>
+<h3 data-i18n="docs.workspace.coordination" id="bot-coordination">Coordinate local Bots</h3>
+<p data-i18n="docs.workspace.coordination.body">Bots on the same machine can use asynchronous mail for questions, handoffs, replies and status. Topic broadcasts reach eligible Bots that accept the topic. Exclusive resource leases queue requests for work such as heavy builds, and a lease expires if its heartbeat stops.</p>
+<p data-i18n="docs.workspace.coordination.controls">On Desktop, open Host resource leases from the Bot header to view leases, open the coordination timeline or mute inter-Bot communication. In the native TUI, use /leases for leases and coordination or /bus mute for mute controls. You can mute all Bots or opt a single Bot out of local peer coordination.</p>
 </article>
 <article class="doc-page" id="browser-sessions">
 <h2 data-i18n="docs.browser.heading">Browser sessions and profiles</h2>
@@ -127,13 +134,20 @@ peer</code></pre>
 <p data-i18n="docs.permission.control">Check the action and target on the Desktop approval card. Deny the request, allow it once, or save a standing rule when eligible. Review or revoke standing rules under Settings → Rules &amp; Permissions or in Bot Settings. If an action fails, open its tool result before resuming.</p>
 </article>
 <article class="doc-page" id="model">
-<h2 data-i18n="docs.model">Connect a model</h2>
+<h2 data-i18n="docs.model">Models, engines and usage</h2>
 <h3 data-i18n="docs.model.desktop" id="model-desktop">Add a Desktop provider</h3>
 <ol>
 <li data-i18n="docs.model.step1">Open Settings → Providers and add the cloud service or local endpoint you want to use.</li>
 <li data-i18n="docs.model.step2">For a Gemini API-key channel, enter the key in the app’s credential field. Use the app’s credential flow when a provider requires a key.</li>
 <li data-i18n="docs.model.step3">Select a usable model for the Bot and send a short prompt to check the connection.</li>
 </ol>
+<h3 data-i18n="docs.model.engines" id="execution-engines">Choose an execution engine</h3>
+<p data-i18n="docs.model.engines.body">Use Bot Settings → Execution engine to choose Peer’s built-in engine, an installed local Codex App-Server or Claude Code. Peer also supports a configured Agent Client Protocol (ACP) agent. The available engines depend on your setup. Claude Code tool actions can be reviewed in the Peer approval interface.</p>
+<p data-i18n="docs.model.engines.turn">Use the execution-engine picker in the Desktop composer to choose an available engine for the next turn. A restarted turn keeps its original engine selection.</p>
+<h3 data-i18n="docs.model.usage" id="usage-quotas">Review Usage &amp; Quotas</h3>
+<p data-i18n="docs.model.usage.body">Click the activity icon next to Settings in the Desktop sidebar. Use the period, engine and provider filters to see quotas, resets and usage. Switch the 30-day activity chart between costs and tokens, or hover for details. Open Settings → Usage from the dialog to review budgets and usage in more detail.</p>
+<p data-i18n="docs.model.usage.sources">Peer combines its own usage ledger with official subscription quotas and estimates of when they might run out, plus channel budgets and provider balances when available. Opt in from the dialog or Settings to let Peer read the Codex and Claude Code logs on this machine.</p>
+<p data-i18n="docs.model.usage.prices">A bundled price catalog works offline and keeps USD and CNY totals separate. Actual charges take precedence, followed by manual rates, applicable official prices and catalog estimates. Subscription amounts calculated from local logs are shown separately as API list-price estimates. Missing prices stay blank.</p>
 <h3 data-i18n="docs.model.budget" id="model-budget">Calibrate a Gemini monthly budget</h3>
 <p data-i18n="docs.model.geminiBudget">Expand the Gemini API-key service in Settings → Providers and set a monthly spend limit. Use Sync AI Studio spend to open the isolated billing window, sign in if needed, and select the matching project. You can also open AI Studio in your browser and enter the amount manually. Peer combines the calibration and subsequent local usage, reset by the Pacific Time month.</p>
 <h3 data-i18n="docs.model.cli" id="model-cli">See configured models in the CLI</h3>

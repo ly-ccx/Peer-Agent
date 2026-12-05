@@ -9,7 +9,7 @@ Connect a model and start chatting with **Peer**, the built-in global Bot pinned
 
 Give a repository or working folder its own **Project Bot** to carry its rules, decisions and history forward. Ask the Bot to work within your permissions using files, the shell, the web or connected Skills and MCP tools. It can act directly or delegate to a background worker.
 
-> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.51`** release candidate. Stable `0.0.18` uses the classic interface. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
+> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.52`** release candidate. Stable `0.0.18` uses the classic interface. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
@@ -17,7 +17,9 @@ Give a repository or working folder its own **Project Bot** to carry its rules, 
 
 Open a Project Bot for work in one folder, or start a **group chat** with two to six Bots. See who's speaking and manage the members from the group header.
 
-On Desktop, open the **Work Panel** beside the conversation to follow work and find **Outputs and documents** or **Automations**. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Manage standing approvals in **Settings → Rules & Permissions** or in Bot Settings.
+Bots on the same machine can ask questions, hand off work, reply and share status through an asynchronous mailbox. They can broadcast to eligible Bots by topic and queue for exclusive resources such as a heavy build. Review coordination and leases or mute inter-Bot traffic in Desktop and the native TUI. [Bot coordination guide](docs/docs.html#bot-coordination)
+
+On Desktop, open the **Work Panel** beside the conversation to follow work and find **Outputs and documents** or **Automations**. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Ask a Bot to create, inspect, edit or trigger a one-off or recurring Routine. Manage standing approvals in **Settings → Rules & Permissions** or in Bot Settings.
 
 ### Follow a Matter from request to delivery
 
@@ -69,7 +71,7 @@ With a data directory that has been migrated offline, the project guide `MEMORY.
 3. When you want a dedicated Project Bot, bind a folder or create a managed project. Start with a concrete request such as “Find why startup is slow. Fix the cause if you can preserve the public API, and show me the regression check.”
 4. To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the **Work Panel** to follow it.
 
-In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux to open the new Project Bot panel.
+On Desktop, use `⌘N` for a new conversation, `⌘⇧N` for a new Bot, `⌘K` for search and `⌘⇧P` to toggle the Work Panel. Windows and Linux use Ctrl as the primary modifier. Six window shortcuts and the send key are configurable in **Settings → Shortcuts**.
 
 Desktop builds are available for macOS, Windows and Linux x64. On Linux, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb`. AppImage checks `beta-linux.yml` for preview updates and `latest-linux.yml` when stable Linux updates are available.
 
@@ -122,7 +124,9 @@ Desktop and the native CLI/TUI share the same local Rust Core. The core builds f
 
 Files, project memory, credentials and permission records are managed on your machine. A cloud model receives the context Peer admits to its request. Shell input diagnostics identify rejected input so a worker can correct it, and recovery retains the record of interrupted work. Review the tool receipt when any outcome is uncertain.
 
-For Gemini API-key channels, set a local monthly spend budget and calibrate the estimate against AI Studio with a separate billing window or manual entry. [Model setup and budgets](docs/docs.html#model)
+Choose the built-in Peer engine, local Codex App-Server, local Claude Code or a configured ACP agent for a Bot. The Desktop composer can switch available engines for the next turn, and Claude Code tool actions can be approved in Peer. [Execution engines guide](docs/docs.html#execution-engines)
+
+Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. See quota windows, reset times, activity and channel budgets. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
 
 ## Develop and extend
 
