@@ -873,8 +873,12 @@ impl CoreEngine {
     }
 
     async fn drain_background(&self) {
-        while self.active_background.load(Ordering::SeqCst) > 0 {
-            self.background_done.notified().await;
+        loop {
+            let done = self.background_done.notified();
+            if self.active_background.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            done.await;
         }
     }
 
@@ -1921,5 +1925,87 @@ mod reverse_cancellation_tests {
         }
         hub.unregister_client(id);
         writer.finish().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::classic::ResolvedTurnModel;
+    use peer_runtime::model::{ModelConfig, NativeModel, wire::Wire};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn shutdown_drains_the_in_flight_project_wake_and_settles_its_execution() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        config.model_loader = Some(Arc::new(move |_, _, _, _, _| {
+            let endpoint = endpoint.clone();
+            Box::pin(async move {
+                Ok(ResolvedTurnModel {
+                    provider_id: "wake-test".into(),
+                    effort: "low".into(),
+                    model: NativeModel::new(
+                        ModelConfig {
+                            endpoint,
+                            provider: "openai".into(),
+                            model: "wake-test".into(),
+                            wire: Wire::Chat,
+                            generation: Default::default(),
+                        },
+                        None,
+                        Duration::from_secs(30),
+                    )
+                    .unwrap(),
+                })
+            })
+        }));
+        let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
+        let host = engine.project_host.host();
+        let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let scope = &entry.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        host.inbox()
+            .append(
+                scope,
+                &[json!({"eventId":"shutdown-test","kind":"objective_signal"})],
+            )
+            .unwrap();
+        engine
+            .project_host
+            .configure(json!({"enabled": true}))
+            .await
+            .unwrap();
+        let (_socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let read_execution = || {
+            host.conversations()
+                .read_conversation_execution(&conversation)
+                .unwrap()
+                .unwrap()
+        };
+        let active = read_execution();
+        assert!(!active.permits_new_run());
+        let returned_while_active = tokio::select! {
+            biased;
+            _ = engine.drain_background() => true,
+            _ = std::future::ready(()) => false,
+        };
+        engine.shutdown_and_drain().await;
+        let stopped = read_execution();
+        assert!(
+            !returned_while_active,
+            "shutdown drain ignored an active wake: {stopped:?}"
+        );
+        assert_eq!(stopped.identity, active.identity);
+        assert!(stopped.permits_new_run(), "{stopped:?}");
     }
 }

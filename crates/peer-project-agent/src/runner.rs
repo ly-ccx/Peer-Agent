@@ -128,6 +128,7 @@ pub struct AgentTurnOutcome {
     pub spawned_session_ids: Vec<String>,
     pub(crate) messaged_session_ids: Vec<String>,
     pub(crate) coordination_event_ids: Vec<String>,
+    pub(crate) matter_wake_pending: bool,
     pub matter_changes: Vec<Value>,
     pub tool_calls: usize,
     pub evidenced_results: Vec<String>,
@@ -139,6 +140,10 @@ pub struct AgentTurnOutcome {
 impl AgentTurnOutcome {
     pub fn has_thread_failure_hold(&self) -> bool {
         self.failure_hold.is_some()
+    }
+
+    pub fn has_pending_matter_wake(&self) -> bool {
+        self.matter_wake_pending
     }
 }
 
@@ -780,6 +785,12 @@ impl Drop for TrialGuard<'_> {
     }
 }
 
+fn has_durable_matter_wake(events: &[Value]) -> bool {
+    events
+        .iter()
+        .any(|event| event["matterOutboxId"].is_number())
+}
+
 fn should_settle_quiet_wake_empty_response(
     turn_kind: &str,
     error_code: &str,
@@ -787,7 +798,11 @@ fn should_settle_quiet_wake_empty_response(
     total_tool_calls: usize,
     wake_events: &[Value],
 ) -> bool {
-    if turn_kind != "wake" || error_code != "model_empty_response" || cancelled {
+    if turn_kind != "wake"
+        || error_code != "model_empty_response"
+        || cancelled
+        || has_durable_matter_wake(wake_events)
+    {
         return false;
     }
     if total_tool_calls > 0 {
@@ -2760,6 +2775,7 @@ impl ProjectAgentRunner {
                     spawned_session_ids: vec![],
                     messaged_session_ids: vec![],
                     coordination_event_ids: vec![],
+                    matter_wake_pending: false,
                     matter_changes: vec![],
                     tool_calls: 0,
                     evidenced_results: Vec::new(),
@@ -2881,6 +2897,7 @@ impl ProjectAgentRunner {
                         spawned_session_ids: vec![],
                         messaged_session_ids: vec![],
                         coordination_event_ids: vec![],
+                        matter_wake_pending: false,
                         matter_changes: vec![],
                         tool_calls: 0,
                         evidenced_results: Vec::new(),
@@ -5122,7 +5139,11 @@ impl ProjectAgentRunner {
                         }
                     }
                 }
-                Err(err) if wake_synthesis && err.code == "model_empty_response" => {
+                Err(err)
+                    if wake_synthesis
+                        && err.code == "model_empty_response"
+                        && !has_durable_matter_wake(opts.wake_events) =>
+                {
                     final_end = TurnEndKind::Yielded;
                 }
                 Err(err) => {
@@ -5534,8 +5555,21 @@ impl ProjectAgentRunner {
         if let Some(code) = usage_write_error {
             meta["usageSettlementError"] = json!(code);
         }
-        if thread.is_some() && opts.kind == "wake" && outcome_label == "done" {
-            meta["matterWakeEventIds"] = json!(coordination_event_ids);
+        let matter_wake = thread.is_some() && opts.kind == "wake";
+        if matter_wake {
+            if cancel.is_cancelled()
+                || !matches!(
+                    final_end,
+                    TurnEndKind::ReplyCommitted { .. }
+                        | TurnEndKind::QuietSettled { .. }
+                        | TurnEndKind::AwaitingChildren { .. }
+                )
+            {
+                coordination_event_ids.clear();
+            }
+            if !coordination_event_ids.is_empty() {
+                meta["matterWakeEventIds"] = json!(coordination_event_ids);
+            }
         }
         let mut agent_turn_msg = json!({
             "id": turn_id,
@@ -5561,6 +5595,12 @@ impl ProjectAgentRunner {
             &finished_at,
             None,
         );
+        if matter_wake && stored.is_err() {
+            coordination_event_ids.clear();
+        }
+        let matter_wake_pending = matter_wake
+            && coordination_event_ids.is_empty()
+            && has_durable_matter_wake(opts.wake_events);
         if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield && stored.is_err() {
             final_end = self.record_turn_failure(&failure_ctx, "yield_record_write_failed", cancel);
             self.set_activity_phase(
@@ -5645,6 +5685,7 @@ impl ProjectAgentRunner {
             spawned_session_ids: snapshot.spawned_session_ids,
             messaged_session_ids: snapshot.messaged_session_ids,
             coordination_event_ids,
+            matter_wake_pending,
             matter_changes: snapshot.matter_changes,
             tool_calls: total_tool_calls,
             evidenced_results,
@@ -6340,6 +6381,22 @@ mod tests {
             0,
             &completed
         ));
+    }
+
+    #[test]
+    fn an_empty_response_does_not_observe_a_matter_outbox_event_after_tools() {
+        for kind in ["matter_run_accepted", "matter_run_gate_settled"] {
+            let events = [json!({"kind": kind, "matterOutboxId": 1})];
+            for tool_calls in [0, 1] {
+                assert!(!should_settle_quiet_wake_empty_response(
+                    "wake",
+                    "model_empty_response",
+                    false,
+                    tool_calls,
+                    &events,
+                ));
+            }
+        }
     }
 }
 
