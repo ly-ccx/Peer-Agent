@@ -4,7 +4,8 @@ CREATE TABLE bus_messages (
     idempotency_key TEXT NOT NULL,
     correlation TEXT NOT NULL,
     created INTEGER NOT NULL,
-    packet BLOB NOT NULL CHECK(length(packet) <= 65536)
+    packet BLOB NOT NULL CHECK(length(packet) <= 65536),
+    broadcast_context BLOB CHECK(length(broadcast_context) <= 65536)
 );
 CREATE INDEX message_replay ON bus_messages(issuer,idempotency_key,created DESC);
 CREATE INDEX message_retention ON bus_messages(created);
@@ -59,7 +60,7 @@ CREATE TABLE bus_audit_log (
 );
 CREATE INDEX audit_retention ON bus_audit_log(at);
 CREATE TABLE bus_mutes (bot TEXT PRIMARY KEY);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 CREATE TABLE worker_registrations (
     id TEXT PRIMARY KEY, bot TEXT NOT NULL, session TEXT NOT NULL, title TEXT NOT NULL,
     resource_tags TEXT NOT NULL, started INTEGER NOT NULL, host TEXT NOT NULL

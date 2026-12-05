@@ -565,14 +565,6 @@ impl HostBroadcastBus<'_> {
                     hop_count: hops,
                     created_at_ms: at,
                 };
-                tx.insert_message(OutboxMessage {
-                    id: &id,
-                    issuer: bot,
-                    key: &record.idempotency_key,
-                    correlation: &corr,
-                    created: at,
-                    packet: &wire::bounded(&record, wire::PACKET_BYTES)?,
-                })?;
                 let wake = r.expects_reply
                     && r.severity != wire::BroadcastSeverity::Advisory
                     && r.topic != wire::BroadcastTopic::EnvChanged;
@@ -607,7 +599,7 @@ impl HostBroadcastBus<'_> {
                     },
                 );
                 let edges = tx.deliver_broadcast(
-                    &id,
+                    &record,
                     OutboxDelivery {
                         envelope: &env,
                         can_wake: wake,

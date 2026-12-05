@@ -1311,6 +1311,10 @@ fn native_acp_settles_an_unavailable_question_and_accepts_a_later_prompt() {
     );
     assert_eq!(update["toolCallId"], call["toolCallId"]);
     let reference = update["_meta"]["peer"]["evidenceRef"].as_str().unwrap();
+    // The tool update precedes the turn's last durable history revision.
+    let end = client.next();
+    assert_eq!(end["id"], 3);
+    assert_eq!(end["result"]["stopReason"], "end_turn");
     let home = root.path().join("data");
     let rows = peer_store::ToolProvenance::new(&home)
         .find_for_conversation(
@@ -1322,9 +1326,6 @@ fn native_acp_settles_an_unavailable_question_and_accepts_a_later_prompt() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["toolCallId"], call["toolCallId"]);
 
-    let end = client.next();
-    assert_eq!(end["id"], 3);
-    assert_eq!(end["result"]["stopReason"], "end_turn");
     client.prompt(4, &session, "Run the next task");
     assert_eq!(
         client.next()["params"]["update"]["content"]["text"],

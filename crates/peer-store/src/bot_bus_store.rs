@@ -160,7 +160,14 @@ impl BotBusStore {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => tx.execute_batch(include_str!("bot_bus_schema.sql"))?,
-            1 => {
+            version @ (1 | 2) => {
+                if version == 1 {
+                    tx.execute_batch(
+                        "ALTER TABLE bus_messages ADD COLUMN broadcast_context BLOB
+                         CHECK(length(broadcast_context) <= 65536);
+                         PRAGMA user_version=2;",
+                    )?;
+                }
                 // The unique (message, recipient) index already covers message
                 // lookups and foreign key checks. Avoid writing both indexes.
                 tx.execute_batch(
@@ -367,18 +374,21 @@ impl BusTransaction<'_> {
         Ok(())
     }
     pub fn claim(&self, recipient: &str, now: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
-        let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt FROM bus_deliveries d INDEXED BY delivery_wake_ready JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
+        let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt,d.message,d.coalesced FROM bus_deliveries d INDEXED BY delivery_wake_ready JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
         let rows = query.query_map(params![recipient, now], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
                 r.get::<_, u8>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
             ))
         })?;
         let mut result = Vec::new();
         for row in rows {
-            let (id, packet, attempt) = row?;
-            let mut env: BotBusDeliveryEnvelope = wire::decode(&packet, wire::PACKET_BYTES)?;
+            let (id, packet, attempt, message, coalesced) = row?;
+            let mut env =
+                self.decode_delivery_packet(&message, &id, recipient, coalesced, &packet)?;
             env.attempt = attempt;
             self.execute(
                 "UPDATE bus_deliveries SET state='delivering' WHERE id=?1",
@@ -403,6 +413,7 @@ fn encode_delivery(envelope: &BotBusDeliveryEnvelope, bytes: &mut Vec<u8>) -> Re
 mod broadcast;
 mod leases;
 mod lifecycle;
+mod packets;
 pub use broadcast::BroadcastRecipient;
 pub use leases::{LeaseChange, LeaseRequest, StoredLease, WorkerRegistration};
 pub use lifecycle::{AuditEvent, DeliveryAction};
@@ -518,7 +529,8 @@ mod wal_tests {
                  CREATE INDEX delivery_ready ON bus_deliveries(recipient,state,can_wake,ready);
                  DROP INDEX delivery_merge;
                  CREATE INDEX delivery_merge ON bus_deliveries(recipient,topic,correlation,state,ready);
-                 INSERT INTO bus_messages VALUES('message','sender','key','correlation',1,X'');
+                 INSERT INTO bus_messages(id,issuer,idempotency_key,correlation,created,packet)
+                 VALUES('message','sender','key','correlation',1,X'');
                  INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,
                      priority,ready,expires,attempt,coalesced,envelope)
                  VALUES('wake','message','bot','host.gpu.exclusive','correlation','pending',1,1,2,10,1,1,X''),

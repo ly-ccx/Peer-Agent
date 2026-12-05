@@ -1,4 +1,5 @@
 //! Broadcast fan-out shares one SQLite writer and one serialized envelope body.
+use super::packets::BROADCAST_DELTA;
 use super::*;
 use rusqlite::{
     ToSql, params_from_iter,
@@ -50,10 +51,9 @@ impl Serialize for WorkerSnapshots<'_> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EnvelopeTarget<'a> {
+struct EnvelopeAddress<'a> {
     delivery_id: &'a str,
     recipient_bot_id: &'a str,
-    recipient_snapshot: wire::RecipientLocalSnapshot<WorkerSnapshots<'a>>,
     coalesced_count: u32,
 }
 
@@ -74,7 +74,7 @@ impl ToSql for BorrowedValue<'_> {
 impl BusTransaction<'_> {
     pub fn deliver_broadcast<'a>(
         &self,
-        message: &str,
+        record: &wire::BroadcastRecord,
         delivery: OutboxDelivery<'_>,
         targets: &[BroadcastRecipient<'a>],
         window_ms: u16,
@@ -85,15 +85,17 @@ impl BusTransaction<'_> {
             return Err(wire::INVALID.into());
         }
         if targets.is_empty() {
+            self.insert_broadcast_packet(record, None)?;
             return Ok(Vec::new());
         }
+        let message = &record.broadcast_id;
+        let shared_bound = self.insert_broadcast_packet(record, Some(envelope))?;
         let mut prior = self.admit_broadcast_targets(targets, &delivery, topic)?;
         let now = envelope.received_at_ms;
         let ready = now.saturating_add(i64::from(window_ms));
-        let body = shared_envelope_json(envelope)?;
+        let mut exact_shared_len = None;
         let mut bytes = self.delivery_bytes.borrow_mut();
         let chunk_capacity = FANOUT_CHUNK_SIZE.min(targets.len());
-        bytes.reserve(body.len() * chunk_capacity);
         let mut edges = Vec::with_capacity(targets.len());
         let mut pending = Vec::with_capacity(chunk_capacity);
         for chunk in targets.chunks(FANOUT_CHUNK_SIZE) {
@@ -105,18 +107,18 @@ impl BusTransaction<'_> {
                     Some((id, count)) => (id, count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?),
                     None => (wire::new_id()?, envelope.coalesced_count),
                 };
-                let position = append_envelope(
-                    &body,
-                    &EnvelopeTarget {
+                let position = append_snapshot(
+                    envelope,
+                    shared_bound,
+                    &mut exact_shared_len,
+                    &EnvelopeAddress {
                         delivery_id: &id,
                         recipient_bot_id: target.bot_id,
-                        recipient_snapshot: wire::RecipientLocalSnapshot {
-                            active_workers: WorkerSnapshots {
-                                workers: target.workers,
-                                now,
-                            },
-                        },
                         coalesced_count: count,
+                    },
+                    WorkerSnapshots {
+                        workers: target.workers,
+                        now,
                     },
                     &mut bytes,
                 )?;
@@ -281,21 +283,42 @@ fn shared_envelope_json(envelope: &BotBusDeliveryEnvelope) -> Result<Vec<u8>> {
     )
 }
 
-fn append_envelope(
-    body: &[u8],
-    target: &EnvelopeTarget<'_>,
+fn append_snapshot(
+    envelope: &BotBusDeliveryEnvelope,
+    shared_bound: usize,
+    exact_shared_len: &mut Option<usize>,
+    address: &EnvelopeAddress<'_>,
+    active_workers: WorkerSnapshots<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<Range<usize>> {
     let start = bytes.len();
-    serde_json::to_writer(&mut *bytes, target).map_err(|_| wire::INVALID)?;
-    // Both sides are serde-encoded JSON objects. Join the properties without
-    // escaping the shared strings again for every recipient.
-    let _ = bytes.pop();
-    bytes.push(b',');
-    bytes.extend_from_slice(&body[1..]);
+    bytes.push(BROADCAST_DELTA);
+    serde_json::to_writer(
+        &mut *bytes,
+        &wire::RecipientLocalSnapshot { active_workers },
+    )
+    .map_err(|_| wire::INVALID)?;
     let end = bytes.len();
-    if end - start > wire::PACKET_BYTES {
-        return Err(wire::TOO_LARGE.into());
+    let snapshot_len = end - start - 1;
+    // Merging the two JSON objects removes one brace and adds the snapshot
+    // property. Each byte in an address may require six bytes when escaped.
+    let snapshot_overhead = snapshot_len + b",\"recipientSnapshot\":".len() - 1;
+    let address_bound = 128 + 6 * (address.delivery_id.len() + address.recipient_bot_id.len());
+    if shared_bound + snapshot_overhead + address_bound > wire::PACKET_BYTES {
+        let shared_len = match exact_shared_len {
+            Some(len) => *len,
+            None => {
+                let len = shared_envelope_json(envelope)?.len();
+                *exact_shared_len = Some(len);
+                len
+            }
+        };
+        let address_len = serde_json::to_vec(address)
+            .map_err(|_| wire::INVALID)?
+            .len();
+        if shared_len + snapshot_overhead + address_len > wire::PACKET_BYTES {
+            return Err(wire::TOO_LARGE.into());
+        }
     }
     Ok(start..end)
 }

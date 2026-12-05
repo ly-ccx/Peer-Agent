@@ -67,18 +67,23 @@ impl BusTransaction<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn read_passive(&self, bot: &str, at: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
-        let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope FROM bus_deliveries d INDEXED BY delivery_inbox JOIN bus_messages m ON d.message=m.id
+        let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope,d.message,d.coalesced FROM bus_deliveries d INDEXED BY delivery_inbox JOIN bus_messages m ON d.message=m.id
             WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=0 AND d.expires>?2 AND d.ready<=?2
             AND d.state IN ('pending','delivering','awaiting_async_reply')
             AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) ORDER BY d.priority DESC,d.ready,d.id LIMIT 4")?;
         let rows = stmt
             .query_map(params![bot, at], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u32>(3)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut passive = Vec::with_capacity(rows.len());
-        for (id, bytes) in rows {
-            passive.push(wire::decode(&bytes, wire::PACKET_BYTES)?);
+        for (id, bytes, message, coalesced) in rows {
+            passive.push(self.decode_delivery_packet(&message, &id, bot, coalesced, &bytes)?);
             self.execute(
                 "UPDATE bus_deliveries SET state='completed' WHERE id=?1",
                 [&id],
@@ -108,8 +113,11 @@ impl BusTransaction<'_> {
     pub fn audit_subject(&self, id: &str) -> Result<Option<(&'static str, Option<String>)>> {
         let title: Option<Option<String>> = self
             .query_row(
-                "SELECT substr(json_extract(CAST(envelope AS TEXT), '$.title'), 1, 120)
-             FROM bus_deliveries WHERE id=?1",
+                "SELECT substr(CASE WHEN substr(d.envelope,1,1)=X'FF' THEN COALESCE(
+                    json_extract(CAST(m.packet AS TEXT), '$.broadcastRecord.title'),
+                    json_extract(CAST(m.packet AS TEXT), '$.title'))
+                  ELSE json_extract(CAST(d.envelope AS TEXT), '$.title') END, 1, 120)
+                 FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.id=?1",
                 [id],
                 |row| row.get(0),
             )
@@ -120,6 +128,7 @@ impl BusTransaction<'_> {
         let title: Option<Option<String>> = self
             .query_row(
                 "SELECT substr(COALESCE(
+                json_extract(CAST(packet AS TEXT), '$.broadcastRecord.title'),
                 json_extract(CAST(packet AS TEXT), '$.title'),
                 json_extract(CAST(packet AS TEXT), '$.request.title')
              ), 1, 120) FROM bus_messages WHERE id=?1",
@@ -231,22 +240,24 @@ impl BusTransaction<'_> {
         Ok(())
     }
     pub fn message(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .query_row("SELECT packet FROM bus_messages WHERE id=?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?)
+        self.query_row("SELECT packet FROM bus_messages WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .map(super::packets::unpack_message_packet)
+        .transpose()
     }
     pub fn delivery(&self, id: &str) -> Result<(String, BotBusDeliveryEnvelope, String)> {
-        let (message, packet, state): (String, Vec<u8>, String) = self
-            .query_row(
-                "SELECT message,envelope,state FROM bus_deliveries WHERE id=?1",
+        let (message, packet, state, recipient, coalesced): (String, Vec<u8>, String, String, u32) =
+            self.query_row(
+                "SELECT message,envelope,state,recipient,coalesced FROM bus_deliveries WHERE id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or("BUS_DELIVERY_NOT_FOUND")?;
-        Ok((message, wire::decode(&packet, wire::PACKET_BYTES)?, state))
+        let envelope = self.decode_delivery_packet(&message, id, &recipient, coalesced, &packet)?;
+        Ok((message, envelope, state))
     }
     pub fn reply(
         &self,
@@ -363,7 +374,7 @@ impl BusTransaction<'_> {
         )
     }
     pub fn recover_deliveries(&self, now: i64, startup: bool) -> Result<Vec<DeliveryAction>> {
-        let mut stmt=self.sql.prepare_cached("SELECT id,message,envelope,deadline FROM bus_deliveries WHERE state IN ('pending','delivering','awaiting_async_reply') AND (expires<=?1 OR deadline<=?1 OR (?2 AND state='delivering' AND attempt>=3))")?;
+        let mut stmt=self.sql.prepare_cached("SELECT id,message,envelope,deadline,recipient,coalesced FROM bus_deliveries WHERE state IN ('pending','delivering','awaiting_async_reply') AND (expires<=?1 OR deadline<=?1 OR (?2 AND state='delivering' AND attempt>=3))")?;
         let mut actions = Vec::new();
         let rows = stmt
             .query_map(params![now, startup], |r| {
@@ -372,11 +383,13 @@ impl BusTransaction<'_> {
                     r.get::<_, String>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, u32>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, message, bytes, deadline) in rows {
-            let env: BotBusDeliveryEnvelope = wire::decode(&bytes, wire::PACKET_BYTES)?;
+        for (id, message, bytes, deadline, recipient, coalesced) in rows {
+            let env = self.decode_delivery_packet(&message, &id, &recipient, coalesced, &bytes)?;
             let expired = env.expires_at_ms <= now || deadline.is_some_and(|d| d <= now);
             let reason = if expired {
                 "reply_timeout"
@@ -418,9 +431,11 @@ impl BusTransaction<'_> {
           OR EXISTS(SELECT 1 FROM worker_registrations) OR EXISTS(SELECT 1 FROM lease_waiters)",[now],|r|r.get(0))?)
     }
     pub fn lease_sender(&self, id: &str, holder: &str) -> Result<Option<wire::VerifiedSender>> {
-        let bytes: Option<Vec<u8>> = self.query_row("SELECT d.envelope FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.correlation=?1 AND m.issuer=?2 ORDER BY m.created LIMIT 1",params![id,holder],|r|r.get(0)).optional()?;
-        Ok(bytes
-            .map(|b| wire::decode::<BotBusDeliveryEnvelope>(&b, wire::PACKET_BYTES))
+        let delivery = self.query_row("SELECT d.id,d.message,d.recipient,d.coalesced,d.envelope FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.correlation=?1 AND m.issuer=?2 ORDER BY m.created LIMIT 1",params![id,holder],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,Vec<u8>>(4)?))).optional()?;
+        Ok(delivery
+            .map(|(id, message, recipient, coalesced, packet)| {
+                self.decode_delivery_packet(&message, &id, &recipient, coalesced, &packet)
+            })
             .transpose()?
             .map(|e| e.verified_sender))
     }
