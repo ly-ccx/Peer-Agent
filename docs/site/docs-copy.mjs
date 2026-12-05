@@ -114,7 +114,7 @@ export const docsCopy = {
   'docs.cli.shared': ["Shared local data", "共享本机数据"],
   'docs.cli.shared.body': ["Desktop and terminal use ~/.peer-agent by default. They share project state and local credentials. Execution ownership tells you which host is running the work.", "桌面与终端默认使用 ~/.peer-agent，共享本机项目状态与凭据。执行权标记说明工作当前由哪个宿主运行。"],
   'docs.runtime.philosophy': ["One core for the installed apps", "已安装应用共享同一个核心"],
-  'docs.runtime.body': ["Desktop, native TUI and CLI use an eight-crate Rust Core with no unsafe blocks in its own source. The core builds on macOS, Linux and Windows MSVC. The published CLI archives target Apple silicon macOS and Linux x64.", "桌面端、原生 TUI 和 CLI 使用八个 crate 组成的 Rust Core，核心自身源码没有 unsafe 代码块，可在 macOS、Linux 和 Windows MSVC 构建。发布的 CLI 压缩包面向 Apple 芯片 macOS 和 Linux x64。"],
+  'docs.runtime.body': ["Desktop and the native CLI/TUI share one local Rust Core. The core builds on macOS, Linux and Windows MSVC. The published CLI archives target Apple silicon macOS and Linux x64.", "桌面端与原生 CLI/TUI 共享本机 Rust Core，可在 macOS、Linux 和 Windows MSVC 构建。发布的 CLI 压缩包面向 Apple 芯片 macOS 和 Linux x64。"],
   'docs.runtime.chain': ["From a tool request to evidence", "从工具请求到证据"],
   'docs.runtime.chain.body': ["The local host projects available capabilities to the model, checks permission before executing a structured request, and records the result as Evidence.", "本机宿主向模型投影可用能力，在执行结构化请求前检查权限，并把返回结果记录为 Evidence。"],
   'docs.runtime.sdk': ["Embed Peer in a Node host", "在 Node 宿主中集成 Peer"],

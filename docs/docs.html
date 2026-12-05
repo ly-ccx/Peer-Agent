@@ -170,7 +170,7 @@ peer skills save-from-prompt --help</code></pre>
 <article class="doc-page" id="runtime">
 <h2 data-i18n="docs.runtime">Rust Core and SDK</h2>
 <h3 data-i18n="docs.runtime.philosophy" id="runtime-philosophy">One core for the installed apps</h3>
-<p data-i18n="docs.runtime.body">Desktop, native TUI and CLI use an eight-crate Rust Core with no unsafe blocks in its own source. The core builds on macOS, Linux and Windows MSVC. The published CLI archives target Apple silicon macOS and Linux x64.</p>
+<p data-i18n="docs.runtime.body">Desktop and the native CLI/TUI share one local Rust Core. The core builds on macOS, Linux and Windows MSVC. The published CLI archives target Apple silicon macOS and Linux x64.</p>
 <h3 data-i18n="docs.runtime.chain" id="runtime-chain">From a tool request to evidence</h3>
 <pre><code>Capability Provider → Manifest → Runtime Projection
     → Tool Call → PermissionGrant → Evidence</code></pre>

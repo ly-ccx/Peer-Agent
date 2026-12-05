@@ -133,7 +133,7 @@ export const copy = {
   'chain.6.title': ['Evidence', '事实证据'],
   'chain.6.desc': ["Recorded execution and return values", "记录执行与返回结果"],
   'boundary.local.title': ["One local core across Desktop and terminal", "桌面与终端共享本机核心"],
-  'boundary.local.body': ["Eight native Rust crates power Desktop, TUI and CLI. The core builds for macOS, Linux and Windows MSVC.", "八个原生 Rust crate 支撑桌面、TUI 和 CLI。核心可在 macOS、Linux 与 Windows MSVC 构建。"],
+  'boundary.local.body': ["Desktop and the native terminal share the same local core. The core builds for macOS, Linux and Windows MSVC.", "桌面端与原生终端共享本机核心。核心可在 macOS、Linux 与 Windows MSVC 构建。"],
   'boundary.local.1': ["Your project files, memory, credentials and authorization records are managed on your machine.", "项目文件、记忆、凭据和授权记录由本机管理。"],
   'boundary.local.2': ["Open a Run to see its evidence, including the commands and results it recorded.", "打开 Run，可以查看它记录的命令、结果等证据。"],
   'boundary.local.3': ["Shell input diagnostics let a worker correct a rejected request. Recovery keeps interrupted work and its evidence available.", "Shell 输入诊断帮助子 Agent 修正被拒绝的请求。恢复流程保留中断的工作和证据。"],

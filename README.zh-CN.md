@@ -9,7 +9,7 @@
 
 给代码仓库或工作目录绑定自己的 **项目 Bot**，让它延续项目规则、关键决定和历史。Bot 可按当前授权使用文件、命令、网页以及已连接的 Skill 和 MCP 工具，直接处理或委派给后台执行者。
 
-> 本指南介绍 0.1 预览版。本分支准备的 beta 通道候选版本为 **`0.1.0-rc.50`**。稳定版 `0.0.18` 使用经典界面。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
+> 本指南介绍 0.1 预览版。本分支准备的候选版本为 beta 通道 **`0.1.0-rc.51`**。稳定版 `0.0.18` 使用经典界面。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
 
 <a id="-任务流流转继承追问"></a>
 
@@ -118,7 +118,7 @@ peer skills save-from-prompt --help
 
 ## 本地执行、授权与证据
 
-八个 crate 组成的 Rust Core 自身源码没有 unsafe 代码块，支撑桌面、原生 TUI 与 CLI，可在 macOS、Linux 和 Windows MSVC 构建。模型负责思考，本机运行工具，界面呈现决定和成果。本地契约执行授权，Evidence 记录实际运行的操作及返回结果。
+桌面端与原生 CLI/TUI 共享本机 Rust Core，可在 macOS、Linux 和 Windows MSVC 构建。模型负责思考，本机运行工具，界面呈现决定和成果。本地契约执行授权，Evidence 记录实际运行的操作及返回结果。
 
 文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
