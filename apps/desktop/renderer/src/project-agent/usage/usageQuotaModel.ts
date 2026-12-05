@@ -1,0 +1,176 @@
+import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageDailyBucket, UsageDailySourceBucket } from '@peer-agent/protocol';
+
+export const activitySources = ['peer', 'codex', 'claude_code'] as const;
+export type ActivitySource = typeof activitySources[number];
+export type UsageScope = 'overview' | ActivitySource | 'vendor';
+export type UsagePeriod = '30d' | '7d' | 'daily';
+export type QuotaTone = 'ok' | 'warn' | 'danger' | 'muted';
+
+export type ChannelUsage = {
+  readonly groupId: string;
+  readonly provider: LlmProviderConfigView;
+  readonly snapshot: UnifiedUsageSnapshot;
+};
+
+export type QuotaItem = {
+  readonly id: string;
+  readonly scope: Exclude<UsageScope, 'overview'>;
+  readonly channel: string;
+  readonly kind: 'window' | 'budget' | 'balance' | 'spend';
+  readonly name?: string;
+  readonly remaining?: number;
+  readonly reset?: string;
+  readonly amount?: number;
+  readonly limit?: number;
+  readonly currency?: string;
+  readonly metadata?: string;
+  readonly observedAt?: string | number;
+  readonly partial?: boolean;
+};
+
+export function quotaTone(remaining: number | undefined): QuotaTone {
+  if (remaining === undefined) return 'muted';
+  if (remaining < 20) return 'danger';
+  return remaining < 50 ? 'warn' : 'ok';
+}
+
+function asFields(value: unknown): Readonly<Record<string, unknown>> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Readonly<Record<string, unknown>> : {};
+}
+
+function numeric(value: unknown): number | undefined {
+  const number = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return typeof number === 'number' && Number.isFinite(number) ? number : undefined;
+}
+
+function percent(value: unknown): number | undefined {
+  const number = numeric(value);
+  return number === undefined ? undefined : Math.max(0, Math.min(100, number));
+}
+
+function string(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function subscriptionScope(provider: LlmProviderConfigView, fields: Readonly<Record<string, unknown>>): 'codex' | 'claude_code' | 'vendor' {
+  if (fields.runtimeKind === 'claude_code' || provider.channelId === 'claude-code') return 'claude_code';
+  if (fields.runtimeKind === 'codex' || provider.authMethod === 'oauth_chatgpt' || provider.channelId === 'codex') return 'codex';
+  return 'vendor';
+}
+
+export function quotaItems(channels: readonly ChannelUsage[]): QuotaItem[] {
+  const result: QuotaItem[] = [];
+  for (const { groupId, provider, snapshot } of channels) {
+    const { l3, l4 } = snapshot;
+    const channel = provider.name;
+    const appendWindows = (windows: NonNullable<typeof l3.windows>, observedAt: typeof l3.observedAt) => {
+      for (const [index, item] of windows.entries()) {
+        const window = typeof item.window === 'object' ? asFields(item.window) : item;
+        const name = string(window.window) ?? string(window.id);
+        const remaining = percent(window.remainingPercent);
+        const reset = string(window.resetsAt ?? window.reset);
+        const remainingUnits = numeric(window.remaining);
+        const unit = string(window.unit);
+        result.push({
+          id: JSON.stringify([groupId, 'window', name, index, observedAt]),
+          scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt,
+          metadata: remainingUnits === undefined || !unit ? undefined : `${remainingUnits.toLocaleString()} ${unit}`,
+        });
+      }
+    };
+    if (l3.status === 'observed') {
+      appendWindows(l3.windows ?? [], l3.observedAt);
+      if (l3.vendor) appendWindows(l3.vendor.windows, l3.vendor.observedAt);
+    }
+    const budget = l4.budget?.localBudget;
+    if (budget) {
+      result.push({
+        id: JSON.stringify([groupId, 'budget']), scope: 'peer', channel, kind: 'budget',
+        currency: l4.currency ?? 'USD', amount: numeric(budget.estimatedSpendUsd), limit: numeric(budget.effectiveLimitUsd),
+        remaining: budget.percentUsed == null ? undefined : percent(100 - budget.percentUsed),
+        reset: budget.nextResetAtUtc, partial: budget.coverage !== 'complete',
+      });
+    }
+    if (l4.vendor?.status === 'observed') {
+      for (const [index, balance] of (l4.vendor.balances ?? []).entries()) {
+        const amount = numeric(balance.total);
+        if (amount !== undefined) result.push({
+          id: JSON.stringify([groupId, 'balance', index]), scope: 'vendor', channel, kind: 'balance', amount,
+          currency: balance.currency ?? undefined,
+        });
+      }
+      for (const [index, spend] of (l4.vendor.spend ?? []).entries()) {
+        const amount = numeric(spend.amount);
+        if (amount !== undefined) result.push({
+          id: JSON.stringify([groupId, 'spend', index]), scope: 'vendor', channel, kind: 'spend', amount,
+          currency: spend.currency, metadata: spend.period,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+export function hasQuotaAlert(snapshot: UnifiedUsageSnapshot | undefined, channels: readonly ChannelUsage[], items: readonly QuotaItem[]): boolean {
+  return items.some(item => item.kind === 'window' && item.remaining !== undefined && item.remaining <= 15)
+    || [snapshot, ...channels.map(channel => channel.snapshot)].some(value =>
+      value?.l4.warning === 'local_budget_warning' || Boolean(value?.interruptions.length));
+}
+
+export function localLogOff(source: UsageScope, logs: readonly ActivitySource[]): source is 'codex' | 'claude_code' {
+  return (source === 'codex' || source === 'claude_code') && !logs.includes(source);
+}
+
+export function balanceTotals(items: readonly QuotaItem[]): ReadonlyMap<string, number> {
+  const totals = new Map<string, number>();
+  for (const item of items) {
+    if (item.kind !== 'balance' || !item.currency || item.amount === undefined) continue;
+    const currency = item.currency.toUpperCase();
+    totals.set(currency, (totals.get(currency) ?? 0) + item.amount);
+  }
+  return totals;
+}
+
+export function activeDays(daily: readonly UsageDailyBucket[] | undefined, period: UsagePeriod) {
+  return daily?.slice(-(period === 'daily' ? 1 : period === '7d' ? 7 : 30)) ?? [];
+}
+
+export type ActivityTotals = {
+  readonly tokens: number;
+  readonly costUsd: number | null;
+  readonly sessions: number;
+  readonly missingPrices: number;
+  readonly observations: number;
+};
+
+export function activityTotals(days: readonly UsageDailyBucket[], source?: ActivitySource): ActivityTotals {
+  let tokens = 0, costUsd: number | null = null, sessions = 0, missingPrices = 0, observations = 0;
+  for (const day of days) {
+    const entry: UsageDailyBucket | UsageDailySourceBucket | undefined = source ? day.bySource[source] : day;
+    if (!entry) continue;
+    tokens += entry.totalTokens;
+    sessions += entry.sessions;
+    observations += entry.observations;
+    missingPrices += entry.missingPrices;
+    if (entry.estimatedCostUsd != null) costUsd = (costUsd ?? 0) + entry.estimatedCostUsd;
+  }
+  return { tokens, costUsd, sessions, missingPrices, observations };
+}
+
+export function formatTokens(amount: number, locale: string): string {
+  return new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(amount);
+}
+
+export function formatMoney(amount: number, currency: string | undefined, locale: string): string {
+  if (!currency || !/^[A-Z]{3}$/i.test(currency)) {
+    return new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
+  }
+  return new Intl.NumberFormat(locale, { style: 'currency', currency, currencyDisplay: 'narrowSymbol' }).format(amount);
+}
+
+export function timestamp(value: string | number | undefined): number {
+  if (typeof value === 'number') return value * 1000;
+  if (value && /^\d+$/.test(value)) return Number(value) * 1000;
+  return value ? Date.parse(value) : NaN;
+}

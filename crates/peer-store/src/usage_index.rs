@@ -3,10 +3,13 @@
 mod facts;
 mod source;
 
+use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono_tz::Tz;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -17,7 +20,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const BATCH: u64 = 4 * 1024 * 1024;
 const LINE: usize = 256 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Peer,
@@ -82,6 +85,101 @@ struct Cursor {
     damaged: u64,
     gaps: u64,
 }
+const MATCHED: &str = "WITH ranked AS (
+            SELECT stream,event,fact,row_number() OVER (
+              PARTITION BY coalesce(json_extract(fact,'$.upstreamKey'),stream||':'||event)
+              ORDER BY fact->>'at' DESC,stream,event) AS ordinal
+            FROM observations observed WHERE source=?1
+            AND (source='peer' OR json_extract(fact,'$.upstreamKey') IS NULL OR NOT EXISTS (
+              SELECT 1 FROM observations native WHERE native.source='peer' AND
+              json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
+            matched AS (SELECT * FROM ranked WHERE ordinal=1
+            AND (?2 IS NULL OR fact->>'runtimeKind'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
+            AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
+            AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
+            AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
+            AND (?10 IS NULL OR fact->>'at'<?10))";
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyBucket {
+    pub date: String,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+    pub missing_prices: u64,
+    pub sessions: usize,
+    pub observations: u64,
+    pub by_source: BTreeMap<Source, DailySourceBucket>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailySourceBucket {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+    pub missing_prices: u64,
+    pub sessions: usize,
+    pub observations: u64,
+}
+
+#[derive(Default)]
+struct DailySourceActivity {
+    bucket: DailySourceBucket,
+    sessions: HashSet<String>,
+}
+
+impl DailySourceActivity {
+    fn record(&mut self, stream: String, fact: facts::Fact) {
+        let bucket = &mut self.bucket;
+        bucket.observations += 1;
+        bucket.input_tokens += fact.input_tokens;
+        bucket.output_tokens += fact.output_tokens;
+        bucket.cache_read_tokens += fact.cache_read_tokens;
+        bucket.cache_write_tokens += fact.cache_write_tokens;
+        bucket.total_tokens += fact.input_tokens
+            + fact.output_tokens
+            + fact.cache_read_tokens
+            + fact.cache_write_tokens;
+        if let Some(cost) = fact.estimated_cost_usd {
+            *bucket.estimated_cost_usd.get_or_insert(0.0) += cost;
+        }
+        // A confirmed Codex delta has an unknown request count and no price.
+        bucket.missing_prices += fact
+            .missing_prices
+            .unwrap_or(u64::from(fact.estimated_cost_usd.is_none()));
+        self.sessions.insert(fact.conversation_id.unwrap_or(stream));
+        bucket.sessions = self.sessions.len();
+    }
+}
+
+fn parse_date(input: &Option<String>) -> Result<Option<DateTime<Utc>>> {
+    input
+        .as_deref()
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|date| date.to_utc())
+                .map_err(Into::into)
+        })
+        .transpose()
+}
+
+fn format_date(date: DateTime<Utc>) -> String {
+    date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn local_day_start(zone: Tz, date: NaiveDate) -> Option<DateTime<Utc>> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    (0..=1440).find_map(|minute| {
+        zone.from_local_datetime(&(midnight + TimeDelta::minutes(minute)))
+            .earliest()
+            .map(|start| start.to_utc())
+    })
+}
+
 fn sample(file: &mut File, end: u64, first: bool) -> Result<String> {
     let length = end.min(128);
     file.seek(SeekFrom::Start(if first { 0 } else { end - length }))?;
@@ -313,32 +411,8 @@ impl UsageIndex {
         if !(1..=500).contains(&limit) {
             return Err("invalid usage page".into());
         }
-        const MATCHED:&str = "WITH ranked AS (
-            SELECT stream,event,fact,row_number() OVER (
-              PARTITION BY coalesce(json_extract(fact,'$.upstreamKey'),stream||':'||event)
-              ORDER BY fact->>'at' DESC,stream,event) AS ordinal
-            FROM observations observed WHERE source=?1
-            AND (source='peer' OR json_extract(fact,'$.upstreamKey') IS NULL OR NOT EXISTS (
-              SELECT 1 FROM observations native WHERE native.source='peer' AND
-              json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
-            matched AS (SELECT * FROM ranked WHERE ordinal=1
-            AND (?2 IS NULL OR fact->>'runtimeKind'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
-            AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
-            AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
-            AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
-            AND (?10 IS NULL OR fact->>'at'<?10))";
-        let date = |input: &Option<String>| -> Result<Option<String>> {
-            input
-                .as_ref()
-                .map(|s| {
-                    Ok(chrono::DateTime::parse_from_rfc3339(s)?
-                        .to_utc()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                })
-                .transpose()
-        };
-        let from = date(&q.from)?;
-        let until = date(&q.until)?;
+        let from = parse_date(&q.from)?.map(format_date);
+        let until = parse_date(&q.until)?.map(format_date);
         let tx = self.db.unchecked_transaction()?;
         let filters = params![
             kind.name(),
@@ -389,6 +463,91 @@ impl UsageIndex {
             serde_json::json!({"rows":result,"totals":totals,"nextOffset":more.then_some(u64::from(q.offset)+u64::from(limit))}),
         )
     }
+    /// Project the latest contiguous local days in the query, independently of
+    /// its detail-page size and offset. Read all selected sources on one SQLite
+    /// snapshot so a concurrent refresh cannot change L1/L2 dedup mid-query.
+    pub fn daily(&self, sources: &[Source], q: &Filter, zone: &str) -> Result<Vec<DailyBucket>> {
+        let zone: Tz = zone.parse()?;
+        let explicit_from = parse_date(&q.from)?;
+        let explicit_until = parse_date(&q.until)?;
+        let until = explicit_until.unwrap_or_else(Utc::now);
+        let last_instant = until - TimeDelta::nanoseconds(1);
+        let last_day = last_instant.with_timezone(&zone).date_naive();
+        let bounded = explicit_from.is_some() && explicit_until.is_some();
+        let horizon = if bounded { 90 } else { 30 };
+        let first_day = last_day - TimeDelta::days(horizon - 1);
+        let horizon_start = local_day_start(zone, first_day).ok_or("invalid_usage_period")?;
+        if bounded
+            && let Some(from) = explicit_from
+            && (from >= until || until - from > TimeDelta::days(366))
+        {
+            return Err("invalid_usage_period".into());
+        }
+        let from = explicit_from.map_or(horizon_start, |date| date.max(horizon_start));
+        if from >= until {
+            return Ok(Vec::new());
+        }
+        let first_day = from.with_timezone(&zone).date_naive();
+        let mut days: BTreeMap<_, BTreeMap<_, DailySourceActivity>> = first_day
+            .iter_days()
+            .take_while(|day| *day <= last_day)
+            .map(|day| (day, BTreeMap::new()))
+            .collect();
+        let transaction = self.db.unchecked_transaction()?;
+        let mut statement =
+            transaction.prepare(&format!("{MATCHED} SELECT stream,fact FROM matched"))?;
+        let from = format_date(from);
+        let until = format_date(until);
+        for source in sources.iter().copied().collect::<BTreeSet<_>>() {
+            let mut rows = statement.query(params![
+                source.name(),
+                q.runtime_kind,
+                q.bot_id,
+                q.matter_id,
+                q.workspace_id,
+                q.group_id,
+                q.account_scope,
+                q.account_usage_revision,
+                from,
+                until
+            ])?;
+            while let Some(row) = rows.next()? {
+                let fact: facts::Fact = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let day = DateTime::parse_from_rfc3339(&fact.at)?
+                    .with_timezone(&zone)
+                    .date_naive();
+                if let Some(activity) = days.get_mut(&day) {
+                    activity
+                        .entry(source)
+                        .or_default()
+                        .record(row.get(0)?, fact);
+                }
+            }
+        }
+        drop(statement);
+        transaction.commit()?;
+        Ok(days
+            .into_iter()
+            .map(|(date, activity)| {
+                let by_source: BTreeMap<_, _> = activity
+                    .into_iter()
+                    .map(|(source, activity)| (source, activity.bucket))
+                    .collect();
+                DailyBucket {
+                    date: date.to_string(),
+                    total_tokens: by_source.values().map(|bucket| bucket.total_tokens).sum(),
+                    estimated_cost_usd: by_source
+                        .values()
+                        .filter_map(|bucket| bucket.estimated_cost_usd)
+                        .reduce(|total, cost| total + cost),
+                    missing_prices: by_source.values().map(|bucket| bucket.missing_prices).sum(),
+                    sessions: by_source.values().map(|bucket| bucket.sessions).sum(),
+                    observations: by_source.values().map(|bucket| bucket.observations).sum(),
+                    by_source,
+                }
+            })
+            .collect())
+    }
 }
 
 pub fn resolve_window(
@@ -396,7 +555,6 @@ pub fn resolve_window(
     window: Option<&str>,
     zone: Option<&str>,
 ) -> std::result::Result<(), &'static str> {
-    use chrono::{Datelike, Duration, TimeZone, Utc};
     let zone = zone
         .unwrap_or("UTC")
         .parse::<chrono_tz::Tz>()
@@ -408,24 +566,19 @@ pub fn resolve_window(
         let end = Utc::now();
         let local = end.with_timezone(&zone);
         let start = match window {
-            "5h" => end - Duration::hours(5),
-            "daily" | "weekly" | "monthly" => {
+            "5h" => end - TimeDelta::hours(5),
+            "daily" | "weekly" | "monthly" | "7d" | "30d" => {
                 let day = local.date_naive();
                 let day = match window {
                     "weekly" => {
-                        day - Duration::days(i64::from(local.weekday().num_days_from_monday()))
+                        day - TimeDelta::days(i64::from(local.weekday().num_days_from_monday()))
                     }
                     "monthly" => day.with_day(1).ok_or("invalid_usage_period")?,
+                    "7d" => day - TimeDelta::days(6),
+                    "30d" => day - TimeDelta::days(29),
                     _ => day,
                 };
-                let midnight = day.and_hms_opt(0, 0, 0).ok_or("invalid_usage_period")?;
-                (0..=1440)
-                    .find_map(|m| {
-                        zone.from_local_datetime(&(midnight + Duration::minutes(m)))
-                            .earliest()
-                    })
-                    .ok_or("invalid_usage_period")?
-                    .to_utc()
+                local_day_start(zone, day).ok_or("invalid_usage_period")?
             }
             _ => return Err("invalid_usage_period"),
         };
@@ -555,6 +708,121 @@ mod tests {
         assert_eq!(local["totals"]["providerRequestCount"], 1);
         assert_eq!(index.page(Source::Peer, &q).unwrap()["totals"]["turns"], 1);
         assert!(local["rows"][0]["botId"].is_null());
+    }
+    #[test]
+    fn rolling_windows_cover_local_calendar_days() {
+        let zone = chrono_tz::America::New_York;
+        for (name, length) in [("7d", 7), ("30d", 30)] {
+            let mut filters = Filter::default();
+            resolve_window(&mut filters, Some(name), Some(zone.name())).unwrap();
+            let from = parse_date(&filters.from).unwrap().unwrap();
+            let until = parse_date(&filters.until).unwrap().unwrap();
+            let first = from.with_timezone(&zone).date_naive();
+            let last = until.with_timezone(&zone).date_naive();
+            assert_eq!(from, local_day_start(zone, first).unwrap());
+            assert_eq!((last - first).num_days() + 1, length);
+            assert!(resolve_window(&mut filters, Some(name), Some(zone.name())).is_err());
+        }
+        let spring = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        assert_eq!(
+            local_day_start(zone, spring.succ_opt().unwrap()).unwrap()
+                - local_day_start(zone, spring).unwrap(),
+            TimeDelta::hours(23)
+        );
+        assert!(resolve_window(&mut Filter::default(), Some("8d"), Some(zone.name())).is_err());
+        assert!(resolve_window(&mut Filter::default(), Some("7d"), Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn daily_respects_local_dates_boundaries_dedup_and_missing_prices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let claude = fixture(root);
+        fs::write(
+            &claude,
+            format!(
+                "{}{}{}",
+                msg("matched"),
+                msg("other"),
+                msg("last").replace("2026-12-05T01:00:00Z", "2026-12-07T05:00:00Z")
+            ),
+        )
+        .unwrap();
+        let codex_dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let sample = |input| {
+            json!({"timestamp":"2026-12-05T01:00:00Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":0}}}})
+        };
+        fs::write(
+            codex_dir.join("rollout-session.jsonl"),
+            format!("{}\n{}\n{}\n", sample(2), sample(7), sample(9)),
+        )
+        .unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let fact = json!({"schemaVersion":2,"runtimeKind":"claude_code","source":"runtime_protocol",
+            "runId":"run","attemptId":"attempt","botId":"bot","runtimeInstanceId":"local:claude",
+            "upstreamEventId":"matched","upstreamSessionId":"s","id":"peer-billing","conversationId":"peer-chat",
+            "at":"2026-12-05T01:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,
+            "inputTokens":3,"outputTokens":2,"cacheReadTokens":2,"cacheWriteTokens":1,"estimatedCostUsd":0.0});
+        fs::write(root.join("usage/requests.jsonl"), format!("{fact}\n")).unwrap();
+        for source in [Source::Peer, Source::Claude, Source::Codex] {
+            index.refresh(root, source).unwrap();
+        }
+        let query = Filter {
+            from: Some("2026-12-04T05:00:00Z".into()),
+            until: Some("2026-12-07T05:00:00Z".into()),
+            limit: Some(1),
+            offset: 99,
+            ..Filter::default()
+        };
+        let days = index
+            .daily(
+                &[Source::Peer, Source::Claude, Source::Codex, Source::Claude],
+                &query,
+                "America/New_York",
+            )
+            .unwrap();
+        assert_eq!(
+            days.iter().map(|day| day.date.as_str()).collect::<Vec<_>>(),
+            ["2026-12-04", "2026-12-05", "2026-12-06"]
+        );
+        assert_eq!(days[0].total_tokens, 20);
+        assert_eq!(days[0].observations, 4);
+        assert_eq!(days[0].sessions, 3);
+        assert_eq!(days[0].missing_prices, 3);
+        assert_eq!(days[0].estimated_cost_usd, Some(0.0));
+        assert_eq!(days[0].by_source[&Source::Claude].observations, 1);
+        assert_eq!(days[0].by_source[&Source::Codex].sessions, 1);
+        assert_eq!(
+            serde_json::to_value(&days[0]).unwrap()["bySource"]["claude_code"]["estimatedCostUsd"],
+            serde_json::Value::Null
+        );
+        assert!(days[1].by_source.is_empty());
+        assert_eq!(days[2].total_tokens, 0);
+        let local = index
+            .daily(&[Source::Claude], &query, "America/New_York")
+            .unwrap();
+        assert_eq!(local[0].estimated_cost_usd, None);
+        assert_eq!(local[0].total_tokens, 5);
+    }
+
+    #[test]
+    fn daily_bounds_explicit_and_default_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = UsageIndex::open(dir.path()).unwrap();
+        assert_eq!(
+            index.daily(&[], &Filter::default(), "UTC").unwrap().len(),
+            30
+        );
+        let mut query = Filter {
+            from: Some("2026-01-01T00:00:00Z".into()),
+            until: Some("2026-12-01T00:00:00Z".into()),
+            ..Filter::default()
+        };
+        assert_eq!(index.daily(&[], &query, "UTC").unwrap().len(), 90);
+        query.until = Some("2027-02-01T00:00:00Z".into());
+        assert!(index.daily(&[], &query, "UTC").is_err());
     }
     #[test]
     #[ignore = "100 MiB offline incremental scan benchmark"]

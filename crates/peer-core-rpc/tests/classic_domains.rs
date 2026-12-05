@@ -596,6 +596,21 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
     assert_eq!(totals["inputTokens"], 150);
     assert_eq!(totals["outputTokens"], 30);
     assert_eq!(totals["unknownRequestCounts"], 0);
+    assert!(snapshot.get("daily").is_none());
+    let projection = client
+        .call(
+            "usage.snapshot",
+            json!({
+                "includeDaily":true, "timezone":"UTC",
+                "filters":{"from":"2026-11-21T00:00:00Z","until":"2026-11-22T00:00:00Z"}
+            }),
+        )
+        .await;
+    let buckets = projection["result"]["daily"].as_array().unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0]["date"], "2026-11-21");
+    assert_eq!(buckets[0]["bySource"]["peer"]["inputTokens"], 150);
+    assert_eq!(buckets[0]["bySource"]["peer"]["observations"], 2);
     let catalog = client.call("runtime.list", json!({})).await;
     assert_eq!(
         catalog["result"]["kinds"],

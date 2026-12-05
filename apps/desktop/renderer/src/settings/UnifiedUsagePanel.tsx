@@ -5,9 +5,8 @@ import { clientApi } from '../clientApi';
 import { Dropdown } from '../app/components/Dropdown';
 import { engineLabel } from './runtimeCatalog';
 import { BudgetAndBalances, OfficialWindows, UsageDeadline, UsageReadStatus } from './UsageAccountLayers';
-import { usageReason, useUnifiedUsage } from './unifiedUsage';
+import { LOCAL_USAGE_LOGS, readLocalUsageLogsOptIn, usageReason, useLocalUsageLogsOptIn, useUnifiedUsage, writeLocalUsageLogsOptIn, type LocalUsageLog } from './unifiedUsage';
 
-type Logs = 'codex' | 'claude_code';
 type Choice = { value: string; label: string; revision?: string };
 const windows = ['5h', 'daily', 'weekly', 'monthly', ''] as const;
 const engines = ['peer', 'codex', 'claude_code'] as const;
@@ -49,7 +48,13 @@ export function UnifiedUsagePanel({ zh, refreshSequence }: { zh: boolean; refres
     const offRefreshed = clientApi.onLlmOAuthRefreshed(invalidate);
     return () => { offAuthorized(); offRefreshed(); };
   }, []);
-  const [logs, setLogs] = useState<Logs[]>([]);
+  const logs = useLocalUsageLogsOptIn();
+  const [logSaveFailed, setLogSaveFailed] = useState(false);
+  const toggleLog = (source: LocalUsageLog) => {
+    const current = readLocalUsageLogsOptIn();
+    setLogSaveFailed(!writeLocalUsageLogsOptIn(current.includes(source)
+      ? current.filter(log => log !== source) : [...current, source]));
+  };
   useEffect(() => {
     let live = true;
     setFiltersUnavailable(false);
@@ -74,10 +79,10 @@ export function UnifiedUsagePanel({ zh, refreshSequence }: { zh: boolean; refres
       <Dropdown ariaLabel={zh ? '执行引擎' : 'Engine'} value={runtime} options={[all('全部引擎','All engines'), ...engines.map(k => ({ value: k, label: engineLabel(k, zh) }))]} onChange={v => setRuntime(engines.find(k => k === v) ?? '')} />
       <Dropdown ariaLabel={zh ? '同事' : 'Bot'} value={bot} options={[all('全部同事','All bots'), ...bots]} onChange={setBot} />
       <Dropdown ariaLabel={zh ? '渠道' : 'Channel'} value={group} options={[all('全部渠道','All channels'), ...groups]} onChange={setGroup} />
-      {(['codex','claude_code'] as const).map(k => <button type="button" className="ui-button" role="switch" aria-checked={logs.includes(k)} key={k}
-        onClick={() => setLogs(old => old.includes(k) ? old.filter(v => v !== k) : [...old, k])}>{k === 'codex' ? 'Codex' : 'Claude'} {zh ? '本机日志' : 'local logs'}</button>)}
+      {LOCAL_USAGE_LOGS.map(k => <button type="button" className="ui-button" role="switch" aria-checked={logs.includes(k)} key={k}
+        onClick={() => toggleLog(k)}>{k === 'codex' ? 'Codex' : 'Claude'} {zh ? '本机日志' : 'local logs'}</button>)}
       <button type="button" className="ui-button" disabled={!group || read.loading} onClick={() => void load(true)}>{zh ? '刷新官方配额' : 'Refresh quotas'}</button>
-    </div>{filtersUnavailable && <p role="status">{zh ? '部分筛选选项暂不可用，可点击刷新重试。' : 'Some filters are unavailable. Refresh to retry.'}</p>}<UsageReadStatus read={read} zh={zh} />
+    </div>{logSaveFailed && <p role="status">{zh ? '无法保存本机日志设置' : 'Could not save local log settings'}</p>}{filtersUnavailable && <p role="status">{zh ? '部分筛选选项暂不可用，可点击刷新重试。' : 'Some filters are unavailable. Refresh to retry.'}</p>}<UsageReadStatus read={read} zh={zh} />
     {snapshot && <><div className="usage-layers-grid">
       <Layer title={zh ? 'L1 · Peer 权威账本' : 'L1 · Peer ledger'}><Ledger layer={snapshot.l1} zh={zh} /></Layer>
       <Layer title={zh ? 'L2 · 本机外部 CLI 日志' : 'L2 · Local CLI logs'}><LocalLogs items={snapshot.l2} zh={zh} /></Layer>

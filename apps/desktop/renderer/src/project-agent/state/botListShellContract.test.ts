@@ -69,3 +69,15 @@ test('机器人列表文案在中英文里都有', () => {
   assert.equal(zh.t('projectAgent.list.needsYou', { count: 3 }), '待你处理 3 项');
   assert.equal(zh.t('projectAgent.list.nameInvalid'), '这个名字不能用');
 });
+
+test('额度入口紧邻设置，关闭时不挂载弹窗，设置链接直达使用统计', () => {
+  const shell = readFileSync(shellUrl, 'utf8');
+  const app = readFileSync(appUrl, 'utf8');
+  const css = readFileSync(new URL('../styles/bot-list.css', import.meta.url), 'utf8');
+  const footer = shell.slice(shell.indexOf('<footer className="bot-column-footer">'), shell.indexOf('</footer>', shell.indexOf('<footer className="bot-column-footer">')));
+  assert.match(footer, /ref=\{settingsButton\}[\s\S]*ref=\{usageButton\}[\s\S]*className=\{`bot-usage-button[\s\S]*aria-expanded=\{usageModalOpen\}[\s\S]*bot-footer-spacer[\s\S]*ws-footer-version/);
+  assert.match(shell, /usageModalOpen && <UsageQuotaModal[\s\S]*trigger=\{usageButton\}/);
+  assert.match(app, /onOpenUsageSettings=\{trigger => openSettings\('usage', undefined, trigger\)\}/);
+  assert.match(readFileSync(new URL('./botListState.ts', import.meta.url), 'utf8'), /BOT_LIST_WIDTH_MIN = 240/);
+  assert.match(css, /\.bot-usage-button \{[\s\S]*?flex: none;[\s\S]*?width: 26px;[\s\S]*?border: 0;/);
+});

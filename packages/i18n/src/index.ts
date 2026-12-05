@@ -268,6 +268,68 @@ export type TranslationKey =
   | 'projectAgent.list.creating'
   | 'projectAgent.list.createFailed'
   | 'projectAgent.list.nameExhausted'
+  | 'projectAgent.usageQuota.title'
+  | 'projectAgent.usageQuota.period'
+  | 'projectAgent.usageQuota.days30'
+  | 'projectAgent.usageQuota.days7'
+  | 'projectAgent.usageQuota.today'
+  | 'projectAgent.usageQuota.overview'
+  | 'projectAgent.usageQuota.engines'
+  | 'projectAgent.usageQuota.peer'
+  | 'projectAgent.usageQuota.vendor'
+  | 'projectAgent.usageQuota.peerTitle'
+  | 'projectAgent.usageQuota.cliTitle'
+  | 'projectAgent.usageQuota.vendorTitle'
+  | 'projectAgent.usageQuota.logsOff'
+  | 'projectAgent.usageQuota.disabled'
+  | 'projectAgent.usageQuota.logsTitle'
+  | 'projectAgent.usageQuota.logsBeforePath'
+  | 'projectAgent.usageQuota.logsAfterPath'
+  | 'projectAgent.usageQuota.enableLogs'
+  | 'projectAgent.usageQuota.saveFailed'
+  | 'projectAgent.usageQuota.total'
+  | 'projectAgent.usageQuota.totalsNote'
+  | 'projectAgent.usageQuota.sessions'
+  | 'projectAgent.usageQuota.settings'
+  | 'projectAgent.usageQuota.refresh'
+  | 'projectAgent.usageQuota.refreshing'
+  | 'projectAgent.usageQuota.fresh'
+  | 'projectAgent.usageQuota.updatedAt'
+  | 'projectAgent.usageQuota.stale'
+  | 'projectAgent.usageQuota.close'
+  | 'projectAgent.usageQuota.unavailable'
+  | 'projectAgent.usageQuota.accountsPartial'
+  | 'projectAgent.usageQuota.quotaEmpty'
+  | 'projectAgent.usageQuota.interruptions'
+  | 'projectAgent.usageQuota.budget'
+  | 'projectAgent.usageQuota.balance'
+  | 'projectAgent.usageQuota.spend'
+  | 'projectAgent.usageQuota.lifetimeSpend'
+  | 'projectAgent.usageQuota.currencyUnknown'
+  | 'projectAgent.usageQuota.window'
+  | 'projectAgent.usageQuota.weekly'
+  | 'projectAgent.usageQuota.fiveHours'
+  | 'projectAgent.usageQuota.session'
+  | 'projectAgent.usageQuota.steady'
+  | 'projectAgent.usageQuota.available'
+  | 'projectAgent.usageQuota.fast'
+  | 'projectAgent.usageQuota.low'
+  | 'projectAgent.usageQuota.budgetUsed'
+  | 'projectAgent.usageQuota.budgetAvailable'
+  | 'projectAgent.usageQuota.partial'
+  | 'projectAgent.usageQuota.cost'
+  | 'projectAgent.usageQuota.metric'
+  | 'projectAgent.usageQuota.activity'
+  | 'projectAgent.usageQuota.noActivity'
+  | 'projectAgent.usageQuota.noDailyCost'
+  | 'projectAgent.usageQuota.unpriced'
+  | 'projectAgent.usageQuota.unknownPrice'
+  | 'projectAgent.usageQuota.dayTotal'
+  | 'projectAgent.usageQuota.ledgerSource'
+  | 'projectAgent.usageQuota.logsSource'
+  | 'projectAgent.usageQuota.noLogsSource'
+  | 'projectAgent.usageQuota.localOnly'
+  | 'projectAgent.usageQuota.currencySeparate'
   | 'projectAgent.list.columnResize'
   | 'projectAgent.list.backToBots'
   | 'projectAgent.list.close'
@@ -2369,6 +2431,68 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.creating': '正在建立',
     'projectAgent.list.createFailed': '没有建成',
     'projectAgent.list.nameExhausted': '这个名字已经用得太多了',
+    'projectAgent.usageQuota.title': '额度与用量',
+    'projectAgent.usageQuota.period': '统计周期',
+    'projectAgent.usageQuota.days30': '近 30 天',
+    'projectAgent.usageQuota.days7': '近 7 天',
+    'projectAgent.usageQuota.today': '今天',
+    'projectAgent.usageQuota.overview': '总览',
+    'projectAgent.usageQuota.engines': '运行引擎与服务商',
+    'projectAgent.usageQuota.peer': 'Peer 内置引擎',
+    'projectAgent.usageQuota.vendor': 'API 余额服务商',
+    'projectAgent.usageQuota.peerTitle': 'Peer 内置引擎 · L1 账本',
+    'projectAgent.usageQuota.cliTitle': '{name} · 订阅配额与本机日志',
+    'projectAgent.usageQuota.vendorTitle': 'API 余额服务商 · L4 账户',
+    'projectAgent.usageQuota.logsOff': '未开启本机日志',
+    'projectAgent.usageQuota.disabled': '未开启',
+    'projectAgent.usageQuota.logsTitle': '尚未开启 {name} 本机日志读取',
+    'projectAgent.usageQuota.logsBeforePath': '开启后仅在本机增量只读扫描',
+    'projectAgent.usageQuota.logsAfterPath': '，对话与凭据均不上传。',
+    'projectAgent.usageQuota.enableLogs': '开启本机统计',
+    'projectAgent.usageQuota.saveFailed': '无法保存本机日志设置',
+    'projectAgent.usageQuota.total': '合计 · {period}',
+    'projectAgent.usageQuota.totalsNote': '{tokens} Tokens · {sessions} 个会话',
+    'projectAgent.usageQuota.sessions': '{count} 个会话',
+    'projectAgent.usageQuota.settings': '预算与统计设置',
+    'projectAgent.usageQuota.refresh': '刷新',
+    'projectAgent.usageQuota.refreshing': '正在读取…',
+    'projectAgent.usageQuota.fresh': '更新于刚刚',
+    'projectAgent.usageQuota.updatedAt': '更新于 {time}',
+    'projectAgent.usageQuota.stale': '上次快照 · 已过期',
+    'projectAgent.usageQuota.close': '关闭',
+    'projectAgent.usageQuota.unavailable': '用量暂不可读，请刷新重试。',
+    'projectAgent.usageQuota.accountsPartial': '部分渠道暂不可用',
+    'projectAgent.usageQuota.quotaEmpty': '暂无官方订阅配额或渠道预算 · 可在「服务商 / 使用统计」配置或刷新',
+    'projectAgent.usageQuota.interruptions': '{count} 次额度中断待复核',
+    'projectAgent.usageQuota.budget': '月预算',
+    'projectAgent.usageQuota.balance': '官方余额',
+    'projectAgent.usageQuota.spend': '官方消费',
+    'projectAgent.usageQuota.lifetimeSpend': '累计',
+    'projectAgent.usageQuota.currencyUnknown': '币种未知',
+    'projectAgent.usageQuota.window': '订阅窗口',
+    'projectAgent.usageQuota.weekly': 'Weekly',
+    'projectAgent.usageQuota.fiveHours': '5h 窗口',
+    'projectAgent.usageQuota.session': 'Session',
+    'projectAgent.usageQuota.steady': '节奏平稳',
+    'projectAgent.usageQuota.available': '额度充足',
+    'projectAgent.usageQuota.fast': '消耗较快',
+    'projectAgent.usageQuota.low': '余额吃紧',
+    'projectAgent.usageQuota.budgetUsed': '已用 {percent}%',
+    'projectAgent.usageQuota.budgetAvailable': '预算充裕',
+    'projectAgent.usageQuota.partial': '部分覆盖',
+    'projectAgent.usageQuota.cost': '费用',
+    'projectAgent.usageQuota.metric': '活动指标',
+    'projectAgent.usageQuota.activity': '每日活动',
+    'projectAgent.usageQuota.noActivity': '此周期暂无活动',
+    'projectAgent.usageQuota.noDailyCost': '此周期暂无已定价活动',
+    'projectAgent.usageQuota.unpriced': '不含未定价条目',
+    'projectAgent.usageQuota.unknownPrice': '未定价',
+    'projectAgent.usageQuota.dayTotal': '当日合计',
+    'projectAgent.usageQuota.ledgerSource': '来源 · Peer 内置账本（L1）',
+    'projectAgent.usageQuota.logsSource': '本机 {names} 只读日志（L2 · {damaged} 损坏行）',
+    'projectAgent.usageQuota.noLogsSource': '本机 CLI 日志未开启',
+    'projectAgent.usageQuota.localOnly': '用量统计仅本机留存',
+    'projectAgent.usageQuota.currencySeparate': '分币种独立记账',
     'projectAgent.list.columnResize': '调整列表宽度',
     'projectAgent.list.backToBots': '返回机器人',
     'projectAgent.list.close': '关闭',
@@ -4208,6 +4332,68 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.creating': 'Creating',
     'projectAgent.list.createFailed': 'Could not create it',
     'projectAgent.list.nameExhausted': 'Too many folders already use this name',
+    'projectAgent.usageQuota.title': 'Usage & Quotas',
+    'projectAgent.usageQuota.period': 'Usage period',
+    'projectAgent.usageQuota.days30': 'Last 30 days',
+    'projectAgent.usageQuota.days7': 'Last 7 days',
+    'projectAgent.usageQuota.today': 'Today',
+    'projectAgent.usageQuota.overview': 'Overview',
+    'projectAgent.usageQuota.engines': 'Engines & Providers',
+    'projectAgent.usageQuota.peer': 'Peer engine',
+    'projectAgent.usageQuota.vendor': 'API balance providers',
+    'projectAgent.usageQuota.peerTitle': 'Peer engine · L1 ledger',
+    'projectAgent.usageQuota.cliTitle': '{name} · Quotas & local logs',
+    'projectAgent.usageQuota.vendorTitle': 'API balance providers · L4 accounts',
+    'projectAgent.usageQuota.logsOff': 'Local logs off',
+    'projectAgent.usageQuota.disabled': 'Off',
+    'projectAgent.usageQuota.logsTitle': '{name} local logs are off',
+    'projectAgent.usageQuota.logsBeforePath': 'Enable incremental read-only scanning of',
+    'projectAgent.usageQuota.logsAfterPath': ' on this device. Conversations and credentials stay local.',
+    'projectAgent.usageQuota.enableLogs': 'Enable local stats',
+    'projectAgent.usageQuota.saveFailed': 'Could not save local log settings',
+    'projectAgent.usageQuota.total': 'Total · {period}',
+    'projectAgent.usageQuota.totalsNote': '{tokens} tokens · {sessions} sessions',
+    'projectAgent.usageQuota.sessions': '{count} sessions',
+    'projectAgent.usageQuota.settings': 'Budget & usage settings',
+    'projectAgent.usageQuota.refresh': 'Refresh',
+    'projectAgent.usageQuota.refreshing': 'Reading…',
+    'projectAgent.usageQuota.fresh': 'Updated just now',
+    'projectAgent.usageQuota.updatedAt': 'Updated at {time}',
+    'projectAgent.usageQuota.stale': 'Last snapshot · stale',
+    'projectAgent.usageQuota.close': 'Close',
+    'projectAgent.usageQuota.unavailable': 'Usage is unavailable. Refresh to try again.',
+    'projectAgent.usageQuota.accountsPartial': 'Some channels are unavailable',
+    'projectAgent.usageQuota.quotaEmpty': 'No official quotas or channel budgets yet · Configure in Providers / Usage or refresh',
+    'projectAgent.usageQuota.interruptions': '{count} quota interruptions to reconcile',
+    'projectAgent.usageQuota.budget': 'Monthly budget',
+    'projectAgent.usageQuota.balance': 'Official balance',
+    'projectAgent.usageQuota.spend': 'Official spend',
+    'projectAgent.usageQuota.lifetimeSpend': 'Lifetime',
+    'projectAgent.usageQuota.currencyUnknown': 'Unknown currency',
+    'projectAgent.usageQuota.window': 'Subscription window',
+    'projectAgent.usageQuota.weekly': 'Weekly',
+    'projectAgent.usageQuota.fiveHours': '5h window',
+    'projectAgent.usageQuota.session': 'Session',
+    'projectAgent.usageQuota.steady': 'Steady pace',
+    'projectAgent.usageQuota.available': 'Plenty left',
+    'projectAgent.usageQuota.fast': 'Burning fast',
+    'projectAgent.usageQuota.low': 'Running low',
+    'projectAgent.usageQuota.budgetUsed': '{percent}% used',
+    'projectAgent.usageQuota.budgetAvailable': 'Budget on track',
+    'projectAgent.usageQuota.partial': 'Partial coverage',
+    'projectAgent.usageQuota.cost': 'Cost',
+    'projectAgent.usageQuota.metric': 'Activity metric',
+    'projectAgent.usageQuota.activity': 'Daily activity',
+    'projectAgent.usageQuota.noActivity': 'No activity in this period',
+    'projectAgent.usageQuota.noDailyCost': 'No priced activity in this period',
+    'projectAgent.usageQuota.unpriced': 'Excludes unpriced activity',
+    'projectAgent.usageQuota.unknownPrice': 'Unpriced',
+    'projectAgent.usageQuota.dayTotal': 'Daily total',
+    'projectAgent.usageQuota.ledgerSource': 'Source · Peer ledger (L1)',
+    'projectAgent.usageQuota.logsSource': 'Local {names} read-only logs (L2 · {damaged} damaged lines)',
+    'projectAgent.usageQuota.noLogsSource': 'Local CLI logs off',
+    'projectAgent.usageQuota.localOnly': 'Usage stays on this device',
+    'projectAgent.usageQuota.currencySeparate': 'Currencies tracked separately',
     'projectAgent.list.columnResize': 'Resize the bot list',
     'projectAgent.list.backToBots': 'Back to bots',
     'projectAgent.list.close': 'Close',

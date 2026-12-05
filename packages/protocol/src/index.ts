@@ -93,6 +93,8 @@ export type {
   UnifiedUsageQuery,
   UnifiedUsageSnapshot,
   UsageObservationPage,
+  UsageDailyBucket,
+  UsageDailySourceBucket,
   UsageAmounts,
   UsageScope,
 } from './usage-accounting.ts';
