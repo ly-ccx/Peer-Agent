@@ -1,3 +1,4 @@
+import { BusMuteSetting } from '../bot-bus/BusMuteSetting';
 import { executorKindFromRuntime } from '../ExecutorIcon';
 import { GlobalBotPreferenceRows } from '../GlobalBotPreferenceRows';
 import { MotionDetails } from '../../app/components/MotionDetails';
@@ -167,6 +168,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
       {!global ? <BotProjectFolder {...folder} i18n={i18n} /> : null}
       {global ? <SettingsGroup className="bot-settings-section" title={i18n.t('globalBot.settings.sidebar')}>
         <GlobalBotPreferenceRows i18n={i18n} drawer />
+        <BusMuteSetting i18n={i18n} variant="drawer" />
       </SettingsGroup> : null}
       <SettingsGroup className="bot-settings-section bot-settings-workflow" title={i18n.t('projectAgent.drawer.settings.workflow')}>
         <div className="bot-settings-row">
@@ -209,6 +211,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
             onChange={(next) => { void saveUnknownOutcomePolicy(next); }}
           />
         </div>
+        {!global && <BusMuteSetting i18n={i18n} workspaceId={workspaceId} variant="drawer" />}
       </SettingsGroup>
       <MotionDetails className="bot-settings-disclosure bot-runtime-settings">
         <summary>{i18n.t('projectAgent.drawer.settings.runtime')}<PeerIcon name="chevronDown" size={14} /></summary>

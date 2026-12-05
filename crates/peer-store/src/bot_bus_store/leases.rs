@@ -106,11 +106,25 @@ impl BusTransaction<'_> {
             .optional()?)
     }
     pub fn workers(&self) -> Result<Vec<WorkerRegistration>> {
-        let mut stmt = self.sql.prepare_cached(
+        self.read_workers(
             "SELECT id,bot,session,title,resource_tags,started,host FROM worker_registrations",
-        )?;
+            [],
+        )
+    }
+    pub fn workers_for(&self, bot: &str) -> Result<Vec<WorkerRegistration>> {
+        self.read_workers(
+            "SELECT id,bot,session,title,resource_tags,started,host FROM worker_registrations WHERE bot=?1",
+            [bot],
+        )
+    }
+    fn read_workers(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<WorkerRegistration>> {
+        let mut stmt = self.sql.prepare_cached(sql)?;
         Ok(stmt
-            .query_map([], |r| {
+            .query_map(params, |r| {
                 Ok(WorkerRegistration {
                     id: r.get(0)?,
                     bot: r.get(1)?,
@@ -124,7 +138,9 @@ impl BusTransaction<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn finish_worker(&self, id: &str) -> Result<()> {
-        self.execute("DELETE FROM worker_registrations WHERE id=?1", [id])?;
+        if self.execute("DELETE FROM worker_registrations WHERE id=?1", [id])? != 0 {
+            self.routing_changed.set(true);
+        }
         Ok(())
     }
     /// Registration and lease reservation share the SQLite writer lock across hosts.
@@ -145,6 +161,7 @@ impl BusTransaction<'_> {
         let clear = self.worker_admissible(w)?;
         if clear {
             self.execute("INSERT INTO worker_registrations(id,bot,session,title,resource_tags,started,host) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![w.id,w.bot,w.session,w.title,serde_json::to_string(&w.resource_tags).map_err(|_|wire::INVALID)?,w.started,w.host])?;
+            self.routing_changed.set(true);
         }
         Ok(clear)
     }

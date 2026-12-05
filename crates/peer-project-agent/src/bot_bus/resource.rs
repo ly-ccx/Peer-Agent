@@ -101,7 +101,7 @@ fn notify_change(
                 at,
                 expires: l.drain_until.min(l.expires),
             }
-            .envelope(sender, recipient, &body)?;
+            .envelope(sender, recipient, &tx.workers_for(&bot)?, &body)?;
             tx.insert_message(OutboxMessage {
                 id: &id,
                 issuer: &l.holder,
@@ -116,7 +116,6 @@ fn notify_change(
                     envelope: &env,
                     can_wake: true,
                     priority: 3,
-                    window_ms: None,
                 },
             )?;
         }
@@ -144,12 +143,11 @@ impl HostResourceLease<'_> {
         wait: bool,
         approved: bool,
     ) -> Result<Value> {
-        let mut cat = self.0.index()?;
+        let cat = self.0.index()?;
         let at = now();
         let (receipt, leases) = self.0.store.transaction(|tx| {
             signed(&cat.0, holder, Some(run))?;
             self.0.remove_dead_workers(tx)?;
-            cat.0.bind_workers(tx.workers()?);
             for change in tx.reclaim(at, |l| self.0.dead_instance(&l.host))? {
                 notify_change(tx, &cat.0, &change, at)?;
             }
@@ -320,11 +318,10 @@ impl BotBus {
             self.leases.replace(&[]);
             return Ok(());
         }
-        let mut cat = self.index()?;
+        let cat = self.index()?;
         let at = now();
         let active = self.store.transaction(|tx| {
             self.remove_dead_workers(tx)?;
-            cat.0.bind_workers(tx.workers()?);
             for a in tx.recover_deliveries(at, startup)? {
                 self.settle_action(tx, &cat.0, &a, at)?;
             }

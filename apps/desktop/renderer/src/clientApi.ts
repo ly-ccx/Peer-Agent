@@ -126,6 +126,15 @@ const unavailableApi: ClientApi = {
   mcpReadResource: unavailableMethod('mcpReadResource'),
   mcpGetPrompt: unavailableMethod('mcpGetPrompt'),
   mcpConnectAndRegister: unavailableMethod('mcpConnectAndRegister'),
+  botBus: {
+    list: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
+    forceRelease: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
+    setMute: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
+    trace: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
+    message: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
+    delivery: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
+    onChange: () => () => {},
+  },
   projectAgentListAttention: unavailableMethod('projectAgentListAttention'),
   projectAgentNewConversation: unavailableMethod('projectAgentNewConversation'),
   projectAgentEnsureGlobal: unavailableMethod('projectAgentEnsureGlobal'),
@@ -394,3 +403,6 @@ const unavailableApi: ClientApi = {
 };
 
 export const clientApi: ClientApi = window.peerAgent ?? unavailableApi;
+
+// The renderer can outlive an older preload during a restart or handoff.
+export const botBusApi = clientApi.botBus ?? unavailableApi.botBus;

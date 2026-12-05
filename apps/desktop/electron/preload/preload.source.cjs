@@ -283,6 +283,19 @@ contextBridge.exposeInMainWorld('peerAgent', {
   installQoderSkill: (identity) => ipcRenderer.invoke('skills:qoder:install', identity || {}),
   listQoderTaxonomies: () => ipcRenderer.invoke('skills:qoder:list-taxonomies'),
   workspaceList: () => ipcRenderer.invoke('workspace:list'),
+  botBus: {
+    list: () => ipcRenderer.invoke('bot-bus:list'),
+    forceRelease: (input) => ipcRenderer.invoke('bot-bus:force-release', input),
+    setMute: (input) => ipcRenderer.invoke('bot-bus:set-mute', input),
+    trace: (input) => ipcRenderer.invoke('bot-bus:trace', input),
+    message: (input) => ipcRenderer.invoke('bot-bus:message', input),
+    delivery: (input) => ipcRenderer.invoke('bot-bus:delivery', input),
+    onChange: (callback) => {
+      const listener = (_event, notice) => callback(notice);
+      ipcRenderer.on('bot-bus:changed', listener);
+      return () => ipcRenderer.removeListener('bot-bus:changed', listener);
+    },
+  },
   projectAgentListAttention: (params) => ipcRenderer.invoke('project-agent:list-attention', params),
   projectAgentList: (params) => ipcRenderer.invoke('project-agent:list', params),
   projectAgentGet: (params) => ipcRenderer.invoke('project-agent:get', params),

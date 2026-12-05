@@ -1,6 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
-use store::{OutboxDelivery, OutboxMessage};
+use store::{BroadcastRecipient, OutboxDelivery, OutboxMessage};
 use wire::{
     BotBusDeliveryEnvelope as Envelope, EnvelopeKind, MailKind, ReplyDisposition, RequestedAction,
 };
@@ -44,8 +44,15 @@ impl Delivery<'_> {
         &self,
         sender: &wire::VerifiedSender,
         bot: &BotRuntime,
+        workers: &[WorkerRegistration],
         body: &Body<'_>,
     ) -> store::Result<Envelope> {
+        let mut envelope = self.envelope_template(sender, body);
+        self.address(&mut envelope, bot, workers)?;
+        Ok(envelope)
+    }
+
+    fn envelope_template(&self, sender: &wire::VerifiedSender, body: &Body<'_>) -> Envelope {
         let allowed = if self.deadline.is_some() {
             vec![
                 ReplyDisposition::AcceptedImmediate,
@@ -57,13 +64,13 @@ impl Delivery<'_> {
         } else {
             Vec::new()
         };
-        Ok(Envelope {
-            delivery_id: wire::new_id()?,
+        Envelope {
+            delivery_id: String::new(),
             envelope_kind: self.kind,
             mail_kind: self.mail,
             verified_sender: sender.clone(),
-            recipient_bot_id: bot.sender.bot_id.clone(),
-            recipient_snapshot: bot.snapshot(self.at),
+            recipient_bot_id: String::new(),
+            recipient_snapshot: wire::RecipientLocalSnapshot::default(),
             topic: self.topic,
             correlation_id: self.correlation.into(),
             in_reply_to: self.parent.map(Into::into),
@@ -94,7 +101,19 @@ impl Delivery<'_> {
             attempt: 1,
             received_at_ms: self.at,
             expires_at_ms: self.expires,
-        })
+        }
+    }
+
+    fn address(
+        &self,
+        envelope: &mut Envelope,
+        bot: &BotRuntime,
+        workers: &[WorkerRegistration],
+    ) -> store::Result<()> {
+        envelope.delivery_id = wire::new_id()?;
+        envelope.recipient_bot_id.clone_from(&bot.sender.bot_id);
+        envelope.recipient_snapshot = worker_snapshot(workers, self.at);
+        Ok(())
     }
 }
 pub(super) fn signed(
@@ -189,7 +208,7 @@ impl BotMailHub<'_> {
             }
             Some(at + wait)
         };
-        let mut cat = self.0.index()?;
+        let cat = self.0.index()?;
         let result = self
             .0
             .store
@@ -197,7 +216,6 @@ impl BotMailHub<'_> {
                 if let Some(id) = tx.replay(bot, &r.idempotency_key, at)? {
                     return Ok(json!({"messageId":id,"replayed":true}));
                 }
-                cat.0.bind_workers(tx.workers()?);
                 let sender = signed(&cat.0, bot, Some(run))?;
                 let recipient = cat
                     .0
@@ -251,6 +269,7 @@ impl BotMailHub<'_> {
                 let env = delivery.envelope(
                     &sender,
                     recipient,
+                    &tx.workers_for(&recipient.sender.bot_id)?,
                     &Body {
                         title: &r.title,
                         summary: &r.summary,
@@ -264,7 +283,6 @@ impl BotMailHub<'_> {
                         envelope: &env,
                         can_wake: r.mail_kind != MailKind::Status,
                         priority: 1,
-                        window_ms: None,
                     },
                 )?;
                 tx.audit(at, "mail_sent", &id, bot)?;
@@ -275,7 +293,7 @@ impl BotMailHub<'_> {
     }
     pub fn reply(&self, bot: &str, run: &str, ack: wire::BotBusAckAndReply) -> Result<Value> {
         ack.validate().map_err(reject)?;
-        let mut cat = self.0.index()?;
+        let cat = self.0.index()?;
         let at = now();
         let result = self
             .0
@@ -320,7 +338,6 @@ impl BotMailHub<'_> {
                         grant = tx.lease(&ctx.lease_id)?;
                     }
                 }
-                cat.0.bind_workers(tx.workers()?);
                 let sender = signed(&cat.0, bot, Some(run))?;
                 tx.check_route(bot, &env.verified_sender.bot_id, &env.correlation_id, at)?;
                 tx.rate(bot, false, at)?;
@@ -421,7 +438,7 @@ pub(super) fn publish_notice(
         at: n.at,
         expires: n.at + 600_000,
     }
-    .envelope(n.sender, recipient, &n.body)?;
+    .envelope(n.sender, recipient, &tx.workers_for(n.to)?, &n.body)?;
     let m = tx.mutes()?;
     let wakes = !m.contains("*") && !m.contains(n.to) && !m.contains(&n.sender.bot_id);
     let delivery = tx.deliver(
@@ -430,7 +447,6 @@ pub(super) fn publish_notice(
             envelope: &env,
             can_wake: wakes,
             priority: 2,
-            window_ms: None,
         },
     );
     match delivery {
@@ -453,18 +469,21 @@ impl HostBroadcastBus<'_> {
         mut r: wire::BroadcastPublishRequest,
     ) -> Result<Value> {
         r.validate().map_err(reject)?;
-        let at = now();
-        let mut cat = self.0.index()?;
+        let cat = Arc::clone(&self.0.index()?.0);
         let result = self
             .0
             .store
             .transaction(|tx| {
+                // Begin the coalescing window at writer admission, after a
+                // cold catalog load or a wait for another SQLite writer.
+                let at = now();
                 if let Some(id) = tx.replay(bot, &r.idempotency_key, at)? {
                     return Ok(json!({"broadcastId":id,"replayed":true}));
                 }
-                cat.0.bind_workers(tx.workers()?);
-                let sender = signed(&cat.0, bot, Some(run))?;
-                let issuer = cat.0.bots.get(bot).ok_or("BUS_BOT_UNAVAILABLE")?;
+                let routing = self.0.routing(tx)?;
+                let workers = &routing.workers;
+                let sender = signed(&cat, bot, Some(run))?;
+                let issuer = cat.bots.get(bot).ok_or("BUS_BOT_UNAVAILABLE")?;
                 let lease = r
                     .lease_ref
                     .as_ref()
@@ -489,6 +508,16 @@ impl HostBroadcastBus<'_> {
                 )?;
                 let id = wire::new_id()?;
                 let deadline = r.reply_deadline_ms.map(|d| at + d);
+                let mut targets = Vec::new();
+                for recipient in cat.bots.values() {
+                    let active = workers.get(&recipient.sender.bot_id);
+                    if recipient.matches(active, issuer, &r, &routing.mutes, lease.as_ref()) {
+                        targets.push(BroadcastRecipient {
+                            bot_id: &recipient.sender.bot_id,
+                            snapshot: worker_snapshot(active, at),
+                        });
+                    }
+                }
                 let record = wire::BroadcastRecord {
                     broadcast_id: id.clone(),
                     schema_version: 1,
@@ -497,8 +526,8 @@ impl HostBroadcastBus<'_> {
                     issuer_bot_id: bot.into(),
                     issuer_run_id: Some(run.into()),
                     correlation_id: corr.clone(),
-                    idempotency_key: r.idempotency_key.clone(),
-                    target_filter: r.target_filter.clone(),
+                    idempotency_key: r.idempotency_key,
+                    target_filter: r.target_filter,
                     requested_action: r.requested_action,
                     lease_ref: lease.as_ref().map(|l| wire::LeaseRef {
                         lease_id: l.id.clone(),
@@ -507,10 +536,10 @@ impl HostBroadcastBus<'_> {
                         window_start_ms: l.created,
                         expires_at_ms: l.expires,
                     }),
-                    title: r.title.clone(),
-                    summary: r.summary.clone(),
-                    structured_payload: r.structured_payload.clone(),
-                    artifact_refs: r.artifact_refs.clone(),
+                    title: r.title,
+                    summary: r.summary,
+                    structured_payload: r.structured_payload,
+                    artifact_refs: r.artifact_refs,
                     expects_reply: r.expects_reply,
                     reply_deadline_ms: deadline,
                     ttl_ms: r.ttl_ms,
@@ -520,68 +549,56 @@ impl HostBroadcastBus<'_> {
                 tx.insert_message(OutboxMessage {
                     id: &id,
                     issuer: bot,
-                    key: &r.idempotency_key,
+                    key: &record.idempotency_key,
                     correlation: &corr,
                     created: at,
                     packet: &wire::bounded(&record, wire::PACKET_BYTES)?,
                 })?;
-                let mutes = tx.mutes()?;
-                let mut edges = Vec::new();
-                let mut new_wake = false;
-                for recipient in cat
-                    .0
-                    .bots
-                    .values()
-                    .filter(|b| b.matches(issuer, &r, &mutes, lease.as_ref()))
-                {
-                    let wake = r.expects_reply
-                        && r.severity != wire::BroadcastSeverity::Advisory
-                        && r.topic != wire::BroadcastTopic::EnvChanged;
-                    let env = Delivery {
-                        kind: EnvelopeKind::Broadcast,
-                        mail: if wake {
-                            MailKind::Question
-                        } else {
-                            MailKind::Status
-                        },
-                        topic: Some(r.topic),
-                        action: r.requested_action,
-                        correlation: &corr,
-                        parent: previous.as_deref(),
-                        lease: lease.as_ref(),
-                        deadline: deadline.filter(|_| wake),
-                        at,
-                        expires: at + r.ttl_ms as i64,
-                    }
-                    .envelope(
-                        &sender,
-                        recipient,
-                        &Body {
-                            title: &r.title,
-                            summary: &r.summary,
-                            payload: r.structured_payload.as_ref(),
-                            refs: &r.artifact_refs,
-                        },
-                    )?;
-                    let write = tx.deliver(
-                        &id,
-                        OutboxDelivery {
-                            envelope: &env,
-                            can_wake: wake,
-                            priority: if r.severity == wire::BroadcastSeverity::Urgent {
-                                3
-                            } else {
-                                1
-                            },
-                            window_ms: Some(self.0.window_ms),
-                        },
-                    )?;
-                    let merged = write == store::DeliveryWrite::Merged;
-                    edges.push((recipient.sender.bot_id.as_str(), merged));
-                    new_wake |= wake && !merged;
-                }
+                let wake = r.expects_reply
+                    && r.severity != wire::BroadcastSeverity::Advisory
+                    && r.topic != wire::BroadcastTopic::EnvChanged;
+                let priority = if r.severity == wire::BroadcastSeverity::Urgent {
+                    3
+                } else {
+                    1
+                };
+                let delivery = Delivery {
+                    kind: EnvelopeKind::Broadcast,
+                    mail: if wake {
+                        MailKind::Question
+                    } else {
+                        MailKind::Status
+                    },
+                    topic: Some(r.topic),
+                    action: r.requested_action,
+                    correlation: &corr,
+                    parent: previous.as_deref(),
+                    lease: lease.as_ref(),
+                    deadline: deadline.filter(|_| wake),
+                    at,
+                    expires: at + r.ttl_ms as i64,
+                };
+                let env = delivery.envelope_template(
+                    &sender,
+                    &Body {
+                        title: &record.title,
+                        summary: &record.summary,
+                        payload: record.structured_payload.as_ref(),
+                        refs: &record.artifact_refs,
+                    },
+                );
+                let edges = tx.deliver_broadcast(
+                    &id,
+                    OutboxDelivery {
+                        envelope: &env,
+                        can_wake: wake,
+                        priority,
+                    },
+                    &targets,
+                    self.0.window_ms,
+                )?;
                 tx.broadcast_routes(bot, &corr, at, &edges)?;
-                if new_wake {
+                if wake && edges.iter().any(|(_, merged)| !merged) {
                     tx.rate(bot, true, at)?;
                 }
                 tx.audit(at, "broadcast_published", &id, bot)?;

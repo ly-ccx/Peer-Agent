@@ -1,3 +1,5 @@
+export type * from './bot-bus.ts';
+
 export type * from './group-chat.ts';
 export type * from './routine.ts';
 export type * from './persistent-workspace.ts';

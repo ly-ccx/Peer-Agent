@@ -45,7 +45,19 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             bus.store
                 .transaction(|tx| {
                     let rows = tx.trace(r.after, r.limit.unwrap_or(100))?;
-                    Ok(json!({"seq":rows.last().map_or(r.after,|e|e.seq),"events":rows}))
+                    let seq = rows.last().map_or(r.after, |e| e.seq);
+                    let mut events = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut event = json!(row);
+                        if wire::valid_id(&row.subject)
+                            && let Some((kind, title)) = tx.audit_subject(&row.subject)?
+                        {
+                            event["subjectType"] = json!(kind);
+                            event["title"] = json!(title);
+                        }
+                        events.push(event);
+                    }
+                    Ok(json!({"seq":seq,"events":events}))
                 })
                 .map_err(Into::into)
         }

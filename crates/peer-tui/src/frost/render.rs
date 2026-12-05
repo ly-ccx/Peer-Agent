@@ -104,6 +104,68 @@ pub(crate) fn topbar(
     };
     let right = Span::styled(host, fg(color).bg(p.panel_raised));
     let budget = usize::from(area.width).saturating_sub(right.width() + 2);
+    let mut bus = Vec::new();
+    let mut bus_budget = budget.saturating_sub(18);
+    if let Some(lease) = &frost.host_lease {
+        let icon = if view.ascii { "*" } else { "⚡" };
+        let remaining = if lease.draining {
+            if zh && !view.ascii {
+                "清场中"
+            } else {
+                "Draining"
+            }
+            .to_owned()
+        } else {
+            format!(
+                "{:02}:{:02}",
+                lease.remaining_seconds / 60,
+                lease.remaining_seconds % 60
+            )
+        };
+        let full = format!(
+            "{icon} {}·{} {remaining}  ",
+            lease.resource,
+            terminal_text(lease.holder)
+        );
+        let short = format!("{icon} {} {remaining}  ", lease.short_resource);
+        let status = if area.width >= 90 && !view.ascii && display_width(&full) <= bus_budget {
+            full
+        } else if view.ascii && area.width >= 90 {
+            let ascii = format!(
+                "{icon} {} {} {remaining}  ",
+                lease.short_resource,
+                terminal_text(lease.holder)
+            );
+            if display_width(&ascii) <= bus_budget {
+                ascii
+            } else {
+                short
+            }
+        } else {
+            short
+        };
+        if display_width(&status) <= bus_budget {
+            bus_budget -= display_width(&status);
+            bus.push(Span::styled(
+                status,
+                fg(if lease.draining { p.warning } else { p.info }),
+            ));
+        }
+    }
+    if frost.bus_muted {
+        let label = if view.ascii || area.width < 90 {
+            "[muted]  "
+        } else if zh {
+            "⊘ 总线已静音  "
+        } else {
+            "⊘ Bus muted  "
+        };
+        if display_width(label) <= bus_budget {
+            bus.push(Span::styled(label, fg(p.subtle)));
+        }
+    }
+    let bus_width = bus.iter().map(Span::width).sum::<usize>();
+    let budget = budget.saturating_sub(bus_width);
     let name = terminal_text(view.active_bot_name.unwrap_or("Peer"));
     let name = clip_bot_line(&name, budget.saturating_sub(10).min(28));
     let brand = format!(" Peer · {name}");
@@ -143,7 +205,16 @@ pub(crate) fn topbar(
         clip_bot_line(&terminal_text(&trail), rest),
         fg(p.text_soft),
     ));
-    frame.render_widget(Paragraph::new(split_line(spans, right, area)), area);
+    let left = spans.iter().map(Span::width).sum::<usize>();
+    if bus.is_empty() {
+        frame.render_widget(Paragraph::new(split_line(spans, right, area)), area);
+    } else {
+        let gap = usize::from(area.width).saturating_sub(left + bus_width + right.width());
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.extend(bus);
+        spans.push(right);
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
 }
 
 pub(crate) fn lease_notice(
@@ -1156,6 +1227,7 @@ pub(crate) fn render_overlay(
     let zh = view.locale.is_zh();
     let width = bounds.width.saturating_sub(4).min(74);
     let height = match overlay {
+        FrostOverlay::Bus { .. } => 24,
         FrostOverlay::Bots { indices, .. } => (indices.len().min(8) as u16 + 5).max(6),
         FrostOverlay::Commands {
             project_open_actions,
@@ -1184,6 +1256,31 @@ pub(crate) fn render_overlay(
     frame.render_widget(block, area);
     let lines =
         match overlay {
+            FrostOverlay::Bus { lines, scroll } => {
+                let mut rows = vec![section(
+                    if zh {
+                        " 宿主机租约与协调 · ↑↓ / Esc"
+                    } else {
+                        " Host leases and coordination · ↑↓ / Esc"
+                    },
+                    p,
+                )];
+                rows.extend(
+                    lines
+                        .iter()
+                        .skip(usize::from(scroll))
+                        .flat_map(|line| {
+                            crate::classic_view::wrap_plain_lines(
+                                &terminal_text(line),
+                                usize::from(inner.width).max(1),
+                                usize::MAX,
+                            )
+                        })
+                        .take(usize::from(inner.height.saturating_sub(1)))
+                        .map(|line| plain(line, p)),
+                );
+                rows
+            }
             FrostOverlay::Bots {
                 query,
                 indices,

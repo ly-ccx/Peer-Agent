@@ -1,3 +1,4 @@
+import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createDesktopInputPrediction } from './input-prediction/desktop-service.mjs';
 import { createInputPredictionIpcRegistrations } from './ipc/register-input-prediction-ipc.mjs';
@@ -2210,6 +2211,7 @@ function registerDesktopIpcHost() {
   return registerIpcOwners({
   ipc: ipcMain,
   registrations: [
+    ...createBotBusIpcRegistrations({ getClient: () => peerCoreClient }),
     ...createInputPredictionIpcRegistrations({ prediction: inputPrediction }),
     ...createDesktopIpcRegistrations({
     about: {
@@ -4165,6 +4167,13 @@ async function startAutomationRuntime() {
   return { dispose: () => automationRuntimeOwner.dispose() };
 }
 
+function notifyBotBus(notice) {
+  const mainWindow = getPeerAgentMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('bot-bus:changed', notice);
+  }
+}
+
 async function startPeerCoreBridge() {
   const binaryPath = resolvePeerCoreBinaryPath({
     resourcesPath: isPackaged ? process.resourcesPath : undefined,
@@ -4183,6 +4192,12 @@ async function startPeerCoreBridge() {
     externalCapabilities,
     onNotification: (method, params) => {
       classicCoreBridge.handleNotification(method, params);
+      if ((method === 'lease.changed' || method === 'bus.event') && Number.isSafeInteger(params?.seq)) {
+        notifyBotBus({
+          type: 'change', seq: params.seq,
+          snapshot: method === 'lease.changed' || params.kind === 'mute_changed',
+        });
+      }
       if (method === 'routine.changed') {
         void automationRuntimeOwner.refresh().then(() => {
           broadcastToAllWindows('automations:changed', { type: 'definition_changed', automationId: params.routineId });
@@ -4193,7 +4208,11 @@ async function startPeerCoreBridge() {
     },
     hostHandlers: classicCoreBridge.createHostHandlers(),
     embeddedBrowserHost,
-    onUnexpectedExit: classicCoreBridge.handleUnexpectedExit,
+    onReady: () => notifyBotBus({ type: 'ready' }),
+    onUnexpectedExit: (error) => {
+      classicCoreBridge.handleUnexpectedExit(error);
+      notifyBotBus({ type: 'disconnected' });
+    },
     logger: console,
   });
   peerCoreClient = client;

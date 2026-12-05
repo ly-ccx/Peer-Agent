@@ -4,9 +4,9 @@ use peer_tui::{
     ReadingAnchor, ThemeMode, ThemeScheme, TuiLocale,
     coordination::{CoordinationInput, CoordinationPage, CoordinationResponse, CoordinationState},
     frost::{
-        DetailTarget, FrostOverlay, FrostPage, FrostView, MatterActivity, MatterDecision,
-        MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow, WorkTarget,
-        WorkView, frost_palette,
+        DetailTarget, FrostOverlay, FrostPage, FrostView, HostLeaseStatus, MatterActivity,
+        MatterDecision, MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow,
+        WorkTarget, WorkView, frost_palette,
     },
     merge_received_inputs, render_bot_shell,
 };
@@ -37,6 +37,21 @@ fn render(
     focused: bool,
     lease: Option<&str>,
 ) -> Buffer {
+    render_bus(width, height, scheme, page, sidebar, focused, lease, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bus(
+    width: u16,
+    height: u16,
+    scheme: ThemeScheme,
+    page: Page,
+    sidebar: bool,
+    focused: bool,
+    lease: Option<&str>,
+    bus: Option<(Option<HostLeaseStatus<'_>>, bool, bool)>,
+) -> Buffer {
+    let (host_lease, bus_muted, ascii) = bus.unwrap_or((None, false, false));
     let session = "ac03e57c-b2aa-45f3-9527-be6b9146fea0";
     let matter_id = "matter-27";
     let run = MatterRun {
@@ -237,6 +252,8 @@ fn render(
         })
         .collect::<Vec<_>>();
     let frost = FrostView {
+        host_lease,
+        bus_muted,
         compose_label: None,
         host_notice: matches!(page, Page::PendingReceipt)
             .then_some("投递暂受阻（MODEL_UNAVAILABLE） · /retry"),
@@ -302,7 +319,7 @@ fn render(
                     is_host: lease.is_none(),
                     bots: &bots,
                     selected_bot: 0,
-                    ascii: false,
+                    ascii,
                     connect_model: false,
                     active_bot_name: Some("kxt"),
                     workspace_path: Some(
@@ -554,5 +571,62 @@ fn capture_frames() {
                 u8::from(cell.modifier.contains(Modifier::BOLD))
             );
         }
+    }
+}
+
+#[test]
+fn bus_topbar_preserves_default_and_fits_wide_narrow_and_ascii_views() {
+    for theme in [ThemeScheme::Dark, ThemeScheme::Light] {
+        let badge = || HostLeaseStatus {
+            resource: "GPU 独占",
+            short_resource: "GPU",
+            holder: "落潮",
+            remaining_seconds: 402,
+            draining: false,
+        };
+        let baseline = render(108, 30, theme, Page::Chat, false, false, None);
+        let empty = render_bus(
+            108,
+            30,
+            theme,
+            Page::Chat,
+            false,
+            false,
+            None,
+            Some((None, false, false)),
+        );
+        assert_eq!(baseline, empty);
+        for (width, ascii, status, muted) in [
+            (108, false, "⚡GPU独占·落潮06:42", "⊘总线已静音"),
+            (72, false, "⚡GPU06:42", "[muted]"),
+            (72, true, "*GPU06:42", "[muted]"),
+        ] {
+            let frame = render_bus(
+                width,
+                30,
+                theme,
+                Page::Chat,
+                false,
+                false,
+                None,
+                Some((Some(badge()), true, ascii)),
+            );
+            let topbar = adjacent(&frame, 0);
+            assert!(topbar.contains(status), "{topbar}");
+            assert!(topbar.contains(muted), "{topbar}");
+            assert!(topbar.ends_with("●本机执行"), "{topbar}");
+            assert!(!adjacent(&frame, 1).contains("06:42"));
+        }
+        let frame = render_bus(
+            72,
+            30,
+            theme,
+            Page::Chat,
+            false,
+            false,
+            None,
+            Some((None, true, false)),
+        );
+        assert!(adjacent(&frame, 0).contains("[muted]"));
     }
 }

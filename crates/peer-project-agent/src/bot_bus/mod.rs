@@ -8,11 +8,12 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::{Notify, broadcast};
 mod index;
 pub use index::{ActiveLeaseTable, ActiveRuntimeIndex, BotRuntime};
+use index::{ProfileScan, RoutingCache, RoutingSnapshot, worker_snapshot};
 mod mail;
 mod resource;
 pub(crate) mod tools;
@@ -37,7 +38,8 @@ fn reject(code: &'static str) -> ProjectError {
 pub struct BotBus {
     pub store: BotBusStore,
     home: PathBuf,
-    index: Mutex<(ActiveRuntimeIndex, Option<Instant>)>,
+    index: Mutex<(Arc<ActiveRuntimeIndex>, Option<ProfileScan>)>,
+    routing: Mutex<RoutingCache>,
     pub leases: ActiveLeaseTable,
     lease_version: Mutex<Option<(u64, i64)>>,
     pub wake: Arc<Notify>,
@@ -91,6 +93,7 @@ impl BotBus {
             store,
             home: home.into(),
             index: Mutex::default(),
+            routing: Mutex::default(),
             leases: ActiveLeaseTable::default(),
             lease_version: Default::default(),
             wake,
@@ -129,23 +132,32 @@ impl BotBus {
             .insert(bot.into(), now());
         self.wake.notify_one();
     }
-    fn index(&self) -> Result<std::sync::MutexGuard<'_, (ActiveRuntimeIndex, Option<Instant>)>> {
+    fn index(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, (Arc<ActiveRuntimeIndex>, Option<ProfileScan>)>> {
         let mut guard = self
             .index
             .lock()
             .map_err(|_| reject("BUS_INDEX_UNAVAILABLE"))?;
-        let due = guard
-            .1
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-        let changed =
-            guard.1.is_none() || guard.0.changed(&self.home) || (due && guard.0.profiles_changed());
+        let (index, scan) = &mut *guard;
+        let changed = scan.is_none()
+            || index.changed()
+            || scan
+                .as_mut()
+                .is_some_and(|scan| index.profiles_changed(scan));
         if changed {
-            guard.0.refresh(&self.home)?;
-        }
-        if due || changed {
-            guard.1 = Some(Instant::now());
+            let mut fresh = ActiveRuntimeIndex::default();
+            fresh.refresh(&self.home)?;
+            *index = Arc::new(fresh);
+            *scan = Some(ProfileScan::new(Instant::now()));
         }
         Ok(guard)
+    }
+    fn routing(&self, tx: &BusTransaction<'_>) -> store::Result<Arc<RoutingSnapshot>> {
+        self.routing
+            .lock()
+            .map_err(|_| "BUS_INDEX_UNAVAILABLE")?
+            .read(tx)
     }
     fn instance_id(&self) -> &str {
         self.instance
@@ -179,11 +191,10 @@ impl BotBus {
         Ok(())
     }
     pub fn list(&self) -> Result<Value> {
-        let mut catalog = self.index()?;
-        catalog
-            .0
-            .bind_workers(self.store.transaction(|tx| tx.workers())?);
-        let mut bots:Vec<_>=catalog.0.bots.values().map(|b|json!({"botId":b.sender.bot_id,"displayName":b.sender.display_name,"teamId":b.team,"activeWorkers":b.snapshot(now()).active_workers})).collect();
+        let catalog = Arc::clone(&self.index()?.0);
+        let routing = self.store.transaction(|tx| self.routing(tx))?;
+        let at = now();
+        let mut bots:Vec<_>=catalog.bots.values().map(|b|json!({"botId":b.sender.bot_id,"displayName":b.sender.display_name,"teamId":b.team,"activeWorkers":worker_snapshot(routing.workers.get(&b.sender.bot_id), at).active_workers})).collect();
         bots.sort_by(|a, b| a["botId"].as_str().cmp(&b["botId"].as_str()));
         Ok(json!({"bots":bots}))
     }

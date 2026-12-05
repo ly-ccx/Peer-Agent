@@ -25,8 +25,22 @@ pub enum CardOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusCommand {
+    List,
+    Release {
+        target: String,
+        token: Option<u64>,
+    },
+    Mute {
+        bot: Option<String>,
+        enabled: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectCommand {
     Text(String),
+    Bus(BusCommand),
     RetryInput(String),
     RetryDelivery,
     NewConversation,
@@ -119,6 +133,41 @@ pub fn parse_project_command(input: &str) -> ProjectCommand {
         return ProjectCommand::Invalid;
     };
     let args: Vec<&str> = parts.collect();
+    match (name, args.as_slice()) {
+        ("leases" | "bus", []) => return ProjectCommand::Bus(BusCommand::List),
+        ("lease", ["release", target, rest @ ..]) if is_valid_id(target) => {
+            let token = match rest {
+                [] => None,
+                [value] => match value.parse::<u64>() {
+                    Ok(token) if token > 0 => Some(token),
+                    _ => return ProjectCommand::Invalid,
+                },
+                _ => return ProjectCommand::Invalid,
+            };
+            return ProjectCommand::Bus(BusCommand::Release {
+                target: (*target).into(),
+                token,
+            });
+        }
+        ("bus", ["mute", rest @ ..]) => {
+            let mode = |value| match value {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let (bot, enabled) = match rest {
+                [] => (None, None),
+                [value @ ("on" | "off")] => (None, mode(value)),
+                [bot] if is_valid_id(bot) => (Some((*bot).into()), None),
+                [bot, value @ ("on" | "off")] if is_valid_id(bot) => {
+                    (Some((*bot).into()), mode(value))
+                }
+                _ => return ProjectCommand::Invalid,
+            };
+            return ProjectCommand::Bus(BusCommand::Mute { bot, enabled });
+        }
+        _ => {}
+    }
     if args.is_empty() {
         return match name {
             "new" => ProjectCommand::NewConversation,
@@ -457,5 +506,63 @@ mod tests {
         assert_eq!(nums.assign("ws-1", "c-b"), 2);
         assert_eq!(nums.assign("ws-1", "c-a"), 1);
         assert_eq!(nums.assign("ws-2", "c-x"), 1);
+    }
+}
+
+#[cfg(test)]
+mod bus_commands {
+    use super::*;
+
+    #[test]
+    fn parses_bus_owner_commands_and_rejects_invalid_arguments() {
+        for cmd in ["/leases", "/bus"] {
+            assert_eq!(
+                parse_project_command(cmd),
+                ProjectCommand::Bus(BusCommand::List)
+            );
+        }
+        assert_eq!(
+            parse_project_command("/lease release 1"),
+            ProjectCommand::Bus(BusCommand::Release {
+                target: "1".into(),
+                token: None
+            })
+        );
+        assert_eq!(
+            parse_project_command("/lease release 01ARZ3NDEKTSV4RRFFQ69G5FAV 42"),
+            ProjectCommand::Bus(BusCommand::Release {
+                target: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                token: Some(42)
+            })
+        );
+        assert_eq!(
+            parse_project_command("/bus mute"),
+            ProjectCommand::Bus(BusCommand::Mute {
+                bot: None,
+                enabled: None
+            })
+        );
+        assert_eq!(
+            parse_project_command("/bus mute on"),
+            ProjectCommand::Bus(BusCommand::Mute {
+                bot: None,
+                enabled: Some(true)
+            })
+        );
+        assert_eq!(
+            parse_project_command("/bus mute some-bot off"),
+            ProjectCommand::Bus(BusCommand::Mute {
+                bot: Some("some-bot".into()),
+                enabled: Some(false)
+            })
+        );
+        for cmd in [
+            "/lease release 1 0",
+            "/lease release 1 NaN",
+            "/bus mute bot maybe",
+            "/bus trace",
+        ] {
+            assert_eq!(parse_project_command(cmd), ProjectCommand::Invalid);
+        }
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{BotProfileStore, ProjectRegistry};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use wire::{BotActivityPredicate as Activity, BroadcastTopic as Topic};
 
 #[derive(Clone)]
@@ -8,30 +9,34 @@ pub struct BotRuntime {
     pub sender: wire::VerifiedSender,
     pub team: Option<String>,
     pub repos: Vec<String>,
-    pub workers: Vec<WorkerRegistration>,
 }
-impl BotRuntime {
-    pub fn snapshot(&self, now: i64) -> wire::RecipientLocalSnapshot {
-        wire::RecipientLocalSnapshot {
-            active_workers: self
-                .workers
-                .iter()
-                .map(|w| wire::ActiveWorkerSnapshot {
-                    run_id: w.session.clone(),
-                    task_title: w.title.clone(),
-                    elapsed_sec: now.saturating_sub(w.started).max(0) as u64 / 1000,
-                    resource_tags: w.resource_tags.clone(),
-                })
-                .collect(),
-        }
-    }
-    fn heavy(&self) -> bool {
-        self.workers
+pub(super) fn worker_snapshot(
+    workers: &[WorkerRegistration],
+    now: i64,
+) -> wire::RecipientLocalSnapshot {
+    wire::RecipientLocalSnapshot {
+        active_workers: workers
             .iter()
-            .any(|w| w.conflicts(wire::HostResourceKind::HeavyBuildSlots))
+            .map(|w| wire::ActiveWorkerSnapshot {
+                run_id: w.session.clone(),
+                task_title: w.title.clone(),
+                elapsed_sec: now.saturating_sub(w.started).max(0) as u64 / 1000,
+                resource_tags: w.resource_tags.clone(),
+            })
+            .collect(),
     }
+}
+
+fn heavy(workers: &[WorkerRegistration]) -> bool {
+    workers
+        .iter()
+        .any(|w| w.conflicts(wire::HostResourceKind::HeavyBuildSlots))
+}
+
+impl BotRuntime {
     pub fn matches(
         &self,
+        workers: &[WorkerRegistration],
         issuer: &Self,
         r: &wire::BroadcastPublishRequest,
         mutes: &HashSet<String>,
@@ -53,13 +58,11 @@ impl BotRuntime {
             return false;
         }
         let topic = match r.topic {
-            Topic::GpuExclusive => self
-                .workers
+            Topic::GpuExclusive => workers
                 .iter()
                 .any(|w| w.conflicts(wire::HostResourceKind::GpuExclusive)),
-            Topic::HeavyBuild => self.heavy(),
-            Topic::AudioExclusive => self
-                .workers
+            Topic::HeavyBuild => heavy(workers),
+            Topic::AudioExclusive => workers
                 .iter()
                 .any(|w| w.conflicts(wire::HostResourceKind::AudioRealtime)),
             Topic::PortConflict => {
@@ -72,7 +75,7 @@ impl BotRuntime {
                         .map(wire::HostResourceKind::LocalPort)
                 });
                 matches!(port, Some(wire::HostResourceKind::LocalPort(_)))
-                    && port.is_some_and(|kind| self.workers.iter().any(|w| w.conflicts(kind)))
+                    && port.is_some_and(|kind| workers.iter().any(|w| w.conflicts(kind)))
             }
             Topic::EnvChanged => true,
             Topic::SharedRepo => self.repos.iter().any(|p| issuer.repos.contains(p)),
@@ -83,16 +86,16 @@ impl BotRuntime {
             && (f.team_ids.is_empty()
                 || self.team.as_ref().is_some_and(|id| f.team_ids.contains(id)))
             && (f.resource_tags_any.is_empty()
-                || self.workers.iter().any(|w| {
+                || workers.iter().any(|w| {
                     w.resource_tags
                         .iter()
                         .any(|t| f.resource_tags_any.contains(t))
                 }))
             && (f.activity_states.is_empty()
                 || f.activity_states.iter().any(|a| match a {
-                    Activity::Idle => self.workers.is_empty(),
-                    Activity::RunningAnyWorker => !self.workers.is_empty(),
-                    Activity::RunningHeavyWorker => self.heavy(),
+                    Activity::Idle => workers.is_empty(),
+                    Activity::RunningAnyWorker => !workers.is_empty(),
+                    Activity::RunningHeavyWorker => heavy(workers),
                 }))
     }
 }
@@ -106,30 +109,51 @@ fn file_revision(path: &Path) -> FileRevision {
 #[derive(Default)]
 pub struct ActiveRuntimeIndex {
     pub(super) bots: HashMap<String, BotRuntime>,
-    revision: [FileRevision; 2],
+    catalog_files: [(PathBuf, FileRevision); 2],
     profiles: Vec<(PathBuf, FileRevision)>,
 }
 impl ActiveRuntimeIndex {
-    fn revision(home: &Path) -> [FileRevision; 2] {
-        let registry = ProjectRegistry::new(home);
-        [
-            registry.file_path(),
-            &home.join(crate::global_preferences::SETTINGS),
-        ]
-        .map(file_revision)
-    }
-    pub(super) fn changed(&self, home: &Path) -> bool {
-        self.revision != Self::revision(home)
-    }
-    pub(super) fn profiles_changed(&self) -> bool {
-        self.profiles
+    pub(super) fn changed(&self) -> bool {
+        self.catalog_files
             .iter()
             .any(|(path, revision)| *revision != file_revision(path))
     }
+    pub(super) fn profiles_changed(&self, scan: &mut ProfileScan) -> bool {
+        const PERIOD: Duration = Duration::from_secs(1);
+        let now = Instant::now();
+        let count = self.profiles.len();
+        // Spread profile stats across frequent accesses. The first access after
+        // an idle interval still observes all profile changes made while idle.
+        let idle = now.duration_since(scan.last_access) >= PERIOD;
+        let elapsed = now.duration_since(scan.started).min(PERIOD);
+        let until = if idle {
+            count
+        } else {
+            (count as u128 * elapsed.as_nanos() / PERIOD.as_nanos()) as usize
+        };
+        let from = if idle { 0 } else { scan.checked };
+        let changed = self.profiles[from..until]
+            .iter()
+            .any(|(path, revision)| *revision != file_revision(path));
+        if until == count {
+            *scan = ProfileScan::new(now);
+        } else if !changed {
+            scan.checked = until;
+            scan.last_access = now;
+        }
+        changed
+    }
     pub fn refresh(&mut self, home: &Path) -> Result<()> {
-        let revision = Self::revision(home);
-        let global_visible = crate::global_bot_preferences(home)?.visible;
         let registry = ProjectRegistry::new(home);
+        let catalog_files = [
+            registry.file_path().to_path_buf(),
+            home.join(crate::global_preferences::SETTINGS),
+        ]
+        .map(|path| {
+            let revision = file_revision(&path);
+            (path, revision)
+        });
+        let global_visible = crate::global_bot_preferences(home)?.visible;
         let profiles = BotProfileStore::new(home);
         let teams = crate::bot_teams::read_teams(home)?;
         let members: HashMap<_, _> = teams
@@ -171,26 +195,75 @@ impl ActiveRuntimeIndex {
                     sender,
                     team: team.map(|t| t.id.clone()),
                     repos,
-                    workers: Vec::new(),
                 },
             );
         }
         self.bots = bots;
-        self.revision = revision;
+        self.catalog_files = catalog_files;
         self.profiles = profile_revisions;
         Ok(())
     }
-    pub(super) fn bind_workers(&mut self, workers: Vec<WorkerRegistration>) {
-        for bot in self.bots.values_mut() {
-            bot.workers.clear();
-        }
-        for w in workers {
-            if let Some(bot) = self.bots.get_mut(&w.bot) {
-                bot.workers.push(w)
-            }
+}
+
+pub(super) struct ProfileScan {
+    started: Instant,
+    last_access: Instant,
+    checked: usize,
+}
+
+impl ProfileScan {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_access: now,
+            checked: 0,
         }
     }
 }
+
+pub(super) struct WorkersByBot(HashMap<String, Vec<WorkerRegistration>>);
+
+impl WorkersByBot {
+    pub(super) fn read(tx: &BusTransaction<'_>) -> store::Result<Self> {
+        let mut workers = HashMap::<_, Vec<_>>::new();
+        for worker in tx.workers()? {
+            workers.entry(worker.bot.clone()).or_default().push(worker);
+        }
+        Ok(Self(workers))
+    }
+
+    pub(super) fn get(&self, bot: &str) -> &[WorkerRegistration] {
+        self.0.get(bot).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
+pub(super) struct RoutingSnapshot {
+    pub(super) workers: WorkersByBot,
+    pub(super) mutes: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct RoutingCache {
+    snapshot: Option<((u64, u64), Arc<RoutingSnapshot>)>,
+}
+
+impl RoutingCache {
+    pub(super) fn read(&mut self, tx: &BusTransaction<'_>) -> store::Result<Arc<RoutingSnapshot>> {
+        let revision = tx.routing_revision()?;
+        if let Some((current, snapshot)) = &self.snapshot
+            && *current == revision
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        let snapshot = Arc::new(RoutingSnapshot {
+            workers: WorkersByBot::read(tx)?,
+            mutes: tx.mutes()?,
+        });
+        self.snapshot = Some((revision, Arc::clone(&snapshot)));
+        Ok(snapshot)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ActiveLeaseTable(Arc<RwLock<HashMap<wire::HostResourceKind, String>>>);
 impl ActiveLeaseTable {

@@ -1,8 +1,14 @@
 use super::*;
 use crate::{BotProfileStore, CreateBotProfile, NativeProjectHost, ProjectRegistry};
+use std::io::Write;
 use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
 use wire::{BroadcastPublishRequest, HostResourceKind, MailKind};
+
+// Keep the bus stress workloads from benchmarking one another on the same
+// volume. The rest of the library suite, including process recovery, runs in parallel.
+static BUS_STRESS_WORKLOAD: Mutex<()> = Mutex::new(());
 
 struct Fixture {
     home: TempDir,
@@ -14,25 +20,70 @@ impl Fixture {
         let home = TempDir::new().unwrap();
         let reg = ProjectRegistry::new(home.path());
         let profiles = BotProfileStore::new(home.path());
-        let mut ids = Vec::new();
-        for i in 0..count {
-            let ws = home.path().join(format!("ws-{i}"));
-            std::fs::create_dir(&ws).unwrap();
-            let id = reg
-                .register(ws.to_str().unwrap(), None)
-                .unwrap()
-                .workspace_id;
-            profiles
+        let ids = if count < 200 {
+            let mut ids = Vec::new();
+            for i in 0..count {
+                let ws = home.path().join(format!("ws-{i}"));
+                std::fs::create_dir(&ws).unwrap();
+                let id = reg
+                    .register(ws.to_str().unwrap(), None)
+                    .unwrap()
+                    .workspace_id;
+                profiles
+                    .create(&CreateBotProfile {
+                        workspace_id: &id,
+                        display_name: &format!("Bot {i}"),
+                        managed: false,
+                        agent_conversation_id: &uuid::Uuid::new_v4().to_string(),
+                        avatar_salt: "bus",
+                    })
+                    .unwrap();
+                ids.push(id);
+            }
+            ids
+        } else {
+            // Seed the same on-disk catalog in one write. The latency gate
+            // measures routing and WAL commits, independently of provisioning.
+            let path = home.path().join("seed");
+            std::fs::create_dir(&path).unwrap();
+            let template = reg.register(path.to_str().unwrap(), None).unwrap();
+            let (profile, _) = profiles
                 .create(&CreateBotProfile {
-                    workspace_id: &id,
-                    display_name: &format!("Bot {i}"),
+                    workspace_id: &template.workspace_id,
+                    display_name: "Seed",
                     managed: false,
                     agent_conversation_id: &uuid::Uuid::new_v4().to_string(),
                     avatar_salt: "bus",
                 })
                 .unwrap();
-            ids.push(id);
-        }
+            let mut entries = Vec::with_capacity(count);
+            for i in 0..count {
+                let path = home.path().join(format!("ws-{i}"));
+                std::fs::create_dir(&path).unwrap();
+                let mut entry = template.clone();
+                entry.workspace_id = uuid::Uuid::new_v4().to_string();
+                entry.path = path.to_string_lossy().into_owned();
+                entry.real_path.clone_from(&entry.path);
+                let mut profile = profile.clone();
+                profile.workspace_id.clone_from(&entry.workspace_id);
+                profile.display_name = format!("Bot {i}");
+                profile.agent_conversation_id = Some(uuid::Uuid::new_v4().to_string());
+                let profile_file = profiles.profile_file(&entry.workspace_id);
+                std::fs::create_dir_all(profile_file.parent().unwrap()).unwrap();
+                std::fs::write(profile_file, serde_json::to_vec(&profile).unwrap()).unwrap();
+                entries.push(entry);
+            }
+            std::fs::write(
+                reg.file_path(),
+                json!({"schemaVersion":1,"projects":entries}).to_string(),
+            )
+            .unwrap();
+            reg.list()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.workspace_id)
+                .collect()
+        };
         let bus = Arc::new(BotBus::open(home.path()).unwrap());
         Self { home, bus, ids }
     }
@@ -75,8 +126,12 @@ fn heavy_workers(f: &Fixture) -> Vec<resource::WorkerPermit> {
 
 #[test]
 fn adr151_g03_p06() {
+    let _stress = BUS_STRESS_WORKLOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(200);
     let _workers = heavy_workers(&f);
+    f.bus.list().unwrap();
     let corr = wire::new_id().unwrap();
     let start = Instant::now();
     for i in 0..20 {
@@ -110,15 +165,89 @@ fn adr151_g03_p06() {
     );
 }
 
-// Full WAL commits include the device sync. Run the latency gates serially on
-// the candidate, independently of other suites writing to the same volume.
+#[test]
+fn adr151_broadcast_routing_observes_local_and_external_commits() {
+    let f = Fixture::new(2);
+    let external = Arc::new(BotBus::open(f.home.path()).unwrap());
+    let corr = wire::new_id().unwrap();
+    let recipients = |key| f.publish(0, &corr, key, false).unwrap()["recipients"].clone();
+    let work = || worker(&plan(&f.ids[1], "build"), &f.ids[1], "build");
+
+    assert_eq!(recipients("idle"), 0);
+    let local_worker = f.bus.register(work()).unwrap().unwrap();
+    assert_eq!(recipients("local-worker"), 1);
+    f.bus
+        .store
+        .transaction(|tx| tx.mute("*", true, now()))
+        .unwrap();
+    assert_eq!(recipients("local-mute"), 0);
+    external
+        .store
+        .transaction(|tx| tx.mute("*", false, now()))
+        .unwrap();
+    assert_eq!(recipients("external-unmute"), 1);
+    drop(local_worker);
+    assert_eq!(recipients("local-finished"), 0);
+    let external_worker = external.register(work()).unwrap().unwrap();
+    assert_eq!(recipients("external-worker"), 1);
+    drop(external_worker);
+    assert_eq!(recipients("external-finished"), 0);
+}
+
+#[test]
+fn adr151_full_inbox_rolls_back_broadcast_fanout() {
+    let f = Fixture::new(3);
+    let _workers = heavy_workers(&f);
+    let at = now();
+    for i in 0..64 {
+        let mail = serde_json::from_value(json!({
+            "recipientBotId": f.ids[1], "mailKind": "status", "title": "Build status",
+            "summary": "In progress", "idempotencyKey": format!("inbox-{i}")
+        }))
+        .unwrap();
+        BotMailHub(&f.bus)
+            .send_at(&f.ids[0], "build", None, mail, at - (64 - i) * 4000)
+            .unwrap();
+    }
+
+    let correlation = wire::new_id().unwrap();
+    let publish = || f.publish(0, &correlation, "deliver-to-both", false);
+    assert_eq!(publish().unwrap_err().code, "BUS_INBOX_FULL");
+    f.bus
+        .store
+        .transaction(|tx| {
+            assert!(tx.replay(&f.ids[0], "deliver-to-both", now())?.is_none());
+            assert!(tx.read_passive(&f.ids[2], now() + 1000)?.is_empty());
+            tx.mute(&f.ids[1], true, now())
+        })
+        .unwrap();
+
+    assert_eq!(publish().unwrap()["recipients"], 1);
+    let delivered = f
+        .bus
+        .store
+        .transaction(|tx| tx.read_passive(&f.ids[2], now() + 1000))
+        .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].correlation_id, correlation);
+    assert_eq!(delivered[0].verified_sender.bot_id, f.ids[0]);
+    assert_eq!(delivered[0].recipient_bot_id, f.ids[2]);
+}
+
 #[test]
 fn adr151_p01_p02() {
+    let _stress = BUS_STRESS_WORKLOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(200);
     let _workers = heavy_workers(&f);
     f.bus.list().unwrap();
     let mut filtering = Vec::new();
     let mut wal_sync = Vec::new();
+    let mut outside_commit = Vec::new();
+    let mut before_admission = Vec::new();
+    let mut transaction_body = Vec::new();
+    let mut paired = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
         let start = Instant::now();
@@ -126,12 +255,23 @@ fn adr151_p01_p02() {
             f.publish(0, &id, &format!("measure-{i}"), false).unwrap()["recipients"],
             10
         );
-        filtering.push(start.elapsed());
+        let elapsed = start.elapsed();
         let timing = f.bus.last_commit.lock().unwrap().unwrap();
-        wal_sync.push(timing.finished.duration_since(timing.started));
+        let commit = timing.finished.duration_since(timing.started);
+        filtering.push(elapsed);
+        wal_sync.push(commit);
+        outside_commit.push(elapsed.saturating_sub(commit));
+        let admission = timing.admitted.duration_since(start);
+        let body = timing.started.duration_since(timing.admitted);
+        before_admission.push(admission);
+        transaction_body.push(body);
+        paired.push((elapsed, admission, body, commit));
     }
     let p02 = pct(&mut filtering, 95);
     let wal = pct(&mut wal_sync, 95);
+    let non_commit = pct(&mut outside_commit, 95);
+    let admission = pct(&mut before_admission, 95);
+    let transaction = pct(&mut transaction_body, 95);
     let lease = HostResourceLease(&f.bus)
         .request(
             &f.ids[0],
@@ -152,9 +292,26 @@ fn adr151_p01_p02() {
         checks.push(start.elapsed());
     }
     let p01 = pct(&mut checks, 99);
-    println!("P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6}");
+    // Preserve the measured numbers in CI logs on successful runs as well.
+    writeln!(std::io::stdout().lock(), "P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6} sqlite_commit_p95_ms={wal:.6} outside_commit_p95_ms={non_commit:.6} before_admission_p95_ms={admission:.6} transaction_body_p95_ms={transaction:.6}").unwrap();
     assert!(p01 < 0.05);
-    assert!(p02 < 2.0);
+    // ADR 151 §6.2 allows a separate ceiling for NTFS debug builds.
+    let p02_limit = if cfg!(all(windows, debug_assertions)) {
+        15.0
+    } else {
+        2.0
+    };
+    if p02 >= p02_limit {
+        paired.sort_unstable_by_key(|sample| sample.0);
+        println!(
+            "slowest P02 samples (total, admission, transaction body, COMMIT) {:?}",
+            &paired[paired.len() - 6..]
+        );
+    }
+    assert!(
+        p02 < p02_limit,
+        "P02 p95 {p02:.6} ms exceeds {p02_limit} ms"
+    );
 }
 
 #[test]
@@ -439,6 +596,9 @@ async fn adr151_p03_commit_to_notify() {
 
 #[test]
 fn adr151_p04_burst_and_concurrent_writes() {
+    let _stress = BUS_STRESS_WORKLOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(51);
     let target = &f.ids[50];
     let barrier = std::sync::Barrier::new(50);
@@ -561,6 +721,9 @@ fn adr151_p05_retention_soak() {
     // Measure this store's RSS independently of parallel test fixtures.
     const CHILD: &str = "PEER_BUS_RETENTION_MEASUREMENT";
     if std::env::var_os(CHILD).is_none() {
+        let _stress = BUS_STRESS_WORKLOAD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
