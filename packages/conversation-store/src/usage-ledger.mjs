@@ -155,6 +155,18 @@ function findMeta(rows, id) {
   return found[0];
 }
 function validateRow(row) {
+  const version = Object.hasOwn(row ?? {}, 'schemaVersion') ? row.schemaVersion : 1;
+  if (!USAGE_LEDGER_CONTRACT.readableVersions.includes(version)) fail('USAGE_LEDGER_INVALID');
+  const keys = USAGE_LEDGER_CONTRACT.runtimeAttributionFields;
+  if (version === 1 && keys.some(k => Object.hasOwn(row, k))) fail('USAGE_LEDGER_INVALID');
+  if (version === 2) {
+    if (!['peer', 'codex', 'claude_code', 'acp'].includes(row.runtimeKind)
+        || !['peer_provider', 'runtime_protocol'].includes(row.source)
+        || !Object.hasOwn(row, 'runId') || !Object.hasOwn(row, 'attemptId')
+        || Object.hasOwn(row, 'accountScope') !== Object.hasOwn(row, 'accountUsageRevision')
+        || keys.some(k => Object.hasOwn(row, k) && (typeof row[k] !== 'string'
+          || !row[k].length || row[k].length > 256 || /[^a-zA-Z0-9._:@/-]/u.test(row[k])))) fail('USAGE_LEDGER_INVALID');
+  }
   if (!row || row.usageScope !== 'runtime_turn' || !text(row.id) || !text(row.conversationId) || integer(row.providerRequestCount) < 1) fail('USAGE_LEDGER_INVALID');
   if (row.totalTokens !== sum(amounts.map(k => row[k]))) fail('USAGE_LEDGER_INVALID');
   if (row.estimatedCostUsd != null && (typeof row.estimatedCostUsd !== 'number' || !Number.isFinite(row.estimatedCostUsd) || row.estimatedCostUsd < 0)) fail('USAGE_LEDGER_INVALID');
@@ -200,7 +212,7 @@ export function recordRuntimeTurnUsage({ storeDir, usageLogFile, conversationId,
   return withFileLock(transaction, () => withFileLock(usageLogFile, () => {
     let rows = indexRows(indexFile);
     const recover = intent => {
-      if (intent.schemaVersion !== 1 || intent.ledgerRelative !== relative || !text(intent.conversationId)
+      if (!USAGE_LEDGER_CONTRACT.readableVersions.includes(intent.schemaVersion) || intent.schemaVersion !== (intent.ledgerRow?.schemaVersion ?? 1) || intent.ledgerRelative !== relative || !text(intent.conversationId)
         || !intent.before || !intent.after || !Number.isSafeInteger(intent.prefixBytes) || intent.prefixBytes < 0
         || !/^[a-f0-9]{64}$/.test(intent.prefixSha256) || intent.ledgerRow?.conversationId !== intent.conversationId) fail('USAGE_LEDGER_INVALID');
       validateRow(intent.ledgerRow);

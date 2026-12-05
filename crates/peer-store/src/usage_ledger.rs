@@ -168,6 +168,19 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
     Ok(row)
 }
 fn validate_row(row: &Value) -> Result<()> {
+    match row.get("schemaVersion").and_then(Value::as_u64) {
+        None if row.get("schemaVersion").is_none() => (),
+        Some(1) => (),
+        Some(2) if peer_protocol::valid_runtime_usage_attribution(row) => (),
+        _ => return Err(invalid()),
+    }
+    if row.get("schemaVersion").and_then(Value::as_u64) != Some(2)
+        && peer_protocol::RUNTIME_USAGE_FIELDS
+            .iter()
+            .any(|key| row.get(*key).is_some())
+    {
+        return Err(invalid());
+    }
     if row["usageScope"] != "runtime_turn"
         || text(&row["id"]).is_null()
         || text(&row["conversationId"]).is_null()
@@ -352,7 +365,14 @@ fn recover(
     intent: &mut Value,
 ) -> Result<()> {
     let prefix = integer(&intent["prefixBytes"])?;
-    if integer(&intent["schemaVersion"])? != SCHEMA_VERSION
+    if !matches!(integer(&intent["schemaVersion"])?, 1 | 2)
+        || intent["schemaVersion"].as_u64()
+            != Some(
+                intent["ledgerRow"]
+                    .get("schemaVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+            )
         || intent["ledgerRelative"] != relative
         || !intent["prefixBytes"].is_number()
         || !intent["prefixSha256"].as_str().is_some_and(|s| {

@@ -63,8 +63,9 @@ mod native_episode;
 mod native_usage;
 pub use native_episode::normalize_native_episode_recorder;
 pub use native_usage::{
-    NativeUsageRecoveryProgress, NativeUsageSnapshot, native_usage_recovery_batch_limit,
-    normalize_native_usage_snapshot,
+    NativeUsageRecoveryProgress, NativeUsageSnapshot, RUNTIME_USAGE_FIELDS,
+    native_usage_recovery_batch_limit, normalize_native_usage_snapshot,
+    valid_runtime_usage_attribution,
 };
 mod evidence_refs;
 mod goal_facts;

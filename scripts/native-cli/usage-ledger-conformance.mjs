@@ -32,6 +32,23 @@ check('existing retry may omit optional attribution while preserving the origina
  const f=fixture('retry-omitted'),first=f.store.recordRuntimeTurnUsage(f.id,f.input);
  f.input.attribution={id:'turn-one'};assert.deepEqual(native(f),{ok:true,value:first});assert.deepEqual(nodePeer(f),{ok:true,value:first});
 });
+for (const [name, reader] of [['rust', native], ['js', nodePeer]]) {
+  check(`cold ${name} reader finishes the exact v2 partial line and preserves the original counters`, () => {
+    const f = fixture('v2-reader-' + name);
+    const intent = pending(f);
+    Object.assign(intent.ledgerRow, { schemaVersion: 2, runtimeKind: 'codex', source: 'runtime_protocol',
+      runId: 'run-a', attemptId: 'attempt-a', accountScope: 'scope-a', accountUsageRevision: 'rev-a' });
+    intent.schemaVersion = 2;
+    intent.ledgerLine = JSON.stringify(intent.ledgerRow) + '\n';
+    writeFileSync(f.intent, JSON.stringify(intent));
+    writeFileSync(f.ledger, Buffer.from(intent.ledgerLine).subarray(0, -5));
+    const result = reader(f);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.value.ledgerRow, intent.ledgerRow);
+    assert.equal(readFileSync(f.ledger, 'utf8'), intent.ledgerLine);
+    assert.equal(result.value.lifetimeUsage.runtimeTurnCount, 1);
+  });
+}
 for(const state of ['missing','partial','complete','auxiliary'])check(`real Node append failure -> native ${state} recovery -> Node cold duplicate and next turn`,()=>{
  const f=fixture(`node-${state}`),intent=pending(f);
  if(state==='partial')writeFileSync(f.ledger,Buffer.from(intent.ledgerLine).subarray(0,155));
