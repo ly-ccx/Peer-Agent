@@ -1309,13 +1309,15 @@ export function normalizeDelegationOrigin(value) {
   };
   for (const key of [
     'workspaceId', 'sessionId', 'workId', 'parentSessionId', 'objectiveId', 'objectiveActionId',
-    'idempotencyKey', 'parentConversationId', 'supersededBy', 'lastResumeAnchorMessageId',
+    'idempotencyKey', 'parentConversationId', 'workerConversationId', 'verifierConversationId', 'matterId',
+    'supersededBy', 'lastResumeAnchorMessageId',
     'agentWaitMessageId', 'agentResumePending', 'executionGeneration',
   ]) {
     const text = normalizeOptionalString(value[key]);
     if (text) origin[key] = text;
   }
   const capabilityAdmission = normalizeCapabilityAdmission(value.capabilityAdmission);
+  if (Number.isSafeInteger(value.followUpEpoch) && value.followUpEpoch >= 0) origin.followUpEpoch = value.followUpEpoch;
   if (capabilityAdmission) origin.capabilityAdmission = capabilityAdmission;
   if (value.readOnly === true || value.readOnly === false) origin.readOnly = value.readOnly;
   if (value.verifying === true) origin.verifying = true;

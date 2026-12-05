@@ -525,7 +525,7 @@ export function createEmbeddedBrowserHost({
           });
           if (!permitted || !current(r) || r.observation !== token || origin !== new URL(r.wc.getURL()).origin)
             throw Error('STALE');
-          artifactRef = recordGoal({ goal, source: r.source, generation: r.lease.generation, toolCallId });
+          artifactRef = recordGoal({ goal, source: r.source, generation: r.lease.generation, documentEpoch, toolCallId });
           r.goalActive = true;
         }
         r.lastObservation = { toolCallId, documentEpoch };

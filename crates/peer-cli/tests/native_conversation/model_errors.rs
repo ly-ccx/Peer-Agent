@@ -190,8 +190,8 @@ fn closed_stdout_preserves_the_settled_exit_and_does_not_retry_an_effect() {
         assert_eq!(calls[0]["result"]["status"], "success");
         let call_id = calls[0]["toolCallId"].as_str().unwrap();
         assert_eq!(
-            peer_store::EvidenceIndexStore::new(fixture.home())
-                .find(&[format!("tool-result://{call_id}")], None)
+            peer_store::ToolProvenance::new(fixture.home())
+                .find_for_conversation(id, &[format!("tool-result://{call_id}")], None)
                 .unwrap()
                 .len(),
             1

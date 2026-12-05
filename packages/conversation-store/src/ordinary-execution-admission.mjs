@@ -205,7 +205,7 @@ export function createOrdinaryExecutionAdmission({ indexFile, convFile, streamPa
     return nextLine;
   }
 
-  function ownRun(id, initialVersions, initialLine, record, findEvidenceRecords) {
+  function ownRun(id, initialVersions, initialLine, record) {
     let run = record;
     let versions = initialVersions;
     let expectedLine = initialLine;
@@ -574,13 +574,6 @@ export function createOrdinaryExecutionAdmission({ indexFile, convFile, streamPa
                   || command && (command.toolCallId !== toolCallId || command.dispatchId !== dispatchId)) {
                   fail('conversation_execution_busy');
                 }
-                const evidenceRef = `tool-result://${call.toolCallId}`;
-                const records = findEvidenceRecords?.([evidenceRef]);
-                if (!records?.some(row => row.evidenceRef === evidenceRef
-                  && row.conversationId === id && row.streamId === run.identity.streamId
-                  && row.toolCallId === call.toolCallId && row.capabilityId === call.capabilityId)) {
-                  fail('conversation_execution_evidence_missing');
-                }
                 const handles = command ? [{ ...handle, metadata: { ...handle.metadata,
                   nativeShellSession: { ...shell, command: null } } }] : run.handles;
                 publish(current, { pendingTools: [], handles });
@@ -632,7 +625,7 @@ export function createOrdinaryExecutionAdmission({ indexFile, convFile, streamPa
       return token;
     },
 
-    claim(snapshot, { streamId, owner, findEvidenceRecords, attribution = {} }) {
+    claim(snapshot, { streamId, owner, attribution = {} }) {
       const expected = snapshots.get(snapshot);
       if (!expected) fail('conversation_execution_source_changed');
       const { id } = snapshot;
@@ -658,7 +651,7 @@ export function createOrdinaryExecutionAdmission({ indexFile, convFile, streamPa
         });
         const nextLine = persist(observed, run);
         snapshots.delete(snapshot);
-        return ownRun(id, observed.versions, nextLine, run, findEvidenceRecords);
+        return ownRun(id, observed.versions, nextLine, run);
       });
     },
   };

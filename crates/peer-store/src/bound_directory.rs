@@ -37,11 +37,8 @@ impl BoundDirectory {
         self.0.names()
     }
 
-    pub(crate) fn read_file(
-        &self,
-        name: &str,
-        limit: usize,
-    ) -> Result<Option<Vec<u8>>, MemoryErrorCode> {
+    /// Read a bounded regular child from this verified directory identity.
+    pub fn read_file(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>, MemoryErrorCode> {
         validate_name(name)?;
         Ok(self.0.read(name, limit)?.map(|file| file.bytes))
     }

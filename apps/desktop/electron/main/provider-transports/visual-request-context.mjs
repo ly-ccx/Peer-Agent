@@ -90,18 +90,20 @@ export function createVisualRequestScope({ messages, goalPlanStore, workspacePat
       'evidenceRef', 'toolCallId', 'instanceId', 'buildFingerprint', 'sourceFingerprint', 'requirementRevision', 'scene']
       .map(key => [key, stored[key]]));
   });
+  const verify = () => Promise.all(sources.map(({ visual, source }) => provider.verifyVisualSource?.(visual, source)));
   return {
     async send(invoke) {
       signal?.throwIfAborted();
       const observations = validate();
       const modelRunId = randomUUID();
       const receipt = provider.requestReceipts.start({ streamId, model, modelRunId, observations });
-      const context = { receipt, observations, validate, streamId, model, signal,
+      const context = { receipt, observations, validate, verify, streamId, model, signal,
         responses: new WeakMap(), attempts: [], active: true };
       return requests.run(context, async () => {
         try {
           const response = await invoke();
           signal?.throwIfAborted();
+          await verify();
           validate();
           const status = response?.ok === true && !response.streamError && !response.providerError
             ? (context.attempts.at(-1)?.imagesPresent && context.attempts.at(-1)?.httpOk
@@ -130,6 +132,7 @@ export async function observeVisualTransportAttempt(init, { provider: wire, mode
   if (context.model !== model || context.streamId !== streamId) throw new Error('visual-request-transport-mismatch');
   context.signal?.throwIfAborted();
   init.signal?.throwIfAborted();
+  await context.verify();
   context.validate();
   const hashes = encodedVisualImageHashes(init.body, wire);
   const imagesPresent = context.observations.every(observation => hashes.has(observation.artifactHash));

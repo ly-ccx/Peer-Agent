@@ -5,7 +5,7 @@ mod test_model;
 
 use peer_project_agent::NativeProjectHost;
 use peer_runtime::CancellationToken;
-use peer_store::EvidenceIndexStore;
+use peer_store::ToolProvenance;
 use serde_json::json;
 use tempfile::tempdir;
 use test_model::*;
@@ -94,8 +94,8 @@ async fn native_host_preserves_raw_spawn_anchor_and_denies_ordinary_wake_spawn()
         .expect("successful spawn in canonical history");
     assert_eq!(spawn["args"]["anchorMessageIds"], json!(["raw"]));
     let call = spawn["toolCallId"].as_str().unwrap();
-    let evidence = EvidenceIndexStore::new(home.path())
-        .find(&[format!("tool-result://{call}")], None)
+    let evidence = ToolProvenance::new(home.path())
+        .find_for_conversation(&cid, &[format!("tool-result://{call}")], None)
         .unwrap();
     assert_eq!(evidence[0]["toolCallId"], call);
     assert_eq!(evidence[0]["conversationId"], cid);

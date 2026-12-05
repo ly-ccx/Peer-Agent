@@ -224,6 +224,9 @@ pub trait CdpTransport: Send + Sync {
     fn guest_generation(&self) -> Option<&str> {
         None
     }
+    fn desktop_connection(&self) -> Option<&str> {
+        None
+    }
     async fn begin_observation(&self, _cancel: &CancellationToken) -> Result<Option<String>> {
         Ok(None)
     }

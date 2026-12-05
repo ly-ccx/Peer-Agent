@@ -76,7 +76,7 @@ export function verifierCommunicationSnapshots(plan, childMessages = [], parentM
 /** Register validated host delivery facts in the existing index before semantic review. */
 export function admitVerifierCommunicationEvidence(plan, goalPlanStore, childMessages = [], parentMessages = []) {
   if (typeof goalPlanStore?.recordEvidenceRefs !== 'function') return [];
-  const indexed = new Map((goalPlanStore.listEvidenceIndex?.() || []).map(row => [row.evidenceRef, row]));
+  const indexed = new Map((goalPlanStore.listEvidenceIndex?.(plan) || []).map(row => [row.evidenceRef, row]));
   return verifierCommunicationSnapshots(plan, childMessages, parentMessages).filter(snapshot => {
     const previous = indexed.get(snapshot.evidenceRef);
     // Stable receipt identities cannot be rebound to a different work or conversation.

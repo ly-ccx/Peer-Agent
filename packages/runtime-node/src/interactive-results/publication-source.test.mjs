@@ -34,7 +34,7 @@ async function fixture(t) {
     content: await validateDraft(candidate), provenance: [], dataLevel: 'D3_private', grant: { granted: true, grantId: 'fixture-grant', toolCallId: call } }, () => true);
     if (index && !receipt.unchanged) {
       plans.recordEvidenceRefs({ ...receipt.indexEntry, evidenceRefs: [receipt.indexEntry.evidenceRef] }, { durable: true });
-      store.markIndexed(receipt.callRef, plans.findEvidenceIndexRecords([receipt.indexEntry.evidenceRef])[0]);
+      store.markIndexed(receipt.callRef, plans.findEvidenceIndexRecords([receipt.indexEntry.evidenceRef], work)[0]);
     }
     const operation = store.getOperation(receipt.callRef);
     return { ...operation, evidenceRef: operation.evidenceRef ?? operation.metadata.evidenceRef };
@@ -44,7 +44,7 @@ async function fixture(t) {
   const source = createInteractivePublicationSource(ports);
   let legacyReads = 0, bodyReads = 0;
   const reader = createEvidenceReader({ resolveScopedRecord: source.resolveEvidence,
-    findRecords: refs => { legacyReads++; return plans.findEvidenceIndexRecords(refs); },
+    findRecords: (refs, context) => { legacyReads++; return plans.findEvidenceIndexRecords(refs, context?.task?.planId); },
     projectDeliveries: createEvidenceDeliveryProjection({ getConversationId: ports.getBotConversationId, getPlan: id => plans.getPlan(id), getSession: ports.getSession }),
     readArtifact: () => { bodyReads++; throw Error('Interactive summaries are not file paths'); }, readMessages: () => { bodyReads++; return []; } });
   const context = work => ({ workspaceId: owner.workspaceId, task: { planId: work.planId, sessionId: work.delegationOrigin.sessionId } });
@@ -76,7 +76,9 @@ test('portable history displays the saved fixed summary without creating a local
   t.after(() => resultStore.close());
   const readPortableSummary = createPortableInteractiveSummaryReader({ goalPlanStore: f.plans,
     readWorkHistory: scope => readStoredWorkHistory(folder, scope) });
-  const readText = createInteractiveTextReader({ resultStore, readPortableSummary, assertOwner: owner => f.ports.getBotConversationId(owner.workspaceId) === owner.conversationId });
+  const readText = createInteractiveTextReader({ resultStore,
+    readPortableSummary: ref => readPortableSummary(ref, work.planId),
+    assertOwner: owner => f.ports.getBotConversationId(owner.workspaceId) === owner.conversationId });
   const source = createInteractivePublicationSource({ ...f.ports, resultStore, readPortableSummary });
   const readEvidence = createEvidenceReader({ resolveScopedRecord: source.resolveEvidence,
     findRecords: () => { throw Error('Portable evidence must use the canonical scoped result'); },
@@ -164,7 +166,7 @@ test('an index-pending operation never becomes a delivery or starts reconciliati
   const reply = f.reader('tool-result://same-call', { context: f.context(work) });
   assert.equal(reply.availability, 'unavailable'); assert.equal(reply.code, 'READ_FAILED');
   assert.equal(f.store.getOperation(receipt.callRef).publicationStatus, 'index_pending');
-  assert.equal(f.plans.findEvidenceIndexRecords([receipt.evidenceRef]).length, 0);
+  assert.equal(f.plans.findEvidenceIndexRecords([receipt.evidenceRef], work).length, 0);
   assert.deepEqual(f.reads(), { legacyReads: 0, bodyReads: 0 });
 });
 
@@ -191,12 +193,12 @@ test('a genuine unchanged revision resolves the original source task without cre
   assert.equal(resolved.record.planId, original.planId); assert.deepEqual(resolved.context, f.context(original));
   assert.deepEqual(reply.deliveries[0].interactiveReference, first.reference);
   assert.equal(f.store.getVersion(first.reference).source.planId, original.planId);
-  assert.equal(f.plans.listEvidenceIndex().length, 1);
+  assert.equal(f.plans.listEvidenceIndex(original).length, 1);
   assert.equal(f.reader(first.evidenceRef, { context: f.context(revision) }).deliveryStatus, 'scope_denied', 'a URI alone cannot borrow the unchanged operation relationship');
 });
 
 test('missing or mismatched canonical publication metadata cannot be replaced by an alias, fallback, latest head or forged index', async t => {
-  const f = await fixture(t), work = f.plan('a'), receipt = await f.publish(work), [canonical] = f.plans.findEvidenceIndexRecords([receipt.evidenceRef]);
+  const f = await fixture(t), work = f.plan('a'), receipt = await f.publish(work), [canonical] = f.plans.findEvidenceIndexRecords([receipt.evidenceRef], work);
   for (const patch of [null, { createdAt: '2000-01-01T00:00:00.000Z' }, { toolCallId: 'other' }, { capabilityId: 'local.file.write' },
     { toolName: 'read_file' }, { userArtifacts: [] }, { userArtifacts: [{ ...canonical.userArtifacts[0], label: 'Forged name' }] },
     { userArtifacts: [{ ...canonical.userArtifacts[0], specHash: 'sha256:' + 'f'.repeat(64) }] }]) {

@@ -419,7 +419,17 @@ export function createGoalPlanStore({
 } = {}) {
   const { supersedeContextCheckpoint, markContextCheckpointConsumed, markContextCompactionPersisted, commitContextCheckpoint, prepareContextCheckpoint } = createGoalPlanCheckpoints({ getPlan, persist, appendRunEvent });
 
-  const { findEvidenceIndexRecords, assertEvidenceRefIndexed, evidenceRecordMatchesPlan, readEvidenceIndex, listEvidenceIndexForPlan, assertAnyEvidenceRefIndexed, hasDesktopPreviewEvidence, recordEvidenceRefs, assertInteractiveEvidenceCompatible } = createGoalPlanEvidence({ storeDir, getActivePlanByConversation });
+  const { findEvidenceIndexRecords, findConversationEvidenceRecords, assertEvidenceRefIndexed, evidenceRecordMatchesPlan, readEvidenceIndex, listEvidenceIndexForPlan, assertAnyEvidenceRefIndexed, hasDesktopPreviewEvidence, recordEvidenceRefs, assertInteractiveEvidenceCompatible } = createGoalPlanEvidence({ storeDir, getActivePlanByConversation, readPlan: id => readJson(planFile(id)),
+    commitFacts: (id, update) => transactions.run(() => {
+      const plan = readExistingPlan(id);
+      if (!plan) throw new Error("evidence_plan_required");
+      const { next, records } = update(plan);
+      if (!sameJsonValue(plan.hostToolProvenance, next)) {
+        persistLocked({ ...plan, hostToolProvenance: next }, { preserveStatus: true });
+      }
+      return records;
+    }),
+  });
 
   const transactions = createGoalPlanTransactions(storeDir);
   const { subscribeChanges, notifyChanged, publishPersistedChange, setOnChange } = createGoalPlanEvents({ storeDir, onChange, afterCommit: transactions.afterCommit });
@@ -772,6 +782,7 @@ export function createGoalPlanStore({
     'involvedFiles',
     'workflowKind',
     'hostVerification',
+    'hostToolProvenance',
   ];
 
   function hardPlanBodyChanged(existing, next) {
@@ -1821,7 +1832,7 @@ export function createGoalPlanStore({
     };
     if (isAcceptanceClosePatch(plan.resultAcceptance, next.resultAcceptance)) {
       const knownRefs = new Set(collectHeldEvidenceRefs(plan));
-      for (const record of readEvidenceIndex()) {
+      for (const record of listEvidenceIndexForPlan(plan)) {
         if (evidenceRecordMatchesPlan(record, plan) && record.evidenceRef) {
           knownRefs.add(record.evidenceRef);
         }
@@ -2873,6 +2884,7 @@ export function createGoalPlanStore({
     hasDesktopPreviewEvidence,
     isUiDeliveryRequired,
     findEvidenceIndexRecords,
+    findConversationEvidenceRecords,
     recordTaskEvidence,
     cancelOpenTasks,
     recordCriterionResults,

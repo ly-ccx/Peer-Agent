@@ -6,7 +6,7 @@ use peer_protocol::project_matter::{
     MatterCriterionReview, MatterNonRunCandidate, MatterResultVersion, MatterReviewCandidate,
     MatterReviewStatus,
 };
-use peer_store::{ConversationStore, EvidenceIndexStore};
+use peer_store::{ConversationStore, ToolProvenance};
 use std::collections::BTreeMap;
 
 fn stale() -> MatterError {
@@ -256,7 +256,7 @@ impl MatterService {
                 }
                 let git_version = execution::candidate_git_version(&plan)?;
                 let refs = result_evidence(&plan);
-                let mut rows = self.index_rows(&refs)?;
+                let mut rows = self.plan_tool_rows(&plan, &refs)?;
                 rows.retain(|row| {
                     (row["planId"].is_string() && row["planId"] == plan["planId"]
                         || row["planId"].is_null()
@@ -364,7 +364,7 @@ impl MatterService {
                 follow_up_epoch: epoch,
                 result_revision: revision.to_owned(),
             };
-            let mut indexed = self.index_rows(&result_evidence(&plan))?;
+            let mut indexed = self.plan_tool_rows(&plan, &result_evidence(&plan))?;
             indexed.retain(|row| {
                 row["planId"].is_string() && row["planId"] == plan["planId"]
                     || row["planId"].is_null()
@@ -459,10 +459,16 @@ impl MatterService {
         Ok(())
     }
 
-    fn index_rows(&self, refs: &[String]) -> Result<Vec<Value>> {
-        EvidenceIndexStore::new(&self.home)
-            .find(refs, None)
-            .map_err(|_| unknown_evidence())
+    fn plan_tool_rows(&self, plan: &Value, refs: &[String]) -> Result<Vec<Value>> {
+        let mut rows = ToolProvenance::new(&self.home)
+            .list_for_plan_record(plan, None)
+            .map_err(|_| unknown_evidence())?;
+        rows.retain(|row| {
+            row["evidenceRef"]
+                .as_str()
+                .is_some_and(|reference| refs.iter().any(|wanted| wanted == reference))
+        });
+        Ok(rows)
     }
 
     pub(super) fn direct_rows(&self, doc: &Value, refs: &[String]) -> Result<Vec<Value>> {
@@ -479,7 +485,14 @@ impl MatterService {
         let active = store
             .read_conversation_execution(id)
             .map_err(|_| unknown_evidence())?;
-        let mut rows = self.index_rows(refs)?;
+        let mut rows = ToolProvenance::new(&self.home)
+            .list_for_conversation(id, None)
+            .map_err(|_| unknown_evidence())?;
+        rows.retain(|row| {
+            row["evidenceRef"]
+                .as_str()
+                .is_some_and(|reference| refs.iter().any(|wanted| wanted == reference))
+        });
         rows.retain_mut(|row| {
             let scope =
                 json!({"workspaceId":doc["workspaceId"],"matterId":id,"turnId":row["streamId"]});
@@ -784,7 +797,7 @@ pub(super) fn positive_result_ref<'a>(indexed: &'a Value, message: &Value) -> Op
         .then_some(reference)
 }
 
-pub(super) fn result_evidence(plan: &Value) -> Vec<String> {
+pub(crate) fn result_evidence(plan: &Value) -> Vec<String> {
     fn visit(tasks: &Value, refs: &mut Vec<String>) {
         for task in tasks.as_array().into_iter().flatten() {
             refs.extend(read_refs(&task["evidenceRefs"]));

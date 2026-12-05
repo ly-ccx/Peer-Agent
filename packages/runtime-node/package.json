@@ -50,6 +50,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@peer-agent/conversation-store": "workspace:*",
     "@peer-agent/protocol": "workspace:*",
     "@peer-agent/runtime-core": "workspace:*",
     "@peer-agent/runtime-sdk": "workspace:*",

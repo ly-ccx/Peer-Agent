@@ -2,7 +2,7 @@
 //! verification. The ordinary Host still owns all dispatches and their effects.
 use super::*;
 use peer_protocol::collect_tool_result_evidence_refs;
-use peer_store::{EvidenceIndexStore, ExplorerLease, GoalStore, VerifierLease};
+use peer_store::{ExplorerLease, GoalStore, VerifierLease};
 use std::collections::{BTreeSet, VecDeque};
 
 const READ_CAPABILITIES: &[&str] = &[
@@ -278,14 +278,20 @@ impl Host<'_> {
     }
 
     pub(super) fn worker_evidence(&self, worker: &Worker) -> Result<BTreeSet<String>, HostError> {
-        let index = EvidenceIndexStore::new(&self.home);
+        let execution = self
+            .store
+            .read_conversation_execution(&self.identity.conversation_id)?;
         let (observed, source) = self
             .store
             .fold_committed(
                 &self.identity.conversation_id,
                 BTreeSet::new,
                 |observed, message, _| {
-                    if !worker.includes(&message) {
+                    if !worker.includes(&message)
+                        || message["streamId"] != self.identity.stream_id
+                        || message["nativeGoalPlanId"] != worker.lease.plan_id()
+                        || message["role"] != "assistant"
+                    {
                         return Ok(());
                     }
                     for segment in message["segments"].as_array().into_iter().flatten() {
@@ -293,31 +299,37 @@ impl Host<'_> {
                         let Some(call) = segment["toolCallId"].as_str() else {
                             continue;
                         };
-                        if result["toolCallId"] != call
+                        if segment["type"] != "tool-call"
+                            || result["toolCallId"] != call
                             || result["status"] != "success"
                             || result["evidence"]["dispatchOutcome"] == "not_dispatched"
+                            || !result["capabilityId"]
+                                .as_str()
+                                .is_some_and(|id| READ_CAPABILITIES.contains(&id))
+                            || execution.as_ref().is_some_and(|run| {
+                                run.pending_tools
+                                    .iter()
+                                    .any(|active| active.tool_call_id == call)
+                            })
                             || !message["permissionGrants"]
                                 .as_array()
                                 .into_iter()
                                 .flatten()
                                 .any(|grant| {
-                                    grant["toolCallId"] == call && grant["granted"] == true
+                                    grant["toolCallId"] == call
+                                        && grant["granted"] == true
+                                        && grant["metadata"]["readonlyWorkerId"]
+                                            == worker.lease.id()
+                                        && result["evidence"]
+                                            .get("permissionGrantId")
+                                            .is_none_or(|id| id == &grant["grantId"])
                                 })
                         {
                             continue;
                         }
                         let refs = collect_tool_result_evidence_refs(Some(call), result)
                             .map_err(|_| peer_store::StoreError::EvidenceInvalid)?;
-                        for row in index.find(&refs, None)? {
-                            if row["conversationId"] == self.identity.conversation_id
-                                && row["streamId"] == self.identity.stream_id
-                                && row["planId"] == worker.lease.plan_id()
-                                && row["toolCallId"] == call
-                                && row["capabilityId"] == result["capabilityId"]
-                            {
-                                observed.extend(row["evidenceRef"].as_str().map(str::to_owned));
-                            }
-                        }
+                        observed.extend(refs);
                     }
                     Ok(())
                 },

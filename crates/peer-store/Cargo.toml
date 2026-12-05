@@ -56,4 +56,5 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 winsafe = { version = "=0.0.25", features = ["kernel"] }
 
 [dev-dependencies]
+peer-store = { path = "../peer-store", features = ["test-fixtures"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }

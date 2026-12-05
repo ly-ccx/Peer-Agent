@@ -9,7 +9,7 @@ use crate::session_host::cognition_host::GoalRequestFrame;
 use crate::turn_loop::{ToolStep, TurnError, TurnHost};
 use crate::{hook_policy::HookDecision, hook_process::decision_name};
 use peer_store::HookPhase;
-use peer_store::{EvidenceIndexStore, HostFileMaterialization, HostToolEvidence};
+use peer_store::{HostFileMaterialization, HostToolEvidence};
 
 pub(super) struct GoalTurnHost<'a, 'f> {
     pub host: &'a mut NativeSessionHost,
@@ -65,6 +65,7 @@ impl GoalTurnHost<'_, '_> {
             "evidence": {
                 "evidenceId": format!("evidence-{}", uuid::Uuid::new_v4()),
                 "toolCallId": call_id,
+                "hostPlanId": frame.plan,
                 "summary": format!("{}: invalid arguments", call.name),
                 "artifactRefs": [],
                 "dispatchOutcome": "not_dispatched",
@@ -76,19 +77,6 @@ impl GoalTurnHost<'_, '_> {
             "segments": [{"type": "tool-call", "tool": call.name, "toolCallId": call_id, "args": input.arguments_preview(), "result": result}],
             "permissionGrants": [&grant],
         }))?;
-        EvidenceIndexStore::new(&self.host.home).register(
-            &HostToolEvidence {
-                conversation_id: conversation,
-                plan_id: Some(frame.plan),
-                stream_id: Some(self.stream),
-                tool_name: &call.name,
-                capability_id: capability,
-                tool_call_id: &call_id,
-                grant: &grant,
-                result: &result,
-            },
-            None,
-        )?;
         frame
             .budget
             .settle(self.host, &call_id, &dispatch, &result, &now())?;
@@ -343,6 +331,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
                     tool: &call.name,
                     scopes: &scopes,
                     read_path: effect.read_scope(),
+                    discovers_read_scopes: effect.discovers_read_scopes(),
                     workspace,
                     hooks: Some(frame.hooks),
                     require_confirmation: hooks.decision == HookDecision::Ask,
@@ -444,6 +433,29 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             std::process::exit(77)
         }
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",call.name,outcome.status),"artifactRefs":outcome.artifacts}});
+        if capability == "local.browser.observe" && result["output"]["goalArtifactRef"].is_string()
+        {
+            result["evidence"]["permissionGrantId"] = grant_facts["grantId"].clone();
+            result["evidence"]["visualEpoch"] = json!({
+                "goalPlanId": result["output"]["goalPlanId"],
+                "documentEpoch": result["output"]["documentEpoch"],
+                "goalTargetGeneration": result["output"]["goalTargetGeneration"],
+                "goalArtifactRef": result["output"]["goalArtifactRef"],
+            });
+        }
+        if capability == peer_protocol::interactive_result::INTERACTIVE_PUBLISH_CAPABILITY
+            && let Some(artifacts) = result["output"]
+                .as_object_mut()
+                .and_then(|output| output.remove("userArtifacts"))
+        {
+            result["evidence"]["userArtifacts"] = artifacts;
+            if let Some(created_at) = result["output"]
+                .as_object_mut()
+                .and_then(|output| output.remove("publicationCreatedAt"))
+            {
+                result["evidence"]["publicationCreatedAt"] = created_at;
+            }
+        }
         if let Some(metadata) = provider_evidence {
             let target = result["evidence"].as_object_mut().unwrap();
             target.extend(metadata.as_object().unwrap().clone());
@@ -479,24 +491,22 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;
         }
+        result["evidence"]["hostPlanId"] = json!(plan_id);
         let all_grants = std::iter::once(grant_facts.clone())
             .chain(additional)
             .collect::<Vec<_>>();
-        let evidence_store = EvidenceIndexStore::new(&host.home);
-        let index = |result: &Value| {
-            evidence_store.register(
-                &HostToolEvidence {
-                    conversation_id: conversation,
-                    plan_id: Some(plan_id),
-                    stream_id: Some(stream),
-                    tool_name: &call.name,
-                    capability_id: &capability,
-                    tool_call_id: &call_id,
-                    grant: &grant_facts,
-                    result,
-                },
-                None,
-            )
+        let project = |home: &std::path::Path, result: &Value| {
+            (HostToolEvidence {
+                conversation_id: conversation,
+                plan_id: Some(plan_id),
+                stream_id: Some(stream),
+                tool_name: &call.name,
+                capability_id: &capability,
+                tool_call_id: &call_id,
+                grant: &grant_facts,
+                result,
+            })
+            .project(home, None)
         };
         let mut archived = None;
         let mut post_error = None;
@@ -524,7 +534,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
                 .as_ref()
                 .ok_or(HostError("native_work_hooks_invalid"))?
                 .commit(host, &all_grants, Some(&observed))?;
-            index(&observed)?;
+            project(&host.home, &observed)?;
             archived = Some(observed);
             match run_hooks(
                 host,
@@ -564,7 +574,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         } else {
             host.append_episode_message(conversation,&json!({"id":uuid::Uuid::new_v4().to_string(),"role":"assistant","content":"","createdAt":now(),"streamId":stream,"segments":[{"type":"tool-call","tool":call.name,"toolCallId":call_id,"args":args,"result":result}],"permissionGrants":all_grants}))?;
         }
-        let evidence = index(&result)?;
+        let evidence = project(&host.home, &result)?;
         if let Some(error) = post_unknown {
             return Err(error);
         }

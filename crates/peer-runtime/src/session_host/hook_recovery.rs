@@ -172,7 +172,7 @@ impl NativeSessionHost {
         current: &Current,
         cancel: &CancellationToken,
     ) -> Result<(), HostError> {
-        use peer_store::{ConversationStore, EvidenceIndexStore, HostToolEvidence};
+        use peer_store::{ConversationStore, HostToolEvidence};
         let work = current.goal.facts["delegationOrigin"]["workId"]
             .as_str()
             .ok_or(HostError("work_budget_host_unavailable"))?;
@@ -296,19 +296,17 @@ impl NativeSessionHost {
                     args,
                 }
                 .commit(self, &grants, Some(&result))?;
-                EvidenceIndexStore::new(&self.home).register(
-                    &HostToolEvidence {
-                        conversation_id: conversation,
-                        plan_id: Some(plan),
-                        stream_id: Some(stream),
-                        tool_name: tool,
-                        capability_id: capability,
-                        tool_call_id: call,
-                        grant,
-                        result: &result,
-                    },
-                    None,
-                )?;
+                (HostToolEvidence {
+                    conversation_id: conversation,
+                    plan_id: Some(plan),
+                    stream_id: Some(stream),
+                    tool_name: tool,
+                    capability_id: capability,
+                    tool_call_id: call,
+                    grant,
+                    result: &result,
+                })
+                .project(&self.home, None)?;
                 let budget = crate::execution_budget::EpisodeBudget {
                     work: work.into(),
                     attempt: attempt_id.clone(),

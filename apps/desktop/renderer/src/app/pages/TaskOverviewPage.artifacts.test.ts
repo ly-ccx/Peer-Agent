@@ -99,7 +99,11 @@ test('代码和图片产物使用受控 preview 渲染 hover 内容，而不是�
   assert.match(source, /ARTIFACT_PREVIEW_CHROME_STYLE/);
   assert.match(styles, /\n\.task-artifact-preview-portal\s*\{[^}]*position:\s*fixed/s);
   assert.match(styles, /\n\.task-artifact-preview-portal\s*\{[^}]*box-shadow:\s*var\(--glass-modal-shadow/s);
-  assert.match(styles, /\.task-artifact-preview-portal::before\s*\{[^}]*backdrop-filter:/s);
+  for (const portal of ['task-artifact-preview-portal', 'diff-file-preview-portal']) {
+    const surface = styles.match(new RegExp(`\\.${portal}::before\\s*\\{([^}]+)\\}`))?.[1] ?? '';
+    assert.match(surface, /background:\s*var\(--paper-raised\)/);
+    assert.doesNotMatch(surface, /backdrop-filter:/);
+  }
   assert.match(styles, /\.task-artifact-preview-portal \.task-artifact-preview\s*\{[^}]*background:\s*transparent/s);
   assert.match(styles, /\.task-artifact-preview-portal \.task-artifact-diff\s*\{[^}]*overflow:\s*auto/s);
   assert.match(styles, /\n\.task-artifact-preview-portal--code\s*\{[^}]*width:\s*34rem/s);

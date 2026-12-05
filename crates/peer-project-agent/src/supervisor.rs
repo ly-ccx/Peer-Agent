@@ -41,9 +41,8 @@ use peer_runtime::{
 };
 use peer_store::delegation_handoff::{DelegationHandoff, split_legacy_handoff};
 use peer_store::{
-    ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, DirectoryLock,
-    EvidenceIndexStore, HostApproval, HostToolEvidence, NewConversation, NewProjectConversation,
-    WorkingPlanStore,
+    ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, DirectoryLock, HostApproval,
+    HostToolEvidence, NewConversation, NewProjectConversation, ToolProvenance, WorkingPlanStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -631,6 +630,12 @@ impl<'a> SessionDependencies<'a> {
         }
         failed.then(|| "dependency_failed".into())
     }
+}
+fn supervisor_completion_refs(rows: Vec<Value>) -> HashSet<String> {
+    rows.into_iter()
+        .filter(|row| row["capabilityId"] != peer_protocol::WORKING_PLAN_CAPABILITY)
+        .filter_map(|row| row["evidenceRef"].as_str().map(str::to_owned))
+        .collect()
 }
 
 pub struct SessionSupervisor {
@@ -4062,8 +4067,8 @@ impl SessionSupervisor {
     }
 
     /// Host-owned deterministic criterion evaluator (never trusts worker prose):
-    /// checks confined `file-exists` and `file-contains` criteria on disk and registers
-    /// host verification Evidence in `EvidenceIndexStore`.
+    /// Checks confined `file-exists` and `file-contains` criteria on disk and registers
+    /// the host verification observation in the Plan.
     fn evaluate_deterministic_criteria(&self, plan: &mut Value) {
         let Some(plan_id) = plan["planId"].as_str().map(str::to_owned) else {
             return;
@@ -4088,7 +4093,6 @@ impl SessionSupervisor {
         if criteria.is_empty() {
             return;
         }
-        let evidence_store = EvidenceIndexStore::new(&self.data_home);
         let mut results = Vec::new();
         let mut deterministic_count = 0usize;
         let mut all_deterministic_passed = true;
@@ -4148,23 +4152,20 @@ impl SessionSupervisor {
                     "artifactRefs": [],
                 }
             });
-            let registered = evidence_store
-                .register(
-                    &HostToolEvidence {
-                        conversation_id: &conv_id,
-                        plan_id: Some(&plan_id),
-                        stream_id: Some("host-verifier"),
-                        tool_name: "host_verify_criterion",
-                        capability_id: "local.verify.criterion",
-                        tool_call_id: &call_id,
-                        grant: &grant,
-                        result: &result_rec,
-                    },
-                    None,
-                )
-                .unwrap_or_default();
-            let ev_refs: Vec<String> = registered
-                .into_iter()
+            let observed = (HostToolEvidence {
+                conversation_id: &conv_id,
+                plan_id: Some(&plan_id),
+                stream_id: Some("host-verifier"),
+                tool_name: "host_verify_criterion",
+                capability_id: "local.verify.criterion",
+                tool_call_id: &call_id,
+                grant: &grant,
+                result: &result_rec,
+            })
+            .project(&self.data_home, None)
+            .unwrap_or_default();
+            let ev_refs: Vec<String> = observed
+                .iter()
                 .filter_map(|r| r["evidenceRef"].as_str().map(str::to_owned))
                 .collect();
             let mut entry = json!({
@@ -4172,6 +4173,7 @@ impl SessionSupervisor {
                 "passed": passed,
                 "status": if passed { "passed" } else { "failed" },
                 "evidenceRefs": ev_refs,
+                "hostToolProvenance": observed,
                 "checkedAt": checked_at,
             });
             if let Some(first_ref) = ev_refs.first() {
@@ -4217,27 +4219,49 @@ impl SessionSupervisor {
     }
 
     pub fn indexed_evidence_refs(&self, plan_id: &str) -> HashSet<String> {
-        EvidenceIndexStore::new(&self.data_home)
-            .refs_for_plan_and_conversations(Some(plan_id), &[], None)
+        ToolProvenance::new(&self.data_home)
+            .list_for_plan(plan_id, None)
+            .map(supervisor_completion_refs)
             .unwrap_or_default()
     }
 
     pub fn indexed_evidence_refs_for_plan(&self, plan: &Value) -> HashSet<String> {
-        let plan_id = plan["planId"]
-            .as_str()
-            .filter(|s| !peer_protocol::javascript_trim(s).is_empty() && s.len() <= 200);
-        let conv_ids: Vec<&str> = [
-            plan["conversationId"].as_str(),
-            plan["delegationOrigin"]["workerConversationId"].as_str(),
-            plan["delegationOrigin"]["verifierConversationId"].as_str(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !peer_protocol::javascript_trim(s).is_empty() && s.len() <= 200)
-        .collect();
-        EvidenceIndexStore::new(&self.data_home)
-            .refs_for_plan_and_conversations(plan_id, &conv_ids, None)
-            .unwrap_or_default()
+        let mut refs = ToolProvenance::new(&self.data_home)
+            .list_for_plan_record(plan, None)
+            .map(supervisor_completion_refs)
+            .unwrap_or_default();
+        let origin = &plan["delegationOrigin"];
+        let (Some(workspace), Some(parent), Some(plan_id), Some(session)) = (
+            origin["workspaceId"].as_str(),
+            origin["parentConversationId"].as_str(),
+            plan["planId"].as_str(),
+            origin["sessionId"].as_str(),
+        ) else {
+            return refs;
+        };
+        for reference in crate::matter::result_evidence(plan).into_iter().take(1024) {
+            let Some(locator) =
+                peer_protocol::interactive_result::InteractiveResultReference::parse(&reference)
+            else {
+                continue;
+            };
+            if locator.owner.workspace_id != workspace || locator.owner.conversation_id != parent {
+                continue;
+            }
+            if peer_store::read_interactive_result(&self.data_home, &locator).is_ok_and(|result| {
+                result.source.plan_id == plan_id
+                    && result.source.session_id == session
+                    && [
+                        Some(parent),
+                        plan["conversationId"].as_str(),
+                        origin["workerConversationId"].as_str(),
+                    ]
+                    .contains(&Some(result.source.conversation_id.as_str()))
+            }) {
+                refs.insert(reference);
+            }
+        }
+        refs
     }
 
     pub(crate) fn transition_lock_for_matter(

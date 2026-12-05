@@ -673,7 +673,7 @@ export function createGoalRunner({
       ? plan.conversationId.trim()
       : null;
     const refs = [];
-    for (const record of goalPlanStore.listEvidenceIndex()) {
+    for (const record of goalPlanStore.listEvidenceIndex(plan)) {
       if (!record || typeof record.evidenceRef !== 'string') continue;
       if (record.planId === plan.planId || (conversationId && record.conversationId === conversationId)) {
         refs.push(record.evidenceRef);

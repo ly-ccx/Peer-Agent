@@ -74,7 +74,7 @@ async function fixture(t, { program, facts, retention = false } = {}) {
   async function read(review, view, extra = {}) {
     const execution = await inspect(review, view, extra); assert.equal(execution.result.status, 'success', JSON.stringify(execution.result.outputPreview));
     const refs = execution.result.evidence.refs; assert.equal(refs.length, 1);
-    const record = plans.findEvidenceIndexRecords(refs)[0]; assert.ok(record.interactiveInspection);
+    const record = plans.findEvidenceIndexRecords(refs, current())[0]; assert.ok(record.interactiveInspection);
     assert.equal(record.interactiveInspection.outputDigest.startsWith('sha256:'), true);
     assert.ok(collectToolEvidenceRefs({ toolCallId: execution.call.toolCallId, execution }).includes(refs[0]));
     return { execution, refs, record };
@@ -275,7 +275,7 @@ test('canonical inspection receipts survive a real old lossy append descriptor, 
   } fsyncSync(fd); } finally { closeSync(fd); }
   assert.ok(readFileSync(file, 'utf8').startsWith(original));
   const reopened = createGoalPlanStore({ storeDir: path.join(f.root, 'plans') });
-  for (const row of rows) assert.deepEqual(reopened.findEvidenceIndexRecords(row.refs)[0], row.record);
+  for (const row of rows) assert.deepEqual(reopened.findEvidenceIndexRecords(row.refs, f.current())[0], row.record);
   review.close(); const resumed = f.prepare(); t.after(() => resumed.close());
   assert.notEqual(resumed.binding.token, review.binding.token); assert.equal(resumed.sourceRevision, review.sourceRevision);
   assert.equal(resumed.validateReport(success(refs), new Set(refs)).passed, true);
@@ -306,7 +306,8 @@ test('large fixed bindings remain completely pageable beyond 64 KiB; duplicate p
 
 test('task aliases resolve the actual same-plan publication even when the global tool alias is overwritten', async t => {
   const f = await fixture(t), alias = `tool-result://${f.published.call.toolCallId}`;
-  f.plans.recordEvidenceRefs({ evidenceRef: alias, planId: 'foreign-plan', conversationId: 'foreign-conversation', toolCallId: f.published.call.toolCallId, toolName: 'goal_update_task' });
+  const foreign = f.plans.createPlan({title:"unrelated", goal:"unrelated", conversationId:"foreign-conversation"});
+  f.plans.recordEvidenceRefs({ evidenceRef: alias, planId: foreign.planId, conversationId: foreign.conversationId, toolCallId: f.published.call.toolCallId, toolName: "goal_update_task" });
   f.plans.revisePlan(f.current().planId, { tasks: f.current().tasks.map(row => ({ ...row, evidenceRefs: [alias] })) });
   const review = f.prepare(); t.after(() => review.close());
   assert.deepEqual(review.facts.targets.map(row => row.reference), [f.reference]);
@@ -373,7 +374,7 @@ for (const complete of [false, true]) test(`actual GoalHost → normalized ephem
             result: execution.result,
           });
         }
-        const refs = f.plans.listEvidenceIndex().filter(row => row.interactiveInspection).map(row => row.evidenceRef);
+        const refs = f.plans.listEvidenceIndex(f.current()).filter(row => row.interactiveInspection).map(row => row.evidenceRef);
         const text = JSON.stringify(success(refs));
         input.sink.send('chat:stream:delta', { content: text });
         return { terminalStatus: 'done', text };

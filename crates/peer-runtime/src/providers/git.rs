@@ -19,10 +19,7 @@ struct Authority {
     cancel: CancellationToken,
 }
 fn error(e: HostError) -> GitReadError {
-    GitReadError {
-        code: e.0,
-        ended: true,
-    }
+    GitReadError::new(e.0)
 }
 impl GitReadAuthority for Authority {
     fn check(&self) -> AuthorityFuture<'_> {
@@ -158,6 +155,14 @@ impl PreparedEffect for ReadGit {
                     });
                     outcome.ended = e.ended;
                     outcome.output = json!({"reason":e.code});
+                    if e.code == "git_not_repository" {
+                        outcome.output["candidateRepositories"] = json!(
+                            e.candidate_repositories
+                                .iter()
+                                .map(|key| json!({"repoKey":key}))
+                                .collect::<Vec<_>>()
+                        );
+                    }
                     if e.ended {
                         if matches!(e.code, "CANCELLED" | "git_query_cancelled") {
                             outcome.status = "cancelled"

@@ -70,22 +70,50 @@ pub(crate) fn execute(
         if refs.len() > 8 {
             return Err(reject(wire::INVALID));
         }
-        let records = peer_store::EvidenceIndexStore::new(&bus.home)
-            .list_for_conversation(&state.conversation_id, None)?;
-        if !refs.iter().all(|reference| {
-            reference.as_str().is_some_and(|id| {
-                records.iter().any(|row| {
-                    row["evidenceRef"] == id
-                        || id
-                            .strip_prefix("evidence://")
-                            .is_some_and(|key| row["evidenceRef"] == key)
-                        || row["artifactRefs"]
-                            .as_array()
-                            .is_some_and(|items| items.contains(reference))
-                })
+        let refs = refs
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| reject("BUS_UNKNOWN_ARTIFACT"))?;
+        use peer_store::ToolProvenance;
+        let source = ToolProvenance::new(&bus.home);
+        let owned = source.list_for_conversation(&state.conversation_id, None)?;
+        let mut missing: Vec<_> = refs
+            .into_iter()
+            .filter(|reference| {
+                !owned
+                    .iter()
+                    .any(|row| ToolProvenance::owns_reference(row, reference))
             })
-        }) {
-            return Err(reject("BUS_UNKNOWN_ARTIFACT"));
+            .collect();
+        if !missing.is_empty() {
+            let supervisor = crate::SessionSupervisor::new(&bus.home, None);
+            let reports = state.read_result_revisions.iter().chain(
+                state
+                    .wake_reports
+                    .iter()
+                    .map(|(session, report)| (session, &report.summary.updated_at)),
+            );
+            for (session, revision) in reports {
+                let Ok(plan) = supervisor.plan_for_bot(me, &state.conversation_id, session) else {
+                    continue;
+                };
+                if plan["updatedAt"] != revision.as_str() {
+                    continue;
+                }
+                let observations = source.list_for_plan_record(&plan, None)?;
+                missing.retain(|reference| {
+                    !observations
+                        .iter()
+                        .any(|row| ToolProvenance::owns_reference(row, reference))
+                });
+                if missing.is_empty() {
+                    break;
+                }
+            }
+            if !missing.is_empty() {
+                return Err(reject("BUS_UNKNOWN_ARTIFACT"));
+            }
         }
     }
     match cap {

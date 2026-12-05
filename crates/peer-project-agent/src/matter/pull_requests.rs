@@ -2,7 +2,7 @@
 use super::*;
 use crate::SessionSupervisor;
 use peer_protocol::project_matter::MatterPullRequestLink;
-use peer_store::{ConversationStore, EvidenceIndexStore, ToolArtifactRef, ToolArtifactStore};
+use peer_store::{ConversationStore, ToolArtifactRef, ToolArtifactStore, ToolProvenance};
 
 fn unavailable() -> MatterError {
     MatterError::Rejected("PULL_REQUEST_SOURCE_UNAVAILABLE")
@@ -90,12 +90,12 @@ impl MatterService {
         let source = &record["sourceRef"];
         let check = || {
             let id = record["runRef"]["matterId"].as_str()?;
-            let reference = source["evidenceRef"].as_str()?.to_owned();
-            let row = EvidenceIndexStore::new(&self.home)
-                .find(&[reference], None)
+            let reference = source["evidenceRef"].as_str()?;
+            let row = ToolProvenance::new(&self.home)
+                .list_for_conversation(id, None)
                 .ok()?
                 .into_iter()
-                .next()?;
+                .find(|row| row["evidenceRef"] == reference)?;
             let output = self.pull_request_output(id, &row)?;
             let mut current = verified_source(
                 &self.home,

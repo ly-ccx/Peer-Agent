@@ -6,6 +6,11 @@ pub(super) const ITEMS: usize = 16384;
 pub(super) const PATH_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const RESULT_BYTES: usize = 256 * 1024;
 pub(super) const SEARCH_BYTES: usize = 1_000_000;
+
+#[cfg(test)]
+pub(crate) static SCANNED_DIRECTORIES: std::sync::Mutex<Option<(PathBuf, Vec<PathBuf>)>> =
+    std::sync::Mutex::new(None);
+
 #[derive(Default)]
 struct Budget {
     items: usize,
@@ -173,7 +178,23 @@ pub(super) fn list(path: &Path, workspace: &Path, run: &RunGuard) -> Result<Valu
     bounded(&result)?;
     Ok(result)
 }
-fn files(path: &Path, run: &RunGuard) -> Result<Vec<PathBuf>, HostError> {
+pub(super) fn skip_directory(name: &std::ffi::OsStr) -> bool {
+    [
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "out",
+        "build",
+        ".next",
+        ".cache",
+        "__pycache__",
+    ]
+    .iter()
+    .any(|excluded| name == *excluded)
+}
+
+pub(super) fn files(path: &Path, run: &RunGuard) -> Result<Vec<PathBuf>, HostError> {
     run.check()?;
     let meta = std::fs::metadata(path).map_err(|_| HostError("file_unavailable"))?;
     if meta.is_file() {
@@ -187,8 +208,17 @@ fn files(path: &Path, run: &RunGuard) -> Result<Vec<PathBuf>, HostError> {
     let mut files = Vec::new();
     while let Some(dir) = pending.pop() {
         run.check()?;
+        #[cfg(test)]
+        if let Some((root, dirs)) = SCANNED_DIRECTORIES.lock().unwrap().as_mut()
+            && dir.starts_with(root)
+        {
+            dirs.push(dir.clone());
+        }
         visit_entries(&dir, run, |name, kind| {
-            if name == ".git" || name == "node_modules" {
+            if name == ".git"
+                || name == "node_modules"
+                || (matches!(kind, EntryType::Dir) && skip_directory(&name))
+            {
                 return Ok(());
             }
             let path = dir.join(&name);
@@ -218,6 +248,16 @@ pub(super) fn search(
     args: &Value,
     run: &RunGuard,
 ) -> Result<Value, HostError> {
+    search_with_files(path, workspace, args, run, || files(path, run))
+}
+
+pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
+    path: &Path,
+    workspace: &Path,
+    args: &Value,
+    run: &RunGuard,
+    files: impl FnOnce() -> Result<F, HostError>,
+) -> Result<Value, HostError> {
     let query = string(args, "query")?;
     if peer_protocol::javascript_trim(query).is_empty() {
         return Err(HostError("invalid_query"));
@@ -236,7 +276,7 @@ pub(super) fn search(
     };
     let mut matches = Vec::new();
     let mut bytes = 0usize;
-    for file in files(path, run)? {
+    for file in files()?.as_ref() {
         run.check()?;
         if matches.len() >= maximum {
             break;
@@ -244,7 +284,7 @@ pub(super) fn search(
         // Per-file read errors are skipped by the original search algorithm.
         // Cancellation and the overall result budget stay outside this branch.
         let Ok(raw) = run
-            .open_read(&file)
+            .open_read(file)
             .and_then(|mut file| read_handle_bytes(&mut file, SEARCH_BYTES))
         else {
             continue;
@@ -273,7 +313,7 @@ pub(super) fn search(
                 if bytes > RESULT_BYTES {
                     return Err(HostError("file_result_limit"));
                 }
-                matches.push(json!({"path":display(workspace,&file),"line":index+1,"text":line}));
+                matches.push(json!({"path":display(workspace,file),"line":index+1,"text":line}));
             }
             if matches.len() >= maximum {
                 break;

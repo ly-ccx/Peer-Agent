@@ -9,7 +9,7 @@ use crate::{
     turn_loop::ToolStep,
 };
 use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool};
-use peer_store::{EvidenceIndexStore, HostToolEvidence};
+use peer_store::HostToolEvidence;
 use sha2::{Digest, Sha256};
 
 struct UnpreparedRejection<'a> {
@@ -601,6 +601,29 @@ impl Host<'_> {
             None
         };
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",name,outcome.status),"artifactRefs":outcome.artifacts}});
+        if capability == "local.browser.observe" && result["output"]["goalArtifactRef"].is_string()
+        {
+            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
+            result["evidence"]["visualEpoch"] = json!({
+                "goalPlanId": result["output"]["goalPlanId"],
+                "documentEpoch": result["output"]["documentEpoch"],
+                "goalTargetGeneration": result["output"]["goalTargetGeneration"],
+                "goalArtifactRef": result["output"]["goalArtifactRef"],
+            });
+        }
+        if capability == peer_protocol::interactive_result::INTERACTIVE_PUBLISH_CAPABILITY
+            && let Some(artifacts) = result["output"]
+                .as_object_mut()
+                .and_then(|output| output.remove("userArtifacts"))
+        {
+            result["evidence"]["userArtifacts"] = artifacts;
+            if let Some(created_at) = result["output"]
+                .as_object_mut()
+                .and_then(|output| output.remove("publicationCreatedAt"))
+            {
+                result["evidence"]["publicationCreatedAt"] = created_at;
+            }
+        }
         if let Some(extra) = evidence.filter(|_| grant.read_path_error.is_none()) {
             result["evidence"]
                 .as_object_mut()
@@ -716,10 +739,13 @@ impl Host<'_> {
                 .map_err(|error| error.0)?;
             Ok::<_, &'static str>(result)
         });
-        let result = task
+        let mut result = task
             .await
             .map_err(|_| HostError("artifact_unavailable"))?
             .map_err(HostError)?;
+        if let Some(worker) = &self.worker {
+            result["evidence"]["hostPlanId"] = json!(worker.lease.plan_id());
+        }
         let all_grants = std::iter::once(grant.facts.clone())
             .chain(grant.additional.clone())
             .collect::<Vec<_>>();
@@ -737,23 +763,20 @@ impl Host<'_> {
         super::fixture_fault(&self.home, "after_tool_facts");
         // The first entry is the canonical tool-result reference. Keep just
         // that reference when handing off to a potentially slow output port.
-        let evidence_ref = EvidenceIndexStore::new(&self.home)
-            .register(
-                &HostToolEvidence {
-                    conversation_id: &self.identity.conversation_id,
-                    plan_id: self.worker.as_ref().map(|worker| worker.lease.plan_id()),
-                    stream_id: Some(&self.identity.stream_id),
-                    tool_name: &name,
-                    capability_id: &capability,
-                    tool_call_id: &call_id,
-                    grant: &grant.facts,
-                    result: &result,
-                },
-                None,
-            )?
-            .into_iter()
-            .next()
-            .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
+        let evidence_ref = (HostToolEvidence {
+            conversation_id: &self.identity.conversation_id,
+            plan_id: self.worker.as_ref().map(|worker| worker.lease.plan_id()),
+            stream_id: Some(&self.identity.stream_id),
+            tool_name: &name,
+            capability_id: &capability,
+            tool_call_id: &call_id,
+            grant: &grant.facts,
+            result: &result,
+        })
+        .project(&self.home, None)?
+        .into_iter()
+        .next()
+        .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
         if let Some(error) = hook_unproven {
             return Err(error);
         }
@@ -1173,23 +1196,20 @@ impl Host<'_> {
             &result,
             std::slice::from_ref(&grant_facts),
         )?;
-        let evidence_ref = EvidenceIndexStore::new(&self.home)
-            .register(
-                &HostToolEvidence {
-                    conversation_id: &self.identity.conversation_id,
-                    plan_id: None,
-                    stream_id: Some(&self.identity.stream_id),
-                    tool_name,
-                    capability_id: capability,
-                    tool_call_id: &call_id,
-                    grant: &grant_facts,
-                    result: &result,
-                },
-                None,
-            )?
-            .into_iter()
-            .next()
-            .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
+        let evidence_ref = (HostToolEvidence {
+            conversation_id: &self.identity.conversation_id,
+            plan_id: None,
+            stream_id: Some(&self.identity.stream_id),
+            tool_name,
+            capability_id: capability,
+            tool_call_id: &call_id,
+            grant: &grant_facts,
+            result: &result,
+        })
+        .project(&self.home, None)?
+        .into_iter()
+        .next()
+        .and_then(|record| record["evidenceRef"].as_str().map(str::to_owned));
         let receipt =
             self.store
                 .settle_conversation_tool(&mut self.run, &call_id, &message_id, &now())?;

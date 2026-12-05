@@ -1265,8 +1265,15 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
                 "id": "turn-ops-1",
                 "role": "assistant",
                 "kind": "agent_turn",
+                "streamId": "turn-ops-1",
                 "content": "checked",
                 "createdAt": created_at,
+                "permissionGrants": [{"grantId":"grant-query-ops","toolCallId":"query-ops",
+                    "capabilityId":"local.delegation.get_session","granted":true,"duration":"once","decidedAt":created_at}],
+                "segments": [{"type":"tool-call","tool":"get_session","toolCallId":"query-ops",
+                    "result":{"toolCallId":"query-ops","capabilityId":"local.delegation.get_session","status":"success",
+                        "completedAt":created_at,"outputPreview":{},"evidence":{"evidenceId":"query-evidence",
+                            "toolCallId":"query-ops","permissionGrantId":"grant-query-ops","summary":"Completed","artifactRefs":[]}}}],
                 "meta": {
                     "diagnosticTiming": {
                         "startedAt": "2026-11-21T03:00:00.000Z",
@@ -1496,7 +1503,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
     )
     .unwrap();
 
-    // Seed delegated goal plan + shell artifact + evidence-index.jsonl
+    // Seed the delegated Plan, its committed tool receipt and local shell artifact.
     let gp_dir = home.join("goal-plans");
     fs::create_dir_all(&gp_dir).unwrap();
     let plan_obj = json!({
@@ -1526,39 +1533,21 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
     fs::write(shell_art_dir.join("stdout.txt"), "all checks green\n").unwrap();
 
     let changed_target = repo_dir.join("src/auth.rs");
-    let ev_records = [
-        json!({
-            "evidenceRef": "tool-result://query-ops",
-            "conversationId": bot_conv_id,
-            "streamId": "turn-ops-1",
-            "toolName": "get_session",
-            "capabilityId": "local.delegation.get_session",
-            "createdAt": "2026-11-21T03:00:00.000Z"
-        }),
-        json!({
-            "evidenceRef": "local-shell-artifact://art-1/stdout",
-            "conversationId": child_conv_id,
-            "planId": "plan-ops-1",
-            "toolName": "shell_exec",
-            "createdAt": "2026-11-21T03:01:00.000Z",
-            "artifactRefs": ["local-shell-artifact://art-1/stdout"],
-            "userArtifacts": [{
+    conv_store.append_classic_message(&child_conv_id, &json!({
+        "id":"shell-ops-message", "role":"assistant", "content":"", "createdAt":created_at,
+        "permissionGrants":[{"grantId":"grant-shell-ops","toolCallId":"shell-ops","capabilityId":"local.shell.exec",
+            "granted":true,"duration":"once","decidedAt":created_at}],
+        "segments":[{"type":"tool-call","tool":"shell_exec","toolCallId":"shell-ops",
+            "result":{"toolCallId":"shell-ops","capabilityId":"local.shell.exec","status":"success",
+                "completedAt":created_at,"outputPreview":{},"evidence":{"evidenceId":"shell-ops-evidence",
+                    "toolCallId":"shell-ops","permissionGrantId":"grant-shell-ops","hostPlanId":"plan-ops-1",
+                    "summary":"Shell output","artifactRefs":["local-shell-artifact://art-1/stdout"],"userArtifacts":[{
                 "kind": "code-change",
                 "ref": format!("file://{}", changed_target.to_string_lossy()),
                 "label": "auth.rs",
                 "preview": { "kind": "code", "diffLines": ["-old", "+new"] }
-            }]
-        }),
-    ];
-    fs::write(
-        gp_dir.join("evidence-index.jsonl"),
-        format!(
-            "{}\n{}\n",
-            serde_json::to_string(&ev_records[0]).unwrap(),
-            serde_json::to_string(&ev_records[1]).unwrap()
-        ),
-    )
-    .unwrap();
+        }]}}}]
+    })).unwrap();
 
     let (mut client, server_handle) = spawn_server(&home).await;
 
@@ -1766,6 +1755,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
         .call(
             "project.bot.readEvidence",
             json!({
+                "context": {"workspaceId": ws_id},
                 "evidenceRefs": [
                     "tool-result://query-ops",
                     "tool-result://query-ops",
@@ -1782,7 +1772,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
     let query_ev = client
         .call(
             "project.bot.readEvidence",
-            json!({ "evidenceRef": "tool-result://query-ops" }),
+            json!({ "evidenceRef": "tool-result://query-ops", "context": {"workspaceId": ws_id} }),
         )
         .await["result"]
         .clone();

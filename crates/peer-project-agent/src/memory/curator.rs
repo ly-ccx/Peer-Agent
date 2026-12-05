@@ -18,7 +18,6 @@ use crate::{
     },
 };
 use peer_runtime::{CancellationToken, model::NativeModel};
-use peer_store::EvidenceIndexStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -263,16 +262,17 @@ impl MemoryCurator {
         }
 
         let mut evidence_texts = BTreeMap::new();
-        if !evidence_refs.is_empty()
-            && let Ok(rows) = EvidenceIndexStore::new(&self.data_home).find(&evidence_refs, None)
-        {
-            for row in rows {
-                let Some(ev_ref) = row["evidenceRef"].as_str() else {
-                    continue;
-                };
-                if let Some(snippet) = super::queue::evidence_quote(&self.data_home, &row) {
-                    evidence_texts.insert(ev_ref.to_owned(), snippet);
-                }
+        for row in super::queue::task_evidence_rows(
+            &self.data_home,
+            workspace_id,
+            &session_ids,
+            &evidence_refs,
+        ) {
+            let Some(ev_ref) = row["evidenceRef"].as_str() else {
+                continue;
+            };
+            if let Some(snippet) = super::queue::evidence_quote(&self.data_home, &row) {
+                evidence_texts.insert(ev_ref.to_owned(), snippet);
             }
         }
 

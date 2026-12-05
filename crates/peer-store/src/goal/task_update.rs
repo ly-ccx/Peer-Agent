@@ -1,7 +1,7 @@
 //! Model-facing task changes. The host and store own evidence and publication.
 use super::*;
-use crate::{ConversationStore, DirectoryLock, EvidenceIndexStore, durable_jsonl as log};
-use peer_protocol::{collect_tool_result_evidence_refs, javascript_trim};
+use crate::{DirectoryLock, ToolProvenance, durable_jsonl as log};
+use peer_protocol::javascript_trim;
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashSet, time::Duration};
@@ -340,89 +340,34 @@ pub(super) fn observed_scoped_evidence(
     cancel: Option<&AtomicBool>,
     verifier: Option<VerifierEvidence<'_>>,
 ) -> Result<HashSet<String>, GoalError> {
-    let refs: Vec<_> = refs
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>()
+    let wanted: HashSet<&str> = refs.iter().map(String::as_str).collect();
+    if wanted.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = ToolProvenance::new(home).list_for_conversation(conversation, cancel)?;
+    Ok(rows
         .into_iter()
-        .collect();
-    let records = EvidenceIndexStore::new(home).find(&refs, cancel)?;
-    let records: Vec<_> = records
-        .iter()
         .filter(|row| {
-            row["conversationId"] == conversation
+            row["status"] == "success"
+                && row["capabilityId"] != peer_protocol::WORKING_PLAN_CAPABILITY
+                && row["dispatchOutcome"] != "not_dispatched"
                 && row["planId"].as_str().is_none_or(|owner| owner == plan)
-                && verifier
-                    .as_ref()
-                    .is_none_or(|scope| row["planId"] == plan && row["streamId"] == scope.stream)
-                && row["toolCallId"].is_string()
                 && row["capabilityId"]
                     .as_str()
                     .is_some_and(|capability| !capability.starts_with("local.goal."))
+                && verifier.as_ref().is_none_or(|scope| {
+                    row["planId"] == plan
+                        && row["streamId"] == scope.stream
+                        && row["nativeVerifierId"] == scope.id
+                })
         })
-        .collect();
-    if records.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let store = ConversationStore::new(home);
-    let pending = store.read_conversation_execution(conversation)?;
-    let (found, _) = store
-        .fold_committed(conversation, HashSet::new, |found, msg, _| {
-            log::check_cancel(cancel)?;
-            if msg["role"] != "assistant" || msg["pending"] == true {
-                return Ok(());
-            }
-            if verifier.as_ref().is_some_and(|scope| {
-                msg["nativeVerifierId"] != scope.id
-                    || msg["nativeGoalPlanId"] != plan
-                    || msg["streamId"] != scope.stream
-                    || msg["kind"] != "agent_activity"
-            }) {
-                return Ok(());
-            }
-            for segment in msg["segments"].as_array().into_iter().flatten() {
-                if segment["type"] != "tool-call" {
-                    continue;
-                }
-                let Some(call) = segment["toolCallId"].as_str() else {
-                    continue;
-                };
-                if verifier.as_ref().is_some_and(|scope| {
-                    !msg["permissionGrants"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|grant| {
-                            grant["toolCallId"] == call
-                                && grant["granted"] == true
-                                && grant["metadata"]["readonlyWorkerId"] == scope.id
-                        })
-                }) {
-                    continue;
-                }
-                if pending.as_ref().is_some_and(|run| {
-                    run.pending_tools
-                        .iter()
-                        .any(|active| active.tool_call_id == call)
-                }) {
-                    continue;
-                }
-                for row in records.iter().filter(|row| row["toolCallId"] == call) {
-                    let reference = row["evidenceRef"].as_str().ok_or(StoreError::GoalCorrupt)?;
-                    if supports_reference(&msg, segment, row, call, reference)
-                        .map_err(|_| StoreError::GoalCorrupt)?
-                    {
-                        found.insert(reference.to_owned());
-                    }
-                }
-            }
-            Ok(())
+        .filter_map(|row| {
+            row["evidenceRef"]
+                .as_str()
+                .filter(|reference| wanted.contains(reference))
+                .map(str::to_owned)
         })
-        .map_err(|error| match error {
-            StoreError::GoalCorrupt => GoalError::Invalid,
-            other => other.into(),
-        })?;
-    Ok(found)
+        .collect())
 }
 
 fn leaf_states(tasks: &Value, states: &mut Vec<String>) -> Result<(), GoalError> {
@@ -616,66 +561,13 @@ impl GoalStore {
     }
 }
 
-fn supports_reference(
-    message: &Value,
-    segment: &Value,
-    row: &Value,
-    call: &str,
-    reference: &str,
-) -> Result<bool, GoalError> {
-    if row["capabilityId"] == peer_protocol::WORKING_PLAN_CAPABILITY {
-        return Ok(false);
-    }
-    let result = &segment["result"];
-    if result.is_object() {
-        if result["toolCallId"] != call
-            || result["capabilityId"] != row["capabilityId"]
-            || result["status"] != "success"
-            || result["evidence"]["dispatchOutcome"] == "not_dispatched"
-            || row["streamId"]
-                .as_str()
-                .is_some_and(|stream| message["streamId"] != stream)
-            || !message["permissionGrants"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|grant| grant["toolCallId"] == call && grant["granted"] == true)
-        {
-            return Ok(false);
-        }
-        return Ok(collect_tool_result_evidence_refs(Some(call), result)
-            .map_err(|_| GoalError::Invalid)?
-            .iter()
-            .any(|value| value == reference));
-    }
-    // Old TUI transcripts keep a string preview beside the Host's completed
-    // tool row. The preview alone does not establish a terminal observation.
-    Ok(result.is_string()
-        && segment["tool"] == row["capabilityId"]
-        && message["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|tool| {
-                tool["toolCallId"] == call
-                    && tool["capabilityId"] == row["capabilityId"]
-                    && tool["status"] == "completed"
-            })
-        && (reference.strip_prefix("tool-result://") == Some(call)
-            || row["artifactRefs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|ref_value| ref_value == reference)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn indexed_working_plan_cannot_support_a_classic_goal_task() {
-        use crate::{HostToolEvidence, NewConversation};
+    fn committed_working_plan_cannot_support_a_classic_goal_task() {
+        use crate::{ConversationStore, NewConversation};
 
         let home = tempfile::tempdir().unwrap();
         let store = ConversationStore::new(home.path());
@@ -692,7 +584,7 @@ mod tests {
             )
             .unwrap();
         let conversation = created["id"].as_str().unwrap();
-        let evidence = EvidenceIndexStore::new(home.path());
+        let evidence = ToolProvenance::new(home.path());
 
         for (call, tool, capability) in [
             (
@@ -711,28 +603,13 @@ mod tests {
                 .read_committed(conversation, None, log::MAX_BYTES)
                 .unwrap();
             store.commit_message(&history, &message, at, None).unwrap();
-            evidence
-                .register(
-                    &HostToolEvidence {
-                        conversation_id: conversation,
-                        plan_id: Some("plan"),
-                        stream_id: Some("stream"),
-                        tool_name: tool,
-                        capability_id: capability,
-                        tool_call_id: call,
-                        grant: &grant,
-                        result: &result,
-                    },
-                    None,
-                )
-                .unwrap();
         }
 
         let plan_ref = "tool-result://plan-call".to_owned();
         let read_ref = "tool-result://read-call".to_owned();
         assert_eq!(
             evidence
-                .find(std::slice::from_ref(&plan_ref), None)
+                .find_for_conversation(conversation, std::slice::from_ref(&plan_ref), None)
                 .unwrap()
                 .len(),
             1

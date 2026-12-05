@@ -310,8 +310,10 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   assert.equal(segment.result.status, 'success');
   assert.match(segment.result.output.content, /RC_FIXTURE_OK/);
   assert.equal(grant?.granted, true);
-  const evidence = jsonLines(path.join(home, 'goal-plans', 'evidence-index.jsonl')).find(row => row.toolCallId === segment.toolCallId);
-  assert.equal(evidence?.capabilityId, 'local.file.read');
+  assert.equal(segment.result.capabilityId, 'local.file.read');
+  assert.equal(segment.result.evidence.toolCallId, segment.toolCallId);
+  assert.equal(segment.result.evidence.permissionGrantId, grant.grantId);
+  assert.equal(segment.result.evidence.hostPlanId, child.planId);
   const reference = thread(page).locator(`.bot-reply-task-references [data-session-id="${child.sessionId}"]`).last();
   const original = '返回主会话后保留草稿';
   await composer.fill(original);

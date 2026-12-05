@@ -327,8 +327,8 @@ fn public_goal_runner_requires_independent_verifier_evidence_to_complete() {
             assert_eq!(run["planId"], id);
             assert_eq!(run["sourceRevision"].as_str().unwrap().len(), 64);
             let proof = run["report"]["toolEvidenceRefs"][0].as_str().unwrap();
-            let evidence = peer_store::EvidenceIndexStore::new(fixture.home())
-                .find(&[proof.into()], None)
+            let evidence = peer_store::ToolProvenance::new(fixture.home())
+                .find_for_conversation(conversation, &[proof.into()], None)
                 .unwrap();
             assert_eq!(evidence[0]["planId"], id);
             assert_eq!(evidence[0]["conversationId"], conversation);

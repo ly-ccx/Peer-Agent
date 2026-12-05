@@ -1,3 +1,4 @@
+import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { CopyButton } from '../../ui/CopyButton';
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -23,9 +24,10 @@ export function useTraceClock(running: boolean) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!running) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return subscribeVisibleClock(now => {
+      setNow(now);
+      return 1_000;
+    });
   }, [running]);
   return now;
 }

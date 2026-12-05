@@ -24,7 +24,7 @@ export function createDelegationDispatchRecovery({ store, readMessages, findEvid
       if (!origin?.turnId) return null;
     }
     const evidenceRef = `tool-result://${row.toolCallId}`;
-    const records = findEvidenceRecords([evidenceRef]);
+    const records = findEvidenceRecords([evidenceRef], work.parentConversationId, work.workspaceId);
     if (!Array.isArray(records) || records.length !== 1) return null;
     const record = records[0];
     if (record.evidenceRef !== evidenceRef || record.toolCallId !== row.toolCallId

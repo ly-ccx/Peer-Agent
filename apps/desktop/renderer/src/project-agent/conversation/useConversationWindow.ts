@@ -39,7 +39,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const [revision, setRevision] = useState(0);
   const referenceRequest = useRef(0);
   const latest = useRef(options); latest.current = options;
-  const previousKeys = useRef<readonly string[]>([]), nextKeys = rows.map(conversationRowKey);
+  const previousKeys = useRef<readonly string[]>([]);
+  const nextKeys = useMemo(() => rows.map(conversationRowKey), [rows]);
   if (nextKeys.length !== previousKeys.current.length || nextKeys.some((key, index) => key !== previousKeys.current[index])) previousKeys.current = nextKeys;
   const keys = previousKeys.current;
   const offsets = useMemo(() => conversationOffsets(keys, heights.current), [keys, revision]);
@@ -53,7 +54,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     const node = scrollerRef.current, marker = originRef.current;
     return node && marker ? marker.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop : initial.current?.origin ?? 0;
   };
-  const viewportTop = top - origin();
+  const [originOffset, setOriginOffset] = useState(initial.current?.origin ?? 0);
+  const viewportTop = top - originOffset;
   // A saved viewport already has measured visible rows. A small overscan
   // preserves those pixels while limiting the mounted work on a return visit.
   const view = conversationViewport(offsets, Math.max(0, viewportTop), height,
@@ -244,7 +246,10 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         updateTop(node.scrollTop);
         restoredByReflow = true;
       }
-      setHeight(current => current === node.clientHeight ? current : node.clientHeight);
+      const height = node.clientHeight;
+      const offset = origin();
+      setHeight(current => current === height ? current : height);
+      setOriginOffset(current => Math.abs(current - offset) < 0.5 ? current : offset);
       const tail = tailRef.current?.getBoundingClientRect().height ?? 0;
       let changed = Math.abs(tailHeight.current - tail) > 0.5; tailHeight.current = tail;
       for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) {
@@ -265,6 +270,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     };
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleMeasure);
     observer?.observe(node); if (tailRef.current) observer?.observe(tailRef.current);
+    const olderControl = originRef.current?.previousElementSibling;
+    if (olderControl) observer?.observe(olderControl);
     for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) observer?.observe(row);
     node.addEventListener('load', scheduleMeasure, true); window.addEventListener('resize', scheduleMeasure);
     return () => {
@@ -273,7 +280,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       node.removeEventListener('load', scheduleMeasure, true);
       window.removeEventListener('resize', scheduleMeasure);
     };
-  }, [keys, view.start, view.end]);
+  }, [keys, view.start, view.end, options.hasOlder]);
 
   const restoreReading = async () => {
     const anchor = pendingRestore.current;
