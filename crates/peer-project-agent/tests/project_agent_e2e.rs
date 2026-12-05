@@ -8298,22 +8298,73 @@ async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
 
     // Legacy verified plan compatibility: empty `criterionResults` + passing `verificationReport`
     // still unlocks `awaiting_human_gate` and settles cleanly on user confirm.
+    let legacy_session_id = "sess-legacy-verified";
     let mut legacy_plan = plan;
     legacy_plan["planId"] = json!("plan-legacy-verified");
-    legacy_plan["delegationOrigin"]["sessionId"] = json!("sess-legacy-verified");
+    legacy_plan["delegationOrigin"]["sessionId"] = json!(legacy_session_id);
     legacy_plan["criterionResults"] = json!([]);
     legacy_plan["resultAcceptance"] = Value::Null;
     legacy_plan["manualConfirmations"] = json!([]);
-    let plans_dir = home.path().join("goal-plans");
-    fs::write(
-        plans_dir.join("plan-legacy-verified.json"),
-        serde_json::to_string(&legacy_plan).unwrap(),
-    )
-    .unwrap();
-    let idx_path = plans_dir.join("index.jsonl");
-    let mut idx_content = fs::read_to_string(&idx_path).unwrap_or_default();
-    idx_content.push_str("{\"planId\":\"plan-legacy-verified\"}\n");
-    fs::write(&idx_path, idx_content).unwrap();
+
+    // A copied Plan cannot borrow the original Worker's Plan-bound receipts.
+    let copied_refs = host
+        .supervisor()
+        .indexed_evidence_refs_for_plan(&legacy_plan);
+    let original_verdict_ref = legacy_plan["verificationReport"]["evidenceRefs"][0]
+        .as_str()
+        .unwrap();
+    assert!(!copied_refs.contains(original_verdict_ref));
+
+    // Legacy receipts predate hostPlanId and are resolved from their own Worker conversation.
+    let at = peer_project_agent::now_iso();
+    let conversations = host.conversations();
+    conversations
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(legacy_session_id),
+                title: "Legacy verified Worker",
+                workspace_id: &entry.workspace_id,
+                workspace_path: None,
+                role: "work_session",
+                parent_conversation_id: Some(&conv_id),
+                mode: "goal",
+                created_at: &at,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    conversations
+        .append_message_idempotent(
+            legacy_session_id,
+            &json!({
+                "id": "legacy-tool-message", "role": "assistant", "content": "",
+                "segments": [{
+                    "type": "tool-call", "tool": "read_file", "toolCallId": "legacy-read",
+                    "result": {
+                        "toolCallId": "legacy-read", "capabilityId": "local.file.read",
+                        "status": "success", "completedAt": at, "outputPreview": {"kind": "text"},
+                        "evidence": {"toolCallId": "legacy-read", "evidenceId": "legacy-evidence",
+                            "summary": "Read verification input", "artifactRefs": []},
+                    },
+                }],
+                "permissionGrants": [{"toolCallId": "legacy-read", "granted": true,
+                    "grantId": "legacy-grant", "duration": "once", "decidedAt": at}],
+            }),
+            &at,
+            None,
+        )
+        .unwrap();
+    legacy_plan["conversationId"] = json!(legacy_session_id);
+    legacy_plan["delegationOrigin"]["workerConversationId"] = json!(legacy_session_id);
+    legacy_plan["delegationOrigin"]
+        .as_object_mut()
+        .unwrap()
+        .remove("verifierConversationId");
+    let legacy_refs = json!(["tool-result://legacy-read"]);
+    legacy_plan["tasks"][0]["evidenceRefs"] = legacy_refs.clone();
+    legacy_plan["verificationReport"]["evidenceRefs"] = legacy_refs;
+    host.supervisor().save_plan_json(&legacy_plan).unwrap();
 
     let legacy_proj = peer_project_agent::list_sessions_projected(
         home.path(),
@@ -8325,13 +8376,13 @@ async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
     );
     let legacy_sess = legacy_proj
         .iter()
-        .find(|s| s["sessionId"] == "sess-legacy-verified")
+        .find(|s| s["sessionId"] == legacy_session_id)
         .expect("legacy projected session");
     assert_eq!(legacy_sess["resultConfirmationRequired"], true);
     assert_eq!(legacy_sess["followUp"]["owner"], "user");
     assert_eq!(legacy_sess["followUp"]["reason"], "awaiting_human_gate");
     let legacy_confirmed = host
-        .confirm_session_result(&entry.workspace_id, "sess-legacy-verified", None)
+        .confirm_session_result(&entry.workspace_id, legacy_session_id, None)
         .unwrap();
     assert_eq!(legacy_confirmed.accepted_by.as_deref(), Some("user"));
 
