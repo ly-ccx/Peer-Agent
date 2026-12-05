@@ -164,12 +164,26 @@ impl BotBusStore {
                 // The unique (message, recipient) index already covers message
                 // lookups and foreign key checks. Avoid writing both indexes.
                 tx.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);
-                     CREATE INDEX IF NOT EXISTS delivery_wake_ready ON bus_deliveries(recipient,ready)
+                    "CREATE INDEX IF NOT EXISTS delivery_wake_ready ON bus_deliveries(recipient,ready)
                      WHERE state='pending' AND can_wake=1;
                      DROP INDEX IF EXISTS delivery_ready;
                      DROP INDEX IF EXISTS delivery_message;",
                 )?;
+                let has_inbox_range: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_info('delivery_inbox')
+                     WHERE seqno=1 AND name='expires')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_inbox_range {
+                    // Query one timestamp range over live deliveries rather
+                    // than opening a separate index range for each live state.
+                    tx.execute_batch(
+                        "DROP INDEX IF EXISTS delivery_inbox;
+                         CREATE INDEX delivery_inbox ON bus_deliveries(recipient,expires,state)
+                         WHERE state IN ('pending','delivering','awaiting_async_reply');",
+                    )?;
+                }
                 let has_merge_prefix: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_index_info('delivery_merge')
                      WHERE seqno=0 AND name='topic')",
@@ -353,7 +367,7 @@ impl BusTransaction<'_> {
         Ok(())
     }
     pub fn claim(&self, recipient: &str, now: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
-        let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
+        let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt FROM bus_deliveries d INDEXED BY delivery_wake_ready JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
         let rows = query.query_map(params![recipient, now], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -431,7 +445,10 @@ mod wal_tests {
             .connection
             .lock()
             .unwrap()
-            .execute_batch("DROP INDEX delivery_inbox")
+            .execute_batch(
+                "DROP INDEX delivery_inbox;
+                 CREATE INDEX delivery_inbox ON bus_deliveries(recipient,state,expires);",
+            )
             .unwrap();
         drop(store);
 
@@ -450,6 +467,7 @@ mod wal_tests {
             plan.contains("USING COVERING INDEX delivery_inbox"),
             "{plan}"
         );
+        assert!(plan.contains("(recipient=? AND expires>?)"), "{plan}");
     }
 
     #[test]
@@ -527,11 +545,15 @@ mod wal_tests {
         assert!(!old_index);
         for (can_wake, expected) in [(1, "delivery_wake_ready"), (0, "delivery_inbox")] {
             let plan: String = connection.query_row(
-                &format!("EXPLAIN QUERY PLAN SELECT envelope FROM bus_deliveries
-                 WHERE recipient=?1 AND state='pending' AND can_wake={can_wake} AND ready<=?2 AND expires>?2"),
+                &format!("EXPLAIN QUERY PLAN SELECT envelope FROM bus_deliveries INDEXED BY {expected}
+                 WHERE recipient=?1 AND state='pending' AND can_wake={can_wake} AND ready<=?2 AND expires>?2
+                 AND state IN ('pending','delivering','awaiting_async_reply')"),
                 params!["bot", 0], |row| row.get(3),
             ).unwrap();
-            assert!(plan.contains(expected), "{plan}");
+            assert!(
+                plan.contains(&format!("INDEX {expected} (recipient=? AND")),
+                "{plan}"
+            );
         }
         let merge_plan: String = connection
             .query_row(

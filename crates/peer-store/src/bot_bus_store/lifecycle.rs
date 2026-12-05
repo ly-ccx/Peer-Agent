@@ -56,8 +56,9 @@ impl BusTransaction<'_> {
     }
 
     pub fn awaiting_replies(&self, bot: &str, at: i64) -> Result<Vec<serde_json::Value>> {
-        let mut stmt=self.sql.prepare_cached("SELECT id,correlation,deadline FROM bus_deliveries
-            WHERE recipient=?1 AND state='awaiting_async_reply' AND expires>?2 AND deadline>?2 ORDER BY deadline,id LIMIT 64")?;
+        let mut stmt=self.sql.prepare_cached("SELECT id,correlation,deadline FROM bus_deliveries INDEXED BY delivery_inbox
+            WHERE recipient=?1 AND state='awaiting_async_reply' AND expires>?2 AND deadline>?2
+            AND state IN ('pending','delivering','awaiting_async_reply') ORDER BY deadline,id LIMIT 64")?;
         Ok(stmt
             .query_map(params![bot, at], |r| {
                 Ok(serde_json::json!({"deliveryId":r.get::<_,String>(0)?,
@@ -66,8 +67,9 @@ impl BusTransaction<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn read_passive(&self, bot: &str, at: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
-        let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope FROM bus_deliveries d JOIN bus_messages m ON d.message=m.id
+        let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope FROM bus_deliveries d INDEXED BY delivery_inbox JOIN bus_messages m ON d.message=m.id
             WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=0 AND d.expires>?2 AND d.ready<=?2
+            AND d.state IN ('pending','delivering','awaiting_async_reply')
             AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) ORDER BY d.priority DESC,d.ready,d.id LIMIT 4")?;
         let rows = stmt
             .query_map(params![bot, at], |r| {

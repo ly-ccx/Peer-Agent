@@ -28,7 +28,8 @@ CREATE TABLE bus_deliveries (
     UNIQUE(message,recipient)
 );
 CREATE INDEX delivery_wake_ready ON bus_deliveries(recipient,ready) WHERE state='pending' AND can_wake=1;
-CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);
+CREATE INDEX delivery_inbox ON bus_deliveries(recipient,expires,state)
+    WHERE state IN ('pending','delivering','awaiting_async_reply');
 CREATE INDEX delivery_merge ON bus_deliveries(topic,correlation,recipient,ready) WHERE state='pending';
 CREATE INDEX delivery_expiry ON bus_deliveries(state,expires);
 CREATE TABLE bus_fencing_seq (

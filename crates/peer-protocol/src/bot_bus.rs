@@ -238,16 +238,16 @@ pub struct VerifiedSender {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecipientLocalSnapshot {
-    pub active_workers: Vec<ActiveWorkerSnapshot>,
+pub struct RecipientLocalSnapshot<Workers = Vec<ActiveWorkerSnapshot>> {
+    pub active_workers: Workers,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ActiveWorkerSnapshot {
-    pub run_id: String,
-    pub task_title: String,
+pub struct ActiveWorkerSnapshot<Text = String, Tags = Vec<String>> {
+    pub run_id: Text,
+    pub task_title: Text,
     pub elapsed_sec: u64,
-    pub resource_tags: Vec<String>,
+    pub resource_tags: Tags,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ContentTrustBoundary {

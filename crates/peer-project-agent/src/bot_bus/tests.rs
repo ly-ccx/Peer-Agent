@@ -125,6 +125,33 @@ fn heavy_workers(f: &Fixture) -> Vec<resource::WorkerPermit> {
 }
 
 #[test]
+fn borrowed_broadcast_worker_snapshot_preserves_the_durable_wire_fields() {
+    let workers = [WorkerRegistration {
+        id: "worker".into(),
+        bot: "recipient".into(),
+        session: "session".into(),
+        title: "Check \"release\"".into(),
+        resource_tags: vec!["gpu".into(), "cargo".into()],
+        started: 500,
+        host: "host".into(),
+    }];
+    let borrowed = wire::RecipientLocalSnapshot {
+        active_workers: [workers[0].snapshot(3_200)],
+    };
+    let bytes = serde_json::to_vec(&borrowed).unwrap();
+    assert_eq!(
+        bytes,
+        serde_json::to_vec(&worker_snapshot(&workers, 3_200)).unwrap()
+    );
+    let decoded: wire::RecipientLocalSnapshot = serde_json::from_slice(&bytes).unwrap();
+    let worker = &decoded.active_workers[0];
+    assert_eq!(worker.run_id, "session");
+    assert_eq!(worker.task_title, "Check \"release\"");
+    assert_eq!(worker.elapsed_sec, 2);
+    assert_eq!(worker.resource_tags, ["gpu", "cargo"]);
+}
+
+#[test]
 fn adr151_g03_p06() {
     let _stress = BUS_STRESS_WORKLOAD
         .lock()

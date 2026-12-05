@@ -283,6 +283,11 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 12
         run: bash scripts/ci-install-linux-deps.sh
+      - name: Build the macOS broadcast benchmark before the RPC suite
+        if: runner.os == 'macOS' && matrix.phase == 'rust-integration-rpc'
+        env:
+          CARGO_BUILD_JOBS: '4'
+        run: cargo test --locked -p peer-project-agent --lib --features peer-project-agent/test-fixtures --no-run
       - name: Build JavaScript reference packages
         if: matrix.phase != 'rust-unit'
         run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build

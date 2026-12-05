@@ -533,7 +533,7 @@ impl HostBroadcastBus<'_> {
                     {
                         targets.push(BroadcastRecipient {
                             bot_id: &recipient.sender.bot_id,
-                            snapshot: worker_snapshot(registrations, at),
+                            workers: registrations,
                         });
                     }
                 }

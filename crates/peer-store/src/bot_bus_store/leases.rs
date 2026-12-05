@@ -30,6 +30,15 @@ pub struct WorkerRegistration {
     pub host: String,
 }
 impl WorkerRegistration {
+    pub fn snapshot(&self, now: i64) -> wire::ActiveWorkerSnapshot<&str, &[String]> {
+        wire::ActiveWorkerSnapshot {
+            run_id: &self.session,
+            task_title: &self.title,
+            elapsed_sec: now.saturating_sub(self.started).max(0) as u64 / 1000,
+            resource_tags: &self.resource_tags,
+        }
+    }
+
     pub fn conflicts(&self, kind: HostResourceKind) -> bool {
         self.resource_tags.iter().any(|tag| match kind {
             HostResourceKind::GpuExclusive => matches!(tag.as_str(), "heavy" | "gpu" | "godot"),

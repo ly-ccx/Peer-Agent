@@ -50,16 +50,17 @@ const output = resolve(positionals[0] ?? (dryRun
 const reuseRelease = process.env.PEER_NATIVE_REUSE_RELEASE_BINARIES === '1';
 if (!dryRun) mkdirSync(output, { recursive: true });
 
-const run = (command, args, extraEnv) => {
+const run = (command, args, extraEnv, { continueOnFailure = false, logName = 'verification-command.log' } = {}) => {
   if (dryRun) {
     writeFileSync(1, JSON.stringify({ command, args, env: extraEnv }) + '\n');
-    return;
+    return 0;
   }
   writeFileSync(1, `Running ${command} ${args.join(' ')}\n`);
   const status = runVerificationCommand(command, args, {
-    cwd: root, env: { ...process.env, ...extraEnv }, logPath: join(output, 'verification-command.log'),
+    cwd: root, env: { ...process.env, ...extraEnv }, logPath: join(output, logName),
   });
-  if (status !== 0) process.exit(status);
+  if (status !== 0 && !continueOnFailure) process.exit(status);
+  return status;
 };
 
 function verifyReleaseArtifacts() {
@@ -281,10 +282,12 @@ switch (phase) {
     // Measure durable broadcast latency in its own test process before the
     // rest of the RPC shard starts its disk and CPU workloads.
     const broadcastBenchmark = 'bot_bus::tests::adr151_p01_p02';
-    run('cargo', ['test', '--locked', '-p', 'peer-project-agent', '--lib', '--features', rustShards[phase].features,
-      broadcastBenchmark, '--', '--exact', '--nocapture', '--test-threads=1'], { NO_PROXY: '*' });
+    const benchmarkStatus = run('cargo', ['test', '--locked', '-p', 'peer-project-agent', '--lib', '--features', rustShards[phase].features,
+      broadcastBenchmark, '--', '--exact', '--nocapture', '--test-threads=1'], { NO_PROXY: '*' },
+    { continueOnFailure: true, logName: 'broadcast-benchmark.log' });
     runRustTests(phase, '--all-targets', undefined, ['--', '--skip', broadcastBenchmark]);
     runRustTests(phase, '--doc');
+    if (benchmarkStatus !== 0) process.exit(benchmarkStatus);
     break;
   }
 }

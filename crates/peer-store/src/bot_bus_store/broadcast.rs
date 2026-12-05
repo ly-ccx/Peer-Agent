@@ -4,7 +4,7 @@ use rusqlite::{
     ToSql, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
-use serde::Serializer as _;
+use serde::{Serialize, Serializer};
 use std::{fmt::Write, ops::Range};
 
 // Bound both SQLite parameter count and packet memory when a topic reaches
@@ -34,7 +34,18 @@ static FANOUT_INSERTS: LazyLock<[String; FANOUT_CHUNK_SIZE]> = LazyLock::new(|| 
 
 pub struct BroadcastRecipient<'a> {
     pub bot_id: &'a str,
-    pub snapshot: wire::RecipientLocalSnapshot,
+    pub workers: &'a [WorkerRegistration],
+}
+
+struct WorkerSnapshots<'a> {
+    workers: &'a [WorkerRegistration],
+    now: i64,
+}
+
+impl Serialize for WorkerSnapshots<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.workers.iter().map(|worker| worker.snapshot(self.now)))
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -42,7 +53,7 @@ pub struct BroadcastRecipient<'a> {
 struct EnvelopeTarget<'a> {
     delivery_id: &'a str,
     recipient_bot_id: &'a str,
-    recipient_snapshot: &'a wire::RecipientLocalSnapshot,
+    recipient_snapshot: wire::RecipientLocalSnapshot<WorkerSnapshots<'a>>,
     coalesced_count: u32,
 }
 
@@ -99,7 +110,12 @@ impl BusTransaction<'_> {
                     &EnvelopeTarget {
                         delivery_id: &id,
                         recipient_bot_id: target.bot_id,
-                        recipient_snapshot: &target.snapshot,
+                        recipient_snapshot: wire::RecipientLocalSnapshot {
+                            active_workers: WorkerSnapshots {
+                                workers: target.workers,
+                                now,
+                            },
+                        },
                         coalesced_count: count,
                     },
                     &mut bytes,
