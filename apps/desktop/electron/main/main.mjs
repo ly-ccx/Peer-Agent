@@ -11,8 +11,11 @@ import { createResourceFeedbackPreparation } from './resource-feedback-preparati
 import { createResourceFeedbackIpcRegistrations } from './ipc/register-resource-feedback-ipc.mjs';
 import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
-import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
-import { randomUUID } from 'node:crypto';
+import { silentElectronTest, hideElectronTestDock, handleElectronTestWindowReveal } from './electron-test-window.cjs';
+import { installPageCanvasHost } from './page-canvas-host.mjs';
+import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
+import { createHash, randomUUID } from 'node:crypto';
+import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -21,8 +24,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
-/** 内嵌 Browser 持久分区（与 renderer BrowserView 一致）。 */
-const PEER_BROWSER_PARTITION = 'persist:peer-browser';
 const execFileAsync = promisify(execFile);
 import { resolveRoleRoute } from '@peer-agent/runtime-node/models';
 import { createUsageRequestLog } from './usage-request-log.mjs';
@@ -168,9 +169,6 @@ import { bindExternalGoalPlanChanges } from './goal-plan-change-bridge.mjs';
 import { createTaskNotificationBroker } from './task-notification-broker.mjs';
 import { createProjectAgentNotifier } from './project-agent/project-agent-notifier.mjs';
 import { createAutomationRuntimeOwner } from './automation-runtime-owner.mjs';
-import { createAutomationRunner } from './automation-runner.mjs';
-import { createAutomationOutcomeController } from './automation-outcome-controller.mjs';
-import { createAutomationWorktreeAdapter } from './automation-worktree-adapter.mjs';
 import { createGoalWorktreeAdapter, resolveGoalSitePath } from './goal-worktree-adapter.mjs';
 import { buildPlanEvidenceExport, serializeEvidenceExportDocument } from './goal-evidence-export.mjs';
 import { resolveNewTaskWorkspacePath } from './chat-start-workspace.mjs';
@@ -196,6 +194,7 @@ import {
 import { resolveProviderCredential, refreshExpiredOAuthProviders } from './provider-credential-resolver.mjs';
 import {
   bindDesktopAppLifecycle,
+  closeMainWindowForQuit,
   createDesktopCompositionRoot,
 } from './desktop-composition-root.mjs';
 import {
@@ -219,7 +218,6 @@ import { createGoalIpcRegistrations } from './ipc/register-goal-ipc.mjs';
 import { createAutomationIpcRegistrations } from './ipc/register-automation-ipc.mjs';
 import { createTaskOverviewIpcRegistrations } from './ipc/register-task-overview-ipc.mjs';
 import { createTaskOverviewAggregator } from './task-overview-aggregator.mjs';
-import { createAutomationApplicationService } from './automation-application-service.mjs';
 import { createAutomationChatProposalService } from './automation-chat-proposal-service.mjs';
 import { createHostIpcRegistrations } from './ipc/register-host-ipc.mjs';
 import { createMcpIpcRegistrations } from './ipc/register-mcp-ipc.mjs';
@@ -273,6 +271,8 @@ import { createEditorPreferenceService } from './editor-preference-service.mjs';
 import { planMacAppIconRead } from './mac-app-icon.mjs';
 import { createPasswordVaultFillApplicationService } from './password-vault-fill-application-service.mjs';
 import { createWorkspaceApplicationService } from './workspace-application-service.mjs';
+
+if (silentElectronTest) hideElectronTestDock(app);
 import {
   initAutoUpdater,
   stopAutoUpdater,
@@ -451,7 +451,6 @@ const automationStore = createAutomationStore({
     taskOverviewBroadcast.request({ reason: 'automations:changed' });
   },
 });
-let automationRuntimeOwner = null;
 let peerCoreClient = null;
 let installingAppUpdate = false;
 function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
@@ -521,12 +520,13 @@ const classicCoreBridge = createClassicCoreBridge({
   },
   logger: console,
 });
-let automationRunner = null;
-const automationApplicationService = createAutomationApplicationService({
-  store: automationStore,
-  getRunner: () => automationRunner,
-  getScheduler: () => automationRuntimeOwner?.scheduler ?? null,
+const automationRuntimeOwner = createAutomationRuntimeOwner({
+  request: (method, params) => method === 'routine.cutover_legacy'
+    ? classicCoreBridge.attestAutomationCutover(params)
+    : classicCoreBridge.persistentWorkspaceRequest(method, params),
+  legacyStore: automationStore,
 });
+const automationApplicationService = automationRuntimeOwner.applicationService;
 const automationProposalService = createAutomationChatProposalService({
   getContext: (conversationId) => (
     conversationStore.getConversation(conversationId)?.automationCreateContext ?? null
@@ -638,7 +638,7 @@ let remoteAccess = null;
 // 供 taskOverview:list IPC 使用（阶段 1，见 peer-2-0-gap-analysis §11）。
 const taskOverviewAggregator = createTaskOverviewAggregator({
   goalPlanStore,
-  automationStore,
+  automationStore: automationRuntimeOwner.overview,
   listConversations: (params) => conversationStore.listConversations(params),
   markTaskRead: (conversationId) => conversationStore.markRead(conversationId),
   // localToolHost 在 startLocalRuntime 后才赋值；list 时惰性读取，避免启动环依赖。
@@ -657,6 +657,12 @@ const taskOverviewAggregator = createTaskOverviewAggregator({
 let browserWindowController = null;
 const browserPanelRevealCoordinator = createBrowserPanelRevealCoordinator({
   broadcast: broadcastToAllWindows,
+  visibleGuest: (payload, sender) => {
+    const window = getPeerAgentMainWindow();
+    if (!window?.isVisible() || window.isMinimized() || window.webContents !== sender) return null;
+    if (!isBrowserForeground(payload.conversationId)) return null;
+    return browserCoreApplicationService.visibleGuest(payload, sender);
+  },
   revealNative: request => browserWindowController?.reveal(request),
   isBrowserReady: (conversationId) => {
     const entry = getActiveBrowserEntry(conversationId);
@@ -779,9 +785,11 @@ function openConversationFromTaskNotification(payload = {}) {
   };
   const mainWindow = getPeerAgentMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    if (!handleElectronTestWindowReveal(mainWindow)) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
     if (conversationId) {
       mainWindow.webContents.send('quick-chat:open-conversation', eventPayload);
     }
@@ -838,9 +846,11 @@ function openAutomationRunFromNotification(payload = {}) {
 function showOrCreateMainWindow() {
   const existing = getPeerAgentMainWindow();
   if (existing && !existing.isDestroyed()) {
-    if (existing.isMinimized()) existing.restore();
-    existing.show();
-    existing.focus();
+    if (!handleElectronTestWindowReveal(existing)) {
+      if (existing.isMinimized()) existing.restore();
+      existing.show();
+      existing.focus();
+    }
     return existing;
   }
   createWindow();
@@ -850,9 +860,11 @@ function showOrCreateMainWindow() {
 function sendMainWindowChannel(channel, payload) {
   const existing = getPeerAgentMainWindow();
   if (existing && !existing.isDestroyed()) {
-    if (existing.isMinimized()) existing.restore();
-    existing.show();
-    existing.focus();
+    if (!handleElectronTestWindowReveal(existing)) {
+      if (existing.isMinimized()) existing.restore();
+      existing.show();
+      existing.focus();
+    }
     existing.webContents.send(channel, payload);
     return;
   }
@@ -904,7 +916,7 @@ function createAppTrayController() {
     workspaceRoot: workspaceRoot || path.join(__dirname, '../../..'),
     resourcesRoot: process.resourcesPath,
     listRecentConversations: listTrayRecentConversations,
-    listRecentAutomationRuns: async ({ limit = 3 } = {}) => automationStore.listRuns({ limit })
+    listRecentAutomationRuns: async ({ limit = 3 } = {}) => automationRuntimeOwner.overview.listRuns({ limit })
       .filter((run) => run.receipt?.summary || run.failureReason || run.blockedReason)
       .map((run) => ({
         automationId: run.automationId,
@@ -914,8 +926,8 @@ function createAppTrayController() {
         summary: run.receipt?.summary || run.failureReason || run.blockedReason,
       })),
     getAutomationRuntime: async () => ({
-      globallyPaused: automationStore.getRuntimeState().globallyPaused,
-      activeCount: automationStore.listDefinitions({ statuses: ['active'] }).length,
+      ...(await automationRuntimeOwner.runtimeState()),
+      activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
     }),
     handlers: {
       onOpenConversation: (payload) => {
@@ -933,9 +945,9 @@ function createAppTrayController() {
       onOpenAutomations: () => openAutomationRunFromNotification({}),
       onOpenAutomationRun: (target) => openAutomationRunFromNotification(target),
       onToggleAutomations: (paused) => {
-        const scheduler = automationRuntimeOwner?.scheduler;
-        if (scheduler) scheduler.setGloballyPaused(paused);
-        else automationStore.setRuntimeState({ globallyPaused: paused });
+        void automationApplicationService.setRuntimePaused({ paused }).catch((error) => {
+          console.warn('[automation-runtime] pause failed:', error.message);
+        });
       },
       onOpenBot: (payload) => openBotFromSurfacing(payload),
       onQuit: () => {
@@ -1551,10 +1563,10 @@ const providerAccessApplicationService = createProviderAccessApplicationService(
   addProvider: (draft) => llmConfigStore.addProvider(draft),
   updateProvider: (id, patch) => llmConfigStore.updateProvider(id, patch),
   removeProvider: (id) => llmConfigStore.removeProvider(id),
-  getCredential: (id) => llmConfigStore.getCredential(id),
+  getCredential: (id) => llmConfigStore.getCredential(id, { timeoutMs: 0 }),
   setOAuthTokens: (id, tokens, options) => llmConfigStore.setOAuthTokens(id, tokens, options),
   refreshOAuthTokens: (id, tokens, refresh) => llmConfigStore.refreshOAuthTokens(id, tokens, refresh),
-  getApiKeyRequestConfig: (id) => llmConfigStore.getApiKeyRequestConfig(id),
+  getApiKeyRequestConfig: (id) => llmConfigStore.getApiKeyRequestConfig(id, { timeoutMs: 0 }),
   fetchWithRecovery: (url, init, context) => fetchWithConnectionRecovery(url, init, context),
   openExternal: (url) => shell.openExternal(url),
   writeClipboard: (text) => clipboard.writeText(text),
@@ -1666,7 +1678,43 @@ const resourceFeedbackPreparation = createResourceFeedbackPreparation({
   },
 });
 
+function browserOwner(conversationId) {
+  if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 200) return null;
+  const conversation = conversationStore.getConversation(conversationId);
+  if (!conversation || conversation.archivedAt) return null;
+  const bot = projectAgentDirectory.workspaceIdForConversation(conversationId);
+  if (bot) return bot;
+  if (!conversation.workspacePath || !path.isAbsolute(conversation.workspacePath)) return null;
+  try {
+    const workspace = realpathSync(conversation.workspacePath);
+    return '@classic-' + createHash('sha256').update(JSON.stringify([workspace, conversationId])).digest('hex');
+  } catch { return null; }
+}
+function isBrowserForeground(conversationId) {
+  const win = getPeerAgentMainWindow();
+  const owner = browserOwner(conversationId);
+  if (!owner || !win?.isVisible() || win.isMinimized()) return false;
+  if (owner.startsWith('@classic-')) {
+    return !viewingBotWorkspaceId && conversationSessionApplicationService.getActiveConversationId() === conversationId;
+  }
+  return viewingBotWorkspaceId === owner;
+}
+function browserPartition(conversationId) {
+  const bot = browserOwner(conversationId);
+  if (!bot) return null;
+  return 'peer-browser-' + createHash('sha256').update(JSON.stringify([bot, conversationId])).digest('hex');
+}
+function activeBrowserSession() {
+  const wc = getOrdinaryBrowserContents(getActiveWebContentsId());
+  if (!wc || wc.isDestroyed()) throw Error('browser_guest_unregistered');
+  return wc.session;
+}
+
 const browserCoreApplicationService = createBrowserCoreApplicationService({
+  matchesPartition: (wc, registration) => {
+    const partition = browserPartition(registration.conversationId);
+    return partition && wc.session === session.fromPartition(partition);
+  },
   bindSelectionFeedback: ({ contents, getRegistration, sourceSender }) => bindBrowserSelectionFeedback({ contents,
     getBinding: () => { const owned = getRegistration(), registration = owned?.registration;
       const recipient = registration ? feedbackRecipientForConversation(registration.conversationId) : null;
@@ -1676,14 +1724,14 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
     popup: item => popupResourceFeedback(BrowserWindow.fromWebContents(sourceSender), item),
     report: notice => { if (!sourceSender.isDestroyed()) sourceSender.send('resource-feedback:notice', notice); },
   }),
-  getActiveWebContentsId: () => getActiveWebContentsId(),
+  getActiveWebContentsId,
   registerWebContents: (registration) => {
     if (!getOrdinaryBrowserContents(Number(registration?.webContentsId))) return { ok: false, error: "invalid_web_contents_id" };
     return registerBrowserWebContents(registration);
   },
   unregisterWebContents: (registration) => unregisterBrowserWebContents(registration),
   rebuildMenu: () => rebuildAppMenu(),
-  getBrowserSession: () => session.fromPartition(PEER_BROWSER_PARTITION),
+  getBrowserSession: activeBrowserSession,
   getWebContentsById: getOrdinaryBrowserContents,
   resolveWindowFromSender: (sender) => BrowserWindow.fromWebContents(sender),
   showSaveDialog: (window, options) => dialog.showSaveDialog(window, options),
@@ -1692,6 +1740,39 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
   now: () => new Date(),
   writeFile: (targetPath, content) => writeFile(targetPath, content),
   openExternal: (url) => shell.openExternal(url),
+});
+
+const embeddedBrowserHost = createEmbeddedBrowserHost({
+  dataHome,
+  recordGoal: ({goal, source, generation, toolCallId}) => {
+    if (!webUiCapture || browserOwner(source.conversation) !== source.bot) throw Error('BROWSER_SCOPE_DENIED');
+    const image = nativeImage.createFromBuffer(Buffer.from(goal.image, 'base64'));
+    const size = image.getSize();
+    if (image.isEmpty() || size.width !== goal.width || size.height !== goal.height) throw Error('BROWSER_IMAGE_INVALID');
+    return webUiCapture.capture({planId:goal.planId, conversationId:source.conversation, toolCallId,
+      instanceId:generation, png:image.toPNG(), ...size, finalUrl:source.wc.getURL(), renderedText:goal.contentFingerprint}).artifactRef;
+  },
+  invalidateGoal: (conversationId, instanceId, action) => webUiCapture?.invalidateAfterAction({conversationId, instanceId, action}),
+  recipientFor: feedbackRecipientForConversation,
+  activeGuest: getActiveWebContentsId,
+  prepareFeedback: resourceFeedbackPreparation.prepare,
+  revokeObservation: async request => (await peerCoreClient?.request('browser.host.revokeObservation', request))?.revoked === true,
+  checkObservation: async request => (await peerCoreClient?.request('browser.host.checkObservation', request))?.current === true,
+  isForeground: owner => browserOwner(owner.conversation) === owner.bot && isBrowserForeground(owner.conversation),
+  ensureGuest: async (owner, signal) => {
+    if (browserOwner(owner.conversation) !== owner.bot) throw Error('BROWSER_OWNER_MISMATCH');
+    const guest = await browserPanelRevealCoordinator.ensureBrowserReady({ conversationId: owner.conversation, requireVisible: true, signal });
+    return { ...guest, bot: owner.bot };
+  },
+  isOwned: (source, wc) => {
+    const record = browserCoreApplicationService.getOwnedGuest(wc.id);
+    return record?.wc === wc && record.sender === source.sender && wc.hostWebContents === source.sender
+      && record.registration.conversationId === source.conversation && record.registration.browserTabId === source.tab
+      && browserOwner(source.conversation) === source.bot;
+  },
+  publish: (source, phase) => {
+    if (!source.sender.isDestroyed()) source.sender.send('browser:control-state', { tab: source.tab, phase });
+  },
 });
 
 const browserSessionImportApplicationService = createBrowserSessionImportApplicationService({
@@ -1707,7 +1788,7 @@ const browserSessionImportApplicationService = createBrowserSessionImportApplica
   listBrowserSources: () => listChromeBrowserSources(),
   scanProfileSites: (profileId) => scanProfileSites(profileId),
   loadCookiesForSites: (input) => loadCookiesForSites(input),
-  getBrowserSession: () => session.fromPartition(PEER_BROWSER_PARTITION),
+  getBrowserSession: activeBrowserSession,
   applyCookiesToSession: (browserSession, cookies) =>
     applyCookiesToSession(browserSession, cookies),
   redactLoadedCookies: (loaded) => redactLoadedCookies(loaded),
@@ -1925,6 +2006,15 @@ const resourceEditSubmissionHost = createResourceEditSubmissionHost({ edits: res
   authority: resourceEditAuthority, approvalStore: createApprovalStore({ rootDir: path.join(dataHome, 'project-runtime') }), sessionStore, userDataPath: dataHome });
 
 browserWindowController = createBrowserWindowController({
+  restoreSource(sender, id, conversationId, tab) {
+    const record = browserCoreApplicationService.getOwnedGuest(id);
+    if (!record || record.sender !== sender || record.wc.isDestroyed() || record.wc.isCrashed()
+      || record.registration.conversationId !== conversationId || record.registration.browserTabId !== tab
+      || !record.registration.claimForeground || !isBrowserForeground(conversationId) || getActiveWebContentsId() != null) return;
+    browserCoreApplicationService.registerWebContents({
+      ...record.registration, metadataOnly: false, active: true, claimForeground: true,
+    }, sender);
+  },
   getFeedbackRecipient: feedbackRecipientForConversation,
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request), popupFeedback: popupResourceFeedback, isZh: () => sessionStore.getSession().locale?.startsWith('zh'),
   BrowserWindow, WebContentsView, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
@@ -2203,7 +2293,11 @@ function registerDesktopIpcHost() {
       host: hostRestartApplicationService,
     }),
     ...createBrowserIpcRegistrations({
-      browser: browserCoreApplicationService,
+      browser: {
+        ...browserCoreApplicationService,
+        preparePartition: (sender, { conversationId }) => ({ partition: trustedWindowRegistry.getRole(sender) === 'main' ? browserPartition(conversationId) : null }),
+        control: (sender, payload) => embeddedBrowserHost.control(sender, payload),
+      },
       sessionImport: browserSessionImportApplicationService,
       fdaDrag: browserFdaDragApplicationService,
       panelReveal: browserPanelRevealCoordinator,
@@ -2476,6 +2570,14 @@ function registerDesktopIpcHost() {
           if (!skillStore) throw new Error('skill_store_not_available');
           return skillStore.installSkillFromZip(Buffer.from(zipBase64, 'base64'));
         },
+        saveFromPrompt: async (request) => {
+          if (disableLocalSkill || !classicCoreBridge.isAvailable()) {
+            throw new Error('skill_store_not_available');
+          }
+          const result = await classicCoreBridge.saveSkillFromPrompt(request);
+          if (result.ok) skillStore?.refresh();
+          return result;
+        },
         enable: async (skillId, workspacePath) => {
           if (!skillStore) throw new Error('skill_store_not_available');
           if (!disableLocalSkill && classicCoreBridge.isAvailable()) {
@@ -2664,6 +2766,7 @@ function registerDesktopIpcHost() {
     ...createResourceFeedbackIpcRegistrations({ preparation: resourceFeedbackPreparation }),
     ...createBrowserWindowIpcRegistrations({ browserWindows: browserWindowController }),
     ...registerDesktopProjectAgent({
+      validateDesignFeedback: embeddedBrowserHost.acceptsDesign,
       enabled: () => true,
       classicCoreBridge,
       dataHome, conversationStore, goalPlanStore, goalRunner,
@@ -2674,6 +2777,7 @@ function registerDesktopIpcHost() {
       readUiDelivery: (plan) => desktopPreviewProvider?.authority.read(plan.planId, plan),
       onReady: (api) => { projectAgentDirectory = api; },
       onViewing: (workspaceId) => {
+        if (workspaceId !== viewingBotWorkspaceId) embeddedBrowserHost.invalidatePicks();
         viewingBotWorkspaceId = typeof workspaceId === 'string' && workspaceId ? workspaceId : null;
         // Opening Settings ends read tracking but preserves the Bot that led to the skill picker.
         if (viewingBotWorkspaceId) lastViewedBotWorkspaceId = viewingBotWorkspaceId;
@@ -2701,6 +2805,7 @@ function createWindow() {
     minHeight: 720,
     title: 'Peer Agent',
     show: false,
+    ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
     backgroundColor: isMac ? '#00000000' : '#1e1e2e',
     ...(isMac
       ? {
@@ -2717,9 +2822,11 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      ...(silentElectronTest ? { backgroundThrottling: false } : {}),
       webviewTag: true,
     },
   });
+  installPageCanvasHost(mainWindow.webContents, session);
   mainWindow.__peerAgentMainWindow = true;
   trustedWindowRegistry.registerWindow({
     window: mainWindow,
@@ -2745,7 +2852,7 @@ function createWindow() {
   const revealMainWindow = () => {
     if (shown || mainWindow.isDestroyed()) return;
     shown = true;
-    if (!mainWindow.isVisible()) mainWindow.show();
+    if (!mainWindow.isVisible() && !handleElectronTestWindowReveal(mainWindow)) mainWindow.show();
   };
   // 首屏内容可画时再 show，避免冷启动透明窗体闪黑。
   mainWindow.once('ready-to-show', revealMainWindow);
@@ -2782,7 +2889,7 @@ function rebuildAppMenu() {
  * 站点会话导入（仅 Cookie，不导入密码）。
  * - list-sources: 发现本机 Chromium 系浏览器 Profile 摘要
  * - list-sites: 扫描选定 Profile 的站点聚合（无 value）
- * - import-site-session: 解密选定站点 Cookie 并写入 persist:peer-browser
+ * - import-site-session: 解密选定站点 Cookie 并写入前台会话分区
  */
 
 
@@ -3846,9 +3953,6 @@ function startLocalRuntime() {
     // 让 AI 工具路径（goal_create_plan / goal_update_task）与 IPC 路径共享同一个
     // goalPlanStore 实例，避免出现"两个实例指向同磁盘、需重挂载才同步"的 bug。
     goalProvider: createLocalGoalProvider({ goalPlanStore }),
-    ensureBrowserReady: browserPanelRevealCoordinator.ensureBrowserReady,
-    resolveBrowserContents: getOrdinaryBrowserContents,
-    webUiCapture,
     extraProviders: [
       ...(skillStore ? [createLocalSkillProvider({ skillStore })] : []),
       ...(desktopPreviewProvider ? [desktopPreviewProvider] : []),
@@ -3949,6 +4053,7 @@ function startDesktopAffordances() {
       getPlan: (planId) => goalPlanStore.getPlan(planId),
       listPlans: () => goalPlanStore.listPlanDetails(),
       getSettings: () => settingsStore.getAll(),
+      getLocale: () => sessionStore.getSession().locale,
       isAppForeground: () => isMainAppForegroundForNotifications(),
       getActiveConversationId: () =>
         conversationSessionApplicationService.getActiveConversationId(),
@@ -4052,43 +4157,10 @@ function startBackgroundWork() {
   }
 }
 
-function startAutomationRuntime() {
-  const worktreeAdapter = createAutomationWorktreeAdapter();
-  const outcomeController = createAutomationOutcomeController({
-    store: automationStore,
-    createNotification: (options) => new Notification(options),
-    openRun: openAutomationRunFromNotification,
-    logger: console,
-  });
-  automationRunner = createAutomationRunner({
-    store: automationStore,
-    conversationStore,
-    classicCoreBridge,
-    worktreeAdapter,
-    onBackgroundEvent: ({ channel, payload }) => broadcastToAllWindows(channel, payload),
-    onRunUpdated: (run) => outcomeController.handleRunUpdated(run),
-    logger: console,
-  });
-  automationRuntimeOwner = createAutomationRuntimeOwner({
-    store: automationStore,
-    powerMonitor,
-    onRunReady: (run) => {
-      void automationRunner.run(run).catch((error) => {
-        console.error('[automation-runtime] runner failed:', error);
-      });
-    },
-    scheduleTimer: (callback, delay) => setTimeout(callback, delay),
-    cancelTimer: (timer) => clearTimeout(timer),
-    logger: console,
-  });
-  automationRuntimeOwner.start();
-  return {
-    dispose: () => {
-      automationRuntimeOwner?.dispose();
-      automationRuntimeOwner = null;
-      automationRunner = null;
-    },
-  };
+async function startAutomationRuntime() {
+  await automationRuntimeOwner.start({ ownsPackagedInstance: isPackaged && hasSingleInstanceLock });
+  await automationRuntimeOwner.refresh();
+  return { dispose: () => automationRuntimeOwner.dispose() };
 }
 
 async function startPeerCoreBridge() {
@@ -4107,8 +4179,18 @@ async function startPeerCoreBridge() {
     expectedServerVersion: isPackaged ? app.getVersion() : null,
     clientInfo: { name: 'peer-desktop', version: app.getVersion() },
     externalCapabilities,
-    onNotification: classicCoreBridge.handleNotification,
+    onNotification: (method, params) => {
+      classicCoreBridge.handleNotification(method, params);
+      if (method === 'routine.changed') {
+        void automationRuntimeOwner.refresh().then(() => {
+          broadcastToAllWindows('automations:changed', { type: 'definition_changed', automationId: params.routineId });
+          taskOverviewBroadcast.request({ reason: 'automations:changed' });
+          trayController?.scheduleRefresh?.();
+        }).catch((error) => console.warn('[automation-runtime] projection refresh failed:', error.message));
+      }
+    },
     hostHandlers: classicCoreBridge.createHostHandlers(),
+    embeddedBrowserHost,
     onUnexpectedExit: classicCoreBridge.handleUnexpectedExit,
     logger: console,
   });
@@ -4203,6 +4285,7 @@ desktopLifecycleBinding = hasSingleInstanceLock ? bindDesktopAppLifecycle({
   app,
   root: desktopCompositionRoot,
   platform: process.platform,
+  prepareQuit: () => closeMainWindowForQuit(getPeerAgentMainWindow()),
   logger: console,
   onActivate: () => {
     // 以主窗口角色为准，避免辅助窗口影响主窗口唤起或重建。

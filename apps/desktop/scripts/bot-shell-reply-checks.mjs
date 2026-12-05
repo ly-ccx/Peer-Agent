@@ -30,12 +30,12 @@ async function selectReplyBody(page, reply) {
     const range = document.createRange(); range.selectNodeContents(node);
     const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
     node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-    return selection.toString().replace(/\s+/g, ' ').trim();
+    return selection.toString().trim();
   });
 }
 
 /** Production reply rendering and callbacks; no model, tool or Evidence claims. */
-export async function checkBotShellReply({ page, until, report, captureDirectory }) {
+export async function checkBotShellReply({ app, page, until, report, captureDirectory, workspaceId }) {
   const checks = report.replyInteraction = [];
   const reply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, reply);
@@ -76,7 +76,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   // Source metadata sits above one excerpt line inside the bubble; the new body remains separate.
   // Secondary actions stay quiet; restore theme and disclosure after samples.
   const originalTheme = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette }));
-  const context = reply.locator('.bot-reply-context');
+  const context = reply.locator('.bot-message-actions');
   assert.equal(await context.getAttribute('open'), null);
   assert.equal(await reply.locator('.bot-reply-delivery').isVisible(), false);
   await openReplyDetails(page, reply);
@@ -89,7 +89,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
         const item = node.querySelector(selector) ?? document.querySelector(`.bot-reply-details ${selector}`), style = getComputedStyle(item);
         return { background: style.backgroundColor, color: style.color, border: style.borderTopWidth, borderStyle: style.borderTopStyle, edge: style.borderInlineStartWidth, shadow: style.boxShadow, height: item.getBoundingClientRect().height, width: item.getBoundingClientRect().width, font: style.fontSize, whiteSpace: style.whiteSpace, textOverflow: style.textOverflow };
       };
-      return { quote: read('.bot-reply-source'), source: read('.bot-reply-bar-label'), excerpt: read('.bot-reply-bar-excerpt'), action: read('.bot-reply-context > button'), delivery: read('.bot-reply-delivery') };
+      return { quote: read('.bot-reply-source'), source: read('.bot-reply-bar-label'), excerpt: read('.bot-reply-bar-excerpt'), action: read('.bot-message-action-copy'), delivery: read('.bot-reply-delivery') };
     });
     report.replyStyles.push({ theme, ...sample });
     assert.equal(sample.quote.border, '0px');
@@ -147,7 +147,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
       'task references follow the original-message quote in keyboard order');
     await page.keyboard.press('Tab');
   }
-  assert.equal(await reply.locator('.bot-reply-context > button').first().evaluate(node => node === document.activeElement), true);
+  assert.equal(await reply.locator('.bot-message-action-copy').first().evaluate(node => node === document.activeElement), true);
   // Source navigation can virtualize this reply out and remount its closed
   // disclosure. Reopen through the UI before testing the nested action.
   assert.equal(await context.locator('details, summary').count(), 0);
@@ -155,7 +155,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   report.replyFocus = await process.evaluate(node => ({ active: node === document.activeElement, visible: node.matches(':focus-visible'), outline: getComputedStyle(node).outlineStyle, width: getComputedStyle(node).outlineWidth, actualActive: document.activeElement?.outerHTML, documentFocused: document.hasFocus() }));
   assert.equal(report.replyFocus.active, true);
   assert.equal(report.replyFocus.outline, 'solid');
-  assert.equal(report.replyFocus.width, '1px');
+  assert.equal(report.replyFocus.width, '2px');
   await page.getByRole('button', { name: '机器人设置', exact: true }).hover();
   await process.evaluate(async node => { await Promise.all(node.getAnimations().map(animation => animation.finished.catch(() => {}))); });
   const normal = await process.evaluate(node => getComputedStyle(node).color);
@@ -173,9 +173,22 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   checks.push('process action has hover and visible keyboard focus; Enter opens the existing process drawer');
 
   await openReplyDetails(page, reply);
+  const memoryPolicy = await page.evaluate(id => window.peerAgent.projectMemoryPolicy({ workspaceId: id }), workspaceId);
+  report.replyMemoryPolicy = memoryPolicy;
+  assert.equal(memoryPolicy.policy?.useMemory, true, 'the seeded memory must remain available to this reply');
   await page.locator('.bot-reply-details .bot-memory-chip button').click();
-  await page.locator('.bot-reply-details .bot-memory-chip li').waitFor();
-  assert.ok((await page.locator('.bot-reply-details .bot-memory-chip li').textContent()).includes('Synthetic memory 123'));
+  const memory = page.locator('.bot-reply-details .bot-memory-chip li');
+  await memory.waitFor();
+  const beforeRefresh = await memory.elementHandle();
+  // Invalidate the policy through the host notification. Access and contents still come from real IPC.
+  await app.evaluate(({ BrowserWindow }, { url, workspaceId }) => {
+    BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url).webContents
+      .send('project-agent:changed', { workspaceIds: [workspaceId], memoryPolicyChanged: true });
+  }, { url: page.url(), workspaceId });
+  await beforeRefresh.waitForElementState('hidden');
+  await beforeRefresh.dispose();
+  await memory.waitFor();
+  assert.ok((await memory.textContent()).includes('Synthetic memory 123'));
   assert.equal(await page.locator('.bot-reply-details .bot-memory-chip button').getAttribute('aria-expanded'), 'true');
   await page.locator('.bot-reply-details .bot-memory-chip button').click();
   assert.equal(await page.locator('.bot-reply-details .bot-memory-chip li').count(), 0);
@@ -186,7 +199,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   const directComposer = page.locator('.bot-composer textarea');
   await directComposer.fill('直接引用时保留草稿');
   await hoverBotReply(page, reply);
-  await reply.getByRole('button', { name: '引用', exact: true }).click();
+  await reply.getByRole('button', { name: '引用回复', exact: true }).click();
   const directQuote = page.locator('.bot-quote-chip');
   await directQuote.waitFor();
   assert.equal(await directComposer.inputValue(), '直接引用时保留草稿');
@@ -236,6 +249,9 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   assert.equal(await page.locator('.bot-convo').evaluate(node => node.scrollWidth <= node.clientWidth), true);
   await assertQuoteInsideColumn(explicitQuote);
   if (captureDirectory) await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'reply-narrow-sent.png') });
+  // Measure the older action bar only after the new quoted reply has reached the timeline.
+  await page.locator('article[data-kind="agent_reply"] .bot-reply-text')
+    .getByText(`RC scripted reply: ${explicitText}`, { exact: true }).waitFor();
   await page.setViewportSize({ width: 1280, height: 780 });
   await explicit.scrollIntoViewIfNeeded();
   await openReplyDetails(page, reply);
@@ -256,9 +272,6 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   await page.locator('#bot-msg-rc-message-9999.is-anchored').waitFor();
   await page.getByRole('button', { name: '回到最新消息', exact: true }).click();
   if (originalViewport) await page.setViewportSize(originalViewport);
-  // Let the quoted turn commit before a subsequent smoke scenario submits input.
-  await page.locator('article[data-kind="agent_reply"] .bot-reply-text')
-    .getByText(`RC scripted reply: ${explicitText}`, { exact: true }).waitFor();
   checks.push('selected quote shows its actual source, fits a 760px viewport and cancels by keyboard without losing the draft');
   checks.push('explicit quote leaves the composer on send, names the real bot source inside the user bubble and navigates to that source by keyboard');
 }

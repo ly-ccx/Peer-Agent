@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
@@ -108,7 +108,7 @@ try {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1',
     PEER_AGENT_DISABLE_LOCAL_SKILL: '1', PEER_AGENT_PROVIDER_TRACE: '1', PEER_WORKSPACE_ROOT: bot.path };
   delete env.ELECTRON_RUN_AS_NODE;
-  app = await _electron.launch({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
+  app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   handle = owned.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 60000);
@@ -224,7 +224,7 @@ try {
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
   });
   await check('feature settings disclose draft sharing beside the shared model picker and use one switch', async () => {
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('heading', { name: '智能输入建议', exact: true }).waitFor();
     await page.getByRole('heading', { name: '智能输入建议', exact: true }).scrollIntoViewIfNeeded();
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
@@ -245,7 +245,7 @@ try {
     await page.evaluate(() => window.peerAgent.updateSettings({ inputPrediction: { schemaVersion: 1, enabled: true, continuationEnabled: false,
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
     await page.locator('.settings-nav-header').getByRole('button', { name: '设置', exact: true }).click();
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('heading', { name: '智能输入建议', exact: true }).scrollIntoViewIfNeeded();
     await picker.click();
     await page.locator('.model-selection-model').filter({ has: page.getByText('Prediction fixture', { exact: true }) }).click();
@@ -267,7 +267,7 @@ try {
   });
   }
   await check('classic shell uses the same empty draft, Enter, Tab and undo contract', async () => {
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
     await page.getByRole('option', { name: '经典界面', exact: true }).click();
     await page.locator('.bot-shell').waitFor({ state: 'detached' });

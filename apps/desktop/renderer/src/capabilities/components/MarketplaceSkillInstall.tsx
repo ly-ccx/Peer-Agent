@@ -1,3 +1,4 @@
+import { useDesktopI18n } from '../../app/I18nContext';
 import type { SkillInstallTargetRequest, SkillInstallTargetResult } from '@peer-agent/protocol';
 import { useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -21,6 +22,7 @@ export function MarketplaceSkillInstall({ verb, install, formatError, onPendingC
   readonly onPendingChange: (pending: boolean) => void;
   readonly onInstalled: () => void;
 }) {
+  const i18n = useDesktopI18n();
   const reader = useResourceRead('marketplace-install-targets', () => clientApi.listSkillInstallTargets());
   const targets = reader.value ?? EMPTY_TARGETS;
   const [scope, setScope] = useState<InstallScope>('global');
@@ -73,16 +75,16 @@ export function MarketplaceSkillInstall({ verb, install, formatError, onPendingC
   return (
     <div className="skill-marketplace-install-row" aria-busy={pending}>
       <div className="skill-marketplace-install-actions">
-        <span className="skill-marketplace-install-label">安装位置</span>
+        <span className="skill-marketplace-install-label">{i18n.t('skillMarket.location')}</span>
         <div className="skill-marketplace-install-targets">
           <ChoiceStrip
             className="skill-marketplace-install-scope"
             kind="radio"
-            label="安装位置"
+            label={i18n.t('skillMarket.location')}
             value={scope}
             options={[
-              { value: 'global', label: '全局', disabled: pending },
-              { value: 'workspace', label: '机器人', disabled: pending },
+              { value: 'global', label: i18n.t('skillMarket.global'), disabled: pending },
+              { value: 'workspace', label: i18n.t('skillMarket.robot'), disabled: pending },
             ]}
             onChange={(value) => { setScope(value); setError(null); }}
           />
@@ -100,39 +102,39 @@ export function MarketplaceSkillInstall({ verb, install, formatError, onPendingC
           void submit(scope, selected.map(({ workspaceId, path }) => ({ workspaceId, workspacePath: path })));
         }}
       >
-        {pending ? `正在${verb}` : scope === 'workspace' && complete ? '查看已安装'
-          : marketplaceInstallLabel(verb, scope, selected.length)}
+        {pending ? i18n.t('skillMarket.installPending', { verb }) : scope === 'workspace' && complete ? i18n.t('skillMarket.installed')
+          : marketplaceInstallLabel(verb, scope, selected.length, i18n)}
       </button>
       {scope === 'workspace' && (
         <>
-          {reader.loading && !reader.value && <p className="skill-marketplace-install-note" role="status">正在读取机器人…</p>}
+          {reader.loading && !reader.value && <p className="skill-marketplace-install-note" role="status">{i18n.t('skillMarket.loadingRobots')}</p>}
           {reader.error && <div className="skill-marketplace-install-error" role="alert">
-            无法读取安装目标
-            <button type="button" className="ui-button is-compact" onClick={() => void reader.reload()}>重新读取</button>
+            {i18n.t('skillMarket.targetsFailed')}
+            <button type="button" className="ui-button is-compact" onClick={() => void reader.reload()}>{i18n.t('skillMarket.reload')}</button>
           </div>}
           {reader.loaded && !reader.error && !targets.length && (
-            <p className="skill-marketplace-install-note" role="status">没有可用的机器人安装目标。</p>
+            <p className="skill-marketplace-install-note" role="status">{i18n.t('skillMarket.noTargets')}</p>
           )}
           {receipts.length > 0 && (
             <div className="skill-marketplace-install-receipt" role="status">
               {successful.length > 0 && (
                 <p className="skill-marketplace-install-success">
                   <PeerIcon name="check" size={14} />
-                  <span>已安装到 {successful.map((result) => result.name).join('、')}</span>
+                  <span>{i18n.t('skillMarket.installedTo', { names: successful.map((result) => result.name).join(i18n.locale === 'zh-CN' ? '、' : ', ') })}</span>
                 </p>
               )}
               {failed.length > 0 && (
                 <div className="skill-marketplace-install-error">
-                  <p>{successful.length ? '部分安装失败' : '安装失败'}</p>
+                  <p>{successful.length ? i18n.t('skillMarket.partialFailure') : i18n.t('skillMarket.installFailed')}</p>
                   <ul>
                     {failed.map((result) => <li key={result.workspaceId ?? result.path}>
-                      <strong>{result.name}</strong> · {describeWorkspaceInstallError(result.error, result.code) ?? formatError(result.error)}
+                      <strong>{result.name}</strong> · {describeWorkspaceInstallError(result.error, result.code, i18n) ?? formatError(result.error)}
                     </li>)}
                   </ul>
                   {failedRequests.length > 0 && <button type="button" className="ui-button is-compact" disabled={pending}
-                    onClick={() => void submit('workspace', failedRequests)}>重试失败项</button>}
+                    onClick={() => void submit('workspace', failedRequests)}>{i18n.t('skillMarket.retryFailed')}</button>}
                   {successful.length > 0 && <button type="button" className="ui-button is-compact" disabled={pending}
-                    onClick={onInstalled}>查看已安装</button>}
+                    onClick={onInstalled}>{i18n.t('skillMarket.installed')}</button>}
                 </div>
               )}
             </div>

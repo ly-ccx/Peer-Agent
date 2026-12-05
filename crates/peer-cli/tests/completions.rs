@@ -1,9 +1,6 @@
-//! Public shell entry vs actual TS scripts/parser, without HOME, JS or a TTY.
+//! Public shell entry against the golden scripts and parser vectors, without HOME, JS or a TTY.
 use serde_json::Value;
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 fn contract() -> Value {
     serde_json::from_str(include_str!(
         "../../../packages/protocol/contracts/native-cli/shell-completions.json"
@@ -18,7 +15,7 @@ fn binary() -> std::path::PathBuf {
     path
 }
 #[test]
-fn completion_scripts_help_and_usage_match_actual_ts_and_never_create_data() {
+fn completion_scripts_help_and_usage_match_contract_and_never_create_data() {
     let data = contract();
     let root = tempfile::tempdir().unwrap();
     for case in data["cases"].as_array().unwrap() {
@@ -37,7 +34,16 @@ fn completion_scripts_help_and_usage_match_actual_ts_and_never_create_data() {
             .output()
             .unwrap();
         let expected = &case["expected"];
-        if expected["kind"] == "error" {
+        if expected["kind"] == "tui" {
+            assert_eq!(argv, ["--global"]);
+            assert_eq!(
+                peer_cli::command(&["--global".into()]),
+                peer_cli::Command::Interactive(peer_cli::terminal::InteractiveMode::Global)
+            );
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("without a TTY"));
+        } else if expected["kind"] == "error" {
             assert_eq!(
                 out.status.code(),
                 expected["exitCode"].as_i64().map(|v| v as i32),
@@ -60,7 +66,14 @@ fn completion_scripts_help_and_usage_match_actual_ts_and_never_create_data() {
                     .as_str()
                     .unwrap()
                     .to_owned(),
-                "help" => format!("{}\n", data["help"].as_str().unwrap()),
+                "help" => {
+                    let key = if expected["topic"] == "root" {
+                        "rootHelp"
+                    } else {
+                        "help"
+                    };
+                    format!("{}\n", data[key].as_str().unwrap())
+                }
                 "version" => format!("peer {}\n", peer_cli::VERSION.trim()),
                 other => panic!("unexpected fixture kind {other}"),
             };
@@ -72,6 +85,8 @@ fn completion_scripts_help_and_usage_match_actual_ts_and_never_create_data() {
 #[cfg(unix)]
 #[test]
 fn printed_bash_completion_actually_completes_models_and_session_actions() {
+    use std::io::Write;
+
     let out = Command::new(binary())
         .args(["completions", "bash"])
         .env_clear()
@@ -91,6 +106,28 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
     let mut input = child.stdin.take().unwrap();
     input.write_all(&out.stdout).unwrap();
     input.write_all(b"\nCOMP_WORDS=(peer mo); COMP_CWORD=1; _peer; printf '%s\\n' \"${COMPREPLY[@]}\"\nCOMP_WORDS=(peer sessions re); COMP_CWORD=2; _peer; printf '%s\\n' \"${COMPREPLY[@]}\"\n").unwrap();
+    input
+        .write_all(
+            b"COMP_WORDS=(peer --g); COMP_CWORD=1; _peer; printf '%s\\n' \"${COMPREPLY[@]}\"\n",
+        )
+        .unwrap();
+    for words in [
+        "skill save-f",
+        "skills save-f",
+        "group new-con",
+        "routine run-n",
+        "page revi",
+        "vault rules rev",
+        "matter ans",
+        "bots matter com",
+        "result --js",
+        "core --daemon --sock",
+        "sessions delete --y",
+        "skills save-from-prompt --dest",
+    ] {
+        let index = words.split_whitespace().count();
+        writeln!(input, "COMP_WORDS=(peer {words}); COMP_CWORD={index}; _peer; printf '%s\\n' \"${{COMPREPLY[@]}}\"").unwrap();
+    }
     drop(input);
     let result = child.wait_with_output().unwrap();
     assert!(
@@ -100,7 +137,7 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        "models\nresume\n"
+        "models\nresume\n--global\nsave-from-prompt\nsave-from-prompt\nnew-conversation\nrun-now\nrevisions\nrevoke\nanswer\ncomment\n--json\n--socket\n--yes\n--destination\n"
     );
     assert!(result.stderr.is_empty());
 }

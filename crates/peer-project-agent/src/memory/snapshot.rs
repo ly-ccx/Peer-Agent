@@ -41,6 +41,9 @@ fn snapshots_file(data_home: &Path, workspace_id: &str) -> Result<PathBuf, Proje
     if !is_valid_workspace_id(workspace_id) {
         return Err(ProjectError::code("invalid_workspace"));
     }
+    if super::is_global_bot(data_home, workspace_id) {
+        return Ok(data_home.join("memory").join("snapshots.jsonl"));
+    }
     Ok(data_home
         .join("projects")
         .join(workspace_id)
@@ -90,7 +93,7 @@ pub(crate) fn create_snapshot_if_allowed(
         return Ok(None);
     }
     let _writer = super::migration::legacy_write_guard(data_home)?;
-    let file = snapshots_file(data_home, workspace_id)?;
+
     let store = MemoryStore::new(data_home);
     let at = now_iso();
     let now_ms = parse_iso_ms(&at).unwrap_or(0);
@@ -112,10 +115,19 @@ pub(crate) fn create_snapshot_if_allowed(
         created_at: at,
         policy_epoch: Some(policy.policy_epoch),
     };
+    append_snapshot(data_home, workspace_id, &snapshot)?;
+    Ok(Some(snapshot))
+}
+pub(super) fn append_snapshot(
+    data_home: &Path,
+    workspace_id: &str,
+    snapshot: &MemorySnapshot,
+) -> Result<(), ProjectError> {
+    let file = snapshots_file(data_home, workspace_id)?;
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
     }
-    let mut line = serde_json::to_string(&snapshot)
+    let mut line = serde_json::to_string(snapshot)
         .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
     line.push('\n');
     let mut handle = OpenOptions::new()
@@ -129,11 +141,11 @@ pub(crate) fn create_snapshot_if_allowed(
     handle
         .sync_all()
         .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-    Ok(Some(snapshot))
+    Ok(())
 }
 
 pub fn read_snapshots(data_home: &Path, workspace_id: &str) -> Vec<MemorySnapshot> {
-    let Ok((_gate, policy)) = super::policy::PolicyGate::open(data_home, workspace_id) else {
+    let Ok((_gate, policy)) = super::policy::PolicyGate::open_read(data_home, workspace_id) else {
         return Vec::new();
     };
     if !policy.allows_legacy_read() {

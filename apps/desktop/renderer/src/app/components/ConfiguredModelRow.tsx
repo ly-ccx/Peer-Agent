@@ -6,7 +6,7 @@ import { LlmBrandIcon } from './LlmBrandIcon';
 import { useConfirm } from './ConfirmProvider';
 import { OverflowMenu } from './OverflowMenu';
 import { usageTime } from './accountUsagePresentation';
-import { modelConnectionBadge } from './llmConnectionStatus';
+import { modelConnectionBadge, connectionAdvice } from './llmConnectionStatus';
 import { modelMetadataCompletion, selectedModelContextWindow } from './llmModelConfiguration';
 
 function compactTokens(value: number | undefined): string | null {
@@ -25,6 +25,7 @@ export function ConfiguredModelRow({
   duplicating = false,
   onSetDefault,
   onTest,
+  onRepair,
   onDuplicate,
   onEdit,
   onDelete,
@@ -36,6 +37,7 @@ export function ConfiguredModelRow({
   readonly duplicating?: boolean;
   readonly onSetDefault: () => void;
   readonly onTest: () => void;
+  readonly onRepair?: () => void;
   readonly onDuplicate: () => void;
   readonly onEdit: () => void;
   readonly onDelete: () => void;
@@ -56,7 +58,7 @@ export function ConfiguredModelRow({
     if (ok) onDelete();
   };
   const completion = modelMetadataCompletion(model);
-  const connectionBadge = modelConnectionBadge(model.connectionState, zh);
+  const connectionBadge = modelConnectionBadge(testing ? 'checking' : result?.connectionState ?? (result ? result.success ? 'available' : 'unavailable' : model.connectionState), zh);
   const context = compactTokens(selectedModelContextWindow(model));
   const output = compactTokens(model.maxOutputTokens);
   const summary = [
@@ -105,16 +107,15 @@ export function ConfiguredModelRow({
               {connectionBadge.text}
             </span>
           ) : null}
-          <span className={`llm-metadata-state is-${completion}`}>
-            {completion === 'complete' ? (zh ? '已完善' : 'Complete') : completion === 'partial' ? (zh ? '部分待完善' : 'Partial') : (zh ? '元数据待完善' : 'Needs metadata')}
-          </span>
-          <svg className="llm-configured-model-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-            <path d="m9 6 6 6-6 6" />
-          </svg>
+
+          <PeerIcon name="chevronRight" className="llm-configured-model-chevron" />
         </div>
       </summary>
       <div className="llm-configured-model-details">
         <div className="llm-configured-model-metadata">
+                    <span className={`llm-metadata-state is-${completion}`}>
+            {completion === 'complete' ? (zh ? '已完善' : 'Complete') : completion === 'partial' ? (zh ? '部分待完善' : 'Partial') : (zh ? '元数据待完善' : 'Needs metadata')}
+          </span>
           <small>{summary || (zh ? '上下文、最大输出和价格尚未配置' : 'Context, output limit and pricing are not configured')}</small>
           <div className="llm-configured-model-capabilities">
             {capabilities.map((capability) => {
@@ -141,8 +142,9 @@ export function ConfiguredModelRow({
                 <PeerIcon name={result.success ? "check" : "close"} size={14} className="inline-icon" />
                 {result.success
                   ? `${result.model || model.model}${result.latencyMs != null ? ` (${result.latencyMs}ms)` : ''}`
-                  : `${result.connectionStateReason || result.error || 'connection_failed'}`}
+                  : connectionAdvice(result.errorCategory, zh)}
               </small>
+              {!result.success && onRepair && <button type="button" onClick={onRepair}>{zh ? '检查对应设置' : 'Review setting'}</button>}
               {result.stages && result.stages.length > 0 ? (
                 <ul className="llm-test-stages">
                   {result.stages.map((stage) => (
@@ -152,8 +154,8 @@ export function ConfiguredModelRow({
                   ))}
                 </ul>
               ) : null}
-              {result.errorCategory ? (
-                <small className="llm-test-error-category">{result.errorCategory}</small>
+              {!result.success && (result.error || result.errorCategory) ? (
+                <details><summary><PeerIcon name="chevronRight" size={14} />{zh ? '诊断详情' : 'Diagnostics'}</summary><small>{result.error || result.errorCategory}</small></details>
               ) : null}
             </div>
           ) : null}

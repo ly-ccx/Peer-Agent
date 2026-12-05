@@ -49,8 +49,11 @@ test('the seam rule only fires for the root layout, not inside drawers', () => {
 });
 
 test('every palette defines the shared canvas token so both columns stay matched', () => {
-  // 浅色 / 深色 / catppuccin 浅色深色各一处；自定义主题经 --za-app-bg 回落。
+  // 浅色 / 深色 / catppuccin 浅色深色各一处；历史自定义主题由设置读取器归一化。
   const definitions = tokensCss.match(/--chrome-canvas:\s*[^;]+;/g) ?? [];
   assert.ok(definitions.length >= 4, 'expected >=4 --chrome-canvas definitions, got ' + definitions.length);
-  assert.match(tokensCss, /--za-app-bg:\s*var\(--za-custom-bg/);
+  assert.doesNotMatch(tokensCss, /\[data-palette="custom"\]/);
+  for (const palette of [':root', '[data-theme="dark"]', '[data-palette="catppuccin"][data-theme="light"]', '[data-palette="catppuccin"][data-theme="dark"]']) {
+    assert.match(ruleBody(tokensCss, palette), /--chrome-canvas:/);
+  }
 });

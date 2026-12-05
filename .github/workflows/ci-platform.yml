@@ -3,6 +3,9 @@ name: Platform CI
 on:
   workflow_call:
     inputs:
+      nightly_properties:
+        type: boolean
+        default: false
       os:
         type: string
         required: true
@@ -41,7 +44,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.17
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@v2
         with:
           # Reuse the previous desktop binary job's warm cache.
@@ -69,12 +74,12 @@ jobs:
         run: pnpm --filter @peer-agent/desktop ipc:check
       - name: Build release Peer Core and credential fixtures
         run: |
-          cargo build --locked --release -p peer-cli --bin peer-native -p peer-credential-helper --bin peer-credential-helper
+          cargo build --locked --release -p peer-cli -p peer-credential-helper --bins --examples
           cargo build --locked -p peer-credential-helper --example vault-fixture --features test-fixtures
       - name: Archive the workspace build and native binaries
         run: |
-          tar -cf "$RUNNER_TEMP/ts-build.tar" apps/*/dist packages/*/dist
-          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper} target/debug/examples/vault-fixture
+          tar -cf "$RUNNER_TEMP/ts-build.tar" apps/desktop/dist packages/*/dist
+          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle} target/debug/examples/vault-fixture
       - uses: actions/upload-artifact@v7
         with:
           name: ci-ts-build-${{ inputs.os }}
@@ -90,10 +95,77 @@ jobs:
           overwrite: true
           retention-days: 30
 
-  native-verify:
-    if: inputs.rust || inputs.l2
+  nightly-rust-properties:
+    if: inputs.nightly_properties
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [logic, storage]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-ubuntu-latest-native-verify
+      - name: Install Linux build dependencies
+        run: bash scripts/ci-install-linux-deps.sh
+      - name: Run daily Rust properties
+        shell: bash
+        env:
+          PROPERTY_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/run-properties.py "$PROPERTY_TIER" 2>&1 | tee "$RUNNER_TEMP/property.log"
+      - name: Check group handoffs, RPC framing and grant deadlines through their hosts
+        if: matrix.tier == 'logic'
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '4'
+          PEER_AGENT_HOME: ${{ runner.temp }}/property-cross-layer
+        run: |
+          set -euo pipefail
+          cargo test --locked -p peer-core-rpc --test project_bot_live -- --test-threads=1 \
+            phase1b_daemon_group_capacity_default_coordinator_and_hop_ceiling \
+            phase1b_daemon_group_loop_guard_and_queued_cancel \
+            phase1b_daemon_group_committed_page_progress_allows_next_handoff | tee "$RUNNER_TEMP/groups.log"
+          grep -F '3 passed; 0 failed' "$RUNNER_TEMP/groups.log"
+          cargo test --locked -p peer-core-rpc --lib -- --test-threads=1 \
+            oversized_frame_and_invalid_json_handled_safely \
+            serve_connection_exits_when_writer_fails_while_reader_open \
+            multi_megabyte_request_accepted_and_limit_error_preserves_caller_id | tee "$RUNNER_TEMP/rpc.log"
+          grep -F '3 passed; 0 failed' "$RUNNER_TEMP/rpc.log"
+          cargo test --locked -p peer-runtime --features test-fixtures --test host_stop -- --test-threads=1 \
+            pending_permission_has_a_five_minute_deadline_and_late_approval_cannot_grant \
+            pending_wall_expiry_does_not_expire_an_already_issued_once_grant | tee "$RUNNER_TEMP/grants.log"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/grants.log"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: proptest-regressions-${{ matrix.tier }}
+          path: |
+            crates/**/*.proptest-regressions
+            crates/**/proptest-regressions/**
+            ${{ runner.temp }}/property.log
+            ${{ runner.temp }}/groups.log
+            ${{ runner.temp }}/rpc.log
+            ${{ runner.temp }}/grants.log
+          if-no-files-found: warn
+
+  native-contracts-and-pty:
+    needs: desktop-prep
+    # Rust-only L1 has no desktop artifacts and builds Release in verify.mjs.
+    if: always() && (inputs.rust || inputs.l2) && needs.desktop-prep.result != 'failure' && needs.desktop-prep.result != 'cancelled'
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 55
+    timeout-minutes: 40
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -106,10 +178,20 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.17
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+        with:
+          shared-key: ci-${{ inputs.os }}-native-contracts-and-pty
+          cache-on-failure: false
+      - uses: Swatinem/rust-cache@v2
+        if: steps.rust-cache.outputs.cache-hit != 'true'
         with:
           shared-key: ci-${{ inputs.os }}-native-verify
+          save-if: false
           cache-on-failure: false
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -117,8 +199,31 @@ jobs:
         run: bash scripts/ci-install-linux-deps.sh
       - name: Build JavaScript reference packages
         run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
-      - name: Native CLI scoped validation
-        run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
+      - name: Run Rust L0 properties
+        run: python3 .github/workflows/run-properties.py fixed
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: proptest-regressions-${{ inputs.os }}
+          path: |
+            crates/**/*.proptest-regressions
+            crates/**/proptest-regressions/**
+            ${{ runner.temp }}/property-*.log
+          if-no-files-found: ignore
+      - uses: actions/download-artifact@v8
+        if: inputs.ts || inputs.desktop || inputs.l2
+        with:
+          name: ci-desktop-binaries-${{ inputs.os }}
+          path: ${{ runner.temp }}
+      - name: Restore this run's native binaries
+        if: inputs.ts || inputs.desktop || inputs.l2
+        run: tar -xf "$RUNNER_TEMP/desktop-binaries.tar"
+      - name: Native CLI contracts and PTY checks
+        env:
+          CARGO_BUILD_JOBS: '4'
+          RUST_TEST_THREADS: '1'
+          PEER_NATIVE_REUSE_RELEASE_BINARIES: ${{ (inputs.ts || inputs.desktop || inputs.l2) && '1' || '0' }}
+        run: node scripts/native-cli/verify.mjs --phase contracts-and-pty "$RUNNER_TEMP/native-cli"
       - name: Run ADR 140 G08 against the RC.46 release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -128,6 +233,70 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: native-cli-${{ inputs.os }}
+          path: ${{ runner.temp }}/native-cli
+          if-no-files-found: ignore
+          overwrite: true
+
+  native-rust-tests:
+    name: native-${{ matrix.phase }}
+    if: inputs.rust || inputs.l2
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [rust-unit, rust-integration-cli, rust-integration-rpc]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        if: matrix.phase == 'rust-unit'
+        with:
+          node-version: 25
+          package-manager-cache: false
+      - uses: ./.github/actions/ci-node
+        if: matrix.phase != 'rust-unit'
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.phase == 'rust-integration-cli'
+        with:
+          bun-version: 1.2.17
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+        with:
+          shared-key: ci-${{ inputs.os }}-${{ matrix.phase }}
+          cache-on-failure: false
+      - uses: Swatinem/rust-cache@v2
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          shared-key: ci-${{ inputs.os }}-native-verify
+          save-if: false
+          cache-on-failure: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 12
+        run: bash scripts/ci-install-linux-deps.sh
+      - name: Build JavaScript reference packages
+        if: matrix.phase != 'rust-unit'
+        run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+      - name: Run the Rust shard
+        env:
+          CARGO_BUILD_JOBS: '4'
+          RUST_TEST_THREADS: '1'
+          NATIVE_PHASE: ${{ matrix.phase }}
+        run: node scripts/native-cli/verify.mjs --phase "$NATIVE_PHASE" "$RUNNER_TEMP/native-cli"
+      - name: Preserve the Rust shard's verification logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-cli-${{ inputs.os }}-${{ matrix.phase }}
           path: ${{ runner.temp }}/native-cli
           if-no-files-found: ignore
           overwrite: true
@@ -149,6 +318,23 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.17
+      - name: Run fixed-seed Desktop properties
+        env:
+          FC_SEED: '5147'
+          FC_RUNS: '64'
+        run: pnpm --filter @peer-agent/desktop test:property
+      - name: Run daily Desktop properties
+        if: inputs.nightly_properties
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/run-properties.py desktop 2>&1 | tee "$RUNNER_TEMP/desktop-property.log"
+      - uses: actions/upload-artifact@v7
+        if: failure() && inputs.nightly_properties
+        with:
+          name: desktop-fast-check-replay
+          path: ${{ runner.temp }}/desktop-property.log
+          if-no-files-found: ignore
       - name: Test
         timeout-minutes: 15
         shell: bash
@@ -179,11 +365,7 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] && [ -f "$file" ] || continue
             echo "::group::retry $file"
-            if [[ "$file" == apps/tui/* ]]; then
-              bun test "$file" || retry_failed=1
-            else
-              "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
-            fi
+            "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
             echo "::endgroup::"
           done < "$RUNNER_TEMP/retry-files.txt"
           exit "$retry_failed"

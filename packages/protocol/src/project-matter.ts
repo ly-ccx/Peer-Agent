@@ -4,6 +4,45 @@ export type MatterGroup = 'needsYou' | 'active' | 'delivered' | 'cancelled';
 export type MatterCriterion = { id: string; text: string; status?: 'open' | 'met' | 'waived'; waiverReceiptRef?: string };
 export type MatterBrief = { title: string; goal: string; constraints?: readonly string[]; doneMeans: string | readonly MatterCriterion[] };
 export type MatterSource = { kind: string; ref?: string };
+export type MatterOrigin =
+  | { originKind?: 'bot_chat'; chatId?: string; messageId?: string; validity: 'available' | 'unavailable'; reasonCode?: string }
+  | { originKind: 'group_chat'; originGroupChatId: string; originMessageId: string; workspaceId: string; validity: 'available' }
+  | { originKind: 'group_chat'; validity: 'unavailable'; reasonCode: string };
+export type MatterRunRef = { matterId: string; sessionId: string; followUpEpoch: number };
+export type MatterOwner = { matterId: string; matterNumber?: number; followUpEpoch: number; runAvailable: boolean };
+export type MatterResultVersion = Omit<MatterRunRef, 'matterId'> & { resultRevision: string };
+export type MatterReviewCandidate = MatterResultVersion
+  | { kind: 'direct'; evidenceRefs: readonly string[] }
+  | { kind: 'waivers' };
+export type MatterCriterionReview = {
+  criterionId: string;
+  status: 'met' | 'open' | 'waived';
+  evidenceRefs: readonly string[];
+  summary: string;
+  waiverReceiptRef?: string;
+};
+export type MatterReviewRequest = { candidate: MatterReviewCandidate; criteria: readonly MatterCriterionReview[] };
+export type MatterReview = MatterReviewRequest & {
+  reviewId: string;
+  briefRevision: number;
+  candidateVersion: unknown;
+  reviewedAt: string;
+  reviewedBy: string;
+  remainingCriteria?: number;
+  candidateAvailable?: boolean;
+};
+export type MatterDeliverableKind = 'worktree' | 'branch' | 'commit' | 'diff' | 'pr' | 'file' | 'screenshot' | 'evidence';
+export type MatterDeliverable = {
+  deliverableId: string;
+  kind: MatterDeliverableKind;
+  label: string;
+  sourceRef: Readonly<Record<string, unknown>>;
+  candidateVersion: string | number | null;
+  runRef: MatterRunRef | null;
+  validity: 'available' | 'unavailable' | 'changed' | 'restricted' | 'pending';
+  reasonCode?: string | null;
+};
+export type MatterActions = Readonly<Record<'send' | 'comment' | 'answer' | 'export' | 'cancel' | 'reopen', boolean>>;
 export type MatterSummary = {
   matterId: string;
   number: number;
@@ -20,15 +59,37 @@ export type MatterSummary = {
 export type MatterDecisionDraft = {
   context: string;
   question: string;
-  options: readonly { id: string; label: string; recommended?: boolean }[];
+  options: readonly { id: string; label: string; summary?: string; recommended?: boolean }[];
   approveDoneMeans?: MatterBrief['doneMeans'];
 };
-export type MatterDecision = MatterDecisionDraft & { requestId: string };
+export type MatterDecision = MatterDecisionDraft & {
+  requestId: string;
+  coordinationRevision?: number;
+  allowFreeText?: boolean;
+  answerText?: string;
+  answerOptionId?: string;
+  answerReceiptId?: string;
+  backfeedState?: string;
+};
 export type MatterGit = { repo: string | null; baseBranch: string | null; baseSha: string | null; taskBranch: string | null; isolation: string | null };
 export type MatterArtifact = { kind?: string; ref?: string; path?: string; title?: string; label?: string };
-export type MatterDelivery = { summary: string; deliveredAt: string; git?: MatterGit | null; evidenceRefs?: readonly string[]; artifacts?: readonly MatterArtifact[] };
+export type MatterDelivery = {
+  summary: string;
+  deliveredAt: string;
+  git?: MatterGit | null;
+  evidenceRefs?: readonly string[];
+  artifacts?: readonly MatterArtifact[];
+  review?: MatterReview;
+  deliverables?: readonly MatterDeliverable[];
+};
 export type Matter = MatterBrief & Omit<MatterSummary, 'waitReason'> & {
   origin: MatterSource;
+  originChatId?: string;
+  originMessageId?: string;
+  source?: MatterOrigin | null;
+  review?: MatterReview;
+  actions?: MatterActions;
+  deliverables?: readonly MatterDeliverable[];
   waiting?: { reason: string; source: MatterSource } | null;
   needsYouDecision?: MatterDecision | null;
   delivery?: MatterDelivery | null;
@@ -46,6 +107,9 @@ export type MatterRun = {
   deliveryBinding?: import('./delegation.ts').WorkSessionDeliveryBinding;
   liveIsolationLost?: boolean;
   briefRevision?: number | null;
+  resultRevision?: string;
+  evidenceRefs?: readonly string[];
+  acceptance?: { acceptedAt: string; acceptedBy: string; resultRevision?: string } | null;
 };
 export type MatterActivity = {
   activityId: string;
@@ -56,27 +120,42 @@ export type MatterActivity = {
   payload: Record<string, unknown>;
   createdAt: string;
 };
+export type MatterActivityPage = {
+  items: readonly MatterActivity[];
+  snapshotSeq: number;
+  throughSeq: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+  watermarks: { thread: number; coordination: number };
+};
 export type MatterChanged = { workspaceId: string; matterId: string; revision: number };
 export type MatterListPage = { limit?: number; deliveredLimit?: number } & Partial<Record<`${MatterGroup}Cursor`, string>>;
-export type MatterDetailPage = { afterSeq?: number; activityLimit?: number; runOffset?: number; runLimit?: number };
+export type MatterDetailPage = { activityLimit?: number; runOffset?: number; runLimit?: number }
+  & ({ afterSeq?: number; activityCursor?: never } | { activityCursor: string; afterSeq?: never });
 type Scope = { workspaceId: string; version?: 1 };
 type Write = Scope & { operationId: string };
 type Target = { matterId: string };
 type CAS = { revision: number; briefRevision?: number };
-type Answer = { requestId: string } & ({ optionId: string; text?: never } | { text: string; optionId?: never });
+type Answer = { decisionRevision?: number } & ({ requestId: string; decisionId?: never } | { decisionId: string; requestId?: never }) & ({ optionId: string; text?: never } | { text: string; optionId?: never });
 type Patch = {
   brief?: MatterBrief;
   status?: MatterStatus;
   waiting?: { reason: string; source: MatterSource & { ref: string } };
   decision?: MatterDecisionDraft;
   userReceiptRef?: string;
-  delivery?: { summary: string; sessionId?: string; followUpEpoch?: number };
+  review?: MatterReviewRequest;
+  linkPr?: { reviewId: string; evidenceRef: string };
+  delivery?: { summary: string; reviewId: string }
+    | { summary: string; sessionId?: string; followUpEpoch?: number };
+
 };
 export type MatterList = Record<MatterGroup, readonly MatterSummary[]> & Record<`${MatterGroup}Cursor`, string | null>
   & { activeCount: number; cancelledCount: number };
 export type MatterDetail = { matter: Matter; activities: readonly MatterActivity[]; runs: readonly MatterRun[];
+  activityPage: MatterActivityPage;
+  lastActivitySeq: number;
   nextActivitySeq: number | null; nextRunOffset: number | null };
-type Receipt = Target & CAS & { number: number; status: MatterStatus; seq?: number; activityId?: string };
+type Receipt = Target & CAS & { number: number; status: MatterStatus; seq?: number; activityId?: string; reviewId?: string | null };
 interface MatterRequests {
   list: Scope & { page?: MatterListPage };
   get: Scope & Target & { page?: MatterDetailPage };
@@ -88,8 +167,14 @@ interface MatterRequests {
   cancel: Write & Target & CAS & { reason: string };
   claim_session: Write & { claim: { sessionId: string } & ({ brief: MatterBrief } | (Target & Pick<CAS, 'revision'>)) };
   export_markdown: Scope & Target;
+  resolve_deliverable: Scope & Target & { deliverableId: string };
 }
-type ReadResults = { list: MatterList; get: MatterDetail; export_markdown: Target & { markdown: string } };
+type ReadResults = {
+  list: MatterList;
+  get: MatterDetail;
+  export_markdown: Target & { markdown: string };
+  resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
+};
 type MatterFailure = { ok: false; code: string; revision?: number; briefRevision?: number };
 export type MatterResult<K extends keyof MatterRequests> = MatterFailure
   | ({ ok: true; version: 1 } & (K extends keyof ReadResults ? ReadResults[K] : Receipt));

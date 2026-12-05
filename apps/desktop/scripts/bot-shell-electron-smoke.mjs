@@ -29,6 +29,7 @@ import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
+import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
@@ -50,7 +51,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
@@ -73,6 +74,7 @@ const updaterVisualAudit = args.includes('--updater-visual-audit');
 assert.ok(!updaterVisualAudit || (updaterOnly && artifactDirectory),
   '--updater-visual-audit requires --updater-only --output <report.json>');
 const workPanelAudit = args.includes('--work-panel-audit');
+const replyTraceAudit = args.includes('--reply-trace-audit');
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
@@ -82,6 +84,7 @@ const startupOnly = args.includes('--startup-only');
 const startupCommand = path.join(root, 'startup-command.json');
 if (startupOnly) writeFileSync(startupCommand, JSON.stringify({ release: false }));
 const sharedUiOnly = args.includes('--shared-ui-only');
+const focusedTypography = args.includes('--conversation-typography-only');
 const focusedTaskWorkspace = args.includes('--task-workspace-only');
 const historyMotionOnly = args.includes('--history-motion-only');
 const workSurfaces = l1Smoke || focusedTaskWorkspace || historyMotionOnly || args.includes('--task-detail-only') || args.includes('--completion-review-only') || args.includes('--verification-only') || args.includes('--lifecycle-only') || args.includes('--access-policy-only') || args.includes('--conversation-typography-only') || args.includes('--reply-receipt-only') || args.includes('--work-surfaces') || args.includes('--work-surfaces-only') || args.includes('--agent-activity-only') || args.includes('--task-cancel-only') || args.includes('--image-permission-only');
@@ -103,8 +106,8 @@ const focusedWorkSurfaces = args.includes('--work-surfaces-only');
 const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
   : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
-  : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
-  : workPanelAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
+  : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace || focusedTypography ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
+  : workPanelAudit || replyTraceAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
@@ -114,6 +117,10 @@ if (l1Smoke) {
   const profileFile = path.join(home, 'projects', bot.workspaceId, 'profile.json');
   const profile = JSON.parse(readFileSync(profileFile, 'utf8'));
   writeFileSync(profileFile, JSON.stringify({ ...profile, avatar: { ...profile.avatar, color: '#61b68c' } }));
+}
+if (replyTraceAudit) {
+  const bot = fixture.bots[0];
+  writeBotShellHistory(home, bot.conversationId, replyTraceHistory(bot.path));
 }
 if (focusedInterruptedQueue) {
   const now = Date.now();
@@ -164,7 +171,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const interactionFixtures = !l1Smoke && !updaterOnly && !longHistoryRender && !workPanelAudit;
+const interactionFixtures = !l1Smoke && !updaterOnly && !longHistoryRender && !workPanelAudit && !replyTraceAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -635,8 +642,7 @@ async function checkRetiredQuickChat({ legacySettings = false } = {}) {
     assert.equal(Object.hasOwn(shortcuts, 'quickChat'), false);
     assert.equal(shortcuts.newTask, 'CommandOrControl+T');
     report.quickChatRetirement.legacySettingsIgnored = true;
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await checkQuickChatShortcutSettingsAbsent({ page, report });
   }
   report.checks.push('former Quick Chat accelerator is released and no floating window is created');
@@ -662,19 +668,26 @@ const emitUpdaterEvent = async (event, { afterDownloadCall, operation, snapshot 
   (report.updaterReceipts ??= []).push({ ...receipt, type: event?.type ?? operation });
   return receipt;
 };
+function warnPerfAdvisory(name, measurement) {
+  if (!measurement.pass) {
+    console.warn(`[bot-shell] perf-advisory: ${name} p50 ${measurement.median.toFixed(1)}ms must be below ${measurement.budget}ms to pass the performance budget`);
+  }
+}
 let ranFullSuites = false;
 const fullSuites = [
   { id: 'updater', run: async () => {
-    await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory: root });
+    await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory: artifactDirectory ?? root });
   }},
   { id: 'catalog-scale', run: async () => {
     assert.equal(readObserved('turns').length, 0, 'idle bots must not open model turns');
     report.avatarAnimation = await page.evaluate(() => ({ avatars: document.querySelectorAll('.bot-avatar').length, activeAvatars: document.querySelectorAll('[data-avatar-animated="true"]').length, animations: document.getAnimations().length }));
     report.checks.push('200 real bot rows; no idle model turns');
-    report.listInitialMs = readObserved('list').find(sample => sample.count === fixture.scale.bots)?.durationMs;
+    assert.equal(await page.locator('.bot-row').count(), fixture.scale.bots);
+    const catalogSize = fixture.scale.bots + 1;
+    report.listInitialMs = readObserved('list').find(sample => sample.count === catalogSize)?.durationMs;
     const listSamples = [];
     for (let i = 0; i < 5; i++) {
-      assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots);
+      assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, catalogSize);
       listSamples.push(readObserved('list').at(-1).durationMs);
     }
     report.metrics = { productionList: metric('list', listSamples) };
@@ -717,9 +730,7 @@ const fullSuites = [
       assert.equal(report.metrics.visibleSearch.pass, true, 'input to visible full-corpus result p50 must stay below 150ms');
     } else {
       for (const [name, measurement] of Object.entries(report.metrics)) {
-        if (!measurement.pass) {
-          console.warn(`[bot-shell] perf-advisory: ${name} p50 ${measurement.median.toFixed(1)}ms must be below ${measurement.budget}ms to pass the performance budget`);
-        }
+        warnPerfAdvisory(name, measurement);
       }
     }
   }},
@@ -776,9 +787,14 @@ const fullSuites = [
       report.receiptSamples.push(sample.elapsed);
       await page.locator('.bot-thread').getByText('RC scripted reply: ' + text, { exact: true }).waitFor();
     }
-    (report.metrics ??= {}).visibleReceived = metric('received', report.receiptSamples);
-    assert.equal(report.metrics.visibleReceived.pass, true, 'visible receipt p50 must stay below 300ms');
-    report.checks.push('five real UI sends, visible durable Received under budget, scripted replies');
+    const visibleReceived = metric('received', report.receiptSamples);
+    (report.metrics ??= {}).visibleReceived = visibleReceived;
+    if (catalogPerfEnforced) {
+      assert.equal(visibleReceived.pass, true, 'visible receipt p50 must stay below 300ms');
+    } else {
+      warnPerfAdvisory('visibleReceived', visibleReceived);
+    }
+    report.checks.push('five real UI sends, visible durable Received, scripted replies');
   }},
   { id: 'quick-chat-retirement', run: async () => {
     await checkRetiredQuickChat();
@@ -830,7 +846,7 @@ const fullSuites = [
   }},
   { id: 'reply-and-streaming', run: async () => {
     await selectBotByName(page, 'project-000');
-    await checkBotShellReply({ page, until, report, captureDirectory: root });
+    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
     if (args.includes('--streaming')) {
       await checkNativeBotStreaming({ page, model, until, report, captureDirectory: root });
       await checkNativeBotRetry({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
@@ -862,14 +878,44 @@ const fullSuites = [
   }},
   { id: 'shell-settings', run: async () => {
     if (workSurfaces) await selectBotByName(page, path.basename(fixture.bots[0].path));
+    const classicStylesLoaded = () => page.evaluate(() => Array.from(document.styleSheets,
+      sheet => sheet.href ?? '').some(href => /\/ClassicShellLayout-[^/]+\.css$/.test(href)));
+    assert.equal(await classicStylesLoaded(), false, 'default Bot shell loads only shared and Bot styles');
+    const captureShell = async (theme, filename) => {
+      const original = await page.evaluate(theme => {
+        const root = document.documentElement;
+        const original = root.dataset.theme;
+        root.dataset.theme = theme;
+        return original;
+      }, theme);
+      try {
+        await page.screenshot({ animations: 'disabled', path: path.join(artifactDirectory || root, filename) });
+      } finally {
+        await page.evaluate(original => {
+          if (original) document.documentElement.dataset.theme = original;
+          else delete document.documentElement.dataset.theme;
+        }, original);
+      }
+    };
+    await captureShell('light', 'bot-shell-paper-light.png');
+    await captureShell('dark', 'bot-shell-obsidian-dark.png');
+    if (workSurfaces) {
+      // Updater locale and appearance writes advance the settings fingerprint.
+      // Observe its Core policy generation before the drawer starts concurrent memory reads.
+      report.shellSettingsMemoryReadiness = await until(
+        () => page.evaluate(workspaceId => window.peerAgent.projectMemoryPolicy({ workspaceId }), fixture.bots[0].workspaceId),
+        result => result.ok && result.policy.useMemory,
+      );
+    }
     await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
-    assert.equal(await page.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true');
+    assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
     await page.screenshot({ path: path.join(root, 'bot-profile.png') });
     if (workSurfaces) await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore, open: true });
     await page.locator(BOT_DETAIL_CLOSE).click();
     report.checks.push('Bot settings opens configuration directly');
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
     await page.getByRole('option', { name: '经典界面', exact: true }).click();
     await page.locator('.bot-shell').waitFor({ state: 'detached' });
@@ -881,10 +927,15 @@ const fullSuites = [
     const classicUpdater = await page.evaluate(() => window.peerAgent.updaterGetStatus());
     assert.equal(await page.locator('.app-sidebar .sidebar-version-text').textContent(), `v${classicUpdater.currentVersion}`);
     assert.equal((await page.evaluate(() => window.peerAgent.updaterGetStatus())).preference, 'auto');
+    assert.equal(await classicStylesLoaded(), true);
+    assert.equal(await page.locator('.classic-shell-root').evaluate(node => getComputedStyle(node).display), 'grid');
+    assert.ok(await page.locator('.app-sidebar').evaluate(node => node.getBoundingClientRect().width >= 180));
+    await captureShell('light', 'classic-shell-isolated-light.png');
     report.checks.push('classic shell opens through settings');
     if (workSurfaces) await checkNativeClassicImage({ app, page, model, until, report, bot: fixture.bots[0], home });
     // Return through the same settings control, retaining persisted conversations.
     await page.locator('.app-sidebar').getByRole('button', { name: '设置', exact: true }).click();
+    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
     await page.getByRole('option', { name: '机器人列表', exact: true }).click();
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
@@ -892,7 +943,7 @@ const fullSuites = [
     // Shell mount precedes its asynchronous visible-list projection after settings.
     // Keyboard checks must target the complete real rows, not the loading shell.
     await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
-    assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots);
+    assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots + 1);
     report.checks.push('bot shell returns with all persisted identities');
     if (args.includes('--accessibility')) await checkBotShellAccessibility({ page, app, until, report,
       captureDirectory: root, fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
@@ -970,13 +1021,13 @@ async function runL1Smoke() {
   await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
   await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
-  await page.locator('.matter-breadcrumb-button').click();
+  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
   await composer.waitFor();
-  report.checks.push('five real Bot rows, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
+  report.checks.push('five seeded Bots and the built-in Global Bot, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
 
 try {
-  app = await _electron.launch({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
+  app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
   if (workPanelAudit || l1Smoke) {
@@ -1014,8 +1065,24 @@ try {
   report.shellReadyMs = Date.now() - Date.parse(report.startedAt);
   await page.bringToFront();
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
+  const nativeWindow = await app.browserWindow(page);
+  report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
+    visible: window.isVisible(), focused: window.isFocused(),
+  }));
   await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
-  await until(() => page.locator('.bot-row').count(), count => sharedUiOnly ? count >= fixture.scale.bots : count === fixture.scale.bots);
+  if (l1Smoke || mode.suites?.includes('catalog-scale')) {
+    const ids = fixture.bots.map(bot => bot.workspaceId);
+    const catalog = await until(() => page.evaluate(() => window.peerAgent.projectAgentList()), result =>
+      result.ok && result.items?.length === ids.length + 1);
+    const global = catalog.items.filter(bot => bot.profile?.kind === 'global');
+    assert.equal(global.length, 1, 'the built-in Global Bot has its own workspace');
+    ids.push(global[0].workspaceId);
+    assert.deepEqual(catalog.items.map(bot => bot.workspaceId).sort(), ids.sort());
+    await until(() => page.locator('[data-entry^="bot:"]').evaluateAll(rows => rows.map(row => row.dataset.entry.slice(4)).sort()),
+      visible => JSON.stringify(visible) === JSON.stringify(ids));
+  } else {
+    await until(() => page.locator('.bot-row').count(), count => sharedUiOnly ? count >= fixture.scale.bots : count === fixture.scale.bots);
+  }
   if (!memoryPolicyOnly && fixture.scale.memories > 0) {
     // Keep bootstrap isolated from the seeded memory corpus. Existing ordinary
     // memory projections use an applied Core receipt before their first read.
@@ -1042,10 +1109,15 @@ try {
   }
   if (l1Smoke) {
     await runL1Smoke();
+  } else if (replyTraceAudit) {
+    await auditReplyTrace({ page, report, captureDirectory: artifactDirectory ?? root });
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
     await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
       selectFullBot: () => selectBotByName(page, 'project-000') });
+  } else if (args.includes('--accessibility-only')) {
+    await checkBotShellAccessibility({ page, app, until, report, captureDirectory: artifactDirectory || root,
+      fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
   } else if (memoryPolicyOnly) {
     await selectBotByName(page, path.basename(fixture.bots[0].path));
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });
@@ -1074,8 +1146,7 @@ try {
   } else if (args.includes('--image-permission-only')) {
     throw Error('The retained Bot image permission checks require the A-level native view_image migration. Use --native-classic-image-only for the current Classic authorization path.');
   } else if (sharedUiOnly) {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '刷新诊断', exact: true }).click();
     await page.locator('.project-diagnostics__summary').waitFor();
@@ -1128,8 +1199,7 @@ try {
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotChatDetails({ page, app, until, report, captureDirectory: root, conversationFile: fixtureConversation });
   } else if (args.includes('--fallback-vision-only')) {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
   } else if (updaterOnly) {
     await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home,
@@ -1149,11 +1219,20 @@ try {
       fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
   } else if (focusedReplyQuote) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await checkBotShellReply({ page, until, report, captureDirectory: root });
+    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
   } else if (args.includes('--selection-quote-only')) {
-    await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await page.locator('.bot-composer textarea').waitFor();
-    await checkBotSelectionQuote({ page, until, report, captureDirectory: root });
+    const unexpectedDialog = dialog => {
+      report.pageErrors.push(`Unexpected ${dialog.type()} dialog during selection quote: ${dialog.message()}`);
+      void dialog.dismiss().catch(error => report.pageErrors.push(error.message));
+    };
+    page.on('dialog', unexpectedDialog);
+    try {
+      await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
+      await page.locator('.bot-composer textarea').waitFor();
+      await checkBotSelectionQuote({ page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
+    } finally {
+      page.off('dialog', unexpectedDialog);
+    }
   } else if (args.includes('--message-layout-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();

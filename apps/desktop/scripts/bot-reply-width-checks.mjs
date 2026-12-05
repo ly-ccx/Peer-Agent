@@ -54,6 +54,13 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
       }, theme);
       await page.locator('.bot-thread').evaluate(thread => { thread.scrollTop = 0; });
       await tinyBubble.hover();
+      // Frame the first input and trailing card in the same viewport even
+      // when platform font metrics leave a few pixels below the fold.
+      await page.locator('.bot-thread').evaluate(thread => {
+        const card = thread.querySelector('[data-card-id="fit-card"]');
+        const overflow = card.getBoundingClientRect().bottom - thread.getBoundingClientRect().bottom;
+        if (overflow > 0) thread.scrollTop += Math.ceil(overflow);
+      });
       const sizes = await page.locator('.bot-convo').evaluate(convo => {
         const get = selector => convo.querySelector(selector);
         const body = id => get(`#bot-msg-fit-${id} .bot-reply-body`);
@@ -75,7 +82,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
           return { ...scroll(node), distance };
         };
         const tinyBody = body('tiny');
-        const context = get('#bot-msg-fit-tiny .bot-reply-context');
+        const context = get('#bot-msg-fit-tiny .bot-message-actions');
         const continuous = get('#bot-msg-fit-paused').querySelectorAll('.bot-continuous-paragraphs > .bot-reply-body');
         const thread = get('.bot-thread');
         const style = getComputedStyle(tinyBody);
@@ -86,7 +93,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
           tiny: rect(tinyBody), tinyText: rangeRect(tinyBody.querySelector('p')),
           short: rect(body('short')), shortText: rangeRect(body('short').querySelector('p')),
           continuous: [...continuous].map(rect), wide: rect(body('code-table')), rule: rect(body('code-table').querySelector('hr')),
-          actions: rect(context), buttons: [...context.querySelectorAll('button')].map(button => ({ ...rect(button), ...scroll(button), label: rect(button.querySelector('span') ?? button) })),
+          actions: rect(context), buttons: [...context.querySelectorAll('button')].map(button => ({ ...rect(button), ...scroll(button), iconOnly: button.classList.contains('bot-message-action-icon'), label: rect(button.querySelector('span, svg') ?? button) })),
           code: scrollInside(get('#bot-msg-fit-code-table pre')),
           table: scrollInside(get('#bot-msg-fit-code-table .markdown-table-scroll')),
           css: { width: tinyBody.computedStyleMap().get('width').toString(), maxWidth: style.maxWidth,
@@ -107,7 +114,8 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
       assert.ok(sizes.actions.top >= sizes.tiny.bottom && sizes.actions.width > sizes.tiny.width, diagnostics);
       assert.ok(sizes.buttons.length >= 2, diagnostics);
       for (const [index, button] of sizes.buttons.entries()) {
-        assert.ok(button.scrollWidth <= button.clientWidth && button.label.right <= button.right + 1
+        // Icon buttons intentionally paint a tooltip outside the keycap. Measure its visible glyph directly.
+        assert.ok((button.iconOnly || button.scrollWidth <= button.clientWidth) && button.label.left >= button.left - 1 && button.label.right <= button.right + 1
           && button.top >= sizes.actions.top && button.bottom <= sizes.actions.bottom, diagnostics);
         if (index) assert.ok(button.left >= sizes.buttons[index - 1].right, diagnostics);
       }

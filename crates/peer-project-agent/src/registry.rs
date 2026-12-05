@@ -3,12 +3,17 @@
 //! Matches `packages/runtime-node/src/project-registry.mjs` (ADR 85 §6 & RC03).
 //! `diagnostic_snapshot` is strictly read-only and never backs up or mutates disk.
 
-use crate::{ProjectError, atomic_write, is_uuid_v4, is_valid_workspace_id, now_iso};
+use crate::{
+    BotProfileStore, ProjectError, atomic_write_guarded, is_uuid_v4, is_valid_workspace_id, now_iso,
+};
+use peer_store::DirectoryLock;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -135,6 +140,40 @@ impl ProjectRegistry {
         Ok(valid.projects)
     }
 
+    /// Reuse the validated paths across detail requests for the same registry revision.
+    pub(crate) fn paths(&self) -> Result<Arc<HashMap<String, String>>, ProjectError> {
+        type Cached = (
+            PathBuf,
+            peer_store::SourceRevision,
+            Arc<HashMap<String, String>>,
+        );
+        static PATHS: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
+        let mut slot = PATHS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let revision = peer_store::SourceRevision::read(&self.file_path).ok();
+        if let Some((path, stamp, paths)) = &*slot
+            && path == &self.file_path
+            && Some(stamp) == revision.as_ref()
+        {
+            return Ok(Arc::clone(paths));
+        }
+        *slot = None;
+        let paths = Arc::new(
+            self.diagnostic_snapshot()?
+                .into_iter()
+                .map(|entry| (entry.workspace_id, entry.path))
+                .collect(),
+        );
+        if let Some(stamp) = revision
+            && peer_store::SourceRevision::read(&self.file_path).as_ref() == Ok(&stamp)
+        {
+            *slot = Some((self.file_path.clone(), stamp, Arc::clone(&paths)));
+        }
+        Ok(paths)
+    }
+
     /// Read-only remote aliases for `workspace_id`. Never writes or repairs disk.
     pub fn read_remote_aliases(&self, workspace_id: &str) -> Vec<String> {
         if !is_valid_workspace_id(workspace_id) {
@@ -152,45 +191,57 @@ impl ProjectRegistry {
             .collect()
     }
 
-    fn backup_corrupt(&self) {
-        let stamp = now_iso().replace(':', "-");
-        let mut dest = self.file_path.as_os_str().to_os_string();
-        dest.push(format!(".corrupt-{stamp}"));
-        let _ = fs::copy(&self.file_path, PathBuf::from(dest));
+    pub(crate) fn lock(&self) -> Result<DirectoryLock, ProjectError> {
+        let parent = self
+            .file_path
+            .parent()
+            .ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
+        fs::create_dir_all(parent)
+            .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
+        let parent = fs::canonicalize(parent)
+            .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
+        let file = parent.join(
+            self.file_path
+                .file_name()
+                .ok_or_else(|| ProjectError::code("INVALID_PATH"))?,
+        );
+        Ok(DirectoryLock::acquire_recoverable(
+            &file,
+            Duration::from_secs(5),
+            None,
+        )?)
     }
 
-    fn read_doc(&self) -> (RegistryDocument, bool) {
-        if !self.file_path.exists() {
-            return (RegistryDocument::empty(), false);
-        }
-        match self.diagnostic_snapshot() {
-            Ok(projects) => (
-                RegistryDocument {
-                    schema_version: 1,
-                    projects,
-                },
-                false,
-            ),
-            Err(_) => {
-                self.backup_corrupt();
-                (RegistryDocument::empty(), true)
-            }
-        }
+    fn data_home(&self) -> Option<&Path> {
+        let projects = self.file_path.parent()?;
+        (projects.file_name()?.to_str()? == "projects")
+            .then(|| projects.parent())
+            .flatten()
     }
 
-    fn write_doc(&self, doc: &RegistryDocument) -> Result<(), ProjectError> {
+    pub fn check_project_path(&self, folder: &Path) -> Result<(), ProjectError> {
+        if let Some(home) = self.data_home() {
+            crate::global_bot::check_project_path(home, folder)?;
+        }
+        Ok(())
+    }
+
+    fn write_doc(&self, lock: &DirectoryLock, doc: &RegistryDocument) -> Result<(), ProjectError> {
         let mut body = serde_json::to_string_pretty(doc)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         body.push('\n');
-        atomic_write(&self.file_path, body.as_bytes())
+        atomic_write_guarded(&self.file_path, body.as_bytes(), || Ok(lock.check_owned()?))
+    }
+
+    fn strict_doc(&self) -> Result<RegistryDocument, ProjectError> {
+        Ok(RegistryDocument {
+            projects: self.diagnostic_snapshot()?,
+            ..RegistryDocument::empty()
+        })
     }
 
     pub fn list(&self) -> Result<Vec<ProjectRegistryEntry>, ProjectError> {
-        let (doc, dirty) = self.read_doc();
-        if dirty {
-            self.write_doc(&doc)?;
-        }
-        Ok(doc.projects)
+        self.diagnostic_snapshot()
     }
 
     pub fn get(&self, workspace_id: &str) -> Result<Option<ProjectRegistryEntry>, ProjectError> {
@@ -215,19 +266,47 @@ impl ProjectRegistry {
         folder: &str,
         remote_alias: Option<&str>,
     ) -> Result<ProjectRegistryEntry, ProjectError> {
+        let lock = self.lock()?;
+        self.register_locked(&lock, folder, remote_alias, None)
+    }
+
+    // A preallocated ID belongs to the durable global bootstrap transaction.
+    pub(crate) fn register_locked(
+        &self,
+        lock: &DirectoryLock,
+        folder: &str,
+        remote_alias: Option<&str>,
+        global_id: Option<&str>,
+    ) -> Result<ProjectRegistryEntry, ProjectError> {
+        lock.check_owned()?;
         let norm = normalize_path(folder).ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
+        if global_id.is_none() {
+            self.check_project_path(Path::new(&norm))?;
+        }
         if let Some(alias) = remote_alias
             && !is_valid_workspace_id(alias)
         {
             return Err(ProjectError::code("INVALID_ALIAS"));
         }
         let real = resolve_real_path(&norm);
-        let (mut doc, mut dirty) = self.read_doc();
+        let mut doc = self.strict_doc()?;
+        let mut dirty = false;
         if let Some(entry) = doc
             .projects
             .iter_mut()
             .find(|e| e.path == norm || e.real_path == real)
         {
+            if global_id.is_none()
+                && let Some(home) = self.data_home()
+                && BotProfileStore::new(home)
+                    .read_strict(&entry.workspace_id)?
+                    .is_some_and(|profile| profile.is_global())
+            {
+                return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
+            }
+            if global_id.is_some_and(|id| id != entry.workspace_id) {
+                return Err(ProjectError::code("GLOBAL_BOT_IDENTITY_CONFLICT"));
+            }
             if entry.path != norm {
                 if !entry.previous_paths.contains(&entry.path) {
                     entry.previous_paths.push(entry.path.clone());
@@ -244,12 +323,21 @@ impl ProjectRegistry {
             }
             let out = entry.clone();
             if dirty {
-                self.write_doc(&doc)?;
+                self.write_doc(lock, &doc)?;
             }
             return Ok(out);
         }
+        let workspace_id =
+            global_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        if doc
+            .projects
+            .iter()
+            .any(|entry| entry.workspace_id == workspace_id)
+        {
+            return Err(ProjectError::code("GLOBAL_BOT_IDENTITY_CONFLICT"));
+        }
         let entry = ProjectRegistryEntry {
-            workspace_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id,
             path: norm,
             real_path: real,
             created_at: now_iso(),
@@ -257,7 +345,7 @@ impl ProjectRegistry {
             remote_alias: remote_alias.map(str::to_owned),
         };
         doc.projects.push(entry.clone());
-        self.write_doc(&doc)?;
+        self.write_doc(lock, &doc)?;
         Ok(entry)
     }
 
@@ -266,13 +354,20 @@ impl ProjectRegistry {
         workspace_id: &str,
         new_folder: &str,
     ) -> Result<Option<ProjectRegistryEntry>, ProjectError> {
+        let lock = self.lock()?;
+        if let Some(home) = self.data_home()
+            && BotProfileStore::new(home)
+                .read_strict(workspace_id)?
+                .is_some_and(|profile| profile.is_global())
+        {
+            return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
+        }
         let norm = normalize_path(new_folder).ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
+        self.check_project_path(Path::new(&norm))?;
         let real = resolve_real_path(&norm);
-        let (mut doc, mut dirty) = self.read_doc();
+        let mut doc = self.strict_doc()?;
+        let mut dirty = false;
         if !doc.projects.iter().any(|e| e.workspace_id == workspace_id) {
-            if dirty {
-                self.write_doc(&doc)?;
-            }
             return Ok(None);
         }
         if doc.projects.iter().any(|other| {
@@ -300,7 +395,7 @@ impl ProjectRegistry {
         }
         let out = entry.clone();
         if dirty {
-            self.write_doc(&doc)?;
+            self.write_doc(&lock, &doc)?;
         }
         Ok(Some(out))
     }

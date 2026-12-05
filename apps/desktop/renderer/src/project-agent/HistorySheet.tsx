@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useState, type RefObject } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
@@ -30,6 +30,7 @@ export function HistorySheet({
   bots = [],
   i18n,
   onClose,
+  restoreFocusRef,
   onContinued,
 }: {
   readonly open: boolean;
@@ -39,6 +40,7 @@ export function HistorySheet({
   readonly bots?: readonly HistoryBotChoice[];
   readonly i18n: I18nRuntime;
   readonly onClose: () => void;
+  readonly restoreFocusRef?: RefObject<HTMLElement | null>;
   readonly onContinued?: (workspaceId: string) => void;
 }) {
   const titleId = useId();
@@ -115,6 +117,7 @@ export function HistorySheet({
     <Overlay
       ariaLabel={i18n.t('projectAgent.list.history')}
       panelClassName="bot-sheet bot-history-sheet"
+      restoreFocusRef={restoreFocusRef}
       backdropClassName="bot-history-backdrop"
       onClose={() => { if (continuedTo && onContinued) onContinued(continuedTo); else onClose(); }}
     >

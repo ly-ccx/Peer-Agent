@@ -1,6 +1,5 @@
 //! Pure command parser, monotonic card numbering, and ADR 122 text formatters.
 //!
-//! Mirrors `apps/tui/src/project-agent/commands.ts` and `bot-list-format.ts`.
 
 use crate::terminal_text;
 use std::collections::HashMap;
@@ -30,6 +29,7 @@ pub enum ProjectCommand {
     Text(String),
     RetryInput(String),
     RetryDelivery,
+    NewConversation,
     SaveDraft,
     View(BotSubView),
     Task(usize),
@@ -121,6 +121,7 @@ pub fn parse_project_command(input: &str) -> ProjectCommand {
     let args: Vec<&str> = parts.collect();
     if args.is_empty() {
         return match name {
+            "new" => ProjectCommand::NewConversation,
             "bots" => ProjectCommand::View(BotSubView::Bots),
             "tasks" => ProjectCommand::View(BotSubView::Tasks),
             "panel" => ProjectCommand::TogglePanel,

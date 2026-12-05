@@ -29,7 +29,7 @@
   overflow-wrap: anywhere;
   gap: var(--space-2);
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border-color);
+  border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-control-compact);
   background: var(--control-fill);
   color: var(--graphite-base);

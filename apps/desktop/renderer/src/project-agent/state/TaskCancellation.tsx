@@ -71,7 +71,8 @@ export function useTaskCancellation() {
   return useContext(TaskCancellation);
 }
 
-export function TaskCancelButton({ task, i18n }: {
+export function TaskCancelButton({ task, i18n, compact = false }: {
+  readonly compact?: boolean;
   readonly task: CancellationTask;
   readonly i18n: I18nRuntime;
 }) {
@@ -89,11 +90,12 @@ export function TaskCancelButton({ task, i18n }: {
     : stopping ? i18n.t(stopAction ? 'projectAgent.task.stopping' : 'projectAgent.task.cancelling') : actionTitle;
   return <div className="bot-task-cancel">
     <button type="button" disabled={stopping} aria-busy={stopping}
-      title={withdrawing ? actionTitle : undefined} aria-label={`${actionTitle} ${title}`} onClick={async event => {
+      title={compact ? label : withdrawing ? actionTitle : undefined} aria-label={`${actionTitle} ${title}`} onClick={async event => {
+        event.stopPropagation();
         const finishFocus = taskCancellationFocus(event.currentTarget);
         try { finishFocus(await control.cancel(task, i18n)); }
         catch { finishFocus(false); }
-      }}><PeerIcon name={withdrawing ? 'close' : 'stop'} size={13} />{label}</button>
+      }}><PeerIcon name={withdrawing ? 'close' : 'stop'} size={compact ? 10 : 13} />{compact ? null : label}</button>
     {state?.failed && <p role="alert">{i18n.t(withdrawing ? 'projectAgent.task.withdrawFailed' : 'projectAgent.task.cancelFailed')}</p>}
   </div>;
 }

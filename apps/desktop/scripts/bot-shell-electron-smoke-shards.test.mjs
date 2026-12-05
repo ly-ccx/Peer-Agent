@@ -29,7 +29,7 @@ test('CI runs all four L2 shards once per platform with two macOS runners', () =
 });
 
 // Snapshot of calls in the RC.47 all-flags CI path. The remaining inline
-// assertions cover the list/search budgets, composer, sends, paging and shells.
+// assertions cover the catalog row count, list/search budgets, composer, sends, paging and shells.
 test('full registry retains the RC.47 CI check calls and inline assertions', () => {
   const baseline = [
     'BotShellUpdater', 'BotProgressiveLoading', 'BotMessageLayout', 'BotMessageColors',
@@ -41,7 +41,7 @@ test('full registry retains the RC.47 CI check calls and inline assertions', () 
     'BotAttention', 'BotShellDiagnostics',
   ];
   assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
-  assert.equal([...registry.matchAll(/\bassert\./g)].length, 18);
+  assert.equal([...registry.matchAll(/\bassert\./g)].length, 23);
 });
 
 test('L2 also executes each original focus-only suite once', () => {
@@ -96,4 +96,10 @@ test('explicit catalog performance flags override the environment in every mode'
     assert.throws(() => parseSmokeMode(args, 'false'), /PEER_ENFORCE_CATALOG_PERF expects 0 or 1/);
   }
   assert.deepEqual(parseSmokeMode(['--no-enforce-catalog-perf', '--output', 'report.json']).args, ['--output', 'report.json']);
+});
+
+test('pnpm separator is accepted before strict smoke arguments', () => {
+  const args = ['--l2-shard', '4/4', '--no-enforce-catalog-perf'];
+  assert.deepEqual(parseSmokeMode(['--', ...args]), parseSmokeMode(args));
+  assert.throws(() => parseSmokeMode(['--', ...args, '--recovery-only']));
 });

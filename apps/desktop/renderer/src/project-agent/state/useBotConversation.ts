@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TranslationKey } from '@peer-agent/i18n';
 import { clientApi } from '../../clientApi';
 import { useInputRecoverySession, useInputRecoveryState } from './useInputRecovery';
@@ -70,7 +70,7 @@ function familiarizeMessage(offer: FamiliarizeOffer, createdAt: string): BotChat
   };
 }
 
-export function useBotConversation(workspaceId: string, viewing = true) {
+export function useBotConversation(workspaceId: string, viewing = true, global = false) {
   const slot = useBotSwitchSlot(workspaceId);
   const generation = slot?.generation();
   const viewingRef = useRef(viewing);
@@ -87,6 +87,9 @@ export function useBotConversation(workspaceId: string, viewing = true) {
   const [messages, setMessages] = useState<readonly BotChatMessage[]>(initialMessages);
   const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(() => readFamiliarizeOffer(warm.timeline?.latest.familiarizeOffer));
   const session = useInputRecoverySession(workspaceId);
+  useLayoutEffect(() => {
+    if (!viewing && session.hasUnsavedChanges()) void session.flush();
+  }, [session, viewing]);
   const recovery = { session, state: useInputRecoveryState(session, conversationInputKeys) };
   const [inputDelivery, setInputDelivery] = useState<BotInputDeliveryRead>(() => warm.delivery ?? {});
   const localPending = useMemo<readonly PendingBotInput[]>(() => [
@@ -364,9 +367,9 @@ export function useBotConversation(workspaceId: string, viewing = true) {
 
   useEffect(() => { if (!isActivityRunning(activity)) setStopping(false); }, [activity]);
 
-  const offered = useMemo(() => familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
+  const offered = useMemo(() => !global && familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
     ? [...decorated, familiarizeMessage(familiarizeOffer, decorated[decorated.length - 1]?.createdAt || '')]
-    : decorated, [familiarizeOffer, decorated, pending.length]);
+    : decorated, [global, familiarizeOffer, decorated, pending.length]);
   const shown = useMemo(() => hideAcknowledgedQuestions(applyOptimistic(offered, pending)), [offered, pending]);
   const historyRows = useMemo(() => {
     const projected = projectConversationRows(shown, projectionRef.current);

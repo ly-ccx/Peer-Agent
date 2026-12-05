@@ -23,6 +23,10 @@ fn loosening_re() -> &'static Regex {
     })
 }
 
+pub(super) fn loosens_policy(text: &str) -> bool {
+    loosening_re().is_match(text)
+}
+
 fn standing_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -43,6 +47,16 @@ pub struct CuratorCandidate {
     pub text: String,
     #[serde(default)]
     pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<peer_store::memory_markdown::Applicability>,
     #[serde(default)]
     pub untrusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +72,7 @@ pub struct CuratorCandidate {
 #[derive(Debug, Clone, Default)]
 pub struct AdmissionContext {
     pub learn_preferences: bool,
+    pub entailed_claims: HashSet<(String, String, String)>,
     pub resolvable_refs: HashSet<String>,
     pub evidence_texts: BTreeMap<String, String>,
     pub contradicts: Vec<String>,
@@ -181,7 +196,36 @@ pub fn validate_curator_candidate(raw: &Value) -> Result<CuratorCandidate, &'sta
         }
     }
 
+    let operation = obj.get("operation").and_then(Value::as_str);
+    if operation
+        .is_some_and(|op| !matches!(op, "ADD" | "NOOP" | "UPDATE" | "SUPERSEDE" | "CONFLICT"))
+    {
+        return Err("invalid_operation");
+    }
+    let target_id = obj.get("targetId").and_then(Value::as_str);
+    let expected_revision = obj.get("expectedRevision").and_then(Value::as_str);
+    if operation.is_some_and(|op| op != "ADD")
+        && (!target_id.is_some_and(peer_protocol::memory::valid_memory_id)
+            || !expected_revision.is_some_and(|r| {
+                peer_protocol::memory::MemoryRevision::try_from(r.to_string()).is_ok()
+            }))
+    {
+        return Err("missing_target_version");
+    }
     Ok(CuratorCandidate {
+        operation: operation.map(str::to_owned),
+        target_id: target_id.map(str::to_owned),
+        expected_revision: expected_revision.map(str::to_owned),
+        applicability: obj
+            .get("applicability")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| "invalid")?,
+        quote: obj
+            .get("quote")
+            .and_then(Value::as_str)
+            .filter(|q| !q.trim().is_empty() && q.chars().count() <= 2000)
+            .map(str::to_owned),
         kind: kind.to_owned(),
         trust: trust.to_owned(),
         text: text.to_owned(),
@@ -275,6 +319,9 @@ pub fn decide_memory_admission(raw: &Value, ctx: &AdmissionContext) -> Admission
     if loosening_re().is_match(&item.text) {
         return reject("loosens_policy");
     }
+    if !super::proposal::durable(&item.text) {
+        return reject("not_durable");
+    }
     let standing = standing_re().is_match(&item.text);
     let pref_like = matches!(
         item.kind.as_str(),
@@ -311,10 +358,19 @@ pub fn decide_memory_admission(raw: &Value, ctx: &AdmissionContext) -> Admission
         }
         let supported = item.evidence_refs.iter().any(|r| {
             ctx.resolvable_refs.contains(r)
-                && ctx
-                    .evidence_texts
-                    .get(r)
-                    .is_some_and(|body| normalize_text(body).contains(&needle))
+                && ctx.evidence_texts.get(r).is_some_and(|body| {
+                    if let Some(q) = &item.quote {
+                        body.contains(q)
+                            && (normalize_text(q) == needle
+                                || ctx.entailed_claims.contains(&(
+                                    r.clone(),
+                                    q.clone(),
+                                    item.text.clone(),
+                                )))
+                    } else {
+                        body.contains(&item.text)
+                    }
+                })
         });
         if !supported {
             return cand_res("evidence_unsupported", None);

@@ -335,7 +335,7 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
   /** 网页没有关闭义务，改用失效规则：受治理截图之后若同一计划再发生改动页面的浏览器
    * 动作，该截图立即不再构成证据（观察与判定一并清空）。这样「先截图、再改页面、再宣称
    * 完成」不成立。只作用于同一会话内的网页宿主要求，不触碰桌面链。 */
-  function invalidateWebRequirements(conversationId, reason) {
+  function invalidateWebRequirements(conversationId, reason, instanceId) {
     const invalidated = [];
     if (!conversationId) return { invalidated };
     let names = [];
@@ -345,6 +345,7 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
       let state;
       try { state = JSON.parse(readFileSync(path.join(directory, name), 'utf8')); } catch { continue; }
       if ((state?.host ?? 'desktop') !== 'web' || state.conversationId !== conversationId || !state.planId) continue;
+      if (instanceId && state.instanceId !== instanceId) continue;
       markRevoked(state.planId);
       save(state.planId, { ...state, observations: [], judgments: [],
         invalidatedReason: reason ?? 'web-page-changed', invalidatedAt: new Date().toISOString() });

@@ -1,3 +1,6 @@
+import { useConfirm } from '../../app/components/ConfirmProvider';
+import { useResourceWorkspace } from '../ResourceWorkspaceContext';
+import { BrowserControls } from '../../project-agent/workspace/BrowserControls';
 import { browserFeedbackNoticeText } from '../feedback/browserFeedbackNotice';
 import { createCompositionGuard } from '../../chat/state/compositionGuard';
 import { MotionSurface } from '../../app/components/MotionSurface';
@@ -62,7 +65,10 @@ function normalizeInput(raw: string): string {
 
 function displayUrl(url: string): string {
   if (!url || url === BROWSER_HOME_URL) return '';
-  return url;
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === 'null' ? '' : parsed.origin;
+  } catch { return ''; }
 }
 
 function tabLabel(tab: BrowserTabSession, untitled: string): string {
@@ -77,69 +83,45 @@ function tabLabel(tab: BrowserTabSession, untitled: string): string {
   return untitled;
 }
 
-const ICON_PROPS = {
-  width: 16,
-  height: 16,
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function IconBack() {
-  return <svg {...ICON_PROPS}><path d="m15 18-6-6 6-6" /></svg>;
+  return <PeerIcon name="chevronLeft" size={16} />;
 }
 
 function IconForward() {
-  return <svg {...ICON_PROPS}><path d="m9 18 6-6-6-6" /></svg>;
+  return <PeerIcon name="chevronRight" size={16} />;
 }
 
 function IconReload() {
-  return <svg {...ICON_PROPS}><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>;
+  return <PeerIcon name="refresh" size={16} />;
 }
 
 function IconStop() {
-  return <svg {...ICON_PROPS}><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>;
+  return <PeerIcon name="close" size={16} />;
 }
 
 function IconGo() {
-  return <svg {...ICON_PROPS}><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>;
+  return <PeerIcon name="arrowRight" size={16} />;
 }
 
 function IconOpenExternal() {
   return (
-    <svg {...ICON_PROPS}>
-      <path d="M7 17 17 7" />
-      <path d="M8 7h9v9" />
-    </svg>
+    <PeerIcon name="externalLink" size={16} />
   );
 }
 
 function IconGlobe() {
   return (
-    <svg {...ICON_PROPS} width={14} height={14}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18" />
-      <path d="M12 3a14 14 0 0 1 0 18" />
-      <path d="M12 3a14 14 0 0 0 0 18" />
-    </svg>
+    <PeerIcon name="globe" size={14} />
   );
 }
 
 function IconPlus() {
-  return <svg {...ICON_PROPS}><path d="M12 5v14M5 12h14" /></svg>;
+  return <PeerIcon name="plus" size={16} />;
 }
 
 function IconMore() {
   return (
-    <svg {...ICON_PROPS}>
-      <circle cx="12" cy="5" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="19" r="1.2" fill="currentColor" stroke="none" />
-    </svg>
+    <PeerIcon name="ellipsis" size={16} />
   );
 }
 
@@ -153,7 +135,17 @@ export function BrowserView({
   suspendBlank = false,
   lazyTabs = false,
 }: BrowserViewProps) {
+  const owner = useResourceWorkspace()?.owner;
   const tabsId = useId();
+  const [prepared, setPrepared] = useState<{ conversation: string, partition: string } | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (conversationId) void clientApi.prepareBrowserPartition(conversationId).then(result => {
+      if (active && result.partition) setPrepared({ conversation: conversationId, partition: result.partition });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [conversationId]);
+  const partition = prepared?.conversation === conversationId ? prepared?.partition : null;
   const mountedTabs = useRef(new Set<string>());
   const availableIds = new Set(session.tabs.map(tab => tab.id));
   for (const id of mountedTabs.current) if (!availableIds.has(id)) mountedTabs.current.delete(id);
@@ -169,6 +161,7 @@ export function BrowserView({
   );
   const activeTab = session.tabs.find((tab) => tab.id === session.activeTabId) ?? session.tabs[0];
   const activeRuntime = runtimeByTab[activeTab.id] ?? initialRuntime(activeTab);
+  const confirm = useConfirm();
   const [address, setAddress] = useState(() => displayUrl(activeRuntime.currentUrl));
   const editingRef = useRef(false);
   const composition = useRef(createCompositionGuard());
@@ -306,7 +299,7 @@ export function BrowserView({
           setMenuNotice(isZh ? '当前无有效站点可清除' : 'No active site to clear');
           return;
         }
-        if (!window.confirm(t.clearConfirm)) return;
+        if (!await confirm({ message: t.clearConfirm, tone: 'danger', confirmText: (isZh ? '清除' : 'Clear'), cancelText: isZh ? '取消' : 'Cancel' })) return;
         try {
           const res = await clientApi.clearBrowserSiteData(url);
           setMenuNotice(res?.ok ? t.clearOk : `${t.clearFail}${res?.error ? `: ${res.error}` : ''}`);
@@ -357,6 +350,39 @@ export function BrowserView({
     }
   }, [activeTab.id, activeWebview, handleRuntimeChange, isZh]);
 
+  useEffect(() => clientApi.onBrowserPanelRevealRequest(request => {
+    if (!request.requireVisible || request.conversationId !== conversationId || !claimForeground) return;
+    const guest = activeWebview();
+    const id = safeGetWebContentsId(guest);
+    if (!guest || !id || !conversationId || document.visibilityState !== 'visible' || guest.closest('[inert], [aria-hidden=true]')) return;
+    const rect = guest.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (rect.width < 1 || rect.height < 1 || document.elementFromPoint(x, y) !== guest && !guest.parentElement?.querySelector('.browser-blank')?.contains(document.elementFromPoint(x, y))) return;
+    void clientApi.acknowledgeBrowserPanelReveal({ requestId: request.requestId, conversationId, ok: true,
+      visible: true, webContentsId: id, browserTabId: activeTab.id });
+  }), [activeWebview, activeTab.id, conversationId, claimForeground]);
+
+  const [control, setControl] = useState<{ tab: string, phase: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    const apply = (state: { tab: string, phase: string }) => {
+      if (live && state.tab === activeTab.id) setControl(state);
+    };
+    const unsubscribe = clientApi.onBrowserControlState(apply);
+    void clientApi.browserControl({ tab: activeTab.id, action: 'status' }).then(state => {
+      if (state.ok && state.phase) apply({ tab: activeTab.id, phase: state.phase });
+    }).catch(() => {});
+    return () => { live = false; unsubscribe(); };
+  }, [activeTab.id]);
+  const phase = control?.tab === activeTab.id ? control.phase : null;
+  const governed = !!phase && phase !== 'TargetClosed';
+  const agentInput = governed && phase !== 'UserTakeover';
+  const canTakeOver = phase === 'AgentRunning' || phase === 'waiting_user';
+  const phaseLabel = phase === 'AgentRunning' ? (isZh ? '机器人正在操作' : 'Bot in control')
+    : phase === 'waiting_user' ? (isZh ? '需要你完成网站验证' : 'Site verification needs you')
+    : phase === 'PauseAndDrain' ? (isZh ? '等待操作停稳' : 'Waiting for actions to settle')
+    : phase === 'UserTakeover' ? (isZh ? '已停稳 · 你在操作' : 'Settled · You are in control')
+    : (isZh ? '等待已授权的新观测' : 'Waiting for an approved observation');
   const handleSubmit = useCallback(() => {
     const url = normalizeInput(address);
     if (!url) return;
@@ -416,7 +442,29 @@ export function BrowserView({
         action={{ label: t.newTab, icon: <IconPlus />, onClick: createTab }}
       />
 
-      <div className="browser-toolbar">
+      {governed && <div className="browser-control-bar" data-phase={phase}>
+        <span><PeerIcon name="globe" size={14} />{isZh ? '内嵌工作台' : 'Embedded workbench'}</span>
+        <span role="status">{phaseLabel}</span>
+        {(canTakeOver || phase === 'UserTakeover') && <button className="ui-button" type="button"
+          onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: canTakeOver ? 'takeover' : 'handback' })
+            .catch(() => setMenuNotice(isZh ? '还没收到执行端的确认' : 'No host receipt'))}>
+          {canTakeOver ? (isZh ? '接管' : 'Take over') : (isZh ? '交还给机器人' : 'Hand back to Bot')}
+        </button>}
+        {phase === 'UserTakeover' && <button className="ui-button" type="button"
+          onClick={() => void clientApi.browserControl({tab:activeTab.id, action:'pick'}).then(result => setMenuNotice(result.ok
+            ? (isZh ? '请点选网页元素' : 'Select an element on the page') : (isZh ? '此页面的选区已失效' : 'Selection is unavailable for this page'))).catch(() => setMenuNotice(isZh ? '与执行端的连接已断开' : 'Host disconnected'))}>
+          {isZh ? '设计拾取' : 'Design Mode'}
+        </button>}
+        {phase === 'UserTakeover' && <button className="ui-button browser-revoke-observation" type="button"
+          onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: 'revoke' }).then(result => {
+            if (result.ok) window.dispatchEvent(new Event('browser-observation-revoked'));
+            setMenuNotice(result.ok ? (isZh ? '本次观测授权已撤销' : 'Observation grant revoked')
+              : (isZh ? '没有可撤销的本次观测' : 'No active observation grant'));
+          }).catch(() => setMenuNotice(isZh ? '还没确认是否已撤销权限' : 'No revocation receipt'))}>
+          {isZh ? '撤销观测授权' : 'Revoke observation'}
+        </button>}
+      </div>}
+      <div className="browser-toolbar" inert={agentInput}>
         <div className="browser-nav-group">
           <button
             type="button"
@@ -548,11 +596,11 @@ export function BrowserView({
         </div>
       </div>
 
-      <div className="browser-stage">
+      <div className="browser-stage" inert={agentInput}>
         <div className={`browser-progress${activeRuntime.loading ? ' browser-progress--active' : ''}`} />
 
-        {renderedTabs.map((tab) => (
-          <BrowserPage isZh={isZh} idPrefix={tabsId}
+        {partition && renderedTabs.map((tab) => (
+          <BrowserPage partition={partition} isZh={isZh} idPrefix={tabsId}
             key={tab.id}
             tab={tab}
             active={tab.id === session.activeTabId}
@@ -572,7 +620,7 @@ export function BrowserView({
               {activeRuntime.failure.desc} ({activeRuntime.failure.code})
             </div>
             {activeRuntime.failure.url ? (
-              <div className="browser-error-url">{activeRuntime.failure.url}</div>
+              <div className="browser-error-url">{displayUrl(activeRuntime.failure.url)}</div>
             ) : null}
             <button
               type="button"
@@ -593,6 +641,7 @@ export function BrowserView({
         <summary><PeerIcon name="chevronRight" size={12} />{isZh ? '按网址恢复的网页' : 'Page restored from URL'}</summary>
         <p>{browserRecoveryDescription(isZh)}</p>
       </MotionDetails> : null}
+      {owner && conversationId && owner.conversationId === conversationId && <BrowserControls workspaceId={owner.workspaceId} conversationId={conversationId} zh={isZh} />}
       <div className="browser-statusbar" data-loading={activeRuntime.loading}>
         <span className="browser-status-text">
           {menuNotice

@@ -13,7 +13,6 @@ use crate::{
         decide_session_acceptance,
     },
     atomic_write, interactive_context_extension, is_interactive_results_enabled_in_settings,
-    memory::create_snapshot_if_allowed,
     now_iso,
     scheduler::{ExecutionScheduler, SelectionOutcome},
     sha256_json,
@@ -32,7 +31,7 @@ use peer_protocol::{
 use peer_runtime::{
     CancellationToken,
     conversation_host::{
-        ConversationOptions, DelegatedCriterionFact, DelegatedTaskContract,
+        ConversationOptions, DelegatedCriterionFact, DelegatedInput, DelegatedTaskContract,
         NativeConversationRuntime,
     },
     model::NativeModel,
@@ -40,6 +39,7 @@ use peer_runtime::{
     providers::{CapabilityProvider, RuntimeMode},
     session_host::{EpisodeOutcome, PermissionInput},
 };
+use peer_store::delegation_handoff::{DelegationHandoff, split_legacy_handoff};
 use peer_store::{
     ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, DirectoryLock,
     EvidenceIndexStore, HostApproval, HostToolEvidence, NewConversation, NewProjectConversation,
@@ -586,6 +586,49 @@ enum SessionControlOrigin {
     ProjectAgent,
     ProjectAgentCleanup,
     HistoryRecovery,
+}
+
+pub(crate) struct SessionDependencies<'a> {
+    summaries: &'a [WorkSessionSummary],
+    statuses: std::cell::OnceCell<HashMap<(&'a str, &'a str), &'a str>>,
+}
+
+impl<'a> SessionDependencies<'a> {
+    pub(crate) fn new(summaries: &'a [WorkSessionSummary]) -> Self {
+        Self {
+            summaries,
+            statuses: Default::default(),
+        }
+    }
+
+    pub(crate) fn queue_reason(&self, plan: &Value, workspace: &str) -> Option<String> {
+        let deps = plan["delegationOrigin"]["dependsOn"].as_array()?;
+        let mut failed = false;
+        for id in deps
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            let statuses = self.statuses.get_or_init(|| {
+                self.summaries
+                    .iter()
+                    .filter(|s| !s.session_id.is_empty())
+                    .map(|s| {
+                        (
+                            (s.workspace_id.as_str(), s.session_id.as_str()),
+                            s.status.as_str(),
+                        )
+                    })
+                    .collect()
+            });
+            match statuses.get(&(workspace, id)) {
+                None => return Some("dependency_missing".into()),
+                Some(&("failed" | "cancelled")) => failed = true,
+                _ => {}
+            }
+        }
+        failed.then(|| "dependency_failed".into())
+    }
 }
 
 pub struct SessionSupervisor {
@@ -1309,37 +1352,10 @@ impl SessionSupervisor {
         !(all_criteria_approved && token_confirmed)
     }
 
-    pub(crate) fn dependency_queue_reason(
-        plan: &Value,
-        workspace_id: &str,
-        summaries: &[WorkSessionSummary],
-    ) -> Option<String> {
-        let deps = plan["delegationOrigin"]["dependsOn"].as_array()?;
-        let mut by_session: HashMap<&str, &WorkSessionSummary> = HashMap::new();
-        for s in summaries {
-            if s.workspace_id == workspace_id && !s.session_id.is_empty() {
-                by_session.insert(s.session_id.as_str(), s);
-            }
-        }
-        let mut has_failed = false;
-        for dep in deps {
-            let Some(dep_id) = dep.as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(found) = by_session.get(dep_id) else {
-                return Some("dependency_missing".to_owned());
-            };
-            if matches!(found.status.as_str(), "failed" | "cancelled") {
-                has_failed = true;
-            }
-        }
-        has_failed.then(|| "dependency_failed".to_owned())
-    }
-
     fn to_bot_list_session(
         &self,
         summary: WorkSessionSummary,
-        all_summaries: &[WorkSessionSummary],
+        dependencies: &SessionDependencies<'_>,
         parent_anchors: &mut HashMap<String, HashMap<String, String>>,
         coord_cache: &mut HashMap<String, Option<crate::obligation::CoordinationBuckets>>,
     ) -> BotListSession {
@@ -1364,7 +1380,8 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
+        let plan = self.read_projection_plan(&summary.plan_id).ok();
+        if let Some(plan) = plan.as_ref() {
             started_at = plan["sessionExecution"]["startedAt"]
                 .as_str()
                 .map(str::to_owned);
@@ -1373,7 +1390,7 @@ impl SessionSupervisor {
                 .map(str::to_owned);
             let (lc, human_gate) = crate::session_projection::compute_bot_list_session_lifecycle(
                 self,
-                &plan,
+                plan,
                 &summary,
                 buckets,
                 parent_anchors,
@@ -1385,17 +1402,18 @@ impl SessionSupervisor {
                 result_confirmation_required = Some(human_gate);
             } else if resolved_status == "waiting_user" {
                 if summary.phase == "queued" {
-                    queue_reason =
-                        Self::dependency_queue_reason(&plan, &summary.workspace_id, all_summaries);
+                    queue_reason = dependencies.queue_reason(plan, &summary.workspace_id);
                 }
                 completion_review_required =
-                    self.compute_completion_review_required(&plan, &summary);
+                    self.compute_completion_review_required(plan, &summary);
             }
         } else if summary.status == "result_ready" && !summary.accepted {
             result_confirmation_required = Some(true);
         }
 
+        let matter_owner = self.project_matter_owner(&summary, plan.as_deref());
         BotListSession {
+            matter_owner,
             session_id: summary.session_id,
             title: summary.title,
             status: resolved_status,
@@ -1412,6 +1430,26 @@ impl SessionSupervisor {
             anchor_message_id,
             plan_id,
         }
+    }
+
+    pub(crate) fn project_matter_owner(
+        &self,
+        summary: &WorkSessionSummary,
+        plan: Option<&Value>,
+    ) -> Option<peer_protocol::project_matter::MatterOwner> {
+        let epoch = summary.follow_up_epoch.unwrap_or_default();
+        crate::matter::MatterService::new(&self.data_home)
+            .session_owner(&summary.workspace_id, &summary.session_id, epoch)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                Some(peer_protocol::project_matter::MatterOwner {
+                    matter_id: plan?["delegationOrigin"]["matterId"].as_str()?.to_owned(),
+                    matter_number: None,
+                    follow_up_epoch: epoch,
+                    run_available: false,
+                })
+            })
     }
 
     pub fn new(data_home: impl AsRef<Path>, concurrency: Option<usize>) -> Self {
@@ -1944,6 +1982,7 @@ impl SessionSupervisor {
         let summaries = self.all_delegated_summaries();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
+        let dependencies = SessionDependencies::new(&summaries);
         let mut grouped: HashMap<String, Vec<BotListSession>> = HashMap::new();
         for s in &summaries {
             if s.workspace_id.is_empty() {
@@ -1955,7 +1994,7 @@ impl SessionSupervisor {
                 .or_default()
                 .push(self.to_bot_list_session(
                     s.clone(),
-                    &summaries,
+                    &dependencies,
                     &mut parent_anchors,
                     &mut coord_cache,
                 ));
@@ -2060,12 +2099,13 @@ impl SessionSupervisor {
         let all_summaries = self.projected_delegated_summaries();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
+        let dependencies = SessionDependencies::new(&all_summaries);
         let mut items: Vec<BotListSession> = all_summaries
             .iter()
             .filter(|s| s.workspace_id == workspace_id)
             .cloned()
             .map(|s| {
-                self.to_bot_list_session(s, &all_summaries, &mut parent_anchors, &mut coord_cache)
+                self.to_bot_list_session(s, &dependencies, &mut parent_anchors, &mut coord_cache)
             })
             .collect();
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -2266,20 +2306,38 @@ impl SessionSupervisor {
         req: SpawnSessionRequest,
         holds_lease: bool,
     ) -> Result<WorkSessionSummary, ProjectError> {
+        self.spawn_session_with_handoff(req, holds_lease, None)
+    }
+
+    pub(crate) fn spawn_session_with_handoff(
+        &self,
+        req: SpawnSessionRequest,
+        holds_lease: bool,
+        handoff: Option<DelegationHandoff>,
+    ) -> Result<WorkSessionSummary, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None, None, None)
+        self.spawn_session_impl(req, None, None, None, None, handoff)
     }
 
     pub(crate) fn spawn_matter_session(
         &self,
         req: SpawnSessionRequest,
         binding: crate::matter::RunBinding,
+        require_independent_verifier: bool,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None, None, Some(binding))
+        self.spawn_session_impl(
+            req,
+            None,
+            None,
+            None,
+            Some((binding, require_independent_verifier)),
+            handoff,
+        )
     }
 
     fn spawn_session_impl(
@@ -2288,7 +2346,8 @@ impl SessionSupervisor {
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
-        matter: Option<crate::matter::RunBinding>,
+        matter: Option<(crate::matter::RunBinding, bool)>,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
             return Err(ProjectError::new(
@@ -2315,7 +2374,9 @@ impl SessionSupervisor {
                 "brief is required and must be at most 4000 characters",
             ));
         }
-        if req.success_criteria.is_empty() || req.success_criteria.len() > 8 {
+        if req.success_criteria.is_empty()
+            || req.success_criteria.len() > peer_protocol::project_matter::MAX_MATTER_CRITERIA
+        {
             return Err(ProjectError::new(
                 "invalid_input",
                 "successCriteria must contain between 1 and 8 items",
@@ -2323,11 +2384,11 @@ impl SessionSupervisor {
         }
         self.check_delegation_capabilities(&req)?;
         let at = now_iso();
-        let snapshot = create_snapshot_if_allowed(&self.data_home, &req.workspace_id)?;
+
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
         let research_root = matter
             .as_ref()
-            .filter(|binding| binding.execution_mode == "read_only_research")
+            .filter(|(binding, _)| binding.execution_mode == "read_only_research")
             .map(|_| {
                 self.data_home
                     .join("project-runtime")
@@ -2349,7 +2410,7 @@ impl SessionSupervisor {
                 binding
             } else if let Some(commit) = matter
                 .as_ref()
-                .and_then(|binding| binding.review_commit.as_deref())
+                .and_then(|(binding, _)| binding.review_commit.as_deref())
             {
                 self.worktrees.bind(
                     &plan_id,
@@ -2416,6 +2477,24 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?
             .to_owned();
 
+        let mut memory_query = format!("{} {}", req.title, req.brief);
+        for path in req
+            .success_criteria
+            .iter()
+            .filter_map(|criterion| criterion.path.as_deref())
+            .chain(req.target_repo.as_deref())
+        {
+            memory_query.push(' ');
+            memory_query.push_str(path);
+        }
+        let snapshot = crate::memory::worker::freeze(
+            &self.data_home,
+            &req.workspace_id,
+            &req.workspace_path,
+            &memory_query,
+            &plan_id,
+            &session_id,
+        )?;
         // Append the delegated brief as the opening user message in the child conversation.
         self.conversations.append_message_idempotent(
             &session_id,
@@ -2514,8 +2593,14 @@ impl SessionSupervisor {
             "parentCoordinationMaxRounds": self.parent_question_round_limit(&req.workspace_id),
             "modelSelection": model_selection,
         });
-        if let Some(binding) = &matter {
+        if let Some(handoff) = handoff {
+            origin["directHandoff"] = json!(handoff);
+        }
+        if let Some((binding, require_verifier)) = &matter {
             binding.apply(&mut origin);
+            if *require_verifier {
+                origin["requireIndependentVerifier"] = true.into();
+            }
         }
         if let Some(dispatch) = dispatch.as_ref() {
             if !blocked {
@@ -2529,11 +2614,12 @@ impl SessionSupervisor {
                     json!(dispatch.binding.target_conversation_id);
             }
         }
-        let snapshot_admission = snapshot.and_then(|snapshot| {
+        let snapshot_admission = snapshot.and_then(|(id, epoch)| {
             let (gate, policy) =
                 crate::memory::policy::PolicyGate::open(&self.data_home, &req.workspace_id).ok()?;
-            if snapshot.policy_epoch == Some(policy.policy_epoch) && policy.allows_legacy_read() {
-                origin["memorySnapshotId"] = json!(snapshot.snapshot_id);
+            if epoch == policy.policy_epoch && crate::memory::proposal::available(&policy) {
+                origin["memorySnapshotId"] = json!(id);
+                origin["governedMemorySnapshot"] = true.into();
                 Some(gate)
             } else {
                 None
@@ -2701,6 +2787,10 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
+        self.fail_plan(&mut plan, code, detail)
+    }
+
+    fn fail_plan(&self, plan: &mut Value, code: &str, detail: &str) -> Result<bool, ProjectError> {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2732,19 +2822,45 @@ impl SessionSupervisor {
             progress.insert("failed".to_owned(), json!(failed_tasks));
         }
         plan["runner"]["status"] = json!("failed");
-        self.persist_terminal_transition(&mut plan, "worker")?;
+        self.persist_terminal_transition(plan, "worker")?;
         Ok(true)
     }
 
-    fn cancel_session_on_abort(
+    fn check_episode_generation(expected: &Value, current: &Value) -> Result<(), ProjectError> {
+        let expected = &expected["delegationOrigin"];
+        let current = &current["delegationOrigin"];
+        if current["followUpEpoch"] != expected["followUpEpoch"]
+            || current["executionGeneration"] != expected["executionGeneration"]
+        {
+            return Err(ProjectError::code("session_state_changed"));
+        }
+        Ok(())
+    }
+
+    fn record_episode_error(
         &self,
-        workspace_id: &str,
-        session_id: &str,
+        plan_id: &str,
+        expected: &Value,
+        owns_lease: &impl Fn() -> bool,
+        cancelled: bool,
+        error: peer_runtime::capability::CapabilityError,
     ) -> Result<(), ProjectError> {
         let _transition = self.transition_lock()?;
-        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
+        if !owns_lease() {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let mut plan = self.read_plan(plan_id)?;
+        Self::check_episode_generation(expected, &plan)?;
+        if !cancelled && error.0 != "CANCELLED" {
+            self.fail_plan(
+                &mut plan,
+                error.0,
+                error
+                    .failure_message()
+                    .unwrap_or("The host could not run the delegated task."),
+            )?;
             return Ok(());
-        };
+        }
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2884,18 +3000,13 @@ impl SessionSupervisor {
             {
                 Ok(out) => out,
                 Err(err) => {
-                    if cancel.is_cancelled() {
-                        let _ = self.cancel_session_on_abort(workspace_id, session_id);
-                    } else {
-                        let _ = self.fail_session(
-                            workspace_id,
-                            session_id,
-                            err.0,
-                            err.failure_message()
-                                .unwrap_or("The host could not run the delegated task."),
-                            holds_lease,
-                        );
-                    }
+                    self.record_episode_error(
+                        &plan_id,
+                        &plan,
+                        &owns_lease,
+                        cancel.is_cancelled(),
+                        err,
+                    )?;
                     return Err(err.into());
                 }
             };
@@ -2997,10 +3108,11 @@ impl SessionSupervisor {
                     disabled_mcp_ids: p.disabled_mcp_ids.clone(),
                 })
                 .unwrap_or_default();
+            let goal = crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or(""));
             let mut prompt = format!(
                 "Delegated Task: {}\n\nObjective:\n{}\n",
                 plan["title"].as_str().unwrap_or(""),
-                plan["goal"].as_str().unwrap_or("")
+                goal
             );
             if let Some(criteria) = plan["successCriteria"].as_array()
                 && !criteria.is_empty()
@@ -3032,23 +3144,29 @@ impl SessionSupervisor {
                 })
                 .unwrap_or_default();
             let input_attachments = if plan["delegationOrigin"]["startedFreshFollowUp"] == true {
-                crate::read_full_conversation_messages(&self.conversations, session_id)
+                self.conversations
+                    .read_committed_message(session_id, &format!("brief-{session_id}"))
                     .ok()
-                    .and_then(|messages| {
-                        messages
-                            .into_iter()
-                            .find(|message| message["id"] == format!("brief-{session_id}"))
-                    })
+                    .and_then(|source| source.history.messages.into_iter().next())
                     .and_then(|message| message["attachments"].as_array().cloned())
                     .unwrap_or_default()
             } else if let (Some(parent_cid), false) = (
                 plan["delegationOrigin"]["parentConversationId"].as_str(),
                 anchor_ids.is_empty(),
             ) {
-                crate::read_full_conversation_messages(&self.conversations, parent_cid)
+                self.conversations
+                    .fold_committed(parent_cid, Vec::new, |rows, message, _| {
+                        if message["id"]
+                            .as_str()
+                            .is_some_and(|id| anchor_ids.iter().any(|anchor| anchor == id))
+                        {
+                            rows.push(message);
+                        }
+                        Ok(())
+                    })
                     .ok()
-                    .and_then(|msgs| {
-                        crate::attachments::attachments_from_messages_persisted(&msgs, &anchor_ids)
+                    .and_then(|(rows, _)| {
+                        crate::attachments::attachments_from_messages_persisted(&rows, &anchor_ids)
                             .ok()
                     })
                     .unwrap_or_default()
@@ -3095,6 +3213,24 @@ impl SessionSupervisor {
                 )));
             }
             let mut context_extensions: Vec<Value> = Vec::new();
+            let origin = &plan["delegationOrigin"];
+            let follow_up = origin["followUpPrompt"].as_str();
+            let follow_up_handoff = serde_json::from_value(origin["followUpDirectHandoff"].clone())
+                .ok()
+                .or_else(|| split_legacy_handoff(follow_up?).map(|(_, facts)| facts));
+            let binding = &plan["deliveryBinding"];
+            for (id, facts) in [
+                (
+                    "delegation-opening-handoff",
+                    crate::direct_handoff::task_handoff(&plan),
+                ),
+                ("delegation-follow-up-handoff", follow_up_handoff),
+            ] {
+                if let Some(facts) = facts {
+                    context_extensions
+                        .push(crate::direct_handoff::model_context(id, facts, binding));
+                }
+            }
             if let Some(bridge) = interactive_bridge
                 && (can_publish_interactive || can_inspect_interactive)
                 && let (Some(parent_cid), Some(plan_cid)) = (
@@ -3178,6 +3314,26 @@ impl SessionSupervisor {
             let epoch = plan["delegationOrigin"]["followUpEpoch"]
                 .as_u64()
                 .unwrap_or(0);
+            if let Some(checkpoint) = &continuation
+                && plan["delegationOrigin"]["pendingSteerEpoch"] == epoch
+            {
+                // A committed steer stays in the Worker's history, but the
+                // host context attached to it must be rebuilt from the mailbox.
+                let (through, _) = mailbox.fold_committed(
+                    &checkpoint.identity.conversation_id,
+                    || 0,
+                    |through, row, _| {
+                        if row["followUpEpoch"] == epoch {
+                            *through = (*through).max(row["steerSeq"].as_u64().unwrap_or(0));
+                        }
+                        Ok(())
+                    },
+                )?;
+                let inputs = crate::committed_steers(&mailbox, &mailbox_id, epoch, 0, through)?;
+                context_extensions.extend(inputs.into_iter().filter_map(|mut message| {
+                    crate::direct_handoff::steer_context(&mut message, binding)
+                }));
+            }
             let success_criteria = plan["successCriteria"]
                 .as_array()
                 .into_iter()
@@ -3196,17 +3352,18 @@ impl SessionSupervisor {
             let contract = DelegatedTaskContract {
                 session_id: session_id.to_owned(),
                 title: plan["title"].as_str().unwrap_or("").to_owned(),
-                goal: plan["goal"].as_str().unwrap_or("").to_owned(),
+                goal: goal.to_owned(),
                 success_criteria,
                 read_only: session_profile.read_only,
                 follow_up_epoch: epoch,
-                follow_up_prompt: plan["delegationOrigin"]["followUpPrompt"]
-                    .as_str()
+                follow_up_prompt: follow_up
+                    .map(crate::direct_handoff::task_text)
                     .map(str::to_owned),
                 turn_budget: Some(effective_max_turns),
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
+            let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
@@ -3224,25 +3381,40 @@ impl SessionSupervisor {
                         .ok_or(peer_runtime::capability::CapabilityError(
                             "delegation_plan_unavailable",
                         ))?;
-                    let through = plan["delegationOrigin"]["pendingSteerSeq"]
+                    let origin = &plan["delegationOrigin"];
+                    if origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
+                        || origin["executionGeneration"] != input_generation
+                    {
+                        return Err(peer_runtime::capability::CapabilityError(
+                            "session_state_changed",
+                        ));
+                    }
+                    if origin["pendingSteerEpoch"]
                         .as_u64()
-                        .unwrap_or(0);
+                        .is_some_and(|pending| pending != epoch)
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let through = origin["pendingSteerSeq"].as_u64().unwrap_or(0);
                     if through <= after {
                         return Ok(Vec::new());
                     }
-                    let rows = crate::read_full_conversation_messages(&mailbox, &mailbox_id)
-                        .map_err(|e| peer_runtime::capability::CapabilityError(e.code()))?;
-                    let mut pending: Vec<_> = rows
+                    let pending =
+                        crate::committed_steers(&mailbox, &mailbox_id, epoch, after, through)
+                            .map_err(|e| peer_runtime::capability::CapabilityError(e.code()))?;
+                    Ok(pending
                         .into_iter()
-                        .filter(|message| {
-                            message["followUpEpoch"].as_u64() == Some(epoch)
-                                && message["steerSeq"]
-                                    .as_u64()
-                                    .is_some_and(|seq| seq > after && seq <= through)
+                        .map(|mut message| {
+                            let model_context = crate::direct_handoff::steer_context(
+                                &mut message,
+                                &plan["deliveryBinding"],
+                            );
+                            DelegatedInput {
+                                message,
+                                model_context,
+                            }
                         })
-                        .collect();
-                    pending.sort_by_key(|message| message["steerSeq"].as_u64());
-                    Ok(pending)
+                        .collect())
                 });
             if let Some(worker) = self.parent_coordination_worker(
                 &plan,
@@ -3285,6 +3457,76 @@ impl SessionSupervisor {
                         Ok(())
                     });
             }
+            session_profile
+                .allowlist
+                .retain(|cap| !cap.starts_with("local.memory."));
+            if let Some(id) = origin["memorySnapshotId"].as_str() {
+                let home = self.data_home.clone();
+                let ws = workspace_id.to_owned();
+                let binding = std::path::PathBuf::from(
+                    plan["originWorkspacePath"]
+                        .as_str()
+                        .ok_or_else(|| ProjectError::code("invalid_workspace"))?,
+                );
+                let plan = plan_id.clone();
+                let session = session_id.to_owned();
+                let id = id.to_owned();
+                // Pre-2.0 snapshots have no admitted reference set. Their historical bodies stay local.
+                if origin["governedMemorySnapshot"] == true {
+                    let (_, data) =
+                        crate::memory::worker::resolve(&home, &ws, &binding, &plan, &session, &id)?;
+                    if !data.is_empty() {
+                        let db = crate::memory::proposal::existing_governance(&home)?;
+                        let scope = crate::bot_memory_scope(&home, &ws)?;
+                        let frozen = db
+                            .snapshot(&scope, &id)
+                            .map_err(|e| ProjectError::code(e.as_str()))?
+                            .ok_or_else(|| ProjectError::code("worker_memory_unavailable"))?;
+                        if let Some(matter) = origin["matterId"].as_str() {
+                            crate::matter::MatterService::new(&home)
+                                .bind_worker_memory(&ws, matter, &frozen.payload.refs)
+                                .map_err(|_| ProjectError::code("worker_memory_unavailable"))?;
+                        }
+                        let expected = data.clone();
+                        runtime = runtime.with_delegated_memory(
+                            data,
+                            move || {
+                                let (gate, live) = crate::memory::worker::resolve(
+                                    &home, &ws, &binding, &plan, &session, &id,
+                                )
+                                .map_err(|_| {
+                                    peer_runtime::model::ModelError::new(
+                                        "worker_memory_unavailable",
+                                    )
+                                })?;
+                                if expected != live {
+                                    return Err(peer_runtime::model::ModelError::new(
+                                        "worker_memory_changed",
+                                    ));
+                                }
+                                Ok(Box::new(gate))
+                            },
+                            move || {
+                                let at = crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+                                for reference in &frozen.payload.refs {
+                                    db.record_attribution(
+                                        reference,
+                                        &frozen.id,
+                                        "auto_injected",
+                                        at,
+                                    )
+                                    .map_err(|_| {
+                                        peer_runtime::model::ModelError::new(
+                                            "worker_memory_receipt_failed",
+                                        )
+                                    })?;
+                                }
+                                Ok(())
+                            },
+                        );
+                    }
+                }
+            }
             let conv_res = Box::pin(
                 runtime.execute_leased_worker(
                     &ConversationOptions {
@@ -3321,18 +3563,13 @@ impl SessionSupervisor {
             let mut conv_out = match conv_res {
                 Ok(out) => out,
                 Err(err) => {
-                    if cancel.is_cancelled() || err.0 == "CANCELLED" {
-                        let _ = self.cancel_session_on_abort(workspace_id, session_id);
-                    } else {
-                        let _ = self.fail_session(
-                            workspace_id,
-                            session_id,
-                            err.0,
-                            err.failure_message()
-                                .unwrap_or("The host could not run the delegated task."),
-                            holds_lease,
-                        );
-                    }
+                    self.record_episode_error(
+                        &plan_id,
+                        &plan,
+                        &owns_lease,
+                        cancel.is_cancelled(),
+                        err,
+                    )?;
                     return Err(err.into());
                 }
             };
@@ -3402,6 +3639,7 @@ impl SessionSupervisor {
             }
             let question = conv_out.parent_question;
             let status: &'static str = match conv_out.error {
+                _ if cancel.is_cancelled() => "cancelled",
                 None if question.is_some() => "waiting_agent",
                 None => "completed",
                 Some("CANCELLED") => "cancelled",
@@ -3430,6 +3668,10 @@ impl SessionSupervisor {
         let verification;
         let mut transition = Some(self.transition_lock()?);
         if let Ok(mut updated) = self.read_plan(&plan_id) {
+            if !owns_lease() {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            Self::check_episode_generation(&plan, &updated)?;
             if let Some(waiting) = self.coordination_stopped_episode(&updated) {
                 return Ok(EpisodeOutcome {
                     status: waiting,
@@ -3463,9 +3705,18 @@ impl SessionSupervisor {
                 && let Some(seq) = origin["pendingSteerSeq"].as_u64()
                 && let Some(conversation) = worker_conv_id.as_deref()
                 && self.load_worker_checkpoint(&updated)?.is_some()
-                && !crate::read_full_conversation_messages(&self.conversations, conversation)?
-                    .iter()
-                    .any(|message| message["steerSeq"] == seq)
+                && !self
+                    .conversations
+                    .fold_committed(
+                        conversation,
+                        || false,
+                        |found, row, _| {
+                            *found |= row["followUpEpoch"] == origin["pendingSteerEpoch"]
+                                && row["steerSeq"] == seq;
+                            Ok(())
+                        },
+                    )?
+                    .0
             {
                 updated["delegationOrigin"]["continueWorkerConversation"] = json!(true);
                 updated["delegationOrigin"]["phase"] = json!("queued");
@@ -3486,6 +3737,9 @@ impl SessionSupervisor {
                 .saturating_add(outcome.tool_calls as u64);
             updated["delegationOrigin"]["workerTurnsUsed"] = json!(turns_used);
             updated["delegationOrigin"]["workerTurnLimit"] = json!(max_turns.max(1));
+            if let Some(conversation) = worker_conv_id.as_deref() {
+                self.bind_browser_review(&mut updated, conversation)?;
+            }
             if outcome.status == "waiting_agent" {
                 if let Some(ref wcid) = worker_conv_id {
                     updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
@@ -3549,6 +3803,11 @@ impl SessionSupervisor {
             }
             if final_status == "completed" {
                 let review = self.observe_delivery_review(&updated);
+                if updated["delegationOrigin"]["matterId"].is_string() {
+                    updated["matterResultGit"] =
+                        crate::worktree::candidate_worktree_revision(&updated["deliveryBinding"])
+                            .unwrap_or(Value::Null);
+                }
                 self.evaluate_deterministic_criteria(&mut updated);
                 let mut ev_refs = self.indexed_evidence_refs_for_plan(&updated);
                 let has_model_review = updated["successCriteria"]
@@ -3560,7 +3819,11 @@ impl SessionSupervisor {
                 // verifier; these sessions are delivered on the gate (ADR 137 D1).
                 let verifier_not_required =
                     crate::acceptance::independent_verifier_not_required(&updated);
-                if !verifier_not_required && (verifier_model.is_some() || has_model_review) {
+                if !verifier_not_required
+                    && (verifier_model.is_some()
+                        || has_model_review
+                        || crate::acceptance::browser_review_required(&updated))
+                {
                     // Keep plan status non-terminal while verifying so watchdog/UI
                     // never project premature `result_ready` or wake before verification ends.
                     updated["status"] = json!("executing");
@@ -3816,6 +4079,30 @@ impl SessionSupervisor {
         }
     }
 
+    fn bind_browser_review(
+        &self,
+        plan: &mut Value,
+        conversation: &str,
+    ) -> Result<(), ProjectError> {
+        if crate::acceptance::browser_review_required(plan) {
+            return Ok(());
+        }
+        let (call, _) = self.conversations.fold_committed(
+            conversation,
+            || None,
+            |found, row, _| {
+                if found.is_none() {
+                    *found = crate::acceptance::browser_interaction_call(&row).map(str::to_owned);
+                }
+                Ok(())
+            },
+        )?;
+        if let Some(call) = call {
+            plan["delegationOrigin"]["browserInteractionCallId"] = json!(call);
+        }
+        Ok(())
+    }
+
     pub fn indexed_evidence_refs(&self, plan_id: &str) -> HashSet<String> {
         EvidenceIndexStore::new(&self.data_home)
             .refs_for_plan_and_conversations(Some(plan_id), &[], None)
@@ -3838,6 +4125,13 @@ impl SessionSupervisor {
         EvidenceIndexStore::new(&self.data_home)
             .refs_for_plan_and_conversations(plan_id, &conv_ids, None)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn transition_lock_for_matter(
+        &self,
+    ) -> crate::matter::Result<std::sync::MutexGuard<'_, ()>> {
+        self.transition_lock()
+            .map_err(|error| crate::matter::MatterError::Rejected(error.code))
     }
 
     /// Evaluate verification verdict + acceptance decision from canonical plan & host Evidence index,
@@ -3910,6 +4204,12 @@ impl SessionSupervisor {
             return Err(ProjectError::code("session_superseded"));
         }
         let plan_id = plan["planId"].as_str().unwrap_or("").to_owned();
+        if let Some(worker) = plan["delegationOrigin"]["workerConversationId"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            self.bind_browser_review(&mut plan, &worker)?;
+        }
         let evidence = self.indexed_evidence_refs_for_plan(&plan);
         let profile = self.profiles.read(workspace_id);
         let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
@@ -3977,7 +4277,7 @@ impl SessionSupervisor {
             plan["manualConfirmations"] = Value::Array(confirmations);
         }
 
-        let decision = decide_session_acceptance(
+        let mut decision = decide_session_acceptance(
             &AcceptanceFacts {
                 plan: &plan,
                 session_id,
@@ -4004,6 +4304,18 @@ impl SessionSupervisor {
         );
 
         let already_accepted = plan["resultAcceptance"]["acceptedAt"].as_str().is_some();
+        if !already_accepted
+            && derive_session_status(&plan) == "result_ready"
+            && !crate::matter::MatterService::new(&self.data_home).permits_acceptance(
+                self,
+                workspace_id,
+                &plan,
+            )
+        {
+            decision.accepted_by = None;
+            decision.close_gate_passed = false;
+            decision.reasons.push("matter_review_required".to_owned());
+        }
         let at = now_iso();
         plan["delegationOrigin"]["independentVerifier"] = json!(verifier_state);
         if !already_accepted
@@ -4016,6 +4328,9 @@ impl SessionSupervisor {
                 "verdictRef": decision.verdict_ref,
                 "mode": decision.mode,
             });
+            if plan["delegationOrigin"]["matterId"].is_string() {
+                plan["resultAcceptance"]["resultRevision"] = plan["updatedAt"].clone();
+            }
             if plan["status"].as_str() == Some("completed") {
                 plan["delegationOrigin"]["phase"] = json!("accepted");
             }
@@ -4064,7 +4379,8 @@ impl SessionSupervisor {
             .unwrap_or(session_id);
         Ok(WorkSessionReport {
             summary: self.summarize(&plan),
-            task_brief: plan["goal"].as_str().unwrap_or("").to_owned(),
+            task_brief: crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or(""))
+                .to_owned(),
             delivery_binding: crate::session_projection::session_delivery_binding(&plan),
             working_plan: WorkingPlanStore::new(&self.data_home)
                 .read(worker_cid)
@@ -4692,6 +5008,118 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn shadow_session_dependencies_batch() {
+        fn oracle(
+            plan: &Value,
+            workspace_id: &str,
+            summaries: &[WorkSessionSummary],
+        ) -> Option<String> {
+            let deps = plan["delegationOrigin"]["dependsOn"].as_array()?;
+            let mut by_session: HashMap<&str, &WorkSessionSummary> = HashMap::new();
+            for s in summaries {
+                if s.workspace_id == workspace_id && !s.session_id.is_empty() {
+                    by_session.insert(s.session_id.as_str(), s);
+                }
+            }
+            let mut has_failed = false;
+            for dep in deps {
+                let Some(dep_id) = dep.as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(found) = by_session.get(dep_id) else {
+                    return Some("dependency_missing".to_owned());
+                };
+                if matches!(found.status.as_str(), "failed" | "cancelled") {
+                    has_failed = true;
+                }
+            }
+            has_failed.then(|| "dependency_failed".to_owned())
+        }
+
+        let sup = SessionSupervisor::new(std::path::Path::new("."), None);
+        let template = sup.summarize(&json!({}));
+        let rows: Vec<_> = (0..2000)
+            .map(|i| {
+                let mut row = template.clone();
+                row.session_id = format!("s{}", i % 401);
+                row.workspace_id = format!("ws{}", i % 4);
+                row.status = ["running", "failed", "cancelled"][i % 3].into();
+                row
+            })
+            .collect();
+        let plans: Vec<_> = (0..200).map(|i| json!({"delegationOrigin":{"dependsOn":[format!("s{i}"), if i % 7 == 0 { "absent" } else { "s12" }]}})).collect();
+        let t = std::time::Instant::now();
+        let full: Vec<_> = plans.iter().map(|p| oracle(p, "ws0", &rows)).collect();
+        let baseline = t.elapsed();
+        let t = std::time::Instant::now();
+        let index = SessionDependencies::new(&rows);
+        assert_eq!(
+            index.queue_reason(&json!({"delegationOrigin":{"dependsOn":[null, ""]}}), "ws0"),
+            None
+        );
+        assert!(index.statuses.get().is_none());
+        let actual: Vec<_> = plans.iter().map(|p| index.queue_reason(p, "ws0")).collect();
+        let elapsed = t.elapsed();
+        assert_eq!(actual, full);
+        eprintln!("session S=2000 Q=200 full={baseline:?} lazy={elapsed:?}");
+    }
+
+    #[test]
+    fn browser_review_is_reconstructed_from_committed_worker_results() {
+        let home = tempdir().unwrap();
+        let at = now_iso();
+        let store = ConversationStore::new(home.path());
+        let worker = store
+            .create(
+                &NewConversation {
+                    title: "Worker",
+                    workspace_path: None,
+                    mode: "chat",
+                    created_at: &at,
+                },
+                None,
+            )
+            .unwrap();
+        let id = worker["id"].as_str().unwrap();
+        let append = |call: &str, capability: &str, status: &str, dispatch: &str, allowed: bool| {
+            let grant = format!("grant-{call}");
+            store.append_message_idempotent(id, &json!({
+                "id":call, "role":"assistant", "content":"local.browser.interact",
+                "createdAt":at, "segments":[{"type":"tool-call","toolCallId":call,
+                    "result":{"toolCallId":call,"capabilityId":capability,"status":status,
+                        "evidence":{"toolCallId":call,"permissionGrantId":grant,"dispatchOutcome":dispatch}}}],
+                "permissionGrants":[{"toolCallId":call,"grantId":grant,"granted":allowed}]
+            }), &at, None).unwrap();
+        };
+        let mut plan = json!({"delegationOrigin":{"workerConversationId":id}});
+        append("read", "local.web.fetch", "success", "dispatched", true);
+        append(
+            "denied",
+            "local.browser.interact",
+            "denied",
+            "not_dispatched",
+            false,
+        );
+        append(
+            "stale",
+            "local.browser.interact",
+            "failed",
+            "not_dispatched",
+            true,
+        );
+        let reopened = || SessionSupervisor::new(home.path(), None);
+        reopened().bind_browser_review(&mut plan, id).unwrap();
+        assert!(crate::acceptance::independent_verifier_not_required(&plan));
+        append("click", "local.browser.interact", "failed", "unknown", true);
+        reopened().bind_browser_review(&mut plan, id).unwrap();
+        assert!(!crate::acceptance::independent_verifier_not_required(&plan));
+        assert_eq!(
+            plan["delegationOrigin"]["browserInteractionCallId"],
+            "click"
+        );
+    }
+
+    #[test]
     fn supervisor_spawns_approves_promotes_and_controls_sessions() {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("workspace");
@@ -4804,7 +5232,7 @@ mod tests {
         assert_eq!(project()["startedAt"], started_at);
         let active = sup.to_bot_list_session(
             sup.all_delegated_summaries().into_iter().next().unwrap(),
-            &[],
+            &SessionDependencies::new(&[]),
             &mut HashMap::new(),
             &mut HashMap::new(),
         );

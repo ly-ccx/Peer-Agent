@@ -1,9 +1,10 @@
+import { setBotTheme } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { BOT_AVATAR_COLORS, BOT_AVATAR_SHAPES } from '@peer-agent/protocol';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 
@@ -99,7 +100,7 @@ const env = {
 };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.VITE_DEV_SERVER_URL;
-const electron = await _electron.launch({ args: [entry], env, cwd: desktop, timeout: 30000 });
+const electron = await launchElectronTest({ args: [entry], env, cwd: desktop, timeout: 30000 });
 electron.process().stderr?.on('data', chunk => process.stderr.write(chunk));
 let page;
 try {
@@ -139,7 +140,7 @@ try {
   await page.locator('.conversation-search').waitFor({ state: 'hidden' });
 
   const theme = async (value) => {
-    if (await page.locator('html').getAttribute('data-theme') !== value) await page.locator('.bot-dock-theme').click();
+    if (await page.locator('html').getAttribute('data-theme') !== value) await setBotTheme(page, value);
     await page.locator(`html[data-theme="${value}"]`).waitFor({ state: 'attached' });
   };
   const shot = async (surface, scheme) => {
@@ -157,7 +158,7 @@ try {
   await bot.click();
   const feed = page.locator('.bot-inline-worker-row');
   await feed.last().waitFor();
-  assert.deepEqual(await feed.locator('.bot-inline-worker-status').allTextContents(), ['执行中', '待你确认', '核验未通过']);
+  assert.deepEqual(await feed.locator('.bot-inline-worker-status').allTextContents(), ['执行中', '待你确认', '结果未通过检查']);
   assert.equal(await feed.locator('[data-executor-kind="peer"]').count(), 3);
   const alignment = await feed.first().evaluate(row => {
     const body = row.closest('.bot-continuous-reply').querySelector('.bot-reply-text');
@@ -167,7 +168,7 @@ try {
   });
   assert.deepEqual(alignment, [0, '0px', 'rgba(0, 0, 0, 0)']);
   await electron.evaluate(() => { globalThis.setADR135Status('verifying'); });
-  await feed.first().getByText('核验中', { exact: true }).waitFor();
+  await feed.first().getByText('正在核对结果', { exact: true }).waitFor();
   await electron.evaluate(() => { globalThis.setADR135Status('running'); });
   await feed.first().getByText('执行中').waitFor();
   await feed.first().hover();
@@ -203,35 +204,44 @@ try {
   await draft.clear();
 
   const drawer = page.locator('.bot-drawer-body');
-  await page.locator('[data-profile-drawer]').click();
-  const overview = drawer.getByRole('tab', { name: '概况', exact: true });
-  const settings = drawer.getByRole('tab', { name: '设置', exact: true });
+  await page.getByRole('button', { name: '机器人设置', exact: true }).click();
+  const general = drawer.getByRole('tab', { name: '通用', exact: true });
+  const brain = drawer.getByRole('tab', { name: '大脑与能力', exact: true });
+  const modal = page.getByRole('dialog', { name: '小猫形象工坊' });
+  const customize = drawer.getByRole('button', { name: '更换形象', exact: true });
   for (const scheme of ['light', 'dark']) {
     await theme(scheme);
-    await overview.click();
-    await drawer.locator('.bot-overview-details').waitFor();
+    await general.click();
+    await drawer.locator('.bot-settings-hero').waitFor();
     await shot('drawer-overview', scheme);
-    await settings.click();
-    const avatar = drawer.locator('.bot-avatar-settings .bot-avatar');
-    await avatar.waitFor();
-    assert.equal(await avatar.evaluate(node => node.getBoundingClientRect().width), 56);
-    const headers = drawer.locator('.bot-model-settings-head:visible');
+    await brain.click();
+    assert.equal(await drawer.locator('.bot-model-settings-head:visible').count(), 1);
+    await drawer.locator('.bot-model-advanced summary').click();
+    const headers = drawer.locator('.bot-model-settings-head:visible').filter({ has: drawer.getByText(/^(对话模型|任务执行|复核)$/) });
     assert.equal(await headers.count(), 3);
     for (const header of await headers.all()) {
       const source = header.locator('.bot-model-source');
       assert.equal(await source.innerText(), '跟随全局');
       assert.equal(await header.locator('..').locator('.bot-model-control .bot-model-source').count(), 0);
     }
+    await general.click();
+    await customize.click();
+    const hero = modal.locator('.bot-cat-hero-portrait');
+    await hero.waitFor();
+    assert.ok([74, 84].includes(await hero.evaluate(node => node.getBoundingClientRect().width)));
     await shot('drawer', scheme);
+    await modal.getByRole('button', { name: '完成', exact: true }).click();
+    await modal.waitFor({ state: 'detached' });
   }
-  const preview = drawer.locator('.bot-avatar-settings .bot-avatar');
+  await customize.click();
+  const preview = modal.locator('.bot-cat-hero-portrait .bot-avatar');
   const initialBreed = await preview.getAttribute('data-avatar-breed');
-  const swatch = drawer.locator('.bot-avatar-color').nth(1);
+  const swatch = modal.locator('.bot-avatar-color').nth(1);
   await swatch.click();
   await page.waitForFunction(() => document.querySelectorAll('.bot-avatar-color')[1]?.ariaPressed === 'true');
   assert.equal(await preview.getAttribute('data-avatar-breed'), initialBreed);
-  await drawer.getByRole('button', { name: '重新生成', exact: true }).click();
-  await page.waitForFunction(breed => document.querySelector('.bot-avatar-settings .bot-avatar')?.dataset.avatarBreed !== breed, initialBreed);
+  await modal.getByRole('button', { name: '随机搭配', exact: true }).click();
+  await page.waitForFunction(breed => document.querySelector('.bot-cat-hero-portrait .bot-avatar')?.dataset.avatarBreed !== breed, initialBreed);
   assert.deepEqual(errors, []);
   console.log('ADR 135 screenshots and isolated Electron checks passed.');
 } catch (error) {

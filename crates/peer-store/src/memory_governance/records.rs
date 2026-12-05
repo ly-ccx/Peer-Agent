@@ -1,12 +1,15 @@
 //! Typed native APIs for the remaining device-owned records.
 use super::{
-    DbResult, MemoryGovernance, Result, admit_ref, epoch, from_json, insert_link, safe_id,
+    DbResult, MemoryGovernance, Result, admit_ref, epoch, from_json, insert_link, purged, safe_id,
     safe_identity, safe_json,
 };
 use peer_protocol::memory::{MemoryErrorCode as Code, MemoryRef, MemoryRevision, MemoryScopeKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use time::{Date, Duration as CivilDuration, format_description::well_known::Iso8601};
+
+type LegacyPageUsage = std::collections::BTreeMap<MemoryRef, (u64, Option<i64>, u64)>;
+type RetrievalUsage = std::collections::BTreeMap<(String, String), (u64, Option<i64>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateChannel {
@@ -135,6 +138,9 @@ impl MemoryGovernance {
         let refs = safe_json(&record.refs)?;
         let key = scope_owner_key(&record.scope, &record.id)?;
         self.write(cancelled, |tx| {
+            if purged(tx,&record.scope,&self.purge_token(&record.scope,&record.id))? {
+                return Err(Code::Purged.into());
+            }
             for identity in identities {
                 self.admit_compatibility_identity(tx, &record.scope, identity)?;
             }
@@ -156,24 +162,173 @@ impl MemoryGovernance {
         })
     }
 
+    pub fn record_attribution(
+        &self,
+        reference: &MemoryRef,
+        turn: &str,
+        event: &str,
+        at: i64,
+    ) -> Result<()> {
+        safe_identity(turn)?;
+        if !matches!(
+            event,
+            "auto_injected"
+                | "explicit_read"
+                | "learned"
+                | "user_corrected"
+                | "cited"
+                | "confirmed"
+        ) {
+            return Err(Code::NotEligible);
+        }
+        let op = MemoryRevision::from_bytes(&safe_json(&(reference, turn, event))?);
+        self.write(&||false,|tx|{
+            self.check_sources(tx,&reference.scope_key,[reference])?;
+            tx.execute("INSERT OR IGNORE INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,new_revision,state,occurred_ms) VALUES (?1,0,?2,?3,?4,?5,?6,'committed',?7)",params![op.as_str(),reference.scope_key.as_str(),event,turn,reference.id,reference.revision.as_str(),at])?;
+            insert_link(tx,"audit",&super::journal_key(op.as_str(),0),reference)
+        })
+    }
+
+    pub fn was_learned(&self, reference: &MemoryRef, turn: &str) -> Result<bool> {
+        self.read(|conn|Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3 AND actor_ref=?4 AND kind='learned' AND state='committed')",params![reference.scope_key.as_str(),reference.id,reference.revision.as_str(),turn],|r|r.get(0))?))
+    }
+    pub fn confirmations(&self, reference: &MemoryRef) -> Result<u64> {
+        self.read(|conn|Ok(conn.query_row("SELECT COUNT(DISTINCT actor_ref) FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3 AND kind='confirmed' AND state='committed'",params![reference.scope_key.as_str(),reference.id,reference.revision.as_str()],|row|row.get(0))?))
+    }
+
+    pub fn usage(&self, reference: &MemoryRef) -> Result<(u64, Option<i64>, u64)> {
+        self.read(|conn|{
+            self.check_sources(conn,&reference.scope_key,[reference])?;
+            Ok(conn.query_row("SELECT COUNT(DISTINCT CASE WHEN kind IN ('auto_injected','explicit_read','cited') THEN actor_ref END),MAX(CASE WHEN kind IN ('auto_injected','explicit_read','cited') THEN occurred_ms END),COUNT(DISTINCT CASE WHEN kind='user_corrected' THEN actor_ref END) FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3 AND state='committed'",params![reference.scope_key.as_str(),reference.id,reference.revision.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        })
+    }
+
+    /// Select the curator's own channel before limiting, so unrelated proposals cannot starve it.
+    pub fn verification_queue(&self, scope: &MemoryScopeKey, limit: usize) -> Result<Vec<String>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT candidate_id FROM candidates WHERE scope_key=?1 AND channel='B' AND state='queued' AND (json_extract(CAST(payload AS TEXT),'$.sourceKind')='episode' OR (json_extract(CAST(payload AS TEXT),'$.sourceKind')='matter_delivery' AND json_extract(CAST(payload AS TEXT),'$.trust')='verified')) ORDER BY updated_ms,candidate_id LIMIT ?2")?;
+            Ok(stmt.query_map(params![scope.as_str(),limit.min(256)],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn turn_attributions(
+        &self,
+        scope: &MemoryScopeKey,
+        turn: &str,
+    ) -> Result<Vec<(String, MemoryRef)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT kind,target_id,new_revision FROM audit_log WHERE actor_ref=?1 AND scope_key=?2 AND state='committed' AND kind IN ('auto_injected','explicit_read','user_corrected') ORDER BY kind,target_id")?;
+            let mut result = Vec::new();
+            for row in stmt.query_map(params![turn,scope.as_str()],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))? {
+                let (kind,id,sha)=row?;
+                let reference=MemoryRef{scope_key:scope.clone(),id,revision:MemoryRevision::try_from(sha)?};
+                if self.check_sources(conn,scope,[&reference]).is_ok() {result.push((kind,reference));}
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn candidate_ids(
+        &self,
+        scope: &MemoryScopeKey,
+        state: CandidateState,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let state = serde_json::to_value(state).map_err(|_| Code::MemoryGovernanceUnavailable)?;
+        self.read(|conn|{
+            let mut stmt=conn.prepare("SELECT candidate_id FROM candidates WHERE scope_key=?1 AND state=?2 ORDER BY updated_ms,candidate_id LIMIT ?3")?;
+            Ok(stmt.query_map(params![scope.as_str(),state.as_str(),limit.min(256)],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn candidate(&self, scope: &MemoryScopeKey, id: &str) -> Result<Option<CandidateRecord>> {
         safe_id(id)?;
-        self.read(|conn| {
-            type CandidateRow = (u64, String, Option<String>, String, String, Option<Vec<u8>>, Vec<u8>, i64, i64);
-            let row: Option<CandidateRow> = conn.query_row(
+        self.read(|conn| self.read_candidate(conn, scope, id))
+    }
+
+    fn read_candidate(
+        &self,
+        conn: &Connection,
+        scope: &MemoryScopeKey,
+        id: &str,
+    ) -> DbResult<Option<CandidateRecord>> {
+        type CandidateRow = (
+            u64,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<Vec<u8>>,
+            Vec<u8>,
+            i64,
+            i64,
+        );
+        let row: Option<CandidateRow> = conn.query_row(
                 "SELECT revision,user_key,preference_key,channel,state,payload,source_refs,created_ms,updated_ms
                  FROM candidates WHERE scope_key=?1 AND candidate_id=?2",
                 params![scope.as_str(), id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
                     row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
             ).optional()?;
-            row.map(|(revision, user_key, preference_key, channel, state, payload, refs, created_ms, updated_ms)| Ok(CandidateRecord {
-                scope: scope.clone(), id: id.into(), revision, user_key, preference_key,
-                channel: CandidateChannel::try_from(channel)?,
-                state: serde_json::from_value(Value::String(state)).map_err(|_| Code::MemoryGovernanceUnavailable)?,
-                payload: payload.as_deref().map(from_json).transpose()?, refs: from_json(&refs)?,
-                created_ms, updated_ms,
-            })).transpose()
+        row.map(
+            |(
+                revision,
+                user_key,
+                preference_key,
+                channel,
+                state,
+                payload,
+                refs,
+                created_ms,
+                updated_ms,
+            )| {
+                let refs: Vec<MemoryRef> = from_json(&refs)?;
+                self.check_sources(conn, scope, &refs)?;
+                Ok(CandidateRecord {
+                    scope: scope.clone(),
+                    id: id.into(),
+                    revision,
+                    user_key,
+                    preference_key,
+                    channel: CandidateChannel::try_from(channel)?,
+                    state: serde_json::from_value(Value::String(state))
+                        .map_err(|_| Code::MemoryGovernanceUnavailable)?,
+                    payload: payload.as_deref().map(from_json).transpose()?,
+                    refs,
+                    created_ms,
+                    updated_ms,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    /// Count every reviewable candidate while materializing just the first page.
+    /// The count and rows use the same suppression and live source checks.
+    pub fn pending_review_page<T>(
+        &self,
+        scope: &MemoryScopeKey,
+        day: Date,
+        project: impl Fn(&CandidateRecord) -> Option<T>,
+    ) -> Result<(usize, Vec<T>)> {
+        let day = civil_day(day)?;
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut q = tx.prepare("SELECT candidate_id FROM candidates c WHERE scope_key=?1 AND state='pending'
+                AND NOT EXISTS(SELECT 1 FROM suppression s WHERE s.user_key=c.user_key AND s.preference_key=c.preference_key
+                    AND s.rejected_day<=?2 AND ?2<s.until_day) ORDER BY updated_ms,candidate_id")?;
+            let mut count = 0;
+            let mut page = Vec::new();
+            for id in q.query_map(params![scope.as_str(),day], |row| row.get::<_,String>(0))? {
+                let id = id?;
+                safe_id(&id)?;
+                if let Some(record) = self.read_candidate(&tx, scope, &id)?
+                    && let Some(row) = project(&record) {
+                    count += 1;
+                    if page.len() < 128 { page.push(row); }
+                }
+            }
+            Ok((count, page))
         })
     }
 
@@ -430,4 +585,120 @@ fn civil_day(date: Date) -> Result<String> {
         return Err(Code::InvalidRevision);
     }
     Ok(value)
+}
+
+fn read_usage(conn: &Connection, scope: &MemoryScopeKey) -> DbResult<RetrievalUsage> {
+    let mut query = conn.prepare(
+        "SELECT target_id, new_revision, COUNT(DISTINCT actor_ref), MAX(occurred_ms)
+        FROM audit_log WHERE scope_key=? AND state='committed'
+        AND kind IN ('auto_injected','explicit_read','cited') GROUP BY target_id, new_revision",
+    )?;
+    let rows = query.query_map([scope.as_str()], |row| {
+        Ok(((row.get(0)?, row.get(1)?), (row.get(2)?, row.get(3)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+impl MemoryGovernance {
+    pub fn retrieval_usage(&self, scope: &MemoryScopeKey) -> Result<RetrievalUsage> {
+        self.read(|conn| read_usage(conn, scope))
+    }
+
+    pub fn existing_retrieval_usage(
+        root: &std::path::Path,
+        scope: &MemoryScopeKey,
+    ) -> Result<RetrievalUsage> {
+        Ok(Self::with_existing_reader(root, |conn| read_usage(conn, scope))?.unwrap_or_default())
+    }
+
+    /// Read the management page in one SQLite snapshot. Reopening governance
+    /// and resolving the device key for every row can monopolize the host.
+    pub fn legacy_page_usage(&self, references: &[MemoryRef]) -> Result<LegacyPageUsage> {
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut usage = LegacyPageUsage::new();
+            let mut by_scope = std::collections::BTreeMap::new();
+            for r in references {
+                by_scope
+                    .entry(&r.scope_key)
+                    .or_insert_with(Vec::new)
+                    .push(r);
+            }
+            for (scope, refs) in by_scope {
+                let fenced = epoch(&tx, scope)? != 0;
+                let mut query = tx.prepare(
+                    "SELECT target_id, new_revision,
+                        COUNT(DISTINCT CASE WHEN kind!='user_corrected' THEN actor_ref END),
+                        MAX(CASE WHEN kind!='user_corrected' THEN occurred_ms END),
+                        COUNT(DISTINCT CASE WHEN kind='user_corrected' THEN actor_ref END)
+                    FROM audit_log WHERE scope_key=? AND state='committed'
+                    AND kind IN ('auto_injected','explicit_read','cited','user_corrected')
+                    GROUP BY target_id,new_revision",
+                )?;
+                let counted = query
+                    .query_map([scope.as_str()], |row| {
+                        Ok((
+                            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                            (
+                                row.get::<_, u64>(2)?,
+                                row.get::<_, Option<i64>>(3)?,
+                                row.get::<_, u64>(4)?,
+                            ),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+                for r in refs {
+                    if fenced
+                        && (super::identity_revoked(&tx, scope, &r.id)?
+                            || super::retired_legacy_revision(&tx, r)?
+                            || purged(&tx, scope, &self.purge_token(scope, &r.id))?)
+                    {
+                        continue;
+                    }
+                    let stats = counted
+                        .get(&(r.id.clone(), r.revision.as_str().into()))
+                        .copied()
+                        .unwrap_or_default();
+                    usage.insert(r.clone(), stats);
+                }
+            }
+            Ok(usage)
+        })
+    }
+
+    pub fn last_consolidation(&self, scope: &MemoryScopeKey) -> Result<Option<(i64, usize)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT occurred_ms,CAST(safe_receipt AS INTEGER) FROM audit_log WHERE scope_key=?
+                 AND kind='consolidation' ORDER BY occurred_ms DESC LIMIT 1",
+                [scope.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })
+    }
+    pub fn complete_consolidation(
+        &self,
+        scope: &MemoryScopeKey,
+        batch: &str,
+        at: i64,
+        count: usize,
+    ) -> Result<()> {
+        self.write(&|| false, |t| {t.execute("INSERT INTO
+                 audit_log(operation_id,step,scope_key,kind,actor_ref,batch_id,state,occurred_ms,safe_receipt)
+                 VALUES(?,0,?,'consolidation','maintenance',?,'committed',?,?)",params![format!("done-{batch}"),scope.as_str(),batch,at,count])?;Ok(())})
+    }
+    pub fn record_expiry(&self, r: &MemoryRef, batch: &str, at: i64, prior: &Value) -> Result<()> {
+        let op = format!(
+            "expired-{}",
+            MemoryRevision::from_bytes(&safe_json(r)?).as_str()
+        );
+        self.write(&|| false, |t| {
+            self.check_sources(t,&r.scope_key,[r])?;
+            t.execute("INSERT OR IGNORE INTO
+                 audit_log(operation_id,step,scope_key,kind,actor_ref,target_id,prior_revision,batch_id,state,occurred_ms,prior_image)
+                 VALUES(?,0,?,'expire','maintenance',?,?,?,'committed',?,?)",params![op,r.scope_key.as_str(),r.id,r.revision.as_str(),batch,at,safe_json(prior)?])?;
+            insert_link(t,"audit",&super::journal_key(&op,0),r)
+        })
+    }
 }

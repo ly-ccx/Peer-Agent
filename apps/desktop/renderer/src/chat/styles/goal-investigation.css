@@ -86,7 +86,7 @@
   background: color-mix(in srgb, var(--glass-popover) 82%, transparent);
   backdrop-filter: blur(var(--blur-popover)) saturate(var(--blur-saturate, 1.6));
   -webkit-backdrop-filter: blur(var(--blur-popover)) saturate(var(--blur-saturate, 1.6));
-  box-shadow: var(--shadow-popover, 0 2px 12px rgba(26, 29, 33, 0.06)), var(--glass-edge-highlight);
+  box-shadow: var(--shadow-popover), var(--glass-edge-highlight);
   /* 入场动画挂卡片自身而非 .goal-investigation-cards 祖先，见该容器处的说明。 */
   animation: motion-enter-rise var(--za-motion-medium) var(--za-ease-out) backwards;
   color: var(--graphite-base);

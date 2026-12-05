@@ -22,15 +22,10 @@ export interface BotChatTouchBarProps {
 export interface TaskWorkspaceTouchBarProps {
   readonly kind: 'task';
   readonly session: DrawerSession;
-  readonly scopeOpen: boolean;
   readonly hasPendingApproval: boolean;
-  readonly approvalBusy?: boolean;
   readonly verifyBusy?: boolean;
   readonly cancelBusy?: boolean;
   readonly i18n: I18nRuntime;
-  readonly onOpenScope: () => void;
-  readonly onApprove?: () => void;
-  readonly onReject?: () => void;
   readonly onVerify?: () => void;
   readonly onCancel?: MouseEventHandler<HTMLButtonElement>;
   readonly onCiteToBot?: () => void;
@@ -44,31 +39,25 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
 
   if (props.kind === 'bot') {
     const summary = summarizeActiveSessions(props.activeTasks, props.i18n);
-    const isIdle = summary.total === 0;
-    const summaryText = isIdle ? (isZh ? '无进行中任务' : 'No active tasks')
-      : [isZh ? `${summary.total} 个任务` : `${summary.total} ${summary.total === 1 ? 'task' : 'tasks'}`, ...summary.segments].join(' · ');
+    if (summary.total === 0) return null;
+    const summaryText = [isZh ? `${summary.total} 个任务` : `${summary.total} ${summary.total === 1 ? 'task' : 'tasks'}`, ...summary.segments].join(' · ');
 
     return (
-      <div className="bot-touchbar-strip bot-touchbar-summary" role="toolbar" aria-label={isZh ? 'Bot 快捷栏' : 'Bot Touch Bar'}>
+      <div className="bot-touchbar-strip bot-touchbar-summary" role="toolbar" aria-label={isZh ? '机器人快捷操作' : 'Bot Touch Bar'}>
         <div className="bot-tb-left">
           <button
             ref={props.activeTriggerRef}
             type="button"
-            className={`bot-tb-status${isIdle ? ' is-idle' : ''}${props.trayMode === 'active' ? ' is-open' : ''}`}
-            title={!isIdle ? summaryText : undefined}
-            disabled={isIdle}
+            className={`bot-tb-status${props.trayMode === 'active' ? ' is-open' : ''}`}
+            title={summaryText}
             aria-expanded={props.trayMode === 'active'}
-            onClick={() => !isIdle && props.onToggleTray('active')}
+            onClick={() => props.onToggleTray('active')}
           >
-            {!isIdle ? (
-              <span className="bot-tb-glyph" data-tone={summary.leadTone}>
+            <span className="bot-tb-glyph" data-tone={summary.leadTone}>
                 <ExecutorIcon size={13} title={executorDisplayName('peer', isZh)} />
-              </span>
-            ) : null}
+            </span>
             <span className="bot-tb-status-text">{summaryText}</span>
-            {!isIdle ? (
-              <PeerIcon name={props.trayMode === 'active' ? 'chevronDown' : 'chevronUp'} size={12} />
-            ) : null}
+            <PeerIcon name={props.trayMode === 'active' ? 'chevronDown' : 'chevronUp'} size={12} />
           </button>
         </div>
         <div className="bot-tb-right">
@@ -79,7 +68,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
             aria-expanded={props.trayMode === 'history'}
             onClick={() => props.onToggleTray('history')}
           >
-            <PeerIcon name="historyLog" size={13} strokeWidth={1.85} />
+            <PeerIcon name="historyLog" size={13} />
             <span>{isZh ? '历史任务' : 'History'}</span>
             {props.historyTotal > 0 ? <span className="bot-tb-count">{props.historyTotal}</span> : null}
             <PeerIcon name={props.trayMode === 'history' ? 'chevronDown' : 'chevronUp'} size={12} />
@@ -89,7 +78,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
     );
   }
 
-  const { session, scopeOpen, hasPendingApproval, i18n } = props;
+  const { session, hasPendingApproval, i18n } = props;
   const followUp = session.followUp;
   const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused', 'failed'].includes(session.status);
   const verifyFailed = isVerificationFailed(session);
@@ -128,26 +117,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
         </div>
       </div>
       <div className="bot-tb-right">
-        {hasPendingApproval ? (
-          <>
-            <button type="button" className={`bot-tb-chip${scopeOpen ? ' is-toggle-active' : ''}`}
-              aria-expanded={scopeOpen} onClick={props.onOpenScope}>
-              <PeerIcon name="panelRight" size={13} />
-              <span>{isZh ? '核查范围' : 'Scope'}</span>
-            </button>
-            {props.onReject ? (
-              <button type="button" className="bot-tb-chip" disabled={props.approvalBusy} onClick={props.onReject}>
-                {isZh ? '拒绝' : 'Reject'}
-              </button>
-            ) : null}
-            {props.onApprove ? (
-              <button type="button" className="bot-tb-chip is-cta" disabled={props.approvalBusy} onClick={props.onApprove}>
-                <PeerIcon name="check" size={13} />
-                <span>{props.approvalBusy ? (isZh ? '提交中…' : 'Submitting…') : (isZh ? '批准计划' : 'Approve')}</span>
-              </button>
-            ) : null}
-          </>
-        ) : canReverify && props.onVerify ? (
+        {hasPendingApproval ? null : canReverify && props.onVerify ? (
           <>
             {cancelable && props.onCancel ? (
               <button key="cancel-task" type="button" className="bot-tb-chip" disabled={props.cancelBusy} onClick={props.onCancel}>
@@ -173,9 +143,9 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
               </button>
             ) : null}
             {props.onRerunDraft ? (
-              <button type="button" className="bot-tb-chip is-cta" onClick={props.onRerunDraft}>
+              <button type="button" className="bot-tb-chip is-cta" title={isZh ? '将在对话中生成草稿，待你发送' : 'Creates a chat draft for you to send'} onClick={props.onRerunDraft}>
                 <PeerIcon name="repeat" size={13} />
-                <span>{isZh ? '基于此重跑' : 'Re-run draft'}</span>
+                <span>{isZh ? '起草重跑请求' : 'Draft rerun request'}</span>
               </button>
             ) : null}
           </>
@@ -187,9 +157,9 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
               </button>
             ) : null}
             {props.onRerunDraft ? (
-              <button type="button" className="bot-tb-chip is-cta" onClick={props.onRerunDraft}>
+              <button type="button" className="bot-tb-chip is-cta" title={isZh ? '将在对话中生成草稿，待你发送' : 'Creates a chat draft for you to send'} onClick={props.onRerunDraft}>
                 <PeerIcon name="repeat" size={13} />
-                <span>{isZh ? '基于此重跑' : 'Re-run draft'}</span>
+                <span>{isZh ? '起草重跑请求' : 'Draft rerun request'}</span>
               </button>
             ) : null}
           </>

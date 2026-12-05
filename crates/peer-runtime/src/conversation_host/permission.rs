@@ -5,7 +5,14 @@ use crate::{
     capability::{ProviderPermission, ShellRisk},
     read_scope::{ReadScopeObservation, ResolvedReadScope},
 };
-use peer_store::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval};
+use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
+use peer_store::{
+    ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore, ProjectTurnApproval,
+};
+mod browser_origins;
+mod review;
+mod vault;
+use vault::VaultBinding;
 #[derive(Clone, Copy)]
 pub(super) struct PermissionCall<'a> {
     pub call: &'a str,
@@ -14,7 +21,10 @@ pub(super) struct PermissionCall<'a> {
     pub resource_scopes: &'a [peer_protocol::ExecutionResourceScope],
     pub args: &'a Value,
     pub write_scope: Option<&'a Value>,
+    pub cwd: Option<&'a Path>,
     pub requires_process_approval: bool,
+    pub requires_once_approval: bool,
+    pub requires_scoped_approval: bool,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -35,19 +45,37 @@ pub(super) struct ToolGrant {
     goal_intake: GoalIntake,
     pub goal_denial: Option<&'static str>,
     pub prompted: bool,
+    browser_selection: Option<std::sync::Arc<crate::providers::browser::control::SelectionReview>>,
+    vault_binding: Option<VaultBinding>,
+    pub(super) related_browser_origins: Vec<peer_store::vault_rules::browser::RelatedOriginGrant>,
     pub read_path_error: Option<HostError>,
+}
+impl ToolGrant {
+    pub(super) fn browser_rule_stamp(&self) -> Option<(String, u64)> {
+        self.vault_binding
+            .as_ref()?
+            .rule
+            .as_ref()
+            .map(|r| (r.id.clone(), r.revision))
+    }
 }
 struct DecisionContext<'a> {
     risk_level: &'a str,
     reason: &'a str,
+    reason_code: &'static str,
     session_key: Option<String>,
+    suggested_rule_scope: Option<VaultScopeConstraint>,
+}
+
+fn eligible_for_browser_selection(role: Option<&str>, worker: bool, remote: bool) -> bool {
+    !worker && !remote && matches!(role, Some("project_agent" | "matter_thread"))
 }
 
 fn risk_label(permission: ProviderPermission, risk: Option<ShellRisk>) -> &'static str {
     match permission {
         ProviderPermission::WorkingPlan => "L0_inert",
         ProviderPermission::Read => "L1_local_read",
-        ProviderPermission::FileWrite => "L2_local_write",
+        ProviderPermission::FileWrite | ProviderPermission::ProjectWrite => "L2_local_write",
         ProviderPermission::Shell | ProviderPermission::External => {
             risk.map_or("L3_external_write", ShellRisk::as_str)
         }
@@ -125,6 +153,7 @@ fn evaluate_automation_policy(
         ProviderPermission::UserInput
             | ProviderPermission::ConversationGoal
             | ProviderPermission::ProjectControl
+            | ProviderPermission::ProjectWrite
             | ProviderPermission::WorkingPlan
             | ProviderPermission::ShellStop
     ) {
@@ -187,7 +216,14 @@ impl Host<'_> {
         )
     }
     pub(super) fn validate_grant(&self, grant: &ToolGrant, args: &Value) -> Result<(), HostError> {
-        self.source_current()?;
+        if peer_protocol::browser::BrowserCapability::from_id(&grant.capability).is_some() {
+            self.authority()?;
+            if !self.store.browser_source_matches(&self.expected)? {
+                return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+            }
+        } else {
+            self.source_current()?;
+        }
         self.check_delegated_action_gate()?;
         self.validate_grant_binding(grant, args)
     }
@@ -226,6 +262,10 @@ impl Host<'_> {
         {
             return Err(HostError("permission_policy_changed"));
         }
+        if let Some(binding) = &grant.vault_binding {
+            self.validate_vault(binding, &grant.capability, args)?;
+        }
+        self.validate_related_browser_origins(grant)?;
         for scope in &grant.scopes {
             scope.validate()?;
         }
@@ -250,6 +290,55 @@ impl Host<'_> {
             args,
             ..
         } = operation;
+        if peer_protocol::browser::BrowserCapability::from_id(capability).is_some() {
+            crate::providers::browser::control::check_turn(
+                &self.home,
+                &self.identity.conversation_id,
+                &self.identity.stream_id,
+                capability,
+                args,
+            )?;
+        }
+        let selection = if capability == "local.browser.session"
+            && args["action"] == "open"
+            && (args.get("selectionId").is_some() || args["targetKind"] == "explicit_attach")
+        {
+            let kind = serde_json::from_value(args["targetKind"].clone())
+                .map_err(|_| HostError("browser_selection_unavailable"))?;
+            let owner = peer_browser::managed::Owner {
+                bot: self.browser_owner_id()?,
+                conversation: self.identity.conversation_id.clone(),
+                target_key: args["targetKey"].as_str().unwrap_or("page").into(),
+            };
+            let run = self
+                .store
+                .read_conversation_execution(&owner.conversation)?
+                .ok_or(HostError("browser_selection_unavailable"))?;
+            if run.identity.stream_id != self.identity.stream_id
+                || run.attribution["workspaceId"] != owner.bot
+                || !eligible_for_browser_selection(
+                    run.attribution["role"].as_str(),
+                    self.worker.is_some(),
+                    self.direct_remote,
+                )
+            {
+                return Err(HostError("browser_selection_unavailable"));
+            }
+            Some(
+                crate::providers::browser::control::SelectionReview::reserve(
+                    &self.home,
+                    &owner,
+                    args["selectionId"]
+                        .as_str()
+                        .ok_or(HostError("browser_selection_unavailable"))?,
+                    kind,
+                    call,
+                    &self.identity.stream_id,
+                )?,
+            )
+        } else {
+            None
+        };
         let (hook, hook_interrupted) = hook;
         if hook_interrupted.is_none() {
             self.source_current()?;
@@ -284,14 +373,53 @@ impl Host<'_> {
         } else {
             (None, None, None)
         };
+        let mut vault_binding = self.bind_vault(capability, args)?;
         let scope_value = scope
             .as_ref()
             .map(|s| s.value())
             .or_else(|| operation.write_scope.cloned())
+            .or_else(|| {
+                crate::providers::browser::argument_record(capability, args).map(|mut review| {
+                    if capability == "local.browser.transfer"
+                        && args["action"] == "upload"
+                        && let [peer_protocol::ExecutionResourceScope::RemoteObject { r#ref }] =
+                            operation.resource_scopes
+                    {
+                        review["uploadRef"] = json!(r#ref);
+                    }
+                    if let Some(selected) = &selection {
+                        review["userSelection"] = selected.details.clone();
+                    }
+                    let origin = vault_binding.as_ref().map(|binding| &binding.target);
+                    json!({"arguments":review,"originScope":origin})
+                })
+            })
             .unwrap_or_else(|| json!(capability));
+        let vault_decision = vault_binding.as_ref().and_then(VaultBinding::decision);
         let project_control = permission == ProviderPermission::ProjectControl;
+        let force_approval = operation.requires_process_approval
+            || operation.requires_once_approval
+            || operation.requires_scoped_approval;
+        let global_local_read = self.direct_global
+            && level == LocalAccessLevel::AskBeforeLocal
+            && permission == ProviderPermission::Read
+            && !matches!(capability, "local.web.search" | "local.web.fetch");
+        let full_worktree_shell = level == LocalAccessLevel::FullLocal
+            && capability == "local.shell.exec"
+            && operation.write_scope.is_some();
         let permitted = self.direct_reissue.is_none()
-            && !operation.requires_process_approval
+            && (!operation.requires_process_approval || full_worktree_shell)
+            && !operation.requires_once_approval
+            && !operation.requires_scoped_approval
+            && !global_local_read
+            && !(self.direct_background
+                && matches!(
+                    permission,
+                    ProviderPermission::FileWrite
+                        | ProviderPermission::Shell
+                        | ProviderPermission::Mcp
+                        | ProviderPermission::External
+                ))
             && (project_control || automatic(level, permission, risk, inside));
         let automation = self
             .automation_policy
@@ -302,7 +430,11 @@ impl Host<'_> {
             && (permission != ProviderPermission::Read || inside == Some(false))
         {
             (false, "explorer_scope_denied", None, false)
-        } else if project_control && self.surface != ExecutionSurface::DirectTurn {
+        } else if (permission == ProviderPermission::ProjectWrite
+            && (!self.direct_global || self.direct_remote || !operation.requires_once_approval))
+            || ((project_control || permission == ProviderPermission::ProjectWrite)
+                && self.surface != ExecutionSurface::DirectTurn)
+        {
             (false, "out_of_scope", None, false)
         } else if self.direct_remote
             && (!matches!(
@@ -337,15 +469,40 @@ impl Host<'_> {
             (false, auto_reason, None, false)
         } else if let Some(error) = read_path_error {
             (false, error.0, None, false)
-        } else if let Some((true, auto_reason)) = automation
+        } else if vault_decision == Some(VaultRuleDecision::Deny) {
+            self.record_vault_binding(
+                vault_binding.as_ref().expect("matched binding"),
+                capability,
+                call,
+            )?;
+            (false, "vault_rule_denied", None, false)
+        } else if vault_decision == Some(VaultRuleDecision::AllowAlways)
+            && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
+            && !self.direct_remote
+            && self.direct_reissue.is_none()
             && !operation.requires_process_approval
+            && !operation.requires_once_approval
+        {
+            self.record_vault_binding(
+                vault_binding.as_ref().expect("matched binding"),
+                capability,
+                call,
+            )?;
+            (true, "vault_rule_allowed", None, false)
+        } else if let Some((true, auto_reason)) = automation
+            && !force_approval
+            && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
+            && vault_decision != Some(VaultRuleDecision::AskFirst)
         {
             if hook == HookDecision::Allow {
                 (true, auto_reason, None, false)
             } else {
                 (false, "hook_denied", None, false)
             }
-        } else if permitted && hook == HookDecision::Allow {
+        } else if permitted
+            && hook == HookDecision::Allow
+            && vault_decision != Some(VaultRuleDecision::AskFirst)
+        {
             (
                 true,
                 if permission == ProviderPermission::ShellStop {
@@ -356,6 +513,8 @@ impl Host<'_> {
                     "host_policy_conversation_goal"
                 } else if permission == ProviderPermission::WorkingPlan {
                     "host_policy_working_plan"
+                } else if full_worktree_shell {
+                    "local_access_level_full_worktree_unboxed"
                 } else if level == LocalAccessLevel::FullLocal {
                     "local_access_level_full"
                 } else if permission == ProviderPermission::Read {
@@ -369,7 +528,8 @@ impl Host<'_> {
         } else {
             let session_key = (self.surface != ExecutionSurface::DirectTurn
                 && self.worker.is_none()
-                && !operation.requires_process_approval
+                && !force_approval
+                && vault_decision != Some(VaultRuleDecision::AskFirst)
                 && hook == HookDecision::Allow)
                 .then(|| self.session_op_key(revision, capability, args))
                 .transpose()?;
@@ -378,14 +538,68 @@ impl Host<'_> {
             {
                 (true, "approved_for_tui_session", None, false)
             } else {
-                let reason_hint = if operation.requires_process_approval {
-                    "This task command starts a child process without an OS filesystem sandbox. Review the command and its arguments before approving this run."
-                } else if hook == HookDecision::Ask {
-                    "Hook policy requires approval before local execution."
+                if vault_decision == Some(VaultRuleDecision::AskFirst) {
+                    self.record_vault_binding(
+                        vault_binding.as_ref().expect("matched binding"),
+                        capability,
+                        call,
+                    )?;
+                }
+                let (reason_code, reason_hint) = if hook == HookDecision::Ask {
+                    (
+                        "hook_ask",
+                        "The pre-execution hook requires approval before this call.",
+                    )
+                } else if selection.is_some() {
+                    (
+                        "browser_target_review",
+                        "Review the browser target, owner and scope before approving this call once.",
+                    )
+                } else if operation.requires_scoped_approval {
+                    (
+                        "scoped_revision_review",
+                        "Review the target and its expected revision before applying this update.",
+                    )
+                } else if operation.requires_once_approval {
+                    (
+                        "project_creation_review",
+                        "Review the canonical folder and initial Bot settings. This request requires approval for this call only.",
+                    )
+                } else if operation.requires_process_approval {
+                    (
+                        "approval_required_no_os_sandbox",
+                        "This child process has no OS filesystem sandbox. Only one-time approval is available.",
+                    )
+                } else if self.direct_reissue.is_some() {
+                    (
+                        "reissue_review",
+                        "Review the scope again before approving the reissued call.",
+                    )
+                } else if self.direct_background {
+                    (
+                        "background_review",
+                        "This background call requires explicit approval.",
+                    )
+                } else if vault_decision == Some(VaultRuleDecision::AskFirst) {
+                    (
+                        "vault_ask_first",
+                        "A Vault rule requires approval before this call.",
+                    )
                 } else if permission == ProviderPermission::Read && inside == Some(false) {
-                    "Outside workspace file read requires approval."
+                    (
+                        "outside_workspace_read",
+                        "Outside workspace file read requires approval.",
+                    )
+                } else if level == LocalAccessLevel::AskBeforeLocal {
+                    (
+                        "ask_before_local",
+                        "The current access level requires approval before this local call.",
+                    )
                 } else {
-                    "This action needs your approval before local execution."
+                    (
+                        "local_approval_required",
+                        "This action needs your approval before local execution.",
+                    )
                 };
                 let decided = self
                     .decide(
@@ -396,13 +610,25 @@ impl Host<'_> {
                         DecisionContext {
                             risk_level: risk_label(permission, risk),
                             reason: reason_hint,
+                            reason_code,
                             session_key,
+                            suggested_rule_scope: self
+                                .suggested_vault_scope(vault_binding.as_ref()),
                         },
                     )
                     .await?;
                 (decided.0, decided.1, decided.2, true)
             }
         };
+        if granted && reason == "approved_vault_rule" {
+            vault_binding = self.bind_vault(capability, args)?;
+            if vault_binding.as_ref().and_then(VaultBinding::decision)
+                != Some(VaultRuleDecision::AllowAlways)
+            {
+                granted = false;
+                reason = "permission_policy_changed";
+            }
+        }
         if granted && let Some(changed) = goal_intake.denial(&self.home) {
             goal_denial = Some(changed);
             reason = changed;
@@ -441,19 +667,55 @@ impl Host<'_> {
             goal_intake,
             goal_denial,
             prompted,
+            browser_selection: None,
+            vault_binding,
+            related_browser_origins: Vec::new(),
             read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
+        if reason == "local_access_level_full_worktree_unboxed" {
+            grant.facts["scope"]["enforcement"] = json!("provider_path_checks_no_os_sandbox");
+        }
         if let Some(admission) = &grant.admission {
             grant.facts["capabilityId"] = json!(capability);
             grant.facts["metadata"]["admission"] = json!(admission);
             grant.facts["metadata"]["argsDigest"] = json!(grant.digest);
             grant.facts["metadata"]["declaredScopes"] = json!(operation.resource_scopes);
         }
+        if let Some(rule) = grant
+            .vault_binding
+            .as_ref()
+            .and_then(|binding| binding.rule.as_ref())
+        {
+            grant.facts["metadata"]["vaultRuleId"] = json!(rule.id);
+            grant.facts["metadata"]["vaultRuleRevision"] = json!(rule.revision);
+        }
         if let Some(worker) = &self.worker {
             grant.facts["metadata"]["readonlyWorkerId"] = json!(worker.lease.id());
         }
         if granted {
             self.validate_grant(&grant, args)?;
+            if capability == "local.browser.transfer" && args["action"] == "upload" {
+                crate::providers::browser::upload::bind_grant(
+                    &self.home,
+                    &grant.facts,
+                    &grant.digest,
+                )?;
+            }
+            if peer_protocol::browser::BrowserCapability::from_id(capability).is_some() {
+                self.authorize_related_browser_origins(&mut grant, operation, risk)
+                    .await?;
+            }
+        }
+        if granted && let Some(selected) = selection {
+            if !grant.prompted || grant.facts["duration"] != "once" {
+                return Err(HostError("permission_grant_invalid"));
+            }
+            selected.approve(
+                grant.facts["grantId"]
+                    .as_str()
+                    .ok_or(HostError("permission_grant_invalid"))?,
+            )?;
+            grant.browser_selection = Some(std::sync::Arc::new(selected));
         }
         Ok(grant)
     }
@@ -482,7 +744,22 @@ impl Host<'_> {
             return Err(HostError("project_reissue_scope_changed"));
         }
         let store = ApprovalStore::new(&self.home);
-        let id = format!("approval-{call}-{}", uuid::Uuid::new_v4());
+        let nonce = uuid::Uuid::new_v4();
+        let id = if peer_protocol::browser::BrowserCapability::from_id(capability).is_some() {
+            let op = peer_protocol::approval_args_digest(args)
+                .map_err(|_| HostError("permission_arguments_invalid"))?;
+            let stamp = peer_protocol::browser::approval_scope_digest(
+                capability,
+                call,
+                &op,
+                scope,
+                ctx.suggested_rule_scope.as_ref(),
+            )
+            .map_err(|_| HostError("permission_arguments_invalid"))?;
+            format!("approval-browser-v1-{nonce}-{stamp}")
+        } else {
+            format!("approval-{call}-{nonce}")
+        };
         let at = now();
         let now_utc = time::OffsetDateTime::now_utc();
         let expiry = now_utc + time::Duration::minutes(5);
@@ -520,19 +797,53 @@ impl Host<'_> {
             created_at: &at,
             deadline_at: Some(&deadline),
         };
+        let mut browser_prefix = if self.browser_dispatch {
+            let (observed, prefix) = self
+                .store
+                .browser_dispatch_history(&self.identity.conversation_id, None)?;
+            if !observed.same_execution_source(&self.expected) {
+                return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+            }
+            Some(prefix)
+        } else {
+            None
+        };
+        let review = review::build(operation, scope, &ctx);
         let row = if direct {
             let operation_digest = peer_protocol::approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?;
-            store.open_project_turn(&request, call, &operation_digest, scope)?
+            store.open_project_turn(
+                &request,
+                ProjectTurnApproval {
+                    tool_call_id: call,
+                    operation_digest: &operation_digest,
+                    scope,
+                    suggested_rule_scope: ctx.suggested_rule_scope.as_ref(),
+                    review: review.as_deref(),
+                },
+            )?
         } else {
             store.open(&request, None)?
         };
+        let upload = capability == "local.browser.transfer"
+            && args["action"] == "upload"
+            && scope.get("browserOrigin").is_none();
+        if upload {
+            crate::providers::browser::upload::bind(&self.home, &row)?;
+        }
         let input = self
             .permission
             .take()
             .ok_or(HostError("permission_unavailable"))?;
         let access = self.access.clone();
         let owned = self.owned.clone();
+        let allowed_decisions = if ctx.suggested_rule_scope.is_some() && direct {
+            json!(["allow_once", "allow_always", "deny"])
+        } else if ctx.session_key.is_some() {
+            json!(["allow_once", "allow_task", "deny"])
+        } else {
+            json!(["allow_once", "deny"])
+        };
         let mut prompt = json!({
             "approval": row,
             "toolCallId": call,
@@ -541,7 +852,10 @@ impl Host<'_> {
             "workspacePath": self.workspace.to_string_lossy(),
             "reason": ctx.reason,
             "riskLevel": ctx.risk_level,
-            "arguments": args,
+            "reasonCode": ctx.reason_code,
+            "approvalReview": review,
+            "allowedDecisions": allowed_decisions,
+            "arguments": crate::providers::browser::argument_record(capability,args).as_ref().unwrap_or(args),
             "scopes": [scope],
             "executionResourceScopes": resource_scopes,
         });
@@ -578,7 +892,7 @@ impl Host<'_> {
             Err(error) => (LocalPermissionDecision::Cancel, error.0 != "CANCELLED"),
         };
         let current = if direct {
-            self.direct_approval_source_current()
+            self.direct_approval_source_current(browser_prefix.as_mut())
         } else {
             self.source_current()
         };
@@ -588,11 +902,44 @@ impl Host<'_> {
         } else if direct && time::OffsetDateTime::now_utc() >= expiry {
             decision = LocalPermissionDecision::Timeout;
         }
+        if ctx.session_key.is_none() && decision == LocalPermissionDecision::ApproveSession {
+            decision = LocalPermissionDecision::Deny;
+        }
+        if upload
+            && matches!(
+                decision,
+                LocalPermissionDecision::Approve | LocalPermissionDecision::ApprovePersistent
+            )
+            && (decision != LocalPermissionDecision::Approve
+                || !crate::providers::browser::upload::chosen(&self.home, &row))
+        {
+            decision = LocalPermissionDecision::Deny;
+        }
+        let persistent_scope = if decision == LocalPermissionDecision::ApprovePersistent {
+            bot.as_ref()
+                .zip(ctx.suggested_rule_scope.as_ref())
+                .and_then(|(principal, suggested)| {
+                    self.bind_vault(capability, args)
+                        .ok()
+                        .flatten()
+                        .and_then(|binding| self.suggested_vault_scope(Some(&binding)))
+                        .filter(|observed| {
+                            observed == suggested && principal.workspace_id == row["workspaceId"]
+                        })
+                })
+        } else {
+            None
+        };
+        if decision == LocalPermissionDecision::ApprovePersistent && persistent_scope.is_none() {
+            decision = LocalPermissionDecision::Deny;
+        }
         let policy_changed =
             !cancelled && (changed || self.access.snapshot()?.1 != revision || current.is_err());
         let permitted = matches!(
             decision,
-            LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession
+            LocalPermissionDecision::Approve
+                | LocalPermissionDecision::ApproveSession
+                | LocalPermissionDecision::ApprovePersistent
         ) && !policy_changed;
         let state = if permitted {
             ApprovalState::Approved
@@ -610,13 +957,14 @@ impl Host<'_> {
         } else {
             match decision {
                 LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession => None,
+                LocalPermissionDecision::ApprovePersistent => Some("local_user_allowed_always"),
                 LocalPermissionDecision::Deny => Some("local_user_denied"),
                 LocalPermissionDecision::Unavailable => Some("permission_unavailable"),
                 LocalPermissionDecision::Cancel => Some("permission_cancelled"),
                 LocalPermissionDecision::Timeout => Some("permission_timeout"),
             }
         };
-        store.decide(
+        let decided = store.decide(
             &row,
             state,
             if policy_changed
@@ -644,6 +992,28 @@ impl Host<'_> {
             ));
         }
         Ok(match decision {
+            LocalPermissionDecision::ApprovePersistent => {
+                let observed = persistent_scope
+                    .as_ref()
+                    .expect("validated persistent approval");
+                if self
+                    .direct_approval_source_current(browser_prefix.as_mut())
+                    .is_err()
+                    || self.access.snapshot()?.1 != revision
+                {
+                    return Ok((false, "permission_policy_changed", None));
+                }
+                let active = PolicyStore::new(&self.home).activate_vault_approval(
+                    &row,
+                    &decided,
+                    observed,
+                    &now(),
+                );
+                if active.is_err() {
+                    return Ok((false, "vault_approval_not_committed", None));
+                }
+                (true, "approved_vault_rule", None)
+            }
             LocalPermissionDecision::Approve => (true, "approved_once_in_tui", None),
             LocalPermissionDecision::ApproveSession => {
                 if let Some(key) = ctx.session_key
@@ -674,12 +1044,29 @@ impl Host<'_> {
     /// The workspace pump can durably enqueue a followup while this turn has
     /// lent its foreground slice. Only append-only user input may join the
     /// snapshot; any rewrite of the prepared call, scope, or history closes it.
-    fn direct_approval_source_current(&mut self) -> Result<(), HostError> {
+    fn direct_approval_source_current(
+        &mut self,
+        prefix: Option<&mut peer_store::BrowserHistoryPrefix>,
+    ) -> Result<(), HostError> {
         self.authority()?;
+        if let Some(prefix) = prefix {
+            if !self.store.browser_source_matches(&self.expected)? {
+                let (current, advanced) = self
+                    .store
+                    .browser_dispatch_history(&self.identity.conversation_id, Some(prefix))
+                    .map_err(|_| HostError("CONTEXT_SNAPSHOT_CHANGED"))?;
+                if !current.same_authority_after_content_commit(&self.expected) {
+                    return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+                }
+                self.expected = current;
+                *prefix = advanced;
+            }
+            return Ok(());
+        }
         let fresh = self
             .store
             .read_execution_history(&self.identity.conversation_id)?;
-        if fresh.source_revision == self.expected.source_revision
+        if fresh.same_execution_source(&self.expected)
             && fresh.history.content_revision == self.expected.history.content_revision
         {
             return Ok(());
@@ -695,12 +1082,13 @@ impl Host<'_> {
                         .all(|row| row["role"] == "user" && row["kind"] == "user_input")
             })
             .ok_or(HostError("CONTEXT_SNAPSHOT_CHANGED"))?;
-        if self
-            .expected
-            .history
-            .content_revision
-            .checked_add(additional.len() as u64)
-            != Some(fresh.history.content_revision)
+        if !fresh.same_authority_after_content_commit(&self.expected)
+            || self
+                .expected
+                .history
+                .content_revision
+                .checked_add(additional.len() as u64)
+                != Some(fresh.history.content_revision)
         {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
@@ -786,8 +1174,11 @@ impl Host<'_> {
             } else {
                 self.decide(
                     PermissionCall {
+                        cwd: None,
                         write_scope: None,
                         requires_process_approval: false,
+                        requires_once_approval: false,
+                        requires_scoped_approval: false,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: "git_query",
@@ -804,7 +1195,9 @@ impl Host<'_> {
                         } else {
                             "Outside workspace file read requires approval."
                         },
+                        reason_code: "outside_workspace_read",
                         session_key: read_key,
+                        suggested_rule_scope: None,
                     },
                 )
                 .await?
@@ -831,6 +1224,22 @@ const GIT_CONFIG_REASON: &str = "Git configuration outside the workspace require
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_group_speaker_and_delegated_workers_cannot_inherit_browser_selections() {
+        assert!(eligible_for_browser_selection(
+            Some("project_agent"),
+            false,
+            false
+        ));
+        for role in [Some("routine_run"), Some("group_speaker"), None] {
+            assert!(!eligible_for_browser_selection(role, false, false));
+        }
+        for role in ["project_agent", "matter_thread"] {
+            assert!(!eligible_for_browser_selection(Some(role), true, false));
+            assert!(!eligible_for_browser_selection(Some(role), false, true));
+        }
+    }
 
     #[test]
     fn evaluate_automation_policy_enforces_grants_and_blocks_high_risk() {

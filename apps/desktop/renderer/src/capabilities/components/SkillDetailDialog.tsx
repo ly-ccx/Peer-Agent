@@ -5,6 +5,7 @@ import { Overlay } from '../../app/components/Overlay';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { clientApi } from '../../clientApi';
 import { Switch } from '../../ui/boolean-controls';
+import { PeerIcon } from '../../ui/icons';
 
 function ScopeBadge({ scope }: { readonly scope: SkillSummary['scope'] }) {
   return (
@@ -79,7 +80,7 @@ export function SkillDetailDialog({
             <Switch
               checked={current.enabled}
               disabled={reader.loading || toggling || uninstalling}
-              aria-label="挂载到当前机器人"
+              aria-label="添加到当前机器人"
               onClick={(event) => event.stopPropagation()}
               onCheckedChange={async (enabled) => {
                 setToggling(true); setError(null);
@@ -91,11 +92,11 @@ export function SkillDetailDialog({
                 }
               }}
             />
-            <button type="button" className="ui-button is-icon is-compact skill-detail-close" disabled={toggling || uninstalling} aria-label="关闭" onClick={requestClose}><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg></button>
+            <button type="button" className="pa-overlay-close" disabled={toggling || uninstalling} aria-label="关闭" onClick={requestClose}><PeerIcon name="close" size={14} /></button>
           </header>
 
           <div className="skill-detail-meta">
-            <span>{current.scope === 'workspace' ? '仅当前机器人可用' : '所有机器人均可挂载'}</span>
+            <span>{current.scope === 'workspace' ? '仅当前机器人可用' : '可添加到任意机器人'}</span>
             {detail?.sourcePath ? <code>{detail.sourcePath}</code> : null}
           </div>
 

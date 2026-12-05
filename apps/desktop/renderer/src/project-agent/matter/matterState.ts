@@ -96,52 +96,61 @@ export function mergeActivities(current: readonly MatterActivity[], next: readon
 export const matterRunKey = (run: MatterRun) => `${run.sessionId}:${run.followUpEpoch}`;
 export const matterDisplayTitle = (matter: Pick<MatterSummary, 'number' | 'title'>) => `#${matter.number} ${matter.title}`;
 
-type ThreadMessage = { id: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true; directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[] };
+type ThreadMessage = { id: string; turnId?: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true; directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[] };
 type DetailSnapshot = BotInputDeliveryRead & { value: MatterDetail | null; messages: readonly ThreadMessage[]; threadError: string | null; error: string | null };
 
 function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage[] {
   return rows.flatMap(row => typeof row.id === 'string' && typeof row.content === 'string' && typeof row.createdAt === 'string'
     && (row.kind === 'agent_reply' || row.kind === 'user_input')
     ? [{ id: row.id, inputId: typeof row.inputId === 'string' ? row.inputId : undefined, kind: row.kind, content: row.content, createdAt: row.createdAt,
-      ...(row.kind === 'agent_reply' && typeof row.turnId === 'string' ? { directSteps: readDirectSteps(row.directSteps) } : {}) }] : []);
+      ...(row.kind === 'agent_reply' && typeof row.turnId === 'string' ? { turnId: row.turnId, directSteps: readDirectSteps(row.directSteps) } : {}) }] : []);
 }
 
 export function useMatterDetail(workspaceId: string | null, matterId: string | null) {
   const [snapshot, setSnapshot] = useState<DetailSnapshot & { matterId: string }>({ matterId: '', value: null, messages: [], error: null, threadError: null });
   const refresh = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
   const runPages = useRef(0);
+  const activityPages = useRef(0);
   useEffect(() => {
     if (!workspaceId || !matterId) return;
     let live = true;
     let current: MatterDetail | null = null;
     runPages.current = 0;
+    activityPages.current = 0;
     const reader = createConversationRefresh(async () => {
       try {
-        const previous = current;
-        const afterSeq = previous?.activities.at(-1)?.seq;
+        // Re-project the visible window on invalidation so revoked bodies cannot survive in the renderer.
         const count = runPages.current;
-        const result = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: { afterSeq } });
+        const result = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: {} });
         if (!result.ok) throw Error(result.code);
         if (!live) return;
         const runs = [...result.runs];
         let nextRunOffset = result.nextRunOffset;
         for (let page = 0; page < count && nextRunOffset !== null && live; page++) {
-          const next = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: { afterSeq, activityLimit: 1, runOffset: nextRunOffset } });
+          const next = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: { activityLimit: 1, runOffset: nextRunOffset } });
           if (!next.ok) throw Error(next.code);
           runs.push(...next.runs);
           nextRunOffset = next.nextRunOffset;
         }
         if (!live) return;
-        const previousActivities = result.matter.historyWithheld && !previous?.matter.historyWithheld ? [] : previous?.activities ?? [];
+        let activities = result.activityPage?.items ?? result.activities;
+        let before = result.activityPage?.nextCursor;
+        for (let page = 0; page < activityPages.current && before && live; page++) {
+          const older = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: { activityCursor: before, runLimit: 1 } });
+          if (!older.ok) throw Error(older.code);
+          activities = mergeActivities(older.activityPage.items, activities);
+          before = older.activityPage.nextCursor;
+        }
+        if (!live) return;
         current = { ...result, runs: [...new Map(runs.map(run => [matterRunKey(run), run])).values()], nextRunOffset,
-          activities: mergeActivities(previousActivities, result.activities) };
+          activities, nextActivitySeq: before ? activities[0]?.seq ?? null : null };
         const value = current;
         setSnapshot(old => ({ ...(old.matterId === matterId ? old : {}), matterId, value, error: null, threadError: old.matterId === matterId ? old.threadError : null,
           messages: old.matterId === matterId ? old.messages : [] }));
       } catch (error) {
         if (!live) return;
         const code = error instanceof Error ? error.message : 'MATTER_UNAVAILABLE';
-        if (['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA'].includes(code)) current = null;
+        if (['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA', 'INVALID_CURSOR', 'MATTER_READ_REVOKED'].includes(code)) current = null;
         setSnapshot(old => ({ ...(current && old.matterId === matterId ? old : {}), matterId, value: current, error: code, threadError: null, messages: current && old.matterId === matterId ? old.messages : [] }));
       }
       if (!live || !current) return;
@@ -192,7 +201,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
     seen.add(id);
     return [{ id, kind: 'user_input', content: item.text, createdAt: item.createdAt, pending: true }];
   });
-  return { ...current, messages: [...current.messages, ...waiting], reload, loadActivities: reload, loadRuns };
+  return { ...current, messages: [...current.messages, ...waiting], reload, loadActivities: () => { activityPages.current++; return reload(); }, loadRuns };
 }
 
 /** Keep the same identity on ambiguous transport failures. A changed payload is a new operation. */

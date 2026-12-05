@@ -32,6 +32,7 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
       }
     };
     const frame = now => {
+      let transitioning = false;
       if (kind === 'disclosure') {
         const style = getComputedStyle(node, '::details-content');
         samples.push({ at: Math.round(now - start), height: node.getBoundingClientRect().height,
@@ -67,6 +68,7 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
         for (const [target, element] of [['panel', panel], ['scrim', scrim], ['primary', primary]]) {
           for (const animation of element?.getAnimations() ?? []) {
             const property = animation.transitionProperty;
+            if (property && (animation.pending || animation.playState === 'running')) transitioning = true;
             if (!property || seen.has(animation) || !animation.effect) continue;
             seen.add(animation);
             const frames = animation.effect.getKeyframes();
@@ -82,7 +84,8 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
           }
         }
       }
-      if (clicks >= expectedClicks && now - lastClick >= 480) finish(null);
+      // A delayed renderer or compositor can still be settling at 480 ms.
+      if (clicks >= expectedClicks && now - lastClick >= 480 && !transitioning) finish(null);
       else raf = requestAnimationFrame(frame);
     };
     deadline = setTimeout(() => finish('input'), 6000);

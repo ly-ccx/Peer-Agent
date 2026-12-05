@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { filterBotList, type BotListItem, type BotProfile } from '@peer-agent/protocol';
+import { filterBotList, isGlobalBotProfile, type BotListItem, type BotProfile } from '@peer-agent/protocol';
+import { useGlobalBotPreferences } from './globalBotPreferences';
 import { clientApi } from '../../clientApi';
 import { readBotDetails } from './botDetails';
 import { botSwitchViewCache, isBotDisplayInvalidation } from './botSwitchViewCache';
@@ -16,6 +17,12 @@ import {
   retainProfileReceipts,
   visibleBotList,
 } from './botListState';
+
+const LAST_BOT_KEY = 'peer.projectAgent.lastOpenedBot';
+
+function storedBotSelection(): string | null {
+  try { return localStorage.getItem(LAST_BOT_KEY); } catch { return null; }
+}
 
 function readStoredWidth(): number {
   try {
@@ -67,7 +74,13 @@ export function useBotListShell() {
   return { active };
 }
 
-export function useBotList(active = true) {
+export function useBotList(active = true, startupFocus = true) {
+  const { preferences } = useGlobalBotPreferences();
+  const [globalStatus, setGlobalStatus] = useState<'pending' | 'ready' | 'unavailable'>('pending');
+  const globalReady = globalStatus === 'ready';
+  const restoreStarted = useRef(false);
+  const navigated = useRef(false);
+  const startupSelectionSettled = useRef(false);
   const activeRef = useRef(active);
   activeRef.current = active;
   const refreshRef = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
@@ -78,7 +91,6 @@ export function useBotList(active = true) {
   const [openedId, setOpenedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [status, setStatus] = useState<BotListStatus>('loading');
   const [width, setWidthState] = useState(readStoredWidth);
   const [creating, setCreating] = useState(false);
@@ -115,6 +127,20 @@ export function useBotList(active = true) {
       return;
     }
     replaceCatalog(result.items ?? [], beforeRead);
+    if (!restoreStarted.current && catalogRef.current.some(row => !isGlobalBotProfile(row.profile))) {
+      restoreStarted.current = true;
+      const selected = storedBotSelection();
+      const restore = (id: string | null | undefined) => {
+        if (navigated.current) return;
+        const previous = catalogRef.current.find(row => row.workspaceId === id && !isGlobalBotProfile(row.profile));
+        if (!previous) return;
+        setOpenedId(current => current ?? previous.workspaceId);
+        setHighlightedId(current => current ?? previous.workspaceId);
+      };
+      if (selected && catalogRef.current.some(row => row.workspaceId === selected && !isGlobalBotProfile(row.profile))) restore(selected);
+      else void clientApi.workspaceList().then(result =>
+        restore(result.workspaces.find(workspace => workspace.path === result.activeWorkspace)?.id)).catch(() => {});
+    }
     setStatus('ready');
   }, [replaceCatalog]);
 
@@ -198,6 +224,35 @@ export function useBotList(active = true) {
 
   useEffect(() => { refreshRef.current?.setActive(active); }, [active]);
 
+  const preferencesReady = Boolean(preferences);
+  useEffect(() => {
+    if (!active || !preferencesReady || globalReady) return;
+    let closed = false;
+    void clientApi.projectAgentEnsureGlobal().then(async result => {
+      if (closed) return;
+      if (!result.ok) {
+        setGlobalStatus('unavailable');
+        return;
+      }
+      await reload();
+      if (!closed) setGlobalStatus('ready');
+    }).catch(() => { if (!closed) setGlobalStatus('unavailable'); });
+    return () => { closed = true; };
+  }, [active, preferencesReady, globalReady, reload]);
+
+  useEffect(() => {
+    if (!startupFocus) startupSelectionSettled.current = true;
+    if (!active || !globalReady || status !== 'ready' || !preferences || startupSelectionSettled.current) return;
+    startupSelectionSettled.current = true;
+    if (navigated.current || openedRef.current || !preferences.visible) return;
+    if (catalog.some(row => !isGlobalBotProfile(row.profile))) return;
+    const global = catalog.find(row => isGlobalBotProfile(row.profile));
+    if (global) {
+      setOpenedId(global.workspaceId);
+      setHighlightedId(global.workspaceId);
+    }
+  }, [active, globalReady, status, preferences, catalog, startupFocus]);
+
   useEffect(() => {
     if (!active) return;
     const text = query.trim();
@@ -220,10 +275,14 @@ export function useBotList(active = true) {
   const searched = trimmedQuery
     ? (searchHits?.query === trimmedQuery ? searchHits.items : filterBotList(catalog, { query: trimmedQuery }))
     : catalog;
-  const visible = useMemo(
-    () => visibleBotList(searched, { needsYouOnly }),
-    [searched, needsYouOnly],
-  );
+  const visible = useMemo(() => {
+    const items = visibleBotList(searched, { needsYouOnly })
+      .filter(row => preferences?.visible || !isGlobalBotProfile(row.profile));
+    const pinned = preferences?.pinned ? items.find(row => isGlobalBotProfile(row.profile)) : undefined;
+    return pinned ? [pinned, ...items.filter(row => row !== pinned)] : items;
+  }, [searched, needsYouOnly, preferences]);
+  const pinnedId = preferences?.pinned && isGlobalBotProfile(visible[0]?.profile) ? visible[0]?.workspaceId : undefined;
+  const projectCount = catalog.filter(row => !isGlobalBotProfile(row.profile)).length;
 
   const setWidth = useCallback((next: number) => {
     setWidthState(next);
@@ -231,9 +290,10 @@ export function useBotList(active = true) {
   }, []);
 
   const openBot = useCallback((workspaceId: string) => {
+    navigated.current = true;
+    try { localStorage.setItem(LAST_BOT_KEY, workspaceId); } catch { /* Selection still works in memory. */ }
     setOpenedId(workspaceId);
     setHighlightedId(workspaceId);
-    setMenuOpen(false);
   }, []);
 
   const finishCreate = useCallback(async (result: { ok?: boolean; code?: string; workspaceId?: string }): Promise<BotCreateResult> => {
@@ -242,17 +302,14 @@ export function useBotList(active = true) {
     setQuery('');
     setNeedsYouOnly(false);
     setSheetOpen(false);
-    setOpenedId(result.workspaceId);
-    setHighlightedId(result.workspaceId);
+    openBot(result.workspaceId);
     try {
       await reload();
     } catch {
       setStatus('error');
     }
-    setOpenedId(result.workspaceId);
-    setHighlightedId(result.workspaceId);
     return { ok: true, workspaceId: result.workspaceId };
-  }, [reload]);
+  }, [openBot, reload]);
 
   const createBind = useCallback(async (): Promise<BotCreateResult> => {
     if (creatingRef.current) return { ok: false, code: 'BUSY' };
@@ -283,6 +340,11 @@ export function useBotList(active = true) {
     status,
     catalog,
     visible,
+    pinnedId,
+    projectCount,
+    available: catalog.filter(row => preferences?.visible || !isGlobalBotProfile(row.profile)),
+    globalReady,
+    globalUnavailable: globalStatus === 'unavailable',
     query,
     setQuery,
     needsYouOnly,
@@ -293,8 +355,6 @@ export function useBotList(active = true) {
     openBot,
     sheetOpen,
     setSheetOpen,
-    menuOpen,
-    setMenuOpen,
     width,
     setWidth,
     creating,

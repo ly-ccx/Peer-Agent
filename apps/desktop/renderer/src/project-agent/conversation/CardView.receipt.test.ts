@@ -4,6 +4,9 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
+import { accessLevelTitle } from '../../chat/state/preferences.ts';
+import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge.ts';
+import { approvalPresentation } from './approvalPresentation.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
 import type { BotChatCard } from '../state/botConversationState.ts';
 
@@ -18,9 +21,12 @@ const output: { CardView?: (props: Record<string, unknown>) => Element } = {};
 let hook = 0;
 let states: unknown[] = [];
 const modules: Record<string, unknown> = {
-  react: { useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
+  react: { useId: () => 'disclosure', useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
   'react/jsx-runtime': jsx,
+  '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
+  '../../ui/resources/useResourceState': { useResourceRead: () => ({}) },
+  '../state/useTaskReport': { useTaskReport: () => ({ detail: null }) },
   '../state/useInputRecovery': {}, '../../clientApi': {},
   '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: 'markdown' },
   '../../ui/icons': { PeerIcon: 'icon' },
@@ -28,8 +34,13 @@ const modules: Record<string, unknown> = {
   './CompletionReview': { CompletionReview: 'review' }, './BotInputContext': { BotInputContext: {} },
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
+  '../workspace/VaultApproval': { ApprovalRuleLink: 'rule-link', VaultApproval: 'vault-approval' },
+  './approvalPresentation': { approvalPresentation },
+  './ApprovalCardChrome': { ApprovalCardFooter: 'approval-footer', allowOnceLabel: (_: boolean, highRisk: boolean) => highRisk ? '确认并允许这一次' : '仅允许这一次',
+    singleApprovalScope: () => '仅本次操作生效' },
   './ApprovalReceipt': { ApprovalReceipt: 'receipt' },
-  './DirectApprovalReview': { DirectApprovalReview: 'direct-review' },
+  './DirectApprovalReview': { DirectApprovalReview: 'direct-review', ProjectCreationReview: 'creation-review',
+    projectCreationReview: (review: string | undefined) => review ? { path: '/tmp/project' } : null },
 };
 runInNewContext(ts.transpileModule(readFileSync(new URL('./CardView.tsx', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
@@ -40,7 +51,7 @@ function render(card: BotChatCard, workspaceId = 'w', result: unknown = {
   approval: { workspaceId: 'w', approvalId: 'a', state: 'approved' },
 }, actionsReady = true): Element {
   const factual = approvalCardReceipt('w', source, result);
-  states = [false, '', factual ? { key: `w:${cardDecisionKey(source)}`, source, card: factual } : null, null, null];
+  states = [false, '', '', false, factual ? { key: `w:${cardDecisionKey(source)}`, source, card: factual } : null, null, null];
   hook = 0;
   assert.ok(output.CardView);
   const list = output.CardView({ workspaceId, cards: [card], i18n, actionsReady });
@@ -83,4 +94,61 @@ test('cached pending actions retain their presentation and are disabled until a 
       ? (node as Element).type === 'button' ? [node as Element] : controls((node as Element).props.children)
       : [];
   assert.equal(controls(tree).every(button => button.props.disabled), true);
+});
+
+
+test('project creation exposes only the single-use decisions and retains its read-only review', () => {
+  const creation: BotChatCard = {
+    ...source, cardId: 'card:approval:creation', approvalReview: '{}',
+    refs: { approvalId: 'creation', capabilityId: PROJECT_CREATION_CAPABILITY, turnId: 'turn', toolCallId: 'tool' },
+    actions: ['allow', 'allow_task', 'reject', 'cancel'].map(id => ({ id })),
+  };
+  assert.equal(buttons(render(creation)), 3);
+  const settled = render({ ...creation, resolvedState: 'resolved', resolution: { state: 'approved' }, actions: [] });
+  assert.equal(settled.type, 'section');
+  assert.equal(buttons(settled), 0);
+});
+
+test('worker approval uses the legacy decision route with only the host-supported actions', () => {
+  const review = JSON.stringify({ tool: 'bash', arguments: { command: 'pwd', cwd: '/task/worktree' },
+    riskLevel: 'L1_local_read', reasonCode: 'approval_required_no_os_sandbox' });
+  const worker: BotChatCard = {
+    ...source, content: 'Check worktree', approvalReview: review, policyRevision: 'bot:w:c:2',
+    refs: { approvalId: 'worker', sessionId: 'session', toolCallId: 'call', capabilityId: 'local.shell.exec' },
+    actions: [
+      { id: 'allow', channel: 'project-agent:decide-approval', payload: { approvalId: 'worker', decision: 'approve', duration: 'once' } },
+      { id: 'allow_task', channel: 'project-agent:decide-approval', payload: { approvalId: 'worker', decision: 'approve', duration: 'task' } },
+      { id: 'reject', channel: 'project-agent:decide-approval', payload: { approvalId: 'worker', decision: 'reject', duration: 'denied' } },
+    ],
+    allowedDecisions: ['allow_once', 'deny'],
+  };
+  const tree = render(worker);
+  const serialized = JSON.stringify(tree);
+  assert.equal(buttons(tree), 2);
+  assert.ok(serialized.includes('仅允许这一次'));
+  assert.ok(serialized.includes('拒绝'));
+  assert.ok(serialized.includes('direct-review'));
+  assert.ok(serialized.includes('运行本地终端命令'));
+  assert.ok(serialized.includes('无 OS 沙箱'));
+  assert.ok(serialized.includes('仅本次操作生效'));
+  assert.ok(serialized.indexOf('data-action":"reject"') < serialized.indexOf('data-action":"allow"'));
+  assert.ok(serialized.includes('/task/worktree'));
+  assert.ok(serialized.includes('L1_local_read'));
+  assert.ok(serialized.includes('approval_required_no_os_sandbox'));
+  assert.ok(!serialized.includes('vault-approval'));
+  assert.ok(!serialized.includes('本任务重复此操作'));
+
+  const repeatable = render({ ...worker, allowedDecisions: ['allow_once', 'allow_task', 'deny'] });
+  assert.equal(buttons(repeatable), 3);
+  assert.match(JSON.stringify(repeatable), /本任务重复此操作/);
+  assert.doesNotMatch(JSON.stringify(repeatable), /仅本次操作生效/);
+
+  const legacy = render({ ...worker, content: 'local.shell.exec', approvalReview: undefined, allowedDecisions: ['deny'] });
+  assert.equal(buttons(legacy), 1);
+  assert.match(JSON.stringify(legacy), /缺少可审核命令详情/);
+});
+
+test('full access discloses the worktree and OS isolation boundary in both locales', () => {
+  assert.match(accessLevelTitle('full_local', true), /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
+  assert.match(accessLevelTitle('full_local', false), /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
 });

@@ -16,8 +16,266 @@ pub struct HistorySnapshot {
     pub history: PersistedHistory,
     pub source_revision: String,
     pub(crate) index_version: Option<files::FileIdentity>,
+    pub(crate) execution: ExecutionSource,
 }
+
+/// Private Store witness bound to the strict source from which it was sampled.
+/// A timestamp alone never witnesses a display edit.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutionSource {
+    strict: String,
+    metadata: std::sync::Arc<Value>,
+    body_stream: String,
+    #[cfg(windows)]
+    windows_source_keys: Option<crate::conversation_records::WindowsSourceKeys>,
+}
+
+fn same_other_fields(a: &Value, b: &Value, owned: &[&str]) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    a.iter()
+        .all(|(k, v)| owned.contains(&k.as_str()) || b.get(k) == Some(v))
+        && b.keys()
+            .all(|k| owned.contains(&k.as_str()) || a.contains_key(k))
+}
+
+impl ExecutionSource {
+    pub(crate) fn new(
+        strict: &str,
+        metadata: &Value,
+        files: &[Option<files::FileIdentity>],
+    ) -> Self {
+        Self {
+            strict: strict.into(),
+            metadata: std::sync::Arc::new(metadata.clone()),
+            body_stream: files::fingerprint(files),
+            #[cfg(windows)]
+            windows_source_keys: None,
+        }
+    }
+
+    fn continues(&self, previous: &Self) -> bool {
+        const DISPLAY: &[&str] = &[
+            "title",
+            "titleSource",
+            "pinnedAt",
+            "pinnedOrder",
+            "updatedAt",
+            "preview",
+        ];
+        let (before, current) = (previous.metadata.as_ref(), self.metadata.as_ref());
+        let changed = |key| before.get(key) != current.get(key);
+        let renamed = changed("title") || changed("titleSource");
+        let pinned = changed("pinnedAt") || changed("pinnedOrder");
+        if (!renamed && !pinned)
+            || self.body_stream != previous.body_stream
+            || !same_other_fields(before, current, DISPLAY)
+        {
+            return false;
+        }
+        if (changed("title") && !current["title"].is_string())
+            || (changed("titleSource") && !current["titleSource"].is_string())
+            || (changed("updatedAt")
+                && !current["updatedAt"]
+                    .as_str()
+                    .is_some_and(crate::conversation_write::timestamp))
+            || (changed("pinnedAt")
+                && !current["pinnedAt"].is_null()
+                && !current["pinnedAt"]
+                    .as_str()
+                    .is_some_and(crate::conversation_write::timestamp))
+            || (changed("pinnedOrder")
+                && !current["pinnedOrder"].is_null()
+                && !current["pinnedOrder"].is_i64())
+        {
+            return false;
+        }
+        if !renamed {
+            return !changed("preview");
+        }
+        if !same_other_fields(
+            &before["preview"],
+            &current["preview"],
+            &["title", "updatedAt"],
+        ) {
+            return false;
+        }
+        // Use the actual preview writer, including its whitespace and 80-character rule.
+        let mut projection = serde_json::json!({"title": current["title"]});
+        crate::conversation_preview::set_preview(&mut projection, None);
+        let preview = &current["preview"];
+        if preview["title"] != projection["preview"]["title"] {
+            return false;
+        }
+        let instant = |value: &Value| {
+            time::OffsetDateTime::parse(
+                value.as_str()?,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .ok()
+        };
+        let Some(renamed_at) = instant(&preview["updatedAt"]) else {
+            return false;
+        };
+        if preview["updatedAt"] == current["updatedAt"] {
+            return true;
+        }
+        // Pinning can follow the rename before either is sampled. Its timestamp
+        // then owns the top-level mirror while the preview still dates the rename.
+        pinned
+            && current["pinnedAt"] == current["updatedAt"]
+            && instant(&current["pinnedAt"]).is_some_and(|at| renamed_at <= at)
+            && instant(&before["updatedAt"]).is_some_and(|at| at <= renamed_at)
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum ExpectedSource<'a> {
+    Strict(&'a HistorySnapshot),
+    Execution(&'a HistorySnapshot),
+}
+
+impl<'a> ExpectedSource<'a> {
+    pub(crate) fn snapshot(self) -> &'a HistorySnapshot {
+        match self {
+            Self::Strict(s) | Self::Execution(s) => s,
+        }
+    }
+
+    pub(crate) fn matches(self, current: &HistorySnapshot) -> bool {
+        match self {
+            Self::Strict(expected) => {
+                expected.source_revision == current.source_revision
+                    && expected.history.content_revision == current.history.content_revision
+            }
+            Self::Execution(expected) => current.same_execution_source(expected),
+        }
+    }
+}
+
+/// In-memory witness for the committed prefix observed before a browser approval.
+pub struct BrowserHistoryPrefix {
+    conversation: String,
+    revision: u64,
+    rows: u64,
+    digest: [u8; 32],
+}
+
 impl HistorySnapshot {
+    #[cfg(windows)]
+    pub(crate) fn with_windows_source_keys(
+        mut self,
+        keys: crate::conversation_records::WindowsSourceKeys,
+    ) -> Self {
+        self.execution.windows_source_keys = Some(keys);
+        self
+    }
+
+    /// Check this later observation against a previously admitted source.
+    pub fn same_execution_source(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.execution.windows_source_keys != other.execution.windows_source_keys {
+            return false;
+        }
+        self.history.conversation_id == other.history.conversation_id
+            && self.history.content_revision == other.history.content_revision
+            && self.execution.strict == self.source_revision
+            && other.execution.strict == other.source_revision
+            && (self.source_revision == other.source_revision
+                || self.execution.continues(&other.execution))
+    }
+
+    /// A late observation may be recorded after other committed messages. Callers
+    /// must separately verify the specific intent or the exact appended prefix.
+    /// The conversation's authority, run, unknown fields and sidecar stay bound.
+    pub fn same_authority_after_content_commit(&self, previous: &Self) -> bool {
+        let old = previous.execution.metadata.as_ref();
+        let new = self.execution.metadata.as_ref();
+        self.execution.strict == self.source_revision
+            && previous.execution.strict == previous.source_revision
+            && self.history.conversation_id == previous.history.conversation_id
+            && self.history.content_revision > previous.history.content_revision
+            && self.history.excluded_from_message_id.is_none()
+            && previous.history.excluded_from_message_id.is_none()
+            && new["contextSnapshot"].is_null()
+            && same_other_fields(
+                old,
+                new,
+                &[
+                    "messageCount",
+                    "contentRevision",
+                    "updatedAt",
+                    "contextSnapshot",
+                    "preview",
+                ],
+            )
+            && same_other_fields(
+                &old["preview"],
+                &new["preview"],
+                &[
+                    "conversationId",
+                    "title",
+                    "excerpt",
+                    "updatedAt",
+                    "contentRevision",
+                    "availability",
+                    "messageId",
+                    "role",
+                    "kind",
+                    "at",
+                    "question",
+                    "attachmentNames",
+                    "countUnread",
+                    "surfacing",
+                ],
+            )
+    }
+
+    /// A result-only patch leaves the message count and all public preview facts
+    /// intact. Rebuild the exact metadata the terminal writer would have published.
+    pub fn same_result_publication(&self, prior: &Self) -> bool {
+        let metadata = self.execution.metadata.as_ref();
+        let Some(at) = metadata["updatedAt"]
+            .as_str()
+            .filter(|at| crate::conversation_write::timestamp(at))
+        else {
+            return false;
+        };
+        let Some(count) = prior.execution.metadata["messageCount"].as_u64() else {
+            return false;
+        };
+        if !self.same_authority_after_content_commit(prior)
+            || prior.history.content_revision.checked_add(1) != Some(self.history.content_revision)
+        {
+            return false;
+        }
+        let mut expected = prior.execution.metadata.as_ref().clone();
+        crate::conversation_records::update_metadata(
+            &mut expected,
+            count,
+            self.history.content_revision,
+            at,
+            None,
+        );
+        expected == *metadata
+    }
+
+    /// Carry an admitted source across an async operation without copying its transcript.
+    pub fn source_only(&self) -> Self {
+        Self {
+            history: peer_protocol::PersistedHistory {
+                messages: Vec::new(),
+                conversation_id: self.history.conversation_id.clone(),
+                content_revision: self.history.content_revision,
+                excluded_from_message_id: self.history.excluded_from_message_id.clone(),
+                requires_runtime_check: self.history.requires_runtime_check,
+            },
+            source_revision: self.source_revision.clone(),
+            index_version: self.index_version.clone(),
+            execution: self.execution.clone(),
+        }
+    }
+
     /// Check the whole index observed by this Store transaction before
     /// publishing a replacement of that file.
     pub(crate) fn check_index(&self, index: &Path) -> Result<(), StoreError> {
@@ -58,7 +316,7 @@ pub(crate) fn read_stable_snapshot<T>(
             result => return result,
         }
     }
-    read().map_err(|error| error.log_storage_error("conversation", "read"))
+    read()
 }
 
 fn rows(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Vec<Value>, StoreError> {
@@ -85,7 +343,15 @@ impl ConversationStore {
         if !valid_id(conversation_id, false) {
             return Err(StoreError::InvalidInput);
         }
-        read_stable_snapshot(|| self.read_metadata_snapshot(conversation_id))
+        match self.read_metadata_snapshot(conversation_id) {
+            Err(StoreError::VersionChanged) => {
+                let _held =
+                    crate::conversation_write::locks(&self.directory, Some(conversation_id), None)?;
+                self.read_metadata_snapshot(conversation_id)
+                    .map_err(|error| error.log_storage_error("conversation", "metadata"))
+            }
+            result => result,
+        }
     }
 
     fn read_metadata_snapshot(
@@ -127,9 +393,18 @@ impl ConversationStore {
         if !valid_id(conversation_id, false) || budget == 0 || budget > MAX_HISTORY_BYTES {
             return Err(StoreError::InvalidInput);
         }
-        read_stable_snapshot(|| {
-            self.read_committed_snapshot(conversation_id, expected_revision, budget)
-        })
+        let index = self.directory.join("index.jsonl");
+        let initial = identity(&index)?;
+        let read = || self.read_committed_snapshot(conversation_id, expected_revision, budget);
+        match read_stable_snapshot(read) {
+            Err(StoreError::VersionChanged) if identity(&index)? != initial => {
+                let _held =
+                    crate::conversation_write::locks(&self.directory, Some(conversation_id), None)?;
+                read()
+            }
+            result => result,
+        }
+        .map_err(|error| error.log_storage_error("conversation", "read_committed"))
     }
 
     /// Fold facts from a stable committed source with one bounded JSONL row
@@ -140,23 +415,39 @@ impl ConversationStore {
         initial: impl Fn() -> T,
         mut visit: impl FnMut(&mut T, Value, usize) -> Result<(), StoreError>,
     ) -> Result<(T, HistorySnapshot), StoreError> {
+        self.fold_history(id, false, initial, |acc, row, line| {
+            visit(acc, row, line.len())
+        })
+    }
+
+    fn fold_history<T>(
+        &self,
+        id: &str,
+        locked: bool,
+        initial: impl Fn() -> T,
+        mut visit: impl FnMut(&mut T, Value, &[u8]) -> Result<(), StoreError>,
+    ) -> Result<(T, HistorySnapshot), StoreError> {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
         read_stable_snapshot(|| {
-            let records = crate::conversation_records::ConversationRecords::open_for_read(
-                &self.directory,
-                id,
-            )?;
+            use crate::conversation_records::ConversationRecords;
+            let records = if locked {
+                ConversationRecords::open(&self.directory, id, None)?
+            } else {
+                ConversationRecords::open_execution_read(&self.directory, id)?
+            };
             let mut result = initial();
             let count = records.scan(None, |line, row, committed| {
                 if let Some(row) = row.filter(|_| committed) {
-                    visit(&mut result, row, line.len())?;
+                    visit(&mut result, row, line)?;
                 }
                 Ok(())
             })?;
-            if records.row.metadata["messageCount"].is_number() {
-                records.indexed_count(count)?;
+            if records.row.metadata["messageCount"].is_number()
+                && records.indexed_count(count)? != count
+            {
+                return Err(StoreError::CommitUncertain);
             }
             if records.revision > 0 && records.body_version.is_none() {
                 return Err(StoreError::HistoryMissing);
@@ -165,15 +456,150 @@ impl ConversationStore {
         })
     }
 
+    /// Validate the consecutive committed rows without retaining model history.
+    /// An optional earlier witness permits only newly appended user input.
+    pub fn browser_dispatch_history(
+        &self,
+        id: &str,
+        prior: Option<&BrowserHistoryPrefix>,
+    ) -> Result<(HistorySnapshot, BrowserHistoryPrefix), StoreError> {
+        if !valid_id(id, false) || prior.is_some_and(|p| p.conversation != id) {
+            return Err(StoreError::InvalidInput);
+        }
+        read_stable_snapshot(|| {
+            let records = crate::conversation_records::ConversationRecords::open_execution_read(
+                &self.directory,
+                id,
+            )?;
+            let mut rows = 0u64;
+            let mut digest = Sha256::new();
+            let mut bytes = 0;
+            let mut compacted = false;
+            let count = records.scan(None, |line, row, committed| {
+                if let Some(row) = row.filter(|_| committed) {
+                    if let Some(prior) = prior
+                        && rows >= prior.rows
+                    {
+                        if rows == prior.rows
+                            && <[u8; 32]>::from(digest.clone().finalize()) != prior.digest
+                        {
+                            return Err(StoreError::VersionChanged);
+                        }
+                        if row["role"] != "user" || row["kind"] != "user_input" {
+                            return Err(StoreError::VersionChanged);
+                        }
+                    }
+                    digest.update(line);
+                    rows += 1;
+                    bytes += line.len();
+                    compacted |= compaction_marker(&row).is_some();
+                }
+                Ok(())
+            })?;
+            if records.row.metadata["messageCount"].is_number()
+                && records.indexed_count(count)? != count
+            {
+                return Err(StoreError::CommitUncertain);
+            }
+            if records.excluded().is_some() {
+                return Err(StoreError::StreamStateInvalid);
+            }
+            if records.revision > 0 && records.body_version.is_none() {
+                return Err(StoreError::HistoryMissing);
+            }
+            let source = records.snapshot(Vec::new());
+            if compacted && (rows > 4096 || bytes > MAX_HISTORY_BYTES - 2) {
+                // An out-of-window marker still needs the standard retained-origin validation.
+                if !self
+                    .read_execution_history(id)?
+                    .same_execution_source(&source)
+                {
+                    return Err(StoreError::VersionChanged);
+                }
+            }
+            if let Some(prior) = prior
+                && (rows <= prior.rows
+                    || prior.revision.checked_add(rows - prior.rows) != Some(records.revision))
+            {
+                return Err(StoreError::VersionChanged);
+            }
+            Ok((
+                source,
+                BrowserHistoryPrefix {
+                    conversation: id.into(),
+                    revision: records.revision,
+                    rows,
+                    digest: digest.finalize().into(),
+                },
+            ))
+        })
+    }
+
+    /// Recheck a previously admitted Core snapshot for an in-flight browser Grant.
+    /// Initial admission and recovery must obtain their snapshot from a full read.
+    pub fn browser_source_matches(&self, expected: &HistorySnapshot) -> Result<bool, StoreError> {
+        self.check_browser_source(expected, cfg!(unix))
+    }
+
+    fn check_browser_source(
+        &self,
+        expected: &HistorySnapshot,
+        use_identity: bool,
+    ) -> Result<bool, StoreError> {
+        let id = &expected.history.conversation_id;
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let matches = |current: &HistorySnapshot| current.same_execution_source(expected);
+        if use_identity {
+            let result = read_stable_snapshot(|| {
+                let records =
+                    crate::conversation_records::ConversationRecords::open_execution_read(
+                        &self.directory,
+                        id,
+                    )?;
+                // Coarse timestamps or filesystems without physical file identity
+                // cannot attest that a previously parsed body is unchanged.
+                let strong = |v: &files::FileIdentity| {
+                    v.dev != 0
+                        && v.ino != 0
+                        && v.changed_ns > 0
+                        && v.changed_ns % 1_000_000_000 != 0
+                };
+                let sufficient = records.row.version.as_ref().is_some_and(strong)
+                    && records.body_version.as_ref().is_some_and(strong)
+                    && records.stream_version.as_ref().is_none_or(strong);
+                let snapshot = records.snapshot(Vec::new());
+                records.check()?;
+                Ok(sufficient.then(|| matches(&snapshot)))
+            })?;
+            if let Some(same) = result {
+                return Ok(same);
+            }
+        }
+        Ok(matches(&self.read_execution_history(id)?))
+    }
+
     /// Read a bounded execution window. If the window crosses a compaction
     /// boundary, retain the marker and resolve its exact selected origins.
     pub fn read_execution_history(&self, id: &str) -> Result<HistorySnapshot, StoreError> {
+        self.execution_history(id, false)
+    }
+
+    pub(crate) fn execution_history(
+        &self,
+        id: &str,
+        locked: bool,
+    ) -> Result<HistorySnapshot, StoreError> {
         use crate::conversation_records::RecentRows;
+        const WINDOW_ROWS: usize = 4096;
         const WINDOW_BYTES: usize = MAX_HISTORY_BYTES - 2;
-        let (window, mut snapshot) = self.fold_committed(
+        let (window, mut snapshot) = self.fold_history(
             id,
-            || (RecentRows::new(4096, WINDOW_BYTES), None, 0usize),
-            |(recent, boundary, ordinal), row, bytes| {
+            locked,
+            || (RecentRows::new(WINDOW_ROWS, WINDOW_BYTES), None, 0usize),
+            |(recent, boundary, ordinal), row, line| {
+                let bytes = line.len();
                 if compaction_marker(&row).is_some() {
                     *boundary = Some((*ordinal, row.clone(), bytes));
                 }
@@ -194,24 +620,33 @@ impl ConversationStore {
                         .ok_or(StoreError::ContextInvalid)
                 })
                 .transpose()?;
-            let ((mut retained, tail, total, reserved), observed) = self.fold_committed(
+            let ordered = wanted
+                .as_ref()
+                .map(|selection| selection.retained_message_ids.as_slice())
+                .unwrap_or_default();
+            let ids: std::collections::HashSet<&str> = ordered.iter().map(String::as_str).collect();
+            let tail_limit = WINDOW_ROWS
+                .checked_sub(1 + ordered.len())
+                .ok_or(StoreError::ContextInvalid)?;
+            if marker_bytes > WINDOW_BYTES {
+                return Err(StoreError::ContextInvalid);
+            }
+            let ((mut retained, tail, total, reserved), observed) = self.fold_history(
                 id,
+                locked,
                 || {
                     (
                         Vec::new(),
-                        RecentRows::new(4096, WINDOW_BYTES),
+                        RecentRows::new(tail_limit, WINDOW_BYTES),
                         0usize,
                         marker_bytes,
                     )
                 },
-                |(retained, tail, ordinal, reserved), row, bytes| {
+                |(retained, tail, ordinal, reserved), row, line| {
+                    let bytes = line.len();
                     let at = *ordinal;
                     *ordinal += 1;
-                    if let Some(wanted) = &wanted
-                        && row["id"].as_str().is_some_and(|id| {
-                            wanted.retained_message_ids.iter().any(|item| item == id)
-                        })
-                    {
+                    if row["id"].as_str().is_some_and(|id| ids.contains(id)) {
                         if at >= position
                             || compaction_marker(&row).is_some()
                             || !matches!(row["role"].as_str(), Some("user" | "assistant" | "tool"))
@@ -219,8 +654,7 @@ impl ConversationStore {
                                 row["kind"].as_str(),
                                 Some("agent_message" | "agent_activity")
                             )
-                            || wanted
-                                .retained_message_ids
+                            || ordered
                                 .get(retained.len())
                                 .is_none_or(|id| row["id"] != id.as_str())
                         {
@@ -237,10 +671,10 @@ impl ConversationStore {
                     Ok(())
                 },
             )?;
-            if observed.source_revision != snapshot.source_revision {
+            if !observed.same_execution_source(&snapshot) {
                 return Err(StoreError::VersionChanged);
             }
-            if wanted.is_some_and(|wanted| wanted.retained_message_ids.len() != retained.len()) {
+            if ordered.len() != retained.len() {
                 return Err(StoreError::ContextInvalid);
             }
             let remaining = WINDOW_BYTES.saturating_sub(reserved);
@@ -277,6 +711,35 @@ impl ConversationStore {
         )?;
         snapshot.history.messages.extend(message);
         Ok(snapshot)
+    }
+
+    /// Bind an observed intent to its position and every other committed record.
+    /// An identical concurrent result publication can then be recognized without
+    /// retaining the rest of the history or dispatching the operation again.
+    pub fn read_tool_intent(
+        &self,
+        id: &str,
+        message_id: &str,
+    ) -> Result<(HistorySnapshot, [u8; 32]), StoreError> {
+        let ((target, digest), mut snapshot) = self.fold_history(
+            id,
+            false,
+            || (None, Sha256::new()),
+            |(target, digest), row, line| {
+                if row["id"] == message_id {
+                    if target.replace(row).is_some() {
+                        return Err(StoreError::HistoryCorrupt);
+                    }
+                    digest.update(0u64.to_be_bytes());
+                } else {
+                    digest.update((line.len() as u64).to_be_bytes());
+                    digest.update(line);
+                }
+                Ok(())
+            },
+        )?;
+        snapshot.history.messages.extend(target);
+        Ok((snapshot, digest.finalize().into()))
     }
 
     /// Read the latest committed rows of one kind in chronological order.
@@ -322,6 +785,17 @@ impl ConversationStore {
             .iter()
             .map(|file| identity(file))
             .collect::<Result<_, _>>()?;
+        #[cfg(windows)]
+        let observe_source_keys = || {
+            crate::conversation_records::windows_source_keys(
+                &files[1],
+                before[1].is_some(),
+                &files[2],
+                before[2].is_some(),
+            )
+        };
+        #[cfg(windows)]
+        let windows_source_keys = observe_source_keys()?;
         let mut remaining = budget;
         // Shared across index, history and sidecar, including overwritten keys.
         // Bytes alone do not bound the number of small allocated JSON nodes.
@@ -405,7 +879,12 @@ impl ConversationStore {
         if before != after {
             return Err(StoreError::VersionChanged);
         }
-        Ok(HistorySnapshot {
+        #[cfg(windows)]
+        if observe_source_keys()? != windows_source_keys {
+            return Err(StoreError::VersionChanged);
+        }
+        let strict = source_revision(&Sha256::digest(index_line).into(), &before[1..]);
+        let snapshot = HistorySnapshot {
             history: PersistedHistory {
                 conversation_id: conversation_id.to_owned(),
                 content_revision: revision,
@@ -413,9 +892,13 @@ impl ConversationStore {
                 excluded_from_message_id: excluded,
                 requires_runtime_check: true,
             },
-            source_revision: source_revision(&Sha256::digest(index_line).into(), &before[1..]),
+            execution: ExecutionSource::new(&strict, &meta, &before[1..]),
+            source_revision: strict,
             index_version: before.into_iter().next().flatten(),
-        })
+        };
+        #[cfg(windows)]
+        let snapshot = snapshot.with_windows_source_keys(windows_source_keys);
+        Ok(snapshot)
     }
 }
 
@@ -444,4 +927,143 @@ fn remove_orphaned_tool_results(rows: &mut Vec<Value>) {
         has_assistant |= row["role"] == "assistant";
         has_assistant || row["role"] != "tool"
     });
+}
+
+#[cfg(test)]
+mod browser_source_tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn streaming_browser_receipt_accepts_only_exact_prefix_and_user_followup() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path());
+        fs::create_dir_all(&store.directory).unwrap();
+        let body = store.directory.join("turn.jsonl");
+        let index = store.directory.join("index.jsonl");
+        let update_index = |rev| {
+            fs::write(
+                &index,
+                format!(
+                    "{}\n",
+                    json!({"id":"turn","messageCount":rev,"contentRevision":rev})
+                ),
+            )
+            .unwrap()
+        };
+        let intent = format!(
+            "{}\n",
+            json!({"id":"one","role":"assistant","content":"prepared"})
+        );
+        let followup = format!(
+            "{}\n",
+            json!({"id":"two","role":"user","kind":"user_input","content":"continue"})
+        );
+        fs::write(&body, &intent).unwrap();
+        update_index(1);
+        let (snapshot, proof) = store.browser_dispatch_history("turn", None).unwrap();
+        assert!(snapshot.history.messages.is_empty());
+        fs::write(&body, format!("{intent}{followup}")).unwrap();
+        assert!(matches!(
+            store.browser_dispatch_history("turn", Some(&proof)),
+            Err(StoreError::CommitUncertain)
+        ));
+        update_index(2);
+        let (advanced, next) = store
+            .browser_dispatch_history("turn", Some(&proof))
+            .unwrap();
+        assert_eq!(advanced.history.content_revision, 2);
+        update_index(3);
+        let extra = followup.replace("two", "three");
+        fs::write(
+            &body,
+            format!(
+                "{intent}{}{extra}",
+                followup.replace("continue", "replaced")
+            ),
+        )
+        .unwrap();
+        assert!(store.browser_dispatch_history("turn", Some(&next)).is_err());
+        update_index(2);
+        fs::write(
+            &body,
+            format!("{}{followup}", intent.replace("prepared", "tampered")),
+        )
+        .unwrap();
+        assert!(
+            store
+                .browser_dispatch_history("turn", Some(&proof))
+                .is_err()
+        );
+        fs::write(
+            body,
+            format!("{intent}{}", followup.replace("user_input", "model_input")),
+        )
+        .unwrap();
+        assert!(
+            store
+                .browser_dispatch_history("turn", Some(&proof))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verified_source_changes_and_full_read_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path());
+        fs::create_dir_all(&store.directory).unwrap();
+        let index = store.directory.join("index.jsonl");
+        let body = store.directory.join("turn.jsonl");
+        let row = json!({"id":"turn","messageCount":1,"contentRevision":1}).to_string();
+        fs::write(&index, format!("{row}\n")).unwrap();
+        let message = json!({"id":"one","role":"user","content":"first"}).to_string() + "\n";
+        fs::write(&body, &message).unwrap();
+        let snapshot = store.read_execution_history("turn").unwrap();
+        let committed = store.read_committed("turn", Some(1), 4096).unwrap();
+        assert!(snapshot.same_execution_source(&committed));
+        assert!(committed.same_execution_source(&snapshot));
+        assert!(store.browser_source_matches(&snapshot).unwrap());
+        assert!(store.check_browser_source(&snapshot, false).unwrap());
+        let stream = store.directory.join("turn.stream.json");
+        let marker = json!({"version":1,"conversationId":"turn","messageId":"one","patch":{}});
+        fs::write(&stream, marker.to_string()).unwrap();
+        assert!(!store.browser_source_matches(&snapshot).unwrap());
+        let streaming = store.read_execution_history("turn").unwrap();
+        let committed = store.read_committed("turn", Some(1), 4096).unwrap();
+        assert!(streaming.same_execution_source(&committed));
+        assert!(store.browser_source_matches(&streaming).unwrap());
+        fs::remove_file(&stream).unwrap();
+        assert!(!store.browser_source_matches(&streaming).unwrap());
+        fs::write(&body, message.replace("first", "other")).unwrap();
+        assert!(!store.browser_source_matches(&snapshot).unwrap());
+        let snapshot = store.read_committed("turn", Some(1), 4096).unwrap();
+        let modified = fs::metadata(&body).unwrap().modified().unwrap();
+        fs::rename(&body, store.directory.join("old.jsonl")).unwrap();
+        fs::write(&body, &message).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(!store.browser_source_matches(&snapshot).unwrap());
+        let replacement = store.read_execution_history("turn").unwrap();
+        fs::write(
+            &index,
+            row.replace(r#""contentRevision":1"#, r#""contentRevision":2"#) + "\n",
+        )
+        .unwrap();
+        assert!(!store.browser_source_matches(&replacement).unwrap());
+        let before_truncation = store.read_execution_history("turn").unwrap();
+        fs::write(&body, []).unwrap();
+        assert!(!matches!(
+            store.browser_source_matches(&before_truncation),
+            Ok(true)
+        ));
+        fs::write(&body, "invalid record\n").unwrap();
+        assert!(store.check_browser_source(&replacement, false).is_err());
+        fs::remove_file(&body).unwrap();
+        assert!(store.browser_source_matches(&replacement).is_err());
+    }
 }

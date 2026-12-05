@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { createBotLifecycle, createGoalPlanStore, createMemoryStore, createProjectRegistry } from '@peer-agent/runtime-node';
 import { assertIsolatedHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
@@ -206,7 +206,7 @@ const owned = createOwnedProcessRegistry();
 const logs = [];
 let page, handle;
 try {
-  const app = await _electron.launch({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 });
+  const app = await launchElectronTest({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 });
   handle = owned.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean);

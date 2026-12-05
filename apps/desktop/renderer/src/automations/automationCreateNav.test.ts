@@ -12,7 +12,8 @@ test('Automation list "New" jumps to chat new-task home via onCreateNew', async 
   ]);
 
   assert.match(center, /readonly onCreateNew\?: \(\) => void;/);
-  assert.match(center, /onCreateNew \? onCreateNew\(\) : openEditor\(\)/);
+  assert.match(center, /setCreateOptions\(false\); onCreateNew\(\)/);
+  assert.match(center, /setCreateOptions\(false\); openEditor\(\)/);
   assert.match(center, /copy\.newAutomation/);
   assert.match(center, /copy\.createAutomation/);
 
@@ -29,5 +30,5 @@ test('Automation list "New" jumps to chat new-task home via onCreateNew', async 
 
   const i18n = await readFile(new URL('./automationI18n.ts', import.meta.url), 'utf8');
   assert.match(i18n, /chatDraftTemplate: `Let's set up a scheduled task together/);
-  assert.match(i18n, /chatDraftTemplate: `我们一起来设置一个已安排任务吧/);
+  assert.match(i18n, /chatDraftTemplate: `帮我设置一个定时任务/);
 });

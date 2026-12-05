@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { useState } from 'react';
 import type { QueuedMessage } from '../state/types';
 
@@ -5,45 +6,26 @@ export const PEER_QUEUED_MESSAGE_DND_TYPE = 'application/x-peer-queued-message-i
 
 function QueueDragHandle() {
   return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-      <circle cx="4" cy="4" r="1" />
-      <circle cx="4" cy="8" r="1" />
-      <circle cx="4" cy="12" r="1" />
-      <circle cx="9" cy="4" r="1" />
-      <circle cx="9" cy="8" r="1" />
-      <circle cx="9" cy="12" r="1" />
-    </svg>
+    <PeerIcon name="grip" size={16} />
   );
 }
 
 function EditIcon() {
   return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 20h9" />
-      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
-    </svg>
+    <PeerIcon name="pencil" size={16} />
   );
 }
 
 function TrashIcon() {
   return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M3 6h18" />
-      <path d="M8 6V4h8v2" />
-      <path d="m19 6-1 14H6L5 6" />
-      <path d="M10 11v5M14 11v5" />
-    </svg>
+    <PeerIcon name="trash" size={16} />
   );
 }
 
 /** 插队/强送：中断当前流并立刻发送该排队消息。 */
 function ForceSendIcon() {
   return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M5 12h11" />
-      <path d="m12 5 7 7-7 7" />
-      <path d="M5 5v14" />
-    </svg>
+    <PeerIcon name="arrowRight" size={16} />
   );
 }
 

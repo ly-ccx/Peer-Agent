@@ -184,6 +184,35 @@ fn concurrent_new_bot_registration_creates_one_revision() {
 }
 
 #[test]
+fn approval_receipt_checkpoints_keep_the_live_policy_readable() {
+    let root = tempfile::tempdir().unwrap();
+    profile(root.path(), "w", "bot");
+    let store = PolicyStore::new(root.path());
+    store
+        .initialize(LocalAccessLevel::AskBeforeLocal, AT, None)
+        .unwrap();
+    let expected = store.read_existing("w").unwrap();
+    let start = Barrier::new(2);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let writer = PolicyStore::new(root.path());
+            let request = serde_json::json!({"decision":"allow_once"});
+            let result = serde_json::json!({"ok":true});
+            start.wait();
+            for i in 0..256 {
+                writer
+                    .remember_approval_result(&format!("approval-{i}"), &request, &result)
+                    .unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..256 {
+            assert_eq!(store.read_existing("w").unwrap(), expected);
+        }
+    });
+}
+
+#[test]
 fn oversized_sqlite_values_and_malformed_known_tables_fail_without_rebuild() {
     let root = tempfile::tempdir().unwrap();
     profile(root.path(), "w", "bot");

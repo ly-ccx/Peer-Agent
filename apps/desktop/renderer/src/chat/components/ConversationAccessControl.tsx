@@ -16,8 +16,8 @@ export function ConversationAccessControl({ conversationId, isZh, value, options
     disabled={access.loading} onClick={() => void access.refresh()}>{isZh ? access.loading ? '确认权限…' : '权限未能读取，点击重试' : access.loading ? 'Checking access…' : 'Access unavailable. Retry'}</button>;
   if (access.view?.policy) return <button type="button" className="conversation-access-inherited"
     onClick={() => { if (access.view?.policy) onOpenBot?.(access.view.policy.workspaceId); }}
-    title={isZh ? '返回主 Bot 管理权限' : 'Manage access in the Bot conversation'}>
-    <span>{isZh ? '继承自主 Bot' : 'Inherited from Bot'} · {accessLevelLabel(access.view.policy.accessLevel, isZh)}</span>
+    title={isZh ? '返回主机器人管理权限' : 'Manage access in the Bot conversation'}>
+    <span>{isZh ? '沿用主机器人的权限' : 'Inherited from Bot'} · {accessLevelLabel(access.view.policy.accessLevel, isZh)}</span>
   </button>;
   return <Dropdown className="composer-dropdown composer-access-dropdown" value={value} options={options} onChange={onChange}
     ariaLabel={isZh ? '本地访问模式' : 'Local access mode'} title={title} menuPlacement="up" />;

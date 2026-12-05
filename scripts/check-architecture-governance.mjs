@@ -230,18 +230,14 @@ function assertSystemContextProtocolContracts() {
     fail('Desktop System Context adapter must consume @peer-agent/system-context.');
   }
 
-  const tuiLanguage = readText('apps/tui/src/tui-language.ts');
-  if (!tuiLanguage.includes("from '@peer-agent/system-context'")) {
-    fail('TUI System Context adapter must consume @peer-agent/system-context.');
+  const host = readText('crates/peer-runtime/src/conversation_host.rs');
+  if (!host.includes('assemble_conversation_context(')) {
+    fail('The native conversation host must assemble the canonical System Context.');
   }
-  if (tuiLanguage.includes('BASE_SYSTEM_PROMPT')) {
-    fail('TUI must not maintain a parallel BASE_SYSTEM_PROMPT.');
-  }
-
-  const tuiProvider = readText('apps/tui/src/provider-chat-model.ts');
-  for (const forbidden of ['PLAN_MODE_SYSTEM_PROMPT', 'GOAL_MODE_SYSTEM_PROMPT', 'formatSystemContextBlocks']) {
-    if (tuiProvider.includes(forbidden)) {
-      fail(`TUI provider adapter must not bypass PromptAssembler with ${forbidden}.`);
+  for (const file of collectFiles('crates/peer-cli/src', ['.rs']).concat(collectFiles('crates/peer-tui/src', ['.rs']))) {
+    const source = readFileSync(file, 'utf8');
+    if (/BASE_SYSTEM_PROMPT|PLAN_MODE_SYSTEM_PROMPT|GOAL_MODE_SYSTEM_PROMPT|formatSystemContextBlocks/.test(source)) {
+      fail(`${relative(file)} must delegate prompt construction to the shared runtime.`);
     }
   }
 }
@@ -523,15 +519,16 @@ function assertPromptBaselineIsRecorded() {
 function assertContextAccountingPolicyIsCentralized() {
   const protocol = readText('packages/protocol/src/context-accounting.ts');
   const pipeline = readText('packages/runtime-core/src/context-accounting-pipeline.ts');
-  const tuiController = readText('apps/tui/src/chat-controller.ts');
+  const classicHost = readText('crates/peer-cli/src/terminal/classic.rs');
+  const nativeCognition = readText('crates/peer-runtime/src/cognition.rs');
   const rendererRouter = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
   const composerTokenUsage = readText(
     'apps/desktop/renderer/src/chat/components/ComposerTokenUsageDisplay.tsx',
   );
   const desktopMain = readText('apps/desktop/electron/main/main.mjs');
   const conversationStore = readText('packages/conversation-store/src/index.mjs');
-  const tuiPersistence = readText('apps/tui/src/conversation-persistence.ts');
-  const tuiComposerStatus = readText('apps/tui/src/composer-status.ts');
+  const nativeCapacity = readText('crates/peer-runtime/src/context_accounting.rs');
+  const classicView = readText('crates/peer-tui/src/classic_view.rs');
   const contextRestore = readText('apps/desktop/renderer/src/chat/state/contextRestore.ts');
   const tokenUsageDisplay = readText('apps/desktop/renderer/src/chat/components/thread/TokenUsageDisplay.tsx');
   const preload = readText('apps/desktop/electron/preload/preload.cjs');
@@ -549,11 +546,12 @@ function assertContextAccountingPolicyIsCentralized() {
     }
   }
   for (const legacy of ['requestProjection', 'nextRequestInputTokens', 'compactionPressureTokens']) {
-    if (tuiController.includes(legacy)) {
+    const rustName = legacy.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+    if (classicHost.includes(legacy) || classicHost.includes(rustName)) {
       fail(`TUI controller must not retain legacy context state (${legacy}).`);
     }
   }
-  if (tuiController.includes("from './context-pressure.ts'")) {
+  if (!classicHost.includes('store.read_context_snapshot(') || /fn (?:estimate_context|estimate_pressure)/.test(classicHost)) {
     fail('TUI controller must consume ContextAccountingSnapshot instead of a host-local pressure estimator.');
   }
   for (const legacyPath of [
@@ -612,7 +610,8 @@ function assertContextAccountingPolicyIsCentralized() {
     'latestObservedUsageFromMessages',
     'getLatestObservedUsage',
   ]) {
-    if (desktopMain.includes(forbidden) || tuiPersistence.includes(forbidden)) {
+    const rustName = forbidden.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+    if (desktopMain.includes(forbidden) || [nativeCognition, nativeCapacity, classicHost].some(source => source.includes(rustName))) {
       fail(`Context restore must never read billing/message usage: ${forbidden}.`);
     }
   }
@@ -625,12 +624,17 @@ function assertContextAccountingPolicyIsCentralized() {
   ) {
     fail('Shared context snapshots must survive legacy cross-process index rewrites via a sidecar.');
   }
-  if (!tuiPersistence.includes('store.getLatestContextObservation')) {
+  if (
+    !nativeCognition.includes('store.read_context_snapshot(&history, &key)')
+    || !/capacity\s*\.restore\(\s*saved\.as_ref\(\)/.test(nativeCognition)
+    || !nativeCapacity.includes('let observed = &v["lastObserved"]')
+    || !nativeCapacity.includes('observed["source"] == "provider_usage"')
+  ) {
     fail('TUI restore must consume the shared context observation sidecar.');
   }
   if (
     !conversationStore.includes('recordRuntimeTurnUsage')
-    || !tuiPersistence.includes('store.recordRuntimeTurnUsage')
+    || !readText('crates/peer-store/src/conversation_execution.rs').includes('self.record_runtime_turn_usage(')
   ) {
     fail('Desktop/TUI must share the scoped runtime-turn persistence seam.');
   }
@@ -639,7 +643,7 @@ function assertContextAccountingPolicyIsCentralized() {
   }
   if (
     !composerTokenUsage.includes('emptyContext={conversationId == null}')
-    || !tuiComposerStatus.includes('emptyContext && accounting == null')
+    || !/None if view\.messages\.is_empty\(\)[\s\S]{0,180}Some\(0\)[\s\S]{0,60}None => None/.test(classicView)
   ) {
     fail('A brand-new empty Desktop/TUI conversation must display 0%, while restored unknown stays unknown.');
   }
@@ -806,9 +810,8 @@ function assertDesktopMainCompositionRootIsGoverned() {
     fail(`${mainPath} startup order must remain local-runtime -> desktop-ipc -> first-main-window.`);
   }
 
-  const tuiFiles = collectFiles('apps/tui/src', ['.ts', '.tsx', '.js', '.jsx', '.mjs']);
+  const tuiFiles = [...collectFiles('crates/peer-tui/src', ['.rs']), ...collectFiles('crates/peer-cli/src', ['.rs'])];
   for (const filePath of tuiFiles) {
-    if (/\.test\.[^.]+$/.test(filePath)) continue;
     const content = readFileSync(filePath, 'utf8');
     if (/apps\/desktop|desktop\/electron\/main|@peer-agent\/desktop/.test(content)) {
       fail(`${relative(filePath)} must not import or reference Desktop production source.`);

@@ -10,6 +10,8 @@ use std::path::Path;
 pub enum ToolOutputKind {
     Structured,
     FileRead,
+    /// Bounded external observation usable only by the current direct turn.
+    TurnObservation,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArchivePolicy {
@@ -126,3 +128,6 @@ mod provider_kind_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod property_preview;

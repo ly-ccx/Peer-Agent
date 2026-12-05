@@ -121,6 +121,7 @@ export interface BotCapabilityPolicy {
 }
 
 export interface BotProfile {
+  readonly kind?: 'project' | 'global';
   readonly workspaceId: string;
   readonly displayName: string;
   readonly avatar: BotAvatar;
@@ -142,6 +143,78 @@ export interface BotProfile {
   /** Bot-mounted Skills & MCP overrides inherited by all derived child tasks. */
   readonly capabilityPolicy?: BotCapabilityPolicy | null;
   readonly updatedAt?: string;
+}
+
+export function isGlobalBotProfile(profile: Pick<BotProfile, 'kind'> | null | undefined): boolean {
+  return profile?.kind === 'global';
+}
+
+export interface GlobalBotPreferences {
+  readonly visible: boolean;
+  readonly pinned: boolean;
+  readonly revision: string;
+}
+
+export type GlobalBotPreferencesUpdate = { readonly expectedRevision: string } & (
+  | { readonly visible: boolean; readonly pinned?: boolean }
+  | { readonly visible?: boolean; readonly pinned: boolean }
+);
+
+export type GlobalBotErrorCode =
+  | 'BUILTIN_GLOBAL_BOT_PROTECTED'
+  | 'GLOBAL_BOT_IDENTITY_CONFLICT'
+  | 'GLOBAL_BOT_BOOTSTRAP_INCOMPLETE'
+  | 'PROTECTED_PATH'
+  | 'CORRUPT_REGISTRY'
+  | 'CORRUPT_PROFILE'
+  | 'RUNTIME_UNAVAILABLE'
+  | 'POLICY_UNAVAILABLE'
+  | 'POLICY_RESOURCE_LIMIT'
+  | 'STORE_LOCK_BUSY'
+  | 'STORE_LOCK_OWNERSHIP_CHANGED'
+  | 'STORE_COMMIT_UNCERTAIN'
+  | 'BACKGROUND_READ_FAILED'
+  | 'BACKGROUND_VERSION_CHANGED'
+  | 'BACKGROUND_HISTORY_CORRUPT'
+  | 'BACKGROUND_HISTORY_LIMIT'
+  | 'INVALID_INPUT'
+  | 'INVALID_PATH'
+  | 'INVALID_WORKSPACE'
+  | 'INVALID_SETTINGS'
+  | 'SETTINGS_CONFLICT'
+  | 'IO_ERROR'
+  | 'SERIALIZE_ERROR'
+  | 'ARCHIVED'
+  | 'OUT_OF_SCOPE'
+  | 'NOT_FOUND'
+  | 'AVATAR_EXHAUSTED'
+  | 'CANCELLED';
+
+export type GlobalBotRpcFailure = { readonly ok: false; readonly code: GlobalBotErrorCode };
+
+export type GlobalBotPreferencesResult =
+  | ({ readonly ok: true } & GlobalBotPreferences)
+  | GlobalBotRpcFailure;
+
+export type EnsureGlobalBotResult =
+  | { readonly ok: true; readonly workspaceId: string; readonly profile: BotProfile; readonly created: boolean }
+  | GlobalBotRpcFailure;
+
+export const BOT_CONTEXT_BOUNDARY_KIND = 'context_boundary';
+
+export type NewBotConversationResult =
+  | { readonly ok: true; readonly created: boolean; readonly boundaryId: string | null; readonly revision: number; readonly timestamp: string | null }
+  | { readonly ok: false; readonly code: string };
+
+export interface GlobalBotRpc {
+  readonly 'project.bot.newConversation': { readonly params: { readonly workspaceId: string }; readonly result: NewBotConversationResult };
+  readonly 'project.bot.ensureGlobal': { readonly params: Record<string, never>; readonly result: EnsureGlobalBotResult };
+  readonly 'project.bot.globalPreferences.get': { readonly params: Record<string, never>; readonly result: GlobalBotPreferencesResult };
+  readonly 'project.bot.globalPreferences.update': { readonly params: GlobalBotPreferencesUpdate; readonly result: GlobalBotPreferencesResult };
+}
+
+export interface GlobalBotRpcNotifications {
+  readonly 'project.bot.globalPreferences.changed': GlobalBotPreferences;
 }
 
 export interface BotRowState {
@@ -176,6 +249,33 @@ export interface ProjectAgentToolPreview {
   readonly redacted: boolean;
 }
 
+export interface ReplyTraceTool {
+  readonly verb: string;
+  readonly status?: 'done' | 'failed' | 'cancelled' | 'unknown';
+  readonly commandPreview?: string;
+  readonly targetSummary?: string;
+  readonly errorCode?: string;
+  readonly errorSummary?: string;
+  readonly matchCount?: number;
+}
+
+export interface ReplyTraceModelSpan {
+  readonly startedAtMs: number;
+  readonly endedAtMs: number;
+  readonly durationMs: number;
+  readonly failed?: boolean;
+  /** Public assistant commentary following host admission and redaction. */
+  readonly text?: string;
+}
+
+export interface ReplyTraceSummary {
+  readonly steps: number;
+  readonly failures: number;
+  readonly totalDurationMs?: number;
+  readonly modelDurationMs?: number;
+  readonly toolDurationMs?: number;
+}
+
 export interface ProjectAgentToolActivity {
   readonly kind: 'tool';
   readonly id: string;
@@ -183,6 +283,10 @@ export interface ProjectAgentToolActivity {
   readonly status: 'preparing' | 'running' | 'awaiting_permission' | 'done' | 'error' | 'stopped';
   readonly startedAt?: string;
   readonly finishedAt?: string;
+  readonly startedAtMs?: number;
+  readonly endedAtMs?: number;
+  readonly durationMs?: number;
+  readonly trace?: ReplyTraceTool;
   readonly summary?: string;
   readonly input?: ProjectAgentToolPreview;
   readonly result?: ProjectAgentToolPreview;
@@ -224,6 +328,7 @@ export interface ProjectAgentActivity {
   readonly finishedAt?: string;
   readonly modelSelection?: Pick<import('./model-routing.ts').RuntimeModelSelection, 'modelProviderId' | 'reasoningEffort'>;
   readonly replyTo: readonly string[];
+  readonly modelSpans?: readonly ReplyTraceModelSpan[];
   readonly phase: 'waiting' | 'thinking' | 'responding' | 'tool' | 'awaiting_permission' | 'settling' | 'done' | 'error' | 'stopped' | 'disposed';
   readonly replyText: string;
   /** A factual recovery event, cleared when the next provider event arrives. */
@@ -243,6 +348,10 @@ export type ProjectAgentStopResponseResult =
   | { readonly ok: false; readonly code: 'PROJECT_AGENT_DISABLED' | 'NOT_FOUND' | 'HOST_OFFLINE' | 'STALE_TURN' | 'INVALID_INPUT' };
 
 export interface BotListSession {
+  readonly matterId?: string;
+  readonly matterNumber?: number;
+  readonly followUpEpoch?: number;
+  readonly runAvailable?: boolean;
   readonly startedAt?: string;
   readonly endedAt?: string;
   readonly sessionId?: string;

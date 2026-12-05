@@ -1,4 +1,4 @@
-import { createI18n } from '@peer-agent/i18n';
+import { useDesktopI18n } from '../../app/I18nContext';
 import { useResourceRead, useResourceActions } from '../../ui/resources/useResourceState';
 import { ResourceFeedback } from '../../ui/resources/ResourceFeedback';
 import { isImeKey } from '../../chat/state/compositionGuard';
@@ -110,7 +110,7 @@ export function SkillsInstalledPanel({ onSkillsCountChange }: {
   readonly onSkillsCountChange?: (count: number) => void;
 }) {
   const actions = useResourceActions('installed-skills');
-  const i18n = useMemo(() => createI18n('zh-CN'), []);
+  const i18n = useDesktopI18n();
   const reader = useResourceRead('installed-skills', readInstalledSkills);
   const availableReader = useResourceRead('available-skills', () => clientApi.listAvailableSkills());
   const [searchQuery, setSearchQuery] = useState('');
@@ -226,7 +226,7 @@ export function SkillsInstalledPanel({ onSkillsCountChange }: {
           ))}
           <SkillSection
             title="全局"
-            description="安装在用户目录中，可挂载到任意机器人"
+            description="已安装在你的用户目录，可添加到任意机器人"
             emptyLabel="没有已安装的全局 Skill"
             skills={globalSkills}
             onSelect={setSelectedSkill}

@@ -51,13 +51,13 @@ assert.equal(run({op:'commit',id,message:pending}).code,'STORE_COMMIT_UNCERTAIN'
 const fixed=native({op:'reconcile',id});assert.deepEqual(fixed.history,store.getPersistedConversationHistory(id));assert.deepEqual(readFileSync(body),preserved);cases++;
 assert.equal(native({op:'commit',id,message:pending}).alreadyCommitted,true);assert.equal(store.getPersistedConversationHistory(id).messages.at(-1).segments[0].result,undefined);cases++;
 store.appendMessage(id,{id:'after-recovery',role:'user',content:'new input',createdAt:at});assert.deepEqual(native({op:'history',id}).history,store.getPersistedConversationHistory(id));cases++;
-// Real unclean process exit leaves existing mkdir locks. No TTL cleanup.
+// New recoverable index/body locks retain owner identity across a real unclean exit.
 const crashConversation=native({op:'create'});const crashId=crashConversation.id;
 run({op:'crash',id:crashId,message:{id:'durable-before-crash',role:'user',content:'persisted'}},77);
-assert.ok(existsSync(join(root,'conversations','index.jsonl.lock')));assert.equal(run({op:'reconcile',id:crashId}).code,'STORE_LOCK_BUSY');cases++;
-// Fixture process has exited; remove only its known empty locks, offline.
-rmdirSync(join(root,'conversations','index.jsonl.lock'));
-rmdirSync(join(root,'conversations',`${crashId}.jsonl.lock`));
+for (const file of ['index.jsonl', crashId+'.jsonl']) {
+ const owner=JSON.parse(readFileSync(join(root,'conversations',file+'.lock','owner.json'),'utf8'));
+ assert.equal(owner.version,2);
+}
 assert.equal(native({op:'reconcile',id:crashId}).history.messages.length,1);cases++;
 native({op:'commit',id:crashId,message:{id:'later',role:'user',content:'later task'}});cases++;
 // Approvals preserve current scope/revision and remain audit data on restart.

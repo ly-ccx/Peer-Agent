@@ -11,8 +11,10 @@ export function useBotDrawerFocus(active: boolean, body: RefObject<HTMLElement |
     if (!active) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event) || interactionLayers.topInteractive()) return;
-      if (!(event.target instanceof Node)
-        || !body.current?.contains(event.target) && !trigger.current?.contains(event.target)) return;
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      // A removed control can leave focus on the document before the user presses Escape.
+      if (target !== document.body && !body.current?.contains(target) && !trigger.current?.contains(target)) return;
       event.preventDefault(); close.current();
     };
     window.addEventListener('keydown', escape);

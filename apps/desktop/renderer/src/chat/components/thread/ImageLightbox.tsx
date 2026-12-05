@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 /**
  * ImageLightbox —— 统一图片灯箱（全应用唯一实现）。
  *
@@ -28,6 +29,8 @@ export interface ImageLightboxSource {
   readonly name?: string;
   /** 已就绪的图片 dataUrl；缺失时按引用或真实路径加载。 */
   readonly dataUrl?: string;
+  /** Read a governed historical image by its owning reference, including on retry. */
+  readonly load?: () => Promise<string>;
   readonly inputImage?: InputImageReference;
   /** An attachment display name alone must never be interpreted as a path. */
   readonly displayNameOnly?: boolean;
@@ -58,24 +61,37 @@ function looksLikeRealPath(path: string): boolean {
  */
 export function ImageLightbox({
   source,
+  navigation,
   isZh,
   onClose,
 }: {
   readonly source: ImageLightboxSource;
+  readonly navigation?: { index: number; total: number; go: (index: number) => void };
   readonly isZh: boolean;
   readonly onClose: () => void;
 }) {
+  useEffect(() => {
+    if (!navigation) return;
+    function navigate(event: KeyboardEvent) {
+      if (!navigation || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const step = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+      const next = navigation.index + step;
+      if (step && next >= 0 && next < navigation.total) { event.preventDefault(); navigation.go(next); }
+    }
+    window.addEventListener('keydown', navigate);
+    return () => window.removeEventListener('keydown', navigate);
+  }, [navigation]);
   const fileName = source.name ?? source.path.split(/[\\/]/).pop() ?? source.path;
   const ref = source.inputImage;
   const realPath = !ref && !source.displayNameOnly && looksLikeRealPath(source.path) ? source.path : null;
-  const identity = useMemo(() => ({ path: source.path, dataUrl: source.dataUrl, realPath,
+  const identity = useMemo(() => ({ path: source.path, dataUrl: source.dataUrl, load: source.load, realPath,
     workspaceId: ref?.workspaceId, digest: ref?.blobDigest, mime: ref?.mimeType }),
-  [source.path, source.dataUrl, realPath, ref?.workspaceId, ref?.blobDigest, ref?.mimeType]);
+  [source.path, source.dataUrl, source.load, realPath, ref?.workspaceId, ref?.blobDigest, ref?.mimeType]);
   const [attempt, setAttempt] = useState(0);
   const retrySource = useMemo(() => ({ skipInline: false }), [identity]);
   const image = useResourceRead(identity, async () => {
     const url = (!retrySource.skipInline && source.dataUrl) ||
-      (ref ? await loadInputImageDataUrl(ref) : realPath ? await loadLocalImageDataUrl(realPath) : null);
+      (source.load ? await source.load() : ref ? await loadInputImageDataUrl(ref) : realPath ? await loadLocalImageDataUrl(realPath) : null);
     if (!url?.startsWith('data:image/')) throw Error('IMAGE_UNAVAILABLE');
     return url;
   });
@@ -87,7 +103,7 @@ export function ImageLightbox({
   const copied = actions.get('copy').confirmed;
   useEffect(() => { setAttempt(0); setZoomed(false); setDims(null); setDecodeFailed(false); }, [identity]);
   const retry = () => {
-    retrySource.skipInline = Boolean(ref || realPath);
+    retrySource.skipInline = Boolean(source.load || ref || realPath);
     if (realPath) invalidateLocalImagePreview(realPath);
     setDecodeFailed(false); setDims(null); setZoomed(false); setAttempt(value => value + 1);
     void image.reload();
@@ -151,6 +167,13 @@ export function ImageLightbox({
               </span>
             </div>
             <div className="markdown-local-image-lightbox-actions">
+              {navigation && navigation.total > 1 && <>
+                <button type="button" aria-label={isZh ? '上一张' : 'Previous image'} disabled={navigation.index === 0}
+                  onClick={() => navigation.go(navigation.index - 1)}><PeerIcon name="chevronLeft" size={15} /></button>
+                <span aria-live="polite">{navigation.index + 1} / {navigation.total}</span>
+                <button type="button" aria-label={isZh ? '下一张' : 'Next image'} disabled={navigation.index + 1 === navigation.total}
+                  onClick={() => navigation.go(navigation.index + 1)}><PeerIcon name="chevronRight" size={15} /></button>
+              </>}
               {source.sizeLabel ? (
                 <span className="markdown-local-image-lightbox-dims">{source.sizeLabel}</span>
               ) : null}
@@ -165,13 +188,9 @@ export function ImageLightbox({
                 onClick={() => setZoomed((value) => !value)}
               >
                 {zoomed ? (
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                    <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /><line x1="8" y1="11" x2="14" y2="11" />
-                  </svg>
+                  <PeerIcon name="zoomOut" size={15} />
                 ) : (
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                    <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /><line x1="11" y1="8" x2="11" y2="14" /><line x1="8" y1="11" x2="14" y2="11" />
-                  </svg>
+                  <PeerIcon name="zoomIn" size={15} />
                 )}
               </button>
               {realPath ? (
@@ -182,9 +201,7 @@ export function ImageLightbox({
                   disabled={actions.get('reveal').pending}
                   onClick={() => void reveal()}
                 >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  </svg>
+                  <PeerIcon name="folder" size={15} />
                 </button>
               ) : null}
               {realPath ? (
@@ -196,14 +213,9 @@ export function ImageLightbox({
                   onClick={handleCopyPath}
                 >
                   {copied ? (
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="20 6 9 17 4 12" />
-                    </svg>
+                    <PeerIcon name="check" size={15} />
                   ) : (
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
+                    <PeerIcon name="copy" size={15} />
                   )}
                 </button>
               ) : null}
@@ -214,9 +226,7 @@ export function ImageLightbox({
                 aria-label={isZh ? '关闭预览' : 'Close preview'}
                 onClick={requestClose}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                  <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
+                <PeerIcon name="close" size={15} />
               </button>
             </div>
           </div>

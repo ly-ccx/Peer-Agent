@@ -20,13 +20,15 @@ export const L2_SHARD_COUNT = L2_SHARDS.length;
 const l2Flags = ['--accessibility', '--diagnostics', '--streaming', '--effort-stability', '--work-surfaces'];
 
 export function parseSmokeMode(argv, enforceCatalogPerfEnv) {
-  const perfFlags = argv.filter(arg => arg === '--enforce-catalog-perf' || arg === '--no-enforce-catalog-perf');
+  // pnpm forwards its optional separator to the package script.
+  const forwarded = argv[0] === '--' ? argv.slice(1) : argv;
+  const perfFlags = forwarded.filter(arg => arg === '--enforce-catalog-perf' || arg === '--no-enforce-catalog-perf');
   if (perfFlags.length > 1) throw Error('Specify only one catalog performance flag');
   if (!perfFlags.length && enforceCatalogPerfEnv !== undefined && !['0', '1'].includes(enforceCatalogPerfEnv)) {
     throw Error('PEER_ENFORCE_CATALOG_PERF expects 0 or 1');
   }
   const catalogPerfEnforced = perfFlags.length ? perfFlags[0] === '--enforce-catalog-perf' : enforceCatalogPerfEnv !== '0';
-  const args = perfFlags.length ? argv.filter(arg => arg !== perfFlags[0]) : [...argv];
+  const args = perfFlags.length ? forwarded.filter(arg => arg !== perfFlags[0]) : [...forwarded];
   const modes = args.filter(arg => arg === '--l1-smoke' || arg === '--l2-shard');
   if (modes.length === 0) return { kind: 'legacy', args, catalogPerfEnforced };
   if (modes.length > 1) throw Error('Choose exactly one of --l1-smoke or --l2-shard');

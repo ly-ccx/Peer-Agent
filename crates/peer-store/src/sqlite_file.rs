@@ -1,5 +1,4 @@
 //! Shared local SQLite file admission. Never creates or repairs a database.
-use crate::files;
 use rusqlite::{Connection, OpenFlags, config::DbConfig, limits::Limit};
 use std::{
     fmt::Write as _,
@@ -30,23 +29,18 @@ impl SqliteFile {
         let parent = fs::canonicalize(path.parent().ok_or(SqliteFileError::Unavailable)?)
             .map_err(|_| SqliteFileError::Unavailable)?;
         let path = parent.join(path.file_name().ok_or(SqliteFileError::Unavailable)?);
-        let Some((_file, identity)) =
-            files::open(&path, u64::MAX).map_err(|_| SqliteFileError::Unavailable)?
-        else {
-            return Err(SqliteFileError::Unavailable);
-        };
+        // A WAL checkpoint can change database size and times during admission.
+        // Pin the file identity and let SQLite open without following symlinks
+        // and synchronize the content read with its own locks.
+        let (device, inode) = database_identity(&path).ok_or(SqliteFileError::Unavailable)?;
         Ok(Self {
             path,
-            device: identity.dev,
-            inode: identity.ino,
+            device,
+            inode,
         })
     }
     pub fn check_current(&self) -> Result<(), SqliteFileError> {
-        let Some(id) = files::identity(&self.path).map_err(|_| SqliteFileError::Changed)? else {
-            return Err(SqliteFileError::Changed);
-        };
-        let meta = fs::symlink_metadata(&self.path).map_err(|_| SqliteFileError::Changed)?;
-        if !meta.is_file() || id.dev != self.device || id.ino != self.inode {
+        if database_identity(&self.path) != Some((self.device, self.inode)) {
             return Err(SqliteFileError::Changed);
         }
         Ok(())
@@ -127,6 +121,21 @@ impl SqliteFile {
         }
         self.check_current()?;
         Ok(c)
+    }
+}
+
+fn database_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        Some(crate::platform::metadata_dev_ino(&meta))
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::physical_file_key(path).ok()
     }
 }
 

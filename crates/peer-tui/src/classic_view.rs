@@ -1,6 +1,6 @@
 //! Full Classic interactive chat shell view (`peer --classic` & `peer sessions resume <id>`).
 //!
-//! Styled with Peer Frost tokens (`apps/tui/src/app.tsx`, `b3-wordmark.ts`, `composer-status-view.tsx`)
+//! Styled with Peer Frost tokens
 //! over bounded display items, byte-LRU Markdown/code/diff cache, reading-anchor virtualization,
 //! two-column Crush role rails (`YOU`/`PEER`), centered B3 welcome composer dock, inline
 //! `ModelPicker` dock, topbar subscription quota, and `ComposerStatusBar` visual meter.
@@ -40,7 +40,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -134,7 +134,7 @@ pub struct ClassicView<'a> {
     pub wrap_cache: &'a mut ByteBudgetLru<WrapCacheKey, RenderedBlock>,
 }
 
-/// Outer Frost breathing margins (`apps/tui/src/responsive-layout.ts`).
+/// Outer Frost breathing margins.
 pub fn responsive_outer_padding(width: u16, height: u16) -> (u16, u16) {
     let hpad = if width >= 120 {
         3
@@ -699,6 +699,16 @@ pub(crate) fn render_approval_dock(
     if area.height < 4 || area.width == 0 {
         return;
     }
+    let viewport = frame.area();
+    if !crate::frost::project_review_fits((viewport.width, viewport.height)) {
+        let message = if locale.is_zh() {
+            "放大终端后审阅 · 3 拒绝 · Ctrl+C 取消"
+        } else {
+            "Enlarge to review · 3 Deny · Ctrl+C Cancel"
+        };
+        frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), area);
+        return;
+    }
     let panel_bg = palette.panel;
     let content_area = if area.height >= 7 && area.width >= 16 {
         let block = Block::default()
@@ -806,19 +816,7 @@ pub(crate) fn render_approval_dock(
     }
 
     let sel = selected.min(2);
-    let options = if card.once_only && locale.is_zh() {
-        [
-            ("1. 允许本次", palette.success),
-            ("2. 取消调用", palette.muted),
-            ("3. 拒绝", palette.danger_soft),
-        ]
-    } else if card.once_only {
-        [
-            ("1. Allow once", palette.success),
-            ("2. Cancel call", palette.muted),
-            ("3. Deny", palette.danger_soft),
-        ]
-    } else if locale.is_zh() {
+    let options = if locale.is_zh() {
         [
             ("1. 允许本次", palette.success),
             ("2. 本会话允许此操作", palette.diff_hunk),
@@ -832,6 +830,9 @@ pub(crate) fn render_approval_dock(
         ]
     };
     for (idx, (label, fg)) in options.iter().enumerate() {
+        if card.once_only && idx == 1 {
+            continue;
+        }
         let is_sel = idx == sel;
         let caret = if is_sel { "› " } else { "  " };
         let style = if is_sel {
@@ -851,9 +852,9 @@ pub(crate) fn render_approval_dock(
 
     if show_hint {
         let hint = if card.once_only && locale.is_zh() {
-            "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 2 取消 · 3/n/Esc 拒绝"
+            "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 3/n/Esc 拒绝"
         } else if card.once_only {
-            "↑/↓ select · Enter confirm · 1/y once · 2 cancel · 3/n/Esc deny"
+            "↑/↓ select · Enter confirm · 1/y once · 3/n/Esc deny"
         } else if locale.is_zh() {
             "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 2 本会话允许 · 3/n/Esc 拒绝"
         } else {

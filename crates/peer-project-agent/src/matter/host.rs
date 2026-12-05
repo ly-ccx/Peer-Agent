@@ -177,7 +177,56 @@ impl MatterService {
             }
         }
         changed.extend(self.reconcile_runs(supervisor, scope)?);
+        self.reconcile_active_activity(scope)?;
         changed.extend(self.reconcile_coordination(supervisor, scope)?);
+        self.reconcile_active_activity(scope)?;
+        if self.recover_reported_acceptance(supervisor, scope)? {
+            changed.extend(self.reconcile_runs(supervisor, scope)?);
+        }
+        Ok(changed)
+    }
+
+    fn recover_reported_acceptance(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+    ) -> Result<bool> {
+        let conversations = ConversationStore::new(&self.home);
+        let mut changed = false;
+        for plan in supervisor.list_workspace_plans(scope) {
+            let summary = supervisor.summarize(&plan);
+            let Some(matter) = plan["delegationOrigin"]["matterId"].as_str() else {
+                continue;
+            };
+            if summary.status != "result_ready"
+                || !self.permits_acceptance(supervisor, scope, &plan)
+            {
+                continue;
+            }
+            let reported = conversations
+                .fold_committed(
+                    matter,
+                    || false,
+                    |reported, row, _| {
+                        *reported |= row["kind"] == "agent_reply"
+                            && crate::reply::reports_result_revision(
+                                &row,
+                                &summary.session_id,
+                                &summary.updated_at,
+                            );
+                        Ok(())
+                    },
+                )
+                .map(|(reported, _)| reported)
+                .unwrap_or(false);
+            if reported
+                && supervisor
+                    .settle_reported_revision(scope, &summary.session_id, &summary.updated_at, true)
+                    .is_ok_and(|decision| decision.accepted_by.is_some())
+            {
+                changed = true;
+            }
+        }
         Ok(changed)
     }
 
@@ -335,6 +384,11 @@ impl MatterService {
             })?;
             let Some(old) = old else { continue };
             let mut run = execution::run_fact(&plan, &summary, mode, revision);
+            if old["worktreeIdentity"].is_string()
+                && old["deliveryBinding"]["worktreePath"] == run["deliveryBinding"]["worktreePath"]
+            {
+                run["worktreeIdentity"] = old["worktreeIdentity"].clone();
+            }
             if run["git"]["isolation"] != "worktree" && old["git"]["isolation"] == "worktree" {
                 run["git"] = old["git"].clone();
                 run["liveIsolationLost"] = true.into();
@@ -345,7 +399,11 @@ impl MatterService {
             let operation = format!(
                 "run:{}",
                 crate::sha256_hex(
-                    format!("{}:{}:{}", summary.session_id, epoch, summary.updated_at).as_bytes()
+                    format!(
+                        "{}:{}:{}:{}",
+                        summary.session_id, epoch, summary.updated_at, run
+                    )
+                    .as_bytes()
                 )
             );
             let op = Operation {
@@ -358,7 +416,15 @@ impl MatterService {
                 let mut doc = tx.get(id)?;
                 let versions = current_versions(&doc);
                 tx.link_run(id, &summary.session_id, epoch, &run)?;
-                let updated = op.record(tx, &doc, "run_settled", "", run.clone())?;
+                let accepted = run["acceptance"]["acceptedAt"].is_string()
+                    && run["acceptance"] != old["acceptance"];
+                let settled = run["state"] == "settled"
+                    && (old["state"] != "settled" || run["resultRevision"] != old["resultRevision"]
+                        || run["hostStatus"] != old["hostStatus"]);
+                let gate_changed = run["state"] != old["state"]
+                    && ["waiting", "blocked", "unknown"].contains(&old["state"].as_str().unwrap_or_default());
+                let kind = if accepted { "run_accepted" } else if settled { "run_settled" } else { "status_changed" };
+                let updated = op.record(tx, &doc, kind, "", run.clone())?;
                 let live = tx.runs(id, 0, 100, true)?;
                 let human_run = live.iter().find(|run| {
                     matches!(
@@ -390,17 +456,17 @@ impl MatterService {
                         set_state(&mut doc, Status::Pending, None)?;
                     }
                 }
-                if run["state"] == "settled"
-                    && old["state"] != "settled"
-                    && doc["cancelSettling"] != true
-                {
+                if (accepted || settled || gate_changed) && require_active(&doc).is_ok() {
                     tx.enqueue(
                         id,
                         &updated.activity_id,
                         "wake_matter_thread",
                         &json!({
                             "sessionId":summary.session_id, "followUpEpoch":epoch,
-                            "status":summary.status, "wakeKind":"session_ended",
+                            "status":summary.status,
+                            "wakeKind": if accepted { "matter_run_accepted" } else if settled { "session_ended" } else { "matter_run_gate_settled" },
+                            "resultRevision":run["resultRevision"],
+                            "acceptance":run["acceptance"],
                         }),
                     )?;
                 }
@@ -570,6 +636,14 @@ impl MatterService {
                 memory_refs: &[],
             };
             let change = self.store.write(scope, |tx| -> Result<Option<_>> {
+                if !tx.has_activity_ref(
+                    id,
+                    "worker_coordination",
+                    "itemId",
+                    row["escalationItemId"].as_str().unwrap_or(request),
+                )? {
+                    return Ok(None);
+                }
                 let mut doc = tx.get(id)?;
                 if require_active(&doc).is_err() {
                     return Ok(None);
@@ -584,7 +658,7 @@ impl MatterService {
                     card["linkedCoordinationRequestId"] = request.into();
                     card["coordinationRevision"] = revision.into();
                     card["allowFreeText"] = true.into();
-                    card["createdAt"] = json!(now());
+                    card["createdAt"] = row["escalatedAt"].clone();
                     doc["needsYouDecision"] = card.clone();
                     doc["needsYou"] = true.into();
                     if !tx
@@ -607,22 +681,62 @@ impl MatterService {
                             }),
                         )?;
                     }
-                    op.record(tx, &doc, "decision_asked", "", card)?
-                } else if same
-                    && unresolved_decision(&doc)
-                    && row["receipt"]["receiptId"].is_string()
+                    op.record(
+                        tx,
+                        &doc,
+                        "decision_asked",
+                        card["question"].as_str().unwrap_or_default(),
+                        card.clone(),
+                    )?
+                } else if let Some(receipt_id) = row["receipt"]["receiptId"].as_str()
+                    && !tx.has_activity_ref(
+                        id,
+                        "decision_answered",
+                        "answerReceiptId",
+                        receipt_id,
+                    )?
+                    && row["card"].is_object()
                 {
-                    let card = &mut doc["needsYouDecision"];
+                    let mut recovered = row["card"].clone();
+                    recovered["linkedCoordinationRequestId"] = json!(request);
+                    recovered["coordinationRevision"] = recovered["revision"].clone();
+                    recovered["allowFreeText"] = true.into();
+                    recovered["createdAt"] = row["escalatedAt"].clone();
+                    if !tx.has_activity_ref(id, "decision_asked", "requestId", request)? {
+                        op.record(
+                            tx,
+                            &doc,
+                            "decision_asked",
+                            recovered["question"].as_str().unwrap_or_default(),
+                            recovered.clone(),
+                        )?;
+                    }
+                    let mut payload = if same && unresolved_decision(&doc) {
+                        doc["needsYouDecision"].clone()
+                    } else {
+                        recovered
+                    };
                     let receipt = &row["receipt"];
+                    let card = &mut payload;
                     card["settledAt"] = receipt["answeredAt"].clone();
                     card["answerOptionId"] = receipt["chosenOption"]["id"].clone();
                     card["answerText"] = receipt["freeText"].clone();
                     card["answerReceiptId"] = receipt["receiptId"].clone();
-                    doc["needsYou"] = Value::Bool(doc["otherHumanGate"] == true);
+                    if same && unresolved_decision(&doc) {
+                        doc["needsYouDecision"] = payload.clone();
+                    }
+                    payload["userDecisionReceipt"] = receipt.clone();
+                    payload["backfeedState"] = json!("recorded");
+                    let answer = receipt["freeText"]
+                        .as_str()
+                        .or_else(|| receipt["chosenOption"]["label"].as_str())
+                        .unwrap_or_default();
+                    doc["needsYou"] =
+                        Value::Bool(doc["otherHumanGate"] == true || unresolved_decision(&doc));
                     if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == request {
                         set_state(&mut doc, Status::Pending, None)?;
                     }
-                    op.record(tx, &doc, "decision_answered", "", receipt.clone())?
+                    op.record(tx, &doc, "decision_answered", answer, payload)?
                 } else {
                     return Ok(None);
                 };
@@ -645,17 +759,12 @@ impl MatterService {
         scope: &str,
         operation: &str,
         id: &str,
-        versions: MatterVersions,
+        versions: impl Into<Option<MatterVersions>>,
         answer: Answer,
     ) -> Result<MatterCommit> {
         validate_key(operation)?;
-        let fingerprint = json!([
-            "answer",
-            id,
-            versions.revision,
-            versions.brief_revision,
-            answer
-        ]);
+        let versions = versions.into();
+        let fingerprint = answer.fingerprint(id, versions)?;
         let (prior, decision) = self.read(scope, |read| {
             let read = read.ok_or(MatterStoreError::NotFound)?;
             let doc = read.get(id)?;
@@ -669,6 +778,12 @@ impl MatterService {
         }
         if decision["linkedCoordinationRequestId"] != answer.request_id {
             return self.answer_decision(scope, operation, id, versions, answer);
+        }
+        if answer
+            .decision_revision
+            .is_some_and(|revision| decision["coordinationRevision"] != revision)
+        {
+            return Err(MatterError::Rejected("DECISION_CLOSED"));
         }
         let canonical = supervisor
             .matter_coordination_decisions(scope)
@@ -690,7 +805,10 @@ impl MatterService {
                 .to_owned()
         } else {
             self.read(scope, |read| {
-                let doc = checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)?;
+                let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
+                if let Some(versions) = versions {
+                    MatterWrite::verify(&doc, versions)?;
+                }
                 require_active(&doc)
             })?;
             let input = peer_protocol::SubmitCoordinationDecision {
@@ -848,5 +966,77 @@ impl MatterService {
             }
         }
         Ok(receipts)
+    }
+}
+
+#[cfg(test)]
+mod fair_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn pump_delivers_card_after_120_failed_memory_candidates() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Delivery"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let at = "2026-12-03T00:00:00Z";
+        let conversations = ConversationStore::new(home.path());
+        let doc=service.create_user(scope,"create",parse(json!({"title":"Test","goal":"Verify delivery","doneMeans":[{"id":"done","text":"Done"}]})).unwrap()).unwrap();
+        let id = doc.receipt["matterId"].as_str().unwrap();
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                for n in 0..121 {
+                    let key = format!("activity-{n}");
+                    tx.activity(
+                        id,
+                        &mut peer_store::matter::Activity {
+                            activity_id: key.clone(),
+                            seq: 0,
+                            kind: "comment".into(),
+                            actor_kind: "host".into(),
+                            body: String::new(),
+                            payload: json!({}),
+                            operation_id: key.clone(),
+                            created_at: at.into(),
+                        },
+                    )?;
+                    tx.enqueue(
+                        id,
+                        &key,
+                        if n == 120 {
+                            "emit_delivery_light_card"
+                        } else {
+                            "memory_delivery_candidate"
+                        },
+                        &json!({"trust":"verified","deliveredAt":at}),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        // A directory in the database slot makes just the memory destination unavailable.
+        std::fs::create_dir(home.path().join("project-runtime/memory-governance.sqlite")).unwrap();
+        assert!(service.has_work(scope));
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let history = conversations.read_execution_history(main).unwrap();
+        assert_eq!(
+            history
+                .history
+                .messages
+                .iter()
+                .filter(|row| row["id"] == "matter-delivery-activity-120")
+                .count(),
+            1
+        );
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        let pending:i64=db.query_row("SELECT count(*) FROM matter_outbox WHERE kind='memory_delivery_candidate' AND state='pending'",[],|r|r.get(0)).unwrap();
+        assert_eq!(pending, 120);
     }
 }

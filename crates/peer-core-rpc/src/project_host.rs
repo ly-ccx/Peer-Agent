@@ -7,6 +7,9 @@
 //! periodic maintenance, and graceful shutdown draining.
 
 mod foreground_slice;
+mod groups;
+pub(crate) mod presence;
+mod routines;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
 use crate::{
@@ -18,10 +21,10 @@ use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
-    is_valid_workspace_id, needs_recovery_attention, now_iso, now_iso_offset_ms, sha256_json,
+    is_valid_workspace_id, needs_recovery_attention, now_iso,
     supervisor::frozen_worker_selection,
 };
-use peer_protocol::{HostSurface, approval_args_digest};
+use peer_protocol::HostSurface;
 use peer_runtime::{
     CancellationToken,
     diagnostics::stderr_line,
@@ -30,7 +33,9 @@ use peer_runtime::{
     model_config::load_model,
     session_host::{LocalPermissionDecision, PermissionInput},
 };
-use peer_store::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore};
+use peer_store::{
+    ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore, WorkerApproval,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -38,7 +43,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -172,6 +177,7 @@ struct ActiveWorkerEntry {
 pub(crate) struct LiveApprovalWaiter {
     pub workspace_id: String,
     pub mirrored_in_workspace: bool,
+    mirrored_challenge: Option<Value>,
     tx: oneshot::Sender<LocalPermissionDecision>,
 }
 
@@ -254,6 +260,7 @@ struct ActiveTurnGuard<'a> {
     turns: &'a Mutex<HashMap<String, ActiveTurnEntry>>,
     workspace_id: &'a str,
     tick_id: uuid::Uuid,
+    presence: &'a presence::Presence,
 }
 
 impl Drop for ActiveTurnGuard<'_> {
@@ -264,6 +271,7 @@ impl Drop for ActiveTurnGuard<'_> {
             .is_some_and(|entry| entry.tick_id == self.tick_id)
         {
             turns.remove(self.workspace_id);
+            self.presence.invalidate([self.workspace_id.to_owned()]);
         }
     }
 }
@@ -276,6 +284,9 @@ pub struct ProjectHostRuntime {
     model_loader: Option<ModelLoader>,
     enabled: AtomicBool,
     settings: Mutex<HostRuntimeSettings>,
+    groups: groups::ActiveGroups,
+    routine_clock: OnceLock<crate::server::RoutineClock>,
+    active_routines: Mutex<HashMap<String, CancellationToken>>,
     active_turns: Mutex<HashMap<String, ActiveTurnEntry>>,
     parked_turns: ParkedTurns,
     active_workers: Mutex<HashMap<String, ActiveWorkerEntry>>,
@@ -291,6 +302,8 @@ pub struct ProjectHostRuntime {
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
     interactive_catalog: Arc<RwLock<Option<String>>>,
+    presence: presence::Presence,
+    presence_observation: Mutex<()>,
 }
 
 impl ProjectHostRuntime {
@@ -313,11 +326,25 @@ impl ProjectHostRuntime {
             catalog_prompt: Arc::clone(&interactive_catalog),
         })));
         let live_approvals = Arc::new(Mutex::new(HashMap::new()));
+        host.runner().set_page_changed_listener(Arc::new({
+            let peer = peer.clone();
+            let spawner = spawner.clone();
+            move |update| {
+                groups::observe_page(&update);
+                routines::observe_page(&update);
+                let peer = peer.clone();
+                spawner.spawn_send(async move {
+                    let _ = peer.notify("page.updated", json!(update)).await;
+                });
+            }
+        }));
         host.runner().set_direct_permission_factory(Arc::new({
             let approvals = Arc::clone(&live_approvals);
             let peer = peer.clone();
+            let home = data_home.clone();
             move |workspace_id| {
                 Box::new(DirectApprovalPermissionInput {
+                    data_home: home.clone(),
                     workspace_id: workspace_id.to_owned(),
                     approvals: Arc::clone(&approvals),
                     peer: peer.clone(),
@@ -332,6 +359,9 @@ impl ProjectHostRuntime {
             model_loader,
             enabled: AtomicBool::new(false),
             settings: Mutex::new(HostRuntimeSettings::default()),
+            groups: groups::ActiveGroups::default(),
+            routine_clock: OnceLock::new(),
+            active_routines: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             parked_turns: ParkedTurns::default(),
             active_workers: Mutex::new(HashMap::new()),
@@ -347,6 +377,8 @@ impl ProjectHostRuntime {
             yielded_until: Mutex::new(HashMap::new()),
             loop_cancel: Mutex::new(None),
             interactive_catalog,
+            presence: presence::Presence::new(),
+            presence_observation: Mutex::new(()),
         })
     }
 
@@ -596,6 +628,29 @@ impl ProjectHostRuntime {
         let payload = json!({"workspaceId":workspace,"matterId":matter,"revision":revision});
         self.spawner.spawn_send(async move {
             let _ = peer.notify("project.matter.changed", payload).await;
+        });
+    }
+
+    pub(crate) fn emit_vault_changed(&self, notification: Value) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer.notify("vault.changed", notification).await;
+        });
+    }
+
+    pub(crate) fn emit_bot_teams_changed(&self, revision: u64) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer
+                .notify("workspace.botTeams.changed", json!({"revision":revision}))
+                .await;
+        });
+    }
+
+    pub fn emit_page_updated(&self, update: peer_protocol::pages::PageUpdated) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer.notify("page.updated", json!(update)).await;
         });
     }
 
@@ -1158,9 +1213,12 @@ impl ProjectHostRuntime {
         let Some(wake) = self.claim_wake(workspace_id) else {
             return;
         };
-        // Ownership travels with the job even if the spawner rejects or drops it.
-        let _ = self.spawner.spawn(move |_guard| {
-            tokio::task::spawn_local(Self::pump_workspace(wake));
+        // Shutdown must drain the pump through the execution journal's stop commit.
+        let _ = self.spawner.spawn(move |guard| {
+            tokio::task::spawn_local(async move {
+                let _guard = guard;
+                Self::pump_workspace(wake).await;
+            });
         });
     }
 
@@ -1296,7 +1354,9 @@ impl ProjectHostRuntime {
             turns: &self.active_turns,
             workspace_id,
             tick_id,
+            presence: &self.presence,
         };
+        self.presence.invalidate([workspace_id.to_owned()]);
         let model_result = tokio::select! {
             biased;
             _ = turn_cancel.cancelled() => return,
@@ -1475,9 +1535,14 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
+                let matter_wake_pending = report
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.has_pending_matter_wake());
                 if ended_in_failure
                     && !held
                     && !delivery_retry_scheduled
+                    && !matter_wake_pending
                     && !report.continue_user_inputs
                 {
                     let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
@@ -1719,6 +1784,13 @@ impl ProjectHostRuntime {
                     workspace_id: workspace_id.to_owned(),
                     session_id: session_id.to_owned(),
                     plan_id,
+                    task_name: plan["title"].as_str().map(str::to_owned),
+                    matter_id: plan["delegationOrigin"]["matterId"]
+                        .as_str()
+                        .map(str::to_owned),
+                    matter_dispatch_operation: plan["delegationOrigin"]["matterDispatchOperation"]
+                        .as_str()
+                        .map(str::to_owned),
                     data_home: self.data_home.clone(),
                     peer: self.peer.clone(),
                     live_approvals: Arc::clone(&self.live_approvals),
@@ -1924,11 +1996,30 @@ impl ProjectHostRuntime {
         approval_id: &str,
         decision: LocalPermissionDecision,
     ) -> Option<bool> {
-        let waiter = self
-            .live_approvals
-            .lock()
-            .ok()
-            .and_then(|mut g| g.remove(approval_id))?;
+        self.settle_approval(approval_id, decision, None)
+    }
+
+    pub fn settle_reviewed_worker_approval(
+        &self,
+        challenge: &Value,
+        decision: LocalPermissionDecision,
+    ) -> Option<bool> {
+        self.settle_approval(challenge["approvalId"].as_str()?, decision, Some(challenge))
+    }
+
+    fn settle_approval(
+        &self,
+        approval_id: &str,
+        decision: LocalPermissionDecision,
+        challenge: Option<&Value>,
+    ) -> Option<bool> {
+        let mut approvals = self.live_approvals.lock().ok()?;
+        if let Some(challenge) = challenge
+            && approvals.get(approval_id)?.mirrored_challenge.as_ref() != Some(challenge)
+        {
+            return None;
+        }
+        let waiter = approvals.remove(approval_id)?;
         let mirrored = waiter.mirrored_in_workspace;
         let _ = waiter.tx.send(decision);
         Some(mirrored)
@@ -2048,17 +2139,18 @@ impl ProjectHostRuntime {
 }
 
 struct DirectApprovalPermissionInput {
+    data_home: PathBuf,
     workspace_id: String,
     approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     peer: RpcPeer,
 }
 
-struct DirectApprovalRegistration<'a> {
+struct LiveApprovalRegistration<'a> {
     approvals: &'a Mutex<HashMap<String, LiveApprovalWaiter>>,
     id: &'a str,
 }
 
-impl Drop for DirectApprovalRegistration<'_> {
+impl Drop for LiveApprovalRegistration<'_> {
     fn drop(&mut self) {
         if let Ok(mut approvals) = self.approvals.lock() {
             approvals.remove(self.id);
@@ -2067,6 +2159,10 @@ impl Drop for DirectApprovalRegistration<'_> {
 }
 
 impl PermissionInput for DirectApprovalPermissionInput {
+    fn supports_project_creation_review(&self) -> bool {
+        true
+    }
+
     fn decide<'a>(
         &'a mut self,
         prompt: Value,
@@ -2085,6 +2181,17 @@ impl PermissionInput for DirectApprovalPermissionInput {
             {
                 return Unavailable;
             }
+            if !groups::observe_approval(&self.data_home, approval, false)
+                || !routines::observe_approval(&self.data_home, approval, None)
+            {
+                return Unavailable;
+            }
+            if let Some(event) = groups::notification(&self.data_home) {
+                let _ = self.peer.notify("group.chat.changed", event).await;
+            }
+            if let Some(event) = routines::notification() {
+                let _ = self.peer.notify("routine.changed", event).await;
+            }
             let (tx, rx) = oneshot::channel();
             if let Ok(mut approvals) = self.approvals.lock() {
                 if approvals.contains_key(id) {
@@ -2095,13 +2202,14 @@ impl PermissionInput for DirectApprovalPermissionInput {
                     LiveApprovalWaiter {
                         workspace_id: self.workspace_id.clone(),
                         mirrored_in_workspace: false,
+                        mirrored_challenge: None,
                         tx,
                     },
                 );
             } else {
                 return Unavailable;
             }
-            let _registration = DirectApprovalRegistration {
+            let _registration = LiveApprovalRegistration {
                 approvals: &self.approvals,
                 id,
             };
@@ -2117,11 +2225,23 @@ impl PermissionInput for DirectApprovalPermissionInput {
                 return Unavailable;
             }
             let _ = FOREGROUND_SLICE.try_with(|slice| slice.park(approval));
-            tokio::select! {
+            let decision = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Cancel,
                 decision = rx => decision.unwrap_or(Cancel),
+            };
+            if !groups::observe_approval(&self.data_home, approval, true)
+                || !routines::observe_approval(&self.data_home, approval, Some(decision))
+            {
+                return Unavailable;
             }
+            if let Some(event) = groups::notification(&self.data_home) {
+                let _ = self.peer.notify("group.chat.changed", event).await;
+            }
+            if let Some(event) = routines::notification() {
+                let _ = self.peer.notify("routine.changed", event).await;
+            }
+            decision
         })
     }
 
@@ -2138,6 +2258,9 @@ struct BotApprovalPermissionInput {
     workspace_id: String,
     session_id: String,
     plan_id: String,
+    task_name: Option<String>,
+    matter_id: Option<String>,
+    matter_dispatch_operation: Option<String>,
     data_home: PathBuf,
     peer: RpcPeer,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
@@ -2156,6 +2279,67 @@ fn current_bot_policy_stamp(data_home: &Path, workspace_id: &str) -> String {
         .unwrap_or_else(|_| "1".to_owned())
 }
 
+// The Host can drop the pending decision future on cancellation or policy drift.
+struct WorkerApprovalMirror<'a> {
+    store: ApprovalStore,
+    row: Option<Value>,
+    data_home: &'a Path,
+    workspace_id: &'a str,
+}
+
+impl WorkerApprovalMirror<'_> {
+    fn settle(&mut self, decision: LocalPermissionDecision) -> bool {
+        let Some(row) = self.row.take() else {
+            return false;
+        };
+        use LocalPermissionDecision::*;
+        let drifted =
+            row["policyRevision"] != current_bot_policy_stamp(self.data_home, self.workspace_id);
+        let (state, decider, reason) = if drifted {
+            (
+                ApprovalState::Expired,
+                ApprovalDecision::Policy,
+                Some("permission_policy_changed"),
+            )
+        } else {
+            match decision {
+                Approve | ApproveSession => {
+                    (ApprovalState::Approved, ApprovalDecision::LocalUser, None)
+                }
+                Deny | ApprovePersistent => (
+                    ApprovalState::Denied,
+                    ApprovalDecision::LocalUser,
+                    Some("local_user_denied"),
+                ),
+                Timeout => (
+                    ApprovalState::Expired,
+                    ApprovalDecision::Policy,
+                    Some("permission_timeout"),
+                ),
+                Unavailable => (
+                    ApprovalState::Expired,
+                    ApprovalDecision::Policy,
+                    Some("permission_unavailable"),
+                ),
+                Cancel => (
+                    ApprovalState::Cancelled,
+                    ApprovalDecision::Policy,
+                    Some("permission_cancelled"),
+                ),
+            }
+        };
+        self.store
+            .decide(&row, state, decider, &now_iso(), reason, None)
+            .is_ok()
+    }
+}
+
+impl Drop for WorkerApprovalMirror<'_> {
+    fn drop(&mut self) {
+        let _ = self.settle(LocalPermissionDecision::Cancel);
+    }
+}
+
 impl PermissionInput for BotApprovalPermissionInput {
     fn decide<'a>(
         &'a mut self,
@@ -2163,75 +2347,97 @@ impl PermissionInput for BotApprovalPermissionInput {
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
         Box::pin(async move {
-            let approval_obj = &prompt["approval"];
-            let approval_id = approval_obj["approvalId"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("approval-{}", uuid::Uuid::new_v4()));
+            use LocalPermissionDecision::{Cancel, Unavailable};
+            let source = &prompt["approval"];
+            let (
+                Some(id),
+                Some(call),
+                Some(capability),
+                Some(conversation),
+                Some(stream),
+                Some(digest),
+                Some(stamp),
+                Some(created),
+                Some(deadline),
+            ) = (
+                source["approvalId"].as_str(),
+                prompt["toolCallId"].as_str(),
+                source["capabilityId"].as_str(),
+                source["conversationId"].as_str(),
+                source["streamId"].as_str(),
+                source["argsDigest"].as_str(),
+                source["policyRevision"].as_str(),
+                source["createdAt"].as_str(),
+                source["deadlineAt"].as_str(),
+            )
+            else {
+                return Unavailable;
+            };
+            if source["state"] != "open"
+                || !source["workspaceId"].is_null()
+                || prompt["capabilityId"] != capability
+            {
+                return Unavailable;
+            }
+            if current_bot_policy_stamp(&self.data_home, &self.workspace_id) != stamp {
+                return Cancel;
+            }
             let store = ApprovalStore::new(&self.data_home);
-            let mirrored = approval_obj["workspaceId"].is_null();
-            let initial_policy_stamp =
-                current_bot_policy_stamp(&self.data_home, &self.workspace_id);
+            let Ok(row) = store.open_worker_mirror(
+                &HostApproval {
+                    approval_id: id,
+                    workspace_id: Some(&self.workspace_id),
+                    conversation_id: conversation,
+                    stream_id: stream,
+                    plan_id: Some(&self.plan_id),
+                    session_id: Some(&self.session_id),
+                    capability_id: capability,
+                    args_digest: digest,
+                    policy_revision: stamp,
+                    created_at: created,
+                    deadline_at: Some(deadline),
+                },
+                WorkerApproval {
+                    tool_call_id: call,
+                    review: prompt["approvalReview"].as_str(),
+                    risk_level: prompt["riskLevel"].as_str(),
+                    allowed_decisions: &prompt["allowedDecisions"],
+                    task_name: self.task_name.as_deref(),
+                    matter_id: self.matter_id.as_deref(),
+                    matter_dispatch_operation: self.matter_dispatch_operation.as_deref(),
+                },
+            ) else {
+                return Unavailable;
+            };
+            let mut mirror = WorkerApprovalMirror {
+                store,
+                row: Some(row),
+                data_home: &self.data_home,
+                workspace_id: &self.workspace_id,
+            };
+
             let (tx, rx) = oneshot::channel();
-            if let Ok(mut guard) = self.live_approvals.lock() {
-                guard.insert(
-                    approval_id.clone(),
+            {
+                let Ok(mut approvals) = self.live_approvals.lock() else {
+                    return Unavailable;
+                };
+                if approvals.contains_key(id) {
+                    return Unavailable;
+                }
+                approvals.insert(
+                    id.to_owned(),
                     LiveApprovalWaiter {
                         workspace_id: self.workspace_id.clone(),
-                        mirrored_in_workspace: mirrored,
+                        mirrored_in_workspace: true,
+                        mirrored_challenge: mirror.row.clone(),
                         tx,
                     },
                 );
             }
-            let mirrored_row = if mirrored {
-                let cap_id = approval_obj["capabilityId"]
-                    .as_str()
-                    .or_else(|| prompt["capabilityId"].as_str())
-                    .or_else(|| prompt["tool"].as_str())
-                    .unwrap_or("tool");
-                let conv_id = approval_obj["conversationId"]
-                    .as_str()
-                    .unwrap_or(&self.session_id);
-                let stream_id = approval_obj["streamId"]
-                    .as_str()
-                    .unwrap_or(&self.session_id);
-                let digest = approval_obj["argsDigest"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        approval_args_digest(&prompt["arguments"])
-                            .unwrap_or_else(|_| sha256_json(&prompt["arguments"]))
-                    });
-                let created_at = approval_obj["createdAt"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(now_iso);
-                let deadline_at = approval_obj["deadlineAt"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| now_iso_offset_ms(300_000));
-                store
-                    .open(
-                        &HostApproval {
-                            approval_id: &approval_id,
-                            workspace_id: Some(&self.workspace_id),
-                            conversation_id: conv_id,
-                            stream_id,
-                            plan_id: (!self.plan_id.is_empty()).then_some(&self.plan_id),
-                            session_id: Some(&self.session_id),
-                            capability_id: cap_id,
-                            args_digest: &digest,
-                            policy_revision: &initial_policy_stamp,
-                            created_at: &created_at,
-                            deadline_at: Some(&deadline_at),
-                        },
-                        None,
-                    )
-                    .ok()
-            } else {
-                None
+            let _registration = LiveApprovalRegistration {
+                approvals: &self.live_approvals,
+                id,
             };
-
             let _ = self
                 .peer
                 .notify(
@@ -2244,69 +2450,19 @@ impl PermissionInput for BotApprovalPermissionInput {
             tokio::pin!(sleep_timer);
             let mut decision = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => LocalPermissionDecision::Cancel,
-                _ = self.shutdown.cancelled() => LocalPermissionDecision::Cancel,
+                _ = cancel.cancelled() => Cancel,
+                _ = self.shutdown.cancelled() => Cancel,
                 _ = &mut sleep_timer => LocalPermissionDecision::Timeout,
-                res = rx => res.unwrap_or(LocalPermissionDecision::Cancel),
+                res = rx => res.unwrap_or(Cancel),
             };
-
-            if let Ok(mut guard) = self.live_approvals.lock() {
-                guard.remove(&approval_id);
+            if current_bot_policy_stamp(&self.data_home, &self.workspace_id) != stamp {
+                decision = Cancel;
             }
-
-            if let Some(ref row) = mirrored_row {
-                let current_stamp = current_bot_policy_stamp(&self.data_home, &self.workspace_id);
-                let drifted = matches!(
-                    decision,
-                    LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession
-                ) && current_stamp != initial_policy_stamp;
-                if drifted {
-                    decision = LocalPermissionDecision::Deny;
-                }
-                let already_decided = store
-                    .list(Some(&self.workspace_id), None)
-                    .ok()
-                    .and_then(|rows| rows.into_iter().find(|r| r["approvalId"] == approval_id))
-                    .is_some_and(|r| r["state"] != "open");
-                if !already_decided {
-                    let (state, decider, reason) = if drifted {
-                        (
-                            ApprovalState::Expired,
-                            ApprovalDecision::Policy,
-                            Some("permission_policy_changed"),
-                        )
-                    } else {
-                        match decision {
-                            LocalPermissionDecision::Approve
-                            | LocalPermissionDecision::ApproveSession => {
-                                (ApprovalState::Approved, ApprovalDecision::LocalUser, None)
-                            }
-                            LocalPermissionDecision::Deny => (
-                                ApprovalState::Denied,
-                                ApprovalDecision::LocalUser,
-                                Some("local_user_denied"),
-                            ),
-                            LocalPermissionDecision::Timeout => (
-                                ApprovalState::Expired,
-                                ApprovalDecision::Policy,
-                                Some("permission_timeout"),
-                            ),
-                            LocalPermissionDecision::Unavailable => (
-                                ApprovalState::Expired,
-                                ApprovalDecision::Policy,
-                                Some("permission_unavailable"),
-                            ),
-                            LocalPermissionDecision::Cancel => (
-                                ApprovalState::Cancelled,
-                                ApprovalDecision::Policy,
-                                Some("permission_cancelled"),
-                            ),
-                        }
-                    };
-                    let _ = store.decide(row, state, decider, &now_iso(), reason, None);
-                }
+            if mirror.settle(decision) {
+                decision
+            } else {
+                Unavailable
             }
-            decision
         })
     }
 }
@@ -2623,6 +2779,7 @@ mod image_approval_tests {
                 LiveApprovalWaiter {
                     workspace_id: workspace.to_owned(),
                     mirrored_in_workspace: true,
+                    mirrored_challenge: None,
                     tx,
                 },
             );

@@ -5,35 +5,58 @@
 <p align="center"><strong>An AI colleague for each project.</strong></p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://ly-ccx.github.io/Peer-Agent/">Website</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html">User guide</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">Downloads</a></p>
 
-Bind a repository or working folder to a **Project Bot**. It keeps the project’s rules, structure, decisions and history close at hand. Give each Bot a distinctive 19° peek-in cat avatar so you can recognize it as you switch projects.
+Connect a model and start chatting with **Peer**, the built-in global Bot pinned by default. Ask for a status update across projects, or approve a request to bind a folder or create a managed Project Bot. Rename Peer, customize its avatar, or choose whether it appears and stays pinned. Start a fresh conversation whenever you want to change topics. Earlier conversations stay available.
 
-Tell the Bot what you want to achieve and where it should stop for your input. In the main conversation or a Matter thread, the Bot can read and write files, run commands, search the web and use connected Skills and MCP tools within your permissions. It can act directly or delegate to a background worker. Direct approvals and tool steps stay in the conversation. Open the **Work Panel** to follow Matters and delegated tasks. When a Matter is verified and delivered, its card takes you back to the work.
+Give a repository or working folder its own **Project Bot** to carry its rules, decisions and history forward. Ask the Bot to work within your permissions using files, the shell, the web or connected Skills and MCP tools. It can act directly or delegate to a background worker.
 
-> This guide follows the 0.1 Project Bot development line. This branch targets beta channel **`0.1.0-rc.50`** for its release candidate. Stable `0.0.18` uses the classic interface. Check available builds and their notes on the [published releases page](https://github.com/ly-ccx/Peer-Agent/releases).
+> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.51`** release candidate. Stable `0.0.18` uses the classic interface. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
-## Work with a Matter
+## Work across projects
 
-A **Matter** is a numbered brief for one outcome. Open it from the Work Panel to read three sections.
+Open a Project Bot for work in one folder, or start a **group chat** with two to six Bots. See who's speaking and manage the members from the group header.
 
-| Section | What you’ll find |
-| --- | --- |
-| Agreement and deliverables | The goal, what counts as done, and the recorded Git lineage when available, shown as `repo · base@sha → branch`. |
-| Execution and evidence | The Runs that worked on the Matter, the evidence behind the result, and the reason for any wait. |
-| Discussion and decisions | The Matter’s own thread for comments, follow-ups and decisions. |
+On Desktop, open the **Work Panel** beside the conversation to follow work and find **Outputs and documents** or **Automations**. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Manage standing approvals in **Settings → Rules & Permissions** or in Bot Settings.
 
-The Work Panel on Desktop and in the native terminal lists Matters and delegated tasks together in compact, single-line rows. **Needs You** appears when work awaits a decision. **In Progress** includes running, queued and waiting work. **Closed** includes delivered, successful, failed and cancelled work. Open an item for its current details, or use **History** on Desktop to search the Bot’s archive.
+### Follow a Matter from request to delivery
 
-Workers bring routine questions to the main Bot. If it can decide within the agreed scope, work proceeds. A product trade-off, destructive action or missing preference can bring up a **Needs You** decision. Choose an option on Desktop or press the option number shown in the terminal. Peer records the choice and routes it back to the work. Open a Run’s collapsed **Coordination Log** to see what was discussed. Tool permissions still use their own approval controls.
+Delegated work with a verifiable outcome normally starts a numbered **Matter**. One handbook keeps the goal, completion criteria, Runs, evidence and deliverables together from agreement through delivery. Desktop brings multiple Runs into one progress view and groups evidence by type. Open a source link to see the Run or result behind an item. Desktop and the native CLI/TUI read the same record.
 
-Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and Git lineage before integrating the changes.
+Send a message to the main Bot from the dossier. Choose a numbered decision or enter a free answer when a decision needs you. A silent note records context without waking the Bot. Tool approvals have their own scope and revision.
+
+Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and the recorded Git base and branch before integrating the changes.
+
+### Choose a browser for a Project Bot
+
+The built-in browser shows live pages in Desktop’s Work Panel. Take over to interact yourself and hand control back when ready. The Bot can refer to specific page elements and use screenshots as evidence. Terminal and background work can use an isolated browser profile.
+
+In **Settings → Rules & Permissions** or the current Bot's settings, open **Browser sessions and profiles**. To retain a sign-in, create a named profile and select it for the current conversation. The creating Bot can reuse it in its own workspace, one session at a time. Deleting it removes its sign-in data and associated grants.
+
+To use a tab in a running Chrome 144+ instance, open `chrome://inspect/#remote-debugging` in that instance and enable remote debugging. In Peer, enter that instance’s `DevToolsActivePort` path, review Chrome’s connection prompt, choose the tab and set its lifetime (1–900 seconds). Give the displayed selection ID to the Bot in the same conversation. Review the origin, tab, Bot and lifetime on Peer’s separate one-time approval. Revoke the selection in Rules & Permissions or from the CLI. Expiry and disconnection release the connection while Chrome and its tabs stay open. Group members, Routines and delegated workers need their own eligible target.
+
+From the bound project directory:
+
+```sh
+peer browser status --json
+peer browser profiles --json
+peer browser create-profile --name Research --json
+peer browser select-profile <profile-id> --json
+peer browser discover --endpoint-file <absolute-path-to-DevToolsActivePort> --json
+peer browser attach <instance-id> --target-id <tab-id> --ttl-seconds 300 --json
+peer browser sessions --json
+peer browser revoke <selection-id> --json
+```
+
+In the Bot TUI, use `/browser` to see the daemon’s live selections. Submit `/browser run <selection-id> <request>` to run one turn on the daemon holding that tab. A lost connection or expired selection requires a fresh selection. After handing off a locally hosted workspace, use `/takeover` to resume ordinary turns in this terminal. On a terminal narrower than 30 columns or shorter than 10 lines, enlarge it to approve. You can still deny or cancel.
+
+Use `peer browser detach <selection-id>` to disconnect. Dialog decisions and file transfers show their scope for review. To upload a file, use a Project Bot conversation and review the file selection and transfer.
 
 ## See what your Bot remembers
 
-Open **Memory** in the Bot profile to review global and project memory, automatic curation and cross-project preference learning. Peer uses a rebuildable local SQLite FTS5 index for existing memory search. It recalls relevant details as needed and keeps the stable prompt prefix reusable for providers that support caching. Delegated work can receive a read-only snapshot. Changes to memory policy apply before model requests are sent.
+Open **Memory** in the Bot profile to manage global and per-Bot memory, automatic organization and preference learning. Say “remember” to suggest a long-term note. Review pending suggestions there. A saved policy change applies before the Bot sends another model request, including during delegated work.
 
-The Markdown-first format stores a readable `MEMORY.md` and `topics/<slug>.md` under `~/.peer-agent/projects/<workspaceId>/memory/` after offline migration. It checks file metadata and anchors and screens writes for recognized plaintext credentials. The current preview keeps the existing memory store on normal startup. [Memory guide](docs/docs.html#memory)
+With a data directory that has been migrated offline, the project guide `MEMORY.md` and details in `topics/*.md` live under `~/.peer-agent/projects/<workspaceId>/memory/`. Read or edit them in a text editor and find topics by text, title or path. The preview continues to use the configured storage format on startup. [Memory guide](docs/docs.html#memory)
 
 <a id="-quick-start"></a>
 
@@ -42,17 +65,19 @@ The Markdown-first format stores a readable `MEMORY.md` and `topics/<slug>.md` u
 ### Desktop
 
 1. Choose a platform build from [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases). Back up your complete Peer data directory before upgrading.
-2. Add a cloud API or local model endpoint under **Settings → Providers**.
-3. Bind a folder or create a managed project Bot. Start with a concrete request such as “Find why startup is slow. Fix the cause if you can preserve the public API, and show me the regression check.”
+2. Open **Peer** and connect a model to start chatting.
+3. When you want a dedicated Project Bot, bind a folder or create a managed project. Start with a concrete request such as “Find why startup is slow. Fix the cause if you can preserve the public API, and show me the regression check.”
 4. To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the **Work Panel** to follow it.
 
 In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux to open the new Project Bot panel.
 
-On Linux x64, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb` from the release. AppImage updates use the feed for that channel, `beta-linux.yml` for preview builds or `latest-linux.yml` for stable builds that provide Linux updates.
+Desktop builds are available for macOS, Windows and Linux x64. On Linux, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb`. AppImage checks `beta-linux.yml` for preview updates and `latest-linux.yml` when stable Linux updates are available.
 
-Peer Frost v2 has dark and paper-light appearances. In the Bot’s appearance settings, customize the tilted cat’s coat, headwear and neckwear, or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles. The Work Panel opens as a rounded floating card. The conversation makes room on wide layouts, and the card stays inside the Bot’s main area on narrow layouts, keeping the sidebar and top bar available. Open Markdown, source with line numbers or a Diff beside the conversation. An eligible file outside the workspace requires confirmation for a single read-only preview.
+Change the theme in **Settings → General**. In Bot Settings, the avatar workshop lets you choose a coat, headwear and neckwear or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles. Open Markdown, source with line numbers or a diff beside the conversation. Eligible files outside the workspace require confirmation for a single read-only preview.
 
 ### Native terminal and CLI
+
+Install the preview CLI on Apple silicon macOS or Linux x64:
 
 ```sh
 npm install -g @peer-agent/cli@rc
@@ -60,32 +85,40 @@ peer --version
 peer
 ```
 
-Run `peer` from your project to open its Bot or bind the folder. **Peer Frost v2 Terminal Edition** shares the local project state with Desktop.
+Run `peer` to open the Bot bound to your current folder. From an unbound folder, Peer opens the global Bot or shows the Bot list if you’ve hidden it. Use `peer --global` to open Peer from any folder, including when it’s hidden. Press `F3` to connect a model. The native terminal shares local project state with Desktop.
 
 | Key | Action |
 | --- | --- |
-| `F4` / `F6` | Toggle / focus the same Work Panel. |
-| `F5` / `Shift+F5` | Toggle the focused or latest tool steps / open older steps in the conversation or Matter thread. |
-| `Enter` | Open the selected Matter or Run. Run breadcrumbs show the way back. |
-| `1` / `2` | Choose a numbered decision option while viewing the Matter outside the composer. Follow the numbers shown. |
-| `Tab` | In Matter details, switch focus to or from its comment composer. |
-| `Ctrl+B` / `Ctrl+T` | Switch Bots / request execution takeover from the current host. |
+| `Ctrl+B / F2` | Open Chats, Pages, Routines, Vault, teams and group chats. |
+| `Ctrl+P / F3` | Open the command palette / model connection. |
+| `F4 / F6` | Show or hide the work panel / focus it. Open a dossier for a full-width view. |
+| `F5 / Shift+F5` | Inspect current or earlier Bot tool steps. F5 in a Run opens its coordination record. |
+| `Enter / Esc` | Send to the Matter’s main Bot from the composer, or open the selected Run. Esc returns. |
+| `1–5 / Ctrl+R` | Choose a focused decision option / write a free answer. |
+| `Ctrl+N` | Write a silent Matter note. |
+| `1 / 2 / 3` | On a focused tool approval, allow once, always allow the displayed scope if eligible, or deny. For Peer’s project-creation card, 2 cancels. |
 
-Use `/theme` for Obsidian or Paper. The layout adapts across compact, medium and wide terminals. Use `peer --classic` for a regular task session. Scripts can read and comment on the same Matters.
+The native CLI uses the same local daemon. `peer bots matter` accepts the same commands as `peer matter`.
 
 ```sh
-peer bots matter list --json
-peer bots matter show '#12'
-peer bots matter comment '#12' --text "Keep the public API unchanged."
+peer matter list --json
+peer matter show '#12' --limit 20 --json
+peer matter send '#12' --text "Please review the latest evidence."
+peer matter comment '#12' --text "Keep the public API unchanged."
+peer group list --json
+peer page list --kind canvas --json
+peer routine list --json
+peer vault summary --json
+peer skills save-from-prompt --help
 ```
 
-Replace `#12` with a Matter from the list. These commands use the Bot bound to the current directory unless you pass `--workspace <id>`. GitHub Releases also supplies native CLI archives for Apple silicon macOS and Linux x64. [CLI guide](docs/docs.html#cli)
+Replace `#12` with a Matter from the list. Matter commands use the Bot bound to the current directory. Pass `--workspace <id|path>` to select another registered workspace. Group, Pages, Routines and Vault lists use the device daemon’s directory. GitHub Releases also supplies native CLI archives for Apple silicon macOS and Linux x64. [CLI guide](docs/docs.html#cli)
 
 <a id="-architecture-at-a-glance"></a>
 
 ## Local execution, permissions and evidence
 
-Peer’s eight-crate Rust Core, with no unsafe blocks in its own source, serves Desktop, the native TUI and CLI. The core builds for macOS, Linux and Windows MSVC. Model services think through the request, your computer runs the tools, and the interface surfaces decisions and results. Local contracts enforce authorization, and Evidence records what ran and what came back.
+Desktop and the native CLI/TUI share the same local Rust Core. The core builds for macOS, Linux and Windows MSVC. Model services think through the request, your computer runs the tools, and the interface surfaces decisions and results. Local contracts enforce authorization, and Evidence records what ran and what came back.
 
 Files, project memory, credentials and permission records are managed on your machine. A cloud model receives the context Peer admits to its request. Shell input diagnostics identify rejected input so a worker can correct it, and recovery retains the record of interrupted work. Review the tool receipt when any outcome is uncertain.
 

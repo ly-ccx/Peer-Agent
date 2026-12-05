@@ -6,6 +6,7 @@ const contextSource = readFileSync(new URL('./WorkbenchContext.tsx', import.meta
 const resizeSource = readFileSync(new URL('../app/hooks/usePointerResize.ts', import.meta.url), 'utf8');
 const panelSource = readFileSync(new URL('./WorkbenchPanel.tsx', import.meta.url), 'utf8');
 const workbenchStyles = readFileSync(new URL('../styles/workbench.css', import.meta.url), 'utf8');
+const classicStyles = readFileSync(new URL('../styles/classic-shell.css', import.meta.url), 'utf8');
 const sidebarStyles = readFileSync(new URL('../styles/sidebar.css', import.meta.url), 'utf8');
 const stylesEntry = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
 const drawerStyles = readFileSync(new URL('../styles/task-overview.css', import.meta.url), 'utf8');
@@ -51,7 +52,10 @@ describe('workbench maximize behavior', () => {
     assert.match(panelSource, /\{resourceMode \? resizer : null\}/);
     assert.match(panelSource, /\{!resourceMode \? resizer : null\}/);
     assert.match(panelSource, /maximized \? '100%' : `\$\{displayedWidth\}px`/);
-    assert.match(panelSource, /const displayedWidth = resourceMode \? Math\.min\(width, resizeLimit\) : width/);
+    assert.match(panelSource, /const displayedWidth = resourceMode \|\| browserPanel \? Math\.min\(preferredWidth, resizeLimit\) : width/);
+    assert.match(panelSource, /\[browserWidth, setBrowserWidth\] = useState\(400\)/);
+    assert.match(panelSource, /const minWidth = browserPanel \? 340 : WORKBENCH_MIN_WIDTH/);
+    assert.match(panelSource, /const resizeLimit = browserPanel \? Math\.min\(560, layoutLimit\) : layoutLimit/);
   });
 
   it('captures the workbench resizer pointer and clears the drag session on cancel', () => {
@@ -63,16 +67,16 @@ describe('workbench maximize behavior', () => {
     assert.match(panelSource, /dataset\.workbenchResizing = 'true'/);
     assert.match(panelSource, /delete document\.documentElement\.dataset\.workbenchResizing/);
     assert.match(panelSource, /delete resizer\.dataset\.active/);
-    assert.match(workbenchStyles, /data-workbench-resizing='true'\] \.app-layout/);
+    assert.match(classicStyles, /data-workbench-resizing='true'\] \.app-layout/);
     assert.match(workbenchStyles, /data-workbench-resizing='true'\] \.workbench-panel/);
     assert.match(workbenchStyles, /data-workbench-resizing='true'\] \.browser-webview/);
     assert.match(sidebarStyles, /data-workbench-resizing='true'\] \.app-layout/);
   });
 
   it('lets the root sidebar and chat yield while the workbench occupies the full content area', () => {
-    assert.match(workbenchStyles, /:root\[data-workbench-maximized='true'\] \.app-layout/);
-    assert.match(workbenchStyles, /grid-template-columns:\s*0 minmax\(0, 0\) minmax\(0, 1fr\)/);
-    assert.match(workbenchStyles, /\.app-layout > :not\(\.workbench-panel\)[\s\S]*visibility:\s*hidden/);
+    assert.match(classicStyles, /:root\[data-workbench-maximized='true'\] \.app-layout/);
+    assert.match(classicStyles, /grid-template-columns:\s*0 minmax\(0, 0\) minmax\(0, 1fr\)/);
+    assert.match(classicStyles, /\.app-layout > :not\(\.workbench-panel\)[\s\S]*visibility:\s*hidden/);
     assert.match(workbenchStyles, /\.workbench-panel--maximized[\s\S]*width:\s*100% !important/);
   });
 
@@ -100,7 +104,7 @@ describe('workbench maximize behavior', () => {
   });
 
   it('keeps the maximize grid unlayered so sidebar collapse and expand cannot pin the workbench width', () => {
-    const unlayeredWorkbench = withoutLayerBlocks(workbenchStyles);
+    const unlayeredWorkbench = withoutLayerBlocks(classicStyles);
     const unlayeredSidebar = withoutLayerBlocks(sidebarStyles);
 
     assert.match(
@@ -113,12 +117,10 @@ describe('workbench maximize behavior', () => {
     );
     assert.match(
       unlayeredSidebar,
-      /:root\[data-sidebar-collapsed='true'\] \.app-layout \{\s*grid-template-columns:\s*0 minmax\(0, 1fr\) var\(--za-workbench-current-width, 0px\);/,
+      /:root\[data-sidebar-collapsed='true'\]:not\(\[data-workbench-maximized='true'\]\) \.app-layout \{\s*grid-template-columns:\s*0 minmax\(0, 1fr\) var\(--za-workbench-current-width, 0px\);/,
     );
-    assert.match(
-      stylesEntry,
-      /@import "\.\/styles\/sidebar\.css";[\s\S]*@import "\.\/styles\/workbench\.css";/,
-    );
+    assert.match(stylesEntry, /@import "\.\/styles\/workbench\.css"/);
+    assert.doesNotMatch(stylesEntry, /@import "\.\/styles\/sidebar\.css"/);
   });
 
   it('applies the same yielding behavior inside conversation drawers', () => {

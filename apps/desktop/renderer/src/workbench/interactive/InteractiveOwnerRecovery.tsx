@@ -18,7 +18,7 @@ export function InteractiveOwnerRecovery({ session, isZh, onAbandoned }: {
       if (await confirm({ title: isZh ? '放弃旧视图的本地变更？' : 'Discard local changes in the previous view?',
         message: window.peerResource
           ? (isZh ? '这会放弃此视图里剩余的输入和阅读位置。你可以先复制输入。' : 'This discards this view’s remaining input and reading position. You can copy the input first.')
-          : (isZh ? '这会放弃此视图里剩余的输入和旧 Bot 的本机布局改动。你可以先复制输入。' : 'This discards this view’s remaining input and local layout changes for the previous Bot. You can copy the input first.'),
+          : (isZh ? '这会舍弃此页剩余的输入，以及原机器人在本机的布局更改。你可以先复制输入。' : 'This discards this view’s remaining input and local layout changes for the previous Bot. You can copy the input first.'),
         confirmText: isZh ? '放弃本地变更' : 'Discard local changes', cancelText: isZh ? '保留' : 'Keep', tone: 'danger' })
         && await session.abandonReplacedOwner()) await onAbandoned();
     } finally { setBusy(false); }
@@ -29,7 +29,7 @@ export function InteractiveOwnerRecovery({ session, isZh, onAbandoned }: {
     finally { setBusy(false); }
   };
   return <section className="interactive-resource-fallback interactive-owner-recovery" aria-label={isZh ? '旧视图输入恢复' : 'Previous view input recovery'}>
-    <p role="status">{isZh ? '此工作区已更换 Bot。可以复制此视图保留的本地输入。' : 'This workspace now has a different Bot. You can copy the local input preserved in this view.'}</p>
+    <p role="status">{isZh ? '工作区已更换机器人。你可以复制此页保留的输入。' : 'This workspace now has a different Bot. You can copy the local input preserved in this view.'}</p>
     {fields.length > 0 ? <textarea readOnly rows={Math.min(8, Math.max(3, fields.length))} value={interactiveRecoveryText(session.content, state, isZh, fields)}
       aria-label={isZh ? '保留的本地输入' : 'Preserved local input'} /> : null}
     {state.savePending ? <><p>{isZh ? '原保存结果尚未确认。核对后才能放弃本地变更。' : 'The previous save is unconfirmed. Check its outcome before discarding local changes.'}</p>

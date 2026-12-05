@@ -5,7 +5,7 @@
 //! - `project.bot.writeInputDraft`
 //! - `project.bot.readEvidence`
 
-use crate::{project_bot::read_approval_jsonl_lines, protocol::RpcError, server::ServerContext};
+use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     BotProfileStore, InputDraftStore, InputQueue, ObjectiveStore, ProjectInbox, ProjectRegistry,
     SessionSupervisor, SubmitInputRequest, capture_inherited_background,
@@ -406,7 +406,12 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
             Ok(_) => {
                 let mut folded = Vec::new();
                 let mut pos = HashMap::new();
-                read_approval_jsonl_lines(&approvals_file, &mut folded, &mut pos);
+                peer_store::ApprovalStore::fold_legacy_file(
+                    &approvals_file,
+                    &mut folded,
+                    &mut pos,
+                    |row| matches!(row["state"].as_str(), Some("open" | "stale")),
+                );
                 folded
                     .into_iter()
                     .map(|(_, r)| r)
@@ -1591,11 +1596,48 @@ fn record_is_interactive(record: &Value) -> bool {
             })
 }
 
+fn frozen_browser_preview(home: &Path, capsule: &Value) -> Option<Value> {
+    use peer_store::browser_image::{ImageAccess, SensitivityClass};
+    let digest = capsule["modelSha256"].as_str()?;
+    let identity = &capsule["identity"];
+    let owner = identity["workspaceId"].as_str()?;
+    let conversation = identity["conversationId"].as_str()?;
+    let call = capsule["toolCallId"].as_str()?;
+    let gate = peer_store::PolicyStore::new(home)
+        .browser_image_gate(owner)
+        .ok()?;
+    let binding = gate.resolve(owner, conversation, call).ok()?;
+    let access = ImageAccess {
+        owner_bot_id: owner,
+        conversation_id: conversation,
+        tool_call_id: call,
+        grant_active: &|id| id == binding.grant_id,
+    };
+    let (image, bytes) = peer_store::ToolArtifactStore::new(home)
+        .read_browser_pixels(&binding.artifact, &access, &|| false)
+        .ok()?;
+    if image.capture.sensitivity_class == SensitivityClass::D3
+        || image.capture.document_epoch != capsule["documentEpoch"].as_u64()?
+        || image.model.as_ref()?.sha256 != digest
+    {
+        return None;
+    }
+    Some(json!({
+        "dataUrl": format!("data:{};base64,{}", image.actual_mime, crate::project_bot::encode_base64(&bytes)),
+        "width":image.model_width, "height":image.model_height
+    }))
+}
+
 pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let data_home = &ctx.config.data_home;
     let obj = params_val.as_object();
     let has_context = obj.is_some_and(|o| o.contains_key("context"));
     let context_val = obj.and_then(|o| o.get("context"));
+
+    let browser_capsule = |row: &Value| {
+        peer_project_agent::matter::MatterService::new(data_home)
+            .open_browser_evidence(row, context_val?)
+    };
 
     if let Some(raw_refs) = obj
         .and_then(|o| o.get("evidenceRefs"))
@@ -1634,6 +1676,12 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         let items: Vec<Value> = unique_refs
             .into_iter()
             .map(|r| match by_ref.get(r.as_str()) {
+                Some(rec) if peer_project_agent::matter::MatterService::is_browser_evidence(rec) => {
+                    match browser_capsule(rec) {
+                        Some(capsule) => json!({"evidenceRef":r,"browserCapsule":capsule}),
+                        None => json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"}),
+                    }
+                }
                 Some(rec) => evidence_source_description(rec, &r),
                 None => json!({ "evidenceRef": r }),
             })
@@ -1670,6 +1718,29 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         };
 
     if let Some(ref rec) = record_opt {
+        if peer_project_agent::matter::MatterService::is_browser_evidence(rec) {
+            return Ok(match browser_capsule(rec) {
+                Some(mut capsule) => {
+                    if capsule["sensitivityClass"] != "D3" && capsule["modelSha256"].is_string() {
+                        let Some(preview) = frozen_browser_preview(data_home, &capsule) else {
+                            return Ok(ok_fail("SCOPE_DENIED"));
+                        };
+                        capsule["preview"] = preview;
+                    }
+                    let mut response = present_evidence(
+                        &evidence_ref,
+                        Some("screenshot"),
+                        capsule["summary"].as_str().unwrap_or_default(),
+                        false,
+                        Some("available"),
+                        None,
+                    );
+                    response["browserCapsule"] = capsule;
+                    response
+                }
+                None => ok_fail("SCOPE_DENIED"),
+            });
+        }
         if has_context && record_is_interactive(rec) {
             return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
         }

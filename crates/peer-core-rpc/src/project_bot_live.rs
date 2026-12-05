@@ -1,6 +1,8 @@
 //! Live Project Agent Bot RPC handlers (`project.bot.*` mutations, session control,
 //! live approvals, obligations, familiarization, recovery, and host lease orchestration).
 
+mod vault_approval;
+
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     BotProfile, FamiliarizeKind, LeaseStatus, SubmitInputRequest, execute_recovery_restore,
@@ -160,10 +162,9 @@ fn approval_terminal_state(state: &str) -> bool {
 
 fn find_approval(data_home: &Path, workspace_id: &str, approval_id: &str) -> Option<Value> {
     ApprovalStore::new(data_home)
-        .list(Some(workspace_id), None)
-        .ok()?
-        .into_iter()
-        .find(|row| row["approvalId"].as_str() == Some(approval_id))
+        .find_project_approval(workspace_id, approval_id)
+        .ok()
+        .flatten()
 }
 
 fn string_vec(val: Option<&Value>) -> Vec<String> {
@@ -233,6 +234,88 @@ pub fn handle_host_status(ctx: &ServerContext, params: Value) -> Result<Value, R
     Ok(ctx.project_host.status(ws))
 }
 
+pub fn handle_ensure_global(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    if !params.is_null() && !params.as_object().is_some_and(|params| params.is_empty()) {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
+    match ctx.project_host.host().ensure_global_bot() {
+        Ok(result) => {
+            ctx.project_host
+                .emit_changed(vec![result.workspace_id.clone()]);
+            Ok(
+                json!({ "ok": true, "workspaceId": result.workspace_id, "profile": result.profile, "created": result.created }),
+            )
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let Some(workspace) = params["workspaceId"]
+        .as_str()
+        .filter(|id| is_valid_workspace_id(id))
+    else {
+        return Ok(ok_fail("INVALID_WORKSPACE"));
+    };
+    match ctx.project_host.host().new_conversation(workspace) {
+        Ok(result) => {
+            if result.created {
+                ctx.project_host.emit_conversation_changed(workspace, None);
+            }
+            let mut reply = json!(result);
+            reply["ok"] = json!(true);
+            Ok(reply)
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+pub fn handle_global_preferences(ctx: &ServerContext) -> Result<Value, RpcError> {
+    let home = ctx.project_host.host().data_home();
+    match peer_project_agent::global_bot_preferences(home) {
+        Ok(pref) => Ok(
+            json!({ "ok": true, "visible": pref.visible, "pinned": pref.pinned, "revision": pref.revision }),
+        ),
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+pub async fn handle_update_global_preferences(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let Ok(patch) = serde_json::from_value::<peer_project_agent::GlobalBotPreferencesPatch>(params)
+    else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    let home = ctx.project_host.host().data_home();
+    match peer_project_agent::update_global_bot_preferences(home, patch) {
+        Ok(pref) => {
+            if !pref.visible {
+                for workspace in ctx.project_host.host().profiles().list_workspace_ids() {
+                    if ctx
+                        .project_host
+                        .host()
+                        .profiles()
+                        .read(&workspace)
+                        .is_some_and(|profile| profile.is_global())
+                    {
+                        ctx.project_host.revoke_group_member(&workspace).await;
+                    }
+                }
+            }
+            let _ = ctx
+                .peer
+                .notify("project.bot.globalPreferences.changed", json!(pref))
+                .await;
+            Ok(
+                json!({ "ok": true, "visible": pref.visible, "pinned": pref.pinned, "revision": pref.revision }),
+            )
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. project.bot.create
 // ---------------------------------------------------------------------------
@@ -247,7 +330,25 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let workspace_id = if let Some(ws) = params
+    let managed_creation = if params["kind"] == "managed" {
+        let Some(display_name) = display_name else {
+            return Ok(ok_fail("INVALID_NAME"));
+        };
+        let root = params["managedRoot"].as_str().map(Path::new);
+        match host.create_managed_bot(root, display_name) {
+            Ok(res) if res["ok"] == true => Some(res),
+            Ok(res) => return Ok(res),
+            Err(error) => return Ok(ok_fail(error.code)),
+        }
+    } else {
+        None
+    };
+    let workspace_id = if let Some(result) = &managed_creation {
+        result["workspaceId"]
+            .as_str()
+            .expect("created workspace")
+            .to_owned()
+    } else if let Some(ws) = params
         .get("workspaceId")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -285,9 +386,13 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         return Ok(ok_fail("INVALID_INPUT"));
     };
 
-    let (profile, _created) = match host.ensure_bot(&workspace_id, managed, display_name) {
-        Ok(res) => res,
-        Err(err) => return Ok(ok_fail(err.code)),
+    let profile = if let Some(result) = &managed_creation {
+        result["profile"].clone()
+    } else {
+        match host.ensure_bot(&workspace_id, managed, display_name) {
+            Ok((profile, _)) => json!(profile),
+            Err(err) => return Ok(ok_fail(err.code)),
+        }
     };
 
     if ctx.project_host.is_enabled() {
@@ -310,6 +415,9 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
                     promote_and_spawn_workers(ctx, &workspace_id);
                 }
                 match &fam.kind {
+                    FamiliarizeKind::Skipped => {
+                        Some(json!({ "ok": true, "kind": "skipped", "reused": true }))
+                    }
                     FamiliarizeKind::Blank => Some(json!({
                         "ok": true,
                         "kind": "blank",
@@ -334,12 +442,16 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         ctx.project_host.wake_workspace(&workspace_id);
     }
 
-    Ok(json!({
+    let mut result = json!({
         "ok": true,
         "workspaceId": workspace_id,
         "profile": profile,
         "familiarize": familiarize,
-    }))
+    });
+    if let Some(creation) = managed_creation {
+        result["path"] = creation["path"].clone();
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +469,9 @@ pub async fn handle_delete(ctx: &ServerContext, params: Value) -> Result<Value, 
         .unwrap_or("prepare");
     let host = ctx.project_host.host();
 
+    if host.is_protected_global_bot(workspace_id) {
+        return Ok(ok_fail(peer_project_agent::BUILTIN_GLOBAL_BOT_PROTECTED));
+    }
     if phase == "finalize" {
         let folder_removed = params
             .get("folderRemoved")
@@ -400,6 +515,7 @@ pub async fn handle_delete(ctx: &ServerContext, params: Value) -> Result<Value, 
         let _ = host.release_lease(workspace_id);
     }
     if prep["archived"] == true || prep["ok"] == true {
+        ctx.project_host.revoke_group_member(workspace_id).await;
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
     }
     Ok(prep)
@@ -420,6 +536,9 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
     }
 
     let host = ctx.project_host.host();
+    if host.is_protected_global_bot(workspace_id) {
+        return Ok(ok_fail(peer_project_agent::BUILTIN_GLOBAL_BOT_PROTECTED));
+    }
     let Some(mut profile) = host.profiles().read(workspace_id) else {
         return Ok(ok_fail("NOT_FOUND"));
     };
@@ -439,6 +558,9 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
     }
     if norm.is_empty() {
         return Ok(ok_fail("INVALID_PATH"));
+    }
+    if let Err(error) = host.registry().check_project_path(Path::new(norm)) {
+        return Ok(ok_fail(error.code));
     }
     if !Path::new(norm).is_dir() {
         return Ok(ok_fail("FOLDER_NOT_FOUND"));
@@ -616,6 +738,79 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
         _ => return Ok(ok_fail("INVALID_INPUT")),
     };
+    if let Some(run) = params.get("runRef").filter(|run| !run.is_null()) {
+        let Some((id, session, epoch)) = matter_id
+            .zip(run["sessionId"].as_str())
+            .zip(run["followUpEpoch"].as_u64())
+            .map(|((id, session), epoch)| (id, session, epoch))
+            .filter(|(id, _, _)| run["matterId"] == *id)
+        else {
+            return Ok(ok_fail("INVALID_INPUT"));
+        };
+        if peer_project_agent::matter::MatterService::new(host.data_home())
+            .admits_run_context(workspace_id, id, session, epoch)
+            .is_err()
+        {
+            return Ok(ok_fail("MATTER_RUN_UNAVAILABLE"));
+        }
+        if host
+            .supervisor()
+            .find_plan_by_session(workspace_id, session)
+            .is_some_and(|plan| {
+                plan["delegationOrigin"]["followUpEpoch"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    == epoch
+            })
+            && !task_refs.iter().any(|reference| reference == session)
+        {
+            task_refs.insert(0, session.to_owned());
+            task_refs.truncate(5);
+        }
+    }
+    if params.get("browserSelection").is_some()
+        || input_id.starts_with(peer_protocol::browser::ATTACH_INPUT_PREFIX)
+    {
+        if !ctx.daemon_runtime() {
+            return Ok(ok_fail("DAEMON_NOT_EXECUTION_HOST"));
+        }
+        let Ok(binding) = serde_json::from_value::<peer_protocol::browser::BrowserTurnSelection>(
+            params["browserSelection"].clone(),
+        ) else {
+            return Ok(ok_fail("BROWSER_SELECTION_REQUIRED"));
+        };
+        let selection = binding.selection_id.as_str();
+        let conversation = binding.conversation_id.as_str();
+        if surface != "tui"
+            || matter_id.is_some()
+            || answer_to.is_some()
+            || input_id != peer_protocol::browser::attach_input_id(selection)
+            || !host
+                .profiles()
+                .read(workspace_id)
+                .is_some_and(|p| p.agent_conversation_id.as_deref() == Some(conversation))
+        {
+            return Ok(ok_fail("BROWSER_ATTACH_SCOPE_CHANGED"));
+        }
+        let owner = peer_browser::managed::Owner {
+            bot: workspace_id.into(),
+            conversation: conversation.into(),
+            target_key: "page".into(),
+        };
+        if !ctx.project_host.is_enabled() || !host.holds_lease(workspace_id) {
+            return Ok(ok_fail("DAEMON_NOT_EXECUTION_HOST"));
+        }
+        if peer_runtime::providers::browser::control::assign_input(
+            &ctx.config.data_home,
+            &owner,
+            selection,
+            binding.connection_generation,
+        )
+        .is_err()
+        {
+            return Ok(ok_fail("BROWSER_ATTACH_SELECTION_EXPIRED"));
+        }
+    }
     let input_request = SubmitInputRequest {
         workspace_id,
         input_id: &input_id,
@@ -1118,7 +1313,73 @@ pub async fn handle_request_claim_closure(
 // 11. project.bot.decideApproval
 // ---------------------------------------------------------------------------
 
-pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+tokio::task_local! {
+    // Stays in this authenticated request, outside the Vault intent/receipt payload.
+    static UPLOAD_SELECTION: Option<std::path::PathBuf>;
+}
+
+fn upload_approval(row: &Value) -> bool {
+    row["capabilityId"] == "local.browser.transfer"
+        && row["approvalScope"]["arguments"]["action"] == "upload"
+}
+
+pub async fn handle_decide_approval(
+    ctx: &ServerContext,
+    mut params: Value,
+) -> Result<Value, RpcError> {
+    let field = params
+        .as_object_mut()
+        .and_then(|p| p.remove("selectedUploadPath"));
+    let allow_once = params["decision"] == "allow_once"
+        || (params["decision"] == "approve"
+            && (params["duration"].is_null() || params["duration"] == "once"));
+    let approve = allow_once
+        || matches!(
+            params["decision"].as_str(),
+            Some("allow_always" | "approve")
+        );
+    let mut path = None;
+    if approve
+        && (field.is_some()
+            || params["decision"] == "allow_once"
+                && params["approvalId"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("approval-browser-v1-")))
+    {
+        let home = &ctx.config.data_home;
+        let row = params["workspaceId"]
+            .as_str()
+            .filter(|ws| is_valid_workspace_id(ws))
+            .zip(params["approvalId"].as_str())
+            .and_then(|(ws, id)| find_approval(home, ws, id));
+        if let Some(row) = row.as_ref().filter(|r| upload_approval(r)) {
+            let selected = field
+                .and_then(|v| {
+                    serde_json::from_value::<peer_protocol::vault::BrowserUploadApprovalSelection>(
+                        json!({"selectedUploadPath":v}),
+                    )
+                    .ok()
+                })
+                .and_then(|v| v.selected_upload_path);
+            if !allow_once
+                || !selected.as_ref().is_some_and(|p| {
+                    peer_runtime::providers::browser::upload::check_selection(home, row, p, false)
+                        .is_ok()
+                })
+            {
+                return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
+            }
+            path = selected;
+        } else if field.is_some() {
+            return Ok(ok_fail("INVALID_INPUT"));
+        }
+    }
+    UPLOAD_SELECTION
+        .scope(path, vault_approval::decide(ctx, params))
+        .await
+}
+
+async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -1151,7 +1412,21 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
         None => return Ok(ok_fail("NOT_FOUND")),
     };
 
+    if decision == "approved"
+        && upload_approval(&current)
+        && !UPLOAD_SELECTION.try_with(Option::is_some).unwrap_or(false)
+    {
+        return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
+    }
     let direct = ApprovalStore::is_project_turn(&current);
+    if direct
+        && current["capabilityId"] == "local.project.concierge.create"
+        && (params["decision"] == "reject"
+            || (decision == "approved" && params["duration"] != "once")
+            || (!params["duration"].is_null() && params["duration"] != "once"))
+    {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
     if direct && duration == "task" {
         return Ok(ok_fail("INVALID_INPUT"));
     }
@@ -1347,6 +1622,20 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
         }
     }
 
+    if decision == "approved"
+        && ApprovalStore::worker_review_required(&current)
+        && !ApprovalStore::worker_decision_allowed(
+            &current,
+            if duration == "task" {
+                "allow_task"
+            } else {
+                "allow_once"
+            },
+        )
+    {
+        return Ok(ok_fail("APPROVAL_REVIEW_REQUIRED"));
+    }
+
     let image_read = current["capabilityId"] == "local.image.read";
     if current["state"].as_str() == Some("open") {
         let image_conversation = if image_read
@@ -1371,6 +1660,22 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
         } else {
             None
         };
+        if decision == "approved" && upload_approval(&current) {
+            let selected = duration == "once"
+                && UPLOAD_SELECTION
+                    .try_with(|p| {
+                        p.as_deref().is_some_and(|path| {
+                            peer_runtime::providers::browser::upload::check_selection(
+                                data_home, &current, path, true,
+                            )
+                            .is_ok()
+                        })
+                    })
+                    .unwrap_or(false);
+            if !selected {
+                return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
+            }
+        }
         let perm_dec = match (decision, duration) {
             // The generic session cache cannot replace the exact image grant.
             ("approved", "task") if !image_read => LocalPermissionDecision::ApproveSession,
@@ -1378,7 +1683,13 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
             ("cancelled", _) => LocalPermissionDecision::Cancel,
             _ => LocalPermissionDecision::Deny,
         };
-        if let Some(mirrored) = ctx.project_host.settle_live_approval(approval_id, perm_dec) {
+        let settled = if decision == "approved" && ApprovalStore::worker_review_required(&current) {
+            ctx.project_host
+                .settle_reviewed_worker_approval(&current, perm_dec)
+        } else {
+            ctx.project_host.settle_live_approval(approval_id, perm_dec)
+        };
+        if settled.is_some() {
             // Wait briefly for the running engine or mirrored waiter to persist the decided row.
             let mut latest = None;
             for _ in 0..50 {
@@ -1390,7 +1701,6 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
                     break;
                 }
             }
-            let _ = mirrored;
             let final_row = latest
                 .or_else(|| find_approval(data_home, workspace_id, approval_id))
                 .unwrap_or_else(|| current.clone());
@@ -1410,19 +1720,21 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
             }
             return Ok(json!({ "ok": true, "approval": final_row }));
         }
-        // No live waiter: fail closed by marking expired (`permission_unavailable`).
-        let saved = store
-            .decide(
-                &current,
-                ApprovalState::Expired,
-                ApprovalDecision::Policy,
-                &now_iso(),
-                Some("permission_unavailable"),
-                None,
-            )
-            .unwrap_or(current);
-        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
-        return Ok(json!({ "ok": true, "approval": saved }));
+        if decision != "denied" || !ApprovalStore::worker_review_required(&current) {
+            // No live waiter can continue this call.
+            let saved = store
+                .decide(
+                    &current,
+                    ApprovalState::Expired,
+                    ApprovalDecision::Policy,
+                    &now_str,
+                    Some("permission_unavailable"),
+                    None,
+                )
+                .unwrap_or(current);
+            ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+            return Ok(json!({ "ok": true, "approval": saved }));
+        }
     }
 
     if direct {
@@ -1526,6 +1838,9 @@ pub fn handle_start_familiarize(ctx: &ServerContext, params: Value) -> Result<Va
             ctx.project_host
                 .emit_conversation_changed(workspace_id, None);
             Ok(match res.kind {
+                FamiliarizeKind::Skipped => {
+                    json!({ "ok": true, "kind": "skipped", "reused": true })
+                }
                 FamiliarizeKind::Blank => json!({
                     "ok": true,
                     "kind": "blank",

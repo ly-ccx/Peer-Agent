@@ -6,6 +6,7 @@
 //! `verification-completion.mjs`, `session-observation-revision.mjs`,
 //! `verification-detail.mjs`, and `supervision-recovery.mjs`.
 
+use crate::supervisor::SessionDependencies;
 use crate::{
     acceptance::{HostAuthorityFacts, compute_verification_verdict, verdict_ref_for},
     parse_iso_ms, sha256_json,
@@ -877,7 +878,7 @@ pub fn build_session_report(
     out.insert("summary".into(), json!(summary));
     out.insert(
         "taskBrief".into(),
-        json!(plan["goal"].as_str().map(str::trim).unwrap_or("")),
+        json!(crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or("")).trim()),
     );
     out.insert("keyFindings".into(), json!(findings));
     out.insert("changedFiles".into(), json!(changed_files));
@@ -1780,7 +1781,7 @@ fn project_session_value(
     plan: &Value,
     summary: &WorkSessionSummary,
     buckets: Option<&HashMap<String, HashMap<String, Value>>>,
-    all_summaries: &[WorkSessionSummary],
+    dependencies: &SessionDependencies<'_>,
     material: SessionMaterialization<'_>,
     parent_anchors: &mut HashMap<String, HashMap<String, String>>,
 ) -> Value {
@@ -1830,6 +1831,11 @@ fn project_session_value(
         .unwrap_or("");
 
     let mut session = Map::new();
+    if let Some(owner) = supervisor.project_matter_owner(summary, Some(plan))
+        && let Value::Object(owner) = json!(owner)
+    {
+        session.extend(owner);
+    }
     session.insert("sessionId".into(), json!(session_id));
     session.insert("workspaceId".into(), json!(workspace_id));
     session.insert("title".into(), json!(summary.title));
@@ -1883,7 +1889,18 @@ fn project_session_value(
     if !summary.conversation_id.is_empty() {
         session.insert("conversationId".into(), json!(summary.conversation_id));
     }
-    session.insert("origin".into(), origin.clone());
+    let mut public_origin = origin.clone();
+    if let Some(fields) = public_origin.as_object_mut() {
+        fields.remove("directHandoff");
+        fields.remove("followUpDirectHandoff");
+        if let Some(prompt) = fields.get_mut("followUpPrompt")
+            && let Some(text) = prompt.as_str()
+            && let Some((brief, _)) = peer_store::delegation_handoff::split_legacy_handoff(text)
+        {
+            *prompt = json!(brief);
+        }
+    }
+    session.insert("origin".into(), public_origin);
     if let Some(binding) = session_delivery_binding(plan) {
         session.insert("deliveryBinding".into(), binding);
     }
@@ -1922,8 +1939,7 @@ fn project_session_value(
         session.insert("phase".into(), json!("paused"));
     }
     if origin["phase"].as_str() == Some("queued")
-        && let Some(reason) =
-            SessionSupervisor::dependency_queue_reason(plan, workspace_id, all_summaries)
+        && let Some(reason) = dependencies.queue_reason(plan, workspace_id)
     {
         session.insert("queueReason".into(), json!(reason));
     }
@@ -2074,6 +2090,7 @@ pub(crate) fn project_card_sessions(
     plans: &[(WorkSessionSummary, std::sync::Arc<Value>)],
     buckets: Option<&crate::obligation::CoordinationBuckets>,
 ) -> Vec<Value> {
+    let dependencies = SessionDependencies::new(all);
     let mut anchors = HashMap::new();
     plans
         .iter()
@@ -2087,9 +2104,7 @@ pub(crate) fn project_card_sessions(
                 &mut anchors,
             );
             let queue = (plan["delegationOrigin"]["phase"] == "queued")
-                .then(|| {
-                    SessionSupervisor::dependency_queue_reason(plan, &summary.workspace_id, all)
-                })
+                .then(|| dependencies.queue_reason(plan, &summary.workspace_id))
                 .flatten();
             json!({
                 "sessionId": summary.session_id, "title": summary.title,
@@ -2103,6 +2118,14 @@ pub(crate) fn project_card_sessions(
 
 /// Project delegated sessions with optional ADR 134 scope/category/search/cursor pagination.
 pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> PagedSessions {
+    list_sessions_with_matter_owners(data_home, query, false)
+}
+
+pub fn list_sessions_with_matter_owners(
+    data_home: &Path,
+    query: &ListSessionsQuery<'_>,
+    fold: bool,
+) -> PagedSessions {
     let max_cap = if query.scope.is_some() || query.cursor.is_some() {
         100
     } else {
@@ -2114,6 +2137,7 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
         .map_or(50, |n| n.min(max_cap));
     let supervisor = SessionSupervisor::new(data_home, None);
     let all_summaries = supervisor.projected_delegated_summaries();
+    let dependencies = SessionDependencies::new(&all_summaries);
     let pairs = supervisor.list_delegated_plans(&all_summaries, query.workspace_id);
     let index = supervisor.conversation_index();
     let mut coord_cache: HashMap<String, Option<crate::obligation::CoordinationBuckets>> =
@@ -2197,6 +2221,15 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
         matched.push((summary, plan));
     }
 
+    if fold && query.session_ids.is_none() && query.work_id.is_none() {
+        let mut owners = HashSet::new();
+        matched.retain(|(summary, plan)| {
+            let owner = supervisor
+                .project_matter_owner(summary, Some(plan))
+                .map(|owner| owner.matter_id);
+            owner.is_none_or(|id| owners.insert((summary.workspace_id.clone(), id)))
+        });
+    }
     let total_count = matched.len();
     let start_idx = match cursor {
         Some(c) => matched
@@ -2223,7 +2256,7 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
                 plan,
                 summary,
                 buckets,
-                &all_summaries,
+                &dependencies,
                 SessionMaterialization {
                     messages: &child,
                     index: index.as_deref(),
@@ -2295,6 +2328,15 @@ pub fn get_session_projected(
     }
     let generation = supervisor.coordination_trace_generation(&summary.workspace_id);
     let plan = supervisor.read_plan(&summary.plan_id).ok()?;
+    if let Some(owner) = supervisor.project_matter_owner(summary, Some(&plan))
+        && !owner.run_available
+    {
+        let mut restricted = json!(owner);
+        restricted["workspaceId"] = json!(summary.workspace_id);
+        restricted["sessionId"] = json!(summary.session_id);
+        restricted["code"] = json!("MATTER_RUN_UNAVAILABLE");
+        return Some(restricted);
+    }
 
     let bucket_list: &[&str] = if detail == Some("report") {
         &REPORT_EXTRA_BUCKETS
@@ -2309,7 +2351,7 @@ pub fn get_session_projected(
         &plan,
         summary,
         buckets.as_ref(),
-        &all_summaries,
+        &SessionDependencies::new(&all_summaries),
         SessionMaterialization {
             messages: &child_msgs,
             index: supervisor.conversation_index().as_deref(),

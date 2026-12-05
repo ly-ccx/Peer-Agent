@@ -20,7 +20,10 @@ use crate::{
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
     input_queue::ConsumeOutcome,
     is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
-    runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnAdmission, TurnEndKind},
+    runner::{
+        FailureHoldSignal, IsolatedBotContext, ProjectAgentRunner, RunTurnOptions, TurnAdmission,
+        TurnEndKind,
+    },
     task_result_references,
 };
 use peer_protocol::interactive_result::{
@@ -32,8 +35,9 @@ use peer_runtime::{
     session_host::{EpisodeOutcome, PermissionInput},
 };
 use peer_store::{
-    AcquireLease, ApprovalStore, ConversationStore, HostIdentity, HostLeaseRecord, HostLeaseStore,
-    HostSurface, NewProjectConversation, PolicyStore, StoreError, read_interactive_result,
+    AcquireLease, ApprovalStore, ContextBoundaryCommit, ConversationStore, DirectoryLock,
+    HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface, NewProjectConversation,
+    PolicyStore, StoreError, read_interactive_result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +49,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
@@ -56,8 +61,18 @@ pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
 ];
 pub const RESPONSIBILITY_QUESTION: &str = "这个机器人主要负责什么";
 
+pub struct IsolatedBotTurn<'a> {
+    pub workspace_id: &'a str,
+    pub conversation_id: &'a str,
+    pub input_id: &'a str,
+    pub text: &'a str,
+    pub attachments: Vec<Value>,
+    pub context: IsolatedBotContext,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamiliarizeKind {
+    Skipped,
     Blank,
     Research { session_id: Option<String> },
 }
@@ -149,10 +164,12 @@ struct WakeAdmission<'a> {
 struct ConversationAdmission<'a> {
     active: &'a Mutex<HashMap<String, String>>,
     conversation: &'a str,
+    process_lock: Option<DirectoryLock>,
 }
 
 impl Drop for ConversationAdmission<'_> {
     fn drop(&mut self) {
+        drop(self.process_lock.take());
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -236,6 +253,99 @@ pub struct NativeProjectHost {
 }
 
 impl NativeProjectHost {
+    pub async fn run_isolated_bot_turn(
+        &self,
+        turn: IsolatedBotTurn<'_>,
+        model: &NativeModel,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let workspace = turn.workspace_id;
+        let conversation = turn.conversation_id;
+        let profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        if profile.is_global() && !crate::global_bot_preferences(&self.data_home)?.visible {
+            return Err(ProjectError::code("BOT_NOT_BOUND"));
+        }
+        if self.workspace_busy(workspace) || self.inputs.has_pending(workspace) {
+            return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
+        }
+        if matches!(self.ensure_lease(workspace)?, LeaseStatus::HeldByOther(_)) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        if !self
+            .recovery
+            .is_ready(workspace, self.holds_lease(workspace))
+        {
+            Box::pin(self.recover_workspace_barrier(workspace, cancel)).await?;
+        }
+        let _admitted = self
+            .admit_conversation(workspace, conversation, profile.is_global())?
+            .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
+        let registered = self
+            .registry
+            .get(workspace)?
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let at = now_iso();
+        use peer_protocol::memory::MemorySourceOrigin;
+        let (role, origin) = if turn.context.background {
+            ("routine_run", MemorySourceOrigin::DaemonRoutine)
+        } else {
+            ("group_speaker", MemorySourceOrigin::GroupChat)
+        };
+        self.conversations.create_project_conversation(
+            &NewProjectConversation {
+                id: Some(conversation),
+                title: &profile.display_name,
+                workspace_id: workspace,
+                workspace_path: Some(&registered.path),
+                role,
+                parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                mode: "project_agent",
+                created_at: &at,
+            },
+            None,
+            None,
+        )?;
+        let input: ProjectInput = serde_json::from_value(json!({
+            "inputId":turn.input_id,"workspaceId":workspace,"surface":role, "memorySourceOrigin":origin,
+            "text":turn.text,"createdAt":at,"attachments":turn.attachments,
+        }))
+        .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
+        self.conversations.append_message_idempotent(
+            conversation,
+            &json!({
+                "id": crate::input_message_id(turn.input_id)?, "role":"user","kind":"user_input",
+                "content":turn.text,"memorySourceOrigin":origin,"createdAt":at,"attachments":input.attachments,
+            }),
+            &at,
+            None,
+        )?;
+        let path = Path::new(&registered.path);
+        Box::pin(self.runner.run_turn_with_verifier(
+            &RunTurnOptions {
+                workspace_id: workspace,
+                workspace_path: path,
+                conversation_id: conversation,
+                kind: "user",
+                user_inputs: std::slice::from_ref(&input),
+                wake_events: &[],
+                worker_model_selection: Value::Null,
+                holds_lease: true,
+                manual_trial: !turn.context.background,
+            },
+            model,
+            None,
+            TurnAdmission {
+                isolated: Some(&turn.context),
+                ..Default::default()
+            },
+            cancel,
+        ))
+        .await
+    }
     pub fn new(
         data_home: impl AsRef<Path>,
         app_version: &str,
@@ -462,10 +572,13 @@ impl NativeProjectHost {
         let path_str = workspace_path
             .to_str()
             .ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
-        let entry = self.registry.register(path_str, None)?;
-        if let Some(existing) = self.profiles.read(&entry.workspace_id)
-            && existing.is_active()
-        {
+        self.registry.check_project_path(workspace_path)?;
+        let lock = self.registry.lock()?;
+        let entry = self.registry.register_locked(&lock, path_str, None, None)?;
+        if let Some(existing) = self.profiles.read_strict(&entry.workspace_id)? {
+            if !existing.is_active() {
+                return Err(ProjectError::code("ARCHIVED"));
+            }
             return Ok((entry, existing));
         }
         let default_name = workspace_path
@@ -505,6 +618,14 @@ impl NativeProjectHost {
 
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).
     pub fn ensure_lease(&self, workspace_id: &str) -> Result<LeaseStatus, ProjectError> {
+        let archived = || {
+            self.profiles
+                .read(workspace_id)
+                .is_some_and(|profile| !profile.is_active())
+        };
+        if archived() {
+            return Err(ProjectError::code("ARCHIVED"));
+        }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if self.coordination.heartbeat(workspace_id, now_ms)? {
             return Ok(LeaseStatus::Acquired { took_over: false });
@@ -519,6 +640,10 @@ impl NativeProjectHost {
                 // Reconstruct the on-disk generation before admitting work under this lease.
                 self.memory_policy(workspace_id);
                 self.coordination.insert_lease(workspace_id, token);
+                if archived() {
+                    self.release_lease(workspace_id)?;
+                    return Err(ProjectError::code("ARCHIVED"));
+                }
                 Ok(LeaseStatus::Acquired { took_over })
             }
             AcquireLease::Held(record) => Ok(LeaseStatus::HeldByOther(record)),
@@ -552,7 +677,8 @@ impl NativeProjectHost {
         &'a self,
         workspace: &str,
         conversation: &'a str,
-    ) -> Option<ConversationAdmission<'a>> {
+        global_main: bool,
+    ) -> Result<Option<ConversationAdmission<'a>>, ProjectError> {
         let mut active = self
             .active_conversations
             .lock()
@@ -560,12 +686,74 @@ impl NativeProjectHost {
         let std::collections::hash_map::Entry::Vacant(entry) =
             active.entry(conversation.to_owned())
         else {
-            return None;
+            return Ok(None);
+        };
+        // Desktop Core and Native TUI have separate in-memory admission
+        // maps. Global main-chat turns and context boundaries share this
+        // recoverable lock even when the other process owns the host lease.
+        let process_lock = if global_main {
+            if !crate::is_uuid_v4(workspace) {
+                return Err(ProjectError::code("INVALID_WORKSPACE"));
+            }
+            let path = self
+                .data_home
+                .join("conversations")
+                .join(format!("{workspace}.bot-turn"));
+            match DirectoryLock::acquire_recoverable(&path, Duration::ZERO, None) {
+                Ok(lock) => Some(lock),
+                Err(StoreError::LockBusy) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
         };
         entry.insert(workspace.to_owned());
-        Some(ConversationAdmission {
+        Ok(Some(ConversationAdmission {
             active: &self.active_conversations,
             conversation,
+            process_lock,
+        }))
+    }
+
+    pub fn new_conversation(&self, workspace: &str) -> Result<ContextBoundaryCommit, ProjectError> {
+        let profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        if !profile.is_global() {
+            return Err(ProjectError::code("GLOBAL_BOT_REQUIRED"));
+        }
+        let conversation = profile
+            .agent_conversation_id
+            .as_deref()
+            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let admission = self
+            .admit_conversation(workspace, conversation, true)?
+            .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
+        self.inputs.with_idle_main(workspace, || {
+            if self
+                .approvals
+                .list(Some(workspace), None)?
+                .iter()
+                .any(|approval| {
+                    approval["conversationId"] == conversation
+                        && approval["state"] == "open"
+                        && ApprovalStore::is_project_turn(approval)
+                })
+                || self
+                    .conversations
+                    .read_conversation_execution(conversation)?
+                    .is_some_and(|run| !run.permits_new_run())
+            {
+                return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
+            }
+            if let Some(lock) = &admission.process_lock {
+                lock.check_owned()?;
+            }
+            self.conversations
+                .append_context_boundary(conversation, &now_iso(), crate::is_visible_bot_message)
+                .map_err(ProjectError::from)
         })
     }
 
@@ -894,7 +1082,11 @@ impl NativeProjectHost {
             if !self.holds_lease_generation(workspace_id, &epoch) {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
             }
-            let Some(_conversation) = self.admit_conversation(workspace_id, input_conversation)
+            let Some(_conversation) = self.admit_conversation(
+                workspace_id,
+                input_conversation,
+                profile.is_global() && input_conversation == conv_id,
+            )?
             else {
                 continue;
             };
@@ -1518,7 +1710,13 @@ impl NativeProjectHost {
             self.ensure_matter_thread(workspace_id, &target)?;
         }
         let conv_id = target.as_str();
-        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id) else {
+        let global_main = !matter_thread
+            && self
+                .profiles
+                .read(workspace_id)
+                .is_some_and(|p| p.is_global());
+        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id, global_main)?
+        else {
             return Ok(None);
         };
         let mut coordination_events: Vec<_> = pending
@@ -1797,7 +1995,7 @@ impl NativeProjectHost {
         )?;
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
-            if observed {
+            if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
                 matter_service
                     .settle_wakes(workspace_id, &rendered)
                     .map_err(|error| error.project_error())?;
@@ -2181,6 +2379,13 @@ impl NativeProjectHost {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
 
+        if profile.is_global() {
+            return Ok(StartFamiliarizeResult {
+                kind: FamiliarizeKind::Skipped,
+                reused: true,
+            });
+        }
+
         if let Some(existing) = profile.familiarize.as_ref()
             && existing["plan"].is_object()
             && (existing["kind"] == "blank" || existing["dispatched"] == true)
@@ -2463,7 +2668,13 @@ impl NativeProjectHost {
             independent_verifier,
             true,
         )?;
-        if decision.accepted_by.is_some() && profile.auto_handoff_on_policy_accept {
+        if decision.accepted_by.is_some()
+            && profile.auto_handoff_on_policy_accept
+            && self
+                .supervisor
+                .find_plan_by_session(workspace_id, session_id)
+                .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_null())
+        {
             let _ = self
                 .supervisor
                 .handoff_worktree(workspace_id, session_id, true);
@@ -2750,6 +2961,15 @@ impl NativeProjectHost {
             {
                 continue;
             }
+            let global_main = conversation == parent
+                && self
+                    .profiles
+                    .read(workspace)
+                    .is_some_and(|profile| profile.is_global());
+            let Some(_admission) = self.admit_conversation(workspace, conversation, global_main)?
+            else {
+                continue;
+            };
             // A still-live owner or unresolved effect fences its original thread;
             // other threads can use the workspace lease without replaying it.
             match runtime.recover(conversation, cancel).await {
@@ -3022,12 +3242,36 @@ impl NativeProjectHost {
         // 3. Deterministic memory maintenance
         if let Ok((_gate, policy)) =
             crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
-            && policy.allows_curation()
         {
-            let maint =
-                self.memory_maintenance
-                    .run_due(workspace_id, &ws_path, at_iso, digest_time)?;
-            report.memory_maintained_ids = maint.changed_ids;
+            crate::memory::purge::resume(&self.data_home, &ws_path, &policy)?;
+            if policy.allows_curation() {
+                if !self.workspace_busy(workspace_id)
+                    && !self.inputs.has_pending(workspace_id)
+                    && !plans.iter().any(|p| {
+                        matches!(
+                            p["delegationOrigin"]["phase"].as_str(),
+                            Some("running" | "starting" | "verifying")
+                        )
+                    })
+                {
+                    crate::memory::consolidate::run(
+                        &self.data_home,
+                        &ws_path,
+                        &policy,
+                        parse_iso_ms(at_iso).ok_or_else(|| ProjectError::code("invalid_time"))?,
+                        false,
+                    )?;
+                }
+                if policy.allows_legacy_read() {
+                    let maint = self.memory_maintenance.run_due(
+                        workspace_id,
+                        &ws_path,
+                        at_iso,
+                        digest_time,
+                    )?;
+                    report.memory_maintained_ids = maint.changed_ids;
+                }
+            }
         }
 
         // 4. Optional model-backed episodic memory curation
@@ -3244,10 +3488,22 @@ impl NativeProjectHost {
         managed: bool,
         display_name: Option<&str>,
     ) -> Result<(BotProfile, bool), ProjectError> {
+        let _lock = self.registry.lock()?;
         let entry = self
             .registry
             .get(workspace_id)?
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.registry.check_project_path(Path::new(&entry.path))?;
+        self.ensure_registered_bot(&entry, managed, display_name)
+    }
+
+    pub(crate) fn ensure_registered_bot(
+        &self,
+        entry: &ProjectRegistryEntry,
+        managed: bool,
+        display_name: Option<&str>,
+    ) -> Result<(BotProfile, bool), ProjectError> {
+        let workspace_id = &entry.workspace_id;
         if let Some(existing) = self.profiles.read(workspace_id) {
             if !existing.is_active() {
                 return Err(ProjectError::code("ARCHIVED"));
@@ -3302,6 +3558,9 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        if profile.is_global() {
+            return Ok(json!({ "ok": false, "code": "OFFER_MISSING" }));
+        }
         let Some(offer) = profile.readme_offer.as_ref() else {
             return Ok(json!({ "ok": false, "code": "OFFER_MISSING" }));
         };
@@ -3421,6 +3680,11 @@ impl NativeProjectHost {
         let Some(mut profile) = self.profiles.read(workspace_id) else {
             return Ok(json!({ "ok": false, "code": "NOT_FOUND" }));
         };
+        if profile.is_global()
+            || crate::global_bot::bootstrap_incomplete(&self.data_home, workspace_id)
+        {
+            return Ok(json!({ "ok": false, "code": crate::BUILTIN_GLOBAL_BOT_PROTECTED }));
+        }
         if profile.status == "archived" && profile.deletion_cleanup.is_none() {
             return Ok(json!({ "ok": true, "profile": profile, "reused": true }));
         }
@@ -3478,6 +3742,11 @@ impl NativeProjectHost {
         let Some(mut profile) = self.profiles.read(workspace_id) else {
             return Ok(json!({ "ok": false, "code": "NOT_FOUND" }));
         };
+        if profile.is_global()
+            || crate::global_bot::bootstrap_incomplete(&self.data_home, workspace_id)
+        {
+            return Ok(json!({ "ok": false, "code": crate::BUILTIN_GLOBAL_BOT_PROTECTED }));
+        }
         let folder = profile
             .deletion_cleanup
             .as_ref()
@@ -3548,6 +3817,9 @@ impl NativeProjectHost {
         {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
+        MatterService::new(&self.data_home)
+            .accepts_thread_input(req.workspace_id, matter_id)
+            .map_err(|error| error.project_error())?;
         self.ensure_matter_thread(req.workspace_id, matter_id)?;
         self.inputs
             .submit_input_target(req, ConversationThreadTarget::Matter(matter_id.to_owned()))
@@ -4366,7 +4638,7 @@ mod tests {
         assert!(!first.reused);
         let session_id = match first.kind {
             FamiliarizeKind::Research { session_id } => session_id.expect("session_id"),
-            FamiliarizeKind::Blank => panic!("expected research plan for non-empty repo"),
+            _ => panic!("expected research plan for non-empty repo"),
         };
 
         let sessions = host.supervisor().list_sessions(&entry.workspace_id);

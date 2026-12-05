@@ -1,0 +1,27 @@
+import type { I18nRuntime } from '@peer-agent/i18n';
+import { CraftedObjectIcon, PeerIcon, resolveCraftedObjectKind, type CraftedObjectKind } from '../../ui/icons';
+import { evidenceLabel, evidenceTime } from '../drawer/EvidenceView';
+import { useEvidenceSources } from '../conversation/useEvidenceSources';
+
+export function MatterObjectCard({ kind, title, meta, onOpen }: {
+  kind: CraftedObjectKind; title: string; meta: string; onOpen?: () => void;
+}) {
+  const body = <><CraftedObjectIcon kind={kind} /><span className="matter-object-copy">
+    <strong>{title}</strong><small>{meta}</small></span>{onOpen && <PeerIcon name="arrowUpRight" size={14} />}</>;
+  return onOpen ? <button type="button" className="matter-evidence" title={title} onClick={onOpen}>{body}</button>
+    : <span className="matter-evidence" title={title}>{body}</span>;
+}
+
+export function MatterEvidence({ refs, onOpen, owner, i18n }: {
+  i18n: I18nRuntime; owner: string; refs: readonly string[]; onOpen?: (reference: string) => void;
+}) {
+  const sources = useEvidenceSources(refs);
+  const byRef = new Map((sources.value ?? []).map(source => [source.evidenceRef, source]));
+  return refs.length ? <div className="matter-object-grid">{refs.map(ref => {
+    const source = byRef.get(ref);
+    const filename = ref.includes('/') || ref.includes('\\') ? ref.split(/[\\/]/).filter(Boolean).at(-1) : undefined;
+    const title = filename || evidenceLabel(source, i18n);
+    return <MatterObjectCard key={ref} kind={resolveCraftedObjectKind(title, source?.toolName)} title={title}
+      meta={[owner, evidenceTime(source?.createdAt, i18n)].filter(Boolean).join(' · ')} onOpen={onOpen && (() => onOpen(ref))} />;
+  })}</div> : null;
+}

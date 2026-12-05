@@ -12,11 +12,11 @@ runInNewContext(ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText, { exports, require: createRequire(import.meta.url) });
 
-test('centered ring uses a transparent 28px SVG and hides the zero-percent cap', () => {
+test('centered ring uses a transparent 24px SVG and hides the zero-percent cap', () => {
   const markup = renderToStaticMarkup(exports.UpdateProgressRing({ size: 'md', percent: 0 }));
-  assert.match(markup, /viewBox="0 0 28 28" fill="none"/);
-  assert.match(markup, /r="11.5" stroke-width="2.75" stroke-linecap="round"/);
-  assert.match(markup, /transform="rotate\(-90 14 14\)"/);
+  assert.match(markup, /viewBox="0 0 24 24" fill="none"/);
+  assert.match(markup, /r="10" stroke-width="2.5" stroke-linecap="round"/);
+  assert.match(markup, /transform="rotate\(-90 12 12\)"/);
   assert.match(markup, /opacity="0"/);
   assert.match(markup, /data-digits="1">0<\/span>/);
 });
@@ -24,7 +24,7 @@ test('centered ring uses a transparent 28px SVG and hides the zero-percent cap',
 test('38% displays the matching dash and 100% verification closes the arc', () => {
   const markup = renderToStaticMarkup(exports.UpdateProgressRing({ size: 'md', percent: 38 }));
   const offset = Number(markup.match(/stroke-dashoffset="([^"]+)"/)?.[1]);
-  assert.ok(Math.abs(offset - 2 * Math.PI * 11.5 * 0.62) < 0.00001);
+  assert.ok(Math.abs(offset - 2 * Math.PI * 10 * 0.62) < 0.00001);
   assert.match(markup, /data-digits="2">38<\/span>/);
   const verifying = renderToStaticMarkup(exports.UpdateProgressRing({ size: 'md', percent: 99, stage: 'verifying' }));
   assert.match(verifying, /motion-pulse-soft/);

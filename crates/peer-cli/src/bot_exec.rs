@@ -1,6 +1,6 @@
 //! Native `peer exec --bot` execution path (ADR 80, ADR 85, ADR 88, ADR 129–131).
 //!
-//! Mirrors `apps/tui/src/cli-exec-bot.ts`: submits durable input to the bound
+//! Submits durable input to the bound
 //! workspace Bot's `InputQueue`, drives native `NativeProjectHost::tick` when
 //! this host acquires the lease (or waits cleanly as a client when another host
 //! holds the lease), enforces owner-change checks, reads any cited fixed

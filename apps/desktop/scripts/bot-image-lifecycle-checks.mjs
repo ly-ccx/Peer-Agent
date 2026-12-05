@@ -39,12 +39,12 @@ export async function checkBotImageLifecycle({ page, until, report, captureDirec
     if (scenario === 'ALLOW' || scenario === 'TASK') {
       await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `image-live-wait-${scenario === 'TASK' ? '760-light' : '1280-dark'}.png`) });
       if (scenario === 'ALLOW') {
-        await page.locator('.bot-need-filter').click();
+        await page.locator('.bot-sidebar-attention').click();
         const attention = page.getByRole('dialog', { name: '需要你处理', exact: true }); await attention.waitFor();
         const permission = attention.locator(`[data-attention-id="card:approval:${approvalId}"]`);
         await permission.waitFor();
         await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'attention-image-permission-dark.png') });
-        await permission.getByRole('button', { name: '仅这一次', exact: true }).focus(); await page.keyboard.press('Enter');
+        await permission.getByRole('button', { name: '仅允许这一次', exact: true }).focus(); await page.keyboard.press('Enter');
         await until(async () => (await page.evaluate(workspaceId => window.peerAgent.projectAgentListAttention({ workspaceId }), workspaceId)).items.some(item => item.id === `card:approval:${approvalId}`), exists => !exists);
         await page.keyboard.press('Escape'); await attention.waitFor({ state: 'detached' });
       } else {

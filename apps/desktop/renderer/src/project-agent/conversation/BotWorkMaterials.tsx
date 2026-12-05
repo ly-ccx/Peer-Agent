@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Overlay } from '../../app/components/Overlay';
-import { PeerIcon } from '../../ui/icons';
+import { CraftedObjectIcon, resolveCraftedObjectKind, PeerIcon } from '../../ui/icons';
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import { DiffViewer } from '../../workbench/file-preview/DiffViewer';
 import type { BotDocumentReference } from '@peer-agent/protocol';
@@ -30,7 +30,7 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
         data-document-preview-open={material.preview ? undefined : material.reference?.path}
         onClick={event => open(material, event.currentTarget)}>
         {material.preview?.kind === 'image' ? <img className="bot-work-panel-thumbnail" src={material.preview.dataUrl} alt="" loading="lazy" />
-          : <span className="bot-work-panel-material-icon"><PeerIcon name={material.kind === 'image' ? 'image' : material.kind === 'code' ? 'terminal' : 'fileText'} size={18} /></span>}
+          : <CraftedObjectIcon kind={resolveCraftedObjectKind(material.reference?.path ?? material.label, material.kind)} size={32} />}
         <span className="bot-work-panel-material-copy"><strong>{material.label}</strong>
           <span>{i18n.t(`projectAgent.workPanel.${material.kind}`)} · {i18n.t(`projectAgent.workPanel.${material.source}`)}</span>
           {material.sourceLabel ? <span>{material.sourceLabel}</span> : null}
@@ -39,7 +39,7 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
     </ul>
     {preview ? <Overlay ariaLabel={preview.label} panelClassName={`bot-work-material-preview${preview.preview?.kind === 'code' ? ' is-code' : ''}`} restoreFocusRef={trigger} onClose={() => setPreview(null)}>
       {({ requestClose }) => <>
-        <header><h2>{preview.label}</h2><button type="button" className="ui-button is-icon" aria-label={i18n.t('resources.close')} onClick={requestClose}><PeerIcon name="close" size={16} /></button></header>
+        <header><h2>{preview.label}</h2><button type="button" className="pa-overlay-close" aria-label={i18n.t('resources.close')} onClick={requestClose}><PeerIcon name="close" size={16} /></button></header>
         {preview.preview?.kind === 'code' ? <p>{i18n.t('projectAgent.workPanel.savedCodeChanges')}</p> : null}
         {preview.sourceLabel ? <p>{i18n.t('projectAgent.workPanel.source', { name: preview.sourceLabel })}</p> : null}
         {preview.preview?.kind === 'image' ? <img src={preview.preview.dataUrl} alt={preview.label} />

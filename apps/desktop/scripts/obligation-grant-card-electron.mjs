@@ -1,3 +1,4 @@
+import { setupElectronFixtureWindows } from '../electron/main/electron-test-window.cjs';
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { readPersistedObligationGrants } from '../../../packages/runtime-node/sr
 
 const home = process.env.PEER_AGENT_HOME;
 if (!home) throw new Error('Isolated test home required');
+const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
 app.setPath('userData', home);
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -144,19 +146,19 @@ app.whenReady().then(async () => {
     define: { 'process.env.NODE_ENV': '"production"' },
     loader: { '.css': 'empty', '.png': 'dataurl', '.jpg': 'dataurl', '.svg': 'dataurl', '.gif': 'dataurl', '.webp': 'dataurl' },
     plugins: [{ name: 'stub-assets', setup(builder) {
-      builder.onResolve({ filter: /\/ui\/icons$/ }, () => ({ path: 'icons', namespace: 'stub' }));
       builder.onResolve({ filter: /\?raw$/ }, () => ({ path: 'raw', namespace: 'stub' }));
-      builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export function PeerIcon(){return null} export default ""', loader: 'js' }));
+      builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default ""', loader: 'js' }));
     } }],
   });
-  const win = new BrowserWindow({ width: 1280, height: 900, show: true, webPreferences: {
+  const win = createWindow({ width: 1280, height: 900, show: true, webPreferences: {
     preload: path.join(desktop, 'electron/preload/preload.cjs'), contextIsolation: true, nodeIntegration: false,
   } });
   windows = [win];
   const tokens = readFileSync(path.join(desktop, 'renderer/src/styles/tokens.css'), 'utf8');
   const forms = readFileSync(path.join(desktop, 'renderer/src/ui/forms/forms.css'), 'utf8');
+  const approvalCss = readFileSync(path.join(desktop, 'renderer/src/project-agent/styles/approval-card.css'), 'utf8');
   const cardCss = readFileSync(path.join(desktop, 'renderer/src/project-agent/styles/obligation-grant-card.css'), 'utf8');
-  const html = `<html data-theme="light"><meta charset="utf-8"><style>${tokens}${forms}${cardCss} body{margin:0;background:var(--paper-base);color:var(--graphite-base);font-family:sans-serif} .bot-convo{--bot-column-width:min(50rem,calc(100% - 3rem));--bot-column-gutter:1.5rem;display:flex;flex-direction:column;min-height:100vh}</style><body><div id="root"></div><script>${result.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`;
+  const html = `<html data-theme="light"><meta charset="utf-8"><style>${tokens}${forms}${approvalCss}${cardCss} body{margin:0;background:var(--paper-base);color:var(--graphite-base);font-family:sans-serif} .bot-convo{--bot-column-width:min(50rem,calc(100% - 3rem));--bot-column-gutter:1.5rem;display:flex;flex-direction:column;min-height:100vh}</style><body><div id="root"></div><script>${result.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`;
   const pageFile = path.join(home, 'obligation-card.html');
   writeFileSync(pageFile, html);
   await win.loadFile(pageFile);

@@ -7,7 +7,7 @@ import {scrollToBotMessage} from './bot-reply-details-checks.mjs';
 export async function checkBotAgentActivity({page, until, report, captureDirectory, commandFile}) {
   const initial = JSON.parse(readFileSync(commandFile, 'utf8'));
   const command = {...initial, seq: initial.seq + 1, sessions: [
-    {...initial.sessions[0], sessionId: 'rc-work-1', title: '实现检查', status: 'waiting_agent', statusLabel: '由主 Bot 跟进'},
+    {...initial.sessions[0], sessionId: 'rc-work-1', title: '实现检查', status: 'waiting_agent', statusLabel: '由主机器人跟进'},
     {...initial.sessions[0], sessionId: 'rc-work-2', title: '独立核验', status: 'verifying', statusLabel: '正在核对结果', verificationProgress: { continuationId: 'rc-review', startedAt: '2026-10-21T00:00:00Z', lastProgressAt: '2026-10-21T00:01:00Z', observationCount: 7, phase: 'ready' }},
   ]};
   writeFileSync(commandFile + '.next', JSON.stringify(command)); renameSync(commandFile + '.next', commandFile);
@@ -19,7 +19,7 @@ export async function checkBotAgentActivity({page, until, report, captureDirecto
     const row = page.locator('.bot-agent-activity[data-source-message="rc-message-9980"]');
     await scrollToBotMessage(page, row);
     assert.equal(await row.getAttribute('data-agent-session'), 'rc-work-1');
-    assert.match(await row.innerText(), /实现检查.*由主 Bot 跟进/s);
+    assert.match(await row.innerText(), /实现检查.*由主机器人跟进/s);
     assert.equal(await page.locator('.bot-agent-activity[data-agent-session="rc-work-1"]').count(),1,'one current state row per Agent');
     assert.equal(await row.locator('svg').count(), 2);
     const identity = target => target.locator('.bot-agent-marker').evaluate(node => ({
@@ -45,12 +45,12 @@ export async function checkBotAgentActivity({page, until, report, captureDirecto
     await row.focus(); await page.keyboard.press('Enter');
     await header.getByRole('heading', { name: '实现检查', exact: true }).waitFor();
     const status = workspace.locator('.bot-tb-status-text');
-    await until(() => status.textContent(), text => text === '由主 Bot 跟进');
+    await until(() => status.textContent(), text => text === '由主机器人跟进');
     assert.doesNotMatch(await workspace.innerText(), /需要你的选择/);
     await parent.click();
     await workspace.waitFor({ state: 'hidden' });
     await scrollToBotMessage(page, otherRow);
-    await until(() => otherRow.innerText(), text => text.includes('已检查 7 项事实'));
+    await until(() => otherRow.innerText(), text => text.includes('已检查 7 项依据'));
     await otherRow.focus(); await page.keyboard.press('Enter');
     await header.getByRole('heading', { name: '独立核验', exact: true }).waitFor();
     await until(() => status.textContent(), text => text === '正在核对结果');

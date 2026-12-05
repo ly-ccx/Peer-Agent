@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
+import ts from 'typescript';
 import { automationCopy, getAutomationCopy } from './automationI18n.ts';
 import { formatDateTime, runStatusLabel, scheduleLabel } from './automationPresentation.ts';
 
@@ -9,7 +10,7 @@ test('Automation English and Chinese dictionaries expose the same complete key s
   assert.equal(getAutomationCopy(false).automations, 'Automation tasks');
   assert.equal(getAutomationCopy(true).automations, '自动化任务');
   assert.equal(getAutomationCopy(true).createAutomation, '创建自动化任务');
-  assert.equal(getAutomationCopy(true).immutableReceipt, '不可变结果收据');
+  assert.equal(getAutomationCopy(true).immutableReceipt, '只读运行记录');
 });
 
 test('Automation schedule, dates and run statuses follow the selected locale', () => {
@@ -37,4 +38,24 @@ test('App wires session isZh into Automation Center and visible copy stays centr
   for (const value of forbiddenVisibleEnglish) {
     assert.equal(center.includes(value), false, `AutomationCenter must not hard-code visible copy: ${value}`);
   }
+});
+
+test('automation and shared non-channel copy use Peer branding', async () => {
+  const automation = await readFile(new URL('./automationI18n.ts', import.meta.url), 'utf8');
+  const root = new URL('../../../../../packages/i18n/src/', import.meta.url);
+  const competitor = /\b(?:ChatGPT|OpenAI|Claude|Anthropic|Gemini|Grok|Copilot)\b/i;
+  assert.doesNotMatch(automation, competitor);
+  for (const name of await readdir(root)) {
+    if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
+    const file = ts.createSourceFile(name, await readFile(new URL(name, root), 'utf8'), ts.ScriptTarget.Latest, true);
+    function check(node: ts.Node) {
+      if (ts.isPropertyAssignment(node) && node.name.getText(file).replace(/['"]/g, '') === 'modelRouting.fastUnsupported') return;
+      if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+        assert.doesNotMatch(node.text, competitor, name + ' line ' + (file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1));
+      }
+      ts.forEachChild(node, check);
+    }
+    check(file);
+  }
+  assert.equal(automationCopy.zh.chatDraftTemplate, '帮我设置一个定时任务。请先说明 Peer 会如何运行，再问我想做什么、什么时候做。');
 });

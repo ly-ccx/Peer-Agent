@@ -1,3 +1,4 @@
+import { CopyButton } from '../../ui/CopyButton';
 import { memo, useRef } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
@@ -128,6 +129,13 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
         ))}
       </div>
       <div className="bot-inspector-body">
+              {session.evidenceRefs.length > 0 ? (
+                <section className="bot-inspector-section">
+                  <h3>{isZh ? '结果与证据' : 'Results and evidence'}</h3>
+                  <EvidencePreview refs={session.evidenceRefs} i18n={i18n} inline workspaceId={workspaceId}
+                    task={session.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined} />
+                </section>
+              ) : null}
         {activeTab === 'brief' ? (
           <div className="bot-inspector-brief">
             {reportState !== 'ready' ? <div className="bot-task-report-read" aria-busy={reportState === 'loading'}>
@@ -160,12 +168,11 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
             {session.failure ? (
               <section className="bot-inspector-section">
                 <h3>{isZh ? '中止原因' : 'Failure detail'}</h3>
-                <p className="bot-inspector-brief-text">
-                  {session.failure.message && session.failure.message !== session.failure.code
-                    ? session.failure.message
-                    : session.failure.code}
-                </p>
-                <code className="bot-inspector-code">{session.failure.code}</code>
+                {session.failure.message && session.failure.message !== session.failure.code && <p className="bot-inspector-brief-text">{session.failure.message}</p>}
+                <details><summary><PeerIcon name="chevronRight" size={13} />{isZh ? '诊断信息' : 'Diagnostics'}</summary>
+                  <code className="bot-inspector-code">{session.failure.code}</code>
+                  <CopyButton text={session.failure.code} zh={isZh} />
+                </details>
               </section>
             ) : null}
             {session.summary ? (
@@ -190,7 +197,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
             <TaskVerification detail={session.verification} i18n={i18n} />
           ) : (
             <p className="bot-inspector-empty">
-              {isZh ? '当前尚未生成独立核验裁决。' : 'No independent verification verdict yet.'}
+              {isZh ? '还没有独立检查的结论。' : 'No independent verification verdict yet.'}
             </p>
           )
         ) : (
@@ -217,13 +224,6 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
                 <div>
                   <dt>{i18n.t('projectAgent.drawer.anchor')}</dt>
                   <dd><code>{session.anchorMessageId}</code></dd>
-                </div>
-              ) : null}
-              {session.evidenceRefs.length > 0 ? (
-                <div>
-                  <dt>{i18n.t('projectAgent.drawer.task.records', { count: session.evidenceRefs.length })}</dt>
-                  <dd><EvidencePreview refs={session.evidenceRefs} i18n={i18n} inline workspaceId={workspaceId}
-                    task={session.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined} /></dd>
                 </div>
               ) : null}
             </dl>

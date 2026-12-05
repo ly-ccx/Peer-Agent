@@ -5,7 +5,8 @@ import { createI18n } from '@peer-agent/i18n';
 
 const appUrl = new URL('../../App.tsx', import.meta.url);
 const sidebarUrl = new URL('../../chat/components/Sidebar.tsx', import.meta.url);
-const menuUrl = new URL('../AppMenu.tsx', import.meta.url);
+const shellUrl = new URL('../BotListShell.tsx', import.meta.url);
+const settingsUrl = new URL('../../app/components/SettingsPage.tsx', import.meta.url);
 
 function lineCount(text: string): number {
   if (text.length === 0) return 0;
@@ -34,12 +35,13 @@ test('开关关闭时 App 仍走原来的主布局，机器人壳只在打开时
   assert.match(app, /botListShell\.active \? \(/);
   assert.match(app, /<BotListShell/);
   assert.match(app, /<Sidebar/);
-  assert.match(app, /className="app-layout"/);
+  assert.match(app, /<ClassicShellLayout>/);
+  assert.match(readFileSync(new URL('../../app/components/ClassicShellLayout.tsx', import.meta.url), 'utf8'), /className="app-layout classic-shell-root"/);
   assert.match(app, /<GlobalWorkbenchPage/);
   assert.match(app, /<WorkbenchPanel/);
   const branchAt = app.indexOf('botListShell.active ? (');
   const sidebarAt = app.indexOf('<Sidebar');
-  const layoutAt = app.indexOf('className="app-layout"');
+  const layoutAt = app.indexOf('<ClassicShellLayout>');
   assert.ok(branchAt >= 0 && sidebarAt > branchAt && layoutAt > branchAt);
   assert.ok(app.indexOf('<BotListShell') < sidebarAt);
 });
@@ -49,10 +51,12 @@ test('Sidebar.tsx 行数保持当前壳层', () => {
   assert.ok(lineCount(sidebar) <= 1141, 'shared surfaces must keep the shell below its reduced module budget');
 });
 
-test('应用设置菜单可以打开历史对话', () => {
-  const menu = readFileSync(menuUrl, 'utf8');
-  assert.match(menu, /projectAgent\.list\.history/);
-  assert.match(menu, /onOpenHistory/);
+test('侧栏直达设置，设置导航保留全局历史对话', () => {
+  const shell = readFileSync(shellUrl, 'utf8');
+  const settings = readFileSync(settingsUrl, 'utf8');
+  assert.match(shell, /className="bot-settings-button"[\s\S]*onClick=\{\(event\) => onOpenSettings\(event.currentTarget\)\}/);
+  assert.match(settings, /navigate\(onOpenHistory\)[\s\S]*projectAgent\.list\.history/);
+  assert.match(shell, /<HistorySheet[\s\S]*open=\{historyOpen\}[\s\S]*unscoped/);
 });
 
 test('机器人列表文案在中英文里都有', () => {
@@ -62,6 +66,6 @@ test('机器人列表文案在中英文里都有', () => {
     assert.notEqual(zh.t(key), key, key);
     assert.notEqual(en.t(key), key, key);
   }
-  assert.equal(zh.t('projectAgent.list.needsYou', { count: 3 }), '需要你 3');
+  assert.equal(zh.t('projectAgent.list.needsYou', { count: 3 }), '待你处理 3 项');
   assert.equal(zh.t('projectAgent.list.nameInvalid'), '这个名字不能用');
 });

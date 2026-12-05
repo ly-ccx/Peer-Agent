@@ -10,12 +10,14 @@ function fixture() {
   let stored: ProjectInputDraftSnapshot = { revision: 0, draft: emptyInputDraft(), pending: [] }, nextId = 0;
   const uploads = new Map<string, ProjectInputAttachment>(), calls: UnconfirmedProjectInput[] = [];
   let failWrite = false, loseReceipt = false, release: ReturnType<typeof deferred<ProjectAgentSubmitInputResult>> | null = null;
+  const writes: Parameters<ProjectInputRecoveryPort['write']>[0][] = [];
   const received = (input: UnconfirmedProjectInput): ProjectAgentSubmitInputResult => ({ ok: true, input: {
     ...input, workspaceId: 'ws', surface: 'desktop', anchorRefs: [], attachmentRefs: [],
   } });
   const port: ProjectInputRecoveryPort = {
     read: async () => ({ ok: true, snapshot: structuredClone(stored) }),
     write: async request => {
+      writes.push(request);
       if (failWrite) return { ok: false, code: 'DRAFT_SAVE_FAILED' };
       assert.equal(request.revision, stored.revision);
       for (const item of request.uploads) uploads.set(item.id, item);
@@ -28,9 +30,84 @@ function fixture() {
     submit: async input => { calls.push(input); if (release) return release.promise; if (loseReceipt) throw Error('lost'); return received(input); },
   };
   const make = (receiptTimeoutMs?: number) => createProjectInputRecovery({ workspaceId: 'ws', surface: 'desktop', port, receiptTimeoutMs, createId: () => `input-${++nextId}` });
-  return { make, calls, port, stored: () => stored, failWrite: () => { failWrite = true; }, lose: () => { loseReceipt = true; },
+  return { make, calls, port, writes, stored: () => stored, failWrite: () => { failWrite = true; }, recoverWrite: () => { failWrite = false; }, lose: () => { loseReceipt = true; },
     defer() { release = deferred<ProjectAgentSubmitInputResult>(); return release; }, received };
 }
+
+test('24 edits at 40ms intervals publish instantly, write outside the edit stack and persist once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = fixture(), session = f.make();
+  await session.load();
+  for (let i = 1; i <= 24; i++) {
+    const text = '中'.repeat(i);
+    session.edit({ text });
+    assert.equal(session.getSnapshot().draft.text, text);
+    assert.equal(f.writes.length, 0);
+    t.mock.timers.tick(40);
+  }
+  t.mock.timers.tick(39);
+  assert.equal(f.writes.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(f.writes.length, 1, 'continuous typing reaches the 1000ms max wait');
+  assert.equal(await session.flush(), true);
+  assert.equal(f.stored().draft.text, '中'.repeat(24));
+  session.edit({ text: f.stored().draft.text });
+  t.mock.timers.tick(1000);
+  assert.equal(f.writes.length, 1, 'the same text schedules no save');
+});
+
+test('a debounce expiring during an in-flight save writes only the latest snapshot next', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = fixture();
+  const write = f.port.write, gate = deferred<void>();
+  f.port.write = async request => {
+    const result = await write(request);
+    if (request.draft.text === 'first') await gate.promise;
+    return result;
+  };
+  const session = f.make(); await session.load();
+  session.edit({ text: 'first' });
+  t.mock.timers.tick(300);
+  assert.equal(f.writes.length, 1);
+  session.edit({ text: 'during write' });
+  t.mock.timers.tick(300);
+  session.edit({ text: 'latest' });
+  assert.equal(f.writes.length, 1);
+  gate.resolve();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(f.writes.map(request => request.draft.text), ['first', 'latest']);
+  t.mock.timers.tick(1000);
+  assert.equal(f.writes.length, 2);
+});
+
+test('send, reference changes and dispose drain immediately, and a failed save is retryable', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const f = fixture(), session = f.make();
+  await session.load();
+  session.edit({ text: 'quoted text' });
+  session.edit({ quote: { messageId: 'm', text: 'quote' } });
+  assert.equal(f.writes[0]?.draft.text, 'quoted text');
+  await session.flush();
+  session.edit({ text: 'send latest' });
+  f.lose();
+  const sending = session.send();
+  assert.equal(f.writes.at(-1)?.pending[0]?.text, 'send latest');
+  assert.equal(f.calls.length, 0, 'the pending envelope is saved before submission');
+  await sending;
+  assert.equal(f.calls.length, 1);
+  session.edit({ text: 'last keystroke before leaving' });
+  f.failWrite();
+  const leaving = session.dispose();
+  assert.equal(f.writes.at(-1)?.draft.text, 'last keystroke before leaving');
+  assert.equal(await leaving, false);
+  assert.equal(session.getSnapshot().draft.text, 'last keystroke before leaving');
+  assert.equal(session.getSnapshot().error, 'DRAFT_SAVE_FAILED');
+  f.recoverWrite();
+  assert.equal(await session.flush(), true);
+  const reopened = f.make(); await reopened.load();
+  assert.equal(reopened.getSnapshot().draft.text, 'last keystroke before leaving');
+  assert.equal(reopened.getSnapshot().pending[0]?.text, 'send latest');
+});
 
 test('explicit condition-only sends use the original queue and combined quota failure preserves the whole draft before allocating input', async () => {
   const hash = `sha256:${'a'.repeat(64)}`, owner = { workspaceId: 'ws', conversationId: 'parent' };

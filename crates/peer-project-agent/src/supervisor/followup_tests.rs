@@ -83,7 +83,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
             workspace_id: scope, session_id: &original.session_id, text: "Review the requested revision.",
             intent: "followup", expected_epoch: Some(0), anchor_message_ids: vec![], holds_lease: true,
             worker_model_selection: Some(json!({"providerName":"openai", "modelId": if mode == "inherited" {"new-model"} else {"mock-e2e-model"}})),
-        }, binding("followup", match mode { "same" => Some(before.clone()), "changed" => Some(after.clone()), _ => None })).unwrap();
+        }, binding("followup", match mode { "same" => Some(before.clone()), "changed" => Some(after.clone()), _ => None }), None).unwrap();
         let actual = supervisor.read_plan(&followup.summary.plan_id).unwrap();
         let git = &actual["deliveryBinding"];
         assert_eq!(git["readOnlyReview"], true);
@@ -444,3 +444,5 @@ fn message_session_followup_rejects_stale_expected_epoch_and_cancelled_or_supers
     assert_eq!(err.code, "session_superseded");
     assert!(err.detail.contains("replacement"));
 }
+
+mod property_epochs;

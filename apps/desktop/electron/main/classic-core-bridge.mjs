@@ -16,7 +16,6 @@ import {
  */
 export const DESKTOP_EXTERNAL_CAPABILITY_PREFIXES = Object.freeze([
   'local.web.control.',
-  'local.web.external.',
   'local.desktop_preview.',
   'local.image.',
   'local.automation.propose',
@@ -210,6 +209,30 @@ export function createClassicCoreBridge({
     }
   }
 
+  let globalPreferencesRevision;
+  let globalPreferencesRead = 0;
+  async function refreshGlobalBotPreferences({ force = false } = {}) {
+    const request = ++globalPreferencesRead;
+    if (!isAvailable()) return;
+    const result = await projectBotGlobalPreferencesGet();
+    if (request !== globalPreferencesRead || !result?.ok || !force && result.revision === globalPreferencesRevision) return;
+    globalPreferencesRevision = result.revision;
+    const { visible, pinned, revision } = result;
+    broadcast?.('project-agent:global-preferences-changed', { visible, pinned, revision });
+  }
+
+  let botTeamsRevision;
+  let botTeamsRead = 0;
+  async function refreshBotTeams({ force = false } = {}) {
+    const request = ++botTeamsRead;
+    if (!isAvailable()) return;
+    const result = await botTeamsGet();
+    if (request !== botTeamsRead || !result?.ok || !force && result.revision === botTeamsRevision) return;
+    botTeamsRevision = result.revision;
+    const { revision, groups } = result;
+    broadcast?.('project-agent:bot-teams-changed', { revision, groups });
+  }
+
   function clearProjectBotHostState(reason = 'reset') {
     hostStatusGeneration++;
     pendingBotChanges.clear();
@@ -330,7 +353,20 @@ export function createClassicCoreBridge({
     record.resolve?.(outcome);
   }
 
+  const workspaceNotificationChannels = new Map([
+    ['presence.changed', 'project-agent:presence-changed'],
+    ['vault.changed', 'project-agent:vault-changed'],
+    ['page.updated', 'project-agent:page-updated'],
+    ['group.chat.changed', 'project-agent:group-chat-changed'],
+    ['routine.changed', 'project-agent:routine-changed'],
+  ]);
+
   function handleNotification(method, params) {
+    const workspaceChannel = workspaceNotificationChannels.get(method);
+    if (workspaceChannel) {
+      if (params && typeof params === 'object') broadcast?.(workspaceChannel, params);
+      return;
+    }
     if (method === 'project.matter.changed') {
       const { workspaceId, matterId, revision } = params ?? {};
       if (typeof workspaceId === 'string' && workspaceId && typeof matterId === 'string' && matterId
@@ -339,6 +375,15 @@ export function createClassicCoreBridge({
       }
       return;
     }
+    if (method === 'project.bot.globalPreferences.changed') {
+      void refreshGlobalBotPreferences().catch(() => {});
+      return;
+    }
+    if (method === 'workspace.botTeams.changed') {
+      void refreshBotTeams().catch(() => {});
+      return;
+    }
+
     if (method === 'project.bot.changed') {
       const workspaceIds = Array.isArray(params?.workspaceIds)
         ? params.workspaceIds.filter((id) => typeof id === 'string' && id)
@@ -1105,6 +1150,10 @@ export function createClassicCoreBridge({
     });
   }
 
+  async function saveSkillFromPrompt(request) {
+    return requireClient().request('classic.skills.saveFromPrompt', request);
+  }
+
   async function enableSkill(skillId, workspacePath, { activeWorkspace = null } = {}) {
     return requireClient().request('classic.skills.enable', {
       skillId,
@@ -1204,6 +1253,31 @@ export function createClassicCoreBridge({
     return requireClient().request('project.memory.pin', params || {});
   }
 
+  async function projectMemoryCandidatesList(params = {}) {
+    return requireClient().request('memory.candidates.list', params);
+  }
+
+  async function projectMemoryCandidatesResolve(params = {}) {
+    return requireClient().request('memory.candidates.resolve', params);
+  }
+
+  async function projectMemoryProposeUndo(params = {}) {
+    return requireClient().request('memory.propose.undo', params);
+  }
+  async function projectMemoryProposeRescope(params = {}) {
+    return requireClient().request('memory.propose.rescope', params);
+  }
+
+  async function projectMemoryLearnedReceipt(params = {}) {
+    return requireClient().request('memory.learned.receipt', params);
+  }
+
+  async function projectMemoryPurge(params = {}) {
+    return requireClient().request('project.memory.purge', params);
+  }
+  async function projectMemoryConsolidate(params = {}) {
+    return requireClient().request('memory.consolidate', params);
+  }
   async function projectMemoryForget(params = {}) {
     return requireClient().request('project.memory.forget', params || {});
   }
@@ -1322,6 +1396,7 @@ export function createClassicCoreBridge({
     switch (method) {
       case 'list': case 'get': case 'create': case 'update': case 'comment':
       case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
+      case 'resolve_deliverable':
         return requireClient().request(`project.matter.${method}`, { version: 1, ...params });
       default:
         return { ok: false, code: 'INVALID_INPUT' };
@@ -1376,6 +1451,10 @@ export function createClassicCoreBridge({
           clearBotHostCaches();
         }
         onProjectBotHostStateChanged?.({ active: projectBotHostActive, reason: 'configure' });
+        if (res?.enabled) {
+          void refreshGlobalBotPreferences({ force: true }).catch(() => {});
+          void refreshBotTeams({ force: true }).catch(() => {});
+        }
         return res;
       } catch (err) {
         if (mySeq === botHostConfigureSeq) {
@@ -1395,6 +1474,57 @@ export function createClassicCoreBridge({
     const res = await requireClient().request('project.bot.hostStatus', params || {});
     applyProjectBotHostStatus(res, typeof params?.workspaceId === 'string' ? params.workspaceId : null, requestSeq, generation);
     return res;
+  }
+
+  async function projectBotNewConversation(params) {
+    return requireClient().request('project.bot.newConversation', params);
+  }
+
+  async function projectBotEnsureGlobal() {
+    return requireClient().request('project.bot.ensureGlobal', {}, { timeoutMs: 60_000 });
+  }
+
+  async function projectBotGlobalPreferencesGet() {
+    return requireClient().request('project.bot.globalPreferences.get', {});
+  }
+
+  async function projectBotGlobalPreferencesUpdate(params) {
+    globalPreferencesRead++;
+    const result = await requireClient().request('project.bot.globalPreferences.update', params);
+    if (result?.ok) void refreshGlobalBotPreferences().catch(() => {});
+    return result;
+  }
+
+  const workspaceMethods = new Set([
+    'presence.snapshot', 'presence.markRead',
+    'vault.summary', 'vault.global_rules.get', 'vault.global_rules.set',
+    'vault.templates.list', 'vault.templates.get', 'vault.templates.save', 'vault.templates.delete',
+    'vault.rules.list', 'vault.rules.upsert', 'vault.rules.revoke', 'browser.control',
+    'page.list', 'page.get', 'page.create', 'page.update', 'page.revisions', 'page.pin', 'page.archive',
+    'group.chat.list', 'group.chat.get', 'group.chat.create', 'group.chat.update',
+    'group.chat.archive', 'group.chat.window', 'group.chat.send', 'group.chat.cancel',
+    'group.chat.newConversation',
+    'routine.list', 'routine.create', 'routine.update', 'routine.toggle', 'routine.run_now',
+    'routine.runs', 'routine.get_run', 'routine.delete', 'routine.set_runtime_paused',
+    'routine.create_compatibility', 'routine.update_compatibility',
+    'routine.cancel',
+  ]);
+
+  function persistentWorkspaceRequest(method, params) {
+    if (!workspaceMethods.has(method)) return { ok: false, code: 'INVALID_INPUT' };
+    return requireClient().request(method, params ?? {});
+  }
+
+  function attestAutomationCutover(params) {
+    return requireClient().request('routine.cutover_legacy', params);
+  }
+
+  function botTeamsGet() {
+    return requireClient().request('workspace.botTeams.get', {});
+  }
+
+  function botTeamsUpdate(params) {
+    return requireClient().request('workspace.botTeams.update', params);
   }
 
   async function projectBotCreate(params = {}) {
@@ -1554,6 +1684,7 @@ export function createClassicCoreBridge({
     getChannelBudget,
     saveChannelBudget,
     listSkills,
+    saveSkillFromPrompt,
     getSkillDetail,
     enableSkill,
     disableSkill,
@@ -1575,7 +1706,14 @@ export function createClassicCoreBridge({
     projectMemoryPolicy,
     projectMemoryList,
     projectMemoryPin,
+    projectMemoryCandidatesList,
+    projectMemoryCandidatesResolve,
+    projectMemoryProposeUndo,
+    projectMemoryProposeRescope,
+    projectMemoryLearnedReceipt,
     projectMemoryForget,
+    projectMemoryPurge,
+    projectMemoryConsolidate,
     projectMemoryRestore,
     projectMemoryEdit,
     projectMemorySetSwitches,
@@ -1612,6 +1750,16 @@ export function createClassicCoreBridge({
     configureProjectBotHost,
     projectBotHostStatus,
     projectBotCreate,
+    projectBotEnsureGlobal,
+    projectBotNewConversation,
+    projectBotGlobalPreferencesGet,
+    projectBotGlobalPreferencesUpdate,
+    refreshGlobalBotPreferences,
+    botTeamsGet,
+    botTeamsUpdate,
+    refreshBotTeams,
+    persistentWorkspaceRequest,
+    attestAutomationCutover,
     projectBotDelete,
     projectBotRebindFolder,
     projectBotSubmitInput,

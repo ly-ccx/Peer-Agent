@@ -1,3 +1,4 @@
+import { GlobalBotPreferenceRows } from '../../project-agent/GlobalBotPreferenceRows';
 import { InputPredictionPanel } from './settings/InputPredictionPanel';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
 import { useSettingsAction } from '../../ui/forms/useSettingsAction';
@@ -5,9 +6,10 @@ import { FormFeedback } from '../../ui/forms/FormFeedback';
 import { useUnsavedChanges } from '../../ui/forms/UnsavedChanges';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocaleCode } from '@peer-agent/protocol';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { clientApi } from '../../clientApi';
-import { projectAgentShellOf, publishProjectAgentShell, type ProjectAgentShell } from '../../project-agent/onboarding/botShell';
+import { useAppearance } from '../../appearance/AppearanceProvider';
+import { ChoiceStrip } from '../../ui/forms/ChoiceStrip';
 import { Switch } from '../../ui/boolean-controls/Switch';
 import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import { BotTimeField } from './BotTimeField';
@@ -61,7 +63,7 @@ function readBots(settings: Record<string, unknown> | null | undefined) {
 }
 
 function readGeneral(settings: Record<string, unknown> | null | undefined) {
-  return { ...readBots(settings), shell: projectAgentShellOf(settings), replyLanguage: readReplyLanguage(settings) };
+  return { ...readBots(settings), replyLanguage: readReplyLanguage(settings) };
 }
 
 export interface GeneralPanelProps {
@@ -72,12 +74,13 @@ export interface GeneralPanelProps {
 }
 
 export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyLanguageChanged }: GeneralPanelProps) {
+  const { settings: appearance, setMode } = useAppearance();
+  const [lastField, setLastField] = useState('');
   const localeAction = useSettingsAction();
   const form = useEditableResource('settings.general', readGeneral(clientApi.initialSettings), {
     read: async () => readGeneral(await clientApi.getSettings()),
     write: async (draft, saved) => {
       const projectAgent: Record<string, unknown> = {};
-      if (draft.shell !== saved.shell) projectAgent.shell = draft.shell;
       if (draft.proactivity !== saved.proactivity) projectAgent.proactivity = draft.proactivity;
       if (draft.quietEnabled !== saved.quietEnabled || draft.quietStart !== saved.quietStart || draft.quietEnd !== saved.quietEnd) projectAgent.quietHours = { enabled: draft.quietEnabled, start: draft.quietStart, end: draft.quietEnd };
       if (draft.digestTime !== saved.digestTime) projectAgent.digestTime = draft.digestTime;
@@ -85,15 +88,15 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
       const patch = { ...(Object.keys(projectAgent).length ? { projectAgent } : {}), ...(draft.replyLanguage !== saved.replyLanguage ? { replyLanguage: draft.replyLanguage === 'follow' ? i18n.locale : draft.replyLanguage } : {}) };
       const receipt = readGeneral(await clientApi.updateSettings(patch));
       if (receipt.replyLanguage !== saved.replyLanguage) onReplyLanguageChanged?.(receipt.replyLanguage);
-      if (receipt.shell !== saved.shell) publishProjectAgentShell(receipt.shell);
       return receipt;
     },
   });
   useUnsavedChanges({ dirty: form.dirty, busy: form.saving || localeAction.busy, save: form.save, discard: form.reset });
-  const { replyLanguage, proactivity, quietEnabled, quietStart, quietEnd, digestTime, interactiveResults, shell } = form.draft;
+  const { replyLanguage, proactivity, quietEnabled, quietStart, quietEnd, digestTime, interactiveResults } = form.draft;
   const controlsDisabled = !form.loaded || form.saving || localeAction.busy;
   async function change(next: Partial<ReturnType<typeof readGeneral>>) {
     if (controlsDisabled) return;
+    setLastField(Object.keys(next)[0]);
     form.edit({ ...form.draft, ...next }); await form.save();
   }
   const localeOptions = useMemo(() => {
@@ -115,43 +118,39 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
     [i18n],
   );
 
-  const handleShellChange = (shell: ProjectAgentShell) => change({ shell });
+
   async function handleLocaleChange(next: LocaleCode) {
     if (next === i18n.locale || controlsDisabled) return;
+    setLastField('locale');
     await localeAction.run(async () => { await clientApi.setLocale(next); await onLocaleChanged(); });
   }
   const saveBots = (next: Partial<ReturnType<typeof readBots>>) => change(next);
   const handleReplyLanguageChange = (replyLanguage: string) => change({ replyLanguage });
 
+  const feedback = <FormFeedback i18n={i18n} {...form} onReload={form.reload} onRetry={form.save} />;
   return (
     <div className="general-panel">
       <header className="general-panel-header">
         <h1>{i18n.t('settings.general')}</h1>
         <p>{i18n.t('settings.general.description')}</p>
       </header>
-      <SettingsGroup title={i18n.t('settings.general.interfaceAndLanguage')} description={i18n.t('settings.general.interfaceAndLanguage.description')} className="general-section">
-          <div className="general-setting-row">
-            <div className="general-setting-copy">
-              <h3>{i18n.t('settings.shell.title')}</h3>
-              <p>{i18n.t('settings.shell.description')}</p>
-            </div>
-            <div className="general-language-select">
-              <Dropdown
-                value={shell}
-                options={[
-                  { value: 'bots', label: i18n.t('settings.shell.bots') },
-                  { value: 'classic', label: i18n.t('settings.shell.classic') },
-                ]}
-                disabled={controlsDisabled}
-                ariaLabel={i18n.t('settings.shell.title')}
-                onChange={(value) => void handleShellChange(value === 'classic' ? 'classic' : 'bots')}
-              />
-            </div>
+      <SettingsGroup title={i18n.t('appearance.title')} className="general-section">
+        <div className="general-setting-row">
+          <div className="general-setting-copy">
+            <h3>{i18n.t('appearance.mode')}</h3>
+            <p>{i18n.t('settings.appearance.description')}</p>
           </div>
+          <ChoiceStrip kind="radio" className="appearance-segmented appearance-segmented--inline"
+            label={i18n.t('appearance.mode')} value={appearance.mode} onChange={setMode}
+            options={(['light', 'dark', 'system'] as const).map(value => ({ value, label: i18n.t(`appearance.mode.${value}`) }))} />
+        </div>
+      </SettingsGroup>
+      <SettingsGroup title={i18n.t('settings.general.interfaceAndLanguage')} description={i18n.t('settings.general.interfaceAndLanguage.description')} className="general-section">
           <div className="general-setting-row">
             <div className="general-setting-copy">
               <h3>{i18n.t('appearance.language')}</h3>
               <p>{i18n.t('settings.language.description')}</p>
+              {lastField === 'locale' && <FormFeedback i18n={i18n} saving={localeAction.busy} committed={!localeAction.busy && !localeAction.error} saveError={localeAction.error} onRetry={localeAction.retry} />}
             </div>
             <div className="general-language-select">
               <Dropdown
@@ -167,6 +166,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
             <div className="general-setting-copy">
               <h3>{i18n.t('settings.replyLanguage')}</h3>
               <p>{i18n.t('settings.replyLanguage.description')}</p>
+              {lastField === 'replyLanguage' && feedback}
             </div>
             <div className="general-language-select">
               <Dropdown
@@ -182,10 +182,12 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
           </div>
       </SettingsGroup>
       <SettingsGroup title={i18n.t('settings.bots.title')} description={i18n.t('settings.bots.description')} className="general-section">
+          <GlobalBotPreferenceRows i18n={i18n} />
           <div className="general-setting-row">
             <div className="general-setting-copy">
               <h3>{i18n.t('settings.bots.proactivity')}</h3>
               <p>{i18n.t('settings.bots.proactivity.description')}</p>
+              {lastField === 'proactivity' && feedback}
             </div>
             <div className="general-language-select">
               <Dropdown
@@ -204,6 +206,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
             <div className="general-setting-copy">
               <h3>{i18n.t('settings.bots.quietHours')}</h3>
               <p>{i18n.t('settings.bots.quietHours.description')}</p>
+              {lastField.startsWith('quiet') && feedback}
             </div>
             <div className="general-quiet-controls">
               <Switch checked={quietEnabled} disabled={controlsDisabled} aria-label={i18n.t('settings.bots.quietHours')}
@@ -221,6 +224,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
             <div className="general-setting-copy">
               <h3>{i18n.t('settings.bots.digestTime')}</h3>
               <p>{i18n.t('settings.bots.digestTime.description')}</p>
+              {lastField === 'digestTime' && feedback}
             </div>
             <BotTimeField value={digestTime} disabled={controlsDisabled} i18n={i18n} label={i18n.t('settings.bots.digestTime')}
               onChange={value => { void saveBots({ digestTime: value }); }} />
@@ -229,14 +233,14 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
             <div className="general-setting-copy">
               <h3>{i18n.t('settings.bots.interactiveResults')}</h3>
               <p>{i18n.t('settings.bots.interactiveResults.description')}</p>
+              {lastField === 'interactiveResults' && feedback}
             </div>
             <Switch checked={interactiveResults} disabled={controlsDisabled} aria-label={i18n.t('settings.bots.interactiveResults')}
               onCheckedChange={value => { void saveBots({ interactiveResults: value }); }} />
           </div>
       </SettingsGroup>
       <InputPredictionPanel i18n={i18n} />
-      <FormFeedback i18n={i18n} {...form} onReload={form.reload} onRetry={form.save} />
-      <FormFeedback i18n={i18n} saving={localeAction.busy} saveError={localeAction.error} onRetry={localeAction.retry} />
+      {(!lastField || lastField === 'locale') && feedback}
     </div>
   );
 }

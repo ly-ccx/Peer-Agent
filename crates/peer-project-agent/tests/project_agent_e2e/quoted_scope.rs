@@ -486,7 +486,18 @@ async fn invalid_or_empty_quotes_keep_existing_task_control_closed() {
         .run(
             &[("independent", &[])],
             vec![
-                Box::new(|_| spawn_readme_for_natural_reply()),
+                Box::new(|_| sse_tool_call("independent-matter", "create_matter", &json!({
+                    "brief":{"title":"Independent check","goal":"Inspect the README independently",
+                        "doneMeans":"Confirm that the README is readable"}
+                }))),
+                Box::new(|req| {
+                    let matter = last_tool_result_json(req).unwrap();
+                    assert_eq!(matter["ok"], true, "{matter}");
+                    sse_tool_call("independent-run", "dispatch_matter_run", &json!({
+                        "matterId":matter["matterId"],"revision":matter["revision"],
+                        "run":{"executionMode":"read_only_review","instruction":"Check whether the README is readable."}
+                    }))
+                }),
                 Box::new(|req| {
                     let result = last_tool_result_json(req).unwrap();
                     assert_eq!(result["ok"], true, "{result}");

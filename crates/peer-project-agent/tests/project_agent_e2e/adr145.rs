@@ -6,6 +6,60 @@ use peer_project_agent::{
 use peer_protocol::LocalAccessLevel;
 use peer_store::PolicyStore;
 
+pub(super) fn assert_direct_tool_set(names: &[String]) {
+    let mut expected = vec![
+        "activate_skill_pack",
+        "bash",
+        "batch_search",
+        "comment_matter",
+        "create_matter",
+        "create_page",
+        "dispatch_matter_run",
+        "edit_file",
+        "get_session",
+        "git_query",
+        "list_files",
+        "list_matters",
+        "list_pages",
+        "list_sessions",
+        "memory_search",
+        "memory_propose",
+        "memory_read_topic",
+        "post_reply",
+        "read_file",
+        "read_matter",
+        "read_page",
+        "read_tool_result",
+        "search_conversation",
+        "search_files",
+        "shell_stop",
+        "spawn_session",
+        "update_matter",
+        "update_page",
+        "wait_for_sessions",
+        "web_fetch",
+        "web_search",
+        "write_file",
+    ];
+    if peer_runtime::providers::browser::BrowserProvider::available() {
+        expected.extend([
+            "browser_session",
+            "browser_observe",
+            "browser_navigate",
+            "browser_scroll",
+            "browser_hover",
+            "browser_wait",
+            "browser_interact",
+            "browser_dialog",
+            "browser_transfer",
+        ]);
+    }
+    let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 fn new_matter(host: &NativeProjectHost, home: &std::path::Path, workspace: &str) -> String {
     let brief: Brief = serde_json::from_value(json!({
         "title":"Direct tool parity",
@@ -125,12 +179,8 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
                 "{level:?} missing {name}"
             );
         }
-        for name in [
-            "update_plan",
-            "request_parent_input",
-            "notify_parent",
-            "browser_navigate",
-        ] {
+        assert_direct_tool_set(&names);
+        for name in ["update_plan", "request_parent_input", "notify_parent"] {
             assert!(
                 !names.iter().any(|item| item == name),
                 "invalid direct tool {name}"
@@ -284,7 +334,7 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
     host.submit_user_input(
         workspace_id,
         "direct-handoff",
-        "Edit this marker, then delegate the next changes in an isolated checkout.",
+        "Edit this marker, then delegate the next changes in an isolated checkout.\nDo not create a Matter.",
         None,
     )
     .unwrap();
@@ -333,9 +383,9 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
             &CancellationToken::new(),
         )
         .await
-        .unwrap()
-        .last_turn
         .unwrap();
+    let promoted = outcome.promoted_session_ids;
+    let outcome = outcome.last_turn.unwrap();
     assert!(
         matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
         "{outcome:?}"
@@ -350,10 +400,19 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         .supervisor()
         .find_plan_by_session(workspace_id, &outcome.spawned_session_ids[0])
         .unwrap();
-    let brief = plan["goal"].as_str().unwrap();
-    assert!(brief.contains(&head));
-    assert!(brief.contains("marker.txt"));
-    assert!(brief.contains("Uncommitted changes in the direct checkout are absent"));
+    let brief = "Create remaining.txt containing next. The first edit is settled.";
+    assert_eq!(plan["goal"], brief);
+    let session = &outcome.spawned_session_ids[0];
+    let window = host
+        .conversations()
+        .read_public_conversation_window(session, None, None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(window["window"][0]["content"], brief);
+    let projected =
+        peer_project_agent::get_session_projected(home.path(), session, Some("report")).unwrap();
+    assert_eq!(projected["report"]["taskBrief"], brief);
+    assert!(projected["origin"].get("directHandoff").is_none());
     let rows = host
         .conversations()
         .read_recent_committed_by_kind(&conversation, "direct_tool_step", 30, 512 * 1024)
@@ -368,6 +427,52 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         json!(["marker.txt"])
     );
     assert!(receipt["directHandoff"]["settled"][0]["evidenceRef"].is_string());
+    assert_eq!(
+        plan["delegationOrigin"]["directHandoff"]["git"],
+        receipt["directHandoff"]["git"]
+    );
+    assert_eq!(
+        plan["delegationOrigin"]["directHandoff"]["settled"],
+        receipt["directHandoff"]["settled"]
+    );
+    let parent = host
+        .conversations()
+        .read_public_conversation_window(&conversation, None, None, true)
+        .unwrap()
+        .unwrap();
+    assert!(!parent.to_string().contains("directHandoff"));
+
+    // A fresh host loads the promoted Worker from disk before making its first
+    // model request. The settled parent write must still be in system context.
+    host.release_lease(workspace_id).unwrap();
+    let resumed = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    resumed.ensure_lease(workspace_id).unwrap();
+    assert_eq!(promoted.as_slice(), std::slice::from_ref(session));
+    let model = start_mock_server(vec![Box::new(|_| {
+        sse_text("Checked the handoff, remaining file is pending.")
+    })]);
+    let mut permission = AutoAllowPermission;
+    let result = resumed
+        .run_promoted_session(
+            workspace_id,
+            session,
+            &mock_model(&model.endpoint),
+            None,
+            &mut permission,
+            3,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{}", result.status);
+    let system = request_text_for_role(&requests[0], "system");
+    assert!(system.contains("uses an isolated Git worktree"), "{system}");
+    assert!(system.contains("Uncommitted changes in the direct checkout were not transferred"));
+    assert!(system.contains(&head));
+    assert!(system.contains("\"settled\":["));
+    assert!(system.contains("tool-result://"));
+    assert!(!request_text_for_role(&requests[0], "user").contains("\"settled\":"));
 }
 
 #[tokio::test]

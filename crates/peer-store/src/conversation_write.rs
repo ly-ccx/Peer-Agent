@@ -1,7 +1,7 @@
 //! Existing ConversationStore JSONL write seam. No private execution journal.
 use crate::{
     ConversationStore, DirectoryLock, HistorySnapshot, StoreError, durable_jsonl as log, files,
-    valid_id,
+    history::ExpectedSource, valid_id,
 };
 use crate::{
     conversation_preview::{facts, preview},
@@ -9,10 +9,73 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, VecDeque},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROWS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+const PREFIX_SLOTS: usize = 8;
+const PREFIX_ROWS: usize = 8192; // Each canonical ID is limited to 200 bytes.
+const PREFIX_RECEIPT_BYTES: usize = 256 * 1024;
+const PREFIX_PREVIEW_BYTES: usize = 16 * 1024;
+
+struct AppendPrefix {
+    source: String,
+    body: files::FileIdentity,
+    index_version: Option<files::FileIdentity>,
+    tail: [u8; 32],
+    offsets: HashMap<Box<str>, u64>,
+    preview: Option<Value>,
+    recent: RecentRows,
+    receipt_rows: usize,
+}
+
+type PrefixCache = Mutex<VecDeque<(PathBuf, AppendPrefix)>>;
+fn prefixes() -> &'static PrefixCache {
+    static CACHE: OnceLock<PrefixCache> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn tail_stamp(path: &Path, appended: &[u8]) -> Option<(files::FileIdentity, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let (mut file, version) = files::open(path, u64::MAX).ok()??;
+    // On coarse/non-Unix clocks an equal-size interior overwrite can be
+    // indistinguishable from the old generation. Keep the streaming oracle.
+    if !cfg!(unix) || version.ino == 0 || version.changed_ns % 1_000_000_000 == 0 {
+        return None;
+    }
+    let len = version.size.min(4096) as usize;
+    let mut bytes = [0; 4096];
+    file.seek(SeekFrom::Start(version.size - len as u64)).ok()?;
+    file.read_exact(&mut bytes[..len]).ok()?;
+    let suffix = &appended[appended.len().saturating_sub(len)..];
+    (bytes[..len].ends_with(suffix) && files::identity(path).ok()?.as_ref() == Some(&version))
+        .then(|| (version, Sha256::digest(&bytes[..len]).into()))
+}
+
+fn take_prefix(records: &ConversationRecords<'_>) -> Option<AppendPrefix> {
+    let mut cache = prefixes().lock().unwrap_or_else(|e| e.into_inner());
+    let i = cache.iter().position(|(p, _)| p == &records.body)?;
+    cache.remove(i).map(|(_, prefix)| prefix)
+}
+
+fn same_message(row: &Value, candidate: &Value) -> bool {
+    row == candidate
+        || peer_protocol::javascript_json_string(row)
+            .ok()
+            .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
+            .as_ref()
+            == Some(candidate)
+}
 
 fn encode_message<'a>(
     message: &'a Value,
@@ -99,6 +162,15 @@ pub struct MessageCommit {
     pub snapshot: HistorySnapshot,
     pub already_committed: bool,
 }
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBoundaryCommit {
+    pub boundary_id: Option<String>,
+    pub created: bool,
+    pub revision: u64,
+    pub timestamp: Option<String>,
+}
+
 pub(super) fn timestamp(at: &str) -> bool {
     at.len() <= 64
         && time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).is_ok()
@@ -130,6 +202,54 @@ pub(crate) fn locks(
     }
     Ok(held)
 }
+// Other users of locks(), including whole-body rewrites and the usage ledger,
+// rely on the legacy crash fence. Opt in only for recoverable publications.
+struct ConversationLocks(Vec<DirectoryLock>);
+
+impl ConversationLocks {
+    fn check(&self) -> Result<(), StoreError> {
+        self.0.iter().try_for_each(DirectoryLock::check_owned)
+    }
+
+    fn publish_index(
+        &self,
+        path: &Path,
+        rows: &[Value],
+        version: &Option<files::FileIdentity>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), StoreError> {
+        use std::io::Write;
+        let mut temp = log::replacement(path)?;
+        for row in rows {
+            log::check_cancel(cancel)?;
+            temp.write_all(&log::encode_record(row)?)
+                .map_err(|_| StoreError::ReadFailed)?;
+        }
+        log::publish_replacement(path, temp, version, cancel, || self.check())?;
+        self.check().map_err(|_| StoreError::CommitUncertain)
+    }
+}
+
+fn recoverable_locks(
+    directory: &Path,
+    id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ConversationLocks, StoreError> {
+    let mut held = vec![DirectoryLock::acquire_v2(
+        &directory.join("index.jsonl"),
+        Duration::from_secs(2),
+        cancel,
+    )?];
+    if let Some(id) = id {
+        held.push(DirectoryLock::acquire_v2(
+            &directory.join(format!("{id}.jsonl")),
+            Duration::from_millis(100),
+            cancel,
+        )?);
+    }
+    Ok(ConversationLocks(held))
+}
+
 pub(super) fn revision(meta: &Value) -> Result<u64, StoreError> {
     meta["contentRevision"]
         .as_u64()
@@ -182,8 +302,9 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, None, cancel)?;
+        let held = recoverable_locks(&directory, None, cancel)?;
         let file = directory.join("index.jsonl");
+        let version = files::identity(&file)?;
         let mut index = log::read_records(&file, cancel)?;
         let mut meta = json!({"id":uuid::Uuid::new_v4().to_string(),"title":input.title,"workspacePath":input.workspace_path,"mode":input.mode,"fastMode":false,"preferredExecutionIsolation":"none","effort":"default","modelProviderId":null,"status":"active","archivedAt":null,"lastReadAt":input.created_at,"pinnedAt":null,"pinnedOrder":null,"messageCount":0,"contentRevision":0,"contextSnapshot":null,"createdAt":input.created_at,"updatedAt":input.created_at});
         if let Some(model) = model {
@@ -191,7 +312,7 @@ impl ConversationStore {
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace_records(&file, &index, cancel)?;
+        held.publish_index(&file, &index, &version, cancel)?;
         Ok(meta)
     }
     /// Create a canonical project conversation in the shared index.
@@ -210,7 +331,11 @@ impl ConversationStore {
             || !valid_id(input.workspace_id, true)
             || !matches!(
                 input.role,
-                "project_agent" | "work_session" | "matter_thread"
+                "project_agent"
+                    | "work_session"
+                    | "matter_thread"
+                    | "group_speaker"
+                    | "routine_run"
             )
             || !matches!(input.mode, "chat" | "plan" | "goal" | "project_agent")
             || !timestamp(input.created_at)
@@ -223,8 +348,9 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, None, cancel)?;
+        let held = recoverable_locks(&directory, None, cancel)?;
         let file = directory.join("index.jsonl");
+        let version = files::identity(&file)?;
         let mut index = log::read_records(&file, cancel)?;
         let id = input
             .id
@@ -263,7 +389,7 @@ impl ConversationStore {
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace_records(&file, &index, cancel)?;
+        held.publish_index(&file, &index, &version, cancel)?;
         Ok(meta)
     }
     /// Validate a project message before accepting it into a durable input queue.
@@ -281,9 +407,92 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_inner(conversation_id, None, message, at, cancel, false, || Ok(()))
-            .map(|(commit, _)| commit)
+        self.commit_inner(
+            conversation_id,
+            None,
+            message,
+            at,
+            cancel,
+            false,
+            4096,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
     }
+    /// Append one Bot context boundary after the latest public transcript row.
+    /// The Host owns turn admission. The store CAS also fences other writers
+    /// such as card publishers, which do not own a model turn.
+    pub fn append_context_boundary(
+        &self,
+        id: &str,
+        at: &str,
+        is_public: impl Fn(&Value) -> bool,
+    ) -> Result<ContextBoundaryCommit, StoreError> {
+        use peer_protocol::CONTEXT_BOUNDARY_KIND;
+        let marker = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "kind": CONTEXT_BOUNDARY_KIND,
+            "role": "assistant",
+            "content": "",
+            "createdAt": at,
+        });
+        for _ in 0..3 {
+            let (last, snapshot) = self.fold_committed(
+                id,
+                || None,
+                |last, row, _| {
+                    if is_public(&row) {
+                        *last = Some(row);
+                    }
+                    Ok(())
+                },
+            )?;
+            let revision = snapshot.history.content_revision;
+            let Some(last) = last else {
+                return Ok(ContextBoundaryCommit {
+                    boundary_id: None,
+                    created: false,
+                    revision,
+                    timestamp: None,
+                });
+            };
+            if last["kind"] == CONTEXT_BOUNDARY_KIND {
+                // A retry also completes index publication if the prior writer
+                // durably appended the boundary but did not publish its index.
+                let receipt = self.append_message_idempotent(
+                    id,
+                    &last,
+                    last["createdAt"]
+                        .as_str()
+                        .ok_or(StoreError::HistoryCorrupt)?,
+                    None,
+                )?;
+                return Ok(ContextBoundaryCommit {
+                    boundary_id: Some(message_id(&last)?.to_owned()),
+                    created: false,
+                    revision: receipt.snapshot.history.content_revision,
+                    timestamp: last["createdAt"].as_str().map(str::to_owned),
+                });
+            }
+            match self.commit_message(&snapshot, &marker, at, None) {
+                Ok(receipt) => {
+                    return Ok(ContextBoundaryCommit {
+                        boundary_id: Some(message_id(&marker)?.to_owned()),
+                        created: !receipt.already_committed,
+                        revision: receipt.snapshot.history.content_revision,
+                        timestamp: Some(at.to_owned()),
+                    });
+                }
+                Err(StoreError::VersionChanged) => continue,
+                Err(StoreError::CommitUncertain) => {
+                    self.reconcile_index(id, at, None)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StoreError::VersionChanged)
+    }
+
     /// Change the ordinary chat model before acknowledging the selection.
     /// An executing or unreconciled conversation still owns its metadata.
     pub fn update_chat_model(
@@ -298,7 +507,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), None)?;
+        let held = recoverable_locks(&directory, Some(id), None)?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
         let mut index = log::read_records(&file, None)?;
@@ -325,7 +534,7 @@ impl ConversationStore {
         if files::identity(&file)? != version {
             return Err(StoreError::VersionChanged);
         }
-        log::replace_records(&file, &index, None)
+        held.publish_index(&file, &index, &version, None)
     }
 
     fn mutate_ordinary_metadata(
@@ -339,7 +548,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), None)?;
+        let held = recoverable_locks(&directory, Some(id), None)?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
         let mut index = log::read_records(&file, None)?;
@@ -364,7 +573,7 @@ impl ConversationStore {
         if files::identity(&file)? != version {
             return Err(StoreError::VersionChanged);
         }
-        log::replace_records(&file, &index, None)
+        held.publish_index(&file, &index, &version, None)
     }
 
     /// Change the runtime mode (`chat` / `plan` / `goal`) of an idle ordinary conversation.
@@ -416,11 +625,54 @@ impl ConversationStore {
     ) -> Result<MessageCommit, StoreError> {
         self.commit_inner(
             &expected.history.conversation_id,
-            Some(expected),
+            Some(ExpectedSource::Strict(expected)),
             message,
             at,
             cancel,
             false,
+            4096,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
+        .map_err(|error| error.log_storage_error("conversation", "append"))
+    }
+
+    pub fn commit_execution_message(
+        &self,
+        expected: &HistorySnapshot,
+        message: &Value,
+        at: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<MessageCommit, StoreError> {
+        self.commit_inner(
+            &expected.history.conversation_id,
+            Some(ExpectedSource::Execution(expected)),
+            message,
+            at,
+            cancel,
+            false,
+            4096,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
+        .map_err(|error| error.log_storage_error("conversation", "append"))
+    }
+
+    /// Keep the regular append transaction and CAS, returning only its source receipt.
+    pub fn commit_browser_dispatch_message(
+        &self,
+        expected: &HistorySnapshot,
+        message: &Value,
+        at: &str,
+    ) -> Result<MessageCommit, StoreError> {
+        self.commit_inner(
+            &expected.history.conversation_id,
+            Some(ExpectedSource::Execution(expected)),
+            message,
+            at,
+            None,
+            false,
+            0,
             || Ok(()),
         )
         .map(|(commit, _)| commit)
@@ -433,7 +685,7 @@ impl ConversationStore {
         message: &Value,
         at: &str,
     ) -> Result<(Value, bool), StoreError> {
-        self.commit_inner(id, None, message, at, None, true, || Ok(()))
+        self.commit_inner(id, None, message, at, None, true, 0, || Ok(()))
             .map(|(commit, metadata)| (metadata, commit.already_committed))
             .map_err(|error| error.log_storage_error("conversation", "append"))
     }
@@ -442,11 +694,12 @@ impl ConversationStore {
     fn commit_inner(
         &self,
         id: &str,
-        expected: Option<&HistorySnapshot>,
+        expected: Option<ExpectedSource<'_>>,
         message: &Value,
         at: &str,
         cancel: Option<&AtomicBool>,
         classic: bool,
+        receipt_rows: usize,
         after_body: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(MessageCommit, Value), StoreError> {
         log::check_cancel(cancel)?;
@@ -458,34 +711,91 @@ impl ConversationStore {
         let candidate =
             serde_json::from_slice::<Value>(&encoded).map_err(|_| StoreError::InvalidInput)?;
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), cancel)?;
+        let held = recoverable_locks(&directory, Some(id), cancel)?;
         let records = ConversationRecords::open(&directory, id, cancel)?;
         if classic {
             crate::conversation_crud::check_execution_available(&records.row.metadata, id)?;
         } else {
             revision(&records.row.metadata)?;
         }
-        let mut recent = RecentRows::new(if classic { 0 } else { 4096 }, log::MAX_BYTES);
-        let mut latest_preview = None;
-        let mut matches = 0;
-        let mut identical = false;
-        let count = records.scan(cancel, |line, row, _| {
-            if let Some(row) = row {
-                if row["id"] == candidate_id {
-                    matches += 1;
-                    identical = row == candidate
-                        || peer_protocol::javascript_json_string(&row)
-                            .ok()
-                            .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
-                            .is_some_and(|existing| existing == candidate);
+        let previous = take_prefix(&records);
+        let eligible = records.stream_version.is_none()
+            && cfg!(unix)
+            && expected.is_none_or(|expected| {
+                matches!(expected, ExpectedSource::Strict(_))
+                    && expected.matches(&records.snapshot(Vec::new()))
+            });
+        #[cfg(test)]
+        let eligible = eligible && !FORCE_SCAN.get();
+        let hit = previous.filter(|p| {
+            eligible
+                && p.receipt_rows == receipt_rows
+                && records.row.metadata["messageCount"].as_u64() == Some(p.offsets.len() as u64)
+                && p.index_version == records.row.version
+                && records.body_version.as_ref() == Some(&p.body)
+                && p.offsets.len() < PREFIX_ROWS
+                && records.snapshot(Vec::new()).source_revision == p.source
+                && tail_stamp(&records.body, &[])
+                    .is_some_and(|(v, hash)| v == p.body && hash == p.tail)
+        });
+        let hit = hit.and_then(|prefix| {
+            let existing = match prefix.offsets.get(candidate_id) {
+                None => None,
+                Some(offset) => {
+                    let row = records.cached_record(*offset)?;
+                    if row["id"] != candidate_id {
+                        return None;
+                    }
+                    Some(same_message(&row, &candidate))
                 }
-                if let Some(preview) = facts(&row) {
-                    latest_preview = Some(preview);
-                }
-                recent.push(row, line.len());
-            }
-            Ok(())
-        })?;
+            };
+            Some((prefix, existing))
+        });
+        let (mut recent, latest_preview, matches, identical, count, mut offsets) =
+            if let Some((prefix, existing)) = hit {
+                records.check()?;
+                (
+                    prefix.recent,
+                    prefix.preview,
+                    usize::from(existing.is_some()),
+                    existing.unwrap_or(false),
+                    prefix.offsets.len() as u64,
+                    Some(prefix.offsets),
+                )
+            } else {
+                let mut offsets = (eligible
+                    && records.row.metadata["messageCount"].as_u64().unwrap_or(0)
+                        < PREFIX_ROWS as u64)
+                    .then(HashMap::new);
+                let mut recent = RecentRows::new(receipt_rows, log::MAX_BYTES);
+                let mut latest_preview = None;
+                let mut matches = 0;
+                let mut identical = false;
+                let mut offset = 0;
+                let count = records.scan(cancel, |line, row, _| {
+                    if let Some(row) = row {
+                        #[cfg(test)]
+                        ROWS_SCANNED.set(ROWS_SCANNED.get() + 1);
+                        if let Some(ids) = offsets.as_mut()
+                            && (ids.len() >= PREFIX_ROWS
+                                || ids.insert(message_id(&row)?.into(), offset).is_some())
+                        {
+                            offsets = None;
+                        }
+                        if row["id"] == candidate_id {
+                            matches += 1;
+                            identical = same_message(&row, &candidate);
+                        }
+                        if let Some(preview) = facts(&row) {
+                            latest_preview = Some(preview);
+                        }
+                        recent.push(row, line.len());
+                    }
+                    offset += line.len() as u64;
+                    Ok(())
+                })?;
+                (recent, latest_preview, matches, identical, count, offsets)
+            };
         if records.excluded().is_some() {
             return Err(StoreError::StreamStateInvalid);
         }
@@ -503,9 +813,8 @@ impl ConversationStore {
             if indexed != count {
                 return Err(StoreError::CommitUncertain);
             }
-            if matches == 0
-                && (records.revision != expected.history.content_revision
-                    || records.snapshot(Vec::new()).source_revision != expected.source_revision)
+            if (matches == 0 || matches!(expected, ExpectedSource::Execution(_)))
+                && !expected.matches(&records.snapshot(Vec::new()))
             {
                 return Err(StoreError::VersionChanged);
             }
@@ -522,6 +831,7 @@ impl ConversationStore {
 
         let mut records = records;
         if indexed < count {
+            offsets = None;
             // Prove both revision increments are available before making any
             // change when reconciliation is followed by a new append.
             let repaired = next_revision(records.revision)?;
@@ -529,6 +839,7 @@ impl ConversationStore {
                 next_revision(repaired)?;
             }
             let (metadata, encoded_meta) = publish_reconciled_index(
+                &held,
                 &records,
                 count,
                 repaired,
@@ -566,15 +877,11 @@ impl ConversationStore {
             metadata["title"] = json!(draft);
             metadata["titleSource"] = json!(source);
         }
-        update_metadata(
-            &mut metadata,
-            count + 1,
-            next,
-            at,
-            facts(&candidate).or(latest_preview),
-        );
+        let preview = facts(&candidate).or(latest_preview);
+        update_metadata(&mut metadata, count + 1, next, at, preview.clone());
         let (index, encoded_meta) = records.prepare_index(&metadata, cancel)?;
         records.check()?;
+        held.check()?;
         log::append_checked(
             &records.body,
             &encoded,
@@ -583,20 +890,57 @@ impl ConversationStore {
             cancel,
         )?;
         // From this point an error does not imply the body was rolled back.
+        let appended_version = offsets
+            .as_ref()
+            .and_then(|_| files::identity(&records.body).ok().flatten());
         after_body().map_err(|_| StoreError::CommitUncertain)?;
         log::publish_replacement(&records.index, index, &records.row.version, None, || {
+            held.check()?;
             if files::identity(&records.stream)? != records.stream_version {
                 return Err(StoreError::VersionChanged);
             }
             Ok(())
         })
         .map_err(|_| StoreError::CommitUncertain)?;
+        held.check().map_err(|_| StoreError::CommitUncertain)?;
         recent.push(candidate, encoded.len());
+        let mut snapshot = records
+            .published_snapshot(next, Some(&encoded_meta), None, Vec::new())
+            .map_err(|_| StoreError::CommitUncertain)?;
+        if let (Some(mut offsets), Some(body)) = (offsets, appended_version)
+            && offsets.len() < PREFIX_ROWS
+            && recent.bytes() <= PREFIX_RECEIPT_BYTES
+            && preview
+                .as_ref()
+                .is_none_or(|p| p.to_string().len() <= PREFIX_PREVIEW_BYTES)
+            && body.size
+                == records.body_version.as_ref().map_or(0, |v| v.size) + encoded.len() as u64
+            && records
+                .body_version
+                .as_ref()
+                .is_none_or(|v| v.dev == body.dev && v.ino == body.ino)
+            && let Some((published, tail)) = tail_stamp(&records.body, &encoded)
+            && published == body
+        {
+            offsets.insert(candidate_id.into(), body.size - encoded.len() as u64);
+            let prefix = AppendPrefix {
+                source: snapshot.source_revision.clone(),
+                body,
+                index_version: snapshot.index_version.clone(),
+                tail,
+                offsets,
+                preview,
+                recent: recent.clone(),
+                receipt_rows,
+            };
+            let mut cache = prefixes().lock().unwrap_or_else(|e| e.into_inner());
+            cache.push_front((records.body.clone(), prefix));
+            cache.truncate(PREFIX_SLOTS);
+        }
+        snapshot.history.messages = recent.into_rows();
         Ok((
             MessageCommit {
-                snapshot: records
-                    .published_snapshot(next, Some(&encoded_meta), None, recent.into_rows())
-                    .map_err(|_| StoreError::CommitUncertain)?,
+                snapshot,
                 already_committed: false,
             },
             metadata,
@@ -615,7 +959,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), cancel)?;
+        let held = recoverable_locks(&directory, Some(id), cancel)?;
         if files::identity(&directory.join(format!("{id}.stream.json")))?.is_some() {
             return Err(StoreError::StreamStateInvalid);
         }
@@ -636,7 +980,7 @@ impl ConversationStore {
         }
         let next = next_revision(records.revision)?;
         let (_, encoded) =
-            publish_reconciled_index(&records, count, next, at, latest_preview, cancel)?;
+            publish_reconciled_index(&held, &records, count, next, at, latest_preview, cancel)?;
         records.published_snapshot(next, Some(&encoded), None, recent.into_rows())
     }
     #[cfg(feature = "test-fixtures")]
@@ -649,11 +993,12 @@ impl ConversationStore {
     ) -> Result<MessageCommit, StoreError> {
         self.commit_inner(
             &expected.history.conversation_id,
-            Some(expected),
+            Some(ExpectedSource::Strict(expected)),
             message,
             at,
             None,
             false,
+            4096,
             || {
                 if crash {
                     std::process::exit(77)
@@ -666,6 +1011,7 @@ impl ConversationStore {
 }
 
 fn publish_reconciled_index(
+    held: &ConversationLocks,
     records: &ConversationRecords<'_>,
     count: u64,
     revision: u64,
@@ -685,7 +1031,223 @@ fn publish_reconciled_index(
         cancel,
     )?;
     log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
+        held.check()?;
         records.check()
     })?;
+    held.check().map_err(|_| StoreError::CommitUncertain)?;
     Ok((metadata, encoded))
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use std::{fs, time::Instant};
+
+    #[test]
+    fn shadow_classic_append_prefix() {
+        compare_classic_appends(12);
+    }
+
+    #[test]
+    #[ignore = "explicit 2000 durable commits on the caller's filesystem"]
+    fn shadow_classic_append_benchmark() {
+        compare_classic_appends(1000);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn shadow_execution_read_waits_for_index_publication() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("conversations");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("index.jsonl"),
+            b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+        )
+        .unwrap();
+        let store = ConversationStore::new(root.path());
+        let row = json!({"id":"one","role":"assistant","content":"committed"});
+        let (synced, paused) = mpsc::channel();
+        let (publish, resume) = mpsc::channel();
+        let (ahead, waiting) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let store = &store;
+            let row = &row;
+            let writer = scope.spawn(move || {
+                store
+                    .commit_inner(
+                        "shadow",
+                        None,
+                        row,
+                        "2026-12-01T00:00:00Z",
+                        None,
+                        true,
+                        0,
+                        || {
+                            synced.send(()).unwrap();
+                            resume.recv_timeout(timeout).unwrap();
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            });
+            paused.recv_timeout(timeout).unwrap();
+            let reader = scope.spawn(move || {
+                let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                    if id == "shadow" && phase == "body_ahead" {
+                        ahead.send(()).unwrap();
+                    }
+                });
+                store
+                    .fold_committed("shadow", Vec::new, |rows, value, _| {
+                        rows.push(value);
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            waiting.recv_timeout(timeout).unwrap();
+            assert!(!reader.is_finished());
+            publish.send(()).unwrap();
+            let (rows, snapshot) = reader.join().unwrap();
+            let (commit, _) = writer.join().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "one");
+            assert_eq!(rows[0]["content"], "committed");
+            assert_eq!(snapshot.source_revision, commit.snapshot.source_revision);
+        });
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn shadow_execution_read_cancels_before_index_publication() {
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("conversations");
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("index.jsonl"),
+            b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+        )
+        .unwrap();
+        let store = ConversationStore::new(root.path());
+        store
+            .commit_inner(
+                "shadow",
+                None,
+                &json!({"id":"one","role":"assistant","content":"committed"}),
+                "2026-12-01T00:00:00Z",
+                None,
+                true,
+                0,
+                || {
+                    std::thread::scope(|scope| {
+                        let (ahead, entered) = mpsc::channel();
+                        let (done, result) = mpsc::channel();
+                        let directory = &directory;
+                        scope.spawn(move || {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let signal = Arc::clone(&cancel);
+                            let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                                if id == "shadow" && phase == "body_ahead" {
+                                    signal.store(true, Ordering::Release);
+                                    ahead.send(()).unwrap();
+                                }
+                            });
+                            let records =
+                                ConversationRecords::open_execution_read(directory, "shadow")
+                                    .unwrap();
+                            let read = records
+                                .scan(Some(&cancel), |_, _, _| Ok(()))
+                                .and_then(|count| records.indexed_count(count));
+                            done.send(read).unwrap();
+                        });
+                        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                        // The writer still holds the index lock, whose wait budget is 2 s.
+                        assert_eq!(
+                            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+                            Err(StoreError::Cancelled)
+                        );
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    fn compare_classic_appends(n: u64) {
+        let run = |oracle: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ConversationStore::new(dir.path());
+            let records = dir.path().join("conversations");
+            fs::create_dir_all(&records).unwrap();
+            fs::write(
+                records.join("index.jsonl"),
+                b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+            )
+            .unwrap();
+            let at = "2026-12-01T00:00:00Z";
+            let t = Instant::now();
+            ROWS_SCANNED.set(0);
+            let mut receipts = Vec::new();
+            for i in 0..n {
+                if oracle {
+                    FORCE_SCAN.set(true);
+                }
+                let row =
+                    json!({"id":format!("r{i}"),"role":"assistant","content":format!("text {i}")});
+                let result = store.commit_classic_message("shadow", &row, at);
+                FORCE_SCAN.set(false);
+                receipts.push(result.unwrap());
+            }
+            let elapsed = t.elapsed();
+            eprintln!("classic oracle={oracle} old_rows={}", ROWS_SCANNED.get());
+            if oracle {
+                assert_eq!(ROWS_SCANNED.get(), n * (n - 1) / 2);
+            }
+            let body = fs::read(records.join("shadow.jsonl")).unwrap();
+            let index = fs::read(records.join("index.jsonl")).unwrap();
+            assert_eq!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r0","role":"assistant","content":"changed"}),
+                        at,
+                    )
+                    .unwrap_err(),
+                StoreError::VersionChanged
+            );
+            assert!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r3","role":"assistant","content":"text 3"}),
+                        at
+                    )
+                    .unwrap()
+                    .1
+            );
+            assert_eq!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r3","role":"assistant","content":"changed"}),
+                        at
+                    )
+                    .unwrap_err(),
+                StoreError::VersionChanged
+            );
+            (receipts, body, index, elapsed)
+        };
+        let (receipts, body, index, full) = run(true);
+        let (candidate, fast_body, fast_index, warm) = run(false);
+        assert_eq!(candidate, receipts);
+        assert_eq!(fast_body, body);
+        assert_eq!(fast_index, index);
+        eprintln!("classic N={n} full={full:?} consecutive={warm:?}");
+    }
 }

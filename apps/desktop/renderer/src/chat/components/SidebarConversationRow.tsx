@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { memo, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import type { CompactionState } from '../state/types';
 import {
@@ -63,34 +64,12 @@ function formatRelativeTime(iso: string | null | undefined, isZh: boolean): stri
 function PinIcon({ size = 13, filled = false }: { readonly size?: number; readonly filled?: boolean }) {
   if (filled) {
     return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="currentColor"
-        aria-hidden="true"
-      >
-        <path d="M8 3a1 1 0 0 0-.99 1.14L7.8 9.7l-2.5 2.5A1 1 0 0 0 5 12.9V15a1 1 0 0 0 1 1h5v6a1 1 0 1 0 2 0v-6h5a1 1 0 0 0 1-1v-2.1a1 1 0 0 0-.3-.7l-2.5-2.5 1.79-5.56A1 1 0 0 0 17 3H8Z" />
-      </svg>
+      <PeerIcon name="pinFilled" size={size} />
     );
   }
 
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 17v5" />
-      <path d="M8 3h8" />
-      <path d="m9 3 1 7-3 3v2h10v-2l-3-3 1-7" />
-    </svg>
+    <PeerIcon name="pin" size={size} />
   );
 }
 
@@ -335,13 +314,7 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
               aria-label={isZh ? '永久删除' : 'Delete permanently'}
               onClick={() => { void onDeleteConversation(conv.id); }}
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M3 6h18" />
-                <path d="M8 6V4h8v2" />
-                <path d="M19 6l-1 14H6L5 6" />
-                <path d="M10 11v6" />
-                <path d="M14 11v6" />
-              </svg>
+              <PeerIcon name="trash" size={13} />
             </button>
             <button
               type="button"
@@ -350,10 +323,7 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
               aria-label={isZh ? '恢复会话' : 'Restore chat'}
               onClick={() => { void onRestoreConversation(conv.id); }}
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M3 12a9 9 0 1 0 3-6.7" />
-                <path d="M3 4v6h6" />
-              </svg>
+              <PeerIcon name="restoreHistory" size={13} />
             </button>
           </>
         ) : (
@@ -375,11 +345,7 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
               disabled={isRunning || isCompactionVisible}
               onClick={() => { if (!isRunning && !isCompactionVisible) void onArchiveConversation(conv.id); }}
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="3" y="4" width="18" height="4" rx="1" />
-                <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8" />
-                <path d="M10 12h4" />
-              </svg>
+              <PeerIcon name="archive" size={13} />
             </button>
           </>
         )}

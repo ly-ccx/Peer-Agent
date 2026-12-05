@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { UpdateChannelPreference } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -10,11 +11,7 @@ import { Dropdown } from './Dropdown';
 
 function ExternalLinkIcon() {
   return (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-      <path d="M15 3h6v6" />
-      <path d="M10 14 21 3" />
-    </svg>
+    <PeerIcon name="externalLink" size={13} />
   );
 }
 
@@ -59,7 +56,7 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
         <div className="general-setting-row">
           <div className="general-setting-copy">
             <h3>{i18n.t('updater.settings.currentVersion')}</h3>
-            <p>v{status?.currentVersion ?? '0.0.0'}</p>
+            <p>{status?.currentVersion ? `v${status.currentVersion}` : (i18n.locale.startsWith('zh') ? '正在读取版本…' : 'Reading version…')}</p>
           </div>
           <div className="general-language-select">
             {isReady ? (
@@ -124,7 +121,7 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
           </div>
         </div>
 
-        {!status?.enabled ? (
+        {status?.enabled === false ? (
           <p className="general-setting-error">{i18n.t('updater.settings.disabledHint')}</p>
         ) : null}
       </SettingsGroup>

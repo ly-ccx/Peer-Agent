@@ -1,3 +1,4 @@
+import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 /**
  * 档案抽屉的纯状态。打开、定位和布局不碰 IPC。
  * 设置写入由调用方只经已有 IPC 发出。
@@ -23,7 +24,9 @@ export function clampDrawerWidth(width: number): number {
   return Math.min(DRAWER_MAX_WIDTH, Math.max(DRAWER_MIN_WIDTH, Math.round(width)));
 }
 
-export type DrawerTab = 'overview' | 'tasks' | 'objectives' | 'capabilities' | 'memory' | 'settings';
+export type DrawerSettingsTab = 'general' | 'brain' | 'memory' | 'permissions';
+export type DrawerTab = DrawerSettingsTab | 'tasks' | 'watch';
+export type DrawerRoute = DrawerTab | 'overview' | 'settings' | 'objectives' | 'capabilities' | 'tools';
 export type DrawerLayout = 'push' | 'cover';
 export type TaskGroup = 'needsYou' | 'running' | 'queued' | 'paused' | 'done';
 
@@ -98,6 +101,8 @@ export interface DrawerMemoryItem {
 }
 
 export interface MemoryRecord {
+  readonly scope?: string;
+  readonly revision?: string;
   readonly id: string;
   readonly kind: string;
   readonly text: string;
@@ -114,13 +119,19 @@ export interface MemoryFilter {
   readonly status: string;
 }
 
-const TABS = new Set<DrawerTab>(['overview', 'tasks', 'objectives', 'capabilities', 'memory', 'settings']);
+function normalizeDrawerTab(tab: unknown): DrawerTab {
+  switch (tab) {
+    case 'brain': case 'capabilities': case 'tools': return 'brain';
+    case 'memory': case 'permissions': case 'tasks': case 'watch': return tab;
+    default: return 'general';
+  }
+}
 const NEEDS_YOU = new Set(['waiting_user', 'result_ready']);
 const RUNNING = new Set(['starting', 'running', 'waiting_agent', 'stopping', 'awaiting_outcome', 'verifying']);
 const QUEUED = new Set(['queued']);
 
 export function closedDrawer(): DrawerMemory {
-  return { open: false, tab: 'overview', sessionId: null };
+  return { open: false, tab: 'general', sessionId: null };
 }
 
 export function drawerLayout(windowWidth: number): DrawerLayout {
@@ -147,16 +158,16 @@ export function drawerStorageKey(workspaceId: string): string {
   return `peer.projectAgent.drawer.${workspaceId}`;
 }
 
-export function openDrawer(memory: DrawerMemory, tab?: DrawerTab): DrawerMemory {
-  return { ...memory, open: true, tab: tab ?? memory.tab };
+export function openDrawer(memory: DrawerMemory, tab?: DrawerRoute): DrawerMemory {
+  return { ...memory, open: true, tab: normalizeDrawerTab(tab ?? memory.tab) };
 }
 
 export function closeDrawer(memory: DrawerMemory): DrawerMemory {
   return { ...memory, open: false };
 }
 
-export function selectDrawerTab(memory: DrawerMemory, tab: DrawerTab): DrawerMemory {
-  return { ...memory, open: true, tab };
+export function selectDrawerTab(memory: DrawerMemory, tab: DrawerRoute): DrawerMemory {
+  return openDrawer(memory, tab);
 }
 
 /** 拖拽落定宽度。只写合法值，避免把 NaN / 越界宽度带进持久化。 */
@@ -176,7 +187,7 @@ export function readDrawerMemory(workspaceId: string, store: DrawerStore): Drawe
   if (!raw) return closedDrawer();
   try {
     const parsed = JSON.parse(raw) as Partial<DrawerMemory>;
-    const tab = TABS.has(parsed.tab as DrawerTab) ? parsed.tab as DrawerTab : 'overview';
+    const tab = normalizeDrawerTab(parsed.tab);
     const rawWidth = (parsed as { width?: unknown }).width;
     const width = typeof rawWidth === 'number' && Number.isFinite(rawWidth)
       ? clampDrawerWidth(rawWidth)
@@ -195,7 +206,7 @@ export function readDrawerMemory(workspaceId: string, store: DrawerStore): Drawe
 export function writeDrawerMemory(workspaceId: string, memory: DrawerMemory, store: DrawerStore): void {
   // Opening and task/objective navigation belong to the current interaction.
   store.set(drawerStorageKey(workspaceId), JSON.stringify({
-    tab: memory.tab,
+    tab: memory.tab === 'watch' ? 'general' : memory.tab,
     ...(memory.width === undefined ? {} : { width: memory.width }),
   }));
 }
@@ -260,7 +271,8 @@ export function isTaskStatusSpinning(session: TaskStatusFacts): boolean {
 }
 
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
-  fallback = session.statusLabel || session.status): string {
+  fallback?: string): string {
+  const known = WORK_SESSION_STATUSES.find(status => status === session.status);
   if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
   if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
@@ -279,7 +291,7 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
     ? i18n.t(session.queueReason === 'dependency_failed'
       ? 'projectAgent.drawer.dependencyFailed' : 'projectAgent.drawer.queuedBehind',
       { tasks: session.queuedBehind.map(item => item.title).join(', ') })
-    : fallback;
+    : fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
 }
 
 function planInteger(value: unknown, minimum: number): value is number {
@@ -433,6 +445,8 @@ export function readMemoryRecords(raw: unknown): MemoryRecord[] {
     if (!id || !text) continue;
     items.push({
       id,
+      ...(readString(record.scope) ? {scope: readString(record.scope)} : {}),
+      ...(readString(record.revision) ? {revision: readString(record.revision)} : {}),
       kind: readString(record.kind) || 'fact',
       text,
       trust: readString(record.trust) || 'stated',

@@ -1,6 +1,6 @@
 [package]
 name = "peer-protocol"
-version = "0.1.0-rc.50"
+version = "0.1.0-rc.51"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -11,3 +11,4 @@ serde_json.workspace = true
 sha2.workspace = true
 ryu-js = "1.0.2"
 rust_decimal = { version = "1.40", default-features = false, features = ["std"] }
+ulid = "1"

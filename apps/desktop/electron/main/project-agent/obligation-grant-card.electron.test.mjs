@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest } from '../../../scripts/electron-test-launch.mjs';
 import { openWorkPanel } from '../../../scripts/bot-work-panel-checks.mjs';
 
 test('the authorization card stays in the Bot chat when the matter board is closed or showing outputs', { timeout: 90_000 }, async (t) => {
@@ -15,7 +15,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   delete env.ELECTRON_RUN_AS_NODE;
   let app;
   t.after(async () => { try { await app?.close(); } finally { rmSync(home, { recursive: true, force: true }); } });
-  app = await electron.launch({
+  app = await launchElectronTest({
     args: [fileURLToPath(new URL('../../../scripts/obligation-grant-card-electron.mjs', import.meta.url))],
     env, timeout: 30_000,
   });
@@ -33,9 +33,14 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   for (const title of ['旧记录甲', '旧记录乙', '死亡记录甲', '死亡记录乙']) {
     assert.equal(await four.getByText(title, { exact: true }).count(), 1);
   }
-  assert.match(await four.innerText(), /确认只停止跟进/);
-  assert.match(await four.innerText(), /不会写入停止回执/);
-  assert.match(await four.innerText(), /不会再出现在日常任务列表/);
+  assert.match(await four.innerText(), /停止跟进。执行结果仍未确认/);
+  assert.equal(await four.evaluate(node => getComputedStyle(node).borderRadius), '14px');
+  assert.equal(await four.locator('.approval-card-icon').evaluate(node => node.getBoundingClientRect().width), 30);
+  assert.equal(await four.locator('.approval-card-scope').innerText(), '仅对这批任务生效');
+  assert.deepEqual(await four.locator('.approval-card-actions button').allTextContents(), ['拒绝', '确认']);
+  assert.equal(await four.locator('.approval-card-actions button:disabled').count(), 0);
+  assert.match(await four.innerText(), /不会记录为已停止/);
+  assert.match(await four.innerText(), /从日常列表移除/);
   assert.equal(await page.getByText('待核实', { exact: false }).count(), 0);
   assert.equal(await page.locator('.bot-work-panel-toggle').getAttribute('data-needs-user'), 'true');
   await page.screenshot({ path: path.join(shots, 'chat-card.png') });
@@ -103,7 +108,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
 async function launch(home, mode) {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_OBLIGATION_CARD_MODE: mode };
   delete env.ELECTRON_RUN_AS_NODE;
-  return electron.launch({
+  return launchElectronTest({
     args: [fileURLToPath(new URL('../../../scripts/obligation-grant-card-electron.mjs', import.meta.url))],
     env, timeout: 30_000,
   });

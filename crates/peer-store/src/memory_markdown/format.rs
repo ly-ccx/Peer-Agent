@@ -27,6 +27,48 @@ pub struct MemoryFrontmatter {
     pub updated_at: String,
     pub expires_at: Option<String>,
     pub anchors: Vec<String>,
+    pub details: MemoryDetails,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub importance: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<Applicability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction_count: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<QuotedSource>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Applicability {
+    pub condition: Option<String>,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotedSource {
+    pub kind: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub quote: String,
 }
 
 pub(super) struct Parsed<'a> {
@@ -132,7 +174,9 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
         updated_at: String::new(),
         expires_at: None,
         anchors: Vec::new(),
+        details: MemoryDetails::default(),
     };
+    let mut details = serde_json::Map::new();
     let mut seen = BTreeSet::new();
     loop {
         let (key, marker) = next(&mut parser)?;
@@ -150,6 +194,16 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
                 | "updated_at"
                 | "expires_at"
                 | "anchors"
+                | "scope"
+                | "importance"
+                | "applicability"
+                | "created_at"
+                | "last_used_at"
+                | "use_count"
+                | "correction_count"
+                | "tags"
+                | "supersedes"
+                | "sources"
         ) {
             return Err(FormatError::yaml(marker, "unknown_key"));
         }
@@ -157,6 +211,22 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
             return Err(FormatError::yaml(marker, "duplicate_key"));
         }
         let (value, marker) = next(&mut parser)?;
+        if matches!(
+            key.as_str(),
+            "scope"
+                | "importance"
+                | "applicability"
+                | "created_at"
+                | "last_used_at"
+                | "use_count"
+                | "correction_count"
+                | "tags"
+                | "supersedes"
+                | "sources"
+        ) {
+            details.insert(key, detail_value(&mut parser, value, marker, 0)?);
+            continue;
+        }
         if key == "anchors" {
             if value != Event::SequenceStart(0, None) {
                 return Err(FormatError::yaml(marker, "expected_anchor_sequence"));
@@ -204,7 +274,93 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
     if next(&mut parser)?.0 != Event::DocumentEnd || next(&mut parser)?.0 != Event::StreamEnd {
         return Err(FormatError::yaml(marker, "multiple_documents"));
     }
+    metadata.details = serde_json::from_value(details.into())
+        .map_err(|_| FormatError::at_start("invalid_details"))?;
+    let details = &metadata.details;
+    if details.importance.is_some_and(|v| !(1..=5).contains(&v))
+        || details
+            .created_at
+            .iter()
+            .chain(&details.last_used_at)
+            .any(|v| OffsetDateTime::parse(v, &Rfc3339).is_err())
+        || details.tags.len() > 16
+        || details
+            .tags
+            .iter()
+            .any(|t| t.is_empty() || t.chars().count() > 64 || t.chars().any(char::is_whitespace))
+        || details.supersedes.iter().any(|id| !valid_memory_id(id))
+        || details.sources.iter().any(|s| {
+            s.quote.trim().is_empty() || s.reference.trim().is_empty() || s.kind.trim().is_empty()
+        })
+        || details
+            .applicability
+            .iter()
+            .flat_map(|a| &a.paths)
+            .any(|p| {
+                p.starts_with('/')
+                    || p.contains(['\\', ':'])
+                    || p.split('/').any(|s| matches!(s, "" | "." | ".."))
+            })
+    {
+        return Err(FormatError::at_start("invalid_details"));
+    }
     Ok(metadata)
+}
+
+fn detail_value<I: Iterator<Item = char>>(
+    parser: &mut Parser<I>,
+    event: Event,
+    marker: Marker,
+    depth: usize,
+) -> FormatResult<serde_json::Value> {
+    use serde_json::Value;
+    if depth > 4 {
+        return Err(FormatError::yaml(marker, "invalid_details"));
+    }
+    match event {
+        Event::SequenceStart(0, None) => {
+            let mut values = Vec::new();
+            loop {
+                let (event, at) = next(parser)?;
+                if event == Event::SequenceEnd {
+                    break;
+                }
+                values.push(detail_value(parser, event, at, depth + 1)?);
+            }
+            Ok(Value::Array(values))
+        }
+        Event::MappingStart(0, None) => {
+            let mut values = serde_json::Map::new();
+            loop {
+                let (event, at) = next(parser)?;
+                if event == Event::MappingEnd {
+                    break;
+                }
+                let key = scalar(event, at)?.0;
+                let (value, at) = next(parser)?;
+                if values
+                    .insert(key, detail_value(parser, value, at, depth + 1)?)
+                    .is_some()
+                {
+                    return Err(FormatError::yaml(at, "duplicate_key"));
+                }
+            }
+            Ok(Value::Object(values))
+        }
+        other => {
+            let (s, style) = scalar(other, marker)?;
+            if style == TScalarStyle::Plain {
+                if s == "null" {
+                    return Ok(Value::Null);
+                }
+                if let Ok(n) = s.parse::<u64>() {
+                    return Ok(n.into());
+                }
+            }
+            check_string_style(&s, style, marker)?;
+            Ok(Value::String(s))
+        }
+    }
 }
 
 fn next<I: Iterator<Item = char>>(parser: &mut Parser<I>) -> FormatResult<(Event, Marker)> {
@@ -299,6 +455,14 @@ pub(super) fn render(metadata: &MemoryFrontmatter, body: &str) -> Vec<u8> {
         result.push_str("anchors:\n");
         for anchor in &metadata.anchors {
             result.push_str(&format!("  - {}\n", quoted(anchor)));
+        }
+    }
+    if let Some(details) = serde_json::to_value(&metadata.details)
+        .expect("serializable metadata")
+        .as_object()
+    {
+        for (key, value) in details {
+            result.push_str(&format!("{key}: {value}\n"));
         }
     }
     result.push_str("---\n");

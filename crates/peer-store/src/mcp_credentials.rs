@@ -1,5 +1,5 @@
 //! MCP metadata only. Secret resolution and legacy decryption never live here.
-use crate::{DirectoryLock, StoreError, durable_jsonl, files};
+use crate::{DirectoryLock, StoreError, durable_jsonl};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -19,8 +19,7 @@ impl McpCredentialStore {
         }
     }
     fn source(&self) -> Result<(String, Value), StoreError> {
-        let before = files::identity(&self.file)?;
-        let raw = files::read(&self.file, 1024 * 1024)?;
+        let (revision, raw) = crate::mcp_inventory::read_mcp_file(&self.file, "mcp_credentials")?;
         let value = match raw {
             None => json!({"version":2,"credentials":[]}),
             Some(raw) => {
@@ -37,10 +36,7 @@ impl McpCredentialStore {
                 .value
             }
         };
-        if files::identity(&self.file)? != before {
-            return Err(StoreError::VersionChanged);
-        }
-        Ok((files::fingerprint(&[before]), value))
+        Ok((revision, value))
     }
     pub fn revision(&self) -> Result<String, StoreError> {
         self.source().map(|v| v.0)

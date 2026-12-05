@@ -237,7 +237,7 @@
 .bot-work-panel-link { color: var(--graphite-soft); font-size: 12.5px; }
 .bot-work-panel-git summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
 .bot-work-panel-git { position: relative; border-block-start: 1px solid var(--chrome-hairline); }
-.bot-work-panel-git summary { padding-inline-end: var(--space-9); }
+.bot-work-panel-git summary { padding-inline-end: var(--space-10); }
 .bot-work-panel-git-summary { display: flex; min-width: 0; gap: var(--space-2); align-items: baseline; }
 .bot-work-panel-git-summary > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--graphite-base); }
 .bot-work-panel-git-summary > span { flex: none; }
@@ -260,7 +260,6 @@
 .bot-work-panel-material > svg { flex: none; color: var(--graphite-soft); }
 .bot-work-panel-feedback { margin-block: var(--space-2); font-size: var(--ui-font-caption); color: var(--graphite-soft); }
 .bot-work-panel-feedback p { margin: 0 0 var(--space-2); }
-.bot-work-panel-back { display: flex; align-items: center; gap: var(--space-2); min-height: var(--ui-control-height-compact); margin-bottom: var(--space-2); padding: 0; border: 0; color: var(--graphite-base); background: transparent; font: inherit; font-size: var(--ui-font-meta); cursor: pointer; }
 .bot-work-panel :is(button, summary, [tabindex]):focus-visible, .bot-work-panel-toggle:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: var(--ui-focus-offset); }
 .bot-work-material-preview { display: flex; flex-direction: column; gap: var(--space-3); width: min(44rem, calc(100vw - var(--space-8))); max-height: calc(100dvh - var(--space-10)); overflow: auto; padding: var(--space-5); border-radius: var(--ui-radius-modal); background: var(--paper-sheet); }
 .bot-work-material-preview.is-code { width: min(64rem, calc(100vw - var(--space-8))); }

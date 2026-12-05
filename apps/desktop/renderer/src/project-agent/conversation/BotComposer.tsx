@@ -2,19 +2,21 @@ import { useInputPrediction } from '../../chat/hooks/useInputPrediction';
 import { ComposerInputSuggestion } from '../../chat/components/ComposerInputSuggestion';
 import { ResourceFeedbackCards } from './ResourceFeedbackCards';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { QuoteChip } from './QuoteChip';
 import { PeerIcon } from '../../ui/icons';
-import type { InputDraftValue } from '@peer-agent/protocol';
+import type { InputDraftValue, ResourceFeedback } from '@peer-agent/protocol';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { getClipboardFiles } from '../../chat/state/quickChatAttachments';
 import { useComposerAttachments } from './useComposerAttachments';
 import { BotAttachments } from './BotAttachments';
 
+const EMPTY_FEEDBACK: readonly ResourceFeedback[] = [];
+
 export function BotComposer({
   i18n,
   botName,
-  draft, onDraftChange, ready,
+  draft, onDraftChange, ready, waitingForModel,
   quote,
   quoteSource,
   onQuoteLocate,
@@ -43,6 +45,7 @@ export function BotComposer({
   readonly draft: InputDraftValue;
   readonly onDraftChange: (patch: Partial<InputDraftValue>) => void;
   readonly ready: boolean;
+  readonly waitingForModel?: boolean;
   readonly quote: string;
   readonly quoteSource?: string | null;
   readonly onQuoteLocate?: () => void;
@@ -63,23 +66,28 @@ export function BotComposer({
   readonly onOpenTaskRef?: (sessionId: string) => void;
 }) {
   const text = draft.text;
-  const setText = (text: string) => onDraftChange({ text });
+  const setText = useCallback((text: string) => onDraftChange({ text }), [onDraftChange]);
   const composition = useCompositionGuard();
   const [dragging, setDragging] = useState(false);
   const [permissionSaving, setPermissionSaving] = useState(false);
   const uploads = useComposerAttachments(i18n.locale.startsWith('zh'), { attachments: draft.attachments, onChange: attachments => onDraftChange({ attachments }) });
+  const resourceFeedback = draft.resourceFeedback ?? EMPTY_FEEDBACK;
+  const removeFeedback = useCallback((id: string) => {
+    onDraftChange({ resourceFeedback: resourceFeedback.filter(row => row.id !== id) });
+  }, [onDraftChange, resourceFeedback]);
   const fileInput = useRef<HTMLInputElement>(null);
   const trimmed = text.trim();
   const taskRefs = draft.taskRefs ?? [];
   const resourceRecipientChanged = !!resourceRecipientConversationId && !!draft.resourceFeedback?.some(row => row.recipient.conversationId !== resourceRecipientConversationId);
-  const hasContent = Boolean(trimmed) || uploads.attachments.length > 0 || taskRefs.length > 0 || !!draft.resourceFeedback?.some(row => row.resource.kind === 'interactive');
+  const hasContent = Boolean(trimmed) || uploads.attachments.length > 0 || taskRefs.length > 0 || !!draft.resourceFeedback?.some(row => row.resource.kind === 'interactive' || row.selection.kind === 'design');
   const tooLong = trimmed.length > 100_000;
   const prompt = i18n.t('projectAgent.chat.placeholder', { name: botName });
+  const modelWaitId = useId();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const prediction = useInputPrediction({ textareaRef, text, setText, surface: 'desktop_bot',
     workspaceId: predictionContext?.workspaceId ?? '', conversationId: predictionContext?.conversationId ?? '',
     contextVersion: predictionContext?.version ?? '', quoteMessageId: predictionContext?.quoteMessageId,
-    eligible: !!predictionContext?.eligible && ready && !generating && !modelUpdating && !permissionSaving
+    eligible: !!predictionContext?.eligible && ready && !waitingForModel && !generating && !modelUpdating && !permissionSaving
       && !uploads.reading && !uploads.attachments.length && !draft.resourceFeedback?.length && !resourceRecipientChanged });
   useLayoutEffect(() => {
     if (!draftRequest || !ready) return;
@@ -92,7 +100,8 @@ export function BotComposer({
   }, [draftRequest?.id, ready]);
 
   function send() {
-    if (!ready || resourceRecipientChanged || !hasContent || tooLong || uploads.isReading() || modelUpdating || permissionSaving || composition.active()) return;
+    if (!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.isReading()
+      || modelUpdating || permissionSaving || composition.active() || prediction.isEditingComposition()) return;
     prediction.invalidate();
     onSend();
   }
@@ -122,8 +131,8 @@ export function BotComposer({
         send();
       }}
     >
-      <ResourceFeedbackCards rows={draft.resourceFeedback ?? []} botName={botName} conversationId={resourceRecipientConversationId} isZh={i18n.locale.startsWith('zh')}
-        onRemove={id => onDraftChange({ resourceFeedback: (draft.resourceFeedback ?? []).filter(row => row.id !== id) })} />
+      <ResourceFeedbackCards rows={resourceFeedback} botName={botName} conversationId={resourceRecipientConversationId} isZh={i18n.locale.startsWith('zh')}
+        onRemove={removeFeedback} />
       {taskRefs.length > 0 ? (
         <div className="bot-composer-task-refs" aria-label={i18n.locale.startsWith('zh') ? '已引用的任务' : 'Referenced tasks'}>
           {taskRefs.map((ref) => (
@@ -166,7 +175,7 @@ export function BotComposer({
       <div className="composer-input-field">
         <textarea
           ref={textareaRef}
-          value={text}
+          value={prediction.editorText}
           disabled={!ready}
           rows={1}
           placeholder={prediction.isPresented ? '' : prompt}
@@ -208,9 +217,11 @@ export function BotComposer({
           {branchPill}
         </div>
         <div className="bot-composer-actions">
-          {modelControls}
+          {waitingForModel ? <span className="bot-model-wait" id={modelWaitId} role="status">
+            {i18n.t('globalBot.connect.waiting')}
+          </span> : modelControls}
           {generating ? <button type="button" className="bot-stop-response" disabled={stopping} title={i18n.t('projectAgent.chat.stopHint')} aria-label={i18n.t(stopping ? 'projectAgent.chat.stopping' : 'projectAgent.chat.stop')} onClick={onStop}><PeerIcon name="stop" size={15} /></button> : null}
-          {!generating || hasContent ? <button type="submit" disabled={!ready || resourceRecipientChanged || !hasContent || tooLong || uploads.reading || modelUpdating || permissionSaving} aria-label={i18n.t('projectAgent.chat.send')} title={i18n.t('projectAgent.chat.send')}><PeerIcon name="send" size={17} /></button> : null}
+          {!generating || hasContent ? <button type="submit" disabled={!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.reading || modelUpdating || permissionSaving} aria-label={i18n.t('projectAgent.chat.send')} title={i18n.t(waitingForModel ? 'globalBot.connect.waiting' : 'projectAgent.chat.send')} aria-describedby={waitingForModel ? modelWaitId : undefined}><PeerIcon name="send" size={17} /></button> : null}
         </div>
       </div>
     </form>

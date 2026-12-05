@@ -31,7 +31,9 @@ test('diagnostic snapshots are fresh copies and never repair corrupt registry fi
     assert.equal(readFileSync(filePath, 'utf8'), '{broken');
     assert.deepEqual(readdirSync(dir), ['registry.json']);
     assert.equal(registry.get(entry.workspaceId), null);
-    assert.ok(readdirSync(dir).some(name => name.includes('.corrupt-')));
+    assert.deepEqual(registry.list(), []);
+    assert.equal(readFileSync(filePath, 'utf8'), '{broken');
+    assert.deepEqual(readdirSync(dir), ['registry.json']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

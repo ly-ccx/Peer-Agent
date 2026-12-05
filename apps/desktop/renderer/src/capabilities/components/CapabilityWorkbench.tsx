@@ -1,3 +1,5 @@
+import type { TranslationKey } from '@peer-agent/i18n';
+import { useDesktopI18n } from '../../app/I18nContext';
 import { useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
 import type { CapabilityManifest } from '@peer-agent/protocol';
 import { useId, useMemo, useState } from 'react';
@@ -18,9 +20,9 @@ import { CapabilityTabs } from './CapabilityTabs';
 import { McpSettingsPanel } from '../../app/components/McpSettingsPanel';
 import { SkillsPanel } from './SkillsPanel';
 
-const TAB_DESCRIPTIONS: Record<CapabilityWorkbenchTab, string> = {
-  skills: 'Skill 由云端 Agent 调度，描述任务编排、确认点和所需能力；本地 Skill 依赖客户端授权能力执行。',
-  mcp: 'MCP 是工具/资源/提示通信协议；云端 MCP 直连云 Agent，本地 MCP 通过客户端授权链调度。',
+const TAB_DESCRIPTIONS: Record<CapabilityWorkbenchTab, TranslationKey> = {
+  skills: 'skillMarket.skillIntro',
+  mcp: 'skillMarket.mcpIntro',
 };
 
 function firstItemForTab(items: readonly CapabilityWorkbenchItem[], tab: CapabilityWorkbenchTab) {
@@ -32,6 +34,7 @@ export function CapabilityWorkbench({
 }: {
   readonly capabilities: readonly CapabilityManifest[];
 }) {
+  const i18n = useDesktopI18n();
   const navigate = useGuardedNavigation();
   const items = useMemo(() => buildCapabilityWorkbenchItems(capabilities), [capabilities]);
   const baseCounts = useMemo(() => countCapabilityWorkbenchItems(items), [items]);
@@ -69,13 +72,13 @@ export function CapabilityWorkbench({
               onClick={() => setSkillsUploadOpen(true)}
             >
               <PeerIcon name="plus" size={14} />
-              上传技能
+              {i18n.t('skillMarket.fromFile')}
             </button>
           )}
         </div>
 
-        {installed.error ? <p className="ui-form-feedback" role="status">数量暂未更新 <button type="button" className="ui-button is-compact" onClick={() => void installed.reload()}>重新读取</button></p> : null}
-        <p className="capability-hero-copy">{TAB_DESCRIPTIONS[activeTab]}</p>
+        {installed.error ? <p className="ui-form-feedback" role="status">{i18n.t('skillMarket.countStale')} <button type="button" className="ui-button is-compact" onClick={() => void installed.reload()}>{i18n.t('skillMarket.reload')}</button></p> : null}
+        <p className="capability-hero-copy">{i18n.t(TAB_DESCRIPTIONS[activeTab])}</p>
 
         <div className="capability-sections" role="tabpanel" id={`${tabsId}-panel`} aria-labelledby={`${tabsId}-tab-${activeTab}`} tabIndex={0}>
           {activeTab === 'skills' ? (

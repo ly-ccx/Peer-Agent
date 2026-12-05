@@ -1827,6 +1827,32 @@ pub fn read_coordination_read_model_buckets(
     workspace_id: &str,
     buckets: &[&str],
 ) -> Result<CoordinationBuckets, (&'static str, &'static str)> {
+    read_coordination_buckets(data_home, workspace_id, buckets, None)
+}
+
+pub(crate) fn read_published_coordination_snapshot(
+    data_home: &Path,
+    workspace_id: &str,
+    buckets: &[&str],
+    generation: &str,
+) -> Result<CoordinationBuckets, ProjectError> {
+    let read = || read_coordination_buckets(data_home, workspace_id, buckets, Some(generation));
+    // Publication can retire the old database after we read its pointer.
+    for _ in 0..2 {
+        match read() {
+            Err((_, "coordination_index_missing")) => continue,
+            result => return result.map_err(|(_, cause)| ProjectError::code(cause)),
+        }
+    }
+    read().map_err(|(_, cause)| ProjectError::code(cause))
+}
+
+fn read_coordination_buckets(
+    data_home: &Path,
+    workspace_id: &str,
+    buckets: &[&str],
+    generation: Option<&str>,
+) -> Result<CoordinationBuckets, (&'static str, &'static str)> {
     if workspace_id.is_empty() || !is_valid_workspace_id(workspace_id) {
         return Err(("obligation_store_unreadable", "obligation_store_unreadable"));
     }
@@ -1861,6 +1887,13 @@ pub fn read_coordination_read_model_buckets(
     if pointer["schemaVersion"].as_u64() != Some(1) {
         return Err(("obligation_store_unreadable", "coordination_index_corrupt"));
     }
+    let recovering = (
+        "obligation_store_unreadable",
+        "coordination_read_recovering",
+    );
+    if generation.is_some_and(|expected| pointer["generation"] != expected) {
+        return Err(recovering);
+    }
     let Some(file_name) = pointer["file"].as_str() else {
         return Err(("obligation_store_unreadable", "coordination_index_corrupt"));
     };
@@ -1878,7 +1911,23 @@ pub fn read_coordination_read_model_buckets(
         &sqlite_file,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
+    .map_err(|_| {
+        if generation.is_some() && !sqlite_file.exists() {
+            ("obligation_store_unreadable", "coordination_index_missing")
+        } else {
+            ("obligation_store_unreadable", "obligation_store_unreadable")
+        }
+    })?;
+    if let Some(expected) = generation {
+        let stored = conn
+            .query_row("SELECT value FROM meta WHERE id='generation'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| recovering)?;
+        if serde_json::from_str::<String>(&stored).ok().as_deref() != Some(expected) {
+            return Err(recovering);
+        }
+    }
     let placeholders = vec!["?"; buckets.len()].join(", ");
     let sql = format!("SELECT bucket, id, value FROM objects WHERE bucket IN ({placeholders})");
     let mut stmt = conn

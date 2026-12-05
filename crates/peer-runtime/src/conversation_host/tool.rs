@@ -45,7 +45,52 @@ impl UnpreparedRejection<'_> {
     }
 }
 
+pub(super) struct ToolSettlement {
+    name: String,
+    capability: String,
+    call_id: String,
+    dispatch: String,
+    message_id: String,
+    args: Value,
+    write_scope: Option<Value>,
+    scopes: Vec<peer_protocol::ExecutionResourceScope>,
+    approval_flags: (bool, bool, bool),
+    grant: ToolGrant,
+    hook: hooks::Hooks,
+    evidence: Option<Value>,
+    kind: crate::providers::ToolOutputKind,
+    is_user_input: bool,
+    input_unavailable: bool,
+}
+
 impl Host<'_> {
+    fn commit_tool_patch(
+        &self,
+        phase: &str,
+        call: &str,
+        source: &HistorySnapshot,
+        message: &str,
+        patch: &Value,
+    ) -> Result<HistorySnapshot, HostError> {
+        let at = now();
+        let commit = if self.browser_dispatch {
+            self.store
+                .commit_browser_dispatch_terminal(source, message, patch, &at)
+        } else {
+            self.store
+                .commit_execution_terminal(source, message, patch, &at, None)
+        }
+        .inspect_err(|error| {
+            let digest = Sha256::digest(call.as_bytes());
+            eprintln!(
+                "{} host=conversation phase={phase} call_hash={:x}",
+                error.code(),
+                u64::from_be_bytes(digest[..8].try_into().unwrap())
+            );
+        })?;
+        Ok(commit.snapshot)
+    }
+
     pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
         self.check_delegated_action_gate()?;
         self.admit_worker_checkout()?;
@@ -276,7 +321,10 @@ impl Host<'_> {
         if self.direct_writes_closed
             && matches!(
                 permission,
-                ProviderPermission::FileWrite | ProviderPermission::Shell | ProviderPermission::Mcp
+                ProviderPermission::FileWrite
+                    | ProviderPermission::ProjectWrite
+                    | ProviderPermission::Shell
+                    | ProviderPermission::Mcp
             )
         {
             return self
@@ -314,11 +362,14 @@ impl Host<'_> {
             capability: &capability,
             args: &args,
             tool: &call.name,
+            cwd: effect.working_directory(),
             write_scope: write_scope.as_ref(),
             requires_process_approval: effect.requires_process_approval(),
+            requires_once_approval: effect.requires_once_approval(),
+            requires_scoped_approval: effect.requires_scoped_approval(),
             resource_scopes: &scopes,
         };
-        let mut hook =
+        let hook =
             if is_user_input || self.worker.is_some() || goal_intake.denial(&self.home).is_some() {
                 hooks::Hooks::default()
             } else {
@@ -361,6 +412,8 @@ impl Host<'_> {
         // A real permission fact is canonical before dispatch can be confirmed.
         if grant.facts["granted"] == true {
             self.source_current()?;
+            #[cfg(feature = "test-fixtures")]
+            super::execution_fixture::at("grant_source", &self.identity.conversation_id, &call_id)?;
             let grants_patch = if self.worker.is_none()
                 && let Some(pa) = &mut self.prepared_assistant
             {
@@ -369,13 +422,24 @@ impl Host<'_> {
             } else {
                 json!({"permissionGrants":[grant.facts]})
             };
-            self.expected = self
-                .store
-                .commit_terminal_message(&self.expected, &message_id, &grants_patch, &now(), None)?
-                .snapshot;
+            self.expected = self.commit_tool_patch(
+                "grant",
+                &call_id,
+                &self.expected,
+                &message_id,
+                &grants_patch,
+            )?;
         }
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_grant");
+        let browser_cancelled = peer_protocol::browser::BrowserCapability::from_id(&capability)
+            .is_some()
+            && grant.facts["reason"] == "permission_cancelled";
+        let approval_flags = (
+            operation.requires_process_approval,
+            operation.requires_once_approval,
+            operation.requires_scoped_approval,
+        );
         let (outcome, interrupted, background) = if grant.facts["granted"] == true {
             self.dispatch_tool(effect, &mut grant, &dispatch, &scopes)
                 .await?
@@ -384,13 +448,15 @@ impl Host<'_> {
         } else {
             (
                 EffectOutcome {
-                    status: if grant.terminal == Some(HostError("CANCELLED")) {
+                    status: if browser_cancelled || grant.terminal == Some(HostError("CANCELLED")) {
                         "cancelled"
                     } else {
                         "denied"
                     },
                     output: json!({}),
-                    error: Some(if hook.ended_interruption {
+                    error: Some(if browser_cancelled {
+                        "CANCELLED"
+                    } else if hook.ended_interruption {
                         hook.error
                             .map(|error| error.0)
                             .unwrap_or("hook_interrupted")
@@ -439,8 +505,86 @@ impl Host<'_> {
                 false,
             )
         };
+        let settlement = ToolSettlement {
+            name: call.name,
+            capability,
+            call_id: call_id.clone(),
+            dispatch,
+            message_id,
+            args,
+            write_scope,
+            scopes,
+            approval_flags,
+            grant,
+            hook,
+            evidence,
+            kind,
+            is_user_input,
+            input_unavailable,
+        };
+        if let Some(pending) = self.browser_dialog.as_mut()
+            && pending.write.tool_call_id == call_id
+            && pending.original.is_none()
+        {
+            let interim = json!({"status":"dialog_pending","toolCallId":call_id,"capabilityId":settlement.capability,
+                "error":{"code":"browser_dialog_required"},
+                "output":{"status":"dialog_pending","settled":false,"nextTool":"browser_dialog",
+                    "dialogId":pending.notice.dialog_id,"kind":pending.notice.kind,"profileId":pending.profile,
+                    "origin":pending.notice.origin,"untrusted":true}});
+            pending.original = Some(settlement);
+            self.remember_direct_result(&call_id, &interim, Some(""), true);
+            return Ok(ToolStep::Continue(call_id));
+        }
+        self.complete_tool(settlement, outcome, interrupted, background)
+            .await
+    }
+
+    pub(super) async fn complete_tool(
+        &mut self,
+        settlement: ToolSettlement,
+        outcome: EffectOutcome,
+        interrupted: Option<HostError>,
+        background: bool,
+    ) -> Result<ToolStep, HostError> {
+        let ToolSettlement {
+            name,
+            capability,
+            call_id,
+            dispatch,
+            message_id,
+            args,
+            write_scope,
+            scopes,
+            approval_flags,
+            grant,
+            mut hook,
+            evidence,
+            kind,
+            is_user_input,
+            input_unavailable,
+        } = settlement;
+        let operation = permission::PermissionCall {
+            call: &call_id,
+            capability: &capability,
+            tool: &name,
+            args: &args,
+            cwd: None,
+            write_scope: write_scope.as_ref(),
+            resource_scopes: &scopes,
+            requires_process_approval: approval_flags.0,
+            requires_once_approval: approval_flags.1,
+            requires_scoped_approval: approval_flags.2,
+        };
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_effect");
+        #[cfg(feature = "test-fixtures")]
+        if outcome.ended && !outcome.not_dispatched {
+            super::execution_fixture::at(
+                "effect_observed",
+                &self.identity.conversation_id,
+                &call_id,
+            )?;
+        }
         let observation = if self
             .worker
             .as_ref()
@@ -455,7 +599,7 @@ impl Host<'_> {
         } else {
             None
         };
-        let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",call.name,outcome.status),"artifactRefs":outcome.artifacts}});
+        let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",name,outcome.status),"artifactRefs":outcome.artifacts}});
         if let Some(extra) = evidence.filter(|_| grant.read_path_error.is_none()) {
             result["evidence"]
                 .as_object_mut()
@@ -478,7 +622,7 @@ impl Host<'_> {
         if let Some(error) = grant.read_path_error {
             result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["summary"] =
-                json!(format!("{}: not dispatched ({})", call.name, error.0));
+                json!(format!("{}: not dispatched ({})", name, error.0));
         }
         if !grant.additional.is_empty() {
             result["evidence"]["readScopeDecisions"] = json!(grant.additional);
@@ -502,6 +646,26 @@ impl Host<'_> {
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;
         }
+        let current_observation =
+            (kind == crate::providers::ToolOutputKind::TurnObservation).then(|| {
+                let output = std::mem::take(&mut result["output"]);
+                let source_version = format!("{:x}", Sha256::digest(output.to_string().as_bytes()));
+                result["evidence"]["observation"] = json!({
+                    "sourceVersion": source_version,
+                    "workspaceId": output["bot"]["workspaceId"],
+                    "count": output["items"].as_array().map(Vec::len),
+                    "hasNextPage": output["nextCursor"].is_string(),
+                    "truncated": output["truncated"],
+                });
+                result["output"] = json!({
+                    "ok": output["ok"],
+                    "kind": "cross_project_observation",
+                    "count": output["items"].as_array().map(Vec::len),
+                    "truncated": output["truncated"],
+                    "code": output["code"],
+                });
+                output
+            });
         let mut hook_interrupted = None;
         let mut hook_unproven = None;
         if self.worker.is_none()
@@ -561,7 +725,9 @@ impl Host<'_> {
         self.tool_facts(
             &message_id,
             &call_id,
-            &call.name,
+            &dispatch,
+            &name,
+            &capability,
             &args,
             &result,
             &all_grants,
@@ -576,7 +742,7 @@ impl Host<'_> {
                     conversation_id: &self.identity.conversation_id,
                     plan_id: self.worker.as_ref().map(|worker| worker.lease.plan_id()),
                     stream_id: Some(&self.identity.stream_id),
-                    tool_name: &call.name,
+                    tool_name: &name,
                     capability_id: &capability,
                     tool_call_id: &call_id,
                     grant: &grant.facts,
@@ -615,7 +781,17 @@ impl Host<'_> {
             return Err(error);
         }
         self.settle_tool_claim_after_effect(&call_id)?;
-        self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), false);
+        let live_result = current_observation.map(|output| {
+            let mut live = result.clone();
+            live["output"] = output;
+            live
+        });
+        self.remember_direct_result(
+            &call_id,
+            live_result.as_ref().unwrap_or(&result),
+            evidence_ref.as_deref(),
+            false,
+        );
         if let (Some(worker), Some(observation)) = (&mut self.worker, observation) {
             worker.observe(observation);
         }
@@ -647,23 +823,48 @@ impl Host<'_> {
         }
         Ok(ToolStep::Continue(call_id))
     }
+    #[allow(clippy::too_many_arguments)]
     fn tool_facts(
         &mut self,
         message_id: &str,
         call: &str,
+        dispatch: &str,
         tool: &str,
+        capability: &str,
         args: &Value,
         result: &Value,
         grants: &[Value],
     ) -> Result<(), HostError> {
-        let fresh = self
+        let (fresh, siblings) = self
             .store
-            .read_committed_message(&self.identity.conversation_id, message_id)?;
+            .read_tool_intent(&self.identity.conversation_id, message_id)?;
         // Accept only a late factual update to this exact owned intent. This
         // cannot rebase cognition or authorize another effect after foreign input.
-        if fresh.source_revision != self.expected.source_revision {
+        if !fresh.same_execution_source(&self.expected) {
             self.owned.cancel();
+            let run = self
+                .store
+                .read_conversation_execution(&self.identity.conversation_id)?
+                .ok_or(HostError("conversation_execution_changed"))?;
+            let digest = peer_protocol::approval_args_digest(args)
+                .map_err(|_| HostError("permission_arguments_invalid"))?;
+            if !fresh.same_authority_after_content_commit(&self.expected)
+                || run.identity != self.identity
+                || run.owner != *self.run.owner()
+                || !run.pending_tools.iter().any(|pending| {
+                    pending.tool_call_id == call
+                        && pending.dispatch_id == dispatch
+                        && pending.args_digest == digest
+                        && pending.message_id == message_id
+                        && pending.capability_id == capability
+                        && pending.phase != peer_protocol::ConversationDispatchPhase::OutcomeUnknown
+                })
+            {
+                return Err(HostError("conversation_execution_changed"));
+            }
         }
+        #[cfg(feature = "test-fixtures")]
+        super::execution_fixture::at("result_source", &self.identity.conversation_id, call)?;
         let row = fresh
             .history
             .messages
@@ -679,80 +880,113 @@ impl Host<'_> {
             .ok_or(HostError("conversation_tool_intent_changed"))?;
         if row["role"] != "assistant"
             || row["streamId"] != self.identity.stream_id
-            || original["args"] != *args
+            || if peer_protocol::browser::BrowserCapability::from_id(capability).is_some() {
+                let digest = peer_protocol::approval_args_digest(args)
+                    .map_err(|_| HostError("permission_arguments_invalid"))?;
+                !peer_protocol::browser::matches_recorded_arguments(
+                    capability,
+                    &original["args"],
+                    &digest,
+                )
+            } else {
+                original["args"] != *args
+            }
             || original["tool"] != tool
             || original.get("result").is_some_and(|r| r != result)
         {
             return Err(HostError("conversation_tool_intent_changed"));
         }
-        let prepared_mode = self.worker.is_none() && self.prepared_assistant.is_some();
-        if !prepared_mode {
-            let expected_grants = if grants.first().is_some_and(|g| g["granted"] == true) {
-                json!([grants[0]])
-            } else {
-                json!([])
-            };
-            // Late outcomes may finish the exact intent whose Grant was persisted
-            // before dispatch. Foreign authorization edits cannot be overwritten.
-            if row["permissionGrants"] != expected_grants
-                && !(original.get("result") == Some(result)
-                    && row["permissionGrants"] == json!(grants))
-            {
-                return Err(HostError("conversation_tool_intent_changed"));
+        let prepared = self
+            .prepared_assistant
+            .as_ref()
+            .filter(|_| self.worker.is_none());
+        let expected_grants = match prepared {
+            Some(assistant) => assistant.permission_grants.clone(),
+            None if grants.first().is_some_and(|grant| grant["granted"] == true) => {
+                vec![grants[0].clone()]
+            }
+            None => Vec::new(),
+        };
+        let mut merged_grants = expected_grants.clone();
+        for grant in grants {
+            let stored = grant["grantId"]
+                .as_str()
+                .and_then(|id| merged_grants.iter().find(|g| g["grantId"] == id));
+            match stored {
+                Some(existing) if existing != grant => {
+                    return Err(HostError("conversation_tool_intent_changed"));
+                }
+                Some(_) => {}
+                None => merged_grants.push(grant.clone()),
             }
         }
+        // A previously recorded identical result can already own the final grant list.
+        // A late observed result cannot replace a foreign authorization.
+        // Prepared assistant rows created by older clients can omit the grant
+        // array until the first decision is published.
+        let original_grants = match row.get("permissionGrants") {
+            None if prepared.is_some() => expected_grants.is_empty(),
+            Some(stored) => stored == &json!(expected_grants),
+            None => false,
+        };
+        if !original_grants
+            && !(original.get("result") == Some(result)
+                && row["permissionGrants"] == json!(merged_grants))
+        {
+            return Err(HostError("conversation_tool_intent_changed"));
+        }
+        let prepared_mode = prepared.is_some();
         let mut segments = row["segments"].as_array().unwrap().clone();
         let ended_at_ms = crate::capability::milliseconds(&now()).unwrap_or(0);
         let mut matched = 0;
         for segment in &mut segments {
             if segment["type"] == "tool-call" && segment["toolCallId"] == call {
                 matched += 1;
-                segment["result"] = result.clone();
-                if prepared_mode {
+                if prepared_mode && segment.get("result").is_none() {
                     segment["endedAtMs"] = json!(ended_at_ms);
                     if let Some(started) = segment["startedAtMs"].as_i64() {
                         segment["durationMs"] = json!((ended_at_ms - started).max(0));
                     }
                 }
+                segment["result"] = result.clone();
             }
         }
         if matched != 1 {
             return Err(HostError("conversation_tool_intent_changed"));
         }
-        let merged_grants = if self.worker.is_none()
-            && let Some(pa) = &mut self.prepared_assistant
-        {
-            let mut merged = row["permissionGrants"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for grant in grants {
-                let gid = grant.get("grantId").and_then(Value::as_str);
-                let already = gid.is_some_and(|id| {
-                    merged
-                        .iter()
-                        .any(|g| g.get("grantId").and_then(Value::as_str) == Some(id))
-                });
-                if !already {
-                    merged.push(grant.clone());
+        if prepared_mode && let Some(assistant) = &mut self.prepared_assistant {
+            assistant.segments = segments.clone();
+            assistant.permission_grants = merged_grants.clone();
+        }
+        let patch = json!({"segments":segments,"permissionGrants":merged_grants});
+        #[cfg(feature = "test-fixtures")]
+        super::execution_fixture::with_patch(
+            "result_patch",
+            &self.identity.conversation_id,
+            call,
+            Some(&patch),
+        )?;
+        self.expected = match self.commit_tool_patch("result", call, &fresh, message_id, &patch) {
+            Ok(committed) => committed,
+            Err(error) if error.0 == peer_store::StoreError::VersionChanged.code() => {
+                // Another publisher can already have recorded this exact observation.
+                // Verify the remaining transcript too before accepting the receipt.
+                let (observed, observed_siblings) = self
+                    .store
+                    .read_tool_intent(&self.identity.conversation_id, message_id)?;
+                let mut canonical = row.clone();
+                canonical["segments"] = patch["segments"].clone();
+                canonical["permissionGrants"] = patch["permissionGrants"].clone();
+                if observed_siblings != siblings
+                    || !observed.same_result_publication(&fresh)
+                    || observed.history.messages.as_slice() != [canonical]
+                {
+                    return Err(error);
                 }
+                observed
             }
-            pa.segments = segments.clone();
-            pa.permission_grants = merged.clone();
-            Value::Array(merged)
-        } else {
-            json!(grants)
+            Err(error) => return Err(error),
         };
-        self.expected = self
-            .store
-            .commit_terminal_message(
-                &fresh,
-                message_id,
-                &json!({"segments":segments,"permissionGrants":merged_grants}),
-                &now(),
-                None,
-            )?
-            .snapshot;
         Ok(())
     }
 
@@ -765,6 +999,11 @@ impl Host<'_> {
     ) -> Result<(String, String, String), HostError> {
         let args_digest = peer_protocol::approval_args_digest(args)
             .map_err(|_| HostError("permission_arguments_invalid"))?;
+        let private_record = crate::providers::browser::argument_record(capability, args);
+        let commitment = private_record
+            .as_ref()
+            .map(|_| peer_protocol::browser::argument_commitment(&args_digest));
+        let recorded = commitment.as_ref().unwrap_or(args);
         let call_id = self
             .direct_call_id
             .take()
@@ -786,7 +1025,7 @@ impl Host<'_> {
                 "type": "tool-call",
                 "tool": tool_name,
                 "toolCallId": call_id,
-                "args": args,
+                "args": recorded,
                 "startedAtMs": started_at_ms,
             });
             let segments_value = {
@@ -798,16 +1037,13 @@ impl Host<'_> {
                 json!(pa.segments)
             };
             self.source_current()?;
-            self.expected = self
-                .store
-                .commit_terminal_message(
-                    &self.expected,
-                    &message_id,
-                    &json!({"segments": segments_value, "streamId": self.identity.stream_id}),
-                    &now(),
-                    None,
-                )?
-                .snapshot;
+            self.expected = self.commit_tool_patch(
+                "intent",
+                &call_id,
+                &self.expected,
+                &message_id,
+                &json!({"segments": segments_value, "streamId": self.identity.stream_id}),
+            )?;
         } else {
             let mut message = json!({
                 "id": message_id,
@@ -815,7 +1051,7 @@ impl Host<'_> {
                 "content": "",
                 "createdAt": now(),
                 "streamId": self.identity.stream_id,
-                "segments": [{"type": "tool-call", "tool": tool_name, "toolCallId": call_id, "args": args}],
+                "segments": [{"type": "tool-call", "tool": tool_name, "toolCallId": call_id, "args": recorded}],
                 "permissionGrants": [],
             });
             if self.direct_reissue.is_some() {
@@ -824,27 +1060,37 @@ impl Host<'_> {
             self.append(&message)?;
         }
         let admission = self.tool_admission()?;
-        let receipt = self.store.prepare_conversation_tool(
-            &mut self.run,
-            &ConversationPendingTool {
-                tool_call_id: call_id.clone(),
-                dispatch_id: dispatch.clone(),
-                message_id: message_id.clone(),
-                capability_id: capability.to_owned(),
-                args_digest,
-                phase: ConversationDispatchPhase::Prepared,
-                declared_scopes,
-                admission,
-                native_process: None,
-            },
-            &now(),
-            None,
-        )?;
+        let intent = ConversationPendingTool {
+            tool_call_id: call_id.clone(),
+            dispatch_id: dispatch.clone(),
+            message_id: message_id.clone(),
+            capability_id: capability.to_owned(),
+            args_digest,
+            phase: ConversationDispatchPhase::Prepared,
+            declared_scopes,
+            admission,
+            native_process: None,
+        };
+        let receipt = if let Some(p) = &self.browser_dialog {
+            self.store.prepare_browser_dialog_decision(
+                &mut self.run,
+                &intent,
+                &p.notice.dialog_id,
+                p.grant.facts["grantId"]
+                    .as_str()
+                    .ok_or(HostError("permission_grant_invalid"))?,
+                &serde_json::to_value(&p.write).map_err(|_| HostError("browser_dialog_invalid"))?,
+                &now(),
+            )?
+        } else {
+            self.store
+                .prepare_conversation_tool(&mut self.run, &intent, &now(), None)?
+        };
         self.publication(receipt)?;
         self.publish(ConversationEvent::ToolPrepared {
             call_id: &call_id,
             tool: tool_name,
-            arguments: args,
+            arguments: private_record.as_ref().unwrap_or(args),
         })
         .await?;
         Ok((call_id, dispatch, message_id))
@@ -872,7 +1118,7 @@ impl Host<'_> {
         rejection: UnpreparedRejection<'_>,
     ) -> Result<ToolStep, HostError> {
         let reason = rejection.code;
-        let (call_id, _dispatch, message_id) = self
+        let (call_id, dispatch, message_id) = self
             .prepare_tool_intent(tool_name, capability, &args, vec![])
             .await?;
         let revision = self.access.snapshot()?.1;
@@ -913,7 +1159,9 @@ impl Host<'_> {
         self.tool_facts(
             &message_id,
             &call_id,
+            &dispatch,
             tool_name,
+            capability,
             &args,
             &result,
             std::slice::from_ref(&grant_facts),

@@ -1,5 +1,5 @@
 /* 自绘 Tooltip：受控样式浮层，替换浏览器原生 title 气泡。
-   毛玻璃 + 圆角 + 轻阴影，随主题 glass-popover token 走；通过 portal 定位到视口坐标。 */
+   毛玻璃 + 圆角 + 轻阴影，随主题 tooltip token 走；通过 portal 定位到视口坐标。 */
 .app-tooltip {
   position: fixed;
   z-index: 2147483000;
@@ -10,11 +10,11 @@
   padding: 6px 9px;
   /* popover-level floating surface: 12px panel, not control 6px */
   border-radius: var(--ui-radius-panel);
-  background: var(--glass-popover, var(--ui-tooltip-bg, rgba(28, 30, 36, 0.88)));
+  background: color-mix(in srgb, var(--ui-tooltip-bg) 92%, transparent);
   backdrop-filter: blur(var(--blur-popover, 24px)) saturate(var(--blur-saturate, 1.6));
   -webkit-backdrop-filter: blur(var(--blur-popover, 24px)) saturate(var(--blur-saturate, 1.6));
-  color: var(--ui-tooltip-fg, var(--graphite-base));
-  border: 1px solid var(--chrome-hairline);
+  color: var(--ui-tooltip-fg);
+  border: 1px solid var(--ui-tooltip-border);
   box-shadow: var(--shadow-popover), var(--glass-edge-highlight);
   font-size: 0.68rem;
   line-height: 1.45;
@@ -29,7 +29,7 @@
 
 @media (prefers-reduced-transparency: reduce) {
   .app-tooltip {
-    background: var(--ui-tooltip-bg, rgba(28, 30, 36, 0.96));
+    background: var(--ui-tooltip-bg);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
     box-shadow: var(--shadow-pop, 0 6px 20px rgba(0, 0, 0, 0.28));

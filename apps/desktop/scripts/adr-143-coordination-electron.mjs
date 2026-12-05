@@ -1,10 +1,11 @@
+import { setBotTheme } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { createBotLifecycle, createMemoryStore, createProjectRegistry } from '@peer-agent/runtime-node';
 import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
@@ -124,7 +125,7 @@ async function launch() {
     NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
   };
   for (const name of ['ELECTRON_RUN_AS_NODE', 'VITE_DEV_SERVER_URL', 'PEER_MODEL_API_KEY', 'PEER_MODEL_ID', 'PEER_MODEL_BASE_URL']) delete env[name];
-  electron = await _electron.launch({ args: [entry], env, cwd: desktop, timeout: 30000 });
+  electron = await launchElectronTest({ args: [entry], env, cwd: desktop, timeout: 30000 });
   electron.process().stderr?.on('data', chunk => diagnostics.push(chunk.toString()));
   const main = window => window.url().includes('/dist/index.html') && !new URL(window.url()).searchParams.has('window');
   page = electron.windows().find(main) ?? await electron.waitForEvent('window', { predicate: main, timeout: 30000 });
@@ -188,7 +189,7 @@ function decision() { return page.locator('.bot-task-workspace .bot-coordination
 
 async function shot(name, theme) {
   const file = path.join(screenshots, name + '.png');
-  if (await page.locator('html').getAttribute('data-theme') !== theme) await page.locator('.bot-dock-theme').click();
+  if (await page.locator('html').getAttribute('data-theme') !== theme) await setBotTheme(page, theme);
   await page.locator(`html[data-theme="${theme}"]`).waitFor({ state: 'attached' });
   if (name.includes('coordination-log-expanded')) {
     const timeline = coordinationLog().locator('.bot-coordination-entries[aria-busy="false"]');

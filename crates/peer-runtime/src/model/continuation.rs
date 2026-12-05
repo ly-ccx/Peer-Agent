@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 pub struct LiveHistory {
     entries: VecDeque<Entry>,
     bytes: usize,
+    browser_replay_blocked: bool,
 }
 
 struct Entry {
@@ -52,6 +53,62 @@ impl LiveHistory {
         turn: &mut super::ModelTurn,
     ) -> Result<(), ModelError> {
         self.remember(history, ids, turn.continuation.take())
+    }
+
+    pub fn ensure_browser_replay_allowed(&self) -> Result<(), ModelError> {
+        if self.browser_replay_blocked {
+            Err(ModelError::new("browser_provider_continuation_unavailable"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn remember_projected_turn(
+        &mut self,
+        history: &Value,
+        ids: &[String],
+        turn: &mut super::ModelTurn,
+        capability: impl Fn(&str) -> Option<peer_protocol::browser::BrowserCapability>,
+    ) -> Result<(), ModelError> {
+        self.remember_projected(history, ids, turn.continuation.take(), capability)
+    }
+
+    pub(crate) fn remember_projected(
+        &mut self,
+        history: &Value,
+        ids: &[String],
+        continuation: Option<Continuation>,
+        capability: impl Fn(&str) -> Option<peer_protocol::browser::BrowserCapability>,
+    ) -> Result<(), ModelError> {
+        if let Some(c) = &continuation
+            && c.wire == Wire::Gemini
+            && c.blocks
+                .iter()
+                .filter_map(|p| p.get("functionCall"))
+                .any(|call| {
+                    call["name"]
+                        .as_str()
+                        .and_then(&capability)
+                        .is_some_and(|cap| {
+                            call.get("args").is_some_and(|args| {
+                                crate::providers::browser::private_replay_arguments(cap, args)
+                            })
+                        })
+                })
+        {
+            if c.blocks.iter().any(|p| {
+                p["thoughtSignature"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            }) {
+                self.browser_replay_blocked = true;
+                return self.ensure_browser_replay_allowed();
+            }
+            // Unsigned Gemini versions can continue directly from the sanitized
+            // canonical call. Discard the private native blocks of this turn.
+            return Ok(());
+        }
+        self.remember(history, ids, continuation)
     }
 
     pub(crate) fn remember(

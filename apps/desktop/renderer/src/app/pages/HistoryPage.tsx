@@ -89,8 +89,8 @@ function evidenceLabel(item: TaskOverviewItem, kind: Exclude<HistoryFilter, 'all
   if (kind === 'archived') {
     return item.planProgress ? `${item.planProgress.total} 个 Artifact` : 'Artifact 已保留';
   }
-  if (item.planProgress?.total) return `${item.planProgress.total} 条 Evidence`;
-  return 'Evidence 可复核';
+  if (item.planProgress?.total) return `${item.planProgress.total} 条证据`;
+  return '可查看证据';
 }
 
 function rowOpenLabel(kind: Exclude<HistoryFilter, 'all'>): string {
@@ -148,9 +148,9 @@ export function HistoryPage({ workspacePath = null }: { readonly workspacePath?:
         <div className="task-overview-crumb">
           <b>历史</b>
           <span>/</span>
-          <span>终态任务</span>
+          <span>已结束的任务</span>
         </div>
-        <div className="task-overview-scope">保留 Artifact 与 Evidence</div>
+        <div className="task-overview-scope">保留产出和证据</div>
       </div>
 
       <header className="task-collection-head">
@@ -181,10 +181,7 @@ export function HistoryPage({ workspacePath = null }: { readonly workspacePath?:
           ))}
         </div>
         <label className="task-search-box">
-          <svg className="task-search-box__icon" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.5" />
-            <path d="m16 16 4 4" />
-          </svg>
+          <PeerIcon name="search" className="task-search-box__icon" />
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}

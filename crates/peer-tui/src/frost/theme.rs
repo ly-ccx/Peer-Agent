@@ -16,7 +16,7 @@ const OBSIDIAN: [Color; 15] = [
     rgb(0x7D5E29),
     rgb(0xECEEF2),
     rgb(0x9EA3B0),
-    rgb(0x636775),
+    rgb(0x838796),
     rgb(0xE5B567),
     rgb(0x7AA2F7),
     rgb(0x6FCF97),
@@ -33,7 +33,7 @@ const PAPER: [Color; 15] = [
     rgb(0xD6A44A),
     rgb(0x17171B),
     rgb(0x555865),
-    rgb(0x818594),
+    rgb(0x686C7A),
     rgb(0x9A6208),
     rgb(0x2C5CC5),
     rgb(0x1E7A48),
@@ -146,5 +146,40 @@ pub fn frost_ansi(buffer: &mut Buffer, scheme: ThemeScheme) {
     for cell in &mut buffer.content {
         cell.fg = color(cell.fg);
         cell.bg = color(cell.bg);
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected a truecolor palette entry");
+        };
+        [r, g, b]
+            .into_iter()
+            .zip([0.2126, 0.7152, 0.0722])
+            .map(|(value, weight)| {
+                let channel = f64::from(value) / 255.0;
+                let linear = if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                };
+                linear * weight
+            })
+            .sum()
+    }
+
+    #[test]
+    fn muted_truecolor_text_has_four_point_five_to_one_on_both_canvases() {
+        for theme in [ThemeScheme::Dark, ThemeScheme::Light] {
+            let palette = frost_palette(theme);
+            let text = luminance(palette.muted);
+            let canvas = luminance(palette.background);
+            let contrast = (text.max(canvas) + 0.05) / (text.min(canvas) + 0.05);
+            assert!(contrast >= 4.5, "{theme:?}: {contrast:.2}:1");
+        }
     }
 }

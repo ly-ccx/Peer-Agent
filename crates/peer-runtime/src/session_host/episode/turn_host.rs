@@ -572,7 +572,11 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         self.system = None;
         self.pipeline
             .live
-            .remember(&projected, ids, continuation)
+            .remember_projected(&projected, ids, continuation, |name| {
+                self.projection
+                    .capability(name)
+                    .and_then(peer_protocol::browser::BrowserCapability::from_id)
+            })
             .map_err(|e| HostError(e.code))
     }
 }

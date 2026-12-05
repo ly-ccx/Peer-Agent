@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const appUrl = new URL('../App.tsx', import.meta.url);
-const shellCssUrl = new URL('./shell.css', import.meta.url);
+const shellCssUrl = new URL('./classic-shell.css', import.meta.url);
 const capabilityCssUrl = new URL(
   '../capabilities/capability-workbench.css',
   import.meta.url,

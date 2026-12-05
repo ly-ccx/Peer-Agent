@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { openWorkPanel } from './bot-work-panel-checks.mjs';
 import { openReplyDetails, closeReplyDetails, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import {
   CLASSIC_IMAGE_INPUT, FIRST_PARAGRAPH, PRIVATE_REASONING, RETRY_INPUT, RETRY_PROVIDER_MESSAGE, SECOND_PARAGRAPH,
@@ -184,12 +185,28 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   assert.deepEqual(replies[0].replyTo, [inputs[0].id]);
   assert.equal(wireRequests(model, STOP_INPUT).length, 2);
   await composer.fill('');
+  // Closing a dirty renderer can race Electron's beforeunload checkpoint.
+  // Read the persisted draft receipt before ending this isolated fixture.
+  await until(() => page.evaluate(async workspaceId => {
+    const draft = await window.peerAgent.projectAgentReadInputDraft({ workspaceId, surface: 'desktop' });
+    return draft?.ok && draft.snapshot.draft.text === '' && draft.snapshot.pending.length === 0;
+  }, bot.workspaceId), Boolean);
   report.nativeStop = { originalTurnId: original.turnId, replyId: replies[0].id, stoppedOnWire: true, draftPreserved: true, dispatches: 2 };
   report.checks.push('keyboard stop cancels the physical SSE request, preserves the draft and requires explicit retry of the original input');
 }
 
+async function checkMatterDelivery(page, matterId, completion) {
+  const row = page.locator(`[data-matter-row="${matterId}"]`);
+  await row.waitFor({ state: 'attached' });
+  await openWorkPanel(page);
+  await row.click();
+  const dossier = page.locator('.ws-matter');
+  await dossier.getByText(completion, { exact: true }).waitFor();
+  await dossier.getByRole('button', { name: '关闭任务书', exact: true }).click();
+}
+
 export async function checkNativeBotInterruptedQueue({ page, model, until, report, bots, home, captureDirectory }) {
-  await checkNativeBotWork({ page, model, until, report, bot: bots[2], home, captureDirectory });
+  const matterId = await checkNativeBotWork({ page, model, until, report, bot: bots[2], home, captureDirectory });
   const delivery = '项目说明已核对，找到 RC_FIXTURE_OK。';
   const assertThreadOrder = async texts => {
     const lines = await thread(page).locator('.bot-thread-row').allTextContents();
@@ -207,8 +224,8 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
   assert.equal(await thread(page).locator('.bot-separator').count(), 1);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'ordered-delivery-timestamp.png') });
   await selectBotByName(page, 'project-002');
-  await thread(page).getByText(delivery, { exact: true }).waitFor();
-  await assertThreadOrder([WORK_INPUT, '正在核对项目说明。', delivery]);
+  await assertThreadOrder([WORK_INPUT, '正在核对项目说明。']);
+  await checkMatterDelivery(page, matterId, delivery);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'background-delivery-after-reopen.png') });
 
   const bot = bots[0];
@@ -254,22 +271,28 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const composer = tray(page);
   const completion = '项目说明已核对，找到 RC_FIXTURE_OK。';
   await submit(page, WORK_INPUT);
-  await thread(page).getByText(completion, { exact: true }).waitFor({ timeout: 40_000 });
-  const parent = await until(() => history(home, bot), rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
+  await thread(page).getByText('正在核对项目说明。', { exact: true }).waitFor();
+  const parent = history(home, bot);
   const inputs = parent.filter(row => row.kind === 'user_input' && row.content === WORK_INPUT);
   assert.equal(inputs.length, 1);
   const [input] = inputs;
   const children = await until(async () => {
-    const result = await page.evaluate(workspaceId => window.peerAgent.projectAgentListSessions({ workspaceId }), bot.workspaceId);
+    const result = await page.evaluate(workspaceId => window.peerAgent.projectAgentListSessions({ workspaceId, includeMatterOwners: true }), bot.workspaceId);
     assert.equal(result.ok, true, JSON.stringify(result));
     return result.sessions.filter(session => session.origin?.anchorMessageIds?.includes(input.id));
   }, sessions => sessions.some(session => session.title === '核对项目说明'));
   assert.equal(children.length, 1, 'one child session for the durable user input');
   const [child] = children;
+  const matterId = child.matterId;
+  assert.ok(matterId);
+  const dossierFile = path.join(home, 'conversations', matterId + '.jsonl');
+  const dossier = await until(() => existsSync(dossierFile) ? jsonLines(dossierFile) : [],
+    rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
+  await checkMatterDelivery(page, matterId, completion);
   const terminalEvents = jsonLines(path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl'))
     .filter(event => event.kind === 'session_ended' && event.sessionId === child.sessionId);
   assert.equal(terminalEvents.length, 1);
-  const deliveries = parent.filter(row => row.kind === 'agent_reply' && row.content === completion);
+  const deliveries = dossier.filter(row => row.kind === 'agent_reply' && row.content === completion);
   assert.equal(deliveries.length, 1, 'one durable completion reply');
   assert.deepEqual(deliveries[0].sources, [child.sessionId]);
   const workerRequest = model.requests.find(request => request.scenario.startsWith('Delegated Task: 核对项目说明'));
@@ -304,6 +327,7 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
     deliveryId: deliveries[0].id, evidenceRef: evidence.evidenceRef, grantId: grant.grantId,
     realRead: true, reported: true, openedOriginalTask: true, draftPreserved: true };
   report.checks.push('a real delegated worker reads the fixture file, reports through a host wake and opens its original task surface');
+  return matterId;
 }
 
 export async function checkNativeClassicImage({ app, page, model, until, report, bot, home }) {

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createPeerCoreClient } from './peer-core-client.mjs';
 import { setupRemoteAccess } from './runtime-gateway/setup-remote-access.mjs';
 import { createAutomationRunner } from './automation-runner.mjs';
+import { createAutomationRuntimeOwner } from './automation-runtime-owner.mjs';
 import { createAutomationStore } from './automation-store.mjs';
 import { createConversationStore } from './conversation-store.mjs';
 import {
@@ -177,6 +178,7 @@ test('collectDesktopExternalCapabilities excludes search aggregate and includes 
   assert.ok(caps.length > 0);
   const byId = new Map(caps.map((c) => [c.capabilityId, c]));
   assert.equal(byId.has('local.search.aggregate'), false);
+  assert.ok(caps.every(c => !c.alias.startsWith('browser_external_') && !c.capabilityId.startsWith('local.web.external.')));
   for (const cap of caps) {
     assert.ok(
       DESKTOP_EXTERNAL_CAPABILITY_PREFIXES.some((prefix) => cap.capabilityId.startsWith(prefix)),
@@ -241,11 +243,16 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
     if (prompt.includes('external_tool_test')) {
       if (!lastTool) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        res.end(sseToolCall('call-ext', 'browser_open_panel', { url: 'https://example.org' }));
+        const names = body.tools.map(t => t.function.name);
+        assert.ok(names.includes('browser_session') && !names.includes('browser_open_panel'));
+        assert.ok(names.includes('propose_automation_task'));
+        res.end(sseToolCall('call-ext', 'propose_automation_task', {
+          name: 'Fixture digest', prompt: 'Summarize the fixture', schedule: { kind: 'daily', hour: 9 }, confidence: 'high',
+        }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.end(sseText('', 'Browser panel opened via reverse host RPC.'));
+      res.end(sseText('', 'Automation proposed via reverse host RPC.'));
       return;
     }
 
@@ -269,8 +276,8 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
         ok: true,
         result: {
           status: 'success',
-          output: { openedUrl: request.call?.arguments?.url, via: 'mock-desktop-host' },
-          evidence: { artifactRefs: ['artifact://browser-panel-1'] },
+          output: { proposedName: request.call?.arguments?.name, via: 'mock-desktop-host' },
+          evidence: { artifactRefs: ['artifact://fixture-proposal'] },
         },
       };
     },
@@ -403,10 +410,10 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
       },
     });
     assert.equal(out3.ok, true);
-    assert.equal(out3.text, 'Browser panel opened via reverse host RPC.');
+    assert.equal(out3.text, 'Automation proposed via reverse host RPC.');
     assert.equal(externalExecutions.length, 1);
-    assert.equal(externalExecutions[0].request.call.capabilityId, 'local.web.control.openPanel');
-    assert.equal(externalExecutions[0].request.call.arguments.url, 'https://example.org');
+    assert.equal(externalExecutions[0].request.call.capabilityId, 'local.automation.propose');
+    assert.equal(externalExecutions[0].request.call.arguments.name, 'Fixture digest');
 
     // A safe validation receipt survives the live port and the stored conversation.
     sentEvents.length = 0;
@@ -3626,6 +3633,133 @@ test('E2E: remote-device-connector (setupRemoteAccess + createRemoteProjectAcces
   }
 });
 
+test('E2E: upgraded Automation owner attests a real Daemon and observes one migrated execution', async () => {
+  const { dataHome, workspace, cleanup } = makeTempDirs();
+  const { execFileSync } = await import('node:child_process');
+  const git = (...args) => execFileSync('git', args, { cwd: workspace, stdio: 'ignore' });
+  git('init');
+  git('-c', 'user.name=Phase 1B fixture', '-c', 'user.email=phase1b@example.invalid', 'commit', '--allow-empty', '-m', 'Temporary automation baseline');
+  const requests = [];
+  let modelBehavior = 'complete';
+  let activeResponse;
+  const endpoint = await startMockSseServer(({ body, res }) => {
+    requests.push(body);
+    if (modelBehavior === 'reject') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Fixture rejected this run', type: 'invalid_request_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (modelBehavior === 'hold') {
+      activeResponse = res;
+      res.flushHeaders();
+      return;
+    }
+    res.end(sseText('', 'Migrated Routine completed.'));
+  });
+  let client;
+  const logger = { info() {}, warn() {}, error() {} };
+  const bridge = createClassicCoreBridge({ getClient: () => client, logger });
+  client = createPeerCoreClient({
+    binaryPath: resolveTestBinary(),
+    dataHome,
+    transport: 'daemon',
+    shutdownDaemonOnDispose: true,
+    env: {
+      PEER_MODEL_API_KEY: 'test-key-routine-cutover',
+      PEER_MODEL_ID: 'e2e-mock-routine-cutover',
+      PEER_MODEL_BASE_URL: endpoint.baseUrl,
+    },
+    clientInfo: { name: 'peer-desktop-routine-e2e', version: '0.1.0-test' },
+    onNotification: bridge.handleNotification,
+    hostHandlers: bridge.createHostHandlers(),
+    onUnexpectedExit: bridge.handleUnexpectedExit,
+    logger,
+  });
+  const directory = path.join(dataHome, 'automations');
+  const legacyStore = createAutomationStore({ storeDir: directory });
+  const now = new Date().toISOString();
+  const onceAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  const legacy = legacyStore.createDefinition({
+    name: 'Migrated Routine',
+    prompt: 'MIGRATED-ONCE-THROUGH-DESKTOP',
+    workspacePath: workspace,
+    schedule: { kind: 'once', timezone: 'UTC', onceAt },
+    grant: { preset: 'observe', workspacePath: workspace, allowedCapabilityIds: ['local.file.read'],
+      askCapabilityIds: [], blockedCapabilityIds: [], confirmedAt: now, version: 1 },
+    notifications: { needsAttention: 'badge_only', failed: false, succeeded: false },
+    budget: { timeoutMs: 60_000 },
+    missedRunPolicy: 'run_latest',
+    overlapPolicy: 'skip',
+    status: 'active',
+  }, { automationId: 'phase1b-migrated-once', now });
+  const owner = createAutomationRuntimeOwner({
+    request: (method, params) => method === 'routine.cutover_legacy'
+      ? bridge.attestAutomationCutover(params)
+      : bridge.persistentWorkspaceRequest(method, params),
+    legacyStore,
+  });
+  try {
+    await assert.rejects(owner.applicationService.runNow({ automationId: legacy.automationId }), /peer_core_not_ready/);
+    assert.deepEqual(legacyStore.listRuns({ automationId: legacy.automationId }), []);
+    await client.start();
+    const created = await bridge.projectBotCreate({ workspacePath: workspace, name: 'Migration Bot', startFamiliarize: false });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const [unattested] = await owner.applicationService.list();
+    assert.equal(unattested.definition.diagnostic, 'LEGACY_WRITER_CUTOVER_REQUIRED');
+    assert.equal(requests.length, 0);
+
+    const cutover = await owner.start({ ownsPackagedInstance: true });
+    assert.equal(cutover.state, 'complete');
+    assert.equal(JSON.parse(readFileSync(path.join(directory, 'definitions.json'), 'utf8')).minimumWriterVersion, 2);
+    assert.equal(legacyStore.getRuntimeState().globallyPaused, true);
+    assert.deepEqual(legacyStore.listDefinitions(), []);
+    const deadline = Date.now() + 15_000;
+    let runs;
+    do {
+      runs = await owner.applicationService.listRuns({ automationId: legacy.automationId });
+      if (runs[0]?.status === 'succeeded') break;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    } while (Date.now() < deadline);
+    assert.equal(runs.length, 1, JSON.stringify(runs));
+    assert.equal(runs[0].status, 'succeeded', JSON.stringify(runs));
+    assert.equal(runs[0].receipt.summary, 'Migrated Routine completed.');
+    assert.deepEqual(await owner.start({ ownsPackagedInstance: true }), cutover);
+    assert.equal(requests.length, 1);
+    assert.match(JSON.stringify(requests[0]), /MIGRATED-ONCE-THROUGH-DESKTOP/);
+
+    async function waitForRun(runId, predicate) {
+      const deadline = Date.now() + 15_000;
+      let run;
+      do {
+        run = await owner.applicationService.getRun({ runId });
+        if (run && predicate(run)) return run;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      } while (Date.now() < deadline);
+      assert.fail('Routine did not reach the expected state: ' + JSON.stringify(run));
+    }
+
+    // Cancel after the model request actually starts; the daemon owns settlement.
+    modelBehavior = 'hold';
+    const manual = await owner.applicationService.runNow({ automationId: legacy.automationId });
+    await waitForRun(manual.runId, run => run.status === 'running' && activeResponse);
+    await owner.applicationService.cancelRun({ runId: manual.runId });
+    await waitForRun(manual.runId, run => run.status === 'cancelled' && activeResponse.destroyed);
+
+    modelBehavior = 'reject';
+    const next = await owner.applicationService.runNow({ automationId: legacy.automationId });
+    const failed = await waitForRun(next.runId, run => run.status === 'failed');
+    assert.ok(failed.failureReason, 'the persisted run must explain the failure after admission');
+    assert.equal((await owner.applicationService.getRun({ runId: manual.runId })).status, 'cancelled');
+  } finally {
+    activeResponse?.destroy();
+    owner.dispose();
+    await client.dispose();
+    await endpoint.close();
+    cleanup();
+  }
+});
+
 test('E2E: Rust peer-native worker publishes OpenUI interactive card via host.interactive.validate -> verifier evaluates -> Desktop opens card', async () => {
   const { dataHome, workspace, cleanup } = makeTempDirs();
   const binaryPath = resolveTestBinary();
@@ -3844,7 +3978,7 @@ test('E2E: Rust peer-native worker publishes OpenUI interactive card via host.in
 
     const submitted = await bridge.projectBotSubmitInput({
       workspaceId,
-      text: '你给我渲染一下看看',
+      text: '你给我渲染一下看看\n无需立单',
       inputId: 'in-openui-e2e-1',
     });
     assert.equal(submitted.ok, true);

@@ -1,3 +1,7 @@
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{
     cursor::{Hide, Show},
     event::{DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange},
@@ -27,6 +31,7 @@ pub(crate) use resumed::resume;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveMode {
     Auto,
+    Global,
     Bots,
     Classic,
 }
@@ -39,6 +44,8 @@ pub(super) enum ShellOutcome {
 }
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static REVIEW_KEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OSC8_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 const MAX_TERMINAL_CELLS: u32 = 200_000;
@@ -48,6 +55,21 @@ pub struct TerminalGuard {
     hyperlink_overlay: hyperlinks::HyperlinkOverlayState,
 }
 
+fn apply_color_preference(frame: &mut ratatui::Frame<'_>) {
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        use ratatui::style::{Color, Modifier};
+        let background = frame.buffer_mut().content.first().map(|cell| cell.bg);
+        for cell in &mut frame.buffer_mut().content {
+            if cell.bg != Color::Reset && Some(cell.bg) != background && cell.symbol().trim() != ""
+            {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+            cell.fg = Color::Reset;
+            cell.bg = Color::Reset;
+        }
+    }
+}
+
 fn restore() {
     if OSC8_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut stdout = io::stdout();
@@ -55,6 +77,10 @@ fn restore() {
         let _ = stdout.flush();
     }
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        #[cfg(unix)]
+        if REVIEW_KEYS_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = terminal::disable_raw_mode();
         let _ = execute!(
             io::stdout(),
@@ -113,13 +139,38 @@ impl TerminalGuard {
         result
     }
 
+    /// Request press/repeat/release events while an explicit review is focused.
+    /// Legacy ANSI terminals ignore the progressive enhancement command.
+    #[cfg(unix)]
+    fn review_keys(&mut self, enabled: bool) -> io::Result<()> {
+        if REVIEW_KEYS_ACTIVE.load(Ordering::SeqCst) != enabled {
+            if enabled {
+                execute!(
+                    io::stdout(),
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                    )
+                )?;
+            } else {
+                execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+            }
+            REVIEW_KEYS_ACTIVE.store(enabled, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     pub fn draw(&mut self, composer: &Composer) -> io::Result<()> {
         self.draw_frame(|frame| peer_tui::render(frame, composer))
     }
 
     fn draw_frame(&mut self, render: impl FnOnce(&mut ratatui::Frame<'_>)) -> io::Result<()> {
         check_size()?;
-        let completed = self.terminal.draw(render)?;
+        let completed = self.terminal.draw(|frame| {
+            render(frame);
+            apply_color_preference(frame);
+        })?;
         self.hyperlink_overlay
             .clear_active(completed.buffer, completed.area, &mut io::stdout())?;
         Ok(())
@@ -132,7 +183,10 @@ impl TerminalGuard {
     ) -> io::Result<()> {
         check_size()?;
         let mut links = Vec::new();
-        let completed = self.terminal.draw(|frame| render(frame, &mut links))?;
+        let completed = self.terminal.draw(|frame| {
+            render(frame, &mut links);
+            apply_color_preference(frame);
+        })?;
         let active = self.hyperlink_overlay.apply(
             completed.buffer,
             completed.area,
@@ -159,6 +213,14 @@ pub fn run() -> io::Result<()> {
 }
 
 pub fn run_mode(initial_mode: InteractiveMode) -> io::Result<CliExit> {
+    run_at(initial_mode, None)
+}
+
+pub(crate) fn open_matter(workspace: &str, id: &str) -> io::Result<CliExit> {
+    run_at(InteractiveMode::Bots, Some((workspace, id)))
+}
+
+fn run_at(initial_mode: InteractiveMode, mut matter: Option<(&str, &str)>) -> io::Result<CliExit> {
     let Some(home) = peer_protocol::data_home() else {
         return Err(io::Error::other("data home unavailable"));
     };
@@ -184,22 +246,12 @@ pub fn run_mode(initial_mode: InteractiveMode) -> io::Result<CliExit> {
                     )
                     .await?
                 }
-                InteractiveMode::Bots => {
+                InteractiveMode::Auto | InteractiveMode::Global | InteractiveMode::Bots => {
                     bot_shell::run_bot_shell(
                         home.clone(),
                         workspace.clone(),
-                        true,
-                        &mut prefs,
-                        &mut terminal,
-                        &shutdown,
-                    )
-                    .await?
-                }
-                InteractiveMode::Auto => {
-                    bot_shell::run_bot_shell(
-                        home.clone(),
-                        workspace.clone(),
-                        false,
+                        current,
+                        matter.take(),
                         &mut prefs,
                         &mut terminal,
                         &shutdown,

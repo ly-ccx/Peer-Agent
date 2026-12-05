@@ -63,7 +63,7 @@ test('drawer shows a static awaiting-report status, an animated live check and a
   const followUp = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
   const tree = render({ status: 'result_ready', verificationActive: false, followUp });
   const [awaitingIcon, awaitingLabel] = find(tree, 'bot-task-status').props.children;
-  assert.equal(awaitingLabel, '等待主 Bot 汇报结果');
+  assert.equal(awaitingLabel, '等待主机器人汇报结果');
   assert.equal(awaitingIcon.props.name, 'circle');
   assert.equal(awaitingIcon.props.className, undefined);
   assert.equal(find(tree, 'bot-task-progress-text').props.children, awaitingLabel);
@@ -74,11 +74,11 @@ test('drawer shows a static awaiting-report status, an animated live check and a
   const [liveIcon, liveLabel] = find(live, 'bot-task-status').props.children;
   assert.equal(liveLabel, '正在核对结果');
   assert.equal(liveIcon.props.className, 'motion-spin');
-  assert.equal(find(live, 'bot-task-progress-text').props.children, '正在核对结果 · 已检查 2 项事实');
+  assert.equal(find(live, 'bot-task-progress-text').props.children, '正在核对结果，已检查 2 项依据');
 
   const failedTree = render({ status: 'result_ready', followUp: { ...followUp, reason: 'verification_failed' } });
   const [failedIcon, failedLabel] = find(failedTree, 'bot-task-status').props.children;
-  assert.equal(failedLabel, '核验未通过');
+  assert.equal(failedLabel, '结果未通过检查');
   assert.equal(failedIcon.props.name, 'warning');
   assert.equal(failedIcon.props.className, undefined);
 });

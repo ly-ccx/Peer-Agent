@@ -2,8 +2,14 @@
 //! Reads/writes `<data_home>/skills/settings.json` under `DirectoryLock` + `durable_jsonl::replace`
 //! and parses SKILL.md frontmatter via `SkillManifest::from_header`.
 
+use crate::{
+    BoundDirectory,
+    memory_markdown::{credential_kind, legacy_memory_secret_reason},
+};
 use crate::{DirectoryLock, SkillManifest, StoreError, durable_jsonl as log, files};
+use peer_protocol::{memory::MemoryErrorCode, prompt_skill::SavePromptSkill};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
@@ -15,6 +21,135 @@ const SKILL_FILENAME: &str = "SKILL.md";
 const MAX_SKILL_BYTES: usize = 512 * 1024;
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_META_BYTES: usize = 64 * 1024;
+pub(crate) const PROMPT_SKILL_STAGE_PREFIX: &str = ".peer-prompt-skill-";
+
+pub fn save_from_prompt(
+    installation_root: &Path,
+    request: &SavePromptSkill,
+) -> Result<Value, StoreError> {
+    let failure = |code| json!({ "ok": false, "code": code });
+    let (source_key, source_id) = match (
+        request.source.conversation_id.as_deref(),
+        request.source.group_chat_id.as_deref(),
+    ) {
+        (Some(id), None) => ("conversationId", id),
+        (None, Some(id)) => ("groupChatId", id),
+        _ => return Ok(failure("INVALID_SKILL_SOURCE")),
+    };
+    let skill_id = request.name.trim().to_ascii_lowercase();
+    if !(1..=64).contains(&skill_id.len())
+        || !skill_id.as_bytes()[0].is_ascii_alphanumeric()
+        || !skill_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        || matches!(skill_id.as_str(), "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|prefix| {
+            skill_id
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit())
+        })
+        || request.description.trim().is_empty()
+        || request.description.chars().count() > 512
+        || request.description.chars().any(char::is_control)
+        || request.prompt.trim().is_empty()
+        || request.prompt.len() > 64 * 1024
+        || request.prompt.contains('\0')
+    {
+        return Ok(failure("INVALID_SKILL"));
+    }
+    for (field, text) in [
+        ("name", request.name.as_str()),
+        ("description", request.description.as_str()),
+        ("prompt", request.prompt.as_str()),
+        ("operationId", request.operation_id.as_str()),
+        (source_key, source_id),
+        ("messageId", request.source.message_id.as_str()),
+    ] {
+        if credential_kind(text).is_some() || legacy_memory_secret_reason(text).is_some() {
+            return Ok(json!({ "ok": false, "code": "SKILL_SECRET_REJECTED", "field": field }));
+        }
+    }
+    if ![
+        request.operation_id.as_str(),
+        source_id,
+        request.source.message_id.as_str(),
+    ]
+    .into_iter()
+    .all(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            })
+    }) {
+        return Ok(failure("INVALID_SKILL_SOURCE"));
+    }
+    let encoded = serde_json::to_vec(request).map_err(|_| StoreError::InvalidInput)?;
+    let fingerprint = format!("{:x}", Sha256::digest(encoded));
+    let operation = format!("{:x}", Sha256::digest(request.operation_id.as_bytes()));
+    let source = serde_json::to_string(&request.source).map_err(|_| StoreError::InvalidInput)?;
+    let description =
+        serde_json::to_string(request.description.trim()).map_err(|_| StoreError::InvalidInput)?;
+    let header = format!(
+        "name: {skill_id}\ndescription: {description}\nx-source: conversation-prompt\n\
+         x-peer-origin: {source}\nx-peer-operation: {operation}\nx-peer-fingerprint: {fingerprint}"
+    );
+    if !matches!(SkillManifest::from_header(&header, &skill_id), Ok(Some(_))) {
+        return Ok(failure("INVALID_SKILL"));
+    }
+
+    let fs_error = |err| match err {
+        MemoryErrorCode::PathEscape => StoreError::OutOfScope,
+        _ => StoreError::ReadFailed,
+    };
+    let base = BoundDirectory::open(installation_root).map_err(fs_error)?;
+    let root = base.child("skills", true).map_err(fs_error)?;
+    let lock = DirectoryLock::acquire_recoverable(
+        &root.path().join("settings.json"),
+        Duration::from_secs(2),
+        None,
+    )?;
+    let receipt = json!({ "ok": true, "skillId": skill_id, "destination": request.destination });
+    match root.child(&skill_id, false) {
+        Ok(existing) => {
+            let manifest = existing
+                .read_file(SKILL_FILENAME, MAX_SKILL_BYTES)
+                .map_err(fs_error)?;
+            let matches = manifest
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| extract_frontmatter_header_and_body(text).0)
+                .map(|header| {
+                    (
+                        header_scalar(header, &["x-peer-operation"]),
+                        header_scalar(header, &["x-peer-fingerprint"]),
+                    )
+                });
+            return Ok(match matches {
+                Some((Some(prior), Some(hash))) if prior == operation && hash == fingerprint => {
+                    receipt
+                }
+                Some((Some(prior), _)) if prior == operation => failure("OPERATION_ID_CONFLICT"),
+                _ => failure("SKILL_ALREADY_EXISTS"),
+            });
+        }
+        Err(MemoryErrorCode::NotFound) => {}
+        Err(err) => return Err(fs_error(err)),
+    }
+    let staging_name = format!("{PROMPT_SKILL_STAGE_PREFIX}{}", uuid::Uuid::new_v4());
+    let staging = root.create_child(&staging_name).map_err(fs_error)?;
+    let markdown = format!("---\n{header}\n---\n{}\n", request.prompt);
+    staging
+        .write_file(SKILL_FILENAME, markdown.as_bytes(), || {
+            staging.check_current()
+        })
+        .map_err(fs_error)?;
+    drop(staging);
+    lock.check_owned()?;
+    root.publish_child(&staging_name, &skill_id)
+        .map_err(fs_error)?;
+    Ok(receipt)
+}
 
 #[derive(Debug, Clone)]
 struct LoadedSkill {
@@ -275,6 +410,9 @@ fn load_skills_from_root(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if dir_name.starts_with(PROMPT_SKILL_STAGE_PREFIX) {
+            continue;
+        }
         if let Some(mut skill) = load_single_skill(&dir_path, &dir_name) {
             skill.scope = scope;
             skill.workspace_path = workspace_path.clone();

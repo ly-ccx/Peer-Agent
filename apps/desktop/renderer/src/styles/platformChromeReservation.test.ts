@@ -127,7 +127,7 @@ test('the expanded Bot first row clears traffic lights horizontally only on darw
   assert.equal(leftOverrides.length, 1);
   assert.equal(leftOverrides[0][1].replace(/\/\*[\s\S]*?\*\//g, '').trim(), ":root[data-os='darwin'] .bot-sidebar-utilbar");
   assert.match(leftOverrides[0][2], /padding-left:\s*68px;/);
-  assert.match(botShell, /inert=\{nav\.sidebarCollapsed \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">[\s\S]*?<div className="bot-column-top">[\s\S]*?<UpgradeBanner/);
+  assert.match(botShell, /inert=\{nav\.sidebarCollapsed \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">[\s\S]*?className="bot-util-btn bot-new"[\s\S]*?<UpgradeBanner[\s\S]*?<BotList/);
 });
 
 test('collapsed Bot navigation keeps an outer inset without doubling the glass gap', () => {
@@ -150,7 +150,9 @@ test('a single visible Bot sidebar control handles manual and automatic collapse
   const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
   assert.match(botShell, /const sidebarExpandButton = nav\.sidebarCollapsed \|\| resources\?\.navigationCollapsed/);
   assert.match(botShell, /if \(resources\?\.navigationCollapsed\) resources\.close\(\);\s*setNav\(\(current\) => toggleSidebarCollapsed\(current, false\)\);/);
-  assert.equal((botShell.match(/\{sidebarExpandButton\}/g) ?? []).length, 2, 'conversation and non-conversation headers both expose the entry');
+  assert.match(botShell, /\{\(pageOverride \|\| !opened \|\| group\) && sidebarExpandButton/, 'the non-conversation header exposes the entry');
+  assert.match(botShell, /\{!visibleUtility && sidebarExpandButton\}/, 'the conversation entry is removed while its directory covers it');
+  assert.match(botShell, /sidebarControl=\{sidebarExpandButton\}/, 'the work directory header exposes the same entry');
   assert.match(layout, /getPropertyValue\('--peer-bot-list-width'\)/, 'measurement uses the preferred width even during manual collapse');
 });
 

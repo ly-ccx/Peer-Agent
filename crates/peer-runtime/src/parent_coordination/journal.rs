@@ -1015,7 +1015,7 @@ fn decision_card(row: &Value, guarded: bool) -> Value {
             o["recommended"] != true
         }
     });
-    options.truncate(3);
+    options.truncate(peer_protocol::project_matter::MAX_DECISION_OPTIONS);
     for option in &mut options {
         option["actionKind"] = json!("answer");
         if let Some(id) = row["recommendedOptionId"].as_str() {

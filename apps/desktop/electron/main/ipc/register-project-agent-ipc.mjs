@@ -1,3 +1,5 @@
+import { preparePageCanvas } from '../page-canvas-host.mjs';
+
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
   return value;
@@ -68,6 +70,23 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:read-access-policy', (_event, payload) => ports.readAccessPolicy(payload));
       ipc.handle('project-agent:update-access-policy', (_event, payload) => invalidateGitAfter(payload, ports.updateAccessPolicy(payload)));
       ipc.handle('project-agent:read-avatar', (_event, payload) => ports.readAvatar(payload));
+      if (typeof projectAgent.newConversation === 'function') {
+        ipc.handle('project-agent:new-conversation', (_event, payload) => projectAgent.newConversation(payload));
+      }
+      if (typeof projectAgent.ensureGlobal === 'function') {
+        ipc.handle('project-agent:ensure-global', () => projectAgent.ensureGlobal());
+        ipc.handle('project-agent:global-preferences-get', () => projectAgent.globalPreferencesGet());
+        ipc.handle('project-agent:global-preferences-update', (_event, payload) => projectAgent.globalPreferencesUpdate(payload));
+      }
+      if (typeof projectAgent.persistentWorkspaceRequest === 'function') {
+        ipc.handle('project-agent:resolve-chrome-endpoint', (event, mode) => projectAgent.resolveChromeEndpoint(mode, event.sender));
+        ipc.handle('project-agent:prepare-page-canvas', (event, payload) => preparePageCanvas(event, payload, request => projectAgent.persistentWorkspaceRequest(request)));
+        ipc.handle('project-agent:persistent-workspace', (_event, payload) => projectAgent.persistentWorkspaceRequest(payload));
+      }
+      if (typeof projectAgent.botTeamsGet === 'function') {
+        ipc.handle('project-agent:bot-teams-get', () => projectAgent.botTeamsGet());
+        ipc.handle('project-agent:bot-teams-update', (_event, payload) => projectAgent.botTeamsUpdate(payload));
+      }
       ipc.handle('project-agent:create', (event, payload) => ports.create(payload, event.sender));
       ipc.handle('project-agent:update-profile', (event, payload) => ports.updateProfile(payload, event.sender));
       ipc.handle('project-agent:rebind-folder', (event, payload) => invalidateGitAfter(payload, ports.rebindFolder(payload, event.sender)));
@@ -100,7 +119,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:resume-session', (_event, payload) => ports.resumeSession(payload));
       ipc.handle('project-agent:verify-session', (_event, payload) => ports.verifySession(payload));
       ipc.handle('project-agent:list-approvals', (_event, payload) => ports.listApprovals(payload));
-      ipc.handle('project-agent:decide-approval', (_event, payload) => ports.decideApproval(payload));
+      ipc.handle('project-agent:decide-approval', (event, payload) => ports.decideApproval(payload, event.sender));
       ipc.handle('project-agent:mark-read', (_event, payload) => ports.markRead(payload));
       ipc.handle('project-agent:search', (_event, payload) => ports.search(payload));
       ipc.handle('project-agent:list-history', (_event, payload) => ports.listHistory(payload));

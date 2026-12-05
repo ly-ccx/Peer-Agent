@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BotModelViews, BotProfile, ProjectModelPolicy } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { readBotDetails } from './botDetails';
@@ -76,7 +76,7 @@ export function useBotModels(workspaceId: string | null, profile: BotProfile | n
     if (workspaceId) readBotDetails.invalidate(workspaceId);
     return stateRef.current?.refresh();
   }, [workspaceId]);
-  const retry = async () => {
+  const retry = useCallback(async () => {
     const draft = workspaceId ? pendingPolicies.get(workspaceId) : null, target = stateRef.current;
     if (!workspaceId || !draft || !target || retrying.current) return false;
     const ticket = ++intent.current;
@@ -90,11 +90,19 @@ export function useBotModels(workspaceId: string | null, profile: BotProfile | n
       return await target.save(rebaseBotModelPolicy(draft.base, draft.policy, got.profile.modelPolicy), got.profile.modelPolicy ?? null);
     } catch { if (stateRef.current === target && ticket === intent.current) setReadError('FAILED'); return false; }
     finally { if (stateRef.current === target) { retrying.current = false; setReading(false); } }
-  };
-  const discard = () => { if (busy) return; intent.current++; if (workspaceId) pendingPolicies.delete(workspaceId); setPending(null); setSaveError(''); };
-  return { loaded: Boolean(current), reading, readError, saveError, pending, retry, reload, discard,
+  }, [workspaceId]);
+  const discard = useCallback(() => {
+    if (busy) return;
+    intent.current++;
+    if (workspaceId) pendingPolicies.delete(workspaceId);
+    setPending(null);
+    setSaveError('');
+  }, [busy, workspaceId]);
+  return useMemo(() => ({
+    loaded: Boolean(current), reading, readError, saveError, pending, retry, reload, discard,
     models: current?.modelOptions ?? [], views: current?.modelViews ?? {} as BotModelViews,
-    path: current?.path, pathExists: current?.pathExists, busy, error: saveError || readError, save };
+    path: current?.path, pathExists: current?.pathExists, busy, error: saveError || readError, save,
+  }), [current, reading, readError, saveError, pending, retry, reload, discard, busy, save]);
 }
 
 export type BotModelsControlState = ReturnType<typeof useBotModels>;

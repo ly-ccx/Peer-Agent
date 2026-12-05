@@ -23,8 +23,6 @@ import { createLocalShellProvider } from './local-shell-provider.mjs';
 import { getApplicationShellTasks } from './application-shell-tasks.mjs';
 import { getApplicationShellSessions } from './application-shell-sessions.mjs';
 import { createLocalWebProvider } from './local-web-provider.mjs';
-import { createLocalBrowserControlProvider } from './local-browser-control-provider.mjs';
-import { createLocalExternalBrowserProvider } from './local-external-browser-provider.mjs';
 import { createConfiguredHookRunner } from './hook-config.mjs';
 import { appendHookEvidence } from './hook-evidence.mjs';
 import { createFailedClientToolResult, createPermissionGrant } from './tool-result-factory.mjs';
@@ -45,12 +43,6 @@ export function createLocalToolHost({
   memoryProvider = null,
   interactionProvider = createLocalInteractionProvider(),
   webProvider = createLocalWebProvider({ userDataPath }),
-  ensureBrowserReady = null,
-  resolveBrowserContents,
-  // 受治理的网页 UI 交付（可选）：只有显式声明计划归属的截图才会走它。
-  webUiCapture = null,
-  browserControlProvider = createLocalBrowserControlProvider({ userDataPath, ensureBrowserReady, webUiCapture, resolveWebContents: resolveBrowserContents }),
-  externalBrowserProvider = createLocalExternalBrowserProvider({ userDataPath }),
   searchAggregateProvider = createLocalSearchAggregateProvider({ workspaceRoot }),
   automationProposalService = null,
   automationProposalProvider = createLocalAutomationProposalProvider({
@@ -102,8 +94,6 @@ export function createLocalToolHost({
       interactionProvider,
       automationProposalProvider,
       webProvider,
-      browserControlProvider,
-      externalBrowserProvider,
       searchAggregateProvider,
       ...(mcpProvider ? [mcpProvider] : []),
       ...extraProviders,

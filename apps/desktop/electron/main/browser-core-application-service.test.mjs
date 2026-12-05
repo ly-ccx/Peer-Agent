@@ -84,8 +84,8 @@ test('registry commands require actual guest ownership and rebuild on presence c
   assert.deepEqual(service.registerWebContents(registration, sender), { ok: true, webContentsId: 42 });
   assert.deepEqual(calls.filter(c => c[0] !== 'get-web-contents'), [['register', registration], ['rebuild-menu']]);
   calls.length = 0; setActiveWebContentsId(7);
-  service.registerWebContents({ webContentsId: 42, surface: 'native', windowId: 'forged' }, sender);
-  assert.deepEqual(calls.filter(c => c[0] !== 'get-web-contents'), [['register', { webContentsId: 42 }]]);
+  assert.equal(service.registerWebContents({ webContentsId: 42, surface: 'native', windowId: 'forged' }, sender).ok, false);
+  assert.deepEqual(calls.filter(c => c[0] !== 'get-web-contents'), []);
   calls.length = 0;
   assert.deepEqual(service.unregisterWebContents(registration, sender), { ok: true, cleared: true });
   assert.deepEqual(calls.filter(c => c[0] !== 'get-web-contents'), [['unregister', registration], ['rebuild-menu']]);
@@ -286,8 +286,9 @@ test('selection binding follows the actual guest owner; registration updates reu
   assert.equal(bindings.length, 1); assert.equal(bindings[0].sourceSender, h.sender);
   assert.equal(bindings[0].getRegistration().registration.active, false);
   const another = { id: 20 }; h.browserWebContents.hostWebContents = another;
-  h.service.registerWebContents(first, another); assert.equal(stopped, 1); assert.equal(bindings.length, 2);
-  assert.equal(bindings[1].sourceSender, another);
-  assert.equal(h.service.unregisterWebContents(first, h.sender).ok, false);
-  h.service.unregisterWebContents(first, another); assert.equal(stopped, 2); assert.equal(bindings[1].getRegistration(), undefined);
+  assert.equal(h.service.registerWebContents(first, another).ok, false);
+  assert.equal(h.service.unregisterWebContents(first, another).ok, false);
+  assert.equal(bindings.length, 1); assert.equal(stopped, 0);
+  h.service.unregisterWebContents(first, h.sender);
+  assert.equal(stopped, 1); assert.equal(bindings[0].getRegistration(), undefined);
 });

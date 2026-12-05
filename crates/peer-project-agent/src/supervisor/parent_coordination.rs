@@ -251,6 +251,7 @@ impl SessionSupervisor {
         &self,
         mut req: SpawnSessionRequest,
         source: DispatchSource,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
         let dispatch =
@@ -273,7 +274,7 @@ impl SessionSupervisor {
         }
         req.anchor_message_ids = dispatch.anchors.clone();
         req.input_id = dispatch.input_id.clone();
-        self.spawn_session_impl(req, None, None, Some(dispatch), None)
+        self.spawn_session_impl(req, None, None, Some(dispatch), None, handoff)
     }
 
     pub(super) fn finish_parent_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
@@ -425,40 +426,41 @@ impl SessionSupervisor {
         else {
             return Ok(false);
         };
-        let history = crate::read_full_conversation_messages(
-            &self.conversations,
+        let ((after_answer, progressed), _) = self.conversations.fold_committed(
             &bound.worker_conversation_id,
+            || (false, false),
+            |(after_answer, progressed), message, _| {
+                if message["kind"] == "agent_answer" && message["replyTo"] == json!([previous]) {
+                    *after_answer = true;
+                    return Ok(());
+                }
+                if *after_answer
+                    && message["segments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|segment| {
+                            let result = &segment["result"];
+                            segment["type"] == "tool-call"
+                                && result.is_object()
+                                && result["evidence"]["dispatchOutcome"] != "not_dispatched"
+                                && result["status"] != "denied"
+                                && result["capabilityId"].as_str().is_some_and(|capability| {
+                                    !matches!(
+                                        capability,
+                                        "local.interaction.request_parent_input"
+                                            | "local.interaction.notify_parent"
+                                    )
+                                })
+                        })
+                {
+                    *progressed = true;
+                }
+                Ok(())
+            },
         )?;
-        let mut after_answer = false;
-        for message in history {
-            if message["kind"] == "agent_answer" && message["replyTo"] == json!([previous]) {
-                after_answer = true;
-                continue;
-            }
-            if after_answer
-                && message["segments"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|segment| {
-                        let result = &segment["result"];
-                        segment["type"] == "tool-call"
-                            && result.is_object()
-                            && result["evidence"]["dispatchOutcome"] != "not_dispatched"
-                            && result["status"] != "denied"
-                            && result["capabilityId"].as_str().is_some_and(|capability| {
-                                !matches!(
-                                    capability,
-                                    "local.interaction.request_parent_input"
-                                        | "local.interaction.notify_parent"
-                                )
-                            })
-                    })
-            {
-                return Ok(false);
-            }
-        }
         Ok(after_answer
+            && !progressed
             && plan["delegationOrigin"]["coordinationAnswerProgress"]
                 == self.parent_progress_stamp(plan, bound))
     }
@@ -678,10 +680,31 @@ impl SessionSupervisor {
             .filter_map(|row| {
                 let (binding, plan) = self.checked_plan_for_row(workspace, None, row).ok()?;
                 let safe = crate::coordination_log::safe_coordination_row(&self.data_home, &plan, row);
+                let escalation = state["parentCoordination"]["items"].as_object().into_iter()
+                    .flat_map(|items| items.values())
+                    .find(|item| item["kind"] == "escalated" && item["requestId"] == row["requestId"]
+                        && item["disposition"] == "open")?;
+                let original = if safe["decisionCard"].is_object() && safe["decisionCard"]["unavailable"] != true {
+                    safe["decisionCard"].clone()
+                } else if safe["userDecisionReceipt"]["receiptId"].is_string()
+                    && safe["payload"]["question"].is_string()
+                {
+                    let mut options = safe["payload"]["options"].as_array().cloned().unwrap_or_default();
+                    if safe["recommendedOptionId"].is_string() {
+                        for option in &mut options {
+                            option["recommended"] = json!(option["id"] == safe["recommendedOptionId"]);
+                        }
+                    }
+                    json!({"kind":"needs-you","requestId":safe["requestId"],
+                        "revision":safe["userDecisionReceipt"]["requestRevision"],
+                        "question":safe["payload"]["question"],"context":safe["payload"]["context"],
+                        "parentRationale":safe["parentRationale"],"options":options,"freeText":true})
+                } else { Value::Null };
                 Some(json!({
                     "matterId":binding.matter_id, "requestId":row["requestId"],"revision":row["revision"],
+                    "escalationItemId":escalation["itemId"], "escalatedAt":escalation["occurredAt"],
                     "open":row["status"] == "open" && row["responder"] == "user",
-                    "card":safe["decisionCard"],"receipt":safe["userDecisionReceipt"],
+                    "card":original,"receipt":safe["userDecisionReceipt"],
                 }))
             })
             .collect())

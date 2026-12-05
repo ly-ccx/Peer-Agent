@@ -68,6 +68,17 @@ pub(crate) fn scan_records_from(
     path: &Path,
     offset: u64,
     cancel: Option<&AtomicBool>,
+    visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
+) -> Result<Option<files::FileIdentity>, StoreError> {
+    scan_framed_records(path, offset, MAX_BYTES, false, cancel, visit)
+}
+
+pub(crate) fn scan_framed_records(
+    path: &Path,
+    offset: u64,
+    max_record_bytes: usize,
+    allow_partial_tail: bool,
+    cancel: Option<&AtomicBool>,
     mut visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
 ) -> Result<Option<files::FileIdentity>, StoreError> {
     check_cancel(cancel)?;
@@ -99,7 +110,7 @@ pub(crate) fn scan_records_from(
             line.clear();
             let count = reader
                 .by_ref()
-                .take(MAX_BYTES as u64 + 2)
+                .take(max_record_bytes as u64 + 2)
                 .read_until(b'\n', &mut line)
                 .map_err(|_| StoreError::ReadFailed)?;
             if count == 0 {
@@ -107,10 +118,13 @@ pub(crate) fn scan_records_from(
             }
             read += count as u64;
             let payload = line.strip_suffix(b"\n").unwrap_or(&line);
-            if payload.len() > MAX_BYTES {
+            if payload.len() > max_record_bytes {
                 return Err(StoreError::HistoryLimit);
             }
             if line.last() != Some(&b'\n') {
+                if allow_partial_tail && read == before.size - offset {
+                    break;
+                }
                 return Err(StoreError::HistoryCorrupt);
             }
             let value = if payload.iter().all(u8::is_ascii_whitespace) {
@@ -381,3 +395,6 @@ pub(crate) fn append_checked(
     sync_dir(path.parent().ok_or(StoreError::InvalidInput)?)
         .map_err(|_| StoreError::CommitUncertain)
 }
+
+#[cfg(test)]
+mod property_framing;

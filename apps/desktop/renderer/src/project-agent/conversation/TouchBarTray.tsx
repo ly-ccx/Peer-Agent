@@ -200,7 +200,7 @@ export function TouchBarTray({
                 tabIndex={0}
                 onClick={() => { onClose(); onOpenTask(task.sessionId); }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault();
                     onClose();
                     onOpenTask(task.sessionId);
@@ -239,7 +239,7 @@ export function TouchBarTray({
         <div className="bot-tray-title-wrap">
           <span className="bot-tray-title">{isZh ? `${botName} · 历史任务` : `${botName} · Task history`}</span>
           <span className="bot-tray-sub">
-            {isZh ? `共 ${totalCount} 条已收口记录` : `${totalCount} settled`}
+            {isZh ? `共 ${totalCount} 条已结束跟进的记录` : `${totalCount} settled`}
           </span>
         </div>
         <button type="button" className="bot-tray-close" aria-label={isZh ? '收起历史任务' : 'Close history'} onClick={onClose}>
@@ -292,7 +292,7 @@ export function TouchBarTray({
           <div className="bot-tray-empty">
             {debouncedQuery || category !== 'all'
               ? (isZh ? '没有找到匹配的历史任务' : 'No matching tasks')
-              : (isZh ? '还没有已收口的历史任务' : 'No completed tasks yet')}
+              : (isZh ? '还没有已结束跟进的任务' : 'No completed tasks yet')}
           </div>
         ) : (
           <>
@@ -313,7 +313,7 @@ export function TouchBarTray({
                       tabIndex={0}
                       onClick={() => { onClose(); onOpenTask(row.sessionId); }}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                           e.preventDefault();
                           onClose();
                           onOpenTask(row.sessionId);
@@ -335,6 +335,9 @@ export function TouchBarTray({
                           type="button"
                           className="bot-tray-cite"
                           title={isZh ? '引用该任务到下方输入框' : 'Cite task in composer'}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+                          }}
                           onClick={(event) => {
                             event.stopPropagation();
                             onCiteTask({

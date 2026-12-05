@@ -1,7 +1,7 @@
-import type { InputHTMLAttributes } from 'react';
+import type { ComponentPropsWithRef } from 'react';
 import { useId } from 'react';
 
-export type CheckboxProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>;
+export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
 
 export function Checkbox({ className, id, ...props }: CheckboxProps) {
   const generatedId = useId();

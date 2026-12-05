@@ -9,7 +9,7 @@ use crate::{
 };
 use peer_protocol::memory::MemoryScopeKey;
 use peer_store::{SourceRevision, memory_governance::MemoryGovernance};
-use std::{collections::HashSet, fs, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 #[derive(PartialEq)]
 struct MemoryStamp {
@@ -42,43 +42,38 @@ impl MemorySearch {
         now_ms: i64,
         search: impl FnOnce(Vec<(String, Arc<SearchPartition>)>) -> T,
     ) -> T {
-        let gate = policy::PolicyGate::acquire(&store.data_home).ok();
+        let projects = store.legacy_search_projects(workspace, |ws| active_bots.contains(ws));
+        let admission = policy::PolicyGate::open_read_scopes(
+            &store.data_home,
+            workspace.unwrap_or("global"),
+            &projects,
+        );
         let mut parts = Vec::new();
-        if let Some(gate) = &gate
-            && let Ok(policy) = gate.evaluate(workspace.unwrap_or("global"))
+        if let Ok((_, policy, additional)) = &admission
             && policy.allows_legacy_read()
         {
             if let Some(user) = self.source(
                 store,
                 &store.user_file(),
                 &MemoryScopeKey::global(),
-                &policy,
+                policy,
                 now_ms,
             ) {
                 parts.push(user);
             }
-            if let Some(ws) = workspace {
-                if active_bots.contains(ws) {
-                    parts.extend(self.project(store, ws, &policy, now_ms));
-                }
-            } else if let Ok(entries) = fs::read_dir(store.data_home.join("projects")) {
-                for entry in entries.flatten() {
-                    if let Some(ws) = entry.file_name().to_str()
-                        && active_bots.contains(ws)
-                        && entry.file_type().is_ok_and(|ty| ty.is_dir())
-                        && let Ok(file) = store.project_file(ws)
-                        && file.is_file()
-                        && let Ok(policy) = gate.evaluate(ws)
-                        && policy.allows_legacy_read()
-                    {
-                        parts.extend(self.project(store, ws, &policy, now_ms));
-                    }
+            if let Some(ws) = workspace
+                && active_bots.contains(ws)
+            {
+                parts.extend(self.project(store, ws, policy, now_ms));
+            } else {
+                for policy in additional {
+                    parts.extend(self.project(store, &policy.workspace_id, policy, now_ms));
                 }
             }
         }
         self.0.finish_pass();
         let result = search(parts);
-        drop(gate);
+        drop(admission);
         result
     }
 
@@ -150,7 +145,7 @@ impl MemorySearch {
                 epoch,
                 &key,
                 items,
-                |item| &item.id,
+                crate::matter::memory::legacy_ref,
             )
             .ok()?;
         }
@@ -180,8 +175,8 @@ impl MemorySearch {
     }
 }
 
-fn next_expiry(item: &MemoryItem) -> Option<i64> {
-    let explicit = item.expires_at.as_deref().and_then(parse_iso_ms);
+pub(super) fn next_expiry(item: &MemoryItem) -> Option<i64> {
+    let explicit = item.expires_at.as_deref().and_then(super::expiry_ms);
     let inferred = if !item.pinned && item.kind == "preference" && item.trust == "inferred" {
         parse_iso_ms(item.last_used_at.as_deref().unwrap_or(&item.created_at))
             .and_then(|at| at.checked_add(INFERRED_STALE_MS))
@@ -189,4 +184,57 @@ fn next_expiry(item: &MemoryItem) -> Option<i64> {
         None
     };
     explicit.into_iter().chain(inferred).min()
+}
+
+/// Search each admitted owner independently, then compare the fused scores.
+pub(crate) fn published(
+    home: &Path,
+    path: &Path,
+    policy: &policy::EffectiveMemoryPolicy,
+    query: &str,
+    limit: usize,
+    project_only: bool,
+) -> Result<Vec<serde_json::Value>, crate::ProjectError> {
+    use peer_store::memory_markdown::MemoryMarkdown;
+    if !policy.use_memory
+        || policy.root_status.status != migration::MemoryRootStatus::Published.code()
+    {
+        return Err(crate::ProjectError::code("memory_disabled"));
+    }
+    let db = MemoryGovernance::open_for_retrieval(home, migration::read_purge_key(home)?)
+        .map_err(|e| crate::ProjectError::code(e.as_str()))?;
+    let owner = crate::bot_memory_scope(home, &policy.workspace_id)?;
+    let mut scopes = vec![owner.clone()];
+    if project_only && owner.workspace_id().is_none() {
+        return Ok(Vec::new());
+    }
+    if !project_only && owner.workspace_id().is_some() {
+        scopes.push(MemoryScopeKey::global());
+    }
+    let now = parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+    let mut hits = Vec::new();
+    let mut sources = Vec::new();
+    for scope in scopes {
+        let dir = scope.workspace_id().map(|_| path);
+        let source = MemoryMarkdown::open(home, scope, dir, &db)
+            .map_err(|e| crate::ProjectError::code(e.as_str()))?;
+        for (score, doc) in source
+            .ranked_topics(query, path.to_str().unwrap_or_default(), now, limit)
+            .map_err(|e| crate::ProjectError::code(e.as_str()))?
+        {
+            hits.push((score, doc, sources.len()));
+        }
+        sources.push(source);
+    }
+    hits.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.reference.id.cmp(&b.1.reference.id))
+    });
+    let completed =
+        parse_iso_ms(&crate::now_iso()).ok_or_else(|| crate::ProjectError::code("invalid_time"))?;
+    hits.into_iter()
+        .filter_map(|(_, doc, index)| sources[index].confirm_hit(doc, completed).ok())
+        .take(limit)
+        .map(|d| super::managed::row(&d, &db))
+        .collect()
 }

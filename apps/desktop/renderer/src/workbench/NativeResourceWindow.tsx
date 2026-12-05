@@ -69,7 +69,7 @@ function NativeResourceSurface({ context, isZh }: { readonly context: ResourceWi
     setDiscardingReading(true);
     try {
       if (await confirm({ title: isZh ? '放弃本地读位？' : 'Discard the local reading position?',
-        message: isZh ? '工作区已更换 Bot。仅放弃此窗口尚未保存的读位。' : 'This workspace has a different Bot. This discards the unsaved reading position in this window.',
+        message: isZh ? '工作区已更换机器人。只会舍弃这个窗口未保存的阅读位置。' : 'This workspace has a different Bot. This discards the unsaved reading position in this window.',
         confirmText: isZh ? '放弃读位' : 'Discard reading position', cancelText: isZh ? '保留' : 'Keep', tone: 'danger' })
         && await navigation.abandonAfterReplacement()) setFailure(null);
     } finally { setDiscardingReading(false); }
@@ -87,7 +87,7 @@ function NativeResourceSurface({ context, isZh }: { readonly context: ResourceWi
     {failure ? <p className="resource-native-notice" role="alert">{failure}</p> : null}
     {!saving.persisted && !saving.abandoned ? <p className="resource-native-notice" role="status">
       {saving.error === 'owner_replaced'
-        ? (isZh ? '旧 Bot 的阅读位置无法保存。' : 'The previous Bot’s reading position cannot be saved.')
+        ? (isZh ? '无法保存原机器人的阅读位置。' : 'The previous Bot’s reading position cannot be saved.')
         : (isZh ? '阅读位置暂未保存，当前阅读保留。' : 'Reading position was not saved. Your current reading is preserved.')}
       {saving.error === 'owner_replaced'
         ? <button type="button" className="ui-button is-compact" disabled={discardingReading} onClick={() => void discardReading()}>{isZh ? '放弃本地读位' : 'Discard local reading position'}</button>

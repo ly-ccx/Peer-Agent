@@ -49,13 +49,13 @@ function elements(node: ReactNode): Node[] {
 
 test('branch, detached and unborn summaries and porcelain labels are localized', () => {
   assert.equal(view.gitBranchLabel(status, i18n), 'feature/docs');
-  assert.equal(view.gitBranchLabel({ ...status, detached: true, branch: null }, i18n), '分离 HEAD · 1234abcd');
+  assert.equal(view.gitBranchLabel({ ...status, detached: true, branch: null }, i18n), '当前未处于分支上 · 1234abcd');
   assert.equal(view.gitBranchLabel({ ...status, unborn: true }, i18n), 'feature/docs（尚无提交）');
   assert.equal(view.gitChangeLabel(status, i18n), '4 处改动');
   assert.equal(view.gitChangeLabel({ ...status, changedCount: 0, clean: true }, i18n), '干净');
   assert.equal(view.gitChangeLabel({ ...status, changedCount: 0, clean: null }, i18n), '状态未确认');
   assert.equal(view.gitEntryLabel(status.entries[0]!, i18n).label, '未跟踪');
-  assert.equal(view.gitEntryLabel(status.entries[1]!, i18n).label, '索引 / 工作树：.D');
+  assert.equal(view.gitEntryLabel(status.entries[1]!, i18n).label, '暂存区 / 工作目录：.D');
   assert.equal(view.gitEntryLabel({ ...status.entries[1]!, index: 'U', worktree: 'U', conflicted: true }, i18n).label, '冲突');
 });
 
@@ -112,7 +112,7 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
   const panel = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
     '../state/useBotSwitchView': { useBotSwitchSlot: () => null },
     react, 'react-dom': { createPortal: (node: unknown) => node }, '../../clientApi': {}, '../../ui/resources/useResourceState': {}, './InlineInteractiveReplies': {},
-    '../matter/MatterWorkList': {}, '../matter/matterState': { useMatterList: () => ({ value: null }) },
+    '../matter/MatterPrimitives': { MatterBadge: 'badge' }, '../matter/MatterWorkList': {}, '../matter/matterState': { useMatterList: () => ({ value: null }) },
     '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop },
     '../../app/state/visualMotion': {},
@@ -191,7 +191,8 @@ test('automation disclosure reads only when active, filters the workspace, and s
   const fixture = (workspacePath: string, status: string, name: string) => ({ definition: { workspacePath, status, name, automationId: name } });
   let entries = [fixture(path, 'active', 'Daily report'), fixture('/other', 'active', 'Unrelated'), fixture(path, 'archived', 'Archived')];
   let expanded: boolean | undefined, enabled = false, loaded = false, error = false;
-  let value: typeof entries | undefined, retries = 0, opened = 0;
+  let value: typeof entries | undefined, retries = 0;
+  const opened: Array<string | undefined> = [];
   let read: () => Promise<typeof entries> = async () => [];
   const { BotWorkPanel, props } = loadPanel({
     react: { useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (get: () => unknown) => get(),
@@ -207,7 +208,7 @@ test('automation disclosure reads only when active, filters the workspace, and s
   });
   const view = (active: boolean) => {
     // Render the actual child via the element produced by the parent; fake only state and IPC boundaries.
-    const panel = BotWorkPanel({ ...props, onOpenAutomations: () => { opened++; } });
+    const panel = BotWorkPanel({ ...props, onOpenAutomations: (_trigger: object, automationId?: string) => { opened.push(automationId); } });
     const section = elements(panel).find(node => node.props.workspacePath === path && 'active' in node.props)!;
     const component = section.type as (props: Record<string, unknown>) => ReactElement;
     return component({ ...section.props, active });
@@ -222,6 +223,9 @@ test('automation disclosure reads only when active, filters the workspace, and s
   value = await read(); loaded = true;
   assert.match(html(), /Daily report/);
   assert.doesNotMatch(html(), /Unrelated|Archived/);
+  const automation = elements(view(true)).find(node => node.props.title === 'Daily report')!;
+  (automation.props.onClick as (event: { currentTarget: object }) => void)({ currentTarget: {} });
+  assert.equal(opened[0], 'Daily report');
   entries = []; value = await read();
   assert.ok(html().includes(i18n.t('projectAgent.workPanel.automationEmpty')));
   error = true;
@@ -229,9 +233,12 @@ test('automation disclosure reads only when active, filters the workspace, and s
   assert.ok(!html().includes(i18n.t('projectAgent.workPanel.automationEmpty')));
   const errorChild = elements(view(true)).find(node => node.props.message === i18n.t('resources.readFailed'))!;
   (errorChild.props.retry as () => void)();
-  const openButton = elements(view(true)).find(node => node.type === 'button' && node.props.className === 'bot-work-panel-link')!;
-  (openButton.props.onClick as () => void)();
-  assert.deepEqual([retries, opened], [1, 1]);
+  const panel = BotWorkPanel({ ...props, onOpenAutomations: (_trigger: object, automationId?: string) => { opened.push(automationId); } });
+  const openButton = elements(panel).find(node => node.type === 'button'
+    && Array.isArray(node.props.children) && node.props.children.includes(i18n.t('projectAgent.workPanel.automationsAndWatches')))!;
+  (openButton.props.onClick as (event: { currentTarget: object }) => void)({ currentTarget: {} });
+  assert.equal(retries, 1);
+  assert.deepEqual(opened, ['Daily report', undefined]);
 });
 
 test('automation disclosure revalidates missed changes after either close and scopes late responses to their reader', async () => {

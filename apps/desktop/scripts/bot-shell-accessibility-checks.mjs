@@ -21,7 +21,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   const focused = locator => locator.evaluate(node => node === document.activeElement);
   const list = page.getByRole('listbox', { name: 'Peer', exact: true });
   await list.focus(); assert.equal(await focused(list), true);
-  const rowIds = await page.locator('.bot-row').evaluateAll(rows => rows.map(row => row.id));
+  const rowIds = await list.getByRole('option').evaluateAll(rows => rows.map(row => row.id));
   await list.press('End'); assert.equal(await list.getAttribute('aria-activedescendant'), rowIds.at(-1));
   await list.press('Home'); assert.equal(await list.getAttribute('aria-activedescendant'), rowIds[0]);
   await list.press('ArrowDown'); assert.equal(await list.getAttribute('aria-activedescendant'), rowIds[1]);
@@ -47,13 +47,14 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   }
   const trigger = page.getByRole('button', { name: '机器人设置', exact: true }); await trigger.focus(); await trigger.press('Enter');
   const tabs = page.locator('.bot-drawer-tabs');
+  assert.deepEqual(await tabs.getByRole('tab').allInnerTexts(), ['通用', '大脑与能力', '记忆', '权限与授权']);
   await until(() => page.locator(BOT_DETAIL_SURFACE).evaluate(node => node.contains(document.activeElement)), Boolean);
   await tabs.getByRole('tab', { selected: true }).focus();
   assert.equal(await trigger.getAttribute('aria-label'), '机器人设置');
   assert.equal(await trigger.getAttribute('title'), '机器人设置');
-  assert.equal(await trigger.locator('svg').count(), 1);
-  assert.equal((await trigger.textContent()).trim(), '', 'compact header uses an accessible icon button');
-  assert.equal(await tabs.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true', 'Bot settings enters configuration directly');
+  assert.equal(await trigger.locator('.bot-avatar').count(), 1);
+  assert.equal(await trigger.locator('.bot-main-title').innerText(), 'project-000');
+  assert.equal(await tabs.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true', 'Bot settings enters configuration directly');
   const header = await page.locator('.bot-main-head').evaluate(node => {
     const rect = node.getBoundingClientRect(), avatar = node.querySelector('.bot-avatar').getBoundingClientRect();
     return { height: rect.height, avatarCenterOffset: Math.abs((rect.top + rect.bottom) / 2 - (avatar.top + avatar.bottom) / 2) };
@@ -62,22 +63,22 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   assert.ok(header.avatarCenterOffset <= 1, 'avatar remains vertically centered');
   checks.push('compact conversation header labels Bot settings and enters configuration directly');
   await page.keyboard.press('End');
-  assert.equal(await tabs.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true');
+  assert.equal(await tabs.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
   await checkSettings({ page, until, report, captureDirectory, effortCommandFile });
-  await tabs.getByRole('tab', { name: '设置', exact: true }).focus();
+  await tabs.getByRole('tab', { name: '通用', exact: true }).focus();
   await page.keyboard.press('Home'); await page.keyboard.press('ArrowRight');
-  assert.equal(await focused(tabs.getByRole('tab', { name: '目标', exact: true })), true);
-  assert.equal(await tabs.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true', 'arrows browse tabs without activating an expensive page');
-  assert.equal(await tabs.getByRole('tab', { name: '目标', exact: true }).getAttribute('aria-selected'), 'false');
+  assert.equal(await focused(tabs.getByRole('tab', { name: '大脑与能力', exact: true })), true);
+  assert.equal(await tabs.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true', 'arrows browse tabs without activating an expensive page');
+  assert.equal(await tabs.getByRole('tab', { name: '大脑与能力', exact: true }).getAttribute('aria-selected'), 'false');
   await page.keyboard.press('Enter');
-  assert.equal(await tabs.getByRole('tab', { name: '目标', exact: true }).getAttribute('aria-selected'), 'true');
+  assert.equal(await tabs.getByRole('tab', { name: '大脑与能力', exact: true }).getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator(BOT_DETAIL_SURFACE).count(), 1, 'tab Enter must not be intercepted by the shell');
   await trigger.click();
   await until(() => page.locator(BOT_DETAIL_SURFACE).count(), count => count === 0);
   assert.equal(await trigger.getAttribute('aria-expanded'), 'false', 'header toggle closes the drawer from any active tab');
   await trigger.click();
   await page.locator(BOT_DETAIL_SURFACE).waitFor();
-  assert.equal(await tabs.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true', 'reopening via Bot settings enters configuration directly');
+  assert.equal(await tabs.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true', 'reopening via Bot settings enters configuration directly');
   await page.keyboard.press('Escape');
   await until(() => focused(trigger), Boolean);
   assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
@@ -88,7 +89,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   await trigger.focus(); await trigger.press('Enter');
   const modal = page.locator(BOT_DETAIL_SURFACE);
   await modal.waitFor();
-  await modal.getByRole('tab', { name: '设置', exact: true }).click();
+  await modal.getByRole('tab', { name: '通用', exact: true }).click();
   const narrow = modal.locator('.bot-settings-tab');
   await narrow.waitFor();
   assert.equal(await narrow.evaluate(node => node.scrollWidth <= node.clientWidth), true, 'settings fit the resource surface');
@@ -117,10 +118,32 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
     return node instanceof Element && node.closest('.bot-shell,.pa-overlay-panel');
   }).length);
   assert.equal(moving, 0);
-  await trigger.click(); await page.getByRole('tab', { name: '记忆', exact: true }).click();
+  await trigger.click();
+  const memoryTab = tabs.getByRole('tab', { name: '记忆', exact: true });
+  await memoryTab.click();
+  assert.equal(await memoryTab.getAttribute('aria-selected'), 'true');
+  assert.equal(await fixtureRow.getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator('.bot-drawer-pane').evaluate(node => getComputedStyle(node).animationName), 'none');
-  const memoryRows = page.locator('.bot-memory-list > li');
-  await until(() => memoryRows.count(), count => count === 50);
+  const memoryPanel = page.locator(BOT_DETAIL_SURFACE).locator('.bot-memory-tab');
+  await memoryPanel.waitFor();
+  const memoryRows = memoryPanel.locator('.bot-memory-list > li');
+  try {
+    await until(() => memoryRows.count(), count => count === 50);
+  } catch (error) {
+    report.memoryPaginationFailure = {
+      panel: await memoryPanel.innerText(),
+      rows: await memoryRows.count(),
+      core: await page.evaluate(async workspaceId => {
+        try {
+          const { ok, code, items, policy } = await window.peerAgent.projectMemoryList({ workspaceId, includeInactive: true });
+          return { ok, code, count: items?.length, policy };
+        } catch (cause) {
+          return { error: String(cause) };
+        }
+      }, fixtureBot.workspaceId),
+    };
+    throw error;
+  }
   const firstMemory = await memoryRows.first().locator('p').first().textContent();
   await page.getByRole('button', { name: '下一页', exact: true }).click();
   assert.equal(await memoryRows.count(), 50);
@@ -162,7 +185,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   assert.ok(report.contrast.every(sample => sample.ratio >= 4.5), 'small readable list text contrast must reach 4.5:1');
   checks.push('actual list name/preview/time contrast reaches 4.5:1 in both light/dark and Frost/Catppuccin');
 
-  await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   const quiet = page.getByRole('switch', { name: '安静时段', exact: true }); await quiet.waitFor();
   const previous = await quiet.getAttribute('aria-checked'); await quiet.focus(); await quiet.press('Space');
   await until(() => quiet.getAttribute('aria-checked'), value => value !== previous);
@@ -179,18 +202,21 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   await until(() => page.getByRole('button', { name: '免打扰开始时间：小时', exact: true }).textContent(), value => value?.trim() === '23');
   assert.equal((await page.getByRole('button', { name: '免打扰开始时间：分钟', exact: true }).textContent()).trim(), '15');
   checks.push('returning to General reads saved quiet hours instead of the initial bootstrap snapshot');
-  await choose('语言', 'English'); await page.getByRole('button', { name: 'Interface', exact: true }).waitFor();
+  await choose('语言', 'English');
+  const interfaceSetting = page.getByRole('button', { name: 'Interface', exact: true });
+  assert.equal(await interfaceSetting.count(), 0);
+  await page.locator('.settings-nav').getByRole('button', { name: 'Developer', exact: true }).click();
+  await interfaceSetting.waitFor();
   await page.locator('.settings-nav').getByRole('button', { name: 'Settings', exact: true }).click();
   await page.locator('.bot-shell').waitFor();
   const englishTrigger = page.getByRole('button', { name: 'Bot settings', exact: true });
   assert.equal(await englishTrigger.getAttribute('title'), 'Bot settings');
-  await englishTrigger.click(); await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+  await englishTrigger.click(); await page.getByRole('tab', { name: 'General', exact: true }).click();
   await page.locator(BOT_DETAIL_CLOSE).click();
   checks.push('English settings and drawer labels refresh from persisted locale');
   assert.equal(app.windows().some(window =>
     ['quick-chat', 'quick-chat-popover'].includes(new URL(window.url()).searchParams.get('window'))), false);
-  await page.bringToFront(); await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await checkQuickChatShortcutSettingsAbsent({ page, report });
   checks.push('shortcut settings expose only the existing app-local New Task shortcut');
   await page.locator('.settings-nav').getByRole('button', { name: 'General', exact: true }).click();
@@ -211,14 +237,19 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   const workspaceId = (await page.locator('.bot-row.is-open').getAttribute('id')).slice('bot-row-'.length);
   const profile = () => page.evaluate(async workspaceId => (await window.peerAgent.projectAgentGet({ workspaceId })).item.profile, workspaceId);
   const original = await profile();
-  const advanced = form.locator('.bot-model-advanced');
+  const brainTab = page.getByRole('tab', { name: '大脑与能力', exact: true });
+  const generalTab = page.getByRole('tab', { name: '通用', exact: true });
+  await brainTab.click();
+  const brain = page.locator('.bot-brain-tab');
+  const advanced = brain.locator('.bot-model-advanced');
   const runtime = form.locator('.bot-runtime-settings');
   assert.equal(await advanced.getAttribute('open'), null);
-  assert.equal(await runtime.getAttribute('open'), null);
-  assert.equal(await form.locator('.bot-model-settings-row').first().locator('.pa-cascading-trigger').isVisible(), true);
+  assert.equal(await brain.locator('.bot-model-settings-row').first().locator('.pa-cascading-trigger').isVisible(), true);
   assert.equal(await advanced.locator('.pa-cascading-trigger').first().isVisible(), false);
   await checkBotModels({ page, until, report, captureDirectory, effortCommandFile, workspaceId, original });
-  const handoff = form.getByRole('switch', { name: '策略签收后自动合回', exact: true });
+  await generalTab.click();
+  assert.equal(await runtime.getAttribute('open'), null);
+  const handoff = form.getByRole('switch', { name: '通过验证并按规则签收后，自动合回项目', exact: true });
   const switchPaint = await handoff.evaluate(node => {
     const track = node.getBoundingClientRect(), thumb = node.querySelector('.peer-switch-thumb').getBoundingClientRect();
     return { track: { width: track.width, height: track.height }, thumb: { width: thumb.width, height: thumb.height },
@@ -235,9 +266,10 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   await form.getByRole('button', { name: '开工前批准计划', exact: true }).click();
   await page.getByRole('option', { name: '所有任务先批准', exact: true }).click();
   await until(profile, p => p.planApproval === 'always');
-  await form.getByRole('button', { name: '签收策略', exact: true }).click();
+  await form.getByRole('button', { name: '如何签收结果', exact: true }).click();
   await page.getByRole('option', { name: '由我确认结果', exact: true }).click();
   await until(profile, p => p.acceptancePolicy === 'confirm');
+  await brainTab.click();
   await advanced.locator('summary').focus(); await advanced.locator('summary').press('Enter');
   assert.notEqual(await advanced.getAttribute('open'), null);
   const local = advanced.getByRole('switch', { name: '只使用本地模型', exact: true });
@@ -245,14 +277,15 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   await pressSwitch(local); await until(profile, p => p.modelPolicy?.scope?.localOnly === false);
   if (captureDirectory) await page.screenshot({ path: path.join(captureDirectory, 'settings-advanced.png') });
   await advanced.locator('summary').press('Enter');
+  await generalTab.click();
   await runtime.locator('summary').press('Enter');
   await runtime.getByText('影响所有机器人', { exact: true }).waitFor();
   const oldConcurrency = (await page.evaluate(() => window.peerAgent.getSettings())).projectAgent.concurrency || 4;
   const nextConcurrency = oldConcurrency === 5 ? 4 : 5;
-  await runtime.getByRole('button', { name: '全局并发回合', exact: true }).click();
+  await runtime.getByRole('button', { name: '同时处理的轮数', exact: true }).click();
   await page.getByRole('option', { name: String(nextConcurrency), exact: true }).click();
   await until(() => page.evaluate(() => window.peerAgent.getSettings()), s => s.projectAgent.concurrency === nextConcurrency);
-  await runtime.getByRole('button', { name: '全局并发回合', exact: true }).click();
+  await runtime.getByRole('button', { name: '同时处理的轮数', exact: true }).click();
   await page.getByRole('option', { name: String(oldConcurrency), exact: true }).click();
   await until(() => page.evaluate(() => window.peerAgent.getSettings()), s => s.projectAgent.concurrency === oldConcurrency);
   await runtime.getByRole('button', { name: '在桌面接管', exact: true }).scrollIntoViewIfNeeded();
@@ -289,7 +322,7 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
       assert.ok(paint.contrast >= 3, 'switch thumb contrast must reach 3:1 in each theme and state');
       themedSwitches.push(paint);
       if (captureDirectory && palette === 'frost' && !checked) {
-        await settingsFirstScreen(page);
+        await settingsFirstScreen(page, '.bot-settings-hero');
         await page.screenshot({ path: path.join(captureDirectory, `settings-default-${theme}.png`) });
       }
     }
@@ -299,7 +332,7 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   if (original.autoHandoffOnPolicyAccept === true) await pressSwitch(handoff);
   await until(profile, p => (p.autoHandoffOnPolicyAccept === true) === (original.autoHandoffOnPolicyAccept === true));
   await settleColorTransitions(page);
-  await settingsFirstScreen(page);
+  await settingsFirstScreen(page, '.bot-settings-hero');
   if (captureDirectory) await page.screenshot({ path: path.join(captureDirectory, 'settings-default.png') });
   await page.evaluate(original => {
     for (const key of ['theme', 'palette']) if (original[key] === undefined) delete document.documentElement.dataset[key]; else document.documentElement.dataset[key] = original[key];
@@ -315,7 +348,7 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
 }
 
 async function checkBotModels({ page, until, report, captureDirectory, effortCommandFile, workspaceId, original }) {
-  const form = page.locator('.bot-settings-tab');
+  const form = page.locator('.bot-brain-tab');
   const getBot = id => page.evaluate(async workspaceId => (await window.peerAgent.projectAgentGet({ workspaceId })).item.profile, id);
   const globalConfig = () => page.evaluate(async () => ({
     routing: await window.peerAgent.modelRoutingGet(),
@@ -341,6 +374,7 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
     await slider.focus(); await slider.press('Home');
     await until(() => getBot(workspaceId), profile => profile.modelPolicy?.overrides?.[role]?.reasoningEffort === 'low');
   };
+  await form.locator('.bot-model-advanced summary').click();
   await choose('任务执行', second);
   await until(() => getBot(workspaceId), profile => profile.modelPolicy?.overrides?.session_worker?.modelProviderId === second.id);
   // Native routing may initially inherit a higher effort. Commit a distinct
@@ -362,8 +396,9 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
   assert.equal(await form.isVisible(), true, 'Escape from the strength popover keeps the drawer open');
   await page.locator(BOT_DETAIL_CLOSE).click();
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '设置', exact: true }).click();
+  await page.getByRole('tab', { name: '大脑与能力', exact: true }).click();
   await until(() => picker('对话模型').locator('.model-selection-trigger-label').textContent(), text => text === first.label);
+  await form.locator('.bot-model-advanced summary').click();
   assert.equal(await picker('任务执行').locator('.model-selection-trigger-label').textContent(), second.label);
   assert.equal(await row('对话模型').locator('.bot-model-control').getAttribute('data-effort'), highEffort);
   if (captureDirectory) {
@@ -391,7 +426,7 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
   }, { workspaceId, policy: original.modelPolicy || {} });
   await page.locator(BOT_DETAIL_CLOSE).click();
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '设置', exact: true }).click();
+  await page.getByRole('tab', { name: '大脑与能力', exact: true }).click();
   const restored = await page.evaluate(async workspaceId => (await window.peerAgent.projectAgentGet({ workspaceId })).modelViews, workspaceId);
   assert.equal(restored.session_worker.resolution.ok, true);
   await until(() => row('任务执行').locator('.bot-model-control').getAttribute('data-model-id'), id => id === restored.session_worker.resolution.selection.modelProviderId);
@@ -407,7 +442,7 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
     await page.keyboard.press('Escape');
     await page.evaluate(async ({workspaceId,policy}) => window.peerAgent.projectAgentUpdateProfile({workspaceId,modelPolicy:policy}),
       {workspaceId,policy:original.modelPolicy||{}});
-    await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.getByRole('tab', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.getByRole('tab', { name: '大脑与能力', exact: true }).click();
   }
   report.botModelSettings = { fixedSelectionSaved: true, effortSaved: true, effortRetained: true, reopenRetained: true, modelSwitchSaved: true, inheritanceRestored: true,
     independentRoles: true, otherBotUnchanged: true, globalConfigUnchanged: true,
@@ -415,14 +450,14 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
   report.accessibility.push('bot models and declared reasoning strength save and survive reopen; unified panel switch and inherit preserve other roles, bots and global routing');
 }
 
-async function settingsFirstScreen(page) {
+async function settingsFirstScreen(page, selector = '.bot-policy-fields h2') {
   await page.locator('.bot-drawer-body').evaluate(node => { node.scrollTop = 0; });
-  await page.waitForFunction(() => {
-    const body = document.querySelector('.bot-drawer-body'), heading = body?.querySelector('.bot-policy-fields h2');
+  await page.waitForFunction(selector => {
+    const body = document.querySelector('.bot-drawer-body'), heading = body?.querySelector(selector);
     if (!heading) return false;
     const title = heading.getBoundingClientRect(), viewport = body.getBoundingClientRect();
     return title.top >= viewport.top && title.bottom <= viewport.bottom;
-  }, null, { timeout: 5000 });
+  }, selector, { timeout: 5000 });
 }
 
 async function settleColorTransitions(page) {

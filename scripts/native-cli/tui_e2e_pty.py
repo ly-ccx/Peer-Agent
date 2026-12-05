@@ -80,8 +80,11 @@ def current_screen(raw, rows, cols):
 
 
 class MockModelServer:
-    def __init__(self):
+    def __init__(self, project_creations=None, requested_tools=None, responder=None):
+        self.projects = project_creations or {}
+        self.requested_tools = dict(requested_tools or {})
         self.requests = []
+        self.queued_responses = []
         self.release_cancel = threading.Event()
         self.stream_started = threading.Event()
         self.errors = []
@@ -108,7 +111,10 @@ class MockModelServer:
                     last_user = next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), '')
                     last_role = body['messages'][-1]['role']
 
-                    if 'Project Agent Role Rules' in sys_msg:
+                    if responder or parent.queued_responses:
+                        delta = responder(body) if responder else parent.queued_responses.pop(0)
+                        emit(frame(delta, 'tool_calls' if 'tool_calls' in delta else 'stop'))
+                    elif 'Project Agent Role Rules' in sys_msg:
                         context = next((
                             m['content'] for m in body['messages']
                             if m['role'] == 'user' and m['content'].startswith('Host turn context.')
@@ -118,7 +124,29 @@ class MockModelServer:
                             json.loads(line.removeprefix(prefix))
                             for line in context.splitlines() if line.startswith(prefix)
                         ), [])
-                        if anchors:
+                        creation = next((
+                            parent.projects[m['content']] for m in reversed(body['messages'])
+                            if m['role'] == 'user' and isinstance(m['content'], str)
+                            and m['content'] in parent.projects
+                        ), None)
+                        scenario = next((m['content'] for m in reversed(body['messages'])
+                                         if m['role'] == 'user' and isinstance(m['content'], str)
+                                         and m['content'] in parent.requested_tools), None)
+                        if scenario and last_role == 'user':
+                            tool, args = parent.requested_tools.pop(scenario)
+                            emit(frame({'tool_calls': [{'index': 0, 'id': 'phase3-tool',
+                                'type': 'function', 'function': {'name': tool, 'arguments': json.dumps(args)}}]}, 'tool_calls'))
+                        elif creation and last_role == 'user':
+                            emit(frame({'tool_calls': [{
+                                'index': 0,
+                                'id': 'concierge-create',
+                                'type': 'function',
+                                'function': {
+                                    'name': 'create_project_bot',
+                                    'arguments': json.dumps(creation),
+                                },
+                            }]}, 'tool_calls'))
+                        elif anchors:
                             emit(frame({'tool_calls': [{
                                 'index': 0,
                                 'id': 'bot-reply-call',
@@ -229,12 +257,12 @@ class PtyRunner:
             f'tail={visible_text(bytes(self.captured[since:]))[-600:]!r}'
         )
 
-    def wait_screen(self, needle, timeout=10):
+    def wait_screen(self, needle, timeout=10, absent=()):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.drain(0.04)
             screen = current_screen(bytes(self.captured), *self.size)
-            if needle in ''.join(screen.split()):
+            if needle in ''.join(screen.split()) and all(text not in screen for text in absent):
                 return screen
             if self.proc.poll() is not None:
                 break
@@ -242,6 +270,11 @@ class PtyRunner:
 
     def send(self, data: bytes):
         os.write(self.master, data)
+
+    def resize(self, rows, cols):
+        self.size = rows, cols
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', *self.size, 0, 0))
+        os.kill(self.proc.pid, signal.SIGWINCH)
 
     def wait_exit(self, timeout=8.0) -> int:
         deadline = time.monotonic() + timeout
@@ -351,9 +384,13 @@ def run_frost(binary, output, env, c1_ws, c1_home):
     # Case 6: the live TUI uses the same SQLite decisions, comments and Runs as Core.
     c6_ws = output / 'second-frost-bot'
     c6_ws.mkdir()
-    second = PtyRunner(binary, c6_ws, c1_home, [], extra_env=env)
+    second = PtyRunner(binary, c6_ws, c1_home, ['bots'], extra_env=env)
     try:
-        second.wait_text('把这个目录绑定为机器人')
+        second.wait_screen('case1-ws')
+        second.send(b'\x10')
+        second.wait_screen('命令与快捷键')
+        second.send(b'\x1b[B\r')
+        second.wait_screen('把这个目录绑定为机器人')
         second.send(b'\r')
         second.wait_text('·second-frost-bot')
         second.send(b'\x03')
@@ -389,10 +426,11 @@ def run_frost(binary, output, env, c1_ws, c1_home):
     matter = PtyRunner(binary, c1_ws, c1_home, [], extra_env={**env, 'COLORTERM': 'truecolor'}, size=(34, 120))
     try:
         matter.wait_screen('·case1-ws')
-        matter.wait_screen('工作现场')
         matter.send(b'\x1b[200~Main chat draft\x1b[201~')
         matter.wait_screen('Mainchatdraft')
-        matter.send(b'\x1b[14~')  # F4 closes the default dock.
+        matter.send(b'\x1b[14~')  # F4 opens Tier 2 from the chat-only default.
+        matter.wait_screen('工作现场')
+        matter.send(b'\x1b[14~')
         matter.drain(0.2)
         assert all('工作现场' not in row for row in current_screen(bytes(matter.captured), *matter.size).splitlines()[1:4])
         matter.send(b'\x1b[17~')  # F6 opens and focuses the same dock.
@@ -401,19 +439,21 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.wait_screen('①约定与产物')
         matter.wait_screen('Settingssurviverestart')
         matter.wait_screen('Keepbothfields?')
-        matter.wait_screen('发到#1·Checkpersistence')
+        matter.wait_screen('发给case1-ws·任务书#1')
         matter.send(b'\x10')  # Command picker can open a retained legacy surface from Matter.
         matter.wait_screen('命令与快捷键')
-        matter.send(b'\x1b[B' * 5 + b'\r')  # /cards
+        matter.send(b'\x1b[B' * 7 + b'\r')  # /cards
         matter.wait_screen('待处理·↑↓选卡片')
         matter.send(b'\x1b')
-        matter.wait_screen('发到#1·Checkpersistence')
+        matter.wait_screen('发给case1-ws·任务书#1')
         matter.send(b'1')
-        settled = matter.wait_screen(f'#{decision_seq}你·已决定')
+        settled = matter.wait_screen(f'#{decision_seq}你·已决定', absent=('快捷决策', '1 待确认'))
         assert '快捷决策' not in settled and '1 待确认' not in settled
         (output / 'frost-settled.ansi').write_bytes(matter.captured)
-        matter.send(b'\tMatter thread only\r')  # Tab focuses the independent composer.
-        matter.wait_screen(f'#{decision_seq + 1}你·评论')
+        matter.send(b'\x0e')  # Silent notes have an explicit composer.
+        matter.wait_screen('静默备注')
+        matter.send(b'Matter thread only\r')
+        matter.wait_screen(f'#{decision_seq + 1}你·静默备注')
         matter.send(b'\t\r')
         matter.wait_screen('›🐱R3implementsettings')
         matter.wait_screen('WorkeroutputfromthesavedRun.')
@@ -425,7 +465,7 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.send(b'\x1b')
         matter.wait_screen('Mainchatdraft')
         matter.send(b'\x02')  # Ctrl+B
-        matter.wait_screen('切换Bot')
+        matter.wait_screen('Workspace')
         matter.send(b'second\r')
         matter.wait_screen('发给second-frost-bot')
         matter.send(b'\x02case1\r')
@@ -468,9 +508,13 @@ def run_frost_only(binary, output):
     root, home = output / 'case1-ws', output / 'case1-home'
     root.mkdir()
     home.mkdir()
-    first = PtyRunner(binary, root, home, [])
+    first = PtyRunner(binary, root, home, ['bots'])
     try:
-        first.wait_text('把这个目录绑定为机器人')
+        first.wait_screen('暂无可见的Bot')
+        first.send(b'\x10')
+        first.wait_screen('命令与快捷键')
+        first.send(b'\x1b[B\r')
+        first.wait_screen('把这个目录绑定为机器人')
         first.send(b'\r')
         first.wait_text('·case1-ws')
         first.send(b'\x03')
@@ -496,19 +540,23 @@ def run_all(binary: Path, output: Path):
         c1_ws = output / 'case1-ws'
         c1_home = output / 'case1-home'
         c1_ws.mkdir(); c1_home.mkdir()
-        r1 = PtyRunner(binary, c1_ws, c1_home, [], extra_env=env)
+        r1 = PtyRunner(binary, c1_ws, c1_home, ['bots'], extra_env=env)
         try:
+            r1.wait_text('暂无可见的Bot')
+            r1.send(b'\x10')
+            r1.wait_text('命令与快捷键')
+            r1.send(b'\x1b[B\r')
             r1.wait_text('把这个目录绑定为机器人')
-            r1.wait_text('否，进入普通任务模式')
+            r1.wait_text('否，返回')
             r1.send(b'\r')  # Confirm bind
             r1.wait_text('·case1-ws')
             r1.send(b'Hello native bot\r')
             r1.wait_text('NativeBotPTYreplysucceeded')
             r1.send(b'/tasks\r')
-            r1.wait_text('委派任务列表')
+            r1.wait_screen('暂无委派任务')
             r1.send(b'\x1b')
-            r1.drain(0.1)
-            r1.send(b'/model\r')
+            r1.wait_screen('NativeBotPTYreplysucceeded')
+            r1.send(b'\x1b[200~/model\x1b[201~\r')
             r1.wait_text('模型选择')
             r1.send(b'\x1b')
             r1.drain(0.1)
@@ -584,18 +632,18 @@ def run_all(binary: Path, output: Path):
         c3_ws.mkdir(); c3_home.mkdir()
         r3 = PtyRunner(binary, c3_ws, c3_home, ['bots'], extra_env=env)
         try:
-            r3.wait_text('暂无已绑定的项目机器人')
+            r3.wait_text('暂无可见的Bot')
             r3.send(b'\x1bOQ')  # F2
-            r3.wait_text('切换Bot')
+            r3.wait_text('Workspace')
             r3.send(b'\x1b')
             r3.drain(0.15)
             r3.send(b'\x10')  # Ctrl+P
             r3.wait_text('命令与快捷键')
-            r3.send(b'\x1b[B' * 4 + b'\r')  # /classic
+            r3.send(b'\x1b[B' * 6 + b'\r')  # /classic
             r3.wait_text('◆Peer')
             r3.wait_text('modeagent')
             r3.send(b'/bots\r')
-            r3.wait_text('暂无已绑定的项目机器人')
+            r3.wait_text('暂无可见的Bot')
             r3.send(b'\x03')
             code = r3.wait_exit()
             assert code == 0, f'case3 exit={code}'
@@ -691,17 +739,19 @@ def run_all(binary: Path, output: Path):
         finally:
             r4.close()
 
-        # Case 5: BindWorkspace refusal (No / Esc) enters Classic mode with zero disk writes
+        # Case 5: Explicit binding refusal (No / Esc) returns to the roster with zero writes
         c5a_ws = output / 'case5a-ws'
         c5a_home = output / 'case5a-home'
         c5a_ws.mkdir(); c5a_home.mkdir()
-        r5a = PtyRunner(binary, c5a_ws, c5a_home, [], extra_env=env)
+        r5a = PtyRunner(binary, c5a_ws, c5a_home, ['bots'], extra_env=env)
         try:
-            r5a.wait_text('把这个目录绑定为机器人')
-            r5a.wait_text('否，进入普通任务模式')
-            r5a.send(b'\x1b[C\r')  # Right arrow -> No, Enter -> Classic
-            r5a.wait_text('◆Peer')
-            r5a.wait_text('modeagent')
+            r5a.wait_screen('暂无可见的Bot')
+            r5a.send(b'\x10')
+            r5a.wait_screen('命令与快捷键')
+            r5a.send(b'\x1b[B\r')
+            r5a.wait_screen('把这个目录绑定为机器人')
+            r5a.send(b'\x1b[C\r')
+            r5a.wait_screen('暂无可见的Bot')
             r5a.send(b'\x03')
             code = r5a.wait_exit()
             assert code == 0, f'case5a exit={code}'
@@ -712,19 +762,22 @@ def run_all(binary: Path, output: Path):
         c5b_ws = output / 'case5b-ws'
         c5b_home = output / 'case5b-home'
         c5b_ws.mkdir(); c5b_home.mkdir()
-        r5b = PtyRunner(binary, c5b_ws, c5b_home, [], extra_env=env)
+        r5b = PtyRunner(binary, c5b_ws, c5b_home, ['bots'], extra_env=env)
         try:
-            r5b.wait_text('把这个目录绑定为机器人')
-            r5b.send(b'\x1b')  # Esc -> Classic
-            r5b.wait_text('◆Peer')
-            r5b.wait_text('modeagent')
+            r5b.wait_screen('暂无可见的Bot')
+            r5b.send(b'\x10')
+            r5b.wait_screen('命令与快捷键')
+            r5b.send(b'\x1b[B\r')
+            r5b.wait_screen('把这个目录绑定为机器人')
+            r5b.send(b'\x1b')
+            r5b.wait_screen('暂无可见的Bot')
             r5b.send(b'\x03')
             code = r5b.wait_exit()
             assert code == 0, f'case5b exit={code}'
             assert not list(c5b_home.rglob('*')), 'Bind refusal via Esc wrote unexpected persistent files'
         finally:
             r5b.close()
-        results.append({'case': 'bind-refusal-enters-classic-without-writing', 'passed': True})
+        results.append({'case': 'bind-refusal-returns-to-roster-without-writing', 'passed': True})
 
         results.append(run_frost(binary, output, env, c1_ws, c1_home))
 

@@ -17,11 +17,16 @@ pub mod coordination_bridge;
 mod coordination_log;
 pub use coordination_log::coordination_log;
 mod bot_interactions;
+mod bot_teams;
 pub mod coordination_recovery;
 pub mod digest;
+mod direct_handoff;
 mod direct_steps;
 pub mod directory;
 pub mod drafts;
+mod global_bot;
+mod global_preferences;
+pub mod group_chat;
 pub mod host;
 pub mod inbox;
 pub mod inherited_background;
@@ -29,10 +34,12 @@ pub mod input_delivery;
 pub mod input_queue;
 pub mod interactive_provider;
 pub mod interactive_results;
+mod managed_bot;
 pub mod matter;
 pub mod memory;
 pub mod objectives;
 pub mod obligation;
+pub mod pages;
 pub mod profile;
 pub mod provider;
 pub mod quiet_reply;
@@ -40,6 +47,9 @@ mod quote_scope;
 pub mod recovery;
 pub mod registry;
 pub mod reply;
+pub mod routine_migration;
+pub mod routine_schedule;
+pub mod routines;
 pub mod runner;
 pub mod scheduler;
 mod search_cache;
@@ -51,6 +61,7 @@ pub mod system_context;
 pub mod verifier;
 pub mod wake_envelope;
 pub mod watchdog;
+pub mod workspace_index;
 pub mod worktree;
 
 use std::{fmt, fs, io::Write, path::Path};
@@ -103,6 +114,11 @@ pub use drafts::{
     DraftWriteRequest, HydratedDraftBody, HydratedDraftEnvelope, HydratedDraftSnapshot,
     InputDraftStore,
 };
+pub use global_bot::{BUILTIN_GLOBAL_BOT_PROTECTED, GlobalBotBootstrap};
+pub use global_preferences::{
+    GlobalBotPreferences, GlobalBotPreferencesPatch, global_bot_preferences,
+    update_global_bot_preferences,
+};
 pub use host::{
     FAMILIARIZE_READ_CAPABILITIES, FamiliarizeKind, ForegroundTickReport, HostTickReport,
     InputsConsumedListener, LeaseStatus, MaintenanceReport, NativeProjectHost,
@@ -131,7 +147,7 @@ pub use memory::{
     MaintenanceOutcome, MemoryCandidateRecord, MemoryConflictDecision, MemoryCurator,
     MemoryEpisode, MemoryFileAnchor, MemoryFilter, MemoryHit, MemoryIndex, MemoryItem,
     MemoryMaintenance, MemorySnapshot, MemoryStore, USER_INPUTS_PER_RUN, WriteCuratedMemoryRequest,
-    WriteMemoryRequest, capture_file_anchors, create_snapshot, curator_prompt,
+    WriteMemoryRequest, bot_memory_scope, capture_file_anchors, create_snapshot, curator_prompt,
     decide_memory_admission, fingerprint_material, is_effective_memory, is_task_end_event,
     memory_conflict_decision, memory_secret_reason, parse_curator_output, read_file_anchor,
     read_snapshots, validate_curator_candidate,
@@ -153,7 +169,7 @@ pub use obligation::{
 pub use profile::{
     AvatarPartsPatch, BOT_AVATAR_COLORS, BOT_AVATAR_HEADS, BOT_AVATAR_NECKS, BOT_AVATAR_SHAPES,
     BOT_COMMUNICATION_STYLES, BOT_PROFILE_COMMUNICATION_STYLES, BotAvatar, BotCapabilityPolicy,
-    BotProfile, BotProfileStore, CreateBotProfile, clean_display_name, generate_avatar,
+    BotKind, BotProfile, BotProfileStore, CreateBotProfile, clean_display_name, generate_avatar,
 };
 pub use provider::{ProjectCapabilityProvider, TurnExecutionState};
 pub use quiet_reply::{
@@ -184,8 +200,8 @@ pub use search_index::{
 pub use session_projection::{
     FollowUpProjection, LifecycleDecision, ListSessionsQuery, PagedSessions, build_session_report,
     build_verification_detail, decide_lifecycle, get_session_projected, list_sessions_paged,
-    list_sessions_projected, project_completion_review_for_plan, session_observation_revision,
-    supervision_recovery, verification_content_hash,
+    list_sessions_projected, list_sessions_with_matter_owners, project_completion_review_for_plan,
+    session_observation_revision, supervision_recovery, verification_content_hash,
 };
 pub use skill_packs::{
     ACTIVATE_SKILL_PACK_CAPABILITY, ACTIVATE_SKILL_PACK_TOOL, CORE_CAPABILITIES, SKILL_PACKS,
@@ -362,6 +378,14 @@ pub(crate) fn fnv1a_utf16(text: &str) -> u32 {
 
 /// Atomic file write in target directory with fsync before rename.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
+    atomic_write_guarded(path, bytes, || Ok(()))
+}
+
+pub(crate) fn atomic_write_guarded(
+    path: &Path,
+    bytes: &[u8],
+    before_publish: impl FnOnce() -> Result<(), ProjectError>,
+) -> Result<(), ProjectError> {
     let dir = path
         .parent()
         .ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
@@ -374,6 +398,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ProjectError
     temp.as_file()
         .sync_all()
         .map_err(|e| ProjectError::new("IO_ERROR", format!("sync {}: {e}", path.display())))?;
+    before_publish()?;
     temp.persist(path)
         .map_err(|e| ProjectError::new("IO_ERROR", format!("rename {}: {e}", path.display())))?;
     if let Ok(d) = fs::File::open(dir) {
@@ -405,18 +430,18 @@ fn compiled_regex(pattern: &str) -> regex::Regex {
         .expect("fixed regex pattern")
 }
 
-/// Redact secrets and truncate preview matching `packages/runtime-node/src/project-agent/output-redaction.mjs`.
+/// Apply the shared shell redaction rules to a bounded UTF-16 preview.
 pub fn redact_shell_output(raw: &str) -> String {
     use regex::Regex;
     use std::sync::OnceLock;
 
     const WS: &str = r"\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-    let truncated = utf16_slice(raw, 4_000);
-    let mut text = if truncated.len() < raw.len() {
-        format!("{truncated}\n...[preview truncated]")
-    } else {
-        truncated.to_owned()
-    };
+    const LIMIT: usize = 4_000;
+    const SUFFIX: &str = "\n...[preview truncated]";
+    let body = raw.strip_suffix(SUFFIX).unwrap_or(raw);
+    let prefix = utf16_slice(body, LIMIT);
+    let mut truncated = prefix.len() < body.len() || body.len() < raw.len();
+    let mut text = prefix.to_owned();
 
     static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     for (re, to) in RE.get_or_init(|| {
@@ -439,6 +464,31 @@ pub fn redact_shell_output(raw: &str) -> String {
         ]
     }) {
         text = re.replace_all(&text, *to).into_owned();
+    }
+    // A short matched value can expand into a longer placeholder. Keep
+    // complete placeholders so that a second pass sees the same boundary.
+    let bounded = utf16_slice(&text, LIMIT);
+    if bounded.len() < text.len() {
+        let cut = bounded
+            .rfind('[')
+            .filter(|&start| {
+                [
+                    "[REDACTED_TOKEN]",
+                    "[REDACTED]",
+                    "[REDACTED_API_KEY]",
+                    "[REDACTED_AWS_KEY]",
+                ]
+                .iter()
+                .any(|marker| {
+                    text[start..].starts_with(marker) && bounded.len() - start < marker.len()
+                })
+            })
+            .unwrap_or(bounded.len());
+        text.truncate(cut);
+        truncated = true;
+    }
+    if truncated {
+        text.push_str(SUFFIX);
     }
     text
 }
@@ -469,6 +519,39 @@ pub fn is_safe_diagnostic_relative_path(item: &str) -> bool {
         )
     });
     !re.is_match(item)
+}
+
+/// Select the acknowledged steer range from one committed mailbox snapshot.
+pub(crate) fn committed_steers(
+    store: &peer_store::ConversationStore,
+    id: &str,
+    epoch: u64,
+    after: u64,
+    through: u64,
+) -> Result<Vec<serde_json::Value>, peer_store::StoreError> {
+    let (mut messages, _) = store.fold_committed(id, Vec::new, |rows, row, _| {
+        if row["followUpEpoch"].as_u64() == Some(epoch)
+            && row["steerSeq"]
+                .as_u64()
+                .is_some_and(|seq| after < seq && seq <= through)
+        {
+            if row["role"] != "user"
+                || !matches!(row["kind"].as_str(), Some("user_correction" | "user_input"))
+            {
+                return Err(peer_store::StoreError::HistoryCorrupt);
+            }
+            rows.push(row);
+        }
+        Ok(())
+    })?;
+    messages.sort_by_key(|row| row["steerSeq"].as_u64());
+    if messages
+        .windows(2)
+        .any(|pair| pair[0]["steerSeq"] == pair[1]["steerSeq"])
+    {
+        return Err(peer_store::StoreError::HistoryCorrupt);
+    }
+    Ok(messages)
 }
 
 /// Stream-read every committed message in a conversation without enforcing the

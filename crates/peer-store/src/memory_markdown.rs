@@ -1,9 +1,13 @@
 //! ADR 140 file transactions. Callers resolve the scope, authorize mutations and
 //! verify evidence before invoking this store. No production writer uses it yet.
+mod erase;
 mod format;
+mod search;
 mod secrets;
 
-pub use format::{MemoryFrontmatter, equivalent_markdown_body};
+pub use format::{
+    Applicability, MemoryDetails, MemoryFrontmatter, QuotedSource, equivalent_markdown_body,
+};
 pub use secrets::{CredentialKind, credential_kind, legacy_memory_secret_reason};
 
 use crate::{
@@ -14,9 +18,8 @@ use crate::{
 };
 use format::{FormatError, MAX_FILE_BYTES, parse, render};
 use peer_protocol::memory::{
-    MemoryErrorCode as Code, MemoryHealth, MemoryKind, MemoryMutationReceipt,
-    MemoryMutationStatus as State, MemoryProvenance, MemoryRef, MemoryRevision, MemoryScopeKey,
-    MemoryStatus, MemoryTrust,
+    MemoryErrorCode as Code, MemoryHealth, MemoryMutationReceipt, MemoryMutationStatus as State,
+    MemoryProvenance, MemoryRef, MemoryRevision, MemoryScopeKey, MemoryStatus, MemoryTrust,
 };
 use std::{io, path::Path, sync::Arc, time::SystemTime};
 
@@ -35,6 +38,7 @@ pub enum EditOrigin {
 }
 
 pub struct MemoryDocument {
+    filename: String,
     pub reference: MemoryRef,
     pub metadata: MemoryFrontmatter,
     pub modified: Option<SystemTime>,
@@ -80,10 +84,10 @@ impl<'a> MemoryMarkdown<'a> {
         bound_project: Option<&Path>,
         governance: &'a MemoryGovernance,
     ) -> WriteResult<Self> {
-        if !governance.owns_root(data_root)? || credential_kind(scope.as_str()).is_some() {
+        let root = governance.bound_data_root(data_root)?;
+        if credential_kind(scope.as_str()).is_some() {
             return Err(Code::InvalidScope);
         }
-        let root = MemoryDirectory::root(data_root)?;
         let (directory, bound_project) = match (scope.workspace_id(), bound_project) {
             (Some(workspace), Some(bound_project)) => {
                 let project = root.child("projects", true)?.child(workspace, true)?;
@@ -136,16 +140,39 @@ impl<'a> MemoryMarkdown<'a> {
         known_id: Option<&str>,
         occurred_ms: i64,
     ) -> ReadResult<MemoryDocument> {
+        self.inspect_unique(filename, known_id, occurred_ms, false, |id, _| {
+            self.check_unique(filename, id)
+        })
+    }
+    fn inspect_unique(
+        &self,
+        filename: &str,
+        known_id: Option<&str>,
+        occurred_ms: i64,
+        filename_in_manifest: bool,
+        unique: impl Fn(&str, &MemoryRevision) -> WriteResult<()>,
+    ) -> ReadResult<MemoryDocument> {
+        let read = |dir: &MemoryDirectory| {
+            if filename_in_manifest {
+                // Ranked retrieval verifies the exact name in the manifest
+                // before reading and confirms the directory set after admission.
+                dir.read(filename, MAX_FILE_BYTES)
+            } else {
+                self.read_file(dir, filename)
+            }
+        };
         let run = || -> ReadResult<MemoryDocument> {
             let dir = self.locate(filename).map_err(|code| self.health(code))?;
             self.governance
                 .check_recovered(&self.scope)
                 .map_err(|code| self.health(code))?;
-            let file = self
-                .read_file(dir, filename)
+            let file = read(dir)
                 .map_err(|code| self.health(code))?
                 .ok_or_else(|| self.health(Code::NotFound))?;
             let parsed = parse(&file.bytes).map_err(|error| self.format_health(error))?;
+            if !self.matches_scope(&parsed.metadata) {
+                return Err(self.health(Code::InvalidScope));
+            }
             if parsed.metadata.id.is_empty() {
                 return Err(self.health(Code::MissingId));
             }
@@ -158,9 +185,8 @@ impl<'a> MemoryMarkdown<'a> {
             }
             self.check_anchors(&parsed.metadata)
                 .map_err(|code| self.health(code))?;
-            self.check_unique(filename, &parsed.metadata.id)
-                .map_err(|code| self.health(code))?;
             let reference = self.reference(&parsed.metadata.id, &file.bytes);
+            unique(&parsed.metadata.id, &reference.revision).map_err(|code| self.health(code))?;
             self.governance
                 .check_admission(&reference)
                 .map_err(|code| self.health(code))?;
@@ -184,7 +210,7 @@ impl<'a> MemoryMarkdown<'a> {
             .map_err(|code| self.health(code))?;
             let body_start = file.bytes.len() - parsed.body.len();
             if self.scope.workspace_id().is_none()
-                && (metadata.kind != MemoryKind::Preference || origin != EditOrigin::Host)
+                && (!metadata.kind.is_global() || origin != EditOrigin::Host)
             {
                 metadata.status = MemoryStatus::NeedsReverify;
             }
@@ -195,8 +221,12 @@ impl<'a> MemoryMarkdown<'a> {
             }
             // Recheck after duplicate scans and audit updates. A late change has
             // its own revision; this observation must not issue a current ref.
-            self.check_current_file(dir, filename, &file)
-                .map_err(|code| self.health(code))?;
+            let current = read(dir)
+                .map_err(|code| self.health(code))?
+                .ok_or_else(|| self.health(Code::RevisionConflict))?;
+            if current.key != file.key || current.bytes != file.bytes {
+                return Err(self.health(Code::RevisionConflict));
+            }
             self.governance
                 .check_recovered(&self.scope)
                 .map_err(|code| self.health(code))?;
@@ -204,6 +234,7 @@ impl<'a> MemoryMarkdown<'a> {
                 .check_admission(&reference)
                 .map_err(|code| self.health(code))?;
             Ok(MemoryDocument {
+                filename: filename.to_owned(),
                 reference,
                 metadata,
                 modified: file.modified,
@@ -233,6 +264,55 @@ impl<'a> MemoryMarkdown<'a> {
         result
     }
 
+    fn matches_scope(&self, metadata: &MemoryFrontmatter) -> bool {
+        metadata.details.scope.as_ref().is_none_or(|scope| {
+            scope == self.scope.as_str()
+                || (scope == "global:user" && self.scope.workspace_id().is_none())
+        })
+    }
+
+    pub fn topic_filenames(&self) -> WriteResult<Vec<String>> {
+        Ok(self
+            .topics
+            .names()?
+            .into_iter()
+            .filter(|name| valid_topic_filename(name))
+            .collect())
+    }
+
+    /// Resolve by identity inside a bound scope. File names need not match IDs.
+    pub fn read_topic(
+        &self,
+        id: &str,
+        revision: Option<&MemoryRevision>,
+        now_ms: i64,
+    ) -> ReadResult<MemoryDocument> {
+        if !peer_protocol::memory::valid_memory_id(id) {
+            return Err(self.health(Code::InvalidId));
+        }
+        for name in self
+            .topics
+            .names()
+            .map_err(|_| self.health(Code::StorageUnavailable))?
+        {
+            if !valid_topic_filename(&name) {
+                continue;
+            }
+            let file = self
+                .read_file(&self.topics, &name)
+                .map_err(|e| self.health(e))?;
+            if !file.is_some_and(|file| parse(&file.bytes).is_ok_and(|p| p.metadata.id == id)) {
+                continue;
+            }
+            let document = self.admit(&name, Some(id), now_ms)?;
+            if revision.is_some_and(|r| r != &document.reference.revision) {
+                return Err(self.health(Code::RevisionConflict));
+            }
+            return Ok(document);
+        }
+        Err(self.health(Code::NotFound))
+    }
+
     pub fn admit(
         &self,
         filename: &str,
@@ -240,6 +320,23 @@ impl<'a> MemoryMarkdown<'a> {
         occurred_ms: i64,
     ) -> ReadResult<MemoryDocument> {
         let document = self.inspect(filename, known_id, occurred_ms)?;
+        self.eligible(document, occurred_ms)
+    }
+    fn eligible(&self, document: MemoryDocument, occurred_ms: i64) -> ReadResult<MemoryDocument> {
+        if let Some(expiry) = &document.metadata.expires_at {
+            use time::{
+                Date, OffsetDateTime,
+                format_description::well_known::{Iso8601, Rfc3339},
+            };
+            let at = OffsetDateTime::parse(expiry, &Rfc3339).ok().or_else(|| {
+                Date::parse(expiry, &Iso8601::DATE)
+                    .ok()
+                    .map(|d| d.midnight().assume_utc())
+            });
+            if at.is_none_or(|t| t.unix_timestamp_nanos() / 1_000_000 <= i128::from(occurred_ms)) {
+                return Err(self.health(Code::NotEligible));
+            }
+        }
         let code = match document.metadata.status {
             MemoryStatus::Active => return Ok(document),
             MemoryStatus::NeedsReverify => Code::NeedsReverify,
@@ -309,7 +406,7 @@ impl<'a> MemoryMarkdown<'a> {
         if !parsed.metadata.id.is_empty() {
             return Err(Code::InvalidId);
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = peer_protocol::memory::new_memory_id();
         let mut draft = file.bytes.clone();
         draft.splice(
             parsed.id_insert..parsed.id_insert,
@@ -375,7 +472,9 @@ impl<'a> MemoryMarkdown<'a> {
         if draft.metadata.id != request.id {
             return Err(Code::ParseWarning);
         }
-        if self.scope.workspace_id().is_none() && draft.metadata.kind != MemoryKind::Preference {
+        if !self.matches_scope(&draft.metadata)
+            || self.scope.workspace_id().is_none() != draft.metadata.kind.is_global()
+        {
             return Err(Code::NotEligible);
         }
         self.check_anchors(&draft.metadata)?;
@@ -804,6 +903,7 @@ impl<'a> MemoryMarkdown<'a> {
                 let equivalent = metadata.trust == MemoryTrust::Verified
                     && metadata.status == MemoryStatus::Active
                     && previous_parsed.metadata.kind == metadata.kind
+                    && previous_parsed.metadata.details == metadata.details
                     && previous_parsed.metadata.title == metadata.title
                     && previous_parsed.metadata.anchors == metadata.anchors
                     && previous_parsed.metadata.expires_at == metadata.expires_at

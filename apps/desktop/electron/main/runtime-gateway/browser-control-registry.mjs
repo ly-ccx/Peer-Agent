@@ -87,7 +87,7 @@ export function registerBrowserWebContents(entry = {}) {
     const previousActive = activeEntryKeyByConversation.get(convKey);
     if (previousActive !== key && entriesByKey.get(previousActive)?.surface === 'native' && entriesByKey.get(previousActive)?.available === false) entriesByKey.delete(previousActive);
     activeEntryKeyByConversation.set(convKey, key);
-    if (entry.claimForeground !== false) {
+    if (entry.claimForeground !== false && (entry.metadataOnly !== true || foregroundEntryKey == null)) {
       foregroundEntryKey = key;
     }
   } else if (activeEntryKeyByConversation.get(convKey) === key) {

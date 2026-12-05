@@ -50,6 +50,9 @@ impl NativeModel {
 }
 impl PreparedRequest<'_> {
     fn count_request(&self) -> Option<(reqwest::Url, Value, &'static str)> {
+        if self.browser_images.is_some() {
+            return None;
+        }
         let (endpoint, field) = count_endpoint(self.owner)?;
         let mut body = self.body.clone();
         if self.owner.wire == wire::Wire::Anthropic {
@@ -186,6 +189,8 @@ mod tests {
             let fingerprint = format!("{:x}", Sha256::digest(&bytes));
             let request = PreparedRequest {
                 owner: &model,
+                browser_images: None,
+                inherited_memory: false,
                 body,
                 bytes: bytes.into(),
                 fingerprint,

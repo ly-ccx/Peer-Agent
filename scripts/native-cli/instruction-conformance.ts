@@ -5,9 +5,6 @@ import {spawnSync} from 'node:child_process';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
-import {createTuiLanguageStore} from '../../apps/tui/src/tui-language.ts';
-import {createTuiThemeStore} from '../../apps/tui/src/tui-theme.ts';
-import {createTuiLocalAccessStore} from '../../apps/tui/src/tui-local-access-store.ts';
 import {buildHostConfigInstructions} from '../../packages/system-context/src/host-config-instructions.mjs';
 import {createProjectInstructionsPromptSource} from '../../packages/system-context/src/sources/project-instructions-source.mjs';
 import {createPromptSourceRegistry} from '../../packages/system-context/src/prompt-source-registry.mjs';
@@ -58,42 +55,25 @@ try {
  // input; this is guidance discovery and never a file-effect authorization.
  symlinkSync(join(workspace,'src'),join(workspace,'alias'));
  compare({targets:['alias/deep/file']});
- const settingsCases=[null,{}, {locale:'en-US'}, {locale:' EN_any ',replyLanguage:null},
-  {replyLanguage:'auto'}, {replyLanguage:''},{replyLanguage:'unknown'},
-  {schemaVersion:3,systemInstructions:' \nConfigured guidance🙂 ',replyLanguage:'ja-JP',gitBranchPrefix:' custom/ '},
-  {schemaVersion:0,systemInstructions:'x'.repeat(24001),gitBranchPrefix:' '},
-  ...['zh-CN','zh-TW','en-US','ja-JP','ko-KR','fr-FR','de-DE','es-ES','ru-RU'].map(replyLanguage=>({replyLanguage})),
- ];
- for(const [index,settings]of settingsCases.entries()){
+ const settingsCases=JSON.parse(readFileSync(new URL('../../packages/protocol/contracts/native-cli/host-prompt-settings.json',import.meta.url),'utf8'));
+ for(const {settings,expected,repeat} of settingsCases){
+  if(repeat){settings.systemInstructions='x'.repeat(repeat.input);expected.systemInstructions='x'.repeat(repeat.output);}
   const file=join(home,'settings.json');
-  if(settings===null)rmSync(file,{force:true});else writeFileSync(file,JSON.stringify(settings));
-  // Exercise the real existing TUI Host in an isolated copy: its legacy
-  // migration writes must not alter the source being observed by native.
-  const tsHome=join(root,`tui-${index}`);mkdirSync(tsHome);
-  if(settings!==null)writeFileSync(join(tsHome,'settings.json'),JSON.stringify(settings));
-  const original=settings===null?null:readFileSync(file,'utf8');
-  const prompt=createTuiLanguageStore({userDataPath:tsHome}).getPromptSettings();
-  compare({host:true},buildHostConfigInstructions(prompt));
+  const original=settings===null?null:JSON.stringify(settings);
+  if(original===null)rmSync(file,{force:true});else writeFileSync(file,original);
+  compare({host:true},buildHostConfigInstructions(expected));
   assert.equal(settings===null?null:readFileSync(file,'utf8'),original);
  }
- const legacyHome=join(root,'actual-legacy-v3-settings');
- mkdirSync(legacyHome);
- createTuiThemeStore({userDataPath:legacyHome,systemThemeWatch:false}).setMode('light');
- const legacyLanguage=createTuiLanguageStore({userDataPath:legacyHome});
- legacyLanguage.setLanguage('en-US');
- createTuiLocalAccessStore({userDataPath:legacyHome}).setAccessLevel('full_local');
- const legacySettings=readFileSync(join(legacyHome,'settings.json'),'utf8');
- const sharedFixture=readFileSync(new URL('../../packages/protocol/contracts/native-cli/settings-v3-from-tui.json',import.meta.url),'utf8');
- assert.equal(legacySettings,sharedFixture);
+ const legacySettings=readFileSync(new URL('../../packages/protocol/contracts/native-cli/settings-v3-from-tui.json',import.meta.url),'utf8');
  const nativeSettings=join(home,'settings.json');
  writeFileSync(nativeSettings,legacySettings);
- compare({host:true},buildHostConfigInstructions(legacyLanguage.getPromptSettings()));
+ compare({host:true},buildHostConfigInstructions({replyLanguage:'en-US',systemInstructions:null,gitBranchPrefix:null}));
  assert.equal(readFileSync(nativeSettings,'utf8'),legacySettings);
  const withOnboarding=JSON.parse(legacySettings);
  withOnboarding.projectAgent.shellIntroPending=true;
  withOnboarding.projectAgent.shellIntroDismissed=false;
  writeFileSync(nativeSettings,JSON.stringify(withOnboarding));
- compare({host:true},buildHostConfigInstructions(legacyLanguage.getPromptSettings()));
+ compare({host:true},buildHostConfigInstructions({replyLanguage:'en-US',systemInstructions:null,gitBranchPrefix:null}));
  assert.deepEqual(run({cancel:true}),{error:'cancelled'});cases++;
  console.log(JSON.stringify({ok:true,cases,scope:'actual TS Source / TUI prompt settings -> native, owned files and unchanged original settings'}));
 }finally{rmSync(root,{recursive:true,force:true});}

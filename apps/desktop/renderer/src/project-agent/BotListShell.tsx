@@ -1,9 +1,18 @@
+import { getAutomationCopy } from '../automations/automationI18n';
+import { useWorkspaceDirectory } from './workspace/workspaceDirectory';
+import { WorkspaceWorkDirectory, type WorkDirectory } from './workspace/WorkspaceWorkDirectory';
+import { GroupEditor } from './workspace/GroupEditor';
+import { GroupThread } from './workspace/GroupThread';
+import { OpenVault } from './workspace/VaultApproval';
+import { MatterSplit } from './workspace/MatterSplit';
+import type { PageMatterRef, GroupChatView } from '@peer-agent/protocol';
+import './styles/persistent-workspace.css';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { InputDraftTaskRef, MatterRun } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type InputDraftTaskRef, type MatterRun } from '@peer-agent/protocol';
+import { readBotDetails } from './state/botDetails';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
-import { useOptionalAppearance } from '../appearance/AppearanceProvider';
 import { usePointerResize } from '../app/hooks/usePointerResize';
 import { AutomationCenter, CapabilitiesPanel } from '../app/components/deferredPanels';
 import { VersionBadge } from '../app/components/VersionBadge';
@@ -13,7 +22,6 @@ import { BotAvatar } from './BotAvatar';
 import { ExecutorIcon } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
 import { BotList } from './BotList';
-import { AppMenu } from './AppMenu';
 import { NewBotSheet } from './NewBotSheet';
 import { useBotWorkSessions } from './state/useBotWorkSessions';
 import { TaskCancellationProvider } from './state/TaskCancellation';
@@ -26,11 +34,14 @@ import { BotConversation } from './conversation/BotConversation';
 import type { CiteTaskRequest } from './conversation/BotConversationComposer';
 import { BotDocumentPreview } from './conversation/BotDocumentPreview';
 import { BotResourceButton, useResourceWorkspace, useBotResourceOwner, type BotResourceOwner } from '../workbench/ResourceWorkspaceContext';
+import { BotAccessPolicyScope } from './BotAccessControl';
+import type { DrawerRoute } from './state/drawerState';
 import { BotProfileDrawer } from './drawer/BotProfileDrawer';
 import type { BotInspect } from './drawer/agentProcess';
 import type { TaskConversationContext, TaskConversationRequest } from './state/taskConversationState';
 import { MatterBreadcrumb } from './matter/MatterBreadcrumb';
-import { MatterDetailView, runSession } from './matter/MatterDetailView';
+import { runSession } from './matter/MatterPrimitives';
+import { MatterDetailView } from './matter/MatterDetailView';
 import { MatterReadOnlyRun } from './matter/MatterReadOnlyRun';
 import { matterRunKey, useMatterDetail } from './matter/matterState';
 import { TaskWorkspaceView } from './task-workspace/TaskWorkspaceView';
@@ -93,11 +104,14 @@ export interface BotListShellProps {
   readonly activePage: BotPage;
   readonly workspacePath: string;
   readonly automationRunTarget: { automationId: string; runId: string } | null;
-  readonly onOpenSettings: () => void;
+  readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
+  readonly historyOpen: boolean;
+  readonly onCloseHistory: () => void;
+  readonly onOpenRules: (ruleId?: string) => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenSearch?: () => void;
   readonly hasModel?: boolean;
-  readonly onOpenAutomations: () => void;
+  readonly onModelConnected?: () => Promise<void>;
   readonly onOpenCapabilities: () => void;
   readonly onOpenConversation: (conversationId: string | number) => void;
   readonly onClosePage: () => void;
@@ -105,7 +119,7 @@ export interface BotListShellProps {
     readonly workspaceId: string;
     readonly messageId: string | null;
     readonly sessionId?: string | null;
-    readonly drawerTab?: 'overview' | 'tasks' | 'objectives' | 'memory' | 'settings' | null;
+    readonly drawerTab?: DrawerRoute | null;
     readonly requestId: number;
   } | null;
 }
@@ -128,20 +142,25 @@ export function BotListShell({
   workspacePath,
   automationRunTarget,
   onOpenSettings,
+  historyOpen,
+  onCloseHistory,
+  onOpenRules,
   onOpenProviders,
   onOpenSearch,
   hasModel = false,
-  onOpenAutomations,
+  onModelConnected,
   onOpenCapabilities,
   onOpenConversation,
   onClosePage,
   notificationFocus = null,
 }: BotListShellProps) {
-  const list = useBotList(activePage !== 'settings');
-  const appearance = useOptionalAppearance();
+  const list = useBotList(activePage !== 'settings', activePage === 'chat');
   const resources = useResourceWorkspace();
   const revealPrimary = resources?.revealPrimary;
   const resizeGesture = usePointerResize();
+  const createTrigger = useRef<HTMLButtonElement>(null);
+  const jumpReturn = useRef<{ from: string; to: string; toolCallId: string } | null>(null);
+  const [jumpFocus, setJumpFocus] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const searchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const focusSearchPending = useRef(false);
@@ -153,8 +172,32 @@ export function BotListShell({
   const taskTitleId = useId();
   const taskInspectorId = useId();
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
+  const drawerIdentityRef = useRef<HTMLButtonElement | null>(null);
+  const attachDrawerIdentity = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    // Global settings can detach and recreate the conversation header while its drawer is open.
+    if (drawerIdentityRef.current && drawerTriggerRef.current === drawerIdentityRef.current) {
+      drawerTriggerRef.current = button;
+    }
+    drawerIdentityRef.current = button;
+  }, []);
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
+  const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
+  const directory = useWorkspaceDirectory();
+  const [utility, setUtility] = useState<{ view: WorkDirectory; workspaceId: string; automationId?: string } | null>(null);
+  const directoryTrigger = useRef<HTMLElement | null>(null);
+  const [groupId, setGroupId] = useState<string | null>(null);
+  const [originMessage, setOriginMessage] = useState<string>();
+  const [groupEditor, setGroupEditor] = useState<GroupChatView | 'new' | null>(null);
+  const [split, setSplit] = useState<PageMatterRef | null>(null);
+  const [full, setFull] = useState(false);
+  const [splitRun, setSplitRun] = useState(false);
+  const group = directory.chats.data?.find(g => g.meta.id === groupId);
+  const showMatter = (target: PageMatterRef) => { setSplit(target); setFull(false); setSplitRun(false); };
+  const selectGroup = (id: string) => { onClosePage(); setGroupId(id); setUtility(null); setSplit(null); setSplitRun(false); setOriginMessage(undefined); };
+  const [wideWorkPanelPreference, setWideWorkPanelPreference] = useState<boolean>();
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
+  const pendingWatch = useRef<{workspaceId: string; objectiveId: string} | undefined>(undefined);
   const [drawerLoadedFor, setDrawerLoadedFor] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [errorCode, setErrorCode] = useState('');
@@ -179,13 +222,31 @@ export function BotListShell({
   const [attentionFocus, setAttentionFocus] = useState<{
     workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null; viewIdentity?: string;
   } | null>(null);
-  const [meHistoryOpen, setMeHistoryOpen] = useState(false);
-  const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'overview', sessionId: null });
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'general', sessionId: null });
   const drawerEntered = useRef(false);
   const replayDrawerEntrance = drawerMemory.open && !drawerEntered.current;
   useEffect(() => { drawerEntered.current = drawerMemory.open; }, [drawerMemory.open]);
   const pageOverride = activePage === 'automations' || activePage === 'tools';
   const opened = list.catalog.find((item) => item.workspaceId === list.openedId) ?? null;
+  const visibleUtility = !splitRun && utility?.workspaceId === opened?.workspaceId ? utility : null;
+  const openDirectory = (view: WorkDirectory, trigger?: HTMLElement, automationId?: string) => {
+    if (!opened) return;
+    directoryTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    revealPrimary?.();
+    setUtility({ view, workspaceId: opened.workspaceId, automationId });
+  };
+  const closeDirectory = () => {
+    setUtility(null);
+    const trigger = directoryTrigger.current;
+    directoryTrigger.current = null;
+    requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return;
+      const destination = trigger?.isConnected && trigger.getClientRects().length
+        ? trigger : workPanelTarget?.querySelector<HTMLButtonElement>('button');
+      destination?.focus({ preventScroll: true });
+    });
+  };
   const { slot: switchView, generation: switchGeneration } = useSelectedBotSwitchView(opened?.workspaceId ?? null, opened?.profile.agentConversationId);
   const switchKey = switchView?.readingIdentity();
   const requestedFocus = resolveBotMessageFocus(notificationFocus, attentionFocus);
@@ -198,6 +259,11 @@ export function BotListShell({
   const publishResourceOwner = useBotResourceOwner(opened?.workspaceId ?? null, onResourceOwnerChange, opened?.profile.agentConversationId, modelControls.path);
   const currentDrawerMemory = drawerLoadedFor === opened?.workspaceId ? drawerMemory : closeDrawer(drawerMemory);
   const detailsVisible = inspect && resources ? resources.detailsVisible : currentDrawerMemory.open;
+  const closeInspect = () => {
+    if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
+    setInspect(current => current?.evidence && current.replyId
+      ? { replyId: current.replyId, evidence: null, rounds: null } : null);
+  };
 
   const activeNavView = currentNavigationView(nav);
   const activeTaskSessionId = activeNavView?.kind === 'task' && activeNavView.workspaceId === opened?.workspaceId
@@ -213,6 +279,7 @@ export function BotListShell({
   const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
 
   const openBotView = useCallback((workspaceId: string) => {
+    setUtility(null); setGroupId(null); setSplit(null); setSplitRun(false);
     if (workspaceId !== opened?.workspaceId) {
       const conversationId = list.catalog.find(item => item.workspaceId === workspaceId)?.profile.agentConversationId;
       const view = botSwitchViewCache.lookup({ workspaceId, conversationId });
@@ -251,7 +318,14 @@ export function BotListShell({
       if (!canGoBack(current)) return current;
       const next = navigateBack(current);
       const target = currentNavigationView(next);
-      if (target) list.openBot(target.workspaceId);
+      if (target) {
+        const returnTarget = jumpReturn.current;
+        if (returnTarget?.from === target.workspaceId && returnTarget.to === list.openedId) {
+          setJumpFocus(returnTarget.toolCallId);
+          jumpReturn.current = null;
+        }
+        list.openBot(target.workspaceId);
+      }
       closeInspector();
       return next;
     });
@@ -277,6 +351,21 @@ export function BotListShell({
       return navigateTo(current, { kind: 'bot', workspaceId: list.openedId! });
     });
   }, [list.openedId]);
+
+  useEffect(() => {
+    if (!jumpFocus) return;
+    const focus = () => {
+      const chip = document.querySelector<HTMLButtonElement>(`.bot-concierge-jump[data-concierge-call="${CSS.escape(jumpFocus)}"]`);
+      if (!chip) return;
+      chip.focus({ preventScroll: true });
+      setJumpFocus(null);
+    };
+    const observer = new MutationObserver(focus);
+    observer.observe(document.querySelector('.bot-main') ?? document.body, { subtree: true, childList: true });
+    focus();
+    const timeout = window.setTimeout(() => setJumpFocus(null), 1000);
+    return () => { observer.disconnect(); window.clearTimeout(timeout); };
+  }, [jumpFocus, list.openedId]);
 
   const avatarMoods = useMemo(() => new Map(list.catalog.map(item => {
     const mood = botAvatarMood(item.state, replyFlash === item.workspaceId);
@@ -378,10 +467,13 @@ export function BotListShell({
   useEffect(() => {
     const workspaceId = opened?.workspaceId;
     if (!workspaceId) return;
-    setDrawerMemory(readDrawerMemory(workspaceId, {
+    const memory = readDrawerMemory(workspaceId, {
       get: (key) => localStorage.getItem(key),
       set: (key, value) => localStorage.setItem(key, value),
-    }));
+    });
+    const target = pendingWatch.current;
+    setDrawerMemory(target?.workspaceId === workspaceId ? { ...openDrawer(memory, 'watch'), objectiveId:target.objectiveId } : memory);
+    pendingWatch.current = undefined;
     setDrawerLoadedFor(workspaceId);
   }, [opened?.workspaceId]);
 
@@ -407,7 +499,8 @@ export function BotListShell({
     }
     openBotView(workspaceId);
     if (notificationFocus.drawerTab && notificationFocus.drawerTab !== 'tasks') {
-      setDrawerMemory((current) => openDrawer(current, notificationFocus.drawerTab || 'overview'));
+      const tab = notificationFocus.drawerTab;
+      setDrawerMemory((current) => openDrawer(current, tab));
     }
   }, [openBotView, openTaskView, notificationFocus]);
 
@@ -426,7 +519,7 @@ export function BotListShell({
     onClosePage();
   }), [openBotView, onClosePage]);
 
-  const lookingAtBot = Boolean(opened?.workspaceId) && !pageOverride && activePage !== 'settings';
+  const lookingAtBot = Boolean(opened?.workspaceId) && (!visibleUtility && !group || splitRun) && !pageOverride && activePage !== 'settings';
   useEffect(() => {
     const workspaceId = lookingAtBot ? opened?.workspaceId : '';
     if (!workspaceId) {
@@ -490,7 +583,6 @@ export function BotListShell({
         event.stopPropagation();
         setErrorCode('');
         list.setSheetOpen(true);
-        list.setMenuOpen(false);
         return;
       }
       const localSearchFallback = !onOpenSearch && !palette && meta && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'k';
@@ -514,7 +606,7 @@ export function BotListShell({
         if (!opened?.workspaceId) return;
         event.preventDefault();
         event.stopPropagation();
-        setDrawerMemory((current) => (current.open && detailsVisible ? closeDrawer(current) : openDrawer(current)));
+        setDrawerMemory((current) => (current.open && detailsVisible ? closeDrawer(current) : openDrawer(current, 'tasks')));
         return;
       }
       if (shortcut?.action === 'switch-bot') {
@@ -526,7 +618,6 @@ export function BotListShell({
         return;
       }
       if (list.sheetOpen) return;
-      if (list.menuOpen) return;
       if (pageOverride) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         if (event.target !== searchRef.current) return;
@@ -602,6 +693,14 @@ export function BotListShell({
     setTaskRequest(current => ({ ...request, viewIdentity: switchKey, id: (current?.id ?? 0) + 1 }));
   }, [opened, openBotView, revealPrimary, switchKey]);
 
+  const openedWorkspaceId = opened?.workspaceId;
+  const handleBotDeleted = useCallback(() => {
+    if (!openedWorkspaceId) return;
+    botSwitchViewCache.evict(openedWorkspaceId);
+    setDrawerMemory(current => closeDrawer(current));
+    setNav(current => pruneDeletedWorkspace(current, openedWorkspaceId));
+  }, [openedWorkspaceId]);
+
   const sidebarExpandButton = nav.sidebarCollapsed || resources?.navigationCollapsed ? (
     <button
       type="button"
@@ -620,7 +719,7 @@ export function BotListShell({
   ) : null;
 
   return (
-    <BotSwitchScope.Provider value={switchView}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
+    <OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
       className={`bot-shell${nav.sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
       data-bot-shell="open"
@@ -675,35 +774,21 @@ export function BotListShell({
             >
               <PeerIcon name="chevronRight" size={14} />
             </button>
-          </div>
-        </div>
-        <div className="bot-column-top">
-          <div className="bot-brand">
-            <span className="bot-brand-mark" aria-hidden="true">
-              <img className="bot-brand-icon light" src="./logo-light.png" alt="" />
-              <img className="bot-brand-icon dark" src="./logo-dark.png" alt="" />
-            </span>
-            <span className="bot-brand-copy">
-              <span className="bot-brand-name">{i18n.t('projectAgent.list.brand')}</span>
-              <VersionBadge i18n={i18n} variant="bot-subtitle" />
-            </span>
-          </div>
-          <VersionBadge i18n={i18n} variant="bot-upgrade" />
           <button
             type="button"
-            className="bot-new"
+            ref={createTrigger}
+            className="bot-util-btn bot-new"
             aria-label={i18n.t('projectAgent.list.newBot')}
             onClick={() => {
               setErrorCode('');
-              list.setMenuOpen(false);
               list.setSheetOpen(true);
             }}
           >
-            <svg className="bot-new-icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 3.25v9.5M3.25 8h9.5" />
-            </svg>
+            <PeerIcon name="plus" className="bot-new-icon" />
           </button>
+          </div>
         </div>
+
         <UpgradeBanner i18n={i18n} />
         {showSearchInput ? <div className="bot-search-frame">
           <PeerIcon name="search" size={13} className="bot-search-icon" />
@@ -720,7 +805,14 @@ export function BotListShell({
           />
         </div> : null}
         <BotList
+          roster={{ directory, catalog: list.available, groupId, onGroup: selectGroup, onCreateGroup: () => setGroupEditor('new') }}
           items={list.visible}
+          pinnedId={list.pinnedId}
+          createTrigger={createTrigger}
+          onCreate={list.globalReady && list.projectCount === 0 && !list.searching && !list.needsYouOnly ? () => {
+            setErrorCode('');
+            list.setSheetOpen(true);
+          } : undefined}
           avatarMoods={avatarMoods}
           highlightedId={list.highlightedId}
           openedId={list.openedId}
@@ -742,53 +834,34 @@ export function BotListShell({
         {list.catalog.length === 0 && list.status === 'ready' && !list.searching ? (
           <p className="bot-list-hint">{i18n.t('projectAgent.list.emptyHint')}</p>
         ) : null}
+        {needsYouCount > 0 || list.needsYouOnly ? (
+          <button
+            type="button"
+            className="bot-sidebar-attention"
+            aria-expanded={attention !== null}
+            aria-haspopup="dialog"
+            onClick={() => setAttention({})}
+          >
+            <PeerIcon name="warning" size={13} />
+            <span>{i18n.t('projectAgent.list.needsYou', { count: needsYouCount })}</span>
+          </button>
+        ) : null}
         <footer className="bot-column-footer">
-          <AppMenu
-            open={list.menuOpen}
-            i18n={i18n}
-            onToggle={() => list.setMenuOpen(!list.menuOpen)}
-            onClose={() => list.setMenuOpen(false)}
-            onOpenSettings={() => {
-              list.setMenuOpen(false);
-              onOpenSettings();
-            }}
-            onOpenHistory={() => {
-              list.setMenuOpen(false);
-              setMeHistoryOpen(true);
-            }}
-            onOpenAutomations={() => {
-              list.setMenuOpen(false);
-              onOpenAutomations();
-            }}
-            onOpenCapabilities={() => {
-              list.setMenuOpen(false);
-              onOpenCapabilities();
-            }}
-          />
-          <div className="bot-dock-actions">
-            {needsYouCount > 0 || list.needsYouOnly ? (
-              <button
-                type="button"
-                className={`bot-dock-needs${list.needsYouOnly ? ' is-on' : ''}`}
-                aria-expanded={attention !== null}
-                aria-haspopup="dialog"
-                onClick={() => setAttention({})}
-              >
-                <PeerIcon name="warning" size={13} />
-                <span>{i18n.t('projectAgent.list.needsYou', { count: needsYouCount })}</span>
-              </button>
-            ) : null}
-            {appearance ? (
-              <button
-                type="button"
-                className="bot-dock-theme"
-                aria-label={appearance.activeScheme === 'dark' ? (isZh ? '切换到浅色外观' : 'Switch to light theme') : (isZh ? '切换到深色外观' : 'Switch to dark theme')}
-                title={appearance.activeScheme === 'dark' ? (isZh ? '切换浅色' : 'Light mode') : (isZh ? '切换深色' : 'Dark mode')}
-                onClick={() => appearance.setMode(appearance.activeScheme === 'dark' ? 'light' : 'dark')}
-              >
-                <PeerIcon name={appearance.activeScheme === 'dark' ? 'sun' : 'moon'} size={14} />
-              </button>
-            ) : null}
+          <button
+            ref={settingsButton}
+            type="button"
+            className="bot-settings-button"
+            aria-label={i18n.t('app.settings')}
+            aria-haspopup="dialog"
+            onClick={(event) => onOpenSettings(event.currentTarget)}
+          >
+            <PeerIcon className="bot-settings-icon" name="settings" size={14} />
+            <span>{i18n.t('app.settings')}</span>
+          </button>
+          <span className="bot-footer-spacer" aria-hidden="true" />
+          <div className="ws-footer-version">
+            <VersionBadge i18n={i18n} variant="bot-subtitle" />
+            <VersionBadge i18n={i18n} variant="bot-upgrade" />
           </div>
         </footer>
         <div
@@ -810,8 +883,8 @@ export function BotListShell({
           }}
         />
       </aside>
-      <section className="bot-main" tabIndex={-1} aria-label={opened?.profile.displayName ?? i18n.t('projectAgent.list.mainEmptyTitle')}>
-        {(pageOverride || !opened) && sidebarExpandButton ? (
+      <section hidden={!!split && full && !splitRun && !pageOverride} className="bot-main" tabIndex={-1} aria-label={opened?.profile.displayName ?? i18n.t('projectAgent.list.mainEmptyTitle')}>
+        {(pageOverride || !opened || group) && sidebarExpandButton ? (
           <header className="bot-main-head">{sidebarExpandButton}</header>
         ) : null}
         {pageOverride ? (
@@ -830,10 +903,13 @@ export function BotListShell({
               <CapabilitiesPanel />
             )}
           </div>
+        ) : group && !splitRun ? (
+          <GroupThread key={group.meta.id} group={group} bots={list.catalog} directory={directory} i18n={i18n} onEdit={setGroupEditor} onMatter={showMatter} initialMessage={originMessage}/>
         ) : opened ? (
-          <div className={warmThread ? 'bot-main-thread' : 'bot-main-thread motion-enter-fade'} key={warmThread ? 'warm' : switchKey}>
+          <div className={warmThread ? 'bot-main-thread' : 'bot-main-thread motion-enter-fade'} key={warmThread ? 'warm' : switchKey}
+            data-directory-covered={visibleUtility ? '' : undefined} inert={Boolean(visibleUtility)} aria-hidden={visibleUtility ? true : undefined}>
             <header className={`bot-main-head${matterTarget ? ' is-matter' : activeTaskSessionId ? ' is-task' : ''}`}>
-              {sidebarExpandButton}
+              {!visibleUtility && sidebarExpandButton}
               {matterTarget ? <MatterBreadcrumb key={matterTarget.matterId} workspaceId={opened.workspaceId}
                 botName={opened.profile.displayName} matter={matterTarget} run={currentRun} session={currentRunSession}
                 isZh={isZh} titleId={taskTitleId} onBot={() => openBotView(opened.workspaceId)}
@@ -845,8 +921,8 @@ export function BotListShell({
                     <button
                       type="button"
                       className="bot-crumb-parent"
-                      aria-label={opened.profile.displayName}
-                      title={opened.profile.displayName}
+                      aria-label={isZh ? `返回机器人对话 · ${opened.profile.displayName}` : `Return to bot chat · ${opened.profile.displayName}`}
+                      title={isZh ? '返回机器人对话' : 'Return to bot chat'}
                       onClick={() => openBotView(opened.workspaceId)}
                     >
                       <BotAvatar
@@ -879,7 +955,7 @@ export function BotListShell({
                     onAdjustOnBot={() => {
                       openBotView(opened.workspaceId);
                       setInspect(null);
-                      setDrawerMemory((current) => openDrawer(current, 'capabilities'));
+                      setDrawerMemory((current) => openDrawer(current, 'brain'));
                     }}
                   />
                   <button
@@ -899,9 +975,18 @@ export function BotListShell({
                 </>
               ) : (
                 <>
-                  <BotAvatar avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
-                    animate mood={openedAvatarMood} />
-                  <p className="bot-main-title">{opened.profile.displayName}</p>
+                  <button ref={attachDrawerIdentity} type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
+                    title={i18n.t('projectAgent.list.profile')} aria-expanded={currentDrawerMemory.open && !inspect}
+                    onClick={event => {
+                      drawerTriggerRef.current = event.currentTarget;
+                      setInspect(null);
+                      setDrawerMemory(current => current.open && !inspect && detailsVisible
+                        ? closeDrawer(current) : openDrawer(current, 'general'));
+                    }}>
+                    <BotAvatar avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
+                      animate mood={openedAvatarMood} />
+                    <span className="bot-main-title">{opened.profile.displayName}</span>
+                  </button>
                   <BotCapabilitiesButton
                     mode="bot"
                     botName={opened.profile.displayName}
@@ -909,16 +994,17 @@ export function BotListShell({
                     i18n={i18n}
                     onOpenDrawerCapabilities={() => {
                       setInspect(null);
-                      setDrawerMemory((current) => openDrawer(current, 'capabilities'));
+                      setDrawerMemory((current) => openDrawer(current, 'brain'));
                     }}
                     onOpenGlobalPlugins={onOpenCapabilities}
                   />
+                  {isGlobalBotProfile(opened.profile) ? <span ref={setNewConversationTarget} /> : null}
                   <button
                     ref={profileButtonRef}
                     type="button"
                     className="bot-profile is-icon"
-                    title={i18n.t('projectAgent.list.profile')}
-                    aria-label={i18n.t('projectAgent.list.profile')}
+                    title={isZh ? '任务与档案 (⌘⇧P)' : 'Tasks and profile (⌘⇧P)'}
+                    aria-label={isZh ? `历史任务 ${openedHistoryTotal}` : `Task history ${openedHistoryTotal}`}
                     data-profile-drawer="b2-16"
                     data-seam="b2-16"
                     data-session-id={currentDrawerMemory.sessionId ?? undefined}
@@ -928,15 +1014,16 @@ export function BotListShell({
                       setInspect(null);
                       setDrawerMemory((current) => (
                         current.open && !inspect && detailsVisible
-                          ? closeDrawer(current) : openDrawer(current, 'settings')
+                          ? closeDrawer(current) : openDrawer(current, 'tasks')
                       ));
                     }}
                   >
-                    <PeerIcon name="settings" size={16} strokeWidth={1.75} />
+                    <PeerIcon name="historyLog" size={16} />
                   </button>
                   <BotResourceButton isZh={isZh} />
                 </>
               )}
+              {splitRun && <button className="matter-ghost" onClick={() => { setSplitRun(false); setNav(current => navigateTo(current,{kind:'bot',workspaceId:opened.workspaceId})); }}>{isZh?'查看任务书':'View dossier'}</button>}
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
             </header>
             <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
@@ -944,9 +1031,11 @@ export function BotListShell({
                 <BotConversation
                   workIndex={work.index}
                   onRefreshWork={work.reload}
+                  suppressWorkPanel={!!split}
                   workPanelTarget={workPanelTarget}
+                  newConversationTarget={newConversationTarget}
                   selectedMatterId={matterTarget?.matterId ?? null}
-                  onOpenMatter={target => openMatterView(opened.workspaceId, target)}
+                  onOpenMatter={target => showMatter({workspaceId:opened.workspaceId,matterId:target.matterId})}
                   matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}
                     matterId={matterTarget.matterId} focusDecision={activeMatter?.focusDecision} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
                     i18n={i18n} isZh={isZh} onEvidence={openMatterEvidence}
@@ -964,13 +1053,27 @@ export function BotListShell({
                   onReplyPresenceChange={updateReplyPresence}
                   onLocateSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
-                  onOpenAutomations={onOpenAutomations}
+                  onOpenDocuments={trigger => openDirectory('pages', trigger)}
+                  onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
+                  wideWorkPanelPreference={wideWorkPanelPreference}
+                  onWideWorkPanelPreference={setWideWorkPanelPreference}
                   onOpenProviders={onOpenProviders}
+                  hasModel={hasModel}
+                  onModelConnected={onModelConnected}
+                  onOpenProjectBot={async (workspaceId, toolCallId) => {
+                    const result = await readBotDetails(workspaceId, true);
+                    if (!result.ok || !result.item || isGlobalBotProfile(result.item.profile)) return false;
+                    await list.reload();
+                    if (openedIdRef.current !== opened.workspaceId) return false;
+                    jumpReturn.current = { from: opened.workspaceId, to: workspaceId, toolCallId };
+                    openBotView(workspaceId);
+                    return true;
+                  }}
                   onOpenManagement={(objectiveId) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement) drawerTriggerRef.current = trigger;
                     setInspect(null);
-                    setDrawerMemory(current => ({ ...openDrawer(current, objectiveId ? 'objectives' : 'settings'), objectiveId }));
+                    setDrawerMemory(current => ({ ...openDrawer(current, objectiveId ? 'watch' : 'general'), objectiveId }));
                   }}
                   contextSessionId={activeTaskSessionId}
                   onTaskContext={setTaskContext}
@@ -980,6 +1083,8 @@ export function BotListShell({
                   historyTotal={openedHistoryTotal}
                   replyDetailsId={inspect?.replyId ?? null}
                   replyDetailsTarget={replyDetailsTarget}
+                  expandedReplyId={detailsVisible && !inspect?.evidence ? inspect?.replyId : null}
+                  onCloseReplyDetails={resources?.open && !inspect?.evidence ? resources.close : closeInspect}
                   onInspect={(next) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;
@@ -1023,14 +1128,13 @@ export function BotListShell({
               </div>
             </BotDocumentPreview>
           </div>
-        ) : onboarding ? (
+        ) : onboarding && list.globalUnavailable ? (
           <BotOnboarding
-            step={onboarding}
+            step={onboarding} onConnected={onModelConnected}
             i18n={i18n}
             onConnect={() => onOpenProviders?.()}
             onCreate={() => {
               setErrorCode('');
-              list.setMenuOpen(false);
               list.setSheetOpen(true);
             }}
           />
@@ -1046,7 +1150,7 @@ export function BotListShell({
                 <h1>{i18n.t('projectAgent.list.mainEmptyTitle')}</h1>
                 <p>{i18n.t('projectAgent.list.mainEmptyBody')}</p>
               </div>
-              {list.catalog.length > 0 ? (
+              {list.visible.length > 0 ? (
                 <div className="bot-main-picks">
                   <div className="bot-main-picks-head">
                     <span className="bot-main-picks-label">{i18n.t('projectAgent.list.recentBots')}</span>
@@ -1055,7 +1159,6 @@ export function BotListShell({
                       className="bot-main-picks-create"
                       onClick={() => {
                         setErrorCode('');
-                        list.setMenuOpen(false);
                         list.setSheetOpen(true);
                       }}
                     >
@@ -1063,8 +1166,8 @@ export function BotListShell({
                       <span>{isZh ? '新建项目' : 'New project'}</span>
                     </button>
                   </div>
-                  <div className={`bot-main-picks-grid${list.catalog.length === 1 ? ' is-single' : ''}`}>
-                    {list.catalog.slice(0, 4).map((item) => {
+                  <div className={`bot-main-picks-grid${list.visible.length === 1 ? ' is-single' : ''}`}>
+                    {list.visible.slice(0, 4).map((item) => {
                       const timeLabel = formatBotListTime(item.lastActiveAt);
                       const cardMood = botAvatarMood(item.state);
                       const previewText = item.preview.trim()
@@ -1120,8 +1223,37 @@ export function BotListShell({
             </div>
           </div>
         )}
+        {opened && visibleUtility && !pageOverride && <WorkspaceWorkDirectory
+          key={JSON.stringify([opened.workspaceId, visibleUtility.view, visibleUtility.automationId])}
+          view={visibleUtility.view}
+          automationId={visibleUtility.automationId}
+          sidebarControl={sidebarExpandButton}
+          workspaceId={isGlobalBotProfile(opened.profile) ? undefined : opened.workspaceId}
+          i18n={i18n}
+          onBack={closeDirectory}
+          onMatter={showMatter}
+          onWatch={(workspaceId, objectiveId) => {
+            if (opened.workspaceId !== workspaceId) pendingWatch.current = {workspaceId, objectiveId};
+            openBotView(workspaceId);
+            if (opened.workspaceId === workspaceId) setDrawerMemory(current => ({...openDrawer(current, 'watch'), objectiveId}));
+          }}
+          targetName={id => list.catalog.find(bot => bot.workspaceId === id)?.profile.displayName
+            ?? directory.chats.data?.find(chat => chat.meta.id === id)?.meta.title ?? id}
+          renderSchedules={(botId, automationId) => <AutomationCenter isZh={isZh}
+            onCreateNew={() => { closeDirectory(); openTaskConversation({draft:getAutomationCopy(isZh).chatDraftTemplate}); }}
+            initialAutomationId={automationId}
+            defaultWorkspace={botId ? modelControls.path ?? '' : ''}
+            onOpenConversation={onOpenConversation} />}
+        />}
       </section>
-      {opened && !pageOverride ? (
+      {split && !splitRun && !pageOverride && <MatterSplit key={split.workspaceId+':'+split.matterId} target={split} full={full} onBot={()=>openBotView(split.workspaceId)}
+        botName={list.catalog.find(bot=>bot.workspaceId===split.workspaceId)?.profile.displayName ?? ''} onFull={()=>setFull(!full)} onClose={()=>setSplit(null)} i18n={i18n}
+        work={opened?.workspaceId === split.workspaceId ? work.index : undefined}
+        onOrigin={(id,message)=>{selectGroup(id);setOriginMessage(message);}} onRun={(matter,run)=>{setSplitRun(true);openTaskView(split.workspaceId,run.sessionId,{matter,run});}}/>}
+      {groupEditor && <GroupEditor group={groupEditor==='new'?undefined:groupEditor} bots={list.available} zh={isZh} onClose={()=>setGroupEditor(null)} onSaved={id=>{
+        setGroupEditor(null);directory.chats.refresh();if(id)selectGroup(id);else setGroupId(null);
+      }}/>}
+      {opened && !pageOverride && !group && !visibleUtility && !split ? (
         <BotProfileDrawer
           key={opened.workspaceId}
           workspaceId={opened.workspaceId}
@@ -1140,28 +1272,22 @@ export function BotListShell({
           onTaskConversation={openTaskConversation}
           onOpenTask={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
           onRefreshSessions={work.reload}
-          onCloseInspect={() => {
-            if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
-            setInspect(current => current?.evidence && current.replyId
-              ? { replyId: current.replyId, evidence: null, rounds: null } : null);
-          }}
+          onCloseInspect={closeInspect}
           triggerRef={drawerTriggerRef}
           i18n={i18n}
           isZh={isZh}
           onMemory={next => { if (next.open) { revealPrimary?.(); setInspect(null); } else if (inspect) resources?.close(); setDrawerMemory(next); }}
           onProfile={list.updateProfile}
           onOpenConversation={onOpenConversation}
-          onOpenAutomations={onOpenAutomations}
+          onOpenAutomations={() => openDirectory('routines')}
+          onOpenRules={onOpenRules}
+          onOpenSettings={onOpenSettings}
           onOpenCapabilities={onOpenCapabilities}
-          onDeleted={() => {
-            botSwitchViewCache.evict(opened.workspaceId);
-            setDrawerMemory((current) => closeDrawer(current));
-            setNav((current) => pruneDeletedWorkspace(current, opened.workspaceId));
-          }}
+          onDeleted={handleBotDeleted}
         />
       ) : null}
       {attention ? <AttentionSheet workspaceId={attention.workspaceId} i18n={i18n}
-        onClose={() => setAttention(null)} onChanged={() => { void list.reload(); }}
+        onClose={() => setAttention(null)} onOpenPlan={openTaskView} onChanged={() => { void list.reload(); }}
         onLocate={item => {
           if (item.messageId) {
             openBotView(item.workspaceId);
@@ -1176,16 +1302,17 @@ export function BotListShell({
           }
         }} /> : null}
       <HistorySheet
-        open={meHistoryOpen}
+        open={historyOpen}
+        restoreFocusRef={settingsButton}
         unscoped
         bots={list.catalog.map((item) => ({
           workspaceId: item.workspaceId,
           displayName: item.profile.displayName,
         }))}
         i18n={i18n}
-        onClose={() => setMeHistoryOpen(false)}
+        onClose={onCloseHistory}
         onContinued={(workspaceId) => {
-          setMeHistoryOpen(false);
+          onCloseHistory();
           openBotView(workspaceId);
         }}
       />
@@ -1224,6 +1351,6 @@ export function BotListShell({
         }}
       />
     </div>
-    </TaskCancellationProvider></BotSwitchScope.Provider>
+    </TaskCancellationProvider></BotAccessPolicyScope></BotSwitchScope.Provider></OpenVault.Provider>
   );
 }

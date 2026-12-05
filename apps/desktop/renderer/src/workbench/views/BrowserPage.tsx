@@ -52,6 +52,7 @@ export interface BrowserTabRuntimeState {
 }
 
 interface BrowserPageProps {
+  readonly partition: string;
   readonly isZh?: boolean;
   readonly idPrefix: string;
   readonly tab: BrowserTabSession;
@@ -65,9 +66,6 @@ interface BrowserPageProps {
   ) => void;
   readonly onRuntimeChange: (tabId: string, patch: Partial<BrowserTabRuntimeState>) => void;
 }
-
-// Cookie / localStorage 在所有会话和标签间共享，浏览器身份与主应用 renderer 隔离。
-const BROWSER_PARTITION = 'persist:peer-browser';
 
 export function initialRuntime(tab: BrowserTabSession): BrowserTabRuntimeState {
   return {
@@ -94,6 +92,7 @@ export function safeGetWebContentsId(wv: WebviewElement | null | undefined): num
 }
 
 export function BrowserPage({
+  partition,
   isZh = false,
   idPrefix,
   tab,
@@ -154,6 +153,7 @@ export function BrowserPage({
       }
     };
     const updateUrl = () => {
+      if (guestGoneRef.current) return;
       const url = wv.getURL() || BROWSER_HOME_URL;
       onRuntimeChange(tab.id, { currentUrl: url });
       onMetadataChange(tab.id, { url });
@@ -161,14 +161,17 @@ export function BrowserPage({
       publishRegistration();
     };
     const onStartLoading = () => {
+      if (guestGoneRef.current) return;
       onRuntimeChange(tab.id, { loading: true, failure: null });
     };
     const onStopLoading = () => {
+      if (guestGoneRef.current) return;
       onRuntimeChange(tab.id, { loading: false });
       syncNavState();
       publishRegistration();
     };
     const onTitle = (event: Event) => {
+      if (guestGoneRef.current) return;
       const detail = (event as unknown as { title?: string }).title;
       onMetadataChange(tab.id, { title: detail ?? wv.getTitle() });
       publishRegistration();
@@ -198,7 +201,7 @@ export function BrowserPage({
       }
     };
     const onDomReady = () => {
-      guestGoneRef.current = false;
+      if (guestGoneRef.current) return;
       updateUrl();
       onMetadataChange(tab.id, { title: wv.getTitle() });
       publishRegistration();
@@ -257,7 +260,7 @@ export function BrowserPage({
       tabIndex={active ? 0 : -1} aria-hidden={!active} inert={!active}
       data-active={active}
       src={initialUrlRef.current}
-      partition={BROWSER_PARTITION}
+      partition={partition}
     />
   );
 }

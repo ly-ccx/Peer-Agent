@@ -62,17 +62,17 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       action={{ label: isZh ? '新标签页' : 'New tab', icon: <PeerIcon name="plus" size={14} />, onClick: presentation.launch }} />}
     {!workspace?.detailActive && returnTarget ? <button className="ui-button resource-return-detail" type="button"
       onClick={workspace?.back} title={returnTitle}>
-      <PeerIcon name="arrowLeft" size={12} strokeWidth={1.5} /><span>{returnLabel}</span>
+      <PeerIcon name="arrowLeft" size={12} /><span>{returnLabel}</span>
     </button> : null}
     <span className="resource-workspace-divider" aria-hidden="true" />
     <div className="resource-workspace-controls">
       <button type="button" className="ui-button" onClick={() => workbench.setMaximized(!workbench.maximized)} aria-pressed={workbench.maximized}
         title={workbench.maximized ? (isZh ? '恢复工作区' : 'Restore workspace') : (isZh ? '展开工作区' : 'Expand workspace')}
         aria-label={workbench.maximized ? (isZh ? '恢复工作区' : 'Restore workspace') : (isZh ? '展开工作区' : 'Expand workspace')}>
-        <PeerIcon name={workbench.maximized ? 'restore' : 'maximize'} size={13.5} strokeWidth={1.5} /></button>
+        <PeerIcon name={workbench.maximized ? 'restore' : 'maximize'} size={13.5} /></button>
       <button type="button" className="ui-button" onClick={() => workspace?.close()}
         title={isZh ? '收起工作区' : 'Collapse workspace'}
-        aria-label={isZh ? '收起工作区' : 'Collapse workspace'}><PeerIcon name="close" size={13.5} strokeWidth={1.5} /></button>
+        aria-label={isZh ? '收起工作区' : 'Collapse workspace'}><PeerIcon name="close" size={13.5} /></button>
     </div>
   </header>;
 }

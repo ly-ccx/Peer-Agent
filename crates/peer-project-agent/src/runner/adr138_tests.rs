@@ -29,7 +29,7 @@ async fn natural_user_reply_commits_agent_reply_with_auto_sources_and_interactiv
     host.submit_user_input(
         &entry.workspace_id,
         id,
-        "Inspect the README and prepare a card",
+        "Inspect the README and prepare a card.\nDo not create a Matter.",
         None,
     )
     .unwrap();
@@ -206,8 +206,13 @@ async fn user_turn_no_reply_after_spawn_synthesizes_natural_ack() {
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("Ack")).unwrap();
     let id = "quiet-after-spawn";
-    host.submit_user_input(&entry.workspace_id, id, "请检查 README 并汇报", None)
-        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        id,
+        "请检查 README 并汇报\n无需立单",
+        None,
+    )
+    .unwrap();
     let server = start_mock_server(vec![
         Box::new(|_| spawn_readme_for_natural_reply()),
         Box::new(|req| {
@@ -246,8 +251,13 @@ async fn memory_policy_change_preserves_dispatch_receipt_and_delivers_one_result
     let parent = profile.agent_conversation_id.unwrap();
     let input = "readme-once";
     let anchor = input_message_id(input).unwrap();
-    host.submit_user_input(workspace, input, "Inspect the README", None)
-        .unwrap();
+    host.submit_user_input(
+        workspace,
+        input,
+        "Inspect the README.\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
 
     let settings = home.path().join("settings.json");
     let disable_memory = std::sync::Once::new();

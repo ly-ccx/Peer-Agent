@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { useState } from 'react';
 import {
   buildBatchSearchView,
@@ -89,20 +90,7 @@ export function BatchSearchToolCard({
         <span className="batch-search-summary-dot" aria-hidden="true" />
         <span className="batch-search-summary-text">{summary}</span>
         {expandable ? (
-          <svg
-            className="batch-search-summary-caret"
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            style={expanded ? undefined : { transform: 'rotate(-90deg)' }}
-          >
-            <path d="m6 9 6 6 6-6" />
-          </svg>
+          <PeerIcon name="chevronDown" size={12} className="batch-search-summary-caret" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
         ) : null}
       </div>
 

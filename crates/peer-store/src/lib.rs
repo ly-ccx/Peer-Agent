@@ -5,7 +5,10 @@ mod coordination;
 mod coordination_fence;
 pub use coordination::{CoordinationError, CoordinationSnapshot, CoordinationStore};
 mod durable_jsonl;
+pub mod group_chat;
+pub mod routine;
 mod tool_artifacts;
+pub use tool_artifacts::browser_image;
 mod web_artifacts;
 pub use tool_artifacts::{
     ToolArtifactError, ToolArtifactFormat, ToolArtifactRef, ToolArtifactStore, ToolArtifactWindow,
@@ -15,9 +18,18 @@ mod evidence;
 mod files;
 mod model_config;
 mod platform;
-pub use approvals::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval};
+pub use approvals::{
+    APPROVAL_REVIEW_MAX_BYTES, ApprovalDecision, ApprovalState, ApprovalStore, HostApproval,
+    ProjectTurnApproval, WorkerApproval,
+};
 pub use evidence::{EvidenceIndexStore, HostToolEvidence};
 pub use model_config::{ModelConfigSnapshot, ModelConfigStore, ModelConfigTransaction};
+pub use platform::path_dev_ino;
+#[cfg(windows)]
+pub use platform::{
+    WindowsProcessStart, windows_live_process_start, windows_process_creation_filetime,
+    windows_system_directory,
+};
 mod interactive_result;
 mod resources;
 mod working_plan;
@@ -56,6 +68,7 @@ mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;
 mod conversation_records;
+pub mod delegation_handoff;
 pub use conversation_records::ConversationIndexSnapshot;
 mod conversation_terminal;
 mod conversation_write;
@@ -92,9 +105,12 @@ pub use presentation::{
 };
 mod usage_ledger;
 pub use conversation_write::{
-    ConversationModelSelection, MessageCommit, NewConversation, NewProjectConversation,
+    ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,
+    NewProjectConversation,
 };
+mod bound_directory;
 mod lease;
+pub use bound_directory::BoundDirectory;
 mod lock;
 mod policy;
 mod skill_catalog;
@@ -111,12 +127,15 @@ pub mod usage_queries;
 pub(crate) use files::identity;
 pub use files::{SourceRevision, file_stat_token};
 pub use goal_source::{GoalSourceSnapshot, GoalSourceStore};
-pub use history::{ConversationMetadataSnapshot, ConversationStore, HistorySnapshot};
+pub use history::{
+    BrowserHistoryPrefix, ConversationMetadataSnapshot, ConversationStore, HistorySnapshot,
+};
 pub use lease::{
     AcquireLease, HOST_LEASE_HEARTBEAT_MS, HOST_LEASE_STALE_MS, HostIdentity, HostLeaseRecord,
     HostLeaseStore, HostSurface, LeaseToken,
 };
 pub use lock::DirectoryLock;
+pub use policy::vault_rules;
 pub use policy::{PolicyInitialization, PolicyStore, PolicyUpdateError};
 use std::fmt;
 
@@ -246,3 +265,7 @@ fn valid_id(id: &str, workspace: bool) -> bool {
 pub mod memory_governance;
 pub mod memory_markdown;
 pub mod memory_migration_io;
+pub mod memory_retrieval;
+pub mod pages;
+pub mod presence;
+pub mod vault;

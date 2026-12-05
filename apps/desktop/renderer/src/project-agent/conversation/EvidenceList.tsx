@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
-import { useResourceRead } from '../../ui/resources/useResourceState';
+import { useEvidenceSources } from './useEvidenceSources';
 import { ResourceFeedback } from '../../ui/resources/ResourceFeedback';
 import { evidenceLabel, evidenceTime } from '../drawer/EvidenceView';
 import '../styles/bot-evidence-list.css';
@@ -14,18 +13,7 @@ export function EvidenceList({ refs, i18n, onOpen }: {
   const identity = JSON.stringify([...new Set(refs)]);
   const count = window.key === identity ? window.count : 100;
   const visible = [...new Set(refs)].slice(0, count);
-  const key = JSON.stringify(visible);
-  const sources = useResourceRead(key, async () => {
-    const values = JSON.parse(key) as string[];
-    const collected = [];
-    // Source metadata is bounded to 100 references per host request.
-    for (let start = 0; start < values.length; start += 100) {
-      const result = await clientApi.projectAgentReadEvidence({ evidenceRefs: values.slice(start, start + 100) });
-      if (!result.ok) throw Error(result.code);
-      collected.push(...(result.items ?? []));
-    }
-    return collected;
-  });
+  const sources = useEvidenceSources(visible);
   const byRef = new Map((sources.value ?? []).map(source => [source.evidenceRef, source]));
   return <section className="bot-evidence-section" aria-label={i18n.t('projectAgent.evidence.title')}>
     <h3>{i18n.t('projectAgent.evidence.title')}</h3>

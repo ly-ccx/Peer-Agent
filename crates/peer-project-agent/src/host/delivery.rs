@@ -358,8 +358,11 @@ mod tests {
             spawned_session_ids: Vec::new(),
             messaged_session_ids: Vec::new(),
             coordination_event_ids: Vec::new(),
+            matter_wake_pending: false,
             matter_changes: Vec::new(),
             tool_calls: 16,
+            evidenced_results: Vec::new(),
+            question: None,
             failure_hold: None,
             delivery_commit_failed: false,
         };

@@ -627,11 +627,7 @@ const ComposerDraftField = memo(function ComposerDraftField({
         <div className="composer-quote-flow" ref={quoteFlowRef} style={quoteFlow ? { top: quoteFlow.top, left: quoteFlow.left, fontSize: quoteFlow.fontSize, lineHeight: quoteFlow.lineHeight } : undefined}>
           {quotes.map((quote) => (
             <span key={quote.id} className="composer-quote-flow-item" title={quote.selectionReference?.exactText}>
-              <svg className="composer-quote-flow-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                <path d="M10 7.5 8 9.5l2 2" />
-                <path d="m14 7.5-2 2 2 2" />
-              </svg>
+              <PeerIcon name="quote" className="composer-quote-flow-icon" />
               <span className="composer-quote-flow-text">"{quotePreviewText(quote.selectionReference?.exactText || quote.text || '')}"</span>
               {onRemoveQuote ? (
                 <button
@@ -783,9 +779,7 @@ const ComposerDraftField = memo(function ComposerDraftField({
             aria-label={isZh ? '添加附件' : 'Attach file'}
             onClick={() => fileInputRef.current?.click()}
           >
-            <svg width="14" height="14" viewBox="4 4 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-              <path d="M12 5v14M5 12h14" />
-            </svg>
+            <PeerIcon name="plus" size={14} />
           </button>
           {homeModelSlot ? (
             <div className="composer-home-model-slot">{homeModelSlot}</div>
@@ -809,13 +803,9 @@ const ComposerDraftField = memo(function ComposerDraftField({
             : (isZh ? '发送' : 'Send')}
       >
         {isStreaming ? (
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-            <rect x="5" y="5" width="14" height="14" rx="2.5" />
-          </svg>
+          <PeerIcon name="stop" size={16} />
         ) : (
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 19V5" /><path d="m5 12 7-7 7 7" />
-          </svg>
+          <PeerIcon name="arrowUp" size={18} />
         )}
       </button>
       </div>

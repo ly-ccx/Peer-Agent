@@ -117,16 +117,18 @@ export function truncateText(value, max = 60) {
 /**
  * waiting_user 子原因 → 标题。
  * @param {string|null|undefined} reason
+ * @param {string} [locale]
  */
-export function waitingTitleForReason(reason) {
+export function waitingTitleForReason(reason, locale) {
+  const zh = !locale || locale.startsWith('zh');
   switch (String(reason || '')) {
     case 'permission':
-      return '需要你的授权';
+      return zh ? '需要你的授权' : 'Permission needed';
     case 'confirmation':
-      return '需要你的确认';
+      return zh ? '需要你的确认' : 'Confirmation needed';
     case 'input':
     default:
-      return '需要你的回复';
+      return zh ? '需要你的回复' : 'Reply needed';
   }
 }
 
@@ -186,31 +188,34 @@ export function extractShortError(plan) {
  * @param {string} [input.title]
  * @param {string} [input.shortError]
  * @param {string} [input.waitingReason]
+ * @param {string} [input.locale]
  */
 export function buildNotificationCopy(input = {}) {
   const status = String(input.status || '');
-  const taskTitle = truncateText(input.title || '未命名任务', 60) || '未命名任务';
+  const zh = !input.locale || input.locale.startsWith('zh');
+  const untitled = zh ? '未命名任务' : 'Untitled task';
+  const taskTitle = truncateText(input.title, 60) || untitled;
   if (status === 'completed') {
-    return { title: '任务已完成', body: taskTitle };
+    return { title: zh ? '任务已完成' : 'Task completed', body: taskTitle };
   }
   if (status === 'failed') {
     const shortError = truncateText(input.shortError || '', 80);
     return {
-      title: '任务失败',
+      title: zh ? '任务失败' : 'Task failed',
       body: shortError ? `${taskTitle}: ${shortError}` : taskTitle,
     };
   }
   if (status === 'interrupted') {
     // ADR 73：执行中断是可恢复挂起而非失败，文案不使用「失败」恐吓词。
-    return { title: '已暂停，待恢复', body: taskTitle };
+    return { title: zh ? '已暂停，待恢复' : 'Task paused', body: taskTitle };
   }
   if (status === 'waiting_user') {
     return {
-      title: waitingTitleForReason(input.waitingReason),
+      title: waitingTitleForReason(input.waitingReason, input.locale),
       body: taskTitle,
     };
   }
-  return { title: '任务更新', body: taskTitle };
+  return { title: zh ? '任务更新' : 'Task updated', body: taskTitle };
 }
 
 /**
@@ -305,6 +310,7 @@ export function decideTaskNotification(input = {}) {
     title: input.title,
     shortError: input.shortError,
     waitingReason: input.waitingReason,
+    locale: input.locale,
   });
 
   return {
@@ -334,7 +340,7 @@ export function projectPlanToNotificationTask(plan) {
   const title =
     (typeof plan.title === 'string' && plan.title.trim()) ||
     (typeof plan.goal === 'string' && plan.goal.trim()) ||
-    '未命名任务';
+    '';
 
   // 通知要回到承载该会话的工作区。targetWorkspacePath 是 Goal 的执行边界，
   // 可能指向另一个代码仓，不能优先用于会话导航。

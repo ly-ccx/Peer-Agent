@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import type { BotInputDeliveryRead } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type BotInputDeliveryRead } from '@peer-agent/protocol';
 import * as jsxRuntime from 'react/jsx-runtime';
 import type { ReactElement } from 'react';
 import ts from 'typescript';
@@ -29,6 +29,10 @@ test('conversation siblings keep distinct identities while loading, recovering a
       useRef: (current: unknown) => ({ current }), useState: (value: unknown) => [value, () => {}],
     },
     'react/jsx-runtime': jsxRuntime,
+    '@peer-agent/protocol': { isGlobalBotProfile },
+    './BrowserEvidenceLink': { BrowserEvidenceContext: { Provider: component('EvidenceProvider') } },
+    './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
+    './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
     '../state/useBotConversation': { useBotConversation: () => conversation },
     '../state/useObligationGrants': { useObligationGrants: () => ({ grants: [], error: null, submittingId: null, confirm() {}, reject() {}, retry() {} }) },
     '../state/botActivityState': { replyDetailsRow: () => null },
@@ -52,7 +56,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
   const render = (workspaceId: string, taskWorkspace?: ReactElement) => {
     const tree = exports.BotConversation({ workspaceId, taskWorkspace, profile: {}, modelControls: { views: {} },
       avatar: { kind: 'generated', color: 'lake' }, i18n: { t: (key: string) => key } });
-    const panel = tree.props.children;
+    assert.equal(tree.type, component('EvidenceProvider'));
+    const panel = tree.props.children.props.children.props.children;
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
     const [convo, matter, task] = panel.props.children;
     assert.equal(matter, undefined);

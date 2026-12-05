@@ -1,3 +1,4 @@
+import { electronTestWindowPath } from './electron-test-launch.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mkdirSync, writeFileSync, readdirSync } from 'node:fs';
@@ -74,6 +75,7 @@ async function buildLegacyComponentFixture({ captureDirectory, classicFixture })
     import { ArtifactList } from './renderer/src/app/pages/TaskOverviewPage.tsx';
     import { DiffViewer } from './renderer/src/workbench/file-preview/DiffViewer.tsx';
     import './renderer/src/styles.css';
+    import './renderer/src/styles/classic-shell.css';
     const artifact = { kind: 'code', ref: 'file:///fixture/new-name.ts', openPath: '/fixture/new-name.ts',
       label: 'new-name.ts', preview: { kind: 'code', additions: 1, deletions: 1,
         diffLines: ${JSON.stringify(classicFixture.diff.split('\n'))} } };
@@ -147,25 +149,32 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     assert.equal(await preview.evaluate(node => getComputedStyle(node).listStyleType), 'none');
     assert.equal(await preview.evaluate(node => node === document.activeElement), true);
   });
-  await nav.getByRole('button', { name: '外观', exact: true }).click();
-  await page.locator('.appearance-mode-thumb').first().waitFor({ state: 'visible' });
+  await nav.getByRole('button', { name: '通用', exact: true }).click();
+  const modes = page.getByRole('radiogroup', { name: '主题模式', exact: true });
+  await modes.waitFor();
   await layouts('appearance', async () => {
-    const previews = await page.locator('.appearance-mode-thumb').evaluateAll(nodes => nodes.map(node => ({
-      radius: getComputedStyle(node).borderRadius,
-      expected: getComputedStyle(node).getPropertyValue('--ui-radius-inset').trim(),
-      shorterSide: Math.min(node.getBoundingClientRect().width, node.getBoundingClientRect().height),
-    })));
-    assert.equal(previews.length, 3);
-    for (const preview of previews) {
-      assert.match(preview.expected, /^\d+(?:\.\d+)?px$/);
-      assert.equal(preview.radius, preview.expected, 'theme previews use the current shared inset radius');
-      assert.ok(parseFloat(preview.radius) > 0 && parseFloat(preview.radius) < preview.shorterSide / 2,
-        'rectangular theme previews retain corners rather than becoming pills');
+    const segments = await modes.getByRole('radio').evaluateAll(nodes => nodes.map(node => {
+      const style = getComputedStyle(node);
+      const { left, right, width, height } = node.getBoundingClientRect();
+      return { radius: style.borderRadius, expected: style.getPropertyValue('--ui-radius-control-compact').trim(),
+        width, height, left, right };
+    }));
+    const viewportWidth = await page.evaluate(() => innerWidth);
+    assert.deepEqual(await modes.getByRole('radio').allTextContents(), ['浅色', '深色', '跟随系统']);
+    for (const [index, segment] of segments.entries()) {
+      assert.match(segment.expected, /^\d+(?:\.\d+)?px$/);
+      assert.equal(segment.radius, segment.expected, 'theme segments use the shared compact control radius');
+      assert.ok(parseFloat(segment.radius) > 0 && parseFloat(segment.radius) < Math.min(segment.width, segment.height) / 2);
+      assert.ok(segment.left >= 0 && segment.right <= viewportWidth);
+      if (index > 0) assert.ok(segments[index - 1].right <= segment.left);
     }
   });
   await nav.getByRole('button', { name: '设置', exact: true }).click();
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: '自动化', exact: true }).click();
+  await page.locator('.ws-pins [data-entry^="bot:"]').first().click();
+  const workToggle = page.locator('.bot-work-panel-toggle');
+  if (await workToggle.getAttribute('aria-expanded') === 'false') await workToggle.click();
+  await page.getByRole('button', { name: '自动任务与事件提醒', exact: true }).click();
+  await page.getByRole('button', { name: '管理计划', exact: true }).click();
   await page.locator('.automation-list-row').filter({ hasText: 'UI 规范回归' }).waitFor();
   await layouts('automation-list');
   await page.locator('.automation-list-row').filter({ hasText: 'UI 规范回归' }).click();
@@ -191,9 +200,8 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     await select.focus();
     assert.equal(await select.evaluate(node => node === document.activeElement), true);
   });
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: '设置', exact: true }).click();
-  await nav.getByRole('button', { name: '通用', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
+  await nav.getByRole('button', { name: '开发者', exact: true }).click();
   await page.getByRole('button', { name: '界面', exact: true }).click();
   await page.getByRole('option', { name: '经典界面', exact: true }).click();
   await nav.getByRole('button', { name: '设置', exact: true }).click();
@@ -229,11 +237,13 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   await page.locator('.markdown-local-image-lightbox').waitFor({ state: 'hidden' });
   const fixtureUrl = await buildLegacyComponentFixture({ captureDirectory, classicFixture });
   const componentWindow = app.waitForEvent('window');
-  await app.evaluate(({ BrowserWindow }, url) => {
-    const window = new BrowserWindow({ width: 1280, height: 900, show: true,
+  await app.evaluate(({ app, BrowserWindow }, { url, modulePath }) => {
+    const { setupElectronFixtureWindows } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
+    const window = createWindow({ width: 1280, height: 900, show: true,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
     void window.loadURL(url);
-  }, fixtureUrl);
+  }, { url: fixtureUrl, modulePath: electronTestWindowPath });
   page = await componentWindow;
   page.on('pageerror', error => report.pageErrors.push(error.message));
   const artifacts = page.locator('.task-artifacts-summary');

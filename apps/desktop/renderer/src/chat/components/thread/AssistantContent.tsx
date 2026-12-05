@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { memo, useContext, useEffect, useMemo, useState } from 'react';
 import { ThinkingOrb } from 'thinking-orbs';
 import { useMotionAllowed } from '../../../app/hooks/useMotionAllowed';
@@ -339,9 +340,7 @@ function ProcessingDetailsSection({ groups, isActive, label: completedLabel, isZ
           />
         ) : null}
         <span className="thinking-label">{label}</span>
-        <svg className="thinking-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={expanded ? undefined : { transform: 'rotate(-90deg)' }}>
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={14} className="thinking-chevron" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
       </button>
       {expanded ? (
         <div className="thinking-body">
@@ -523,27 +522,18 @@ function ToolCallCard({ tc, isZh }: { readonly tc: ToolCallLegacy; readonly isZh
       <div className="tool-call-header">
         <span className="tool-call-icon" aria-hidden="true">
           {isSynthetic ? (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="12" y1="8" x2="12" y2="13" />
-              <circle cx="12" cy="16.6" r="0.9" fill="currentColor" stroke="none" />
-            </svg>
+            <PeerIcon name="warning" size={14} />
           ) : isDone ? (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m5 12.5 4.5 4.5L19 7" />
-            </svg>
+            <PeerIcon name="check" size={14} />
           ) : (
-            <svg className="tool-call-spinner-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-              <path d="M12 3a9 9 0 1 0 9 9" />
-            </svg>
+            <PeerIcon name="loader" size={14} className="tool-call-spinner-svg" />
           )}
         </span>
         <span className="tool-call-label">{labelPreview}</span>
         {isDone && typeof tc.durationMs === 'number' && Number.isFinite(tc.durationMs) ? (
           <span className="tool-call-duration">{formatDuration(tc.durationMs)}</span>
         ) : null}
-        <svg className="tool-call-expand" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={expanded ? undefined : { transform: 'rotate(-90deg)' }}>
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={12} className="tool-call-expand" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
       </div>
       {isSynthetic && expanded ? (
         <pre className="tool-call-output">这不是一次真实工具调用记录，而是历史 assistant 文本中出现的伪 Tool Call 标记；没有收到对应的工具结果。</pre>
@@ -610,9 +600,7 @@ export function CompactionSummaryCard({ compaction, isZh }: { readonly compactio
           {countLabel} · {methodLabel}
           {fallbackReasonLabel ? ` · ${fallbackReasonLabel}` : ''}
         </span>
-        <svg className="tool-call-expand" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={expanded ? undefined : { transform: 'rotate(-90deg)' }}>
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={12} className="tool-call-expand" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
       </button>
       {fallbackDropWarning ? (
         <div className="compaction-summary-body" role="alert">{fallbackDropWarning}</div>

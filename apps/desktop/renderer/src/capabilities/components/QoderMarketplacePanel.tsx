@@ -51,11 +51,7 @@ function SkillAvatar({ name, iconUrl, className = 'skill-avatar' }: { readonly n
 
 function DownloadIcon() {
   return (
-    <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 3v12" />
-      <path d="m7 11 5 5 5-5" />
-      <path d="M5 21h14" />
-    </svg>
+    <PeerIcon name="download" size={12} />
   );
 }
 
@@ -84,6 +80,8 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
   const [detailError, setDetailError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState('');
+  const [installOnly, setInstallOnly] = useState(false);
   const [installPending, setInstallPending] = useState(false);
 
   useEffect(() => {
@@ -174,17 +172,13 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
           </button>
         ))}
       </div>
-      <div className="skill-marketplace-sync" role="status">
-        <span>qoder.com 官方市场 · 服务端实时搜索</span>
-        <span>共 {result.totalSize.toLocaleString()} 个 Skill · 当前第 {page.toLocaleString()} / {totalPages.toLocaleString()} 页</span>
-      </div>
       {error ? <p className="skill-marketplace-error" role="alert">{error}</p> : null}
       {loading ? <p className="skill-marketplace-empty">正在搜索 Qoder 市场…</p> : null}
       {!loading && result.items.length === 0 ? <p className="skill-marketplace-empty">没有匹配的 Skill。</p> : null}
       <div className="skill-marketplace-grid">
         {result.items.map((entry) => (
           <article key={entry.skillId} className="skill-marketplace-card">
-            <button type="button" className="skill-marketplace-card-body" onClick={() => setSelected(entry)}>
+            <button type="button" className="skill-marketplace-card-body" aria-label={`查看详情 · ${entry.name}`} onClick={() => { setInstallOnly(false); setSelected(entry); }}>
               <span className="skill-marketplace-card-heading">
                 <SkillAvatar name={entry.nameCn || entry.name} iconUrl={entry.iconUrl} />
                 <span>
@@ -193,6 +187,7 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                 </span>
               </span>
               <p>{entry.descriptionCn || entry.description || '暂无描述'}</p>
+              <small className="skill-marketplace-detail-link">查看详情</small>
             </button>
             <div className="skill-marketplace-card-footer">
               <span className="skill-marketplace-tags">
@@ -202,7 +197,7 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   <span>{displayCount(entry.installCount)}</span>
                 </em>
               </span>
-              <button type="button" className="skill-marketplace-install" onClick={() => setSelected(entry)}>安装</button>
+              <button type="button" className="skill-marketplace-install" onClick={() => { setInstallOnly(true); setSelected(entry); }}>安装到…</button>
             </div>
           </article>
         ))}
@@ -231,6 +226,11 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
       {selected ? (
         <Overlay onClose={closeSelected} ariaLabel={`${selected.nameCn || selected.name} 详情`} panelClassName="skill-marketplace-detail" onRequestClose={() => !installPending}>
           {({ requestClose }) => (() => {
+            const markdown = detail?.skillMd ?? '';
+            const boundary = markdown.lastIndexOf('\n\n', 8000);
+            const nextBoundary = markdown.indexOf('\n\n', 8000);
+            const end = markdown.length <= 8000 ? markdown.length : boundary > 0 ? boundary : nextBoundary > 0 ? nextBoundary : markdown.length;
+            const expanded = expandedId === selected.skillId;
             const description = detail?.descriptionCn || detail?.description || selected.descriptionCn || selected.description;
             return (<>
               <header className="skill-detail-header">
@@ -242,9 +242,9 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   </div>
                   <p>{selected.authorName || selected.author || 'qoder.com'}{detail?.version && detail.version !== 'unknown' ? ` · v${detail.version}` : ''}{selected.category ? ` · ${selected.category}` : ''}</p>
                 </div>
-                <button type="button" className="skill-detail-close" aria-label="关闭" onClick={requestClose}><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg></button>
+                <button type="button" className="skill-detail-close" aria-label="关闭" onClick={requestClose}><PeerIcon name="close" size={14} /></button>
               </header>
-              <div className="skill-detail-meta">
+              {!installOnly && <><div className="skill-detail-meta">
                 <span>{selected.category || 'Uncategorized'}</span>
                 {detail?.version && detail.version !== 'unknown' ? <span>v{detail.version}</span> : null}
               </div>
@@ -266,7 +266,8 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                 {detail?.skillMd ? (
                   <section className="skill-detail-when" aria-label="SKILL.md">
                     <h3>SKILL.md</h3>
-                    <MarkdownMessage content={detail.skillMd.slice(0, 8000)} />
+                    <MarkdownMessage content={expanded ? markdown : markdown.slice(0, end)} />
+                    {end < markdown.length && <button aria-expanded={expanded} onClick={() => setExpandedId(expanded ? '' : selected.skillId)}>{expanded ? '收起说明' : '展开完整说明'}</button>}
                   </section>
                 ) : null}
                 {detail?.githubPath ? (
@@ -279,6 +280,8 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   </section>
                 ) : null}
                 {detailError && <p className="skill-marketplace-install-note" role="alert">无法读取 Skill 详情</p>}
+                </div></>}
+                <div className="skill-detail-content">
                 <MarketplaceSkillInstall
                   verb="下载并安装"
                   install={(destination) => clientApi.installQoderSkill({

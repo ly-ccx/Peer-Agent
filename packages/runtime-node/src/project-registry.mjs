@@ -10,13 +10,16 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  lstatSync,
   readFileSync,
   realpathSync,
   renameSync,
   writeFileSync,
+  unlinkSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { withRecoverableDirectoryLock } from './model-config-file.mjs';
 import { DATA_STORE_ENTRIES } from './data-store.mjs';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -153,32 +156,78 @@ export function createProjectRegistry({
       return { doc, dirty: false };
     } catch (error) {
       if (error && error.code === 'ENOENT') return { doc: emptyDocument(), dirty: false };
+      const projects = path.dirname(filePath);
+      if (path.basename(projects) === 'projects') {
+        for (const candidate of [path.join(projects, 'global-bot-bootstrap.json'), path.resolve(projects, '../global-workspace')]) {
+          try { lstatSync(candidate); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+          throw Error('CORRUPT_REGISTRY');
+        }
+      }
       backupCorrupt();
       return { doc: emptyDocument(), dirty: true };
     }
   }
 
-  function writeDoc(doc) {
+  function writeDoc(doc, checkOwnership) {
     const payload = {
       schemaVersion: 1,
       projects: doc.projects.map((entry) => copyEntry(entry)),
     };
     mkdirSync(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    renameSync(temporary, filePath);
+    try {
+      writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+      checkOwnership();
+      renameSync(temporary, filePath);
+    } finally {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    }
   }
 
   function withDoc(mutate) {
-    const loaded = readDoc();
-    const mark = () => { loaded.dirty = true; };
-    const result = mutate(loaded.doc, mark);
-    if (filePath) {
-      if (loaded.dirty) writeDoc(loaded.doc);
-    } else {
-      memory = loaded.doc;
+    const run = (checkOwnership) => {
+      const loaded = readDoc();
+      const result = mutate(loaded.doc, () => { loaded.dirty = true; });
+      if (filePath && loaded.dirty) writeDoc(loaded.doc, checkOwnership);
+      else if (!filePath) memory = loaded.doc;
+      return result;
+    };
+    return filePath ? withRecoverableDirectoryLock(filePath, run, { timeoutMs: 5000 }) : run();
+  }
+
+  function protectedTarget(folder) {
+    if (!filePath || path.basename(path.dirname(filePath)) !== 'projects') return false;
+    const sandbox = path.resolve(path.dirname(filePath), '../global-workspace');
+    const resolved = defaultRealPath(sandbox);
+    let cursor = path.resolve(folder);
+    for (;;) {
+      for (const candidate of [cursor, defaultRealPath(cursor)]) {
+        for (const root of [sandbox, resolved]) {
+          const rel = path.relative(root, candidate);
+          if (!rel || (!path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..')) return true;
+        }
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return false;
+      cursor = parent;
     }
-    return result;
+  }
+
+  function protectedBot(workspaceId) {
+    if (!filePath) return false;
+    const projects = path.dirname(filePath);
+    if (path.basename(projects) !== 'projects') return false;
+    try {
+      if (JSON.parse(readFileSync(path.join(projects, workspaceId, 'profile.json'), 'utf8')).kind === 'global') return true;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    try {
+      return JSON.parse(readFileSync(path.join(projects, 'global-bot-bootstrap.json'), 'utf8')).workspaceId === workspaceId;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    }
   }
 
   function findById(doc, workspaceId) {
@@ -235,7 +284,7 @@ export function createProjectRegistry({
       if (existing) return existing;
     }
     const folder = normalizePath(workspace?.path);
-    if (!folder) return null;
+    if (!folder || protectedTarget(folder)) return null;
     return findByPath(doc, folder) ?? adoptCache(doc, workspace, folder, mark) ?? ensure(doc, folder, mark);
   }
 
@@ -245,6 +294,8 @@ export function createProjectRegistry({
     return withDoc((doc, mark) => {
       const entry = findById(doc, workspaceId);
       if (!entry) return { ok: false, reason: 'not-found' };
+      if (protectedBot(workspaceId)) return { ok: false, reason: 'global-bot-protected' };
+      if (protectedTarget(folder)) return { ok: false, reason: 'protected-path' };
       if (entry.path === folder) return { ok: true, entry: copyEntry(entry) };
       const owner = findByPath(doc, folder);
       if (owner && owner.workspaceId !== entry.workspaceId) return { ok: false, reason: 'taken' };
@@ -258,21 +309,32 @@ export function createProjectRegistry({
     });
   }
 
+  function diagnosticSnapshot() {
+    if (!filePath) return (memory ?? emptyDocument()).projects.map(copyEntry);
+    let raw;
+    try { raw = readFileSync(filePath, 'utf8'); }
+    catch (error) { if (error?.code === 'ENOENT') return []; throw new Error('REGISTRY_UNAVAILABLE'); }
+    let doc;
+    try { doc = validateDocument(JSON.parse(raw)); } catch { /* Fixed code, no path disclosure. */ }
+    if (!doc) throw new Error('CORRUPT_REGISTRY');
+    return doc.projects.map(copyEntry);
+  }
+
+  function list() {
+    try { return diagnosticSnapshot(); } catch { return []; }
+  }
+
   return {
-    diagnosticSnapshot() {
-      if (!filePath) return (memory ?? emptyDocument()).projects.map(copyEntry);
-      let raw;
-      try { raw = readFileSync(filePath, 'utf8'); }
-      catch (error) { if (error?.code === 'ENOENT') return []; throw new Error('REGISTRY_UNAVAILABLE'); }
-      let doc;
-      try { doc = validateDocument(JSON.parse(raw)); } catch { /* Fixed code, no path disclosure. */ }
-      if (!doc) throw new Error('CORRUPT_REGISTRY');
-      return doc.projects.map(copyEntry);
+    diagnosticSnapshot,
+    isProtectedWorkspace(workspaceId) {
+      const entry = findById({ projects: list() }, workspaceId);
+      return isRemoteWorkspaceId(workspaceId)
+        && (protectedBot(workspaceId) || (entry !== null && protectedTarget(entry.path)));
     },
     ensureForPath(folderPath) {
       const folder = normalizePath(folderPath);
       if (!folder) return null;
-      return withDoc((doc, mark) => copyEntry(ensure(doc, folder, mark)));
+      return withDoc((doc, mark) => protectedTarget(folder) ? null : copyEntry(ensure(doc, folder, mark)));
     },
     recordMove: move,
     relinkWorkspace: move,
@@ -305,21 +367,15 @@ export function createProjectRegistry({
       }));
     },
     get(workspaceId) {
-      return withDoc((doc) => {
-        const entry = findById(doc, workspaceId);
-        return entry ? copyEntry(entry) : null;
-      });
+      const entry = findById({ projects: list() }, workspaceId);
+      return entry ? copyEntry(entry) : null;
     },
     findByPath(folderPath) {
       const folder = normalizePath(folderPath);
       if (!folder) return null;
-      return withDoc((doc) => {
-        const entry = findByPath(doc, folder);
-        return entry ? copyEntry(entry) : null;
-      });
+      const entry = findByPath({ projects: list() }, folder);
+      return entry ? copyEntry(entry) : null;
     },
-    list() {
-      return withDoc((doc) => doc.projects.map((entry) => copyEntry(entry)));
-    },
+    list,
   };
 }

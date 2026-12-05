@@ -54,6 +54,12 @@ impl MemoryMaintenance {
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
+        if super::is_global_bot(&self.data_home, workspace_id) {
+            return Ok(self
+                .data_home
+                .join("memory")
+                .join("memory-maintenance.json"));
+        }
         Ok(self
             .data_home
             .join("project-runtime")

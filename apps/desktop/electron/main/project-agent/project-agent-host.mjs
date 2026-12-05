@@ -7,6 +7,7 @@ import {
 } from "@peer-agent/runtime-node/project-agent";
 import {createDesktopObjectiveWatchHost} from './objective-watch-host.mjs';
 import path from 'node:path';
+import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
 import { existsSync, readFileSync, statSync, watch } from 'node:fs';
 import { projectConversationHistory } from '@peer-agent/runtime-core';
 import { createBotSqliteAdapter, createSessionService } from '@peer-agent/conversation-store';
@@ -109,6 +110,7 @@ export function createProjectAgentHost(options = {}) {
 }
 
 export function registerDesktopProjectAgent({
+  validateDesignFeedback,
   enabled,
   dataHome,
   conversationStore,
@@ -154,7 +156,11 @@ export function registerDesktopProjectAgent({
     classicCoreBridge?.isProjectBotHostOwnedOrPending?.() === true
     || classicCoreBridge?.isProjectBotHostActive?.() === true
   );
-  const ownsProject = workspaceId => runtimeEnabled() && !rustBotHostOwned() && profileStore.read(workspaceId)?.status === 'active' && holdsLease(workspaceId) === true;
+  function isStockProject(workspaceId) {
+    const profile = profileStore.read(workspaceId);
+    return profile?.status === 'active' && profile.kind !== 'global';
+  }
+  const ownsProject = workspaceId => runtimeEnabled() && !rustBotHostOwned() && isStockProject(workspaceId) && holdsLease(workspaceId) === true;
   const executionScheduler = agentTurnExecutor?.executionScheduler ?? goalRunner?.executionScheduler ?? createExecutionScheduler();
   executionScheduler.configure({ rootDir: runtimeRoot, getConcurrency: () => readRuntimePolicy()?.projectAgent?.concurrency, isWorkspaceReady: workspaceId => host?.isReady(workspaceId) === true,
     isPlanRecoveryHeld: plan => host?.sessionHeld(plan?.delegationOrigin?.workspaceId, plan?.delegationOrigin?.sessionId) === true });
@@ -211,6 +217,7 @@ export function registerDesktopProjectAgent({
   // Decisions and revisions still come from Native Core after invalidation.
   const modelFile = path.join(dataHome, 'llm-providers.json');
   const settingsFile = path.join(dataHome, 'settings.json');
+  let observedModelRevision = readFileRevision(modelFile);
   const modelDirectory = createBotModelDirectory({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
@@ -230,7 +237,16 @@ export function registerDesktopProjectAgent({
     try {
       const watcher = watch(directory, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
+        if (directory === dataHome && filename === 'llm-providers.json') {
+          const revision = readFileRevision(modelFile);
+          if (revision !== undefined && revision === observedModelRevision) return;
+          observedModelRevision = revision;
+        }
         if (directory === dataHome) modelDirectory.invalidate();
+        if (directory === dataHome && filename === 'settings.json') {
+          void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
+          void classicCoreBridge?.refreshBotTeams?.()?.catch(() => {});
+        }
         const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
         if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
       });
@@ -446,14 +462,14 @@ export function registerDesktopProjectAgent({
     rootDir: runtimeRoot,
     readLeaseEpoch,
     holdsLease: ownsProject,
-    acquireLease: workspaceId => { if (runtimeEnabled() && !rustBotHostOwned() && profileStore.read(workspaceId)?.status === 'active') return acquireLease?.(workspaceId); },
+    acquireLease: workspaceId => { if (runtimeEnabled() && !rustBotHostOwned() && isStockProject(workspaceId)) return acquireLease?.(workspaceId); },
     readMessages: readCanonicalMessages,
     readInputFacts: inputFacts || readCanonicalMessages,
     restoreQueue: workspaceId => { interactive.recoverWorkspace(workspaceId); applyStartupApprovalRecovery({approvalStore, goalPlanStore, canRecover: row => row.workspaceId === workspaceId}); return supervisor.recoverQueue(workspaceId); },
     recoverTasks: workspaceId => goalRunner?.recoverContextCheckpoints?.({ workspaceId, deferPump: true }),
     restoreWatches:objectiveWatches.restore,stopWatches:objectiveWatches.stopWorkspace,
     activateSessions: workspaceId => supervisor.resumeRecovered(workspaceId),
-    listWorkspaceIds: () => (rustBotHostOwned() ? [] : directory.workspaceIds()),
+    listWorkspaceIds: () => (rustBotHostOwned() ? [] : directory.workspaceIds().filter(isStockProject)),
     readOwnedWorkspaceIds: ids => (runtimeEnabled() && !rustBotHostOwned()) ? ids.filter(id => holdsLease(id) === true) : [],
     resolveConversationId,
     hasMessage,
@@ -562,6 +578,7 @@ export function registerDesktopProjectAgent({
     readLeaseEpoch, supervisor, goalPlanStore, goalRunner, agentTurnExecutor, objectiveWatches, executionScheduler,
     changed: workspaceId => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }) });
   const projectAgent = createProjectAgentApplicationService({
+    validateDesignFeedback,
     inputDrafts,
     recoveryControl,
     accessAuthority,
@@ -621,6 +638,13 @@ export function registerDesktopProjectAgent({
     approvals: approvalStore,
     readEvidenceBody,
     bindWorkspace: (sender) => workspace.addWorkspace(sender),
+    defaultChromeEndpoint,
+    chooseUploadFile: async sender => {
+      const parent = sender && BrowserWindow.fromWebContents(sender);
+      if (!parent || parent.isDestroyed()) return null;
+      const { canceled, filePaths } = await dialog.showOpenDialog(parent, { properties: ['openFile'] });
+      return canceled || filePaths.length !== 1 ? null : filePaths[0];
+    },
     chooseFolder: async (sender, currentPath) => {
       const parent = sender ? BrowserWindow.fromWebContents(sender) : undefined;
       const defaultPath = currentPath && existsSync(currentPath)
@@ -696,6 +720,10 @@ export function registerDesktopProjectAgent({
         }],
         activeWorkspace: folder,
       });
+    },
+    readManagedRoot: () => {
+      const root = getSettings()?.projectAgent?.managedRoot;
+      return typeof root === 'string' && root.trim() ? path.resolve(root.trim()) : null;
     },
     createManaged: (name) => createManagedFolder({
       name,

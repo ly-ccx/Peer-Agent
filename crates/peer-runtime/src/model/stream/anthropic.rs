@@ -229,7 +229,7 @@ impl Anthropic {
                 initial,
             } = block
             {
-                if !ids.insert(id) {
+                if !ids.insert(id.clone()) {
                     return Err(ModelError::new("model_call_id_invalid"));
                 }
                 let args = if args.is_empty() {
@@ -239,7 +239,7 @@ impl Anthropic {
                 } else {
                     args
                 };
-                calls.push(call(name, &args)?);
+                calls.push(call(name, &args, Some(id))?);
             }
         }
         if (self.reason.as_deref() == Some("tool_use")) == calls.is_empty() {

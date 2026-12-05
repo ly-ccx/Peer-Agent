@@ -248,24 +248,9 @@
 /* motion-allow-local: 品牌「默认服务商」卡片的双层背景强调高光。
    第一层径向光晕固定、第二层斜向掠光横移，机制无法用单值 motion-shimmer 表达，
    属精心设计的一次性艺术效果，故作为受控组件级例外保留（治理脚本白名单登记）。 */
-@keyframes llm-active-card-sheen {
-  0%, 100% { background-position: 0 0, 160% 50%; }
-  50% { background-position: 0 0, -60% 50%; }
-}
 /* motion-allow-local: 品牌「默认」徽章的斜掠反光。带停顿节奏的一次性艺术反光
    （translateX + rotate + opacity 时序），与匀速无旋转的 motion-sheen 机制不同，
    故作为受控组件级例外保留（治理脚本白名单登记）。 */
-@keyframes llm-active-badge-sheen {
-  0%, 34% {
-    opacity: 0;
-    transform: translateX(-130%) rotate(10deg);
-  }
-  46% { opacity: 0.9; }
-  68%, 100% {
-    opacity: 0;
-    transform: translateX(360%) rotate(10deg);
-  }
-}
 
 .llm-provider-info,
 .llm-provider-actions {
@@ -553,7 +538,7 @@
   border: 1px solid color-mix(in srgb, var(--state-success) 35%, var(--chrome-hairline));
   border-radius: var(--ui-radius-modal);
   background: var(--paper-sheet);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-popover);
 }
 .llm-oauth-code-content {
   display: grid;
@@ -1419,8 +1404,8 @@
 }
 
 .llm-capability-state.is-yes {
-  border-color: rgba(64, 145, 105, 0.36);
-  background: rgba(64, 145, 105, 0.09);
+  border-color: var(--state-success);
+  background: var(--state-success-soft);
   color: var(--state-success);
 }
 
@@ -1458,6 +1443,7 @@
   color: var(--azure-seal);
 }
 
+.llm-model-connection-badge.tone-good,
 .llm-metadata-state.is-complete {
   border-color: color-mix(in srgb, var(--state-success) 36%, transparent);
   background: var(--state-success-soft);
@@ -1667,8 +1653,8 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-4);
-  animation: llm-catalog-content-in 220ms ease-out both;
+  padding: var(--space-4);--motion-enter-from: 5px;
+  animation: motion-enter-rise 220ms ease-out both;
 }
 
 .llm-catalog-loading-title {
@@ -1701,8 +1687,8 @@
   height: 11px;
   border-radius: var(--ui-radius-pill);
   background: linear-gradient(100deg, rgba(118, 129, 145, 0.08) 20%, rgba(118, 129, 145, 0.18) 42%, rgba(118, 129, 145, 0.08) 64%);
-  background-size: 220% 100%;
-  animation: llm-catalog-skeleton-shimmer 1.3s ease-in-out infinite;
+  background-size: 220% 100%;--motion-shimmer-from: 100%; --motion-shimmer-x: -100%;
+  animation: motion-shimmer 1.3s ease-in-out infinite;
 }
 
 .llm-catalog-skeleton span:nth-child(1) {
@@ -1732,18 +1718,8 @@
 }
 
 .llm-catalog-list[data-fetch-state="complete"] .llm-catalog-item,
-.llm-catalog-list[data-fetch-state="idle"] .llm-catalog-item {
-  animation: llm-catalog-content-in 240ms ease-out both;
-}
-
-@keyframes llm-catalog-content-in {
-  from { opacity: 0; transform: translateY(5px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes llm-catalog-skeleton-shimmer {
-  from { background-position: 100% 0; }
-  to { background-position: -100% 0; }
+.llm-catalog-list[data-fetch-state="idle"] .llm-catalog-item {--motion-enter-from: 5px;
+  animation: motion-enter-rise 240ms ease-out both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2422,16 +2398,10 @@
     0 0 0 6px color-mix(in srgb, var(--azure-seal) 12%, transparent);
   animation: llm-group-highlight-pulse 1.6s ease-out 1;
 }
-
-@keyframes llm-group-highlight-pulse {
-  0% {
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--azure-seal) 40%, transparent),
-      0 0 0 10px color-mix(in srgb, var(--azure-seal) 16%, transparent);
-  }
-  100% {
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--azure-seal) 28%, transparent),
-      0 0 0 6px color-mix(in srgb, var(--azure-seal) 12%, transparent);
-  }
-}
+.bot-onboarding > .llm-provider-modal { width: min(460px, 100%); background: var(--paper-sheet); border-radius: var(--ui-radius-panel); margin: auto; }
+.llm-provider-modal [aria-invalid=true] { outline: 2px solid var(--state-danger); }
+.llm-provider-modal select { min-height: 38px; background: var(--paper-sheet); color: var(--graphite-base); border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-inset); }
+.model-presets.ui-choice-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.model-presets button { border-radius: var(--ui-radius-control); padding: 6px 10px; min-height: 32px; color: var(--graphite-soft); }
+.model-presets button[aria-checked='true'] { background: var(--state-active-on); color: var(--paper-sheet); }
+.llm-form .llm-advanced-toggle { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; text-decoration: none; }

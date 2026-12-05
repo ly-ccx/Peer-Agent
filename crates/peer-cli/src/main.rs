@@ -9,6 +9,15 @@ use std::{
 const SHELL_CONTRACT: &str =
     include_str!("../../../packages/protocol/contracts/native-cli/shell-completions.json");
 
+fn write_help_template(out: &mut impl Write, template: &str) -> io::Result<()> {
+    write!(
+        out,
+        "peer {}\n\n{}",
+        VERSION.trim(),
+        template.replace("\r\n", "\n")
+    )
+}
+
 fn stamp_help_version(template: &str) -> String {
     if let Some((first, rest)) = template.split_once('\n')
         && first.starts_with("peer ")
@@ -61,11 +70,10 @@ fn run() -> io::Result<CliExit> {
             return peer_cli::core_rpc::run_stop();
         }
         Command::Version => finish_stdout(writeln!(out, "peer {}", VERSION.trim()))?,
-        Command::Help => finish_stdout(writeln!(
-            out,
-            "peer {}\n\nUsage:\n  peer                      Open this project bot (or ask to bind it)\n  peer bots [--json]        Browse your bots (or list as JSON; `--standalone` skips daemon)\n  peer bots session <show|decide> <id>\n  peer bots matter <list|show|comment>\n  peer bots memory-policy --workspace ID [--set KEY true|false] [--json] [--standalone]\n  peer --classic            Open ordinary task mode, even when a bot is bound\n  peer --version            Print version\n  peer --help               Show this help\n  peer update [--check]     Install or check the newest release on this channel\n  peer sessions             List, resume, or delete stored sessions\n  peer models               List configured models (or auth|logout|status|reconcile <channel>)\n  peer doctor               Check the local install\n  peer completions          Print a shell completion script (<bash|zsh|fish>)\n  peer export <id>          Export a stored session as Markdown\n  peer exec [options] [prompt]\n  peer acp                  Run the ACP agent on stdio\n  peer core --stdio | --daemon | status | stop\n  peer result <interactive-result://…> [--json]\n  peer result-cleanup-receipt < request.json\n  peer recover --session <conversation-id> | --plan <goal-id>\n  peer mcp <auth|refresh> <server-id>\n\nUse `peer exec --help`, `peer update --help`, `peer sessions --help`, `peer doctor --help`,\n`peer completions --help`, or `peer export --help` for subcommand details.\nInside bot mode, press F2 or type /classic to switch to task mode.\nNo Bun/Node sidecar is started.",
-            VERSION.trim()
-        ))?,
+        Command::Help => {
+            finish_stdout(write_help_template(&mut out, include_str!("root-help.txt")))?;
+        }
+
         Command::Update { check_only } => {
             drop(out);
             return peer_cli::update::run(check_only);
@@ -79,10 +87,10 @@ fn run() -> io::Result<CliExit> {
             finish_stdout(write!(out, "{}", data["scripts"][&shell].as_str().unwrap()))?;
         }
         Command::CompletionsHelp => {
-            let data: serde_json::Value =
-                serde_json::from_str(SHELL_CONTRACT).expect("verified shell contract");
-            let help = stamp_help_version(data["help"].as_str().unwrap());
-            finish_stdout(writeln!(out, "{help}"))?;
+            finish_stdout(write_help_template(
+                &mut out,
+                include_str!("completions-help.txt"),
+            ))?;
         }
         Command::ShellHelp(topic) => {
             let data: serde_json::Value = serde_json::from_str(include_str!(
@@ -115,6 +123,16 @@ fn run() -> io::Result<CliExit> {
             return peer_cli::bots::session::run(command, &mut out);
         }
         Command::BotsSessionHelp(help) => finish_stdout(writeln!(out, "{help}"))?,
+        Command::Workspace(command) => return peer_cli::workspace::run(command, &mut out),
+        Command::WorkspaceInvalidJson(help) => {
+            finish_stdout(writeln!(
+                out,
+                "{}",
+                serde_json::json!({"ok":false,"code":"INVALID_INPUT","message":help})
+            ))?;
+            return Ok(CliExit::Usage);
+        }
+        Command::WorkspaceHelp(help) => finish_stdout(writeln!(out, "{help}"))?,
         Command::BotsMatter(command) => return peer_cli::bots::matter::run(command, &mut out),
         Command::BotsMatterInvalidJson => return peer_cli::bots::matter::invalid_json(&mut out),
         Command::BotsMatterHelp => {
@@ -190,4 +208,19 @@ fn run() -> io::Result<CliExit> {
         }
     }
     Ok(CliExit::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_template_preserves_blank_lines_and_final_lf_across_checkouts() {
+        let expected = format!("peer {}\n\nUsage:\n\n  peer\n", VERSION.trim());
+        for template in ["Usage:\n\n  peer\n", "Usage:\r\n\r\n  peer\r\n"] {
+            let mut out = Vec::new();
+            write_help_template(&mut out, template).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
 }

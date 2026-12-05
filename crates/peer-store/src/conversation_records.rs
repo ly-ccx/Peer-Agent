@@ -5,10 +5,35 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    io::Write,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
+
+#[cfg(feature = "test-fixtures")]
+type SampleHook = std::rc::Rc<dyn Fn(&str, &str)>;
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static SAMPLE_HOOK: std::cell::RefCell<Option<SampleHook>> = Default::default();
+}
+#[cfg(feature = "test-fixtures")]
+impl crate::ConversationStore {
+    pub fn fixture_sample_hook(hook: impl Fn(&str, &str) + 'static) -> impl Drop {
+        struct Reset(Option<SampleHook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SAMPLE_HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        Reset(SAMPLE_HOOK.with(|slot| slot.replace(Some(std::rc::Rc::new(hook)))))
+    }
+}
+#[cfg(feature = "test-fixtures")]
+fn sample_hook(id: &str, phase: &str) {
+    if let Some(hook) = SAMPLE_HOOK.with(|slot| slot.borrow().clone()) {
+        hook(id, phase);
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct IndexRow {
@@ -66,6 +91,13 @@ type CachedIndex = (PathBuf, IndexSlot);
 pub(crate) fn read_index_snapshot(
     path: &Path,
 ) -> Result<Arc<ConversationIndexSnapshot>, StoreError> {
+    read_cached_index(path, None)
+}
+
+fn read_cached_index(
+    path: &Path,
+    _sampling_id: Option<&str>,
+) -> Result<Arc<ConversationIndexSnapshot>, StoreError> {
     static CACHE: OnceLock<Mutex<VecDeque<CachedIndex>>> = OnceLock::new();
     const MAX_CACHED_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_CACHED_ROOTS: usize = 2;
@@ -92,6 +124,12 @@ pub(crate) fn read_index_snapshot(
     let mut rows = HashMap::new();
     let identity = log::scan_records(path, None, |bytes, row| {
         if let Some(metadata) = row {
+            #[cfg(feature = "test-fixtures")]
+            if rows.is_empty()
+                && let Some(id) = _sampling_id
+            {
+                sample_hook(id, "index_scan");
+            }
             let id = message_id(&metadata)?.to_owned();
             if rows.insert(id, (metadata, digest(bytes))).is_some() {
                 return Err(StoreError::HistoryCorrupt);
@@ -191,6 +229,26 @@ fn message_id_value(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| (1..=200).contains(&id.len()))
 }
 
+#[cfg(windows)]
+pub(crate) type WindowsSourceKeys = [Option<(u64, u64)>; 2];
+
+// NTFS can reuse creation time on replacement. Keep physical IDs as an
+// in-memory witness alongside the portable conversation source revision.
+#[cfg(windows)]
+pub(crate) fn windows_source_keys(
+    body: &Path,
+    has_body: bool,
+    stream: &Path,
+    has_stream: bool,
+) -> Result<WindowsSourceKeys, StoreError> {
+    let observe = |path: &Path, present: bool| {
+        present
+            .then(|| crate::platform::physical_file_key(path))
+            .transpose()
+    };
+    Ok([observe(body, has_body)?, observe(stream, has_stream)?])
+}
+
 pub(crate) struct ConversationRecords<'a> {
     pub id: &'a str,
     pub index: PathBuf,
@@ -200,7 +258,10 @@ pub(crate) struct ConversationRecords<'a> {
     pub revision: u64,
     pub body_version: Option<files::FileIdentity>,
     pub stream_version: Option<files::FileIdentity>,
+    #[cfg(windows)]
+    windows_source_keys: WindowsSourceKeys,
     pub marker: Option<Value>,
+    revalidate_target: bool,
 }
 
 impl<'a> ConversationRecords<'a> {
@@ -216,10 +277,26 @@ impl<'a> ConversationRecords<'a> {
 
     pub fn open_for_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
         let index = directory.join("index.jsonl");
-        let snapshot = read_index_snapshot(&index)?;
+        let snapshot = read_cached_index(&index, Some(id))?;
         snapshot.check(&index)?;
         let row = snapshot.rows.get(id).cloned().ok_or(StoreError::NotFound)?;
         Self::from_index_row(directory, id, index, row)
+    }
+
+    /// Optimistic execution reads can outlive an unrelated index publication.
+    /// Only sampling the target row requires the writer lock order, never folding its body.
+    pub fn open_execution_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
+        #[cfg(feature = "test-fixtures")]
+        sample_hook(id, "before_index");
+        let mut records = match Self::open_for_read(directory, id) {
+            Err(StoreError::VersionChanged) => {
+                let _held = crate::conversation_write::locks(directory, Some(id), None)?;
+                Self::open(directory, id, None)?
+            }
+            result => result?,
+        };
+        records.revalidate_target = true;
+        Ok(records)
     }
 
     fn from_index_row(
@@ -237,6 +314,13 @@ impl<'a> ConversationRecords<'a> {
         };
         let body_version = files::identity(&body)?;
         let stream_version = files::identity(&stream)?;
+        #[cfg(windows)]
+        let windows_source_keys = windows_source_keys(
+            &body,
+            body_version.is_some(),
+            &stream,
+            stream_version.is_some(),
+        )?;
         let marker = read_marker(&stream, id)?;
         let records = Self {
             id,
@@ -247,7 +331,10 @@ impl<'a> ConversationRecords<'a> {
             revision,
             body_version,
             stream_version,
+            #[cfg(windows)]
+            windows_source_keys,
             marker,
+            revalidate_target: false,
         };
         records.check()?;
         Ok(records)
@@ -271,6 +358,10 @@ impl<'a> ConversationRecords<'a> {
         let mut count = 0;
         let observed = log::scan_records(&self.body, cancel, |bytes, row| {
             if let Some(row) = &row {
+                #[cfg(feature = "test-fixtures")]
+                if count == 0 && self.revalidate_target {
+                    sample_hook(self.id, "body_scan");
+                }
                 let id = message_id(row)?;
                 if excluded == Some(id) {
                     committed = false;
@@ -279,6 +370,10 @@ impl<'a> ConversationRecords<'a> {
             }
             visit(bytes, row, committed)
         });
+        #[cfg(feature = "test-fixtures")]
+        if self.revalidate_target {
+            sample_hook(self.id, "after_scan");
+        }
         self.check()?;
         if observed? != self.body_version {
             return Err(StoreError::VersionChanged);
@@ -286,15 +381,77 @@ impl<'a> ConversationRecords<'a> {
         if excluded.is_some() && committed {
             return Err(StoreError::StreamTargetMissing);
         }
+        // Recheck a body-ahead execution read as part of the same cancellable scan.
+        // A writer already holds the locks and handles count mismatches itself.
+        if self.revalidate_target
+            && self.row.metadata["messageCount"]
+                .as_u64()
+                .is_some_and(|indexed| indexed < count)
+        {
+            return Err(match self.index_published_after_scan(count, cancel) {
+                Ok(true) => StoreError::VersionChanged,
+                Err(StoreError::Cancelled) => StoreError::Cancelled,
+                Ok(false) | Err(_) => StoreError::CommitUncertain,
+            });
+        }
         Ok(count)
     }
 
+    /// Read an ID collision at its previously validated canonical byte offset.
+    pub(crate) fn cached_record(&self, offset: u64) -> Option<Value> {
+        let (mut file, version) = files::open(&self.body, u64::MAX).ok()??;
+        if Some(&version) != self.body_version.as_ref() {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = Vec::new();
+        BufReader::new(file)
+            .take(log::MAX_BYTES as u64 + 2)
+            .read_until(b'\n', &mut bytes)
+            .ok()?;
+        let payload = bytes.strip_suffix(b"\n")?;
+        let row = decode_json_bounded(payload, log::RECORD_LIMITS).ok()?.value;
+        self.check().ok()?;
+        Some(row)
+    }
+
     pub fn check(&self) -> Result<(), StoreError> {
-        if files::identity(&self.index)? != self.row.version
-            || files::identity(&self.body)? != self.body_version
+        if files::identity(&self.index)? != self.row.version {
+            if !self.revalidate_target {
+                return Err(StoreError::VersionChanged);
+            }
+            let directory = self.index.parent().ok_or(StoreError::InvalidInput)?;
+            let _held = crate::conversation_write::locks(directory, Some(self.id), None)?;
+            let current = find_index_row(&self.index, self.id, None)?;
+            if current
+                .as_ref()
+                .is_none_or(|row| row.digest != self.row.digest)
+            {
+                return Err(
+                    StoreError::VersionChanged.log_storage_error("conversation", "index_row")
+                );
+            }
+            return self.check_body_stream();
+        }
+        self.check_body_stream()
+    }
+
+    fn check_body_stream(&self) -> Result<(), StoreError> {
+        if files::identity(&self.body)? != self.body_version
             || files::identity(&self.stream)? != self.stream_version
         {
-            return Err(StoreError::VersionChanged);
+            return Err(StoreError::VersionChanged.log_storage_error("conversation", "body_stream"));
+        }
+        #[cfg(windows)]
+        if windows_source_keys(
+            &self.body,
+            self.body_version.is_some(),
+            &self.stream,
+            self.stream_version.is_some(),
+        )? != self.windows_source_keys
+        {
+            return Err(StoreError::VersionChanged
+                .log_storage_error("conversation", "body_stream_identity"));
         }
         Ok(())
     }
@@ -307,6 +464,36 @@ impl<'a> ConversationRecords<'a> {
             return Err(StoreError::HistoryMissing);
         }
         Ok(indexed)
+    }
+
+    fn index_published_after_scan(
+        &self,
+        count: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, StoreError> {
+        #[cfg(windows)]
+        let body_key = crate::platform::physical_file_key(&self.body)?;
+        #[cfg(feature = "test-fixtures")]
+        sample_hook(self.id, "body_ahead");
+        let directory = self.index.parent().ok_or(StoreError::InvalidInput)?;
+        let held = crate::conversation_write::locks(directory, Some(self.id), cancel)?;
+        let published = find_index_row(&self.index, self.id, cancel)?.is_some_and(|row| {
+            row.digest != self.row.digest
+                && row.version != self.row.version
+                && row.metadata["messageCount"].as_u64() == Some(count)
+                && row.metadata["contentRevision"]
+                    .as_u64()
+                    .is_some_and(|v| v > self.revision)
+        });
+        self.check_body_stream()?;
+        #[cfg(windows)]
+        if body_key != crate::platform::physical_file_key(&self.body)? {
+            return Ok(false);
+        }
+        for lock in &held {
+            lock.check_owned()?;
+        }
+        Ok(published)
     }
 
     pub fn prepare_index(
@@ -335,15 +522,19 @@ impl<'a> ConversationRecords<'a> {
     }
 
     pub fn snapshot(&self, messages: Vec<Value>) -> HistorySnapshot {
-        self.build_snapshot(
+        let snapshot = self.build_snapshot(
             self.revision,
+            &self.row.metadata,
             self.row.digest,
             self.row.version.clone(),
             self.body_version.clone(),
             self.stream_version.clone(),
             self.excluded().map(str::to_owned),
             messages,
-        )
+        );
+        #[cfg(windows)]
+        let snapshot = snapshot.with_windows_source_keys(self.windows_source_keys);
+        snapshot
     }
 
     pub fn published_snapshot(
@@ -353,21 +544,35 @@ impl<'a> ConversationRecords<'a> {
         excluded: Option<String>,
         messages: Vec<Value>,
     ) -> Result<HistorySnapshot, StoreError> {
-        Ok(self.build_snapshot(
+        let published_meta = encoded_meta
+            .map(serde_json::from_slice::<Value>)
+            .transpose()
+            .map_err(|_| StoreError::HistoryCorrupt)?;
+        let index = files::identity(&self.index)?;
+        let body = files::identity(&self.body)?;
+        let stream = files::identity(&self.stream)?;
+        #[cfg(windows)]
+        let keys = windows_source_keys(&self.body, body.is_some(), &self.stream, stream.is_some())?;
+        let snapshot = self.build_snapshot(
             revision,
+            published_meta.as_ref().unwrap_or(&self.row.metadata),
             encoded_meta.map_or(self.row.digest, digest),
-            files::identity(&self.index)?,
-            files::identity(&self.body)?,
-            files::identity(&self.stream)?,
+            index,
+            body,
+            stream,
             excluded,
             messages,
-        ))
+        );
+        #[cfg(windows)]
+        let snapshot = snapshot.with_windows_source_keys(keys);
+        Ok(snapshot)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build_snapshot(
         &self,
         revision: u64,
+        metadata: &Value,
         index_digest: [u8; 32],
         index_version: Option<files::FileIdentity>,
         body: Option<files::FileIdentity>,
@@ -375,6 +580,8 @@ impl<'a> ConversationRecords<'a> {
         excluded: Option<String>,
         messages: Vec<Value>,
     ) -> HistorySnapshot {
+        let files = [body, stream];
+        let strict = source_revision(&index_digest, &files);
         HistorySnapshot {
             history: PersistedHistory {
                 conversation_id: self.id.to_owned(),
@@ -383,7 +590,8 @@ impl<'a> ConversationRecords<'a> {
                 excluded_from_message_id: excluded,
                 requires_runtime_check: true,
             },
-            source_revision: source_revision(&index_digest, &[body, stream]),
+            execution: crate::history::ExecutionSource::new(&strict, metadata, &files),
+            source_revision: strict,
             index_version,
         }
     }
@@ -405,6 +613,7 @@ pub(crate) fn update_metadata(
 
 /// Recent compatible messages returned in a receipt or explicitly selected
 /// for context. The budget caps the retained window, never the scanned file.
+#[derive(Clone)]
 pub(crate) struct RecentRows {
     rows: VecDeque<(usize, Value)>,
     bytes: usize,

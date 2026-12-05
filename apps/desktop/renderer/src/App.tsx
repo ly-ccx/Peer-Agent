@@ -1,12 +1,14 @@
+import { PeerIcon } from './ui/icons';
 import { ResourceEditAppFrame } from './workbench/editing/ResourceEditContinuity';
 import { useResourceFeedbackPreparations } from './workbench/feedback/useResourceFeedbackPreparations';
 import { NativeBrowserWindow } from './workbench/NativeBrowserWindow';
 import { NativeResourceWindow } from './workbench/NativeResourceWindow';
 import { useSettingsAwarePage, requestSettingsNavigation } from './ui/forms/settingsNavigation';
 import { isImeKey } from './chat/state/compositionGuard';
+import { I18nContext } from './app/I18nContext';
 import { createI18n } from '@peer-agent/i18n';
 import type { AcceptanceCloseVerdict, LlmProviderConfigView } from '@peer-agent/protocol';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { prefersReducedMotion, subscribeMotionEnvironment } from './app/state/motionEnvironment';
 import type { SettingsSection } from './app/components/SettingsPage';
 import {
@@ -67,6 +69,8 @@ import { BotListShell } from './project-agent/BotListShell';
 import { ClassicShellNotice } from './project-agent/onboarding/ClassicShellNotice';
 import { publishProjectAgentShell } from './project-agent/onboarding/botShell';
 import { useBotListShell } from './project-agent/state/useBotList';
+
+const ClassicShellLayout = lazy(() => import('./app/components/ClassicShellLayout'));
 
 const DEFAULT_NEW_TASK_SHORTCUT = 'CommandOrControl+N';
 
@@ -293,7 +297,10 @@ function MainApp() {
     setActivePage('automations');
   }, []);
   useEffect(() => clientApi.onAutomationOpenRun(openAutomationRun), [openAutomationRun]);
-  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('general');
+  const [settingsRoute, setSettingsRoute] = useState<{ section: SettingsSection; ruleId?: string }>({ section: 'general' });
+  const settingsTrigger = useRef<HTMLElement | null>(null);
+  const restoreSettingsFocus = useRef(false);
+  const [botHistoryOpen, setBotHistoryOpen] = useState(false);
   const [conversationView, setConversationView] = useState<ConversationView>('active');
   // 窗口是否处于原生全屏。全屏时交通灯被系统隐藏,据此收掉顶部为其预留的留白。
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -570,11 +577,27 @@ function MainApp() {
     }
   }, []);
 
-  const openSettings = useCallback((section: SettingsSection = 'general') => {
+  const openSettings = useCallback((section: SettingsSection = 'general', ruleId?: string, trigger?: HTMLElement) => {
     requestSettingsNavigation(() => {
-      setCollectionDrawer(null); setSettingsInitialSection(section); setActivePage('settings');
+      setCollectionDrawer(null);
+      settingsTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      setSettingsRoute({ section, ruleId });
+      setActivePage('settings');
     });
   }, []);
+  useEffect(() => {
+    if (activePage !== 'chat' || !restoreSettingsFocus.current) return;
+    // Wait for the settings overlay to unmount and the chat subtree to leave inert.
+    const frame = requestAnimationFrame(() => {
+      const trigger = settingsTrigger.current;
+      settingsTrigger.current = null;
+      restoreSettingsFocus.current = false;
+      const destination = trigger?.isConnected && trigger.getClientRects().length
+        ? trigger : document.querySelector<HTMLElement>('.bot-settings-button');
+      destination?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activePage]);
   // setupModelAutoOpened used to auto-open Settings once. First-run now stays
   // on the empty chat path and no longer uses that preference to steal focus.
 
@@ -987,6 +1010,7 @@ function MainApp() {
   const isZh = (session?.locale ?? '').toLowerCase().startsWith('zh');
 
   return (
+    <I18nContext.Provider value={i18n}>
     <BackgroundRunsProvider isZh={isZh} sources={conversations} onSource={handleSelectConversation}>
     <main className={`app-shell${isFullscreen ? ' is-fullscreen' : ''}${!showMainShell ? ' is-starting' : ''}${showMainShell && showStartupLoader ? ' is-revealing' : ''}${showMainShell && startupRevealed ? ' is-revealed' : ''}`}>
       <ClassicShellNotice
@@ -1017,13 +1041,14 @@ function MainApp() {
                   activePage={activePage}
                   workspacePath={activeWorkspace ?? ''}
                   automationRunTarget={automationRunTarget}
-                  onOpenSettings={() => openSettings('general')}
+                  onOpenSettings={trigger => openSettings('general', undefined, trigger)}
+                  historyOpen={botHistoryOpen}
+                  onCloseHistory={() => setBotHistoryOpen(false)}
+                  onOpenRules={ruleId => openSettings('rules', ruleId)}
                   onOpenProviders={() => openSettings('providers')}
-                  hasModel={providers.some((provider) => provider.apiKeyConfigured)}
-                  onOpenAutomations={() => {
-                    setCollectionDrawer(null);
-                    setActivePage('automations');
-                  }}
+                  hasModel={providers.some(provider => provider.enabled !== false && provider.apiKeyConfigured
+                    && !['draft', 'needs_attention', 'unavailable', 'disabled'].includes(provider.connectionState ?? ''))}
+                  onModelConnected={refreshProviders}
                   onOpenCapabilities={() => {
                     setCollectionDrawer(null);
                     setActivePage('tools');
@@ -1042,7 +1067,8 @@ function MainApp() {
                 />
                 </BotResourceLayout>
               ) : (
-              <div className="app-layout">
+              <Suspense fallback={<BrandStartupLoader locale={i18n.locale} />}>
+              <ClassicShellLayout>
             <Sidebar
               conversations={conversations}
               activeConversationId={activeConversationId}
@@ -1279,32 +1305,43 @@ function MainApp() {
               )}
             </section>
                 {activePage === 'chat' ? <WorkbenchPanel isZh={isZh} workspacePath={activeWorkspace} /> : null}
-              </div>
+              </ClassicShellLayout>
+              </Suspense>
               )}
             </WorkbenchProvider>
           </section>
           {activePage === 'settings' ? (
-            <section className="app-page-layer app-settings-page is-active">
-              <SettingsPage
-                key={`settings-${settingsInitialSection}`}
-                availableLocales={availableLocales}
-                i18n={i18n}
-                initialSection={settingsInitialSection}
-                onBack={() => {
-                  setCollectionDrawer(null);
-                  setActivePage('chat');
-                  void refreshProviders();
-                  void refreshSettings();
-                  void refreshNewTaskShortcut();
-                }}
-                onLocaleChanged={refreshBootstrap}
-                onReplyLanguageChanged={setReplyLanguage}
-                onSystemInstructionsChanged={setSystemInstructions}
-                onGitBranchPrefixChanged={setGitBranchPrefix}
-                workspacePath={activeWorkspace}
-                onArchivedConversationsChanged={() => refreshConversations(activeWorkspace, conversationView)}
-              />
-            </section>
+            <SettingsPage
+              onOpenBot={workspaceId => { settingsTrigger.current = null; setActivePage('chat'); setBotNotificationFocus({ workspaceId, messageId: null, requestId: ++botNotificationRequestRef.current }); }}
+              key={JSON.stringify(settingsRoute)}
+              availableLocales={availableLocales}
+              i18n={i18n}
+              initialSection={settingsRoute.section}
+              ruleId={settingsRoute.ruleId}
+              onOpenHistory={botListShell.active ? () => {
+                settingsTrigger.current = null;
+                setActivePage('chat');
+                setBotHistoryOpen(true);
+              } : undefined}
+              onOpenCapabilities={botListShell.active ? () => {
+                settingsTrigger.current = null;
+                setActivePage('tools');
+              } : undefined}
+              onBack={() => {
+                restoreSettingsFocus.current = true;
+                setCollectionDrawer(null);
+                setActivePage('chat');
+                void refreshProviders();
+                void refreshSettings();
+                void refreshNewTaskShortcut();
+              }}
+              onLocaleChanged={refreshBootstrap}
+              onReplyLanguageChanged={setReplyLanguage}
+              onSystemInstructionsChanged={setSystemInstructions}
+              onGitBranchPrefixChanged={setGitBranchPrefix}
+              workspacePath={activeWorkspace}
+              onArchivedConversationsChanged={() => refreshConversations(activeWorkspace, conversationView)}
+            />
           ) : null}
 
       {searchOpen ? (
@@ -1439,10 +1476,7 @@ function MainApp() {
                                 aria-label={isZh ? '关闭' : 'Close'}
                                 title={isZh ? '关闭' : 'Close'}
                               >
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                                  <path d="M18 6 6 18" />
-                                  <path d="m6 6 12 12" />
-                                </svg>
+                                <PeerIcon name="close" size={16} />
                               </button>
                               <ConversationResultView
                                 item={resultDrawerItem}
@@ -1561,7 +1595,7 @@ function MainApp() {
       {showStartupOverlay ? (
         <section key="startup-overlay" className={showMainShell ? 'startup-reveal-layer' : 'startup-surface'}>
           {!showMainShell && initError ? <ResourceFeedback i18n={i18n} loading={bootstrapLoading} error onReload={refreshBootstrap} /> : null}
-          {showStartupLoader ? <BrandStartupLoader ready={showMainShell} onRevealComplete={completeStartupReveal} /> : null}
+          {showStartupLoader ? <BrandStartupLoader ready={showMainShell} locale={i18n.locale} onRevealComplete={completeStartupReveal} /> : null}
         </section>
       ) : null}
 
@@ -1573,5 +1607,6 @@ function MainApp() {
       {false && <FullDiskAccessStartupGate enabled={showMainShell} isZh={isZh} />}
     </main>
     </BackgroundRunsProvider>
+    </I18nContext.Provider>
   );
 }

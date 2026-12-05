@@ -1,6 +1,6 @@
 [package]
 name = "peer-store"
-version = "0.1.0-rc.50"
+version = "0.1.0-rc.51"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -29,6 +29,8 @@ name = "model-config-conformance"
 required-features = ["test-fixtures"]
 
 [dependencies]
+image = { version = "=0.25.8", default-features = false, features = ["png", "webp"] }
+url = "2.5"
 hmac = "=0.12.1"
 regex = "1"
 peer-protocol = { path = "../peer-protocol" }
@@ -52,3 +54,6 @@ rustix = { version = "1.1.4", features = ["fs", "process", "system"] }
 fs2 = "0.4.3"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 winsafe = { version = "=0.0.25", features = ["kernel"] }
+
+[dev-dependencies]
+proptest = { version = "=1.9.0", default-features = false, features = ["std"] }

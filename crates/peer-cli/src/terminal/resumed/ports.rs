@@ -110,13 +110,25 @@ impl ConversationOutput for OutputPort {
 pub(in crate::terminal) struct Approval {
     pub text: String,
     pub card: peer_tui::ApprovalCard,
+    pub row: Value,
+    pub operation: String,
     pub selected: usize,
     pub reply: oneshot::Sender<LocalPermissionDecision>,
     pub scroll: usize,
     pub shown_at: Option<(u16, u16)>,
     pub turn_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_review: Option<peer_tui::frost::ProjectCreationReview>,
+    pub allows_task: bool,
 }
 impl Approval {
+    pub fn allows_persistent(&self) -> bool {
+        self.row["allowedDecisions"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d == "allow_always"))
+            && self.row["suggestedRuleScope"].is_object()
+    }
+
     pub fn expired(&self) -> bool {
         self.reply.is_closed()
     }
@@ -136,8 +148,13 @@ pub(in crate::terminal) fn build_approval_card(
         Some(c) if c != tool => format!("{tool} ({c})"),
         _ => tool.to_owned(),
     };
-    let raw_location = prompt["scopes"][0]["path"]
+    let review: Value = prompt["approvalReview"]
         .as_str()
+        .and_then(|review| serde_json::from_str(review).ok())
+        .unwrap_or_default();
+    let raw_location = review["arguments"]["cwd"]
+        .as_str()
+        .or_else(|| prompt["scopes"][0]["path"].as_str())
         .or_else(|| prompt["workspacePath"].as_str())
         .or_else(|| prompt["scopes"][0]["workspacePath"].as_str())
         .map(str::trim)
@@ -158,12 +175,13 @@ pub(in crate::terminal) fn build_approval_card(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "runtime governed".to_owned());
-    let raw_args = if prompt["arguments"].is_null() {
+    let arguments = review.get("arguments").unwrap_or(&prompt["arguments"]);
+    let raw_args = if arguments.is_null() {
         "No arguments".to_owned()
-    } else if let Some(s) = prompt["arguments"].as_str() {
+    } else if let Some(s) = arguments.as_str() {
         s.to_owned()
     } else {
-        serde_json::to_string(&prompt["arguments"]).unwrap_or_else(|_| "No arguments".to_owned())
+        serde_json::to_string(arguments).unwrap_or_else(|_| "No arguments".to_owned())
     };
     let single_line = raw_args.split_whitespace().collect::<Vec<_>>().join(" ");
     let compact_args = if single_line.is_empty() {
@@ -177,8 +195,60 @@ pub(in crate::terminal) fn build_approval_card(
         reason: peer_tui::terminal_text(reason),
         risk: peer_tui::terminal_text(&risk),
         arguments: peer_tui::terminal_text(&compact_args),
-        once_only: peer_store::ApprovalStore::is_project_turn(&prompt["approval"]),
+        once_only: prompt["allowedDecisions"]
+            .as_array()
+            .is_some_and(|choices| !choices.iter().any(|choice| choice == "allow_task"))
+            || peer_store::ApprovalStore::is_project_turn(&prompt["approval"])
+            || cap
+                .and_then(peer_protocol::browser::BrowserCapability::from_id)
+                .is_some(),
     }
+}
+
+fn project_creation_review(scope: &Value) -> Option<peer_tui::frost::ProjectCreationReview> {
+    use peer_tui::frost::{ProjectCreationAvatar, ProjectCreationReview};
+    if scope["kind"] != "project_bot_creation" || scope["localAccessLevel"] != "ask_before_local" {
+        return None;
+    }
+    let path = scope["path"]
+        .as_str()
+        .filter(|path| std::path::Path::new(path).is_absolute())?;
+    let name = scope["displayName"]
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    let managed = match scope["mode"].as_str()? {
+        "managed" => true,
+        "bind" => false,
+        _ => return None,
+    };
+    let avatar = &scope["avatar"];
+    let part = |key| avatar[key].as_str().map(str::to_owned);
+    let avatar = match avatar["kind"].as_str()? {
+        "image" => ProjectCreationAvatar::CustomImage,
+        "generated"
+            if avatar["shape"] == "star"
+                && avatar["color"] == "#6474e5"
+                && avatar["variant"] == 0
+                && avatar["head"] == "none"
+                && avatar["neck"] == "moon"
+                && avatar["backdrop"] == true =>
+        {
+            ProjectCreationAvatar::Default
+        }
+        "generated" => ProjectCreationAvatar::Generated {
+            shape: part("shape")?,
+            color: part("color")?,
+            head: part("head").unwrap_or_else(|| "none".to_owned()),
+            neck: part("neck").unwrap_or_else(|| "none".to_owned()),
+        },
+        _ => return None,
+    };
+    Some(ProjectCreationReview {
+        managed,
+        path: path.to_owned(),
+        name: name.to_owned(),
+        avatar,
+    })
 }
 
 pub(in crate::terminal) struct PermissionPort {
@@ -200,25 +270,61 @@ impl PermissionInput for PermissionPort {
             else {
                 return Deny;
             };
-            let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"],
-                "executionResourceScopes":prompt["executionResourceScopes"]});
-            let Ok(details) = serde_json::to_string_pretty(&details) else {
-                return Deny;
+            let card = build_approval_card(tool, &prompt);
+            let project_review = if tool == "create_project_bot" {
+                let Some(review) =
+                    project_creation_review(&prompt["scopes"][0]).filter(|_| card.once_only)
+                else {
+                    return Deny;
+                };
+                Some(review)
+            } else {
+                None
             };
-            let text = format!("本地授权请求 · {tool}\n调用 {call}\n{details}");
+            let text = if project_review.is_some() {
+                String::new()
+            } else {
+                let review = prompt["approvalReview"].as_str();
+                if review.is_none() && prompt["allowedDecisions"].is_array() {
+                    self.display.send_modify(|display| {
+                        display.notice = Some("授权详情无法完整安全显示，本次调用已拒绝。");
+                    });
+                    return Deny;
+                }
+                let mut details = review
+                    .and_then(|review| serde_json::from_str::<Value>(review).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({"arguments":prompt["arguments"]}));
+                details["scopes"] = prompt["scopes"].clone();
+                details["executionResourceScopes"] = prompt["executionResourceScopes"].clone();
+                details["suggestedRuleScope"] = prompt["approval"]["suggestedRuleScope"].clone();
+                details["policyRevision"] = prompt["approval"]["policyRevision"].clone();
+                let Ok(details) = serde_json::to_string_pretty(&details) else {
+                    return Deny;
+                };
+                format!("本地授权请求 · {tool}\n调用 {call}\n{details}")
+            };
             if text.len() > MAX_APPROVAL || peer_tui::terminal_text(&text) != text {
                 self.display.send_modify(|display| {
                     display.notice = Some("授权详情无法完整安全显示，本次调用已拒绝。");
                 });
                 return Deny;
             }
-            let card = build_approval_card(tool, &prompt);
             let (reply, receive) = oneshot::channel();
             if self
                 .requests
                 .try_send(Approval {
                     text,
                     card,
+                    project_review,
+                    allows_task: prompt["allowedDecisions"]
+                        .as_array()
+                        .is_some_and(|choices| choices.iter().any(|choice| choice == "allow_task")),
+                    workspace_id: prompt["approval"]["workspaceId"]
+                        .as_str()
+                        .map(str::to_owned),
+                    row: prompt["approval"].clone(),
+                    operation: uuid::Uuid::new_v4().to_string(),
                     selected: 0,
                     reply,
                     scroll: 0,

@@ -110,7 +110,7 @@ test('缺失前置任务没有 blocker 行时仍显示需要重新安排的原�
 });
 
 test('打开与任务定位只作用于当前界面，重新进入机器人只恢复页签', () => {
-  const closed: DrawerMemory = { open: false, tab: 'overview', sessionId: null };
+  const closed: DrawerMemory = { open: false, tab: 'general', sessionId: null };
   const opened = openDrawer(closed, 'memory');
   assert.deepEqual(opened, { open: true, tab: 'memory', sessionId: null });
   const located = locateDrawerSession(opened, 'sess-1');
@@ -131,8 +131,18 @@ test('旧版展开与定位记录不会自动打开设置，页签和宽度仍�
     open: true, tab: 'settings', width: 460, sessionId: 'old-session', objectiveId: 'old-objective',
   }));
   const restored = readDrawerMemory('ws-legacy', store);
-  assert.deepEqual(restored, { open: false, tab: 'settings', sessionId: null, width: 460 });
-  assert.deepEqual(openDrawer(restored), { open: true, tab: 'settings', sessionId: null, width: 460 });
+  assert.deepEqual(restored, { open: false, tab: 'general', sessionId: null, width: 460 });
+  assert.deepEqual(openDrawer(restored), { open: true, tab: 'general', sessionId: null, width: 460 });
+});
+
+test('legacy Bot tabs map to the matching four-tab destination', () => {
+  const store = memoryStore();
+  for (const [old, current] of [['overview', 'general'], ['objectives', 'general'], ['settings', 'general'],
+    ['capabilities', 'brain'], ['tools', 'brain']] as const) {
+    store.set(drawerStorageKey('legacy'), JSON.stringify({ tab: old }));
+    assert.equal(readDrawerMemory('legacy', store).tab, current);
+    assert.equal(openDrawer(readDrawerMemory('legacy', store), old).tab, current);
+  }
 });
 
 test('宽窗口推开对话，窄窗口覆盖', () => {
@@ -258,9 +268,9 @@ test('memory page retains maintenance state and sources while overview only uses
 
 test('task origin retains objective navigation while drawer preferences do not persist the active target',()=>{
   assert.equal(readDrawerSession({sessionId:'s',status:'running',origin:{objectiveId:'objective-x'}})?.objectiveId,'objective-x');
-  const store=memoryStore();writeDrawerMemory('w',{open:true,tab:'objectives',sessionId:null,objectiveId:'objective-x'},store);
+  const store=memoryStore();writeDrawerMemory('w',{open:true,tab:'watch',sessionId:null,objectiveId:'objective-x'},store);
   assert.equal(readDrawerMemory('w',store).objectiveId,undefined);
-  assert.equal(readDrawerMemory('w',store).tab,'objectives');
+  assert.equal(readDrawerMemory('w',store).tab,'general');
 });
 
 test('drawer width clamps to its bounds and rejects non-finite input', () => {
@@ -273,11 +283,11 @@ test('drawer width clamps to its bounds and rejects non-finite input', () => {
 });
 
 test('resizeDrawer keeps memory intact and only writes a legal width', () => {
-  const base: DrawerMemory = { open: true, tab: 'settings', sessionId: 's-1' };
+  const base: DrawerMemory = { open: true, tab: 'general', sessionId: 's-1' };
   const widened = resizeDrawer(base, DRAWER_MAX_WIDTH + 999);
   assert.equal(widened.width, DRAWER_MAX_WIDTH);
   assert.equal(widened.open, true);
-  assert.equal(widened.tab, 'settings');
+  assert.equal(widened.tab, 'general');
   assert.equal(widened.sessionId, 's-1');
   // 非法输入不改动原对象，避免把 NaN 写进持久化。
   assert.equal(resizeDrawer(base, Number.NaN), base);
@@ -285,18 +295,18 @@ test('resizeDrawer keeps memory intact and only writes a legal width', () => {
 
 test('persisted drawer width survives a round trip and is re-clamped on read', () => {
   const store = memoryStore();
-  writeDrawerMemory('w', { open: true, tab: 'settings', sessionId: null, width: 460 }, store);
+  writeDrawerMemory('w', { open: true, tab: 'general', sessionId: null, width: 460 }, store);
   assert.equal(readDrawerMemory('w', store).width, 460);
   // 旧数据被外部改坏（越界 / 非数字）时，读回必须收敛到合法区间。
-  store.set(drawerStorageKey('w'), JSON.stringify({ open: true, tab: 'settings', sessionId: null, width: 9999 }));
+  store.set(drawerStorageKey('w'), JSON.stringify({ open: true, tab: 'general', sessionId: null, width: 9999 }));
   assert.equal(readDrawerMemory('w', store).width, DRAWER_MAX_WIDTH);
-  store.set(drawerStorageKey('w'), JSON.stringify({ open: true, tab: 'settings', sessionId: null, width: 'wide' }));
+  store.set(drawerStorageKey('w'), JSON.stringify({ open: true, tab: 'general', sessionId: null, width: 'wide' }));
   assert.equal(readDrawerMemory('w', store).width, undefined);
 });
 
 test('drawer memory without a width never fabricates one', () => {
   const store = memoryStore();
-  writeDrawerMemory('w', { open: true, tab: 'overview', sessionId: null }, store);
+  writeDrawerMemory('w', { open: true, tab: 'general', sessionId: null }, store);
   assert.equal(readDrawerMemory('w', store).width, undefined);
 });
 
@@ -310,13 +320,13 @@ test('task status distinguishes live verification, pending reports, failures and
   const i18n = createI18n('zh-CN');
   const awaitingReport = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
   const cases = [
-    [{ status: 'result_ready', verificationActive: false, followUp: awaitingReport }, '等待主 Bot 汇报结果'],
+    [{ status: 'result_ready', verificationActive: false, followUp: awaitingReport }, '等待主机器人汇报结果'],
     [{ status: 'running', statusLabel: '进行中' }, '进行中'],
     [{ status: 'verifying', verificationActive: true }, '正在核对结果'],
     [{ status: 'verifying' }, '正在核对结果'],
     [{ status: 'result_ready', verificationActive: true, followUp: awaitingReport }, '正在核对结果'],
-    [{ status: 'result_ready', followUp: awaitingReport }, '等待主 Bot 汇报结果'],
-    [{ status: 'result_ready', followUp: { ...awaitingReport, reason: 'verification_failed' } }, '核验未通过'],
+    [{ status: 'result_ready', followUp: awaitingReport }, '等待主机器人汇报结果'],
+    [{ status: 'result_ready', followUp: { ...awaitingReport, reason: 'verification_failed' } }, '结果未通过检查'],
     [{ status: 'waiting_user', statusLabel: '等待你', followUp: { ...awaitingReport, owner: 'user', reason: 'human_request' } }, '等待你'],
     [{ status: 'accepted', statusLabel: '已完成' }, '已完成'],
     [{ status: 'cancelled', statusLabel: '已取消' }, '已取消'],

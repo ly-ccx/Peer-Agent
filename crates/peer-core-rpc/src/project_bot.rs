@@ -52,7 +52,7 @@ fn ok_fail(code: &str) -> Value {
     json!({ "ok": false, "code": code })
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if input.is_empty() {
         return String::new();
@@ -817,49 +817,6 @@ pub fn handle_bot_mark_read(ctx: &ServerContext, params_val: Value) -> Result<Va
     }
 }
 
-pub(crate) fn read_approval_jsonl_lines(
-    file: &Path,
-    folded: &mut Vec<(String, Value)>,
-    pos: &mut HashMap<String, usize>,
-) {
-    let Ok(raw) = fs::read_to_string(file) else {
-        return;
-    };
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(approval_id) = record
-            .get("approvalId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 200)
-        else {
-            continue;
-        };
-        let Some(state) = record.get("state").and_then(Value::as_str) else {
-            continue;
-        };
-        if !matches!(
-            state,
-            "open" | "approved" | "denied" | "expired" | "stale" | "cancelled"
-        ) {
-            continue;
-        }
-        if let Some(&idx) = pos.get(approval_id) {
-            folded[idx].1 = record;
-        } else {
-            let idx = folded.len();
-            pos.insert(approval_id.to_owned(), idx);
-            folded.push((approval_id.to_owned(), record));
-        }
-    }
-}
-
 pub fn handle_bot_list_approvals(
     ctx: &ServerContext,
     params_val: Value,
@@ -872,16 +829,26 @@ pub fn handle_bot_list_approvals(
     let mut folded: Vec<(String, Value)> = Vec::new();
     let mut pos: HashMap<String, usize> = HashMap::new();
 
+    let field = |key: &str| params_val[key].as_str().filter(|v| !v.is_empty());
+    let matches = |row: &Value| {
+        !ApprovalStore::is_project_turn(row)
+            && ["state", "streamId", "conversationId"]
+                .iter()
+                .all(|key| field(key).is_none_or(|value| row[*key].as_str() == Some(value)))
+            && filter_obj
+                .and_then(|f| f.get("workspaceId"))
+                .is_none_or(|ws| row["workspaceId"] == *ws)
+    };
     if let Some(ws_val) = filter_obj.and_then(|o| o.get("workspaceId")) {
         if ws_val.is_null() {
             let file = runtime_root.join("_unscoped").join("approvals.jsonl");
             if file.is_file() {
-                read_approval_jsonl_lines(&file, &mut folded, &mut pos);
+                ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, matches);
             }
         } else if let Some(ws_id) = ws_val.as_str().filter(|s| is_valid_workspace_id(s)) {
             let file = runtime_root.join(ws_id).join("approvals.jsonl");
             if file.is_file() {
-                read_approval_jsonl_lines(&file, &mut folded, &mut pos);
+                ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, matches);
             }
         } else {
             return Ok(json!({ "ok": true, "approvals": [] }));
@@ -895,60 +862,16 @@ pub fn handle_bot_list_approvals(
         for entry in subdirs {
             let file = entry.path().join("approvals.jsonl");
             if file.is_file() {
-                read_approval_jsonl_lines(&file, &mut folded, &mut pos);
+                ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, matches);
             }
         }
     }
 
-    let state_filter = filter_obj
-        .and_then(|o| o.get("state"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let stream_filter = filter_obj
-        .and_then(|o| o.get("streamId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let conv_filter = filter_obj
-        .and_then(|o| o.get("conversationId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let ws_filter = filter_obj.and_then(|o| o.get("workspaceId"));
-
-    let approvals: Vec<Value> = folded
+    let approvals = folded
         .into_iter()
-        .map(|(_, record)| record)
-        .filter(|record| {
-            if ApprovalStore::is_project_turn(record) {
-                return false;
-            }
-            if let Some(st) = state_filter
-                && record["state"].as_str() != Some(st)
-            {
-                return false;
-            }
-            if let Some(sid) = stream_filter
-                && record["streamId"].as_str() != Some(sid)
-            {
-                return false;
-            }
-            if let Some(cid) = conv_filter
-                && record["conversationId"].as_str() != Some(cid)
-            {
-                return false;
-            }
-            if let Some(ws_wanted) = ws_filter {
-                if ws_wanted.is_null() {
-                    if !record["workspaceId"].is_null() {
-                        return false;
-                    }
-                } else if record.get("workspaceId") != Some(ws_wanted) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
+        .map(|(_, row)| row)
+        .filter(|row| !row.is_null())
+        .collect::<Vec<_>>();
     Ok(json!({ "ok": true, "approvals": approvals }))
 }
 
@@ -1142,6 +1065,89 @@ pub fn handle_bot_search(ctx: &ServerContext, params_val: Value) -> Result<Value
     Ok(json!({ "ok": true, "items": items, "hits": hits }))
 }
 
+fn browser_card_arguments(
+    ctx: &ServerContext,
+    approval: &Value,
+    pending: &peer_protocol::ConversationPendingTool,
+) -> Option<Value> {
+    use peer_protocol::browser::{BrowserCapability, BrowserOriginScope, approval_scope_digest};
+    let cap = BrowserCapability::from_id(&pending.capability_id)?;
+    let workspace = approval["workspaceId"].as_str()?;
+    let binding = pending.admission.as_ref()?;
+    let policy = PolicyStore::new(&ctx.config.data_home)
+        .read_existing(workspace)
+        .ok()?;
+    let policy_revision = format!(
+        "bot:{workspace}:{}:{}",
+        policy.conversation_id, policy.revision
+    );
+    if pending.phase != peer_protocol::ConversationDispatchPhase::Prepared
+        || approval["capabilityId"] != pending.capability_id
+        || binding.bot_conversation_id != policy.conversation_id
+        || binding.policy_revision != policy_revision
+        || !ctx.project_host.host().holds_lease(workspace)
+        || peer_project_agent::parse_iso_ms(approval["deadlineAt"].as_str()?)?
+            <= chrono::Utc::now().timestamp_millis()
+    {
+        return None;
+    }
+    let suggested: Option<peer_protocol::vault::VaultScopeConstraint> = approval
+        .get("suggestedRuleScope")
+        .map(|scope| serde_json::from_value(scope.clone()))
+        .transpose()
+        .ok()?;
+    let persistent = suggested.is_some();
+    if (persistent && approval["allowedDecisions"] != json!(["allow_once", "allow_always", "deny"]))
+        || (!persistent
+            && (approval["allowedDecisions"] != json!(["allow_once", "deny"])
+                || approval["persistentRuleBlockedReason"]
+                    != "CAPABILITY_OR_SCOPE_NOT_PERSISTABLE"))
+        || (persistent && approval.get("persistentRuleBlockedReason").is_some())
+    {
+        return None;
+    }
+    let scope = &approval["approvalScope"];
+    let digest = approval_scope_digest(
+        cap.names().1,
+        &pending.tool_call_id,
+        &pending.args_digest,
+        scope,
+        suggested.as_ref(),
+    )
+    .ok()?;
+    let (_, stamp) = approval["approvalId"].as_str()?.rsplit_once('-')?;
+    if stamp != digest {
+        return None;
+    }
+    if let Some(origin) = scope.get("browserOrigin") {
+        let expected = peer_protocol::approval_args_digest(
+            &json!({"operation":pending.args_digest,"scope":scope}),
+        )
+        .ok()?;
+        if approval["argsDigest"] != expected || approval.get("suggestedRuleScope").is_some() {
+            return None;
+        }
+        let origin: BrowserOriginScope = serde_json::from_value(origin.clone()).ok()?;
+        let mut review = json!({"origin":format!("{}://{}:{}",origin.scheme,origin.host,origin.port),"localPreview":scope["localPreview"].as_bool()?});
+        if let Some(action) = scope.get("action") {
+            review["action"] = action.clone();
+        }
+        Some(review)
+    } else {
+        if approval["argsDigest"] != pending.args_digest
+            || approval
+                .get("suggestedRuleScope")
+                .is_some_and(|suggested| suggested != &scope["originScope"])
+        {
+            return None;
+        }
+        scope
+            .get("arguments")
+            .filter(|value| value.is_object())
+            .cloned()
+    }
+}
+
 fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value {
     let (Some(workspace), Some(conversation)) = (
         params["workspaceId"].as_str(),
@@ -1159,18 +1165,24 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
         && run.attribution["workspaceId"] == workspace
         && matches!(
             run.attribution["role"].as_str(),
-            Some("project_agent" | "matter_thread")
+            Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
         )
-        && let Ok(approvals) = ApprovalStore::new(home).list(Some(workspace), None)
+        && let Ok(approvals) = ApprovalStore::new(home).list_project_turn(
+            workspace,
+            conversation,
+            &run.identity.stream_id,
+        )
     {
         for approval in approvals {
-            if !ApprovalStore::is_project_turn(&approval)
-                || approval["conversationId"] != conversation
-                || approval["turnId"] != run.identity.stream_id
-            {
-                continue;
-            }
             if approval["state"] != "open" {
+                if approval["capabilityId"]
+                    .as_str()
+                    .and_then(peer_protocol::browser::BrowserCapability::from_id)
+                    .is_some()
+                    && !matches!(approval["state"].as_str(), Some("approved" | "denied"))
+                {
+                    continue;
+                }
                 if let Some(card) =
                     peer_project_agent::cards::project_direct_tool_approval_card(&approval, "")
                 {
@@ -1187,16 +1199,29 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
                 continue;
             }
             let Some(pending) = run.pending_tools.iter().find(|pending| {
-                approval["toolCallId"] == pending.tool_call_id
-                    && approval["operationArgsDigest"] == pending.args_digest
-                    && (pending.phase == peer_protocol::ConversationDispatchPhase::Prepared
-                        && approval["argsDigest"] == pending.args_digest
-                        || pending.phase == peer_protocol::ConversationDispatchPhase::Dispatching
-                            && pending.capability_id == "local.git.query"
+                let browser =
+                    peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
+                        .is_some();
+                let phase_bound = match pending.phase {
+                    peer_protocol::ConversationDispatchPhase::Prepared if browser => {
+                        approval["capabilityId"] == pending.capability_id
+                    }
+                    peer_protocol::ConversationDispatchPhase::Prepared => {
+                        approval["argsDigest"] == pending.args_digest
+                    }
+                    peer_protocol::ConversationDispatchPhase::Dispatching => {
+                        pending.capability_id == "local.git.query"
                             && approval["approvalScope"].is_object()
-                            && approval["argsDigest"] != pending.args_digest)
+                            && approval["argsDigest"] != pending.args_digest
+                    }
+                    _ => false,
+                };
+                phase_bound
+                    && approval["toolCallId"] == pending.tool_call_id
+                    && approval["operationArgsDigest"] == pending.args_digest
                     && pending.admission.as_ref().is_some_and(|admission| {
                         admission.workspace_id == workspace
+                            && (!browser || admission.host_epoch == run.owner.host_id)
                             && approval["policyRevision"] == admission.policy_revision
                     })
             }) else {
@@ -1214,18 +1239,38 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
                 .find(|step| {
                     step["type"] == "tool-call"
                         && step["toolCallId"] == pending.tool_call_id
-                        && peer_protocol::approval_args_digest(&step["args"])
-                            .ok()
-                            .as_deref()
-                            == Some(&pending.args_digest)
+                        && peer_protocol::browser::matches_recorded_arguments(
+                            &pending.capability_id,
+                            &step["args"],
+                            &pending.args_digest,
+                        )
                 })
             else {
                 continue;
             };
-            let review = json!({
-                "tool":step["tool"], "arguments":step["args"],
-                "approvalScope":approval["approvalScope"], "writeScopes":pending.declared_scopes
-            });
+            let Some(mut review) = approval["approvalReview"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(Value::is_object)
+            else {
+                continue;
+            };
+            if let Some(cap) =
+                peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
+            {
+                let Some(arguments) = browser_card_arguments(ctx, &approval, pending) else {
+                    continue;
+                };
+                if step["tool"] != cap.names().0 {
+                    continue;
+                }
+                review["arguments"] = arguments;
+            } else if pending.capability_id == "local.page.update" {
+                let args = &review["arguments"];
+                review["arguments"] = json!({"pageId":args["pageId"],"expectedRevision":args["expectedRevision"],"restoreRevision":args["restoreRevision"]});
+            }
+            review["writeScopes"] = json!(pending.declared_scopes);
+            review["approvalScope"] = approval["approvalScope"].clone();
             let show = serde_json::to_string_pretty(&review).unwrap_or_default();
             // A truncated command or path must not be offered for confirmation.
             if show.len() <= 32_768

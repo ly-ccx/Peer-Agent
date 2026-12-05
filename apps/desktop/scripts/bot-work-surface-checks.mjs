@@ -42,7 +42,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   checks.push('keyboard reply task reference opens the original task workspace and preserves the draft on return');
 
   const context = page.locator(BOT_DETAIL_SURFACE).locator('.bot-reply-details');
-  assert.equal(await reply.getByRole('button', { name: '回复详情', exact: true }).innerText(), '回复详情');
+  assert.equal(await reply.getByRole('button', { name: '回复详情', exact: true }).innerText(), '详情');
   assert.equal(await reply.locator('.bot-work-row, .bot-evidence-list').count(), 0);
   assert.equal(await reply.locator('.bot-reply-marks > button').count(), 0);
   await openReplyDetails(page, reply);
@@ -95,7 +95,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   assert.equal(await work.locator('.bot-work-status.is-running').innerText(), '正在核对结果');
   assert.equal(await work.locator('.bot-work-detail > p').first().innerText(), '正在核对执行结果，结束后会在对话中告诉你。');
   assert.doesNotMatch(await work.innerText(), /已完成/);
-  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '核验中');
+  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '正在核对结果');
   report.replyTaskReferences.liveStateUpdated = true;
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'work-verifying.png') });
   report.verificationPresentation = { currentPhaseWins: true };
@@ -104,7 +104,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   { ...initial.sessions[0], origin: { ...initial.sessions[0].origin, phase: 'running' }, acceptance: 'confirm' });
   change([{ ...initial.sessions[0], ...technical, report: { summary: '独立复核未完成，主机器人正在检查原因。' } }]);
   await until(() => work.getAttribute('data-status'), value => value === 'waiting_agent');
-  assert.match(await work.innerText(), /由主 Bot 跟进/);
+  assert.match(await work.innerText(), /由主机器人跟进/);
   assert.doesNotMatch(await work.innerText(), /需要你的选择|需要你处理|确认已达成/);
   const repairViewport = page.viewportSize();
   const repairTheme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -194,9 +194,9 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   assert.equal(await page.locator('.bot-composer textarea').isVisible(), true);
   checks.push('waiting work stays a factual status in reply and the work panel; named main bot owns follow-up, optional detail returns to main dialogue');
   report.delegatedWorkHandoff = { reply: true, workPanel: true, noDirectHandling: true, detailReturnsToBot: true, hintChecks };
-  // The detail visit remembers Tasks; restore Overview for the following evidence-return case.
+  // The detail visit remembers Tasks; restore General for the following evidence-return case.
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '概况', exact: true }).click();
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
   await page.locator(BOT_DETAIL_CLOSE).click();
   await openReplyDetails(page, reply);
   change([{ ...initial.sessions[0], status: 'result_ready' }]);
@@ -207,9 +207,9 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   change([{ ...initial.sessions[0], status: 'result_ready', verificationActive: false,
     followUp: { owner: 'bot', reason: 'awaiting_acceptance_technical', inCurrentList: true } }]);
   const workStatus = work.locator('.bot-work-status');
-  await until(() => workStatus.innerText(), value => value === '等待主 Bot 汇报结果');
+  await until(() => workStatus.innerText(), value => value === '等待主机器人汇报结果');
   assert.equal(await workStatus.evaluate(node => node.classList.contains('is-running')), false);
-  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '等待主 Bot 汇报结果');
+  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '等待主机器人汇报结果');
   report.verificationPresentation.awaitingBotReport = true;
   change([{ ...initial.sessions[0], status: 'accepted' }]);
   await until(() => work.getAttribute('data-status'), value => value === 'accepted');
@@ -273,10 +273,10 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   checks.push('a reply detail closes to the conversation without scrolling after its opener is virtualized away');
   await scrollToBotMessage(page, reply);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '概况', exact: true }).click();
-  await page.locator('.bot-overview-identity').waitFor();
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
+  await page.locator('.bot-settings-hero').waitFor();
   assert.equal(await page.locator('.bot-process').count(), 0);
-  assert.match(await page.locator('.bot-overview-identity').innerText(), /负责这个项目的工作协调/);
+  assert.match(await page.locator('.bot-settings-hero-actions > span').getAttribute('title'), /负责这个项目的工作协调/);
   await page.locator('.bot-drawer-body').screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'bot-overview.png') });
   checks.push('evidence has its own detail view; returning shows bot identity and responsibility, with no execution log');
 
@@ -324,12 +324,12 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
 
   await openReplyDetails(page, reply);
   await context.waitFor();
-  assert.equal(await page.locator('.bot-memory-tab, .bot-overview-tab').count(), 0);
+  assert.equal(await page.locator('.bot-memory-tab, .bot-settings-tab').count(), 0);
   await closeReplyDetails(page);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '概况', exact: true }).click();
-  await page.locator('.bot-overview-identity').waitFor();
-  assert.equal(await page.getByRole('tab', { name: '概况', exact: true }).getAttribute('aria-selected'), 'true');
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
+  await page.locator('.bot-settings-hero').waitFor();
+  assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator('.bot-turn-process').count(), 0);
   await until(() => page.locator(BOT_DETAIL_SURFACE).evaluate(node =>
     node.getBoundingClientRect().width > 0 && !node.getAnimations({ subtree: true }).some(animation =>

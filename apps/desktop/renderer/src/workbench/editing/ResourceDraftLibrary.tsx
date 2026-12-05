@@ -32,7 +32,7 @@ export function ResourceDraftLibrary({ scope, active, isZh, onOpen }: { readonly
     if (pending) return; setPending(true); setError(null);
     try {
       if (!await confirm({ title: isZh ? '整理本机草稿历史？' : 'Manage local draft history?', message: type === 'archive'
-        ? (isZh ? '归档已结算操作，保留稳定请求身份和执行回执，不重复执行。' : 'Archive the settled operation while retaining its request identity and receipt. Nothing is replayed.')
+        ? (isZh ? '归档已处理的操作。请求编号和处理记录会保留，操作不会重复执行。' : 'Archive the settled operation while retaining its request identity and receipt. Nothing is replayed.')
         : (isZh ? '清理所选历史的留存正文。原文件、当前草稿和执行依据保留；已清理的正文不能再次预览。' : 'Clear retained historical text. Original files, current drafts and evidence remain. Cleared text cannot be previewed.'),
         confirmText: isZh ? '确认整理' : 'Confirm', cancelText: isZh ? '保留' : 'Keep', tone: 'danger' })) return;
       const result = type === 'cleanup' ? await registry.api.cleanup({ ...scope, requestIds: [id] }) : type === 'archive' ? await registry.api.archive({ ...scope, requestId: id }) : await registry.api.clearDelivery({ ...scope, id });

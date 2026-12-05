@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Transfer fixture</title>
+<label>Fixture upload <input id="upload" type="file" aria-label="Fixture upload"></label>
+<output id="receipt" aria-live="polite"></output>
+<script>
+document.getElementById('upload').addEventListener('change', async event => {
+  const file = event.target.files[0]
+  const bytes = await file.text()
+  document.getElementById('receipt').textContent =
+    bytes === 'Isolated upload fixture.' ? 'Upload verified' : 'Unexpected file'
+})
+</script>

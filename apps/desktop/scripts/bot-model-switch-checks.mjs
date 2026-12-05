@@ -74,7 +74,7 @@ export async function checkModelSwitch({ page, picker, first, second, getBot, fa
   assert.equal(await label(), second.label); assert.equal(await picker.isEnabled(), true);
   assert.deepEqual(await getBot(), committed, 'failed switch must retain the committed model and effort');
   // New recovery UI retains the failed draft; explicitly discard it in this disposable fixture.
-  const discard = page.locator('.bot-settings-tab .bot-model-feedback').getByRole('button', { name: '舍弃修改', exact: true });
+  const discard = page.locator('.bot-brain-tab .bot-model-feedback').getByRole('button', { name: '舍弃修改', exact: true });
   if (await discard.count()) await discard.click();
   report.modelSwitch = { ...switched, repeatedMs: repeated.committedMs, rollbackVerified: true,
     scope: 'Unified model/effort panel and durable profile through actual IPC; 650ms controlled save, no model network' };
@@ -84,7 +84,7 @@ export async function checkModelSwitchOnly({ page, fixture, until, report, failN
   const workspaceId = fixture.bots[0].workspaceId;
   await page.locator(`#bot-row-${workspaceId}`).click();
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '设置', exact: true }).click();
+  await page.getByRole('tab', { name: '大脑与能力', exact: true }).click();
   const models = await page.evaluate(async workspaceId => (await window.peerAgent.projectAgentGet({ workspaceId })).modelOptions, workspaceId);
   const picker = page.locator('.bot-model-settings-row').first().locator('.pa-cascading-trigger');
   await checkModelSwitch({ page, picker, first: models.find(model => model.label === 'RC Bot model A'),

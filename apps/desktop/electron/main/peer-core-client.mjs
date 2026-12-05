@@ -172,6 +172,7 @@ export function createPeerCoreClient(options = {}) {
     externalCapabilities = [],
     onNotification = null,
     hostHandlers = {},
+    embeddedBrowserHost = null,
     onUnexpectedExit = null,
     logger = console,
     spawnImpl = spawn,
@@ -207,6 +208,7 @@ export function createPeerCoreClient(options = {}) {
     return {
       'host.ping': () => ({ ok: true, surface: 'desktop' }),
       ...hostHandlers,
+      ...embeddedBrowserHost?.handlers,
     };
   }
 
@@ -394,9 +396,12 @@ export function createPeerCoreClient(options = {}) {
       return;
     }
 
+    if (targetChannel.reverseRequests.has(id)) return;
+    const controller = new AbortController();
+    targetChannel.reverseRequests.set(id, controller);
     try {
-      const result = await handler(params ?? {});
-      if (generation === childGeneration && state !== 'disposed') {
+      const result = await handler(params ?? {}, { signal: controller.signal, connection: targetChannel.browserConnection });
+      if (!controller.signal.aborted && channel === targetChannel && generation === childGeneration && state !== 'disposed') {
         await writeFrame(targetChannel, {
           jsonrpc: '2.0',
           id,
@@ -406,13 +411,15 @@ export function createPeerCoreClient(options = {}) {
     } catch (error) {
       const code = Number.isInteger(error?.rpcCode) ? error.rpcCode : -32004;
       const message = error instanceof Error ? error.message : String(error);
-      if (generation === childGeneration && state !== 'disposed') {
+      if (!controller.signal.aborted && channel === targetChannel && generation === childGeneration && state !== 'disposed') {
         await writeFrame(targetChannel, {
           jsonrpc: '2.0',
           id,
           error: { code, message },
         }).catch(() => {});
       }
+    } finally {
+      targetChannel.reverseRequests.delete(id);
     }
   }
 
@@ -469,6 +476,10 @@ export function createPeerCoreClient(options = {}) {
       }
       return;
     }
+    if (msg.method === '$/cancelRequest' && !Object.hasOwn(msg, 'id')) {
+      targetChannel.reverseRequests.get(msg.params?.id)?.abort();
+      return;
+    }
     if (Object.hasOwn(msg, 'id')) {
       void dispatchHostRequest(targetChannel, generation, msg);
       return;
@@ -480,7 +491,19 @@ export function createPeerCoreClient(options = {}) {
     }
   }
 
+  async function registerBrowserHost(targetChannel) {
+    if (!embeddedBrowserHost) return;
+    const { connection } = await sendRequestOnChannel(targetChannel, 'browser.host.register');
+    if (typeof connection !== 'string' || !connection || channel !== targetChannel) {
+      throw new Error('peer_core_browser_registration_failed');
+    }
+    targetChannel.browserConnection = connection;
+  }
+
   function finalizeChannel(targetChannel, generation, { code = null, signal = null, error = null } = {}) {
+    if (targetChannel.browserConnection) embeddedBrowserHost?.disconnect(targetChannel.browserConnection);
+    for (const controller of targetChannel.reverseRequests.values()) controller.abort();
+    targetChannel.reverseRequests.clear();
     if (generation !== childGeneration) return;
     resolveExitWaiters();
 
@@ -607,6 +630,7 @@ export function createPeerCoreClient(options = {}) {
     const stdioChannel = {
       kind: 'stdio',
       generation,
+      reverseRequests: new Map(),
       writeStream: spawned.stdin,
       child: spawned,
     };
@@ -628,6 +652,7 @@ export function createPeerCoreClient(options = {}) {
       }
       checkInitializedWriter(initResult);
       checkServerVersion(initResult?.server?.version);
+      await registerBrowserHost(stdioChannel);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? spawned.pid ?? null;
       projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;
@@ -743,6 +768,7 @@ export function createPeerCoreClient(options = {}) {
     const daemonChannel = {
       kind: 'daemon',
       generation,
+      reverseRequests: new Map(),
       writeStream: socket,
       socket,
       endpoint: descriptor.endpoint,
@@ -784,6 +810,7 @@ export function createPeerCoreClient(options = {}) {
       }
       checkServerVersion(actualVersion, descriptor.serverVersion ?? null);
       checkInitializedWriter(initResult);
+      await registerBrowserHost(daemonChannel);
       serverVersion = actualVersion ?? null;
       activePid = initResult?.pid ?? descriptor.pid ?? null;
       projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;

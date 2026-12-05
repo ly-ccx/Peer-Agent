@@ -8,9 +8,9 @@ use peer_project_agent::{
 use peer_tui::{
     Action, BotCardRow, BotRowView, Composer, action_for_event,
     frost::{
-        DetailTarget, FROST_COMMANDS, FrostOverlay, FrostPage, FrostView, MatterActivity,
-        MatterDecision, MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow,
-        WorkTarget, WorkView, human_output,
+        DetailTarget, FrostOverlay, FrostPage, FrostView, MatterActivity, MatterDecision,
+        MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow, WorkTarget,
+        WorkView, frost_commands, human_output,
     },
 };
 use serde_json::{Value, json};
@@ -21,16 +21,27 @@ enum Page {
     #[default]
     Chat,
     Detail,
-    Run(String),
+    Run(String, u64),
+}
+
+#[derive(Default, Clone, Hash, PartialEq, Eq)]
+enum InputMode {
+    #[default]
+    Thread,
+    Comment,
+    Answer {
+        request: String,
+        revision: u64,
+    },
 }
 
 enum Picker {
-    Bots {
-        query: String,
-        indices: Vec<usize>,
+    Commands {
         selected: usize,
+        actions: Vec<(String, String)>,
+        global_chat: bool,
     },
-    Commands(usize),
+    GlobalSettings(usize),
 }
 
 #[derive(Default)]
@@ -41,13 +52,16 @@ pub(super) struct MatterPanel {
     page: Page,
     matter_id: String,
     doc: Value,
+    history_depth: usize,
+    activity_anchor: Option<String>,
     detail: MatterDetail,
     target: DetailTarget,
     input: bool,
     scroll: u16,
     detail_scroll: u16,
-    drafts: HashMap<String, Composer>,
-    comment_retry: Option<(String, String, String)>,
+    mode: InputMode,
+    drafts: HashMap<(String, InputMode), Composer>,
+    draft_retry: Option<(String, String)>,
     decision_retry: Option<(String, String)>,
     pub(super) deliveries: Vec<(String, MatterDelivery)>,
     branch: String,
@@ -59,12 +73,17 @@ pub(super) struct MatterPanel {
 
 pub(super) enum Event {
     Open(WorkTarget),
-    Run(String),
+    Run(String, u64),
     LeaveRun,
+    OlderActivity,
+    Origin(String),
+    LeaveDetail,
     Answer(usize),
-    Comment,
+    SubmitDraft,
     StopRun(String),
     SwitchBot(usize),
+    ToggleGlobalPreference(usize),
+    OpenProjectBot(String),
     Command(&'static str),
     Handled,
     Ignored,
@@ -91,6 +110,43 @@ fn detail(host: &NativeProjectHost, workspace: &str, id: &str, after: u64, limit
         "project.matter.get",
         json!({
             "matterId": id, "page": { "afterSeq": after, "activityLimit": limit }
+        }),
+    )
+}
+
+async fn write_matter(
+    host: &NativeProjectHost,
+    workspace: &str,
+    method: &str,
+    mut params: Value,
+) -> Value {
+    if matches!(
+        host.ensure_lease(workspace),
+        Ok(peer_project_agent::LeaseStatus::Acquired { .. })
+    ) {
+        return request(host, workspace, method, params);
+    }
+    params["workspaceId"] = workspace.into();
+    match crate::workspace_rpc::connect(host.data_home()).await {
+        Ok(mut client) => crate::workspace_rpc::request(&mut client, method, params)
+            .await
+            .unwrap_or_else(|e| e),
+        Err(e) => e,
+    }
+}
+
+fn activity_detail(
+    host: &NativeProjectHost,
+    workspace: &str,
+    id: &str,
+    cursor: Option<&str>,
+) -> Value {
+    request(
+        host,
+        workspace,
+        "project.matter.get",
+        json!({
+            "matterId": id, "page": {"activityCursor": cursor, "activityLimit":40}
         }),
     )
 }
@@ -288,11 +344,12 @@ fn run_projection(
     host: &NativeProjectHost,
     workspace: &str,
     raw: &Value,
-    open_run: Option<&str>,
+    open_run: Option<(&str, u64)>,
 ) -> Option<MatterRun> {
     let sid = raw["sessionId"].as_str()?;
     let mut result = MatterRun {
         session_id: sid.to_owned(),
+        epoch: raw["followUpEpoch"].as_u64()?,
         role: raw["role"]
             .as_str()
             .or(raw["title"].as_str())
@@ -313,9 +370,17 @@ fn run_projection(
     if result.model.is_empty() {
         result.model = "—".to_owned();
     }
-    if let Ok(report) = host.supervisor().read_report(workspace, sid)
-        && raw["followUpEpoch"].as_u64() == Some(report.summary.follow_up_epoch.unwrap_or_default())
-    {
+    if let Ok(report) = host.supervisor().read_report(workspace, sid) {
+        if result.epoch != report.summary.follow_up_epoch.unwrap_or_default() {
+            if open_run == Some((sid, result.epoch))
+                && let Ok(plan) = host.supervisor().read_plan(&report.summary.plan_id)
+                && let Some(archived) = entries(&plan["delegationOrigin"]["followUpHistory"])
+                    .find(|entry| entry["epoch"].as_u64() == Some(result.epoch))
+            {
+                result.output = text(&archived["workerOutputPreview"]).to_owned();
+            }
+            return Some(result);
+        }
         result.status = report.summary.status;
         if let Ok(plan) = host.supervisor().read_plan(&report.summary.plan_id) {
             let worker = &plan["delegationOrigin"]["modelSelection"]["worker"];
@@ -332,7 +397,7 @@ fn run_projection(
         if result.role.eq_ignore_ascii_case("worker") && !report.summary.title.is_empty() {
             result.role = report.summary.title;
         }
-        if open_run == Some(sid) {
+        if open_run == Some((sid, result.epoch)) {
             let outputs = report
                 .changed_files
                 .iter()
@@ -352,13 +417,19 @@ fn run_projection(
 
 impl MatterPanel {
     pub(super) fn resize(&mut self, cols: u16) {
-        self.work.visible = self.visibility.unwrap_or(cols >= 104);
+        self.work.visible = self.visibility.unwrap_or(false);
         if cols < 144 {
             self.sidebar_selected = None;
         }
     }
 
+    pub(super) fn expand_work(&mut self, cols: u16) {
+        self.focus_work(cols);
+        self.work.full_width = !self.work.full_width;
+    }
+
     pub(super) fn toggle_work(&mut self, cols: u16) {
+        self.work.full_width = false;
         self.visibility = Some(!self.work.visible);
         self.resize(cols);
         self.work.focused = self.work.visible && matches!(self.page, Page::Chat);
@@ -384,29 +455,30 @@ impl MatterPanel {
     }
 
     pub(super) fn is_run(&self) -> bool {
-        matches!(self.page, Page::Run(_))
+        matches!(self.page, Page::Run(..))
     }
 
-    pub(super) fn run_id(&self) -> Option<&str> {
+    pub(super) fn run_id(&self) -> Option<(&str, u64)> {
         match &self.page {
-            Page::Run(id) => Some(id),
+            Page::Run(id, epoch) => Some((id, *epoch)),
             _ => None,
         }
     }
 
     pub(super) fn uses_composer(&self) -> bool {
-        matches!(self.page, Page::Detail)
-            && self.input
-            && self.picker.is_none()
-            && !self.work.focused
+        !self.is_chat() && self.input && self.picker.is_none() && !self.work.focused
     }
 
     pub(super) fn composer(&self) -> Option<&Composer> {
-        (!self.is_chat()).then(|| &self.drafts[&self.matter_id])
+        self.drafts
+            .get(&(self.matter_id.clone(), self.mode.clone()))
+            .filter(|_| !self.is_chat())
     }
 
     pub(super) fn composer_mut(&mut self) -> &mut Composer {
-        self.drafts.entry(self.matter_id.clone()).or_default()
+        self.drafts
+            .entry((self.matter_id.clone(), self.mode.clone()))
+            .or_default()
     }
 
     pub(super) fn set_branch(&mut self, path: &std::path::Path) {
@@ -423,6 +495,7 @@ impl MatterPanel {
 
     pub(super) fn reset_scope(&mut self) {
         self.page = Page::Chat;
+        self.branch.clear();
         self.work.focused = false;
         self.work.groups.clear();
         self.work.selected = None;
@@ -437,31 +510,35 @@ impl MatterPanel {
         &'a self,
         live_run: Option<&'a str>,
         can_stop_run: bool,
+        preferences: Option<&'a peer_project_agent::GlobalBotPreferences>,
+        notice: Option<&'a str>,
     ) -> FrostView<'a> {
         let page = match &self.page {
             Page::Chat => FrostPage::Chat,
             Page::Detail => FrostPage::Matter(&self.detail),
-            Page::Run(id) => self
+            Page::Run(id, epoch) => self
                 .detail
                 .runs
                 .iter()
-                .find(|run| &run.session_id == id)
+                .find(|run| &run.session_id == id && run.epoch == *epoch)
                 .map_or(FrostPage::Matter(&self.detail), |run| {
                     FrostPage::Run(&self.detail, run)
                 }),
         };
         let overlay = self.picker.as_ref().map(|picker| match picker {
-            Picker::Bots {
-                query,
-                indices,
+            Picker::Commands {
                 selected,
-            } => FrostOverlay::Bots {
-                query,
-                indices,
+                actions,
+                global_chat,
+            } => FrostOverlay::Commands {
                 selected: *selected,
+                project_open_actions: actions,
+                commands: frost_commands(*global_chat),
             },
-            Picker::Commands(selected) => FrostOverlay::Commands {
+            Picker::GlobalSettings(selected) => FrostOverlay::GlobalSettings {
                 selected: *selected,
+                preferences: preferences.map(|pref| (pref.visible, pref.pinned)),
+                notice,
             },
         });
         FrostView {
@@ -477,10 +554,15 @@ impl MatterPanel {
             overlay,
             detail_target: self.target,
             scroll: self.scroll,
+            compose_label: match self.mode {
+                InputMode::Thread => None,
+                InputMode::Answer { .. } => Some(("自由回答", "Free answer")),
+                InputMode::Comment => Some(("静默备注", "Silent note")),
+            },
             input_focused: match self.page {
                 Page::Chat => !self.work.focused && self.sidebar_selected.is_none(),
                 Page::Detail => self.input && !self.work.focused,
-                Page::Run(_) => false,
+                Page::Run(..) => self.input && !self.work.focused,
             },
         }
     }
@@ -606,12 +688,15 @@ impl MatterPanel {
         workspace: &str,
         id: &str,
     ) -> Result<(), String> {
-        let doc = detail(host, workspace, id, 0, 40);
+        let doc = activity_detail(host, workspace, id, None);
+        self.history_depth = 1;
+        self.activity_anchor = None;
         if doc["ok"] != true {
             return Err(text(&doc["code"]).to_owned());
         }
         self.matter_id = id.to_owned();
-        self.drafts.entry(id.to_owned()).or_default();
+        self.mode = InputMode::Thread;
+        self.composer_mut();
         self.page = Page::Detail;
         self.work.focused = false;
         self.input = false;
@@ -628,41 +713,60 @@ impl MatterPanel {
 
     pub(super) fn refresh_detail(&mut self, host: &NativeProjectHost, workspace: &str) {
         if !self.is_chat() {
-            let mut doc = detail(host, workspace, &self.matter_id, 0, 40);
-            if let Some(after) = doc["lastActivitySeq"]
-                .as_u64()
-                .filter(|n| *n > 40)
-                .map(|n| n - 40)
-            {
-                doc = detail(host, workspace, &self.matter_id, after, 40);
-            }
+            let mut doc = activity_detail(host, workspace, &self.matter_id, None);
             if doc["ok"] == true {
+                let mut page = doc["activityPage"].clone();
+                let mut rows = page["items"].as_array().cloned().unwrap_or_default();
+                for _ in 1..self.history_depth {
+                    let Some(cursor) = page["nextCursor"].as_str() else {
+                        break;
+                    };
+                    let previous = activity_detail(host, workspace, &self.matter_id, Some(cursor));
+                    if previous["ok"] != true {
+                        break;
+                    }
+                    page = previous["activityPage"].clone();
+                    let mut older = page["items"].as_array().cloned().unwrap_or_default();
+                    older.append(&mut rows);
+                    rows = older;
+                }
+                doc["activityPage"]["items"] = rows.into();
+                doc["activityPage"]["nextCursor"] = page["nextCursor"].clone();
                 self.apply_detail(host, workspace, doc);
             } else {
                 self.work.error = Some(format!("Matter · {}", text(&doc["code"])));
-                self.page = Page::Chat;
+                self.detail = MatterDetail::default();
+                self.doc = Value::Null;
             }
         }
+    }
+
+    pub(super) fn older_activity(&mut self, host: &NativeProjectHost, workspace: &str) {
+        self.activity_anchor = self.detail.activities.first().map(|a| a.id.clone());
+        self.history_depth += 1;
+        self.refresh_detail(host, workspace);
+        self.target = DetailTarget::None;
+        self.scroll = 0;
     }
 
     fn apply_detail(&mut self, host: &NativeProjectHost, workspace: &str, doc: Value) {
         let matter = &doc["matter"];
         let unresolved = &matter["needsYouDecision"];
-        let decision = unresolved.is_object().then(|| MatterDecision {
-            context: text(&unresolved["context"]).to_owned(),
-            question: text(&unresolved["question"]).to_owned(),
-            options: entries(&unresolved["options"])
-                .take(3)
-                .map(|option| {
-                    (
-                        text(&option["label"]).to_owned(),
-                        option["recommended"] == true,
-                    )
-                })
-                .collect(),
-        });
-        let run_id = if let Page::Run(id) = &self.page {
-            Some(id.as_str())
+        let decision =
+            (unresolved.is_object() && unresolved["settledAt"].is_null()).then(|| MatterDecision {
+                context: text(&unresolved["context"]).to_owned(),
+                question: text(&unresolved["question"]).to_owned(),
+                options: entries(&unresolved["options"])
+                    .map(|option| {
+                        (
+                            text(&option["label"]).to_owned(),
+                            option["recommended"] == true,
+                        )
+                    })
+                    .collect(),
+            });
+        let run_id = if let Page::Run(id, epoch) = &self.page {
+            Some((id.as_str(), *epoch))
         } else {
             None
         };
@@ -680,9 +784,12 @@ impl MatterPanel {
         if let Some(criterion) = matter["doneMeans"].as_str() {
             done_means.push(("open".to_owned(), criterion.to_owned()));
         }
-        let mut activities: Vec<_> = entries(&doc["activities"])
+        let mut activities: Vec<_> = entries(&doc["activityPage"]["items"])
             .filter_map(|activity| {
                 Some(MatterActivity {
+                    id: text(&activity["activityId"]).to_owned(),
+                    message_id: activity["payload"]["messageId"].as_str().map(str::to_owned),
+                    decision_record: decision_record(activity),
                     seq: activity["seq"].as_u64()?,
                     actor: text(&activity["actorKind"]).to_owned(),
                     kind: text(&activity["kind"]).to_owned(),
@@ -704,6 +811,22 @@ impl MatterPanel {
             .map(super::bot_message)
             .collect();
         self.detail = MatterDetail {
+            history_anchor: self.activity_anchor.clone(),
+            source: doc["matter"]["source"]["chatId"]
+                .as_str()
+                .or(doc["matter"]["source"]["originGroupChatId"].as_str())
+                .map(str::to_owned),
+            deliverables: entries(&matter["deliverables"])
+                .map(|d| {
+                    format!(
+                        "[{}] {} · {} {}",
+                        text(&d["kind"]),
+                        text(&d["label"]),
+                        text(&d["validity"]),
+                        text(&d["reasonCode"])
+                    )
+                })
+                .collect(),
             thread,
             number: matter["number"].as_u64().unwrap_or_default(),
             title: text(&matter["title"]).to_owned(),
@@ -736,68 +859,106 @@ impl MatterPanel {
             .collect()
     }
 
-    pub(super) fn write(
+    pub(super) async fn write(
         &mut self,
         host: &NativeProjectHost,
         workspace: &str,
         option: Option<usize>,
     ) -> Result<(), String> {
-        let (method, payload) = if let Some(index) = option {
-            let matter = &self.doc["matter"];
-            let card = &matter["needsYouDecision"];
-            let option = card["options"]
-                .get(index)
-                .and_then(|row| row["id"].as_str())
-                .ok_or("DECISION_CLOSED")?;
-            let request_id = card["requestId"].as_str().ok_or("DECISION_CLOSED")?;
-            let revision = matter["revision"].as_u64().ok_or("REVISION_CONFLICT")?;
-            let seed = format!(
-                "tui-answer:{}:{request_id}:{revision}:{option}",
-                self.matter_id
-            );
+        let mode = self.mode.clone();
+        let body = self.composer_mut().draft().trim().to_owned();
+        if option.is_none() && body.is_empty() {
+            return Ok(());
+        }
+        if option.is_some() || matches!(mode, InputMode::Answer { .. }) {
+            let card = &self.doc["matter"]["needsYouDecision"];
+            let (request_id, revision) = match &mode {
+                InputMode::Answer { request, revision } if option.is_none() => {
+                    (request.as_str(), *revision)
+                }
+                _ => (
+                    card["requestId"].as_str().ok_or("DECISION_CLOSED")?,
+                    card["coordinationRevision"]
+                        .as_u64()
+                        .or(card["revision"].as_u64())
+                        .ok_or("DECISION_CLOSED")?,
+                ),
+            };
+            let mut answer = json!({"requestId":request_id,"decisionRevision":revision});
+            if let Some(index) = option {
+                answer["optionId"] = card["options"]
+                    .get(index)
+                    .and_then(|o| o["id"].as_str())
+                    .ok_or("DECISION_CLOSED")?
+                    .into();
+            } else {
+                answer["text"] = body.into();
+            }
+            let seed = json!([self.matter_id, answer]).to_string();
             let operation = retry_operation(&mut self.decision_retry, seed);
-            (
+            let result = write_matter(
+                host,
+                workspace,
                 "project.matter.answer_decision",
-                json!({
-                    "matterId":self.matter_id, "operationId":operation,
-                    "revision":revision,"briefRevision":matter["briefRevision"],
-                    "answer":{"requestId":request_id,"optionId":option},
-                }),
+                json!({"matterId":self.matter_id,"inputId":operation,"answer":answer}),
             )
+            .await;
+            if result["ok"] != true {
+                self.refresh_detail(host, workspace);
+                return Err(text(&result["code"]).into());
+            }
+            self.decision_retry = None;
         } else {
-            let body = self.composer_mut().draft().trim().to_owned();
-            if body.is_empty() {
-                return Ok(());
+            let note = mode == InputMode::Comment;
+            let seed = json!([self.matter_id, note, body]).to_string();
+            let operation = retry_operation(&mut self.draft_retry, seed);
+            if note {
+                let result = write_matter(
+                    host,
+                    workspace,
+                    "project.matter.comment",
+                    json!({"matterId":self.matter_id,"operationId":operation,"body":body}),
+                )
+                .await;
+                if result["ok"] != true {
+                    return Err(text(&result["code"]).into());
+                }
+            } else if !matches!(
+                host.ensure_lease(workspace),
+                Ok(peer_project_agent::LeaseStatus::Acquired { .. })
+            ) {
+                let result=write_matter(host,workspace,"project.bot.submitInput",json!({"matterId":self.matter_id,"surface":"tui","inputId":operation,"text":body})).await;
+                if result["ok"] != true {
+                    return Err(text(&result["code"]).into());
+                }
+            } else {
+                host.submit_matter_input(
+                    &peer_project_agent::SubmitInputRequest {
+                        workspace_id: workspace,
+                        input_id: operation,
+                        surface: "tui",
+                        text: &body,
+                        anchor_refs: vec![],
+                        quote_refs: vec![],
+                        task_refs: vec![],
+                        attachment_refs: vec![],
+                        attachments: vec![],
+                        answer_to: None,
+                        history_ref: None,
+                        history_snapshot_id: None,
+                        history_confirmed: None,
+                    },
+                    &self.matter_id,
+                )
+                .map_err(|err| err.code.to_owned())?;
             }
-            let id = self.matter_id.clone();
-            if self
-                .comment_retry
-                .as_ref()
-                .is_none_or(|(old_id, old_body, _)| old_id != &id || old_body != &body)
-            {
-                self.comment_retry =
-                    Some((id.clone(), body.clone(), uuid::Uuid::new_v4().to_string()));
-            }
-            let operation = self
-                .comment_retry
-                .as_ref()
-                .map(|(_, _, operation)| operation.as_str());
-            (
-                "project.matter.comment",
-                json!({"matterId": id, "operationId":operation, "body":body}),
-            )
-        };
-        let result = request(host, workspace, method, payload);
-        self.refresh_detail(host, workspace);
-        if result["ok"] != true {
-            return Err(text(&result["code"]).to_owned());
+            self.draft_retry = None;
         }
         if option.is_none() {
             self.composer_mut().accepted();
-            self.comment_retry = None;
-        } else {
-            self.decision_retry = None;
+            self.mode = InputMode::Thread;
         }
+        self.refresh_detail(host, workspace);
         Ok(())
     }
 
@@ -825,30 +986,39 @@ impl MatterPanel {
         Ok(destination)
     }
 
-    pub(super) fn toggle_bots(&mut self, cols: u16, bots: &[BotRowView], current: Option<&str>) {
-        let index = current
-            .and_then(|id| bots.iter().position(|bot| bot.workspace_id == id))
-            .unwrap_or(0);
-        if cols >= 144 {
-            self.sidebar = !self.sidebar;
-            self.sidebar_selected = self.sidebar.then_some(index);
-            self.work.focused = false;
-        } else if matches!(self.picker, Some(Picker::Bots { .. })) {
-            self.picker = None;
-        } else {
-            self.picker = Some(Picker::Bots {
-                query: String::new(),
-                indices: (0..bots.len()).collect(),
-                selected: index,
-            });
+    pub(super) fn focus_composer(&mut self) {
+        self.work.focused = false;
+        self.sidebar_selected = None;
+        self.picker = None;
+        self.input = true;
+    }
+
+    pub(super) fn refresh_bot_selection(&mut self, old: &[BotRowView], new: &[BotRowView]) {
+        let keep = |old_index: usize| {
+            old.get(old_index).and_then(|row| {
+                new.iter()
+                    .position(|bot| bot.workspace_id == row.workspace_id)
+            })
+        };
+        if let Some(index) = self.sidebar_selected {
+            self.sidebar_selected =
+                Some(keep(index).unwrap_or(index.min(new.len().saturating_sub(1))));
         }
     }
 
-    pub(super) fn command_picker(&mut self) {
-        self.picker = if matches!(self.picker, Some(Picker::Commands(_))) {
+    pub(super) fn global_settings(&mut self) {
+        self.picker = Some(Picker::GlobalSettings(0));
+    }
+
+    pub(super) fn command_picker(&mut self, actions: &[(String, String)], global_chat: bool) {
+        self.picker = if matches!(self.picker, Some(Picker::Commands { .. })) {
             None
         } else {
-            Some(Picker::Commands(0))
+            Some(Picker::Commands {
+                selected: 0,
+                actions: actions.to_vec(),
+                global_chat,
+            })
         };
     }
 
@@ -870,66 +1040,58 @@ impl MatterPanel {
                 return Event::Handled;
             }
             return match picker {
-                Picker::Commands(selected) => match key.code {
+                Picker::Commands {
+                    selected,
+                    actions,
+                    global_chat,
+                } => match key.code {
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                         Event::Handled
                     }
                     KeyCode::Down => {
-                        *selected = (*selected + 1).min(FROST_COMMANDS.len() - 1);
+                        *selected = (*selected + 1)
+                            .min(frost_commands(*global_chat).len() + actions.len() - 1);
+                        Event::Handled
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                        Event::Handled
+                    }
+                    KeyCode::End => {
+                        *selected = frost_commands(*global_chat).len() + actions.len() - 1;
                         Event::Handled
                     }
                     KeyCode::Enter => {
-                        let command = FROST_COMMANDS[*selected].0;
+                        let event = if let Some((id, _)) = actions.get(*selected) {
+                            Event::OpenProjectBot(id.clone())
+                        } else {
+                            frost_commands(*global_chat)
+                                .get(*selected - actions.len())
+                                .map_or(Event::Handled, |entry| Event::Command(entry.0))
+                        };
                         self.picker = None;
-                        Event::Command(command)
+                        event
                     }
                     _ => Event::Handled,
                 },
-                Picker::Bots {
-                    query,
-                    indices,
-                    selected,
-                } => {
-                    match key.code {
-                        KeyCode::Up => *selected = selected.saturating_sub(1),
-                        KeyCode::Down => {
-                            *selected = (*selected + 1).min(indices.len().saturating_sub(1))
-                        }
-                        KeyCode::Enter => {
-                            if let Some(index) = indices.get(*selected).copied() {
-                                self.picker = None;
-                                return Event::SwitchBot(index);
-                            }
-                        }
-                        KeyCode::Backspace | KeyCode::Char(_) => {
-                            match key.code {
-                                KeyCode::Backspace => {
-                                    query.pop();
-                                }
-                                KeyCode::Char(c)
-                                    if !key
-                                        .modifiers
-                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                                        && query.len() < 128 =>
-                                {
-                                    query.push(c)
-                                }
-                                _ => return Event::Handled,
-                            }
-                            let needle = query.to_lowercase();
-                            *indices = bots
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, bot)| fuzzy(&bot.display_name.to_lowercase(), &needle))
-                                .map(|(i, _)| i)
-                                .collect();
-                            *selected = 0;
-                        }
-                        _ => {}
+                Picker::GlobalSettings(selected) => match key.code {
+                    KeyCode::Up | KeyCode::Home => {
+                        *selected = 0;
+                        Event::Handled
                     }
-                    Event::Handled
-                }
+                    KeyCode::Down | KeyCode::End => {
+                        *selected = 1;
+                        Event::Handled
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ')
+                        if key.kind == crossterm::event::KeyEventKind::Press
+                            && key.modifiers.is_empty() =>
+                    {
+                        Event::ToggleGlobalPreference(*selected)
+                    }
+                    _ => Event::Handled,
+                },
             };
         }
         if key.code == KeyCode::F(6) {
@@ -944,6 +1106,8 @@ impl MatterPanel {
             match key.code {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(bots.len().saturating_sub(1)),
+                KeyCode::Home => *selected = 0,
+                KeyCode::End => *selected = bots.len().saturating_sub(1),
                 KeyCode::Enter if !bots.is_empty() => {
                     let index = *selected;
                     self.sidebar_selected = None;
@@ -956,9 +1120,13 @@ impl MatterPanel {
         }
         if self.work.focused {
             return match key.code {
+                KeyCode::Esc if self.work.full_width => {
+                    self.work.full_width = false;
+                    Event::Handled
+                }
                 KeyCode::Esc | KeyCode::BackTab => {
                     self.work.focused = false;
-                    if cols < 104 {
+                    if cols < 80 {
                         self.visibility = Some(false);
                         self.resize(cols);
                     }
@@ -1010,12 +1178,51 @@ impl MatterPanel {
         if !root {
             return Event::Ignored;
         }
-        if let Page::Run(id) = &self.page {
+        if !self.is_chat()
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('n' | 'r'))
+        {
+            match key.code {
+                KeyCode::Char('n') => self.mode = InputMode::Comment,
+                KeyCode::Char('r') if self.detail.decision.is_some() => {
+                    let card = &self.doc["matter"]["needsYouDecision"];
+                    let Some(request) = card["requestId"].as_str() else {
+                        return Event::Handled;
+                    };
+                    let Some(revision) = card["coordinationRevision"]
+                        .as_u64()
+                        .or(card["revision"].as_u64())
+                    else {
+                        return Event::Handled;
+                    };
+                    self.mode = InputMode::Answer {
+                        request: request.to_owned(),
+                        revision,
+                    };
+                }
+                _ => return Event::Ignored,
+            }
+            self.input = true;
+            self.composer_mut();
+            return Event::Handled;
+        }
+        if let Page::Run(id, _) = &self.page
+            && !self.input
+        {
             return match key.code {
                 KeyCode::Esc => {
                     self.page = Page::Detail;
                     self.scroll = self.detail_scroll;
                     Event::LeaveRun
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    self.input = true;
+                    Event::Handled
+                }
+                KeyCode::Char(c) if key.modifiers.is_empty() && c != 'c' => {
+                    self.input = true;
+                    self.composer_mut().apply(Action::Insert(c.to_string()));
+                    Event::Handled
                 }
                 KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                     self.scroll = if matches!(key.code, KeyCode::Up | KeyCode::PageUp) {
@@ -1031,22 +1238,49 @@ impl MatterPanel {
                 _ => Event::Ignored,
             };
         }
-        if matches!(self.page, Page::Detail) {
+        if !self.is_chat() {
             return match key.code {
+                KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
+                    Event::Origin(self.matter_id.clone())
+                }
+                KeyCode::Esc if self.input => {
+                    self.input = false;
+                    self.mode = InputMode::Thread;
+                    Event::Handled
+                }
                 KeyCode::Esc => {
                     self.page = Page::Chat;
                     self.input = false;
-                    Event::Handled
+                    Event::LeaveDetail
                 }
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.input = !self.input;
                     Event::Handled
                 }
                 KeyCode::Enter if self.input && !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    Event::Comment
+                    if key.kind == crossterm::event::KeyEventKind::Press {
+                        Event::SubmitDraft
+                    } else {
+                        Event::Handled
+                    }
                 }
-                KeyCode::Char(c @ '1'..='3') if !self.input && key.modifiers.is_empty() => {
-                    Event::Answer(c as usize - '1' as usize)
+                KeyCode::Char(c @ '1'..='5')
+                    if !self.input
+                        && matches!(self.target, DetailTarget::Option(_))
+                        && key.modifiers.is_empty() =>
+                {
+                    let index = c as usize - '1' as usize;
+                    if key.kind == crossterm::event::KeyEventKind::Press
+                        && self
+                            .detail
+                            .decision
+                            .as_ref()
+                            .is_some_and(|card| index < card.options.len())
+                    {
+                        Event::Answer(index)
+                    } else {
+                        Event::Handled
+                    }
                 }
                 KeyCode::Up | KeyCode::Down if !self.input => {
                     if key.code == KeyCode::Up {
@@ -1065,6 +1299,27 @@ impl MatterPanel {
                     self.target = targets.get(next).copied().unwrap_or_default();
                     Event::Handled
                 }
+                KeyCode::PageUp if !self.input && self.scroll == 0 => {
+                    if let Some(index) =
+                        self.detail.activities.iter().position(|activity| {
+                            Some(&activity.id) == self.activity_anchor.as_ref()
+                        })
+                        && index > 0
+                    {
+                        let previous = &self.detail.activities[index.saturating_sub(3)];
+                        self.activity_anchor = Some(previous.id.clone());
+                        self.detail.history_anchor.clone_from(&self.activity_anchor);
+                        self.target = DetailTarget::None;
+                        return Event::Handled;
+                    }
+                    if self.doc["activityPage"]["nextCursor"].is_string() {
+                        Event::OlderActivity
+                    } else {
+                        self.activity_anchor = None;
+                        self.detail.history_anchor = None;
+                        Event::Handled
+                    }
+                }
                 KeyCode::PageUp | KeyCode::PageDown => {
                     self.scroll = if key.code == KeyCode::PageUp {
                         self.scroll.saturating_sub(6)
@@ -1079,12 +1334,19 @@ impl MatterPanel {
                 KeyCode::Enter if !self.input => match self.target {
                     DetailTarget::Run(index) => {
                         let id = self.detail.runs[index].session_id.clone();
-                        self.page = Page::Run(id.clone());
+                        let epoch = self.detail.runs[index].epoch;
+                        self.page = Page::Run(id.clone(), epoch);
                         self.detail_scroll = self.scroll;
                         self.scroll = 0;
-                        Event::Run(id)
+                        Event::Run(id, epoch)
                     }
-                    DetailTarget::Option(index) => Event::Answer(index),
+                    DetailTarget::Option(index)
+                        if key.kind == crossterm::event::KeyEventKind::Press
+                            && key.modifiers.is_empty() =>
+                    {
+                        Event::Answer(index)
+                    }
+                    DetailTarget::Option(_) => Event::Handled,
                     DetailTarget::None => {
                         self.input = true;
                         Event::Handled
@@ -1114,7 +1376,7 @@ impl MatterPanel {
                 self.focus_work(cols);
                 Event::Handled
             }
-            KeyCode::Esc if cols < 104 && self.work.visible => {
+            KeyCode::Esc if cols < 80 && self.work.visible => {
                 self.toggle_work(cols);
                 Event::Handled
             }
@@ -1128,11 +1390,27 @@ impl MatterPanel {
     }
 }
 
-fn fuzzy(name: &str, query: &str) -> bool {
-    let mut name = name.chars();
-    query
-        .chars()
-        .all(|wanted| name.by_ref().any(|character| character == wanted))
+fn decision_record(activity: &Value) -> Vec<String> {
+    if activity["kind"] != "decision_answered" {
+        return Vec::new();
+    }
+    let p = &activity["payload"];
+    let mut lines = Vec::new();
+    if let Some(q) = p["question"].as_str() {
+        lines.push(q.to_owned());
+    }
+    for (i, o) in entries(&p["options"]).enumerate() {
+        lines.push(format!(
+            "[{}] {}{}",
+            i + 1,
+            text(&o["label"]),
+            if o["recommended"] == true { " ★" } else { "" }
+        ));
+    }
+    if let Some(state) = p["backfeedState"].as_str() {
+        lines.push(state.to_owned());
+    }
+    lines
 }
 
 fn retry_operation(retry: &mut Option<(String, String)>, key: String) -> &str {

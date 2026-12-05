@@ -163,8 +163,20 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if self.access.follows_bot() {
+            providers.add_managed_browser();
+        }
         for provider in extra_providers {
             providers.register(provider);
+        }
+        let interactive_user_input =
+            matches!(meta["role"].as_str(), Some("group_speaker" | "routine_run"))
+                && options
+                    .allowlist
+                    .iter()
+                    .any(|id| id == "local.interaction.request_user_input");
+        if interactive_user_input {
+            providers.add_ordinary_tools(RuntimeMode::Chat, true);
         }
         let projection = providers.project_direct_turn(options.allowlist, None)?;
         if recovery.as_ref().is_some_and(|proof| {
@@ -178,13 +190,32 @@ impl NativeConversationRuntime {
         if !(options.holds_lease)() {
             return Err(HostError("project_host_lease_changed"));
         }
-        if store
-            .read_conversation_execution(options.conversation_id)?
-            .is_some_and(|run| run.permits_new_run())
-        {
+        let previous = store.read_conversation_execution(options.conversation_id)?;
+        let settled = previous.as_ref().filter(|run| run.permits_new_run());
+        if settled.is_some() {
             resource_claims::reconcile_stopped_claims(&self.home, options.conversation_id)?;
         }
-        let mut expected = store.read_execution_history(options.conversation_id)?;
+        // This worker only needs a CAS witness at admission. Keep the complete
+        // execution window for first admission, restart, recovery and mixed tools.
+        let same_host = settled.is_some_and(|run| {
+            run.owner.pid == owner.pid
+                && run.owner.boot_id == owner.boot_id
+                && run.owner.pid_start == owner.pid_start
+                && run.owner.host_id == owner.host_id
+        });
+        let browser_only = !options.allowlist.is_empty()
+            && options.allowlist.iter().all(|cap| {
+                peer_protocol::browser::BrowserCapability::from_id(cap).is_some_and(|browser| {
+                    projection.capability(browser.names().0) == Some(cap.as_str())
+                })
+            });
+        let mut expected = if same_host && browser_only && recovery.is_none() {
+            store
+                .browser_dispatch_history(options.conversation_id, None)?
+                .0
+        } else {
+            store.read_execution_history(options.conversation_id)?
+        };
         let attempt = self
             .live
             .begin(&identity)
@@ -217,13 +248,7 @@ impl NativeConversationRuntime {
                 return Err(original.into());
             }
         };
-        expected.source_revision = publication
-            .advance(
-                options.conversation_id,
-                expected.history.content_revision,
-                &expected.source_revision,
-            )?
-            .into();
+        publication.advance_execution(&mut expected)?;
         let owned = attempt.cancellation();
         Ok(DirectTurnToolExecutor {
             host: Host {
@@ -264,12 +289,13 @@ impl NativeConversationRuntime {
                 completed_shells: BTreeMap::new(),
                 foreground_authority: None,
                 cognition_source: None,
-                interactive_user_input: false,
+                interactive_user_input,
                 surface: ExecutionSurface::DirectTurn,
                 delegated_contract: None,
                 working_plan_prefix: None,
                 completion_guard_used: false,
                 pending_guard_input: None,
+                delegated_memory: None,
                 delegated_action_gate: None,
                 delegated_inputs: None,
                 delegated_input_seq: 0,
@@ -284,13 +310,17 @@ impl NativeConversationRuntime {
                 context_extensions: Vec::new(),
                 automation_policy: None,
                 claims: Default::default(),
+                browser_dialog: None,
                 direct_result: None,
+                browser_dispatch: false,
                 project_lease: Some(options.holds_lease),
                 direct_call_id: None,
                 direct_admitted_at: None,
                 direct_writes_closed: false,
                 direct_reissue: recovery.take(),
                 direct_remote: false,
+                direct_global: false,
+                direct_background: false,
             },
         })
     }
@@ -299,6 +329,14 @@ impl NativeConversationRuntime {
 impl DirectTurnToolExecutor<'_> {
     pub fn projection(&self) -> &RuntimeProjection {
         &self.host.projection
+    }
+
+    pub fn require_global_local_approval(&mut self) {
+        self.host.direct_global = true;
+    }
+
+    pub fn require_background_approval(&mut self) {
+        self.host.direct_background = true;
     }
 
     pub fn restrict_remote(&mut self) {
@@ -379,14 +417,68 @@ impl DirectTurnToolExecutor<'_> {
 
     pub async fn execute(&mut self, call: ModelToolCall) -> Result<DirectToolResult, HostError> {
         self.host.authority()?;
-        self.host.expected = self
+        let resolving_dialog = self.host.browser_dialog.is_some();
+        if let Some(pending) = &self.host.browser_dialog {
+            let actual_origin = call.arguments["origin"]
+                .as_str()
+                .and_then(|s| reqwest::Url::parse(s).ok())
+                .map(|u| u.origin().ascii_serialization());
+            if pending.completion.is_finished()
+                || self.host.validate_pending_browser_grant().is_err()
+            {
+                return self
+                    .host
+                    .finish_browser_dialog(false)
+                    .await
+                    .and(Err(HostError("execution_outcome_unknown")));
+            }
+            if self.host.projection.capability(&call.name) != Some("local.browser.dialog")
+                || call.arguments["dialogId"] != pending.notice.dialog_id
+                || call.arguments["profileId"] != pending.profile
+                || call.arguments["targetKey"].as_str().unwrap_or("page") != pending.target_key
+                || actual_origin.as_deref() != Some(pending.notice.origin.as_str())
+            {
+                let id = self
+                    .host
+                    .direct_call_id
+                    .take()
+                    .unwrap_or_else(|| format!("call-{}", uuid::Uuid::new_v4()));
+                return Ok(DirectToolResult {
+                    tool_call_id: id.clone(),
+                    evidence_ref: String::new(),
+                    admitted_at: None,
+                    background: false,
+                    result: json!({"status":"denied","toolCallId":id,"error":{"code":"browser_dialog_required"},
+                        "evidence":{"dispatchOutcome":"not_dispatched"},"output":{}}),
+                });
+            }
+        }
+        let browser = self
             .host
-            .store
-            .read_execution_history(&self.host.identity.conversation_id)?;
+            .projection
+            .capability(&call.name)
+            .and_then(peer_protocol::browser::BrowserCapability::from_id)
+            .is_some();
+        let id = &self.host.identity.conversation_id;
+        self.host.expected = if browser {
+            self.host.store.browser_dispatch_history(id, None)?.0
+        } else {
+            self.host.store.read_execution_history(id)?
+        };
         self.host.direct_result = None;
-        self.host.direct_admitted_at = None;
-        let call = match self.host.tool(call).await {
+        self.host.browser_dispatch = browser;
+        let outcome = self.host.tool(call).await;
+        self.host.browser_dispatch = false;
+        let call = match outcome {
             Ok(ToolStep::Continue(call) | ToolStep::RejectedInput(call, _)) => call,
+            Ok(ToolStep::RequestedUserInput) => {
+                return self
+                    .host
+                    .direct_result
+                    .take()
+                    .filter(|result| result.result["output"]["control"]["terminal"] == true)
+                    .ok_or(HostError("evidence_invalid"));
+            }
             // A trusted project effect can commit the terminal reply within the
             // conversation. If the host closes admission on that history change,
             // return the already settled receipt without opening admission again.
@@ -404,14 +496,35 @@ impl DirectTurnToolExecutor<'_> {
             Err(error) => return Err(error),
             _ => return Err(HostError("project_turn_tool_invalid")),
         };
-        self.host
+        let result = self
+            .host
             .direct_result
             .take()
-            .filter(|result| result.tool_call_id == call)
-            .ok_or(HostError("evidence_invalid"))
+            .filter(|r| r.tool_call_id == call)
+            .ok_or(HostError("evidence_invalid"))?;
+        if resolving_dialog {
+            if result.result["status"] == "success" {
+                self.host.finish_browser_dialog(true).await?;
+            } else if self
+                .host
+                .browser_dialog
+                .as_ref()
+                .is_some_and(|p| p.completion.is_finished())
+            {
+                self.host.finish_browser_dialog(false).await?;
+                return Err(HostError("execution_outcome_unknown"));
+            }
+        }
+        Ok(result)
     }
 
     pub async fn finish(mut self) -> Result<(), HostError> {
+        if self.host.browser_dialog.is_some() {
+            self.host.owned.cancel();
+            let _ = self.host.finish_browser_dialog(false).await;
+            let _ = self.host.finish().await;
+            return Err(HostError("execution_outcome_unknown"));
+        }
         self.host.finish().await?;
         Ok(())
     }

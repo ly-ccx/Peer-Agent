@@ -1,7 +1,7 @@
 import { Fragment, type ReactNode } from 'react';
 import {
   parseReleaseNotesHtml,
-  nodesToPlainText,
+  decodeEntities,
   type ReleaseNotesNode,
 } from './releaseNotesHtml.ts';
 
@@ -13,12 +13,12 @@ import {
  * 解析结果为空时回退为纯文本，避免出现空白。
  */
 export function ReleaseNotesView({ html }: { html: string }) {
-  const nodes = parseReleaseNotesHtml(html);
-  if (nodes.length === 0) {
-    const fallback = nodesToPlainText(parseReleaseNotesHtml(html)) || html;
-    return <pre className="updater-notes-plain">{fallback}</pre>;
-  }
-  return <div className="updater-notes-rich">{renderNodes(nodes)}</div>;
+  try {
+    const nodes = parseReleaseNotesHtml(html);
+    if (nodes.length) return <div className="updater-notes-rich">{renderNodes(nodes)}</div>;
+  } catch { /* Retain readable text when the rich notes cannot be parsed. */ }
+  const plain = decodeEntities(html).replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<[^>]*(>|$)/g, ' ').trim();
+  return <pre className="updater-notes-plain">{plain || '—'}</pre>;
 }
 
 function renderNodes(nodes: ReleaseNotesNode[]): ReactNode[] {

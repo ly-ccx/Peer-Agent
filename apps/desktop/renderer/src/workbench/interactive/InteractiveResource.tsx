@@ -49,7 +49,7 @@ const Surface = deferPanel<(props: SurfaceProps) => ReactNode>(() => import('./I
 function failureText(code: string | null, isZh: boolean) {
   if (code === 'interactive_open_cancelled') return isZh ? '已取消打开这份视图。原结果仍保留，可重新打开。' : 'Opening this view was cancelled. The original result is preserved.';
   if (['incompatible_catalog', 'incompatible_state_schema', 'interactive_storage_incompatible'].includes(code ?? '')) return isZh ? '当前版本无法安全运行这份结果。已保留保存的摘要和程序。' : 'This version cannot safely run the result. The saved summary and program are preserved.';
-  if (['interactive_scope_denied', 'interactive_view_stale'].includes(code ?? '')) return isZh ? '结果归属或视图已变化。当前内容保留，请重新打开原结果。' : 'The owner or view has changed. Reopen the original result.';
+  if (['interactive_scope_denied', 'interactive_view_stale'].includes(code ?? '')) return isZh ? '结果所属位置或显示页面已更改。当前内容已保留，请重新打开原结果。' : 'The owner or view has changed. Reopen the original result.';
   if (code === 'interactive_content_cleaned') return isZh ? '结果正文已清理，不能恢复历史计算。' : 'The result content was cleaned. The historical calculation cannot be restored.';
   if (code === 'interactive_state_corrupt') return isZh ? '保存的条件无法核对，已保留原检查点。当前只显示保存的摘要。' : 'The saved conditions could not be checked. The checkpoint is preserved; only the saved summary is shown.';
   return isZh ? '此设备暂时无法打开结果。没有重新取数或执行工作，可以重试。' : 'This device cannot open the result. No data or work was rerun. Retry opening.';

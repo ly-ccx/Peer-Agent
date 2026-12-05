@@ -11,10 +11,13 @@ type Result<T> = std::result::Result<T, Code>;
 
 pub(crate) struct MemoryDirectory {
     path: PathBuf,
+    #[cfg(unix)]
     file: File,
+    #[cfg(windows)]
+    identity: same_file::Handle,
     // Windows denies directory deletion while this chain is held. Unix uses
     // descriptor-relative operations and rechecks the name before publication.
-    _parent: Option<Arc<MemoryDirectory>>,
+    parent: Option<Arc<MemoryDirectory>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -36,8 +39,19 @@ impl MemoryFileKey {
         }
         #[cfg(windows)]
         {
+            Self::from_open_file(file.try_clone()?)
+        }
+    }
+
+    fn from_open_file(file: File) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Self::from_file(&file)
+        }
+        #[cfg(windows)]
+        {
             Ok(Self {
-                handle: same_file::Handle::from_file(file.try_clone()?)?,
+                handle: same_file::Handle::from_file(file)?,
             })
         }
     }
@@ -55,6 +69,7 @@ impl MemoryFileKey {
 }
 
 pub(crate) struct MemoryFile {
+    #[cfg(unix)]
     _file: File,
     pub(crate) key: MemoryFileKey,
     pub(crate) bytes: Vec<u8>,
@@ -70,8 +85,11 @@ impl MemoryDirectory {
         let file = open_directory(&path).map_err(safe_io)?;
         let result = Arc::new(Self {
             path,
+            #[cfg(unix)]
             file,
-            _parent: None,
+            #[cfg(windows)]
+            identity: same_file::Handle::from_file(file).map_err(safe_io)?,
+            parent: None,
         });
         result.check_current()?;
         Ok(result)
@@ -101,42 +119,132 @@ impl MemoryDirectory {
         };
         #[cfg(windows)]
         let file = {
-            if create {
-                match fs::create_dir(&path) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                    Err(error) => return Err(safe_io(error)),
+            match open_directory(&path) {
+                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                    match fs::create_dir(&path) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(error) => return Err(safe_io(error)),
+                    }
+                    open_directory(&path).map_err(safe_io)?
                 }
+                opened => opened.map_err(safe_io)?,
             }
-            open_directory(&path).map_err(safe_io)?
         };
         if !plain_dir(&file.metadata().map_err(safe_io)?) {
             return Err(Code::PathEscape);
         }
         let result = Arc::new(Self {
             path,
+            #[cfg(unix)]
             file,
-            _parent: Some(self.clone()),
+            #[cfg(windows)]
+            identity: same_file::Handle::from_file(file).map_err(safe_io)?,
+            parent: Some(self.clone()),
         });
         result.check_current()?;
         // Reject a differently spelled path resolving to the same entry on
         // case-insensitive filesystems, including the workspace scope component.
-        if !self.names()?.iter().any(|entry| entry == name) {
+        let mut exact = false;
+        for entry in fs::read_dir(&self.path).map_err(safe_io)? {
+            if entry.map_err(safe_io)?.file_name() == name {
+                exact = true;
+                break;
+            }
+        }
+        self.check_current()?;
+        if !exact {
             return Err(Code::PathEscape);
         }
         Ok(result)
+    }
+
+    pub(crate) fn create_exclusive_child(self: &Arc<Self>, name: &str) -> Result<Arc<Self>> {
+        if !matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        ) || Path::new(name).file_name() != Some(name.as_ref())
+        {
+            return Err(Code::PathEscape);
+        }
+        self.check_current()?;
+        #[cfg(unix)]
+        rustix::fs::mkdirat(&self.file, name, rustix::fs::Mode::from_raw_mode(0o700))
+            .map_err(|error| safe_io(error.into()))?;
+        #[cfg(windows)]
+        fs::create_dir(self.path.join(name)).map_err(safe_io)?;
+        let child = self.child(name, false)?;
+        self.check_current()?;
+        self.sync().map_err(safe_io)?;
+        Ok(child)
+    }
+
+    pub(crate) fn publish_child_directory(
+        self: &Arc<Self>,
+        staged: &str,
+        destination: &str,
+    ) -> Result<()> {
+        fn single_component(name: &str) -> bool {
+            Path::new(name).file_name() == Some(name.as_ref())
+                && matches!(
+                    Path::new(name).components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        }
+        if !single_component(staged) || !single_component(destination) {
+            return Err(Code::PathEscape);
+        }
+        self.check_current()?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+            renameat_with(
+                &self.file,
+                staged,
+                &self.file,
+                destination,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| safe_io(error.into()))?;
+        }
+        #[cfg(windows)]
+        super::move_lock_noreplace(&self.path.join(staged), &self.path.join(destination))
+            .map_err(safe_io)?;
+        self.check_current()?;
+        self.sync().map_err(safe_io)
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
+    pub(crate) fn bound_parent(&self, requested: &Path) -> Result<Arc<Self>> {
+        let parent = self.parent.as_ref().ok_or(Code::InvalidScope)?;
+        let canonical = fs::canonicalize(requested).map_err(|_| Code::InvalidScope)?;
+        if canonical != parent.path {
+            return Err(Code::InvalidScope);
+        }
+        if !requested.is_absolute()
+            || !plain_dir(&fs::symlink_metadata(requested).map_err(safe_io)?)
+        {
+            return Err(Code::PathEscape);
+        }
+        Ok(Arc::clone(parent))
+    }
+
     pub(crate) fn check_current(&self) -> Result<()> {
         let current = open_directory(&self.path).map_err(|_| Code::PathEscape)?;
-        if !plain_dir(&current.metadata().map_err(safe_io)?)
-            || MemoryFileKey::from_file(&self.file).map_err(safe_io)?
-                != MemoryFileKey::from_file(&current).map_err(safe_io)?
-        {
+        if !plain_dir(&current.metadata().map_err(safe_io)?) {
+            return Err(Code::PathEscape);
+        }
+        #[cfg(unix)]
+        let same = MemoryFileKey::from_file(&self.file).map_err(safe_io)?
+            == MemoryFileKey::from_file(&current).map_err(safe_io)?;
+        // Reuse the identity of our retained handle without querying or
+        // duplicating it on every Windows path check.
+        #[cfg(windows)]
+        let same = self.identity == same_file::Handle::from_file(current).map_err(safe_io)?;
+        if !same {
             return Err(Code::PathEscape);
         }
         Ok(())
@@ -186,8 +294,25 @@ impl MemoryDirectory {
 
     pub(crate) fn file_key(&self, name: &str) -> Result<Option<MemoryFileKey>> {
         self.open_file(name)?
-            .map(|file| MemoryFileKey::from_file(&file).map_err(safe_io))
+            .map(|file| MemoryFileKey::from_open_file(file).map_err(safe_io))
             .transpose()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pin_file_key(&self, name: &str) -> Result<MemoryFileKey> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        self.check_current()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .custom_flags(super::FILE_FLAG_OPEN_REPARSE_POINT | super::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(self.path.join(name))
+            .map_err(safe_io)?;
+        if !plain_file(&file.metadata().map_err(safe_io)?) {
+            return Err(Code::PathEscape);
+        }
+        MemoryFileKey::from_open_file(file).map_err(safe_io)
     }
 
     pub(crate) fn modification_time(&self, name: &str) -> Result<Option<std::time::SystemTime>> {
@@ -204,6 +329,53 @@ impl MemoryDirectory {
         Ok(modified)
     }
 
+    /// Read a bounded snapshot while enumerating a held directory. The caller
+    /// compares complete manifests and reopens every admitted hit by identity.
+    pub(crate) fn scan_bytes(
+        &self,
+        name: &str,
+        max: usize,
+    ) -> Result<Option<(Vec<u8>, crate::files::FileIdentity)>> {
+        #[cfg(unix)]
+        let entry = self.open_file(name)?;
+        #[cfg(windows)]
+        let entry = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // The directory chain is held without share-delete. Validate the
+            // entry on the opened no-follow handle, avoiding a separate path stat.
+            match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    super::FILE_FLAG_OPEN_REPARSE_POINT | super::FILE_FLAG_BACKUP_SEMANTICS,
+                )
+                .open(self.path.join(name))
+            {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(safe_io(error)),
+            }
+        };
+        let Some(file) = entry else {
+            return Ok(None);
+        };
+        let metadata = file.metadata().map_err(safe_io)?;
+        if !plain_file(&metadata) {
+            return Err(Code::PathEscape);
+        }
+        let stamp = crate::files::from_metadata(&metadata);
+        if stamp.size > max as u64 {
+            return Err(Code::ParseWarning);
+        }
+        let mut bytes = Vec::with_capacity(stamp.size as usize + 1);
+        file.take(max as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(safe_io)?;
+        if bytes.len() > max {
+            return Err(Code::ParseWarning);
+        }
+        Ok(Some((bytes, stamp)))
+    }
+
     pub(crate) fn read(&self, name: &str, max: usize) -> Result<Option<MemoryFile>> {
         self.check_current()?;
         let Some(mut file) = self.open_file(name)? else {
@@ -213,13 +385,17 @@ impl MemoryDirectory {
         if before.len() > max as u64 {
             return Err(Code::ParseWarning);
         }
-        let key = MemoryFileKey::from_file(&file).map_err(safe_io)?;
         let mut bytes = Vec::new();
         (&mut file)
             .take(max as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(safe_io)?;
         let after = file.metadata().map_err(safe_io)?;
+        #[cfg(unix)]
+        let key = MemoryFileKey::from_file(&file).map_err(safe_io)?;
+        // The Windows key retains this same read handle through admission.
+        #[cfg(windows)]
+        let key = MemoryFileKey::from_open_file(file).map_err(safe_io)?;
         self.check_current()?;
         if bytes.len() as u64 != before.len()
             || bytes.len() > max
@@ -229,6 +405,7 @@ impl MemoryDirectory {
             return Err(Code::RevisionConflict);
         }
         Ok(Some(MemoryFile {
+            #[cfg(unix)]
             _file: file,
             key,
             bytes,
@@ -297,6 +474,17 @@ impl MemoryDirectory {
             // in the same NTFS directory until publication has been verified.
             fs::hard_link(self.path.join(stage), self.path.join(target))
         }
+    }
+
+    pub(crate) fn replace(&self, stage: &str, target: &str) -> Result<()> {
+        self.check_current()?;
+        #[cfg(unix)]
+        rustix::fs::renameat(&self.file, stage, &self.file, target)
+            .map_err(|error| safe_io(error.into()))?;
+        #[cfg(windows)]
+        fs::rename(self.path.join(stage), self.path.join(target)).map_err(safe_io)?;
+        self.check_current()?;
+        self.sync().map_err(safe_io)
     }
 
     /// An exchange preserves the actual target inode, including any writes to

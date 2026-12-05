@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { createGoalPlanStore } from '@peer-agent/runtime-node';
@@ -39,11 +39,11 @@ const state = async () => page.evaluate(async workspaceId => window.peerAgent.re
 try {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_WORKSPACE_ROOT: bot.path };
   delete env.ELECTRON_RUN_AS_NODE; delete env.VITE_DEV_SERVER_URL; delete env.PEER_KNOWLEDGE_ROOT;
-  app = await _electron.launch({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 }); handle = owned.register({ process: app.process(), close: () => app.close() });
+  app = await launchElectronTest({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 }); handle = owned.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(async () => app.windows().find(w => w.url().includes('/dist/index.html') && !w.url().includes('window=')), Boolean, 'main window');
   page.on('pageerror', error => report.pageErrors.push(error.message)); page.setDefaultTimeout(15000); await page.setViewportSize({ width: 1600, height: 1000 });
-  await page.locator('.bot-row').filter({ hasText: 'project-000' }).click(); await page.locator('.bot-main textarea').first().fill('主对话未发送的输入');
+  await page.locator(`[data-entry="bot:${fixture.bots[0].workspaceId}"]`).click(); await page.locator('.bot-main textarea').first().fill('主对话未发送的输入');
   await page.getByRole('button', { name: '工作区', exact: true }).click(); await open(file);
   await page.locator('.bot-resource-pane > .resource-workspace-resizer').focus();
   await page.locator('.bot-resource-pane > .resource-workspace-resizer').press('End');
@@ -67,7 +67,7 @@ try {
   await until(state, value => value.ok && value.drafts[0]?.revision === 1, 'draft saved'); assert.equal(readFileSync(file, 'utf8'), base);
   await shot('02-local-draft');
   const firstDraft = (await state()).drafts[0];
-  await page.locator('.bot-row').filter({ hasText: 'project-001' }).click(); await page.locator('.bot-row').filter({ hasText: 'project-000' }).click();
+  await page.locator(`[data-entry="bot:${fixture.bots[1].workspaceId}"]`).click(); await page.locator(`[data-entry="bot:${fixture.bots[0].workspaceId}"]`).click();
   await page.getByRole('button', { name: '工作区', exact: true }).click();
   const draftTab = panel().getByRole('tab').filter({ hasText: 'collaboration.md' }).last(); await draftTab.click();
   await until(() => input().inputValue(), value => value === proposed, 'same draft after Bot round trip');

@@ -14,3 +14,4 @@ jobs:
     uses: ly-ccx/Peer-Agent/.github/workflows/ci.yml@PeerAgent/dev/0.1.0
     with:
       enforce_catalog_performance: true
+      nightly_properties: true

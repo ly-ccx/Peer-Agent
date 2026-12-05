@@ -91,7 +91,7 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
     : loaded?.revision?.path ?? loaded?.observation?.relativePath;
   const comparisonControl = <div className="resource-document-comparison">
     <select value={comparison} aria-label={isZh ? '比较基准' : 'Comparison base'} onChange={event => setComparison(event.target.value as 'working' | 'staged')}>
-      <option value="working">{isZh ? '暂存区 → 工作树' : 'Index → working tree'}</option>
+      <option value="working">{isZh ? '暂存区与工作目录' : 'Index → working tree'}</option>
       <option value="staged">{isZh ? 'HEAD → 暂存区' : 'HEAD → index'}</option>
     </select>
     <PeerIcon name="chevronDown" size={11} />
@@ -112,7 +112,7 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
         ...(reading.ref.current ? { navigation: reading.capture() } : {}) })} />
       </> : null}
       <button className="ui-button is-icon" type="button" disabled={busy || blocked} onClick={refresh} aria-label={isZh ? '刷新' : 'Refresh'} title={isZh ? '刷新' : 'Refresh'}>
-        <PeerIcon name="refresh" size={13.5} strokeWidth={1.5} className={busy && active && motionAllowed ? 'motion-spin' : undefined} /></button>
+        <PeerIcon name="refresh" size={13.5} className={busy && active && motionAllowed ? 'motion-spin' : undefined} /></button>
     </>} />
     {!external && !blocked ? <ResourceSelectionFeedback container={reading.ref} isZh={isZh} active={active && ready && !busy}
       resource={ready && (tab.mode === 'diff' || loaded?.media === 'text' && (loaded.observation || loaded.revision)) ? { kind: 'document', reference: { ...reference, path }, ...(tab.mode === 'diff' ? { mode: 'diff', comparison } : { mode: tab.mode }) } : null}

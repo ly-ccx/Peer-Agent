@@ -1,3 +1,6 @@
+import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
+import { readTraceModelSpans, readTraceSummary, readTraceTool, traceNumber } from './replyTraceFacts.ts';
+import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
@@ -50,6 +53,10 @@ export interface BotChatCard {
   readonly kind: string;
   readonly content: string;
   readonly approvalReview?: string;
+  readonly policyRevision?: number | string;
+  readonly allowedDecisions?: readonly (import('@peer-agent/protocol').BotApprovalDecision | import('@peer-agent/protocol').WorkerApprovalDecision)[];
+  readonly ruleScope?: string;
+  readonly ruleBlockedReason?: string;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
@@ -66,11 +73,18 @@ export { agentFailurePresentation } from './recoveryPresentation.ts';
 
 export interface BotChatMeta {
   readonly workId?: string;
-  readonly diagnosticTiming?: { readonly startedAt: string };
+  readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
+  readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
+  readonly modelLabel?: string;
+  readonly modelId?: string;
   readonly sessionStates?: readonly ReplySessionState[];
   readonly replyTo?: readonly string[];
   readonly sources?: readonly string[];
   readonly memoryUsed?: readonly string[];
+  readonly learned?: readonly MemoryRef[];
+  readonly autoInjected?: readonly MemoryRef[];
+  readonly explicitRead?: readonly MemoryRef[];
+  readonly userCorrected?: readonly MemoryRef[];
   readonly memoryLearned?: readonly string[];
   readonly evidenceRefs?: readonly string[];
   readonly surfacing?: string;
@@ -84,6 +98,11 @@ export interface BotToolCall {
   readonly evidenceRef?: string;
   readonly startedAtMs?: number;
   readonly endedAtMs?: number;
+  readonly durationMs?: number;
+  readonly toolCallId?: string;
+  readonly trace?: import('@peer-agent/protocol').ReplyTraceTool;
+  readonly effectStatus?: string;
+  readonly dispatchOutcome?: string;
 }
 
 export interface BotToolRound {
@@ -113,6 +132,7 @@ export interface BotChatMessage {
   readonly publicUpdates?: readonly import('@peer-agent/protocol').ProjectAgentPublicUpdate[];
   /** ADR87 D4 display contract version persisted on the agent_turn record; absent means legacy. */
   readonly displayContract?: number;
+  readonly traceModelSpans?: readonly import('@peer-agent/protocol').ReplyTraceModelSpan[];
   readonly answerTo?: string;
   readonly replyTo: readonly string[];
   readonly sources: readonly string[];
@@ -181,11 +201,11 @@ export function acknowledgeInput(pending: readonly PendingBotInput[], inputId: s
 
 export type ConversationRow =
   | { readonly type: 'separator'; readonly id: string; readonly at: string; readonly proactive: boolean; readonly digest?: boolean; readonly label: string }
-  | { readonly type: 'message'; readonly message: BotChatMessage; readonly activity?: import('@peer-agent/protocol').ProjectAgentActivity; readonly processRounds?: readonly BotToolRound[]; readonly processUpdates?: readonly import('./botNarrationState').BotNarrationSegment[]; readonly narration?: readonly import('./botNarrationState').BotNarrationSegment[] };
+  | { readonly type: 'message'; readonly message: BotChatMessage; readonly activity?: import('@peer-agent/protocol').ProjectAgentActivity; readonly processRounds?: readonly BotToolRound[]; readonly processTurn?: BotChatMessage; readonly processUpdates?: readonly import('./botNarrationState').BotNarrationSegment[]; readonly narration?: readonly import('./botNarrationState').BotNarrationSegment[] };
 
 export type ConversationDisplayRow = ConversationRow | { readonly type: 'activity'; readonly activity: import('@peer-agent/protocol').ProjectAgentActivity };
 
-const VISIBLE_KINDS = new Set(['user_input', 'agent_reply', 'system_card', 'agent_activity']);
+const VISIBLE_KINDS = new Set([BOT_CONTEXT_BOUNDARY_KIND, 'user_input', 'agent_reply', 'system_card', 'agent_activity']);
 
 export function optimisticInputMessageId(inputId: string): string {
   return `input-${inputId}`;
@@ -203,7 +223,7 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
   const cards = readBotCards(raw.cards);
   if (kind === 'system_card' && cards.length && cards.every(card => card.kind === 'verdict')) return null;
   const material = projectResourceFeedbackTransport(raw.resourceFeedback, raw.attachments);
-  const meta = readMeta(raw.meta);
+  const meta = readMeta(raw);
   const replyTo = readStringList(raw.replyTo).length > 0 ? readStringList(raw.replyTo) : (meta.replyTo ?? []);
   const sources = readStringList(raw.sources).length > 0 ? readStringList(raw.sources) : (meta.sources ?? []);
   return {
@@ -217,6 +237,8 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
     ...(kind === 'agent_reply' && typeof raw.turnId === 'string' && Array.isArray(raw.directSteps)
       ? { directSteps: readDirectSteps(raw.directSteps) } : {}),
     ...(raw.turnKind === 'user' || raw.turnKind === 'wake' ? { turnKind: raw.turnKind } : {}),
+    ...(raw.kind === 'agent_turn' ? { traceModelSpans: readTraceModelSpans(raw.traceModelSpans
+      ?? (raw.meta as { diagnosticTiming?: { modelSpans?: unknown } } | undefined)?.diagnosticTiming?.modelSpans) } : {}),
     ...(Array.isArray(raw.publicUpdates) ? { publicUpdates: readPublicUpdates(raw.publicUpdates) } : {}),
     ...(typeof raw.displayContract === 'number' ? { displayContract: raw.displayContract } : {}),
     ...(readString(raw.answerTo) ? { answerTo: readString(raw.answerTo) } : {}),
@@ -651,9 +673,8 @@ export function roundsForReply(messages: readonly BotChatMessage[], replyId: str
 
 export function quoteRefsFor(messageId: string, excerpt: string): string[] {
   const id = messageId.trim();
-  const text = excerpt.replace(/\s+/g, ' ').trim();
-  if (!id || !text) return [];
-  return [id, Array.from(text).slice(0, 240).join('')];
+  if (!id || !excerpt.trim()) return [];
+  return [id, excerpt];
 }
 
 export function showAgentThinking(
@@ -697,17 +718,33 @@ export function formatConversationSeparator(
   return when;
 }
 
-function readMeta(value: unknown): BotChatMeta {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const record = value as Record<string, unknown>;
+function readMemoryRefs(value: unknown): MemoryRef[] {
+  return Array.isArray(value) ? value.filter((ref): ref is MemoryRef =>
+    typeof ref?.id === 'string' && isMemoryScopeKey(ref.scopeKey) && isMemoryRevision(ref.revision)) : [];
+}
+
+function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
+  const hasMeta = raw.meta !== null && typeof raw.meta === 'object' && !Array.isArray(raw.meta);
+  const record = hasMeta ? raw.meta as Record<string, unknown> : {};
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
-  const timing = record.diagnosticTiming as { startedAt?: unknown } | undefined;
+  const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown } | undefined;
   const startedAt = readString(timing?.startedAt);
+  const durationMs = [raw.durationMs, timing?.durationMs].find((value): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  const modelLabel = readString(record.modelLabel) || readString(raw.modelLabel);
+  const modelId = readString(record.modelId) || readString(raw.modelId);
+  if (!hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
-    ...(startedAt ? { diagnosticTiming: { startedAt } } : {}),
+    ...(startedAt || durationMs !== undefined ? { diagnosticTiming: {
+      ...(startedAt ? { startedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    } } : {}),
+    ...(record.traceSummary ? { traceSummary: readTraceSummary(record.traceSummary) } : {}),
+    ...(modelLabel ? { modelLabel } : {}),
+    ...(modelId ? { modelId } : {}),
     sources: readStringList(record.sources),
     sessionStates: Array.isArray(record.sessionStates) ? record.sessionStates.flatMap((item: unknown) => {
       if (!item || typeof item !== 'object') return [];
@@ -717,6 +754,10 @@ function readMeta(value: unknown): BotChatMeta {
         ? [{sessionId: state.sessionId, status}] : [];
     }) : [],
     memoryUsed: readStringList(record.memoryUsed),
+    learned: readMemoryRefs(record.learned),
+    autoInjected: readMemoryRefs(record.auto_injected),
+    explicitRead: readMemoryRefs(record.explicit_read),
+    userCorrected: readMemoryRefs(record.user_corrected),
     memoryLearned: readStringList(record.memoryLearned),
     evidenceRefs: readStringList(record.evidenceRefs),
     ...(surfacing ? { surfacing } : {}),
@@ -757,6 +798,10 @@ export function readBotCards(value: unknown): BotChatCard[] {
     cards.push({
       cardId,
       kind: readString(record.kind) || 'card',
+      ...(typeof record.policyRevision === 'string' || typeof record.policyRevision === 'number' ? { policyRevision: record.policyRevision } : {}),
+      ...(Array.isArray(record.allowedDecisions) ? { allowedDecisions: record.allowedDecisions.filter((d): d is NonNullable<BotChatCard['allowedDecisions']>[number] => d === 'allow_once' || d === 'allow_always' || d === 'allow_task' || d === 'deny') } : {}),
+      ...(record.suggestedRuleScope ? { ruleScope: JSON.stringify(record.suggestedRuleScope) } : {}),
+      ...(typeof record.persistentRuleBlockedReason === 'string' ? { ruleBlockedReason: record.persistentRuleBlockedReason } : {}),
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
@@ -884,6 +929,9 @@ function readRounds(value: unknown): BotToolRound[] {
           ? raw.result as Record<string, unknown>
           : null;
         toolCalls.push({ name, input, result,
+          toolCallId: readString(raw.toolCallId) || undefined, trace: readTraceTool(raw.trace),
+          durationMs: traceNumber(raw.durationMs), effectStatus: readString(raw.effectStatus) || undefined,
+          dispatchOutcome: readString(raw.dispatchOutcome) || undefined,
           ...(typeof raw.evidenceRef === 'string' && raw.evidenceRef.startsWith('tool-result://')
             && raw.evidenceRef.length <= 512 ? { evidenceRef: raw.evidenceRef } : {}),
           ...(typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) && raw.startedAtMs >= 0 && raw.startedAtMs <= 8.64e15 ? { startedAtMs: raw.startedAtMs } : {}),

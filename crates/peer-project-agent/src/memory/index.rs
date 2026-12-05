@@ -41,6 +41,10 @@ impl MemoryIndex {
         }
         let conn =
             Connection::open(file).map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
+        Self::initialize(conn)
+    }
+
+    fn initialize(conn: Connection) -> Result<Self, ProjectError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;

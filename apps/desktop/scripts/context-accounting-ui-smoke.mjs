@@ -1,5 +1,5 @@
 // Isolated Electron component smoke. Not a full application/router E2E.
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowPath } from './electron-test-launch.mjs';
 import { build } from 'vite';
 import assert from 'node:assert/strict';
 import { mkdtemp, realpath, writeFile } from 'node:fs/promises';
@@ -26,13 +26,14 @@ function render(){root.render(<TokenUsageDisplay providers={[]} tokenUsage={null
 window.fixture={event(next){live=acceptAccountingSnapshot(live,next);render();},load(next){live=next;render();},base};render();
 `);
 await build({ configFile: false, root, resolve: { alias: { 'react/jsx-runtime': path.join(desktop, 'node_modules/react/jsx-runtime.js') } }, logLevel: 'error', esbuild: { jsx: 'automatic' }, build: { outDir: path.join(root, 'dist'), emptyOutDir: false }, base: './' });
-await writeFile(path.join(root, 'main.cjs'), `const {app,BrowserWindow,session}=require('electron');
+await writeFile(path.join(root, 'main.cjs'), `const {app,BrowserWindow,session}=require('electron');const {setupElectronFixtureWindows}=require(${JSON.stringify(electronTestWindowPath)});
+const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
 app.setPath('userData',${JSON.stringify(path.join(root, 'profile'))});
-app.whenReady().then(()=>{session.defaultSession.webRequest.onBeforeRequest((d,cb)=>cb({cancel:!d.url.startsWith('file:')&&!d.url.startsWith('devtools:')}));const w=new BrowserWindow({width:700,height:220,webPreferences:{contextIsolation:true,nodeIntegration:false}});w.loadFile(${JSON.stringify(path.join(root,'dist/index.html'))});});`);
+app.whenReady().then(()=>{session.defaultSession.webRequest.onBeforeRequest((d,cb)=>cb({cancel:!d.url.startsWith('file:')&&!d.url.startsWith('devtools:')}));const w=createWindow({width:700,height:220,webPreferences:{contextIsolation:true,nodeIntegration:false}});w.loadFile(${JSON.stringify(path.join(root,'dist/index.html'))});});`);
 let app;
 try {
   const env={PATH:process.env.PATH,HOME:root,TMPDIR:root};
-  app=await electron.launch({args:[path.join(root,'main.cjs')],env});
+  app=await launchElectronTest({args:[path.join(root,'main.cjs')],env});
   const page=await app.firstWindow();
   page.on('pageerror',e=>console.error('PAGE_ERROR',e.message));
   const check=async(expected,name)=>{

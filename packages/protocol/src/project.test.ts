@@ -6,6 +6,7 @@ import {
   BOT_AVATAR_SHAPES,
   filterBotList,
   generateAvatar,
+  isGlobalBotProfile,
   projectBotListItem,
   sortBotList,
   type BotListItem,
@@ -112,4 +113,13 @@ test('generated avatars are deterministic and cover shape and color', () => {
   for (const count of buckets.values()) {
     assert.ok(count >= 1 && count <= 45, `bucket count ${count}`);
   }
+});
+
+test('global Bot identity is explicit and absent for ordinary profiles', () => {
+  const profile = { workspaceId: '00000000-0000-4000-8000-000000000001', displayName: 'Peer', avatar: generateAvatar('Peer') };
+  assert.equal(isGlobalBotProfile(profile as import('./project.ts').BotProfile), false);
+  assert.equal(isGlobalBotProfile({ kind: 'project' }), false);
+  assert.equal(isGlobalBotProfile({ kind: 'global' }), true);
+  assert.equal(isGlobalBotProfile(undefined), false);
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(profile)), 'kind'), false);
 });

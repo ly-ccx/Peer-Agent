@@ -1,19 +1,13 @@
 //! User-facing Matter commands and the terminal's read-only RPC client.
 
-use peer_core_rpc::{
-    CoreServerConfig, DaemonClient, PROTOCOL_VERSION, RawDaemonConnection, serve_io,
-};
-use peer_project_agent::ProjectRegistry;
+use crate::workspace_rpc::{Flags, Reply, connect, failure, request, workspace};
 use peer_protocol::CliExit;
-use peer_runtime::CancellationToken;
 use serde_json::{Value, json};
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
-    time::Duration,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(5);
 const GROUPS: [(&str, &str); 4] = [
     ("needsYou", "NEEDS YOU"),
     ("active", "ACTIVE"),
@@ -156,24 +150,20 @@ pub(crate) fn delivery_binding_lines(binding: &Value, zh: bool) -> Vec<String> {
     lines
 }
 
-pub const USAGE: &str = "Usage: peer bots matter list [--workspace <id>] [--json]\n       peer bots matter show <id|#N> [--workspace <id>] [--json]\n       peer bots matter comment <id|#N> --text <text> [--workspace <id>] [--operation-id <id>] [--json]";
+pub const USAGE: &str = "Usage: peer matter list [--cursor CURSOR] [--limit N]
+       peer matter show TARGET [--cursor CURSOR] [--limit N]
+       peer matter comment TARGET (--text TEXT | --text-file PATH) [--operation-id ID]
+       peer matter send TARGET (--text TEXT | --text-file PATH) [--input-id ID]
+       peer matter answer TARGET --decision-id ID --revision N (--option-id ID | --text TEXT | --text-file PATH) [--input-id ID]
+       peer matter open TARGET
+All actions accept --workspace ID|PATH and --json. TARGET is an ID or '#N'. Use - for stdin.
+Alias: peer bots matter";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct MatterCommand {
-    action: Action,
-    workspace: Option<String>,
-    json: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Action {
-    List,
-    Show(String),
-    Comment {
-        target: String,
-        text: String,
-        operation_id: Option<String>,
-    },
+    action: String,
+    target: Option<String>,
+    flags: Flags,
 }
 
 fn target(input: &str) -> Option<String> {
@@ -182,8 +172,8 @@ fn target(input: &str) -> Option<String> {
         return digits
             .parse::<i64>()
             .ok()
-            .filter(|number| *number > 0)
-            .map(|number| format!("#{number}"));
+            .filter(|n| *n > 0)
+            .map(|n| format!("#{n}"));
     }
     (!input.is_empty() && !input.starts_with(['-', '#']) && input.len() <= 200)
         .then(|| input.to_owned())
@@ -191,266 +181,249 @@ fn target(input: &str) -> Option<String> {
 
 impl MatterCommand {
     pub(crate) fn parse(args: &[String]) -> Option<Self> {
-        let mut args = args.iter().map(String::as_str);
-        let action = args.next()?;
-        let target = match action {
-            "list" => None,
-            "show" | "comment" => Some(target(args.next()?)?),
+        let (action, rest) = args.split_first()?;
+        let (target, rest) = if action == "list" {
+            (None, rest)
+        } else {
+            let (id, rest) = rest.split_first()?;
+            (Some(target(id)?), rest)
+        };
+        let allowed = match action.as_str() {
+            "list" | "show" => "workspace cursor limit",
+            "comment" => "workspace operation-id text text-file",
+            "send" => "workspace input-id text text-file",
+            "answer" => "workspace input-id decision-id revision option-id text text-file",
+            "open" => "workspace",
             _ => return None,
         };
-        let (mut workspace, mut text, mut operation_id, mut json) = (None, None, None, false);
-        while let Some(flag) = args.next() {
-            match flag {
-                "--workspace" if workspace.is_none() => workspace = Some(args.next()?.to_owned()),
-                "--text" if action == "comment" && text.is_none() => {
-                    text = Some(args.next()?.to_owned())
-                }
-                "--operation-id" if action == "comment" && operation_id.is_none() => {
-                    operation_id = Some(args.next()?.to_owned())
-                }
-                "--json" if !json => json = true,
-                _ => return None,
-            }
+        let flags = Flags::parse(rest, allowed, "json", "")?;
+        if matches!(action.as_str(), "send" | "answer" | "comment")
+            && ["option-id", "text", "text-file"]
+                .iter()
+                .filter(|key| flags.get(key).is_some())
+                .count()
+                != 1
+        {
+            return None;
         }
-        let action = match target {
-            None => Action::List,
-            Some(target) if action == "show" => Action::Show(target),
-            Some(target) => Action::Comment {
-                target,
-                text: text?,
-                operation_id,
-            },
-        };
+        if action == "answer"
+            && (flags.get("decision-id")?.is_empty()
+                || flags.get("revision")?.parse::<u64>().ok()? == 0)
+        {
+            return None;
+        }
         Some(Self {
-            action,
-            workspace,
-            json,
+            action: action.clone(),
+            target,
+            flags,
         })
     }
-}
 
-enum Connection {
-    Daemon(Box<DaemonClient>),
-    Local {
-        client: Box<RawDaemonConnection>,
-        server: tokio::task::JoinHandle<io::Result<()>>,
-    },
-}
-
-impl Connection {
-    async fn open(home: &Path, write: bool) -> io::Result<Self> {
-        match tokio::time::timeout(
-            TIMEOUT,
-            DaemonClient::connect_data_home(home, "peer-cli", crate::VERSION.trim(), vec![]),
-        )
-        .await
-        {
-            Ok(Ok(client)) => return Ok(Self::Daemon(Box::new(client))),
-            Ok(Err(error))
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(error) => return Err(io::Error::new(io::ErrorKind::TimedOut, error)),
-        }
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let (read, write_io) = tokio::io::split(server);
-        let server = tokio::spawn(serve_io(
-            read,
-            write_io,
-            CoreServerConfig::new(crate::VERSION.trim(), home.to_path_buf()),
-            CancellationToken::new(),
-        ));
-        let (read, write_io) = tokio::io::split(client);
-        let mut session = Self::Local {
-            client: Box::new(RawDaemonConnection::from_io(read, write_io)),
-            server,
-        };
-        let initialize = session.request("core.initialize", json!({
-            "protocolVersion": PROTOCOL_VERSION, "client": {"name":"peer-cli","version":crate::VERSION.trim()},
-        })).await;
-        if initialize["rpcCode"].is_number() || initialize["ok"] == false {
-            session.close().await;
-            return Err(io::Error::other("Core initialization failed"));
-        }
-        if write
-            && session
-                .request("project.bot.hostConfigure", json!({"enabled":true}))
-                .await["ok"]
-                != true
-        {
-            session.close().await;
-            return Err(io::Error::other("Core project host unavailable"));
-        }
-        Ok(session)
-    }
-
-    async fn request(&mut self, method: &str, params: Value) -> Value {
-        let response = match self {
-            Self::Daemon(client) => client.request_with_timeout(method, params, TIMEOUT).await,
-            Self::Local { client, .. } => client.send_raw_request(method, params, TIMEOUT).await,
-        };
-        match response {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => {
-                json!({"ok":false,"version":1,"code":"RPC_ERROR","rpcCode":error.code})
-            }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => failure("RPC_TIMEOUT"),
-            Err(_) => failure("MATTER_UNAVAILABLE"),
-        }
-    }
-
-    async fn close(self) {
-        match self {
-            Self::Daemon(client) => {
-                let _ = client.disconnect().await;
-            }
-            Self::Local { mut client, server } => {
-                let _ = client
-                    .send_raw_request("core.shutdown", json!({}), TIMEOUT)
-                    .await;
-                client.finish().await;
-                let _ = server.await;
-            }
-        }
-    }
-}
-
-fn failure(code: &str) -> Value {
-    json!({"ok":false,"version":1,"code":code})
-}
-
-fn select_workspace(home: &Path) -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
-    ProjectRegistry::new(home)
-        .find_by_path(&cwd.to_string_lossy())
-        .ok()?
-        .map(|entry| entry.workspace_id)
-}
-
-async fn execute(home: &Path, work: &str, action: Action) -> Value {
-    let Ok(mut client) = Connection::open(home, matches!(action, Action::Comment { .. })).await
-    else {
-        return failure("MATTER_UNAVAILABLE");
-    };
-    let (method, params) = match action {
-        Action::List => (
-            "project.matter.list",
-            json!({"version":1,"workspaceId":work}),
-        ),
-        Action::Show(target) => (
-            "project.matter.get",
-            json!({"version":1,"workspaceId":work,"matterId":target}),
-        ),
-        Action::Comment {
-            target,
-            text,
-            operation_id,
-        } => {
-            let id = if target.starts_with('#') {
-                let found = client.request("project.matter.get", json!({
-                    "version":1,"workspaceId":work,"matterId":target,"page":{"activityLimit":1,"runLimit":1},
-                })).await;
-                let Some(id) = found["matter"]["matterId"].as_str() else {
-                    client.close().await;
-                    return found;
-                };
-                id.to_owned()
+    async fn execute(&self, home: &Path, work: &str, input: &str) -> Reply<Value> {
+        let mut client = connect(home).await?;
+        let mut payload = json!({"workspaceId":work,"version":1});
+        let action = self.action.as_str();
+        if let Some(target) = &self.target {
+            let id = if target.starts_with('#') && !matches!(action, "show" | "open") {
+                let value = request(&mut client,"project.matter.get",json!({"workspaceId":work,"matterId":target,"page":{"activityLimit":1,"runLimit":1}})).await?;
+                value["matter"]["matterId"]
+                    .as_str()
+                    .ok_or_else(|| failure("INVALID_REPLY", "Missing Matter ID."))?
+                    .to_owned()
             } else {
-                target
+                target.clone()
             };
-            let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            (
-                "project.matter.comment",
-                json!({"version":1,"workspaceId":work,"matterId":id,"operationId":operation_id,"body":text}),
-            )
+            payload["matterId"] = id.into();
         }
-    };
-    let result = client.request(method, params).await;
-    client.close().await;
-    result
+        let mut finished = Vec::new();
+        let method = match action {
+            "list" | "show" | "open" => {
+                let mut page = json!({});
+                if let Some(limit) = self.flags.get("limit") {
+                    let n = limit
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| failure("INVALID_INPUT", "--limit must be 1 to 100."))?;
+                    if action == "list" {
+                        page["limit"] = n.into();
+                        page["deliveredLimit"] = n.into();
+                    } else {
+                        page["activityLimit"] = n.into();
+                    }
+                }
+                if let Some(cursor) = self.flags.get("cursor") {
+                    if action == "list" {
+                        let cursors: std::collections::BTreeMap<String, String> =
+                            serde_json::from_str(cursor).map_err(|_| {
+                                failure("INVALID_CURSOR", "Use nextCursor from list.")
+                            })?;
+                        if cursors.is_empty()
+                            || cursors.keys().any(|k| !GROUPS.iter().any(|(g, _)| g == k))
+                        {
+                            return Err(failure("INVALID_CURSOR", "Use nextCursor from list."));
+                        }
+                        for (group, _) in GROUPS {
+                            if let Some(c) = cursors.get(group) {
+                                page[format!("{group}Cursor")] = c.clone().into();
+                            } else {
+                                finished.push(group);
+                            }
+                        }
+                    } else {
+                        page["activityCursor"] = cursor.into();
+                    }
+                }
+                payload["page"] = page;
+                if action == "list" {
+                    "project.matter.list"
+                } else {
+                    "project.matter.get"
+                }
+            }
+            "comment" => {
+                payload["operationId"] = input.into();
+                payload["body"] = self.flags.body("text")?.into();
+                "project.matter.comment"
+            }
+            "send" => {
+                payload["inputId"] = input.into();
+                payload["text"] = self.flags.body("text")?.into();
+                payload["surface"] = "tui".into();
+                "project.bot.submitInput"
+            }
+            "answer" => {
+                let mut answer = json!({"requestId":self.flags.get("decision-id"),"decisionRevision":self.flags.get("revision").and_then(|n|n.parse::<u64>().ok())});
+                if let Some(id) = self.flags.get("option-id") {
+                    answer["optionId"] = id.into();
+                } else {
+                    answer["text"] = self.flags.body("text")?.into();
+                }
+                payload["answer"] = answer;
+                payload["inputId"] = input.into();
+                "project.matter.answer_decision"
+            }
+            _ => unreachable!(),
+        };
+        let mut result = match request(&mut client, method, payload.clone()).await {
+            Ok(reply) => reply,
+            Err(mut error) => {
+                if action == "answer"
+                    && matches!(
+                        error["code"].as_str(),
+                        Some("DECISION_CLOSED" | "OPERATION_CONFLICT" | "REVISION_CONFLICT")
+                    )
+                    && let Ok(detail) = request(
+                        &mut client,
+                        "project.matter.get",
+                        json!({"workspaceId":work,"matterId":payload["matterId"]}),
+                    )
+                    .await
+                {
+                    error["currentDecision"] = detail["matter"]["needsYouDecision"].clone();
+                }
+                return Err(error);
+            }
+        };
+        if action == "list" {
+            for key in finished {
+                result[key] = json!([]);
+                result[format!("{key}Cursor")] = Value::Null;
+            }
+            let mut cursors = json!({});
+            for (key, _) in GROUPS {
+                if let Some(c) = result[format!("{key}Cursor")].as_str() {
+                    cursors[key] = c.into();
+                }
+            }
+            result["nextCursor"] = if cursors == json!({}) {
+                Value::Null
+            } else {
+                cursors.to_string().into()
+            };
+        }
+        Ok(result)
+    }
 }
 
 pub async fn read(home: &Path, workspace: &str, id: Option<&str>) -> Value {
-    let Some(id) = id else {
-        return execute(home, workspace, Action::List).await;
-    };
-    let Ok(mut connection) = Connection::open(home, false).await else {
-        return failure("MATTER_UNAVAILABLE");
-    };
-    let mut result = connection
-        .request(
-            "project.matter.get",
-            json!({
-                "version":1,"workspaceId":workspace,"matterId":id,"page":{"activityLimit":10},
-            }),
-        )
-        .await;
-    if let Some(after_seq) = result["lastActivitySeq"]
-        .as_u64()
-        .and_then(|seq| seq.checked_sub(10))
-        && after_seq > 0
-    {
-        result = connection
-            .request(
-                "project.matter.get",
-                json!({
-                    "version":1,"workspaceId":workspace,"matterId":id,
-                    "page":{"afterSeq":after_seq,"activityLimit":10},
-                }),
-            )
-            .await;
+    MatterCommand {
+        action: if id.is_some() { "show" } else { "list" }.into(),
+        target: id.map(str::to_owned),
+        flags: Flags::default(),
     }
-    connection.close().await;
-    result
+    .execute(home, workspace, "")
+    .await
+    .unwrap_or_else(|e| e)
 }
 
 pub fn invalid_json(mut out: impl Write) -> io::Result<CliExit> {
-    crate::finish_stdout(writeln!(out, "{}", failure("INVALID_INPUT")))?;
+    crate::finish_stdout(writeln!(out, "{}", failure("INVALID_INPUT", USAGE)))?;
     Ok(CliExit::Usage)
 }
 
 pub fn run(command: MatterCommand, mut out: impl Write) -> io::Result<CliExit> {
-    let MatterCommand {
-        action,
-        workspace,
-        json,
-    } = command;
-    let result =
-        match peer_protocol::data_home() {
-            Some(home) => match workspace.or_else(|| select_workspace(&home)) {
-                Some(workspace) => crate::cancellation::run(|_| async move {
-                    execute(&home, &workspace, action).await
-                })?,
-                None => failure("WORKSPACE_REQUIRED"),
-            },
-            None => failure("DATA_HOME_UNAVAILABLE"),
-        };
-    let ok = result["ok"] == true;
-    if json {
-        let encoded = serde_json::to_string(&result).map_err(io::Error::other)?;
-        crate::finish_stdout(writeln!(
-            out,
-            "{}",
-            crate::text::escape_json_controls(&encoded)
-        ))?;
-    } else if !ok {
-        writeln!(io::stderr(), "peer bots matter: {}", text(&result["code"]))?;
-    } else {
-        let lines = if result["matter"].is_object() {
-            detail_lines(&result)
-        } else if result["active"].is_array() {
-            list_lines(&result, None)
-        } else {
-            vec![format!(
-                "ok · #{} · seq {} · rev {}",
-                result["number"], result["seq"], result["revision"]
-            )]
-        };
-        crate::finish_stdout(writeln!(out, "{}", lines.join("\n")))?;
+    let input = command
+        .flags
+        .get("input-id")
+        .or(command.flags.get("operation-id"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut reply = crate::cancellation::run(|_| async {
+        let home = peer_protocol::data_home()
+            .ok_or_else(|| failure("DATA_HOME_UNAVAILABLE", "Missing data home."))?;
+        let ws = workspace(&home, command.flags.get("workspace"))?;
+        if command.action == "open" && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+            let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            return Err(failure(
+                "TTY_REQUIRED",
+                &format!(
+                    "peer matter show {} --workspace {}",
+                    quote(command.target.as_deref().unwrap_or_default()),
+                    quote(&ws)
+                ),
+            ));
+        }
+        let mut value = command.execute(&home, &ws, &input).await?;
+        if command.action == "open" {
+            value["workspaceId"] = ws.into();
+        }
+        Ok(value)
+    })?
+    .unwrap_or_else(|e| e);
+    if command.action == "open" && reply["ok"] == true {
+        return crate::terminal::open_matter(
+            reply["matter"]["workspaceId"]
+                .as_str()
+                .or(reply["workspaceId"].as_str())
+                .ok_or_else(|| io::Error::other("Missing workspace identity"))?,
+            reply["matter"]["matterId"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Missing Matter identity"))?,
+        );
     }
-    Ok(if ok { CliExit::Ok } else { CliExit::Runtime })
+    if matches!(command.action.as_str(), "answer" | "send") {
+        reply["inputId"] = input.into();
+    } else if command.action == "comment" {
+        reply["operationId"] = input.into();
+    }
+    let json = command.flags.get("json").is_some();
+    let lines = if !json && reply["ok"] == true && command.action == "show" {
+        Some(detail_lines(&reply))
+    } else if !json && command.action == "list" && reply["ok"] == true {
+        Some(list_lines(&reply, None))
+    } else {
+        None
+    };
+    let output = lines
+        .map(|l| l.join("\n"))
+        .unwrap_or_else(|| crate::text::escape_json_controls(&reply.to_string()));
+    crate::finish_stdout(writeln!(out, "{output}"))?;
+    Ok(if reply["ok"] == true {
+        CliExit::Ok
+    } else {
+        CliExit::Runtime
+    })
 }
 
 fn text(value: &Value) -> String {
@@ -610,17 +583,9 @@ mod tests {
             "--json",
         ]
         .map(str::to_owned);
-        assert!(matches!(
-            MatterCommand::parse(&args),
-            Some(MatterCommand {
-                action: Action::Comment {
-                    operation_id: Some(_),
-                    ..
-                },
-                json: true,
-                ..
-            })
-        ));
+        let command = MatterCommand::parse(&args).unwrap();
+        assert_eq!(command.flags.get("operation-id"), Some("retry"));
+        assert_eq!(command.flags.get("json"), Some("true"));
         assert!(
             MatterCommand::parse(&["list".into(), "--text".into(), "comment".into()]).is_none()
         );

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { afterEach, beforeEach, test } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -153,4 +155,60 @@ test('listRuns reuses in-memory cache until a run mutation invalidates it', () =
     ['run-a2'],
   );
   assert.deepEqual(store.listRuns().map((run) => run.runId), ['run-a2', 'run-b1', 'run-a1']);
+});
+
+test('every legacy writer preserves fenced and corrupt files byte for byte', () => {
+  const file = path.join(root, 'definitions.json');
+  const definition = store.createDefinition(definitionInput(), { automationId: 'pre-cutover' });
+  const run = store.createRun(runInput(definition), { runId: 'existing' });
+  store.setRuntimeState({ globallyPaused: true });
+  const before = JSON.parse(readFileSync(file, 'utf8'));
+  const runFile = path.join(root, 'runs', 'existing.json');
+  const runtimeFile = path.join(root, 'runtime.json');
+  const originalRun = readFileSync(runFile);
+  const originalRuntime = readFileSync(runtimeFile);
+  for (const [bytes, code] of [
+    [JSON.stringify({ ...before, schemaVersion: 2, minimumWriterVersion: 2 }), 'AUTOMATION_WRITER_VERSION_UNSUPPORTED'],
+    [JSON.stringify({ ...before, minimumWriterVersion: 2 }), 'AUTOMATION_WRITER_VERSION_UNSUPPORTED'],
+    [JSON.stringify({ ...before, schemaVersion: 3 }), 'AUTOMATION_WRITER_VERSION_UNSUPPORTED'],
+    ['{broken', 'AUTOMATION_DEFINITIONS_CORRUPT'],
+    ['null', 'AUTOMATION_DEFINITIONS_CORRUPT'],
+  ]) {
+    writeFileSync(file, bytes);
+    for (const write of [
+      () => store.createDefinition(definitionInput(), { automationId: 'post-cutover' }),
+      () => store.replaceDefinition({ ...definition, version: 2 }),
+      () => store.updateDefinition(definition.automationId, 1, { name: 'edited' }),
+      () => store.updateDefinitionRuntimeFacts(definition.automationId, { status: 'paused' }),
+      () => store.createRun(runInput(definition)),
+      () => store.updateRun(run.runId, { status: 'failed' }),
+      () => store.deleteRun(run.runId),
+      () => store.setRuntimeState({ globallyPaused: false }),
+    ]) assert.throws(write, { code });
+    assert.equal(readFileSync(file, 'utf8'), bytes);
+    assert.deepEqual(readFileSync(runFile), originalRun);
+    assert.deepEqual(readFileSync(runtimeFile), originalRuntime);
+  }
+});
+
+test('writer waiting behind cutover observes the new floor after lock acquisition', async () => {
+  store.createDefinition(definitionInput(), { automationId: 'A' });
+  const file = path.join(root, 'definitions.json');
+  const fenced = JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), schemaVersion: 2, minimumWriterVersion: 2 });
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { writeFileSync } from 'node:fs';
+    import { withRecoverableDirectoryLock } from ${JSON.stringify(new URL('./model-config-file.mjs', import.meta.url).href)};
+    const [file, contents] = process.argv.slice(1);
+    withRecoverableDirectoryLock(file, () => {
+      process.stdout.write('holding');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      writeFileSync(file, contents);
+    });
+  `, file, fenced], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = once(holder, 'exit');
+  await Promise.race([once(holder.stdout, 'data'), exited.then(() => { throw new Error('cutover exited before locking'); })]);
+  assert.throws(() => store.createDefinition(definitionInput(), { automationId: 'B' }),
+    { code: 'AUTOMATION_WRITER_VERSION_UNSUPPORTED' });
+  assert.equal((await exited)[0], 0);
+  assert.equal(readFileSync(file, 'utf8'), fenced);
 });

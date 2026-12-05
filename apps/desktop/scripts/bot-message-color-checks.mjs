@@ -22,8 +22,10 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
   const reply = page.locator('#bot-msg-rc-message-9999');
   const changeColor = async color => {
     await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-    await page.getByRole('tab', { name: '设置', exact: true }).click();
-    const swatch = page.locator('.bot-avatar-color');
+    await page.getByRole('tab', { name: '通用', exact: true }).click();
+    await page.getByRole('button', { name: '更换形象', exact: true }).click();
+    const workshop = page.getByRole('dialog', { name: '小猫形象工坊' });
+    const swatch = workshop.locator('.bot-avatar-color');
     const index = BOT_AVATAR_COLORS.indexOf(color);
     assert.ok(index >= 0);
     await swatch.nth(index).click();
@@ -31,6 +33,8 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
       await window.peerAgent.projectAgentGet({ workspaceId: id })
     ).item.profile.avatar.color, workspaceId), value => value === color);
     await until(() => swatch.nth(index).getAttribute('aria-pressed'), value => value === 'true');
+    await workshop.getByRole('button', { name: '完成', exact: true }).click();
+    await workshop.waitFor({ state: 'detached' });
     await page.locator(BOT_DETAIL_CLOSE).click();
     await until(() => page.locator('.bot-convo').evaluate(node => node.style.getPropertyValue('--bot-message-accent')), value => value === resolveCatTheme(color).accent);
   };
@@ -118,7 +122,7 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
     await changeColor(original.avatar.color);
     assert.equal(await updateHead(original.avatar.head ?? 'none'), true);
     await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-    await page.getByRole('tab', { name: '概况', exact: true }).click();
+    await page.getByRole('tab', { name: '通用', exact: true }).click();
     await page.locator(BOT_DETAIL_CLOSE).click();
     await page.evaluate(original => {
       for (const key of ['theme', 'palette']) if (original[key] === undefined) delete document.documentElement.dataset[key]; else document.documentElement.dataset[key] = original[key];

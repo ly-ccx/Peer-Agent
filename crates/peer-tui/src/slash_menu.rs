@@ -51,6 +51,13 @@ impl SlashItem {
 
 pub static BOT_SLASH_ITEMS: &[SlashItem] = &[
     SlashItem {
+        command: "/new",
+        desc_zh: "新开对话（全局 Bot）",
+        desc_en: "New conversation (global bot)",
+        keywords: "new conversation context 新对话",
+        shortcut: "",
+    },
+    SlashItem {
         command: "/bots",
         desc_zh: "切换机器人列表",
         desc_en: "Browse project bots",

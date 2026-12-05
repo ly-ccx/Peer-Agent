@@ -7,8 +7,9 @@ const read = (path: string) => readFile(new URL(path, root), 'utf8');
 const memoryTab = 'project-agent/drawer/MemoryTab.tsx';
 
 const businessFiles = [
-  'app/components/AppshotsPanel.tsx',
-  'app/components/LlmSettingsPanel.tsx',
+  'app/components/ModelCompatibilityFields.tsx',
+  'project-agent/workspace/WorkspaceRoutines.tsx',
+  'project-agent/workspace/GroupEditor.tsx',
   'app/components/McpSettingsPanel.tsx',
   'app/components/ModelCatalogDialog.tsx',
   'automations/AutomationCenter.tsx',
@@ -63,7 +64,7 @@ test('boolean control CSS uses only declared Peer Frost tokens and all required 
   }
 });
 
-test('all product boolean usages follow the 14 Switch and 2 Checkbox semantic matrix', async () => {
+test('all product boolean usages follow the 14 Switch and 3 Checkbox semantic matrix', async () => {
   const sources = await Promise.all(businessFiles.map(read));
   const joined = sources.join('\n');
 
@@ -78,7 +79,7 @@ test('all product boolean usages follow the 14 Switch and 2 Checkbox semantic ma
   assert.deepEqual([...controls[1].matchAll(/\bkey: '([^']+)'/g)].map(match => match[1]), [
     'globalEnabled', 'projectEnabled', 'autoCurate', 'learnPreferences',
   ]);
-  assert.equal((joined.match(/<Checkbox\b/g) ?? []).length, 2);
+  assert.equal((joined.match(/<Checkbox\b/g) ?? []).length, 3);
   assert.equal(joined.includes('type="checkbox"'), false);
   assert.equal(joined.includes('role="switch"'), false);
 

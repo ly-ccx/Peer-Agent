@@ -9,8 +9,6 @@ const expected = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
-  'apps/tui/package.json',
-  'packages/chat-kernel/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
@@ -19,12 +17,12 @@ const packageJsonFiles = [
   'packages/runtime-sdk/package.json',
   'packages/runtime-node/package.json',
   'packages/interactive-content/package.json',
-  'packages/task-thread/package.json',
   'packages/ui/package.json',
 ];
 
 const cargoPackages = [
   ['peer-credential-helper', 'crates/peer-credential-helper/Cargo.toml'],
+  ['peer-browser', 'crates/peer-browser/Cargo.toml'],
   ['peer-protocol', 'crates/peer-protocol/Cargo.toml'],
   ['peer-store', 'crates/peer-store/Cargo.toml'],
   ['peer-runtime', 'crates/peer-runtime/Cargo.toml'],

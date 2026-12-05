@@ -1,5 +1,8 @@
 //! Bounded ADR 143 projection for the Bot tool and local RPC clients.
-use crate::{BotProfile, BotProfileStore, ProjectError, SessionSupervisor, is_valid_workspace_id};
+use crate::{
+    BotProfile, BotProfileStore, ProjectError, SessionSupervisor, is_valid_workspace_id,
+    obligation::CoordinationBuckets,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use peer_protocol::{
     CoordinationArtifactRef, CoordinationExchangeItem, CoordinationLogPage, CoordinationLogQuery,
@@ -13,6 +16,8 @@ use std::{collections::HashMap, path::Path};
 
 const OUT_OF_SCOPE: &str = "out_of_scope";
 const CURSOR: &str = "coordination_cursor_invalid";
+
+type CoordinationProjection = (CoordinationBuckets, Option<String>);
 
 pub(crate) fn coordination_head(home: &Path, workspace: &str) -> Option<Value> {
     let path = home
@@ -144,7 +149,7 @@ pub(crate) fn canonical_projection(
     home: &Path,
     ws: &str,
     buckets: &[&str],
-) -> Result<crate::obligation::CoordinationBuckets, ProjectError> {
+) -> Result<CoordinationBuckets, ProjectError> {
     Ok(canonical_projection_with_generation(home, ws, buckets)?.0)
 }
 
@@ -152,7 +157,7 @@ fn canonical_projection_with_generation(
     home: &Path,
     ws: &str,
     buckets: &[&str],
-) -> Result<(crate::obligation::CoordinationBuckets, Option<String>), ProjectError> {
+) -> Result<CoordinationProjection, ProjectError> {
     if coordination_erasure_pending(home, ws) {
         return Err(ProjectError::code("coordination_read_recovering"));
     }
@@ -254,6 +259,48 @@ pub fn coordination_log(
     home: &Path,
     query: &CoordinationLogQuery,
 ) -> Result<CoordinationLogPage, ProjectError> {
+    read_coordination_log(home, query, canonical_projection_with_generation)
+}
+
+pub(crate) fn published_matter_coordination_log(
+    home: &Path,
+    query: &CoordinationLogQuery,
+) -> Result<CoordinationLogPage, ProjectError> {
+    read_coordination_log(home, query, published_matter_snapshot)
+}
+
+fn published_matter_snapshot(
+    home: &Path,
+    workspace: &str,
+    buckets: &[&str],
+) -> Result<CoordinationProjection, ProjectError> {
+    let head = coordination_head(home, workspace)
+        .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;
+    let generation = head["generation"]
+        .as_str()
+        .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;
+    // Matter activity presents already-admitted source records. The last
+    // published snapshot can supply them while the next revision is indexed.
+    // Only a snapshot from the current journal generation is admissible.
+    let state = crate::obligation::read_published_coordination_snapshot(
+        home, workspace, buckets, generation,
+    )?;
+    if coordination_erasure_pending(home, workspace)
+        || coordination_head(home, workspace)
+            .and_then(|head| head["generation"].as_str().map(str::to_owned))
+            .as_deref()
+            != Some(generation)
+    {
+        return Err(ProjectError::code("coordination_read_recovering"));
+    }
+    Ok((state, Some(generation.to_owned())))
+}
+
+fn read_coordination_log(
+    home: &Path,
+    query: &CoordinationLogQuery,
+    snapshot: fn(&Path, &str, &[&str]) -> Result<CoordinationProjection, ProjectError>,
+) -> Result<CoordinationLogPage, ProjectError> {
     let profile = authorized_profile(home, &query.workspace_id)?;
     let parent = profile
         .agent_conversation_id
@@ -288,7 +335,7 @@ pub fn coordination_log(
     if plans.is_empty() {
         return Err(ProjectError::code(OUT_OF_SCOPE));
     }
-    let memory_scope = peer_protocol::memory::MemoryScopeKey::project(&query.workspace_id)
+    let memory_scope = crate::bot_memory_scope(home, &query.workspace_id)
         .map_err(|_| ProjectError::code(OUT_OF_SCOPE))?;
     let memory_epoch = || {
         peer_store::memory_governance::MemoryGovernance::existing_revocation_epoch(
@@ -298,8 +345,7 @@ pub fn coordination_log(
         .map_err(|_| ProjectError::code("coordination_read_recovering"))
     };
     let revocation = memory_epoch()?;
-    let (state, generation) =
-        canonical_projection_with_generation(home, &query.workspace_id, &["parentCoordination"])?;
+    let (state, generation) = snapshot(home, &query.workspace_id, &["parentCoordination"])?;
     let bucket = state
         .get("parentCoordination")
         .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;

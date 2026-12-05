@@ -52,6 +52,8 @@ fn classic_domains() -> Vec<String> {
         "classic.conversations".into(),
         "classic.usage".into(),
         "classic.skills".into(),
+        "routine".into(),
+        "group.chat".into(),
         "classic.mcp".into(),
         "classic.llm".into(),
         "project.memory".into(),
@@ -63,12 +65,15 @@ fn classic_domains() -> Vec<String> {
     ]
 }
 
+pub type RoutineClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct CoreServerConfig {
     pub version: String,
     pub data_home: PathBuf,
     pub reverse_request_timeout: Duration,
     pub model_loader: Option<ModelLoader>,
+    pub routine_clock: Option<RoutineClock>,
 }
 
 impl fmt::Debug for CoreServerConfig {
@@ -89,6 +94,7 @@ impl CoreServerConfig {
             data_home,
             reverse_request_timeout: DEFAULT_REVERSE_TIMEOUT,
             model_loader: None,
+            routine_clock: None,
         }
     }
 }
@@ -113,7 +119,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 type PendingMap = HashMap<String, oneshot::Sender<Result<Value, RpcError>>>;
 
+/// One connection owns both the reverse-call ID and its cancellation frame.
+struct PendingReverseCall {
+    pending: Arc<Mutex<PendingMap>>,
+    writer: FrameWriter,
+    id: String,
+    sent: bool,
+}
+
+impl Drop for PendingReverseCall {
+    fn drop(&mut self) {
+        let unresolved = self
+            .pending
+            .lock()
+            .is_ok_and(|mut map| map.remove(&self.id).is_some());
+        if self.sent
+            && unresolved
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let writer = self.writer.clone();
+            let notice =
+                json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":self.id}});
+            // Backpressure on cancellation must not extend the caller's deadline.
+            runtime.spawn(async move {
+                let _ = writer.send_value(&notice).await;
+            });
+        }
+    }
+}
+
 struct ClientSlot {
+    desktop_browser: Option<peer_browser::host_bridge::DesktopRegistration>,
     writer: FrameWriter,
     initialized: bool,
     client_info: Option<crate::protocol::ClientInfo>,
@@ -125,6 +161,7 @@ pub struct PeerHub {
     next_client_id: AtomicU64,
     next_host_call_id: AtomicU64,
     clients: Mutex<HashMap<u64, ClientSlot>>,
+    presence_runtime: Mutex<std::sync::Weak<ProjectHostRuntime>>,
 }
 
 impl PeerHub {
@@ -133,6 +170,7 @@ impl PeerHub {
             next_client_id: AtomicU64::new(1),
             next_host_call_id: AtomicU64::new(1),
             clients: Mutex::new(HashMap::new()),
+            presence_runtime: Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -142,6 +180,7 @@ impl PeerHub {
             guard.insert(
                 client_id,
                 ClientSlot {
+                    desktop_browser: None,
                     writer,
                     initialized: false,
                     client_info: None,
@@ -284,6 +323,12 @@ impl PeerHub {
                 .filter(|slot| slot.initialized)
                 .map(|slot| (slot.writer.clone(), Arc::clone(&slot.pending)))
         };
+
+        if method.starts_with("host.browser.") {
+            let id = preferred_client_id?;
+            guard.get(&id)?.desktop_browser.as_ref()?;
+            return pick_slot(id);
+        }
 
         if method == "host.ping" {
             if let Some(id) = preferred_client_id
@@ -440,6 +485,23 @@ impl RpcPeer {
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
+        if matches!(
+            method,
+            "project.bot.changed"
+                | "project.bot.conversationChanged"
+                | "project.bot.activity"
+                | "project.matter.changed"
+                | "group.chat.changed"
+                | "project.bot.globalPreferences.changed"
+        ) && let Some(runtime) = self
+            .hub
+            .presence_runtime
+            .lock()
+            .ok()
+            .and_then(|runtime| runtime.upgrade())
+        {
+            runtime.invalidate_presence(method, &params);
+        }
         self.hub.broadcast_notification(method, params).await
     }
 
@@ -499,50 +561,69 @@ impl RpcPeer {
             "method": method,
             "params": params,
         });
-        if let Err(err) = writer.send_value(&payload).await {
-            if let Ok(mut map) = pending.lock() {
-                map.remove(&id);
-            }
-            return Err(RpcError::host_call_failed(
-                format!("Failed to write host request: {err}"),
-                None,
-            ));
-        }
-
-        let sleep_timer = tokio::time::sleep(timeout);
-        tokio::pin!(sleep_timer);
-
-        let remove_pending = || {
-            if let Ok(mut map) = pending.lock() {
-                map.remove(&id);
-            }
+        let mut call = PendingReverseCall {
+            pending,
+            writer,
+            id,
+            sent: false,
         };
-
-        tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => {
-                remove_pending();
-                Err(RpcError::shutting_down())
-            }
-            _ = cancel.cancelled() => {
-                remove_pending();
-                Err(RpcError::host_call_failed("Host request cancelled", None))
-            }
-            _ = &mut sleep_timer => {
-                remove_pending();
+        let exchange = async {
+            call.writer.send_value(&payload).await.map_err(|err| {
+                RpcError::host_call_failed(format!("Failed to write host request: {err}"), None)
+            })?;
+            call.sent = true;
+            rx.await.unwrap_or_else(|_| {
                 Err(RpcError::host_call_failed(
-                    format!("Host request '{method}' timed out"),
-                    None,
-                ))
-            }
-            res = rx => match res {
-                Ok(inner) => inner,
-                Err(_) => Err(RpcError::host_call_failed(
                     format!("Host request '{method}' closed before reply"),
                     None,
-                )),
-            }
+                ))
+            })
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(RpcError::shutting_down()),
+            _ = cancel.cancelled() => Err(RpcError::host_call_failed("Host request cancelled", None)),
+            _ = tokio::time::sleep(timeout) => Err(RpcError::host_call_failed(
+                format!("Host request '{method}' timed out"), None)),
+            res = exchange => res,
         }
+    }
+}
+
+impl peer_browser::host_bridge::DesktopPort for RpcPeer {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        params: Value,
+        cancel: &'a CancellationToken,
+        limit: Duration,
+    ) -> peer_browser::host_bridge::BoxFuture<'a, Result<Value, peer_browser::BrowserError>> {
+        Box::pin(async move {
+            self.call_host_with_timeout(method, params, limit, cancel)
+                .await
+                .map_err(|err| {
+                    use peer_browser::BrowserError;
+                    if cancel.is_cancelled() {
+                        return BrowserError::Cancelled;
+                    }
+                    match err.message.as_str() {
+                        "BROWSER_CANCELLED" | "Host request cancelled" => BrowserError::Cancelled,
+                        "BROWSER_OWNER_MISMATCH" | "BROWSER_SCOPE_DENIED" => {
+                            BrowserError::OriginDenied
+                        }
+                        "BROWSER_HOST_UNAVAILABLE" => BrowserError::GuiUnavailable,
+                        "BROWSER_GUEST_UNREGISTERED" | "BROWSER_GUEST_UNAVAILABLE" => {
+                            BrowserError::TargetKindUnavailable
+                        }
+                        "BROWSER_TARGET_BUSY" => BrowserError::Busy,
+                        "PAUSED" => BrowserError::Paused,
+                        "STALE" => BrowserError::StaleElementRef,
+                        "UNSUPPORTED" => BrowserError::UnsupportedCapability,
+                        message if message.ends_with("timed out") => BrowserError::Timeout,
+                        _ => BrowserError::Disconnected,
+                    }
+                })
+        })
     }
 }
 
@@ -652,6 +733,7 @@ pub struct CoreEngine {
     pub streams: ClassicStreamRegistry,
     pub goals: ClassicGoalRegistry,
     pub project_host: Arc<ProjectHostRuntime>,
+    routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
     local_tx: mpsc::UnboundedSender<LocalJob>,
     local_stop: CancellationToken,
@@ -723,6 +805,18 @@ impl CoreEngine {
             )
             .map_err(|err| io::Error::other(err.detail))?,
         );
+        if let Ok(mut runtime) = hub.presence_runtime.lock() {
+            *runtime = Arc::downgrade(&project_host);
+        }
+        project_host.start_presence();
+        let routine_wake = Arc::new(Notify::new());
+        if let Some(clock) = config.routine_clock.clone() {
+            project_host.set_routine_clock(clock);
+        }
+        if daemon_meta.is_some() {
+            project_host.start_groups();
+            project_host.start_routines(Arc::clone(&routine_wake));
+        }
 
         Ok(Arc::new(Self {
             config,
@@ -737,6 +831,7 @@ impl CoreEngine {
             streams: ClassicStreamRegistry::new(),
             goals: ClassicGoalRegistry::new(),
             project_host,
+            routine_wake,
             project_io: Arc::new(ProjectIo::default()),
             local_tx,
             local_stop,
@@ -756,6 +851,7 @@ impl CoreEngine {
             started_at: self.started_at,
             engine: Arc::clone(self),
             client_id,
+            browser_discovery_stop: self.shutdown.child_token(),
             peer: RpcPeer::new(
                 Arc::clone(&self.hub),
                 Some(client_id),
@@ -777,8 +873,12 @@ impl CoreEngine {
     }
 
     async fn drain_background(&self) {
-        while self.active_background.load(Ordering::SeqCst) > 0 {
-            self.background_done.notified().await;
+        loop {
+            let done = self.background_done.notified();
+            if self.active_background.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            done.await;
         }
     }
 
@@ -811,6 +911,7 @@ pub struct ServerContext {
     pub started_at: Instant,
     engine: Arc<CoreEngine>,
     client_id: u64,
+    pub(crate) browser_discovery_stop: CancellationToken,
     pub peer: RpcPeer,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -824,6 +925,16 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
+    pub(crate) fn daemon_runtime(&self) -> bool {
+        self.engine.daemon_meta.is_some()
+    }
+    pub(crate) async fn project_write_guard(
+        &self,
+        params: &Value,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.engine.project_io.write_key(params).await
+    }
+
     pub fn snapshot_external_capabilities(
         &self,
     ) -> Result<Vec<ExternalCapabilityManifest>, RpcError> {
@@ -853,7 +964,7 @@ impl ServerContext {
     }
 
     fn initialize(&self, params_value: Value) -> Result<Value, RpcError> {
-        let params: InitializeParams = serde_json::from_value(params_value)
+        let mut params: InitializeParams = serde_json::from_value(params_value)
             .map_err(|err| RpcError::invalid_params(format!("Invalid initialize params: {err}")))?;
         params.validate()?;
 
@@ -868,6 +979,12 @@ impl ServerContext {
                 ));
             }
         }
+        // Older Desktop clients can still connect with their other capabilities.
+        // Retired external-browser tools cannot re-enter the runtime projection.
+        params.external_capabilities.retain(|cap| {
+            !cap.capability_id.starts_with("local.web.external.")
+                && !cap.alias.starts_with("browser_external_")
+        });
         let aliases: Vec<String> = params
             .external_capabilities
             .iter()
@@ -989,13 +1106,167 @@ impl ServerContext {
         }
         if matches!(
             method,
+            "browser.host.checkObservation" | "browser.host.revokeObservation"
+        ) {
+            let revoke = method == "browser.host.revokeObservation";
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Request {
+                connection: String,
+                bot: String,
+                conversation: String,
+                tool_call_id: String,
+                document_epoch: u64,
+                origin: String,
+            }
+            let request: Request = serde_json::from_value(params)
+                .map_err(|_| RpcError::invalid_params("Invalid observation scope"))?;
+            let registered = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|slot| slot.desktop_browser.as_ref())
+                .is_some_and(|host| host.generation() == request.connection);
+            if !registered {
+                return Err(RpcError::unauthorized("Registered Desktop host required"));
+            }
+            let home = self.config.data_home.clone();
+            let current = tokio::task::spawn_blocking(move || {
+                use peer_store::vault_rules::browser::destination;
+                let store = peer_store::PolicyStore::new(&home);
+                let classic_workspace =
+                    if peer_store::vault_rules::browser::is_classic_owner(&request.bot) {
+                        let meta = peer_store::ConversationStore::new(&home)
+                            .read_metadata(&request.conversation)
+                            .ok()?
+                            .metadata?;
+                        let workspace = PathBuf::from(meta["workspacePath"].as_str()?);
+                        if peer_store::vault_rules::browser::classic_owner(
+                            &workspace,
+                            &request.conversation,
+                        )
+                        .ok()?
+                            != request.bot
+                        {
+                            return None;
+                        }
+                        Some(workspace)
+                    } else {
+                        None
+                    };
+                let gate = match &classic_workspace {
+                    Some(workspace) => store.classic_image_gate(workspace, &request.conversation),
+                    None => store.browser_image_gate(&request.bot),
+                }
+                .ok()?;
+                let receipt = gate
+                    .observation(&request.bot, &request.conversation, &request.tool_call_id)
+                    .ok()?;
+                let scope = receipt.observation.origin;
+                let target = peer_protocol::browser::TargetKind::EmbeddedWorkbench;
+                let matches = receipt.document_epoch == request.document_epoch
+                    && scope.target_kind == target
+                    && destination(&request.origin, target, &scope.profile_id)
+                        .ok()
+                        .as_ref()
+                        == Some(&scope);
+                if !matches || !revoke {
+                    return Some(matches);
+                }
+                drop(gate);
+                // The write transaction independently verifies the immutable call and owner binding.
+                let operation = format!("revoke-{}", request.tool_call_id);
+                let result = match classic_workspace {
+                    Some(workspace) => store.revoke_classic_browser_call(
+                        &workspace,
+                        &request.conversation,
+                        &request.tool_call_id,
+                        &operation,
+                    ),
+                    None => store.revoke_browser_call(
+                        &request.bot,
+                        &request.conversation,
+                        &request.tool_call_id,
+                        &operation,
+                    ),
+                }
+                .ok()?;
+                result["ok"].as_bool()
+            })
+            .await
+            .unwrap_or(None)
+            .unwrap_or(false);
+            return Ok(if revoke {
+                json!({"revoked":current})
+            } else {
+                json!({"current":current})
+            });
+        }
+        if matches!(
+            method,
+            "browser.control" | "project.memory.purge" | "memory.consolidate"
+        ) || (method == "project.bot.submitInput" && params.get("browserSelection").is_some())
+        {
+            let interactive = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|s| s.client_info.as_ref())
+                .is_some_and(|c| matches!(c.name.as_str(), "peer-desktop" | "peer-cli"));
+            if !interactive {
+                return Err(RpcError::unauthorized("Interactive local host required"));
+            }
+            if method == "browser.control" {
+                return crate::browser_control::handle(self, params).await;
+            }
+        }
+        if method == "browser.host.register" {
+            if params != json!({}) {
+                return Err(RpcError::invalid_params(
+                    "Unexpected registration parameters",
+                ));
+            }
+            let mut clients = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("peer hub lock poisoned"))?;
+            let slot = clients
+                .get_mut(&self.client_id)
+                .ok_or_else(RpcError::shutting_down)?;
+            if slot
+                .client_info
+                .as_ref()
+                .is_none_or(|client| client.name != "peer-desktop")
+            {
+                return Err(RpcError::unauthorized("Desktop host required"));
+            }
+            let desktop = slot.desktop_browser.get_or_insert_with(|| {
+                peer_browser::host_bridge::DesktopRegistration::install(
+                    &self.config.data_home,
+                    Arc::new(self.peer.clone()),
+                )
+            });
+            return Ok(json!({"connection":desktop.generation()}));
+        }
+        if matches!(
+            method,
             "project.memory.pin"
                 | "project.memory.forget"
                 | "project.memory.restore"
                 | "project.memory.edit"
         ) {
             let status = memory_root_status(&self.config.data_home);
-            if status != MemoryRootStatus::Legacy {
+            if status != MemoryRootStatus::Legacy
+                && !(method == "project.memory.edit" && status == MemoryRootStatus::Published)
+            {
                 let mut error = RpcError::invalid_request("Memory writes are unavailable");
                 error.data = Some(serde_json::json!({ "code": status.code(), "readOnly": true }));
                 return Err(error);
@@ -1008,16 +1279,51 @@ impl ServerContext {
             && peer_store::ConversationStore::new(&self.config.data_home)
                 .read_metadata(id)
                 .is_ok_and(|snapshot| {
-                    snapshot
-                        .metadata
-                        .is_some_and(|meta| meta["role"] == "matter_thread")
+                    snapshot.metadata.is_some_and(|meta| {
+                        matches!(
+                            meta["role"].as_str(),
+                            Some("matter_thread" | "group_speaker" | "routine_run")
+                        )
+                    })
                 })
         {
             return Err(RpcError::unauthorized(
-                "Use the scoped project Matter thread",
+                "Use the scoped project conversation",
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if let Some(method) = method.strip_prefix("routine.") {
+            let ctx = Arc::clone(self);
+            let method = method.to_owned();
+            let reply =
+                tokio::task::spawn_blocking(move || crate::routines::handle(&ctx, &method, params))
+                    .await
+                    .map_err(|_| RpcError::internal_error("ROUTINE_UNAVAILABLE"))?;
+            if let Ok(value) = &reply
+                && value["ok"] == true
+            {
+                let id = value["routine"]["id"]
+                    .as_str()
+                    .or_else(|| value["run"]["routineId"].as_str());
+                let revision = value["routine"]["revision"]
+                    .as_u64()
+                    .or_else(|| value["run"]["definitionRevision"].as_u64());
+                if let Some((id, revision)) = id.zip(revision) {
+                    let _ = self
+                        .peer
+                        .notify(
+                            "routine.changed",
+                            json!({"routineId":id,"revision":revision}),
+                        )
+                        .await;
+                }
+            }
+            self.engine.routine_wake.notify_one();
+            return reply;
+        }
+        if let Some(method) = method.strip_prefix("group.chat.") {
+            return crate::group_chat::handle(self, method, params).await;
+        }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
             return self
                 .engine
@@ -1130,6 +1436,9 @@ impl ServerContext {
             "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self),
             "classic.skills.list" => classic_skills::handle_list(self, params),
             "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),
+            "classic.skills.saveFromPrompt" => {
+                classic_skills::handle_save_from_prompt(self, params)
+            }
             "classic.skills.enable" => classic_skills::handle_set_enabled(self, params, true),
             "classic.skills.disable" => classic_skills::handle_set_enabled(self, params, false),
             "classic.skills.listAvailable" => classic_skills::handle_list_available(self, params),
@@ -1160,6 +1469,13 @@ impl ServerContext {
             }
             "project.bot.hostConfigure" => {
                 project_bot_live::handle_host_configure(self, params).await
+            }
+            "project.bot.ensureGlobal" => project_bot_live::handle_ensure_global(self, params),
+            "project.bot.globalPreferences.get" => {
+                project_bot_live::handle_global_preferences(self)
+            }
+            "project.bot.globalPreferences.update" => {
+                project_bot_live::handle_update_global_preferences(self, params).await
             }
             "project.bot.create" => project_bot_live::handle_create(self, params).await,
             "project.bot.delete" => project_bot_live::handle_delete(self, params).await,
@@ -1436,6 +1752,7 @@ where
     if stop_daemon {
         engine.shutdown.cancel();
     }
+    context.browser_discovery_stop.cancel();
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}
@@ -1536,4 +1853,159 @@ fn extract_raw_request_id(frame: &[u8]) -> Value {
         }
     }
     Value::Null
+}
+
+#[cfg(test)]
+mod reverse_cancellation_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn timed_out_and_cancelled_calls_notify_only_the_selected_connection() {
+        let hub = Arc::new(PeerHub::new());
+        let (writer, reader) = tokio::io::duplex(8192);
+        let writer = FrameWriterHandle::spawn(writer);
+        let id = hub.register_client(writer.writer());
+        hub.clients
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .initialized = true;
+        let peer = RpcPeer::new(
+            hub.clone(),
+            Some(id),
+            CancellationToken::new(),
+            Duration::from_secs(3),
+        );
+        let mut frames = BufReader::new(reader).lines();
+        for explicit in [true, false] {
+            let cancel = CancellationToken::new();
+            let call = {
+                let peer = peer.clone();
+                let token = cancel.clone();
+                tokio::spawn(async move {
+                    peer.call_host_with_timeout(
+                        "host.ping",
+                        json!({}),
+                        if explicit {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_millis(40)
+                        },
+                        &token,
+                    )
+                    .await
+                })
+            };
+            let request: Value =
+                serde_json::from_str(&frames.next_line().await.unwrap().unwrap()).unwrap();
+            if explicit {
+                cancel.cancel();
+            }
+            assert!(call.await.unwrap().is_err());
+            let notice: Value =
+                serde_json::from_str(&frames.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                notice,
+                json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":request["id"]}})
+            );
+            hub.resolve_pending(
+                id,
+                request["id"].as_str().unwrap(),
+                &json!({"result":"late"}),
+            );
+            assert!(
+                hub.clients.lock().unwrap()[&id]
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        hub.unregister_client(id);
+        writer.finish().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::classic::ResolvedTurnModel;
+    use peer_runtime::model::{ModelConfig, NativeModel, wire::Wire};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn shutdown_drains_the_in_flight_project_wake_and_settles_its_execution() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        config.model_loader = Some(Arc::new(move |_, _, _, _, _| {
+            let endpoint = endpoint.clone();
+            Box::pin(async move {
+                Ok(ResolvedTurnModel {
+                    provider_id: "wake-test".into(),
+                    effort: "low".into(),
+                    model: NativeModel::new(
+                        ModelConfig {
+                            endpoint,
+                            provider: "openai".into(),
+                            model: "wake-test".into(),
+                            wire: Wire::Chat,
+                            generation: Default::default(),
+                        },
+                        None,
+                        Duration::from_secs(30),
+                    )
+                    .unwrap(),
+                })
+            })
+        }));
+        let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
+        let host = engine.project_host.host();
+        let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let scope = &entry.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        host.inbox()
+            .append(
+                scope,
+                &[json!({"eventId":"shutdown-test","kind":"objective_signal"})],
+            )
+            .unwrap();
+        engine
+            .project_host
+            .configure(json!({"enabled": true}))
+            .await
+            .unwrap();
+        let (_socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let read_execution = || {
+            host.conversations()
+                .read_conversation_execution(&conversation)
+                .unwrap()
+                .unwrap()
+        };
+        let active = read_execution();
+        assert!(!active.permits_new_run());
+        let returned_while_active = tokio::select! {
+            biased;
+            _ = engine.drain_background() => true,
+            _ = std::future::ready(()) => false,
+        };
+        engine.shutdown_and_drain().await;
+        let stopped = read_execution();
+        assert!(
+            !returned_while_active,
+            "shutdown drain ignored an active wake: {stopped:?}"
+        );
+        assert_eq!(stopped.identity, active.identity);
+        assert!(stopped.permits_new_run(), "{stopped:?}");
+    }
 }

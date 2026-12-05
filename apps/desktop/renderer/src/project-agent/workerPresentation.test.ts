@@ -14,6 +14,8 @@ import type { BotListItem, BotProfile } from '@peer-agent/protocol';
 import { normalizeBotMessage } from './state/botConversationState.ts';
 import { readDrawerSession } from './state/drawerState.ts';
 import * as status from './state/workerStatus.ts';
+import { formatBotListTime } from './state/botListState.ts';
+import { sidebarSubtaskOwner } from './state/sidebarSubtasks.ts';
 import * as drawerState from './state/drawerState.ts';
 import * as workPanelState from './state/botWorkPanelState.ts';
 import * as agentActivityState from './state/agentActivityState.ts';
@@ -47,7 +49,8 @@ const icons = {
   PeerIcon: ({ name, className }: { name: string; className?: string }) => createElement('svg', { 'data-icon': name, className }),
 };
 const { BotSidebarTasks } = loadComponent<{ BotSidebarTasks: typeof SidebarTree }>('./BotSidebarTasks.tsx', {
-  './ExecutorIcon': executors,
+  './state/botListState': { formatBotListTime },
+  './state/sidebarSubtasks': { sidebarSubtaskOwner },
   './state/workerStatus': status,
   './TaskExecutionDuration': { TaskExecutionDuration: () => null },
 });
@@ -98,6 +101,7 @@ const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorki
   '../styles/task-working-plan-strip.css': {},
 });
 const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/TaskWorkspaceView')>('./task-workspace/TaskWorkspaceView.tsx', {
+  './taskFollowUpDraft': await import('./task-workspace/taskFollowUpDraft.ts'),
   '@peer-agent/protocol': protocol,
   '../../clientApi': { clientApi: {} },
   '../../ui/icons': icons,
@@ -143,17 +147,17 @@ test('Peer executor defaults to 14px, uses unique transparent eye masks and can 
     /<mask|<linearGradient|motion-iridescent-flow/);
 });
 
-test('sidebar uses the cat as the only leading icon and confines flow to active worker states', () => {
+test('sidebar renders one semantic status dot and exposes the full worker status in each task label', () => {
   const cases = [
     { status: 'running', tone: 'active', label: '执行中' },
     { status: 'starting', tone: 'active', label: '执行中' },
-    { status: 'verifying', tone: 'active', label: '核验中' },
+    { status: 'verifying', tone: 'active', label: '正在核对结果' },
     { status: 'waiting_user', tone: 'warn', label: '待你确认' },
     { status: 'needs_user', tone: 'warn', label: '待你确认' },
     { status: 'result_ready', owner: 'user', reason: 'awaiting_human_gate', tone: 'warn', label: '待你确认' },
     { status: 'failed', tone: 'danger', label: '执行失败' },
-    { status: 'result_ready', owner: 'bot', reason: 'verification_failed', tone: 'danger', label: '核验未通过' },
-    { status: 'result_ready', owner: 'bot', reason: 'awaiting_acceptance_technical', tone: 'waiting', label: '等待主 Bot 汇报结果' },
+    { status: 'result_ready', owner: 'bot', reason: 'verification_failed', tone: 'danger', label: '结果未通过检查' },
+    { status: 'result_ready', owner: 'bot', reason: 'awaiting_acceptance_technical', tone: 'waiting', label: '等待主机器人汇报结果' },
     { status: 'queued', tone: 'queued' },
     { status: 'paused', tone: 'muted' },
     { status: 'accepted', tone: 'good', label: '已完成' },
@@ -171,33 +175,15 @@ test('sidebar uses the cat as the only leading icon and confines flow to active 
 
   const rows = [...markup.matchAll(/<button\b[^>]*data-session-id[^>]*>.*?<\/button>/g)].map(match => match[0]);
   assert.equal(rows.length, cases.length);
-  const definitionIds = new Set<string>();
   for (const [index, item] of cases.entries()) {
     const row = rows[index]!;
     assert.ok(row.includes(`data-task-tone="${item.tone}"`));
     if ('label' in item) {
       assert.ok(row.includes(`title="任务 ${index} · ${item.label}"`));
-      assert.ok(row.includes(`aria-label="任务 ${index} · ${item.label} · Peer 小猫 CLI"`));
+      assert.ok(row.includes(`aria-label="任务 ${index} · ${item.label}"`));
     }
-    assert.match(row, /"><svg[^>]*data-executor-kind="peer"[^>]*>.*<\/svg><span class="bot-sidebar-task-title">/);
-    assert.equal((row.match(/<svg\b/g) ?? []).length, 1);
-
-    const mask = row.match(/<mask id="([^"]+)"/)?.[1];
-    assert.ok(mask);
-    assert.equal(definitionIds.has(mask), false);
-    definitionIds.add(mask);
-    assert.ok(row.includes(`mask="url(#${mask})"`));
-    if (item.tone === 'active') {
-      const gradient = row.match(/<linearGradient id="([^"]+)"/)?.[1];
-      assert.ok(gradient);
-      assert.equal(definitionIds.has(gradient), false);
-      definitionIds.add(gradient);
-      assert.match(row, /class="motion-iridescent-flow"/);
-      assert.ok(row.includes(`fill="url(#${gradient}) currentColor"`));
-    } else {
-      assert.doesNotMatch(row, /<linearGradient|motion-iridescent-flow/);
-      assert.ok(row.includes('fill="currentColor"'));
-    }
+    assert.match(row, /<span class="bot-subtask-glyph" aria-hidden="true"><\/span><span class="bot-sidebar-task-title">/);
+    assert.doesNotMatch(row, /<svg|motion-iridescent-flow/);
   }
 });
 
@@ -242,7 +228,7 @@ test('inline workers prefer live status, keep the recorded fallback and retain u
   });
   const rows = replyTaskReferences(messages, indexBotWork([live], true));
   const markup = renderToStaticMarkup(createElement(ReplyTaskReferences, { rows, i18n, onOpen() {} }));
-  assert.match(markup, /data-session-id="review" data-tone="danger" title="复核变更 · 核验未通过"/);
+  assert.match(markup, /data-session-id="review" data-tone="danger" title="复核变更 · 结果未通过检查"/);
   assert.match(markup, /data-session-id="finished" data-tone="good" title="[^"]*已完成"/);
   assert.match(markup, /data-session-id="legacy" data-tone="muted"/);
   assert.equal((markup.match(/data-executor-kind="peer"/g) ?? []).length, 3);
@@ -346,12 +332,14 @@ test('Bot Touch Bar keeps the compact history log and a separate disclosure glyp
       trayMode = trayMode === 'history' ? null : 'history';
     },
   } satisfies Omit<import('./conversation/ComposerTouchBar').BotChatTouchBarProps, 'trayMode'>;
+  assert.equal(render({ ...props, trayMode }), null, 'the idle composer leaves history to the header');
+  const activeTasks = [{ sessionId: 'run', title: 'Review', status: 'running', updatedAt: '2026-01-01' }];
   const markupFor = (props: Parameters<typeof historyIcons.PeerIcon>[0]) => renderToStaticMarkup(createElement(historyIcons.PeerIcon, props));
-  const log = markupFor({ name: 'historyLog', size: 13, strokeWidth: 1.85 });
+  const log = markupFor({ name: 'historyLog', size: 13 });
   assert.ok(log.includes('d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10"'));
-  assert.notEqual(log, markupFor({ name: 'history', size: 13, strokeWidth: 1.85 }));
+  assert.notEqual(log, markupFor({ name: 'history', size: 13 }));
   for (const [expanded, chevron] of [[false, 'chevronUp'], [true, 'chevronDown']] as const) {
-    const [, right] = react.Children.toArray(render({ ...props, trayMode }).props.children);
+    const [, right] = react.Children.toArray(render({ ...props, activeTasks, trayMode }).props.children);
     assert.ok(react.isValidElement<{ children: react.ReactNode }>(right));
     const button = right.props.children;
     assert.ok(react.isValidElement<{ onClick: () => void }>(button));
@@ -382,7 +370,7 @@ test('task workspace Touch Bar animates only real execution or verification and 
   };
   const awaiting = renderWorkspace({ status: 'result_ready', verificationActive: false, followUp, workingPlan });
   assert.match(awaiting, /aria-label="执行计划"/);
-  assert.match(awaiting, /bot-tb-status-text">等待主 Bot 汇报结果/);
+  assert.match(awaiting, /bot-tb-status-text">等待主机器人汇报结果/);
   assert.match(awaiting, /title="撤回任务" aria-label="撤回任务"><svg data-icon="close"><\/svg><span>撤回<\/span>/);
   assert.doesNotMatch(awaiting, /motion-spin|>停止</);
   assert.doesNotMatch(renderWorkspace({ status: 'result_ready', cancelable: false, followUp }), /撤回任务/);
@@ -399,7 +387,7 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.doesNotMatch(verifying, /撤回任务/);
 
   const failed = renderWorkspace({ status: 'result_ready', followUp: { ...followUp, reason: 'verification_failed' } });
-  assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">核验未通过/);
+  assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">结果未通过检查/);
   assert.match(failed, /重新核验/);
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
 });
@@ -416,7 +404,7 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
   const row = (session: drawerState.DrawerSession) => renderToStaticMarkup(createElement(BotWorkSessionRow, {
     row: workPanelState.workPanelGroups(null, indexBotWork([session], true)).doing[0], now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
   }));
-  assert.match(row(awaiting), /aria-label="[^"]*等待主 Bot 汇报结果/);
+  assert.match(row(awaiting), /aria-label="[^"]*等待主机器人汇报结果/);
   assert.doesNotMatch(row(awaiting), /已生成结果|motion-spin|正在核对结果/);
   assert.match(row(verifying), /aria-label="[^"]*正在核对结果/);
   assert.match(row(verifying), /data-status="running"/);
@@ -428,16 +416,16 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
     expandedMore: false, i18n, onOpenTask() {}, onToggleMore() {},
   }));
   const awaitingRow = markup.match(/<button[^>]*data-session-id="awaiting".*?<\/button>/)?.[0] ?? '';
-  assert.match(awaitingRow, /data-task-tone="waiting" title="[^"]*等待主 Bot 汇报结果"/);
+  assert.match(awaitingRow, /data-task-tone="waiting" title="[^"]*等待主机器人汇报结果"/);
   assert.doesNotMatch(awaitingRow, /motion-iridescent-flow/);
-  assert.match(markup, /data-session-id="verifying" data-task-tone="active" title="[^"]*核验中"[^>]*><svg.*?class="motion-iridescent-flow"/);
+  assert.match(markup, /data-session-id="verifying" data-task-tone="active" title="[^"]*正在核对结果"[^>]*><span class="bot-subtask-glyph"/);
 
   const tray = renderToStaticMarkup(createElement(TouchBarTray, {
     mode: 'active', workspaceId: 'ws', botName: 'Peer', activeTasks: projection.items, historyTotalHint: 0,
     i18n, triggerRef: { current: null }, onClose() {}, onOpenTask() {}, onCiteTask() {},
   }));
-  assert.match(tray, /bot-tray-row-sub">等待主 Bot 汇报结果</);
-  assert.match(tray, /bot-tray-row-sub">核验中</);
+  assert.match(tray, /bot-tray-row-sub">等待主机器人汇报结果</);
+  assert.match(tray, /bot-tray-row-sub">正在核对结果</);
   assert.doesNotMatch(tray, /结果待确认/);
   assert.equal((tray.match(/class="motion-iridescent-flow"/g) ?? []).length, 1);
 });

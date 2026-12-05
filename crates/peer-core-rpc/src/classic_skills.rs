@@ -1,10 +1,65 @@
 //! Classic Skills RPC domain handlers (`classic.skills.*`).
 
 use crate::{protocol::RpcError, server::ServerContext};
-use peer_store::{StoreError, skill_manage};
+use peer_protocol::prompt_skill::{PromptSkillScope, SavePromptSkill};
+use peer_store::{ConversationStore, StoreError, skill_manage};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+pub fn handle_save_from_prompt(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let request: SavePromptSkill = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("Invalid skills.saveFromPrompt params"))?;
+    let root = match &request.destination {
+        PromptSkillScope::Global => ctx.config.data_home.clone(),
+        PromptSkillScope::Workspace { workspace_id } => {
+            let project = ctx
+                .project_host
+                .host()
+                .registry()
+                .get(workspace_id)
+                .map_err(|_| RpcError::internal_error("PROJECT_REGISTRY_UNAVAILABLE"))?;
+            let Some(project) = project else {
+                return Ok(serde_json::json!({ "ok": false, "code": "NOT_FOUND" }));
+            };
+            PathBuf::from(project.real_path)
+        }
+    };
+    let source = &request.source;
+    let public = match (
+        source.conversation_id.as_deref(),
+        source.group_chat_id.as_deref(),
+    ) {
+        (Some(id), None) => match ConversationStore::new(&ctx.config.data_home)
+            .read_committed_message(id, &source.message_id)
+        {
+            Ok(snapshot) => snapshot.history.messages.iter().any(|message| {
+                matches!(message["role"].as_str(), Some("user" | "assistant"))
+                    && matches!(
+                        message["kind"].as_str(),
+                        None | Some("user_input" | "agent_reply")
+                    )
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| !content.trim().is_empty())
+            }),
+            Err(StoreError::NotFound | StoreError::InvalidInput) => false,
+            Err(error) => return Err(map_store_error(error)),
+        },
+        (None, Some(group)) => {
+            peer_project_agent::group_chat::GroupChatOrchestrator::new(&ctx.config.data_home)
+                .has_public_message(group, &source.message_id)
+                .unwrap_or(false)
+        }
+        _ => {
+            return Ok(serde_json::json!({ "ok": false, "code": "INVALID_SKILL_SOURCE" }));
+        }
+    };
+    if !public {
+        return Ok(serde_json::json!({ "ok": false, "code": "NOT_FOUND" }));
+    }
+    skill_manage::save_from_prompt(&root, &request).map_err(map_store_error)
+}
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where

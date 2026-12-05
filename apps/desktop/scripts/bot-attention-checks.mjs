@@ -34,10 +34,11 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   await signal();
   await until(async () => (await read(first.workspaceId)).items.filter(item => item.kind === 'question').length, n => n === 1);
   const firstTotal = await count(first.workspaceId);
-  const firstRow = page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) });
-  await until(() => firstRow.locator('.bot-badge').allTextContents(), badges => badges.length === 1
+  const firstRow = page.locator(`.bot-row[id="bot-row-${first.workspaceId}"]`);
+  const firstBadge = firstRow.locator('.bot-badge');
+  await until(() => firstBadge.allTextContents(), badges => badges.length === 1
     && Number.parseInt(badges[0], 10) === firstTotal);
-  await firstRow.locator('.bot-badge').focus(); await page.keyboard.press('Enter');
+  await firstBadge.focus(); await page.keyboard.press('Enter');
   const panel = page.getByRole('dialog', { name: '需要你处理', exact: true }); await panel.waitFor();
   await until(() => panel.locator('.bot-attention-item').count(), count => count === firstTotal);
   assert.match(await panel.innerText(), /这次交付的处理方式/);
@@ -45,9 +46,26 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   await page.setViewportSize({ width: 1280, height: 860 }); await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await page.screenshot({ path: path.join(captureDirectory, 'attention-1280-dark.png'), animations: 'disabled' });
   await page.keyboard.press('Escape'); await panel.waitFor({ state: 'detached' });
-  assert.equal(await firstRow.locator('.bot-badge').evaluate(node => document.activeElement === node), true);
+  assert.equal(await firstBadge.evaluate(node => document.activeElement === node), true);
+
+  await firstRow.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '置顶到顶部大头像区', exact: true }).click();
+  const firstTile = page.locator(`.ws-pin[id="bot-row-${first.workspaceId}"]`);
+  const pinnedBadge = firstTile.locator('.bot-badge');
+  await pinnedBadge.waitFor({ state: 'visible' });
+  assert.equal(Number(await pinnedBadge.textContent()), firstTotal);
+  await pinnedBadge.focus();
+  await page.keyboard.press('Enter');
+  await panel.waitFor();
+  await until(() => panel.locator('.bot-attention-item').count(), count => count === firstTotal);
+  assert.match(await panel.innerText(), /这次交付的处理方式/);
+  await page.keyboard.press('Escape');
+  await panel.waitFor({ state: 'detached' });
+  assert.equal(await pinnedBadge.evaluate(node => document.activeElement === node), true);
+  await firstTile.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '取消置顶', exact: true }).click();
   await attentionNative('failRead');
-  const globalButton = page.locator('.bot-dock-actions').getByRole('button', { name: /^需要你 \d+$/ });
+  const globalButton = page.locator('.bot-sidebar-attention').and(page.getByRole('button', { name: /^待你处理 \d+ 项$/ }));
   await globalButton.click(); await panel.waitFor();
   await panel.getByRole('alert').waitFor();
   await panel.getByRole('button', { name: '重新读取', exact: true }).click();
@@ -62,7 +80,7 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
     conversationId: other.conversationId, messageId: 'attention-other' });
   await notify();
   await page.locator('#bot-msg-attention-other.is-anchored').waitFor({ state: 'visible' });
-  await firstRow.locator('.bot-badge').click(); await panel.waitFor();
+  await firstBadge.click(); await panel.waitFor();
   await panel.locator('[data-attention-id="card:question:reply:attention-current"]').getByRole('button', { name: '查看原文并处理', exact: true }).click();
   await page.locator('#bot-msg-attention-current.is-anchored').waitFor({ state: 'visible' });
   await notify();
@@ -122,5 +140,5 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
 
   await page.keyboard.press('Escape'); await panel.waitFor({ state: 'detached' });
   report.attention = { passed: true, realDirectory: true, realQueue: true, duplicateRetired: true, staleClickRejected: true,
-    keyboard: true, notificationFocus: true, failureRecovery: true, crossBotIsolation: true, liveReplacement: true, countEqualsDetail: true, sourceLocated: true, expiresAutomatically: true, largeHistoryMessages };
+    keyboard: true, notificationFocus: true, failureRecovery: true, crossBotIsolation: true, liveReplacement: true, countEqualsDetail: true, pinnedBadge: true, sourceLocated: true, expiresAutomatically: true, largeHistoryMessages };
 }

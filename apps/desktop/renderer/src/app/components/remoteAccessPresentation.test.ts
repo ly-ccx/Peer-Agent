@@ -7,8 +7,8 @@ test('配对超时给出可操作提示，而不是裸露的 timeout', () => {
   // categories (which carry no code) fell through to the raw reason. The pairing
   // window closing is the failure users hit most, and it read as bare "timeout".
   const text = describeFailure({ reason: 'timeout' });
-  assert.match(text, /认领超时/);
-  assert.match(text, /重新获取/, '必须说明怎么恢复');
+  assert.match(text, /等待配对超时/);
+  assert.match(text, /重新连接以获取新的配对信息/, '必须说明怎么恢复');
   assert.doesNotMatch(text, /^timeout$/, '不得只显示内部 token');
 });
 

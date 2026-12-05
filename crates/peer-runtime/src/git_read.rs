@@ -42,7 +42,7 @@ fn limits() -> &'static Limits {
         serde_json::from_value(contract()["limits"].clone()).expect("compiled Git limits")
     })
 }
-mod text;
+pub(crate) mod text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GitReadError {

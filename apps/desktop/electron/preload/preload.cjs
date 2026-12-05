@@ -191,6 +191,13 @@ contextBridge.exposeInMainWorld('peerAgent', {
   // 会话级内嵌浏览器标签控制句柄注册（见 ADR 40 / 46）。
   registerBrowserWebContents: (registration) =>
     ipcRenderer.invoke('browser:register-webcontents', registration),
+  prepareBrowserPartition: conversationId => ipcRenderer.invoke('browser:prepare-partition', { conversationId }),
+  browserControl: payload => ipcRenderer.invoke('browser:control', payload),
+  onBrowserControlState: listener => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('browser:control-state', handler);
+    return () => ipcRenderer.removeListener('browser:control-state', handler);
+  },
   onBrowserPanelRevealRequest: (listener) => {
     const handler = (_event, request) => listener(request);
     ipcRenderer.on('browser:panel-reveal-request', handler);
@@ -229,7 +236,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   listBrowserSessionSites: (profileId) =>
     ipcRenderer.invoke('browser:list-session-sites', { profileId }),
   /**
-   * 导入选定站点 Cookie 到 persist:peer-browser。
+   * 导入选定站点 Cookie 到 当前已登记的浏览会话分区。
    * 仅 Cookie，不导入密码。
    */
   importBrowserSiteSession: (payload) =>
@@ -252,6 +259,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   addShellPermissionRule: (rule) => ipcRenderer.invoke('shell:permissions:add', rule),
   listSkillInstallTargets: () => ipcRenderer.invoke('skills:list-install-targets'),
   listSkills: (workspacePaths) => ipcRenderer.invoke('skills:list', { workspacePaths }),
+  saveSkillFromPrompt: (request) => ipcRenderer.invoke('skills:save-from-prompt', request),
   getSkillDetail: (skillId, workspacePath) => ipcRenderer.invoke('skills:get-detail', { skillId, workspacePath }),
   refreshSkills: (workspacePaths) => ipcRenderer.invoke('skills:refresh', { workspacePaths }),
   uploadSkill: (zipBase64) => ipcRenderer.invoke('skills:upload', { zipBase64 }),
@@ -281,6 +289,50 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadAccessPolicy: (params) => ipcRenderer.invoke('project-agent:read-access-policy', params),
   projectAgentUpdateAccessPolicy: (params) => ipcRenderer.invoke('project-agent:update-access-policy', params),
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
+  projectAgentNewConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', payload),
+  projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
+  projectAgentGlobalPreferencesGet: () => ipcRenderer.invoke('project-agent:global-preferences-get'),
+  projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
+  resolveChromeEndpoint: mode => ipcRenderer.invoke('project-agent:resolve-chrome-endpoint', mode),
+  preparePageCanvas: params => ipcRenderer.invoke('project-agent:prepare-page-canvas', params),
+  projectAgentWorkspaceRequest: (method, params) => ipcRenderer.invoke('project-agent:persistent-workspace', { method, params }),
+  onProjectAgentGroupChatChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:group-chat-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:group-chat-changed', listener);
+  },
+  onProjectAgentRoutineChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:routine-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:routine-changed', listener);
+  },
+  onProjectAgentPresenceChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:presence-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:presence-changed', listener);
+  },
+  onProjectAgentVaultChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:vault-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:vault-changed', listener);
+  },
+  onProjectAgentPageUpdated: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:page-updated', listener);
+    return () => ipcRenderer.removeListener('project-agent:page-updated', listener);
+  },
+  projectAgentBotTeamsGet: () => ipcRenderer.invoke('project-agent:bot-teams-get'),
+  projectAgentBotTeamsUpdate: (params) => ipcRenderer.invoke('project-agent:bot-teams-update', params),
+  onProjectAgentBotTeamsChanged: (callback) => {
+    const listener = (_event, teams) => callback(teams);
+    ipcRenderer.on('project-agent:bot-teams-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:bot-teams-changed', listener);
+  },
+  onProjectAgentGlobalPreferencesChanged: (callback) => {
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on('project-agent:global-preferences-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:global-preferences-changed', listener);
+  },
   projectAgentCreate: (params) => ipcRenderer.invoke('project-agent:create', params),
   projectAgentUpdateProfile: (params) => ipcRenderer.invoke('project-agent:update-profile', params),
   projectAgentRebindFolder: (params) => ipcRenderer.invoke('project-agent:rebind-folder', params),
@@ -335,7 +387,14 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectMemoryPolicy: (params) => ipcRenderer.invoke('project-memory:policy', params),
   projectMemoryList: (params) => ipcRenderer.invoke('project-memory:list', params),
   projectMemoryPin: (params) => ipcRenderer.invoke('project-memory:pin', params),
+  projectMemoryCandidatesList: (params) => ipcRenderer.invoke('project-memory:candidates-list', params),
+  projectMemoryCandidatesResolve: (params) => ipcRenderer.invoke('project-memory:candidates-resolve', params),
+  projectMemoryProposeUndo: (params) => ipcRenderer.invoke('project-memory:propose-undo', params),
+  projectMemoryProposeRescope: (params) => ipcRenderer.invoke('project-memory:propose-rescope', params),
+  projectMemoryLearnedReceipt: (params) => ipcRenderer.invoke('project-memory:learned-receipt', params),
   projectMemoryForget: (params) => ipcRenderer.invoke('project-memory:forget', params),
+  projectMemoryPurge: (params) => ipcRenderer.invoke('project-memory:purge', params),
+  projectMemoryConsolidate: (params) => ipcRenderer.invoke('project-memory:consolidate', params),
   projectMemoryRestore: (params) => ipcRenderer.invoke('project-memory:restore', params),
   projectMemoryEdit: (params) => ipcRenderer.invoke('project-memory:edit', params),
   projectMemoryExport: (params) => ipcRenderer.invoke('project-memory:export', params),

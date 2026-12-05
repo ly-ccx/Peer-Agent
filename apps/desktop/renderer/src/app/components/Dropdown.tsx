@@ -414,20 +414,7 @@ export function Dropdown({
       >
         {prefix ? <span className="pa-dropdown-prefix" aria-hidden>{prefix}</span> : null}
         <span className="pa-dropdown-value">{triggerLabel}</span>
-        <svg
-          className="pa-dropdown-caret"
-          aria-hidden
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        <PeerIcon name="chevronDown" size={16} className="pa-dropdown-caret" />
       </button>
       {menu}
     </div>

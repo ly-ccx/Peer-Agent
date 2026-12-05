@@ -447,7 +447,6 @@ jobs:
   # ── npm 发布：Open Runtime 库 + CLI 安装器 ──
   # 1) protocol / runtime-core / runtime-sdk：开放 Runtime 产品面（随 VERSION stamp）
   # 2) @peer-agent/cli：CLI 薄安装器（postinstall 拉 GitHub Release 二进制）
-  # monorepo 源码 TUI 包是 @peer-agent/tui；对外安装器才是 @peer-agent/cli。
   # runtime-node 保持 private，永不 publish。
   # 无 NPM_TOKEN 时跳过 npm 发布（GitHub Release 仍会发布）。
   publish-npm:

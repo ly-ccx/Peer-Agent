@@ -1,3 +1,4 @@
+import { useConfirm } from '../../app/components/ConfirmProvider';
 /**
  * Password manager Phase 1 UI：列表 / 增删改 / 揭示 / 填充当前页。
  * 列表不含 password 明文；reveal/fill 仅用户手势触发。
@@ -34,6 +35,7 @@ export function PasswordManagerPanel({
   onStatus,
 }: PasswordManagerPanelProps) {
   const [entries, setEntries] = useState<VaultEntry[]>([]);
+  const confirm = useConfirm();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
@@ -47,11 +49,11 @@ export function PasswordManagerPanel({
     () => ({
       title: isZh ? '密码管理' : 'Password manager',
       subtitle: isZh
-        ? '仅保存在本机。不会导入浏览器密码库，也不会提供给 Agent。'
+        ? '密码只保存在本机。不会导入浏览器密码库，也不会发给助手。'
         : 'Stored on this device only. Does not import browser password DBs or expose secrets to the Agent.',
       close: isZh ? '关闭' : 'Close',
       search: isZh ? '搜索站点或用户名' : 'Search origin or username',
-      origin: isZh ? '站点 origin' : 'Origin',
+      origin: isZh ? '网站来源（协议、域名和端口）' : 'Origin',
       username: isZh ? '用户名' : 'Username',
       password: isZh ? '密码' : 'Password',
       save: isZh ? '保存' : 'Save',
@@ -151,7 +153,7 @@ export function PasswordManagerPanel({
   };
 
   const onDelete = async (id: string) => {
-    if (!window.confirm(t.confirmDelete)) return;
+    if (!await confirm({ message: t.confirmDelete, tone: 'danger', confirmText: t.remove, cancelText: isZh ? '取消' : 'Cancel' })) return;
     const res = await clientApi.deletePasswordVaultEntry(id);
     if (!res?.ok) {
       setError(res?.error || 'delete_failed');

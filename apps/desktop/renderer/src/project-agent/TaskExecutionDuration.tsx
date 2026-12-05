@@ -6,10 +6,11 @@ interface Props {
   readonly surface: 'header' | 'sidebar';
   readonly timing: TaskExecutionTiming;
   readonly i18n: I18nRuntime;
+  readonly fallback?: string;
 }
 
-function DurationLabel({ surface, timing, i18n, now, title }: Props & { now: number; title?: string }) {
-  const text = taskExecutionLabel(timing, surface, now, i18n);
+function DurationLabel({ surface, timing, i18n, now, title, fallback }: Props & { now: number; title?: string }) {
+  const text = taskExecutionLabel(timing, surface, now, i18n) ?? fallback;
   if (!text) return null;
   return (
     <span className={surface === 'header' ? 'bot-task-duration' : 'bot-sidebar-task-duration'} title={title}>

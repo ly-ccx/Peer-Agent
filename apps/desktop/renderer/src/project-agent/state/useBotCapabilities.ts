@@ -70,14 +70,16 @@ export function useBotCapabilities(
     setLoading(true);
     try {
       const [skillsRes, mcpsRes, capsRes] = await Promise.all([
-        clientApi.listSkills(workspacePath ? [workspacePath] : []).catch(() => [] as SkillSummary[]),
-        clientApi.mcpListInstalled().catch(() => [] as LocalMcpServerView[]),
-        clientApi.listCapabilities().catch(() => [] as CapabilityManifest[]),
+        clientApi.listSkills(workspacePath ? [workspacePath] : []),
+        clientApi.mcpListInstalled(),
+        clientApi.listCapabilities(),
       ]);
       if (seq !== requestSeqRef.current) return;
       setCatalog({ workspaceId, path: workspacePath, skills: Array.isArray(skillsRes) ? skillsRes : [],
         mcps: Array.isArray(mcpsRes) ? mcpsRes : [], builtins: Array.isArray(capsRes) ? capsRes : [] });
       setError('');
+    } catch {
+      if (seq === requestSeqRef.current) setError('READ_FAILED');
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);

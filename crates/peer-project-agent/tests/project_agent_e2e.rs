@@ -133,7 +133,7 @@ async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_lo
     host.submit_user_input(
         &entry.workspace_id,
         input_id,
-        "Create greeting.txt containing hello peer",
+        "Create greeting.txt containing hello peer\nDo not create a Matter.",
         None,
     )
     .unwrap();
@@ -582,6 +582,59 @@ async fn stale_approval_recovery_and_lease_handoff() {
 }
 
 #[tokio::test]
+async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply() {
+    let home = tempdir().unwrap();
+    let path = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(path.path(), Some("MemoryBot")).unwrap();
+    let anchor = input_message_id("missed").unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "missed",
+        "记住本项目文档使用中文",
+        None,
+    )
+    .unwrap();
+    let server = start_mock_server(vec![
+        Box::new(|_| sse_text("收到。")),
+        Box::new(move |req| {
+            assert!(req["tools"].as_array().is_none_or(Vec::is_empty));
+            sse_text(&json!({(anchor.clone()):{"kind":"project_preference","text":"本项目文档使用中文"}}).to_string())
+        }),
+    ]);
+    host.tick(
+        &entry.workspace_id,
+        &mock_model(&server.endpoint),
+        json!({}),
+        &mut AutoAllowPermission,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let items = host.memory().list(&MemoryFilter {
+        workspace_id: Some(&entry.workspace_id),
+        ..Default::default()
+    });
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "本项目文档使用中文");
+    let history = host
+        .conversations()
+        .read_committed(
+            profile.agent_conversation_id.as_deref().unwrap(),
+            None,
+            1024 * 1024,
+        )
+        .unwrap()
+        .history;
+    assert!(
+        history
+            .messages
+            .iter()
+            .any(|m| m["kind"] == "agent_reply" && m["meta"]["learned"][0]["id"] == items[0].id)
+    );
+}
+
+#[tokio::test]
 async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_and_evidence() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -594,7 +647,7 @@ async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_a
     host.submit_user_input(
         &entry.workspace_id,
         input_id,
-        "Remember our architecture and create a migration objective",
+        "Remember our architecture: 仓库采用 Rust 原生 Ratatui 架构. Create a migration objective.",
         None,
     )
     .unwrap();
@@ -757,16 +810,18 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
         .flat_map(|a| a["segments"].as_array().unwrap())
         .filter(|s| s["name"] == "read_file")
         .collect();
-    for (status, content) in [
-        ("done", "README fixture content"),
-        ("error", "start_line_out_of_range"),
+    for (status, target, content) in [
+        ("done", "README.md", "README fixture content"),
+        ("error", "README.md:100", "start_line_out_of_range"),
     ] {
         let settled = reads.iter().find(|s| s["status"] == status).unwrap();
         let running = reads
             .iter()
             .find(|s| s["status"] == "running" && s["id"] == settled["id"])
             .unwrap();
-        assert_eq!(running["summary"], "README.md");
+        assert_eq!(running["summary"], target);
+        assert_eq!(running["trace"]["verb"], "read");
+        assert_eq!(running["trace"]["targetSummary"], target);
         assert!(
             running["input"]["text"]
                 .as_str()
@@ -811,6 +866,8 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
     assert!(!success.to_string().contains("PRIVATE_"));
     assert_eq!(failure["result"]["error"], "start_line_out_of_range");
     assert_eq!(failure["result"]["ok"], false);
+    assert_eq!(failure["trace"]["errorCode"], "start_line_out_of_range");
+    assert_eq!(failure["trace"]["targetSummary"], "README.md:100");
     assert!(success["startedAtMs"].as_u64().unwrap() <= success["endedAtMs"].as_u64().unwrap());
 }
 
@@ -1801,6 +1858,28 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     assert_eq!(done.turn_id, turn_id);
     assert_eq!(done.phase, "done");
     assert!(done.finished_at.is_some());
+    assert_eq!(done.model_spans.len(), 2);
+    for span in &done.model_spans {
+        assert!(span.ended_at_ms >= span.started_at_ms);
+        assert!(span.text.is_none());
+    }
+    let detail = host.directory().read_conversation(
+        &entry.workspace_id,
+        &ReadConversationOptions {
+            process_for: Some(replies[0]["id"].as_str().unwrap().to_owned()),
+            ..Default::default()
+        },
+    );
+    let rows = detail["messages"]
+        .as_array()
+        .expect("reply process messages");
+    let process = rows
+        .iter()
+        .find(|row| row["kind"] == "agent_turn")
+        .expect("process record");
+    assert_eq!(process["traceModelSpans"].as_array().unwrap().len(), 2);
+    assert!(process["meta"]["traceSummary"]["modelDurationMs"].is_number());
+    assert!(!process.to_string().contains("PRIVATE_REASONING_MARKER"));
     while let Ok(activity) = activities.try_recv() {
         assert_safe(&activity);
     }
@@ -2227,8 +2306,13 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
 
-    host.submit_user_input(&entry.workspace_id, "in-repair-1", "Check demo.txt", None)
-        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "in-repair-1",
+        "Check demo.txt\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let anchor = input_message_id("in-repair-1").unwrap();
 
     let server = start_mock_server(vec![
@@ -2828,7 +2912,7 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
     host.submit_user_input(
         &entry.workspace_id,
         "in-wc-1",
-        "Check release checklist and deploy token sk-secret9876543210abcdef",
+        "Check release checklist and deploy token sk-secret9876543210abcdef. Always keep checklists concise",
         None,
     )
     .unwrap();
@@ -2988,7 +3072,8 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
         Box::new(|req| {
             let out = last_tool_result_json(req).expect("valid memory_remember output");
             assert_eq!(out["ok"], true);
-            assert_eq!(out["item"]["scope"], "user");
+            assert_eq!(out["item"]["scope"], "project");
+            assert_eq!(out["item"]["kind"], "project_preference");
             assert_eq!(out["item"]["trust"], "stated");
             sse_tool_call(
                 "wc-9",
@@ -3606,7 +3691,7 @@ async fn send_agent_message_and_coordinate_work_query_and_control_through_coordi
     host.submit_user_input(
         &entry.workspace_id,
         "in-coord-1",
-        "Inspect workspace and adjust child task scope",
+        "Inspect workspace and adjust child task scope\nDo not create a Matter.",
         None,
     )
     .unwrap();
@@ -3781,8 +3866,13 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
     let (entry, _) = host.bind_workspace(ws.path(), Some("PreemptBot")).unwrap();
 
     // Part A: tick_foreground promotes queued session without running/blocking on worker model calls.
-    host.submit_user_input(&entry.workspace_id, "in-fg-1", "Check hello.txt", None)
-        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "in-fg-1",
+        "Check hello.txt\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let anchor1 = input_message_id("in-fg-1").unwrap();
     let server1 = start_mock_server(vec![
         Box::new(move |_| {
@@ -4589,6 +4679,58 @@ async fn seven_phase_project_recovery_barrier_persists_recovery_json_and_re_runs
 }
 
 #[tokio::test]
+async fn governed_matter_queue_requires_evidence_quote_and_paraphrase_entailment() {
+    use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
+    let home = tempdir().unwrap();
+    let path = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (project, _) = host.bind_workspace(path.path(), Some("Curator")).unwrap();
+    let ws = &project.workspace_id;
+    let db = peer_project_agent::memory::migration::open_memory_governance(home.path()).unwrap();
+    let at = peer_project_agent::now_iso();
+    let scope = peer_protocol::memory::MemoryScopeKey::project(ws).unwrap();
+    let quote = "The project stores preferences in its own SQLite database.";
+    fs::create_dir_all(home.path().join("goal-plans")).unwrap();
+    fs::write(home.path().join("goal-plans/evidence-index.jsonl"),format!("{}\n",json!({"evidenceRef":"ev-db","createdAt":at,"workspaceId":ws,"sessionId":"s1","bodyPreview":{"kind":"observation","text":quote}}))).unwrap();
+    db.save_candidate(&CandidateRecord{scope:scope.clone(),id:"matter-verified".into(),revision:1,channel:CandidateChannel::Verification,state:CandidateState::Queued,user_key:"local-user".into(),preference_key:None,payload:Some(json!({"sourceKind":"matter_delivery","trust":"verified","sessionId":"s1","evidenceRefs":["ev-db"],"summary":"Storage verified"})),refs:vec![],created_ms:1,updated_ms:1},&||false).unwrap();
+    let server = start_mock_server(vec![
+        Box::new(move |_| {
+            sse_text(&json!({"candidates":[{"kind":"fact","trust":"verified","operation":"ADD","text":"Project preferences use SQLite.","quote":quote,"evidenceRefs":["ev-db"]},{"kind":"fact","trust":"verified","operation":"ADD","text":"The project uses MySQL.","quote":quote,"evidenceRefs":["ev-db"]}]}).to_string())
+        }),
+        Box::new(|req| {
+            assert!(req.to_string().contains("MySQL"));
+            sse_text(r#"{"entailed":[0]}"#)
+        }),
+    ]);
+    let outcome = host
+        .memory_curator()
+        .extract_due_with_model(
+            ws,
+            path.path(),
+            &at,
+            &mock_model(&server.endpoint),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.learned_ids.len(), 1, "{:?}", outcome.decisions);
+    assert_eq!(
+        host.memory()
+            .get(Some(ws), &outcome.learned_ids[0])
+            .unwrap()
+            .text,
+        "Project preferences use SQLite."
+    );
+    assert_eq!(
+        db.candidate(&scope, "matter-verified")
+            .unwrap()
+            .unwrap()
+            .state,
+        CandidateState::Accepted
+    );
+}
+
+#[tokio::test]
 async fn memory_curator_episode_admission_three_episode_preference_and_file_anchor_maintenance() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -4605,8 +4747,16 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
         "2026-11-20T09:30:00.000Z",
         "2026-11-20T09:50:00.000Z",
     ];
+    fs::create_dir_all(home.path().join("goal-plans")).unwrap();
+    let indexed:Vec<_>=timestamps.iter().enumerate().map(|(i,ts)|json!({"evidenceRef": format!("ev-ep-{}",i+1),"createdAt":ts,"workspaceId":ws_id,"bodyPreview":{"kind":"observation","text":"Connection pool defaults to 16 in src/db.rs"}}).to_string()).collect();
+    fs::write(
+        home.path().join("goal-plans/evidence-index.jsonl"),
+        indexed.join("\n") + "\n",
+    )
+    .unwrap();
     for (idx, ts) in timestamps.iter().enumerate() {
         let ep = MemoryEpisode {
+            memory_source_origin: peer_protocol::memory::MemorySourceOrigin::MatterDelivery,
             id: format!("ep-mem-{}", idx + 1),
             workspace_id: ws_id.clone(),
             anchor_message_id: format!("msg-mem-{}", idx + 1),
@@ -6280,7 +6430,7 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     let rerun_anchor = input_message_id(rerun_id).unwrap();
     let rerun_anchor_spawn = rerun_anchor.clone();
     let rerun_anchor_reply = rerun_anchor.clone();
-    host.submit_user_input(&ws_id, rerun_id, "重跑", None)
+    host.submit_user_input(&ws_id, rerun_id, "重跑\n无需立单", None)
         .unwrap();
 
     let server = start_mock_server(vec![
@@ -6292,8 +6442,8 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
                 .filter_map(|m| m["content"].as_str())
                 .collect();
             assert!(
-                user_contents.contains(&"重跑"),
-                "4+ MiB history must preserve user input '重跑', saw {user_contents:?}"
+                user_contents.contains(&"重跑\n无需立单"),
+                "4+ MiB history must preserve the complete user input, saw {user_contents:?}"
             );
             assert!(
                 !user_contents
@@ -6457,7 +6607,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
     host.submit_user_input(
         &ws_id,
         input_id,
-        "Remember our preferred release cadence",
+        "Remember that we prefer this cadence: Prefer weekly Friday releases",
         None,
     )
     .unwrap();
@@ -6468,7 +6618,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
     let anchor_clone = anchor.clone();
 
     let server = start_mock_server(vec![
-        // Round 1: the stable tool prefix includes the six Matter capabilities.
+        // Round 1: the stable prefix includes the Matter and Page capabilities.
         Box::new(move |req| {
             let context = request_text_for_role(req, "user");
             assert!(context.contains("On-Demand Capability Packs"));
@@ -6476,11 +6626,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(context.contains("- memory:"));
             assert!(context.contains("- objectives:"));
             let tools = tool_names_from_request(req);
-            assert_eq!(
-                tools.len(),
-                26,
-                "unexpected progressive core tools: {tools:?}"
-            );
+            adr145::assert_direct_tool_set(&tools);
             for name in [
                 "create_matter",
                 "update_matter",
@@ -6488,10 +6634,14 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 "dispatch_matter_run",
                 "list_matters",
                 "read_matter",
+                "create_page",
+                "update_page",
+                "read_page",
+                "list_pages",
             ] {
                 assert!(
                     tools.iter().any(|tool| tool == name),
-                    "missing projected Matter tool: {name}"
+                    "missing projected workspace tool: {name}"
                 );
             }
             assert!(tools.iter().any(|t| t == "activate_skill_pack"));
@@ -6602,8 +6752,13 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
     // then cite "session:<sid>" without statusClaims and >2000-char text in post_reply.
     let input_id = "in-ergo-1";
     let anchor = input_message_id(input_id).unwrap();
-    host.submit_user_input(&ws_id, input_id, "Inspect repo layout", None)
-        .unwrap();
+    host.submit_user_input(
+        &ws_id,
+        input_id,
+        "Inspect repo layout\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sid_writer = Arc::clone(&sid_slot);
@@ -7046,7 +7201,7 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
 
     let input_id = "in-wait-vis-1";
     let anchor = input_message_id(input_id).unwrap();
-    host.submit_user_input(&ws_id, input_id, "跑检查", None)
+    host.submit_user_input(&ws_id, input_id, "跑检查\n无需立单", None)
         .unwrap();
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -8025,7 +8180,7 @@ async fn model_invented_manual_criterion_promotes_to_model_review_and_auto_accep
     let ws_id = entry.workspace_id.clone();
 
     // Ordinary user input ("2") — user did NOT ask to review or manually confirm.
-    host.submit_user_input(&ws_id, "in-auto-manual-1", "2", None)
+    host.submit_user_input(&ws_id, "in-auto-manual-1", "2\n无需立单", None)
         .unwrap();
 
     let spawned_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -8531,6 +8686,87 @@ fn spawn_shell_diagnostic_worker(
         std::slice::from_ref(&worker.session_id)
     );
     worker
+}
+
+#[tokio::test]
+async fn worker_inherits_project_memory_only_on_the_wire_and_records_actual_use() {
+    const RULE: &str = "For the shell workflow, check the orchid receipt";
+    const PRIVATE: &str = "Private shell workflow background";
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(ws.path(), Some("Memory Worker"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+    host.ensure_lease(&workspace).unwrap();
+    let remember = |scope, kind, text| {
+        host.memory()
+            .write(&WriteMemoryRequest {
+                scope,
+                kind,
+                text,
+                workspace_id: (scope == "project").then_some(workspace.as_str()),
+                trust: "stated",
+                source_refs: vec!["source-memory".into()],
+                pinned: false,
+                anchor_message_id: None,
+                expires_at: None,
+                topic_key: None,
+                topic_value: None,
+                file_anchors: None,
+            })
+            .unwrap()
+    };
+    let saved = remember("project", "procedure", RULE);
+    remember("user", "user_profile", PRIVATE);
+    let worker = spawn_shell_diagnostic_worker(
+        &host,
+        &workspace,
+        &profile.agent_conversation_id.unwrap(),
+        ws.path(),
+    );
+    let server = start_mock_server(vec![Box::new(|wire| {
+        let input = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|message| {
+                let data = message["content"].as_str()?;
+                let value: Value = serde_json::from_str(data).ok()?;
+                value.get("delegated.memory")?;
+                Some((message["role"].clone(), data))
+            })
+            .expect("physical request carries the frozen facts");
+        assert_eq!(input.0, "user");
+        assert!(input.1.len() <= 800 && input.1.contains(RULE));
+        assert!(!wire.to_string().contains(PRIVATE));
+        assert!(
+            !tool_names_from_request(wire)
+                .iter()
+                .any(|name| name == "memory_propose")
+        );
+        sse_text("Checked the workflow.")
+    })]);
+    host.run_promoted_session(
+        &workspace,
+        &worker.session_id,
+        &mock_model(&server.endpoint),
+        None,
+        &mut AutoAllowPermission,
+        4,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    let reference = peer_protocol::memory::MemoryRef {
+        id: saved.id,
+        scope_key: peer_protocol::memory::MemoryScopeKey::project(&workspace).unwrap(),
+        revision: peer_protocol::memory::MemoryRevision::from_bytes(RULE.as_bytes()),
+    };
+    let db = peer_project_agent::memory::migration::open_memory_governance(home.path()).unwrap();
+    assert_eq!(db.usage(&reference).unwrap().0, 1);
 }
 
 struct NoShellApproval;
@@ -9530,7 +9766,7 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
     host.submit_user_input(
         &ws_id,
         "in-web-research-1",
-        "去调研主流 Agent 的 ACP 支持",
+        "去调研主流 Agent 的 ACP 支持\n无需立单",
         None,
     )
     .unwrap();
@@ -10283,8 +10519,13 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
         .unwrap();
     let ws_id = entry.workspace_id;
     let conv_id = profile.agent_conversation_id.unwrap();
-    host.submit_user_input(&ws_id, "inline-wake", "Check that the README exists", None)
-        .unwrap();
+    host.submit_user_input(
+        &ws_id,
+        "inline-wake",
+        "Check that the README exists\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let server = start_mock_server(vec![
         Box::new(|_| spawn_readme_for_natural_reply()),
         Box::new(|req| {
@@ -10513,8 +10754,13 @@ async fn bot_followup_reuses_worker_and_publishes_one_terminal_wake_per_epoch() 
     let model = mock_model(&server.endpoint);
     let cancel = CancellationToken::new();
     let selection = json!({"providerName":"openai", "modelId":"mock-e2e-model"});
-    host.submit_user_input(&ws_id, "work-first", "Check the README", None)
-        .unwrap();
+    host.submit_user_input(
+        &ws_id,
+        "work-first",
+        "Check the README\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let first = host
         .tick(
             &ws_id,
@@ -12633,3 +12879,7 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
     assert!(ledger.inspect_owned_resources(&[scope]).unwrap().is_none());
     host.close();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[path = "project_agent_e2e/execution_concurrency.rs"]
+mod execution_concurrency;

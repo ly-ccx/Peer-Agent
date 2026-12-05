@@ -37,21 +37,25 @@ pub(crate) fn animation_status(status: &str, tick: usize, p: &TuiPalette) -> (&'
 }
 
 fn label(status: &str, zh: bool) -> &str {
-    if !zh {
-        return status;
-    }
-    match status {
-        "doing" | "running" | "in_progress" | "starting" | "verifying" => "进行中",
-        "waiting" | "waiting_agent" => "等待中",
-        "blocked" => "隔离受阻",
-        "waiting_user" | "waiting_approval" => "等你处理",
-        "pending" | "queued" => "待处理",
-        "cancelled" | "canceled" => "已取消",
-        "failed" | "error" => "失败",
-        "denied" => "已拒绝",
-        "interrupted" => "已中断",
-        "delivered" => "已交付",
-        "passed" | "completed" | "success" | "accepted" => "已完成",
+    match (status, zh) {
+        ("verifying", true) => "核验中",
+        ("verifying", false) => "Verifying",
+        ("accepted", true) => "已签收",
+        ("accepted", false) => "Accepted",
+        ("completed", false) => "Completed",
+        ("succeeded", false) => "Succeeded",
+        (_, false) => status,
+        ("doing" | "running" | "in_progress" | "starting", true) => "进行中",
+        ("waiting" | "waiting_agent", true) => "等待中",
+        ("blocked", true) => "隔离受阻",
+        ("waiting_user" | "waiting_approval", true) => "等你处理",
+        ("pending" | "queued", true) => "待处理",
+        ("cancelled" | "canceled", true) => "已取消",
+        ("failed" | "error", true) => "失败",
+        ("denied", true) => "已拒绝",
+        ("interrupted", true) => "已中断",
+        ("delivered", true) => "已交付",
+        ("passed" | "completed" | "success" | "succeeded", true) => "已完成",
         _ => status,
     }
 }
@@ -110,19 +114,25 @@ pub(crate) fn topbar(
     let rest = budget.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
     let separator = if frost.page.is_chat() { "  " } else { " " };
     let rest = rest.saturating_sub(display_width(separator));
+    let breadcrumb = if view.ascii { ">" } else { "›" };
     let trail = match frost.page {
         FrostPage::Chat => view
             .workspace_path
             .map(|path| middle_path(path, rest))
             .unwrap_or_default(),
-        FrostPage::Matter(detail) => format!(" › #{} {}", detail.number, detail.title),
+        FrostPage::Matter(detail) => format!(" {breadcrumb} #{} {}", detail.number, detail.title),
         FrostPage::Run(detail, run) => {
             let role = format!(
-                " › 🐱 {}",
+                " {breadcrumb} {}{}",
+                if view.ascii { "" } else { "🐱 " },
                 clip_bot_line(&terminal_text(&run.role), rest.saturating_sub(10).min(24))
             );
             let title = clip_bot_line(
-                &format!(" › #{} {}", detail.number, terminal_text(&detail.title)),
+                &format!(
+                    " {breadcrumb} #{} {}",
+                    detail.number,
+                    terminal_text(&detail.title)
+                ),
                 rest.saturating_sub(display_width(&role)),
             );
             format!("{title}{role}")
@@ -172,12 +182,19 @@ pub(crate) fn composer_title(view: &BotShellView<'_>, frost: &FrostView<'_>, wid
             if zh { "发给" } else { "To" },
             view.active_bot_name.unwrap_or("Peer")
         ),
-        FrostPage::Matter(detail) | FrostPage::Run(detail, _) => format!(
-            " {} #{} · {} ",
-            if zh { "发到" } else { "To" },
-            detail.number,
-            detail.title
-        ),
+        FrostPage::Matter(detail) | FrostPage::Run(detail, _) => {
+            if let Some((cn, en)) = frost.compose_label {
+                format!(" {} · #{} ", if zh { cn } else { en }, detail.number)
+            } else {
+                format!(
+                    " {} {} · {} #{} ",
+                    if zh { "发给" } else { "To" },
+                    view.active_bot_name.unwrap_or("Peer"),
+                    if zh { "任务书" } else { "Matter" },
+                    detail.number
+                )
+            }
+        }
     };
     format!(" {} ", fit(&title, width.saturating_sub(4)))
 }
@@ -198,8 +215,8 @@ pub(crate) fn touch_bar(
         }
         (FrostPage::Run(..), true) => "c 协同记录 · Esc 返回",
         (FrostPage::Run(..), false) => "c Coordination · Esc Back",
-        (FrostPage::Matter(_), true) => "Tab 输入/选择 · Esc 返回",
-        (FrostPage::Matter(_), false) => "Tab Input/Select · Esc Back",
+        (FrostPage::Matter(_), true) => "Tab 输入 · Ctrl+N 静默备注 · Ctrl+R 自由回答",
+        (FrostPage::Matter(_), false) => "Tab Input · Ctrl+N Note · Ctrl+R Free answer",
         (_, true) => "Tab 切工作现场 · F4 面板 · Ctrl+B 切Bot",
         (_, false) => "Tab Focus · F4 Work · Ctrl+B Bots",
     };
@@ -249,16 +266,6 @@ pub(crate) fn status_bar(
         )),
         area,
     );
-}
-
-pub(crate) fn panel_rect(body: Rect) -> Rect {
-    let width = 38.min(body.width.saturating_sub(4));
-    Rect::new(
-        body.right().saturating_sub(width),
-        body.y,
-        width,
-        body.height,
-    )
 }
 
 fn work_counts(work: &WorkView, zh: bool) -> String {
@@ -592,10 +599,31 @@ pub(crate) fn render_detail(
             "waived" => p.warning,
             _ => p.subtle,
         };
+        let mark = match (status.as_str(), view.ascii) {
+            ("met", true) => "[OK]",
+            ("waived", true) => "[~]",
+            (_, true) => "[ ]",
+            ("met", false) => "✓",
+            ("waived", false) if zh => "已豁免",
+            ("waived", false) => "Waived",
+            _ => "○",
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!("  [{status}] "), fg(color)),
+            Span::styled(format!("  {mark} "), fg(color)),
             Span::styled(terminal_text(item), fg(p.text)),
         ]));
+    }
+    if let Some(source) = &detail.source {
+        lines.push(plain(
+            format!(
+                "Ctrl+O · {} · {source}",
+                if zh { "来源对话" } else { "Source chat" }
+            ),
+            p,
+        ));
+    }
+    for item in &detail.deliverables {
+        body_lines(&mut lines, item, area.width, 8, p);
     }
     for item in detail
         .outputs
@@ -603,7 +631,8 @@ pub(crate) fn render_detail(
         .filter(|item| human_output(item))
         .take(4)
     {
-        lines.push(plain(format!("  ↳ {item}"), p));
+        let link = if view.ascii { "->" } else { "↳" };
+        lines.push(plain(format!("  {link} {item}"), p));
     }
     lines.push(plain(
         fit(
@@ -641,15 +670,25 @@ pub(crate) fn render_detail(
             Line::from(vec![
                 Span::styled(
                     format!(
-                        "{}🐱 {}  ",
-                        if is_current { "› " } else { "  " },
+                        "{}{}{}  ",
+                        if is_current && view.ascii {
+                            "> "
+                        } else if is_current {
+                            "› "
+                        } else {
+                            "  "
+                        },
+                        if view.ascii { "" } else { "🐱 " },
                         terminal_text(&run.role)
                     ),
                     fg(p.text),
                 ),
                 Span::styled(format!("{mark} [{}]  ", label(&run.status, zh)), fg(color)),
                 Span::styled(
-                    terminal_text(&format!("{} · {}  {id}", run.model, run.effort)),
+                    terminal_text(&format!(
+                        "{} · {}  {id} · epoch {}",
+                        run.model, run.effort, run.epoch
+                    )),
                     fg(p.muted),
                 ),
             ])
@@ -681,26 +720,26 @@ pub(crate) fn render_detail(
     ));
     if let Some(decision) = &detail.decision {
         let card_width = area.width.min(76);
+        let flag = if view.ascii { "[!]" } else { "⚑" };
         let mut card = vec![Line::styled(
-            if zh {
-                "⚑ Needs You · 快捷决策"
-            } else {
-                "⚑ Needs You · Quick decision"
-            },
+            format!(
+                "{flag} Needs You · {}",
+                if zh { "快捷决策" } else { "Quick decision" }
+            ),
             fg(p.warning).add_modifier(Modifier::BOLD),
         )];
         body_lines(
             &mut card,
             &decision.context,
             card_width.saturating_sub(4),
-            4,
+            usize::MAX,
             p,
         );
         body_lines(
             &mut card,
             &decision.question,
             card_width.saturating_sub(4),
-            4,
+            usize::MAX,
             p,
         );
         for (index, (option, recommended)) in decision.options.iter().enumerate() {
@@ -714,54 +753,63 @@ pub(crate) fn render_detail(
             } else {
                 ""
             };
-            card.push(Line::styled(
-                format!("[{}] {}{rec}", index + 1, terminal_text(option)),
-                if is_current {
-                    fg(p.warning)
-                        .bg(p.panel_raised)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    fg(if *recommended { p.warning } else { p.text })
-                },
-            ));
+            let style = if is_current {
+                fg(p.warning)
+                    .bg(p.panel_raised)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                fg(if *recommended { p.warning } else { p.text })
+            };
+            let label = format!("[{}] {}{rec}", index + 1, terminal_text(option));
+            let mut wrapped = Vec::new();
+            for line in label.lines() {
+                super::project_review::wrap_cells(
+                    line,
+                    usize::from(card_width.saturating_sub(4)).max(1),
+                    &mut wrapped,
+                );
+            }
+            card.extend(wrapped.into_iter().map(|line| Line::styled(line, style)));
         }
         lines.extend(box_lines(card, card_width, warm, border));
     }
+    let mut anchor_row = 0;
     for activity in &detail.activities {
-        let (actor, action) = match (activity.actor.as_str(), activity.kind.as_str(), zh) {
-            ("user", "decision_answered", true) => ("你", "已决定"),
-            ("user", "decision_answered", false) => ("You", "Decided"),
-            ("user", "comment", true) => ("你", "评论"),
-            ("user", "comment", false) => ("You", "Commented"),
-            ("user", kind, true) => ("你", kind),
-            ("user", kind, false) => ("You", kind),
-            (actor, kind, _) => (actor, kind),
+        if detail.history_anchor.as_deref() == Some(&activity.id) {
+            anchor_row = lines.len();
+        }
+        let actor = if activity.actor == "user" {
+            if zh { "你" } else { "You" }
+        } else {
+            &activity.actor
         };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("#{} {actor} · {action}  ", activity.seq),
-                fg(p.muted),
-            ),
-            Span::styled(terminal_text(&activity.body), fg(p.text_soft)),
-        ]));
-    }
-    for message in &detail.thread {
-        lines.push(Line::styled(
-            if message.role == "user" {
-                if zh { "你" } else { "You" }
-            } else {
-                if zh { "主 Bot" } else { "Bot" }
-            },
-            fg(p.muted),
-        ));
-        body_lines(
-            &mut lines,
-            &message.content,
-            area.width.saturating_sub(2),
-            2,
+        let action = match (activity.kind.as_str(), zh) {
+            ("decision_answered", true) => "已决定",
+            ("decision_answered", false) => "Decided",
+            ("matter_comment", true) => "静默备注",
+            ("matter_comment", false) => "Silent note",
+            (kind, _) => kind,
+        };
+        let rail = if view.ascii { "|" } else { "│" };
+        let node = if activity.kind == "decision_asked" {
+            "?"
+        } else {
+            "o"
+        };
+        lines.push(plain(
+            format!("{rail} {node} #{} {actor} · {action}", activity.seq),
             p,
-        );
-        if let Some(process) = view.process.filter(|_| !message.direct_steps.is_empty()) {
+        ));
+        for record in &activity.decision_record {
+            body_lines(&mut lines, record, area.width, 16, p);
+        }
+        body_lines(&mut lines, &activity.body, area.width, 32, p);
+        if let Some(message) = detail
+            .thread
+            .iter()
+            .find(|m| Some(&m.id) == activity.message_id.as_ref())
+            && let Some(process) = view.process.filter(|_| !message.direct_steps.is_empty())
+        {
             if process.focused(&message.id) {
                 selected = Some(lines.len());
             }
@@ -776,7 +824,7 @@ pub(crate) fn render_detail(
         }
     }
     let max = lines.len().saturating_sub(usize::from(area.height));
-    let mut start = usize::from(frost.scroll).min(max);
+    let mut start = (anchor_row + usize::from(frost.scroll)).min(max);
     if let Some(row) = selected {
         start = start
             .max(row.saturating_sub(usize::from(area.height.saturating_sub(2))))
@@ -819,7 +867,10 @@ pub(crate) fn render_run(
             ),
             Line::from(vec![
                 Span::styled(format!("{glyph} [{}]  ", label(&run.status, zh)), fg(color)),
-                Span::styled(format!("{} · {}", run.model, run.effort), fg(p.muted)),
+                Span::styled(
+                    format!("{} · {} · epoch {}", run.model, run.effort, run.epoch),
+                    fg(p.muted),
+                ),
             ]),
         ]),
         heading,
@@ -992,13 +1043,31 @@ fn bot_rows(
     width: u16,
 ) -> Vec<Line<'static>> {
     let p = view.palette;
-    indices
-        .filter_map(|index| {
-            view.bots
-                .get(index)
-                .map(|bot| bot_row(view, index, bot, selected == Some(index), width, p))
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for index in indices {
+        let Some(bot) = view.bots.get(index) else {
+            continue;
+        };
+        let focused = selected == Some(index);
+        if bot.is_global {
+            rows.push(crate::bot_view::global_bot_row(
+                bot,
+                focused,
+                usize::from(width),
+                p,
+            ));
+            if bot.pinned {
+                rows.push(crate::bot_view::global_bot_rule(
+                    usize::from(width),
+                    view.ascii,
+                    p,
+                ));
+            }
+        } else {
+            rows.push(bot_row(view, index, bot, focused, width, p));
+        }
+    }
+    rows
 }
 
 fn bot_row(
@@ -1085,10 +1154,15 @@ pub(crate) fn render_overlay(
 ) {
     let p = view.palette;
     let zh = view.locale.is_zh();
-    let width = bounds.width.saturating_sub(4).min(54);
+    let width = bounds.width.saturating_sub(4).min(74);
     let height = match overlay {
-        FrostOverlay::Bots { indices, .. } => (indices.len().min(8) as u16 + 4).max(6),
-        FrostOverlay::Commands { .. } => FROST_COMMANDS.len() as u16 + 3,
+        FrostOverlay::Bots { indices, .. } => (indices.len().min(8) as u16 + 5).max(6),
+        FrostOverlay::Commands {
+            project_open_actions,
+            commands,
+            ..
+        } => (commands.len() + project_open_actions.len()) as u16 + 3,
+        FrostOverlay::GlobalSettings { .. } => 9,
     }
     .min(bounds.height.saturating_sub(2));
     if width < 4 || height < 4 {
@@ -1134,7 +1208,7 @@ pub(crate) fn render_overlay(
                     ),
                 ];
                 let slots = usize::from(inner.height.saturating_sub(2));
-                let start = selected.saturating_sub(slots.saturating_sub(1));
+                let start = selected.saturating_sub(slots.saturating_sub(2));
                 rows.extend(bot_rows(
                     view,
                     indices.iter().skip(start).copied(),
@@ -1153,7 +1227,11 @@ pub(crate) fn render_overlay(
                 }
                 rows
             }
-            FrostOverlay::Commands { selected } => {
+            FrostOverlay::Commands {
+                selected,
+                project_open_actions,
+                commands,
+            } => {
                 let mut rows = vec![section(
                     if zh {
                         " 命令与快捷键"
@@ -1162,26 +1240,105 @@ pub(crate) fn render_overlay(
                     },
                     p,
                 )];
+                let labels =
+                    project_open_actions
+                        .iter()
+                        .map(|(_, name)| format!("{} {name}", if zh { "打开" } else { "Open" }))
+                        .chain(commands.iter().map(|(cmd, cn, en)| {
+                            format!("{cmd:<16} {}", if zh { cn } else { en })
+                        }));
                 let slots = usize::from(inner.height.saturating_sub(1));
                 let start = selected.saturating_sub(slots.saturating_sub(1));
-                rows.extend(FROST_COMMANDS.iter().enumerate().skip(start).map(
-                    |(i, (cmd, cn, en))| {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{} {cmd:<11}", if i == selected { "›" } else { " " }),
-                                fg(p.info),
-                            ),
-                            Span::styled(if zh { *cn } else { *en }, fg(p.text_soft)),
-                        ])
-                        .style(if i == selected {
-                            Style::new().bg(p.selection).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::new()
-                        })
+                rows.extend(labels.enumerate().skip(start).map(|(index, label)| {
+                    selector_line(&label, index == selected, inner.width, p)
+                }));
+                rows
+            }
+            FrostOverlay::GlobalSettings {
+                selected,
+                preferences,
+                notice,
+            } => {
+                let mut rows = vec![section(
+                    if zh {
+                        " 全局 Bot 设置"
+                    } else {
+                        " Global bot settings"
                     },
+                    p,
+                )];
+                let state = |flag| match (flag, zh) {
+                    (Some(true), true) => "开启",
+                    (Some(false), true) => "关闭",
+                    (Some(true), false) => "On",
+                    (Some(false), false) => "Off",
+                    (None, _) => "?",
+                };
+                let (visible, pinned) = preferences.unzip();
+                let show = if zh {
+                    "在列表显示全局 Bot"
+                } else {
+                    "Show global bot in list"
+                };
+                let pin = if zh {
+                    "置顶全局 Bot"
+                } else {
+                    "Pin global bot"
+                };
+                rows.push(selector_line(
+                    &format!("{show} [{}]", state(visible)),
+                    selected == 0,
+                    inner.width,
+                    p,
                 ));
+                rows.push(selector_line(
+                    &format!("{pin} [{}]", state(pinned)),
+                    selected == 1,
+                    inner.width,
+                    p,
+                ));
+                rows.push(plain(
+                    if zh {
+                        " Space / Enter 切换 · Esc 返回"
+                    } else {
+                        " Space / Enter to toggle · Esc to return"
+                    },
+                    p,
+                ));
+                if let Some(note) = notice {
+                    rows.push(Line::styled(terminal_text(note), fg(p.warning)));
+                }
                 rows
             }
         };
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn selector_line(label: &str, selected: bool, width: u16, p: &TuiPalette) -> Line<'static> {
+    let marker = if selected { "> " } else { "  " };
+    let label = fit(label, width.saturating_sub(2));
+    let style = if selected {
+        fg(p.text).bg(p.selection).add_modifier(Modifier::BOLD)
+    } else {
+        fg(p.text_soft)
+    };
+    Line::styled(format!("{marker}{label}"), style)
+}
+
+#[cfg(test)]
+mod status_label_tests {
+    use super::label;
+
+    #[test]
+    fn verifies_and_accepts_work_under_distinct_bilingual_labels() {
+        for (status, zh, en) in [
+            ("verifying", "核验中", "Verifying"),
+            ("accepted", "已签收", "Accepted"),
+            ("completed", "已完成", "Completed"),
+            ("succeeded", "已完成", "Succeeded"),
+        ] {
+            assert_eq!(label(status, true), zh);
+            assert_eq!(label(status, false), en);
+        }
+    }
 }

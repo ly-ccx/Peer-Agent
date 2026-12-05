@@ -32,10 +32,18 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
                 "diagnosticTiming": { "startedAt": row["meta"]["diagnosticTiming"]["startedAt"] }
             }
         });
+        if let Ok(summary) = serde_json::from_value::<peer_protocol::reply_trace::ReplyTraceSummary>(
+            row["meta"]["traceSummary"].clone(),
+        ) {
+            turn["meta"]["traceSummary"] = json!(summary);
+        }
         hydrate_public_turn(home, workspace, &mut turn, &row["rounds"]);
         turn
     });
-    let summary = kind != "agent_activity";
+    let summary = !matches!(
+        kind,
+        "agent_activity" | peer_protocol::CONTEXT_BOUNDARY_KIND
+    );
     let card_fact = card_fact(&row);
     let visible = is_visible_bot_message(&row).then(|| {
         let mut row = row;

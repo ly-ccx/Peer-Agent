@@ -52,6 +52,8 @@ pub fn fingerprint_material(
 #[serde(rename_all = "camelCase")]
 pub struct CuratorClock {
     #[serde(default)]
+    pub pending_origin: peer_protocol::memory::MemorySourceOrigin,
+    #[serde(default)]
     pub last_run_at: Option<String>,
     #[serde(default)]
     pub user_inputs: usize,
@@ -64,6 +66,8 @@ pub struct CuratorClock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryEpisode {
+    #[serde(default)]
+    pub memory_source_origin: peer_protocol::memory::MemorySourceOrigin,
     pub id: String,
     pub workspace_id: String,
     pub anchor_message_id: String,
@@ -136,6 +140,9 @@ impl EpisodeLog {
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
+        if super::is_global_bot(&self.data_home, workspace_id) {
+            return Ok(self.data_home.join("memory"));
+        }
         Ok(self
             .data_home
             .join("projects")
@@ -168,6 +175,10 @@ impl EpisodeLog {
         let Ok(mut clock) = serde_json::from_str::<CuratorClock>(&raw) else {
             return CuratorClock::default();
         };
+        if clock.pending_origin != peer_protocol::memory::MemorySourceOrigin::DirectUserChat {
+            clock.pending_texts.clear();
+            clock.user_inputs = 0;
+        }
         clock.pending_texts = clean_strings(&clock.pending_texts, 32, 2000);
         clock.fingerprints = clean_strings(&clock.fingerprints, FINGERPRINT_MAX, 80);
         clock
@@ -180,31 +191,6 @@ impl EpisodeLog {
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         body.push('\n');
         atomic_write(&file, body.as_bytes())
-    }
-
-    pub(super) fn note_user_texts(&self, workspace_id: &str, texts: &[String]) -> CuratorClock {
-        let incoming = clean_strings(texts, 32, 2000);
-        if !is_valid_workspace_id(workspace_id) || incoming.is_empty() {
-            return CuratorClock::default();
-        }
-        let mut clock = self.read_clock(workspace_id);
-        clock.user_inputs += incoming.len();
-        let mut merged = clock.pending_texts;
-        merged.extend(incoming);
-        clock.pending_texts = clean_strings(&merged, 32, 2000);
-        let _ = self.write_clock(workspace_id, &clock);
-        clock
-    }
-
-    pub(super) fn take_user_material(&self, workspace_id: &str) -> Option<Vec<String>> {
-        let mut clock = self.read_clock(workspace_id);
-        if clock.user_inputs < USER_INPUTS_PER_RUN || clock.pending_texts.is_empty() {
-            return None;
-        }
-        let texts = std::mem::take(&mut clock.pending_texts);
-        clock.user_inputs = 0;
-        let _ = self.write_clock(workspace_id, &clock);
-        Some(texts)
     }
 
     pub fn user_input_count(&self, workspace_id: &str) -> usize {
@@ -291,6 +277,16 @@ impl EpisodeLog {
     }
 
     pub fn list_episodes(&self, workspace_id: &str) -> Vec<MemoryEpisode> {
+        let mut episodes = self.legacy_episodes(workspace_id);
+        if super::proposal::existing_governance(&self.data_home).is_ok()
+            && let Ok(queued) = super::queue::pending(&self.data_home, workspace_id, 256)
+        {
+            episodes.extend(queued.into_iter().map(|(_, ep)| ep));
+        }
+        episodes
+    }
+
+    fn legacy_episodes(&self, workspace_id: &str) -> Vec<MemoryEpisode> {
         if !super::migration::legacy_read_allowed(&self.data_home) {
             return Vec::new();
         }
@@ -320,7 +316,7 @@ impl EpisodeLog {
         episode_id: &str,
     ) -> Result<Option<MemoryEpisode>, ProjectError> {
         let Some(mut ep) = self
-            .list_episodes(workspace_id)
+            .legacy_episodes(workspace_id)
             .into_iter()
             .find(|e| e.id == episode_id)
         else {
@@ -332,10 +328,28 @@ impl EpisodeLog {
     }
 
     pub fn next_unextracted(&self, workspace_id: &str) -> Option<MemoryEpisode> {
-        let mut list: Vec<MemoryEpisode> = self
-            .list_episodes(workspace_id)
+        Self::oldest_unextracted(self.list_episodes(workspace_id), workspace_id)
+    }
+
+    pub(super) fn next_legacy(&self, workspace_id: &str) -> Option<MemoryEpisode> {
+        Self::oldest_unextracted(self.legacy_episodes(workspace_id), workspace_id)
+    }
+
+    fn oldest_unextracted(
+        episodes: Vec<MemoryEpisode>,
+        workspace_id: &str,
+    ) -> Option<MemoryEpisode> {
+        let mut list: Vec<_> = episodes
             .into_iter()
-            .filter(|e| !e.extracted)
+            .filter(|e| {
+                !e.extracted
+                    && e.workspace_id == workspace_id
+                    && matches!(
+                        e.memory_source_origin,
+                        peer_protocol::memory::MemorySourceOrigin::DirectUserChat
+                            | peer_protocol::memory::MemorySourceOrigin::MatterDelivery
+                    )
+            })
             .collect();
         list.sort_by(|a, b| a.opened_at.cmp(&b.opened_at));
         list.into_iter().next()

@@ -150,7 +150,44 @@ pub fn handoff_question_id(
 /// (`file-exists`, `file-contains`) still run immediately, and the Bot or user can
 /// still invoke an independent read-only check on demand.
 pub fn independent_verifier_not_required(plan: &Value) -> bool {
-    plan["delegationOrigin"]["requireIndependentVerifier"] != true
+    plan["delegationOrigin"]["requireIndependentVerifier"] != true && !browser_review_required(plan)
+}
+
+/// The supervisor binds this reference from the Worker's committed tool result.
+pub(crate) fn browser_review_required(plan: &Value) -> bool {
+    plan["delegationOrigin"]["browserInteractionCallId"].is_string()
+}
+
+pub(crate) fn browser_interaction_call(row: &Value) -> Option<&str> {
+    if row["role"] != "assistant" {
+        return None;
+    }
+    let grants = row["permissionGrants"].as_array()?;
+    row["segments"].as_array()?.iter().find_map(|segment| {
+        let id = segment["toolCallId"].as_str()?;
+        let result = &segment["result"];
+        let evidence = &result["evidence"];
+        (segment["type"] == "tool-call"
+            && result["toolCallId"] == id
+            && evidence["toolCallId"] == id
+            && result["capabilityId"]
+                .as_str()
+                .and_then(peer_protocol::browser::BrowserCapability::from_id)
+                .is_some()
+            && evidence["dispatchOutcome"] != "not_dispatched"
+            && (result["status"] == "success"
+                || matches!(
+                    evidence["dispatchOutcome"].as_str(),
+                    Some("unknown" | "dispatched")
+                ))
+            && grants.iter().any(|grant| {
+                grant["granted"] == true
+                    && grant["toolCallId"] == id
+                    && grant["grantId"].is_string()
+                    && grant["grantId"] == evidence["permissionGrantId"]
+            }))
+        .then_some(id)
+    })
 }
 
 /// A not-required session for which no verifier run has returned a verdict
@@ -267,7 +304,10 @@ pub(crate) fn criterion_verified_by_independent_report(
         .any(|r| !r.is_empty() && known_refs.contains(r))
 }
 
-fn criterion_result_has_indexed_evidence(result: &Value, known_refs: &HashSet<String>) -> bool {
+pub(crate) fn criterion_result_has_indexed_evidence(
+    result: &Value,
+    known_refs: &HashSet<String>,
+) -> bool {
     let single_ok = result["evidenceRef"]
         .as_str()
         .map(str::trim)
@@ -296,6 +336,12 @@ fn evaluate_close_gate_inner(
     }
     let mut unmet = Vec::new();
     // ADR 137 D1: quality criteria the verifier cannot read are stated, not gated.
+    if browser_review_required(plan)
+        && !(plan["delegationOrigin"]["independentVerifier"] == "passed"
+            && plan["verificationReport"]["passed"] == true)
+    {
+        unmet.push("independent_verification_required".to_owned());
+    }
     let advisory_review = independent_review_not_required(plan);
     let has_worker_output = plan["delegationOrigin"]["lastWorkerOutput"]
         .as_str()

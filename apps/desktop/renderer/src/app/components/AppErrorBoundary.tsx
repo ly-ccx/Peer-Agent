@@ -1,4 +1,5 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { PeerIcon } from '../../ui/icons';
+import { Component, type CSSProperties, type ErrorInfo, type ReactNode } from 'react';
 
 type Props = {
   readonly children: ReactNode;
@@ -8,17 +9,23 @@ type Props = {
 type State = {
   readonly error: Error | null;
   readonly componentStack: string | null;
+  readonly copyState: 'idle' | 'copied' | 'failed';
 };
 
-/**
- * 根级错误边界：避免任意渲染异常导致整窗永久白屏。
- * 启动权限门 / 主题 / bootstrap 任一抛错时至少给出可恢复 UI。
- */
+const actionStyle: CSSProperties = {
+  padding: '8px 14px',
+  borderRadius: 'var(--ui-radius-control)',
+  border: '1px solid var(--chrome-hairline-strong, GrayText)',
+  font: 'inherit',
+  cursor: 'pointer',
+};
+
+/** Keep recovery available even when appearance or application bootstrap fails. */
 export class AppErrorBoundary extends Component<Props, State> {
-  state: State = { error: null, componentStack: null };
+  state: State = { error: null, componentStack: null, copyState: 'idle' };
 
   static getDerivedStateFromError(error: Error): State {
-    return { error, componentStack: null };
+    return { error, componentStack: null, copyState: 'idle' };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
@@ -27,59 +34,60 @@ export class AppErrorBoundary extends Component<Props, State> {
   }
 
   render() {
-    const { error, componentStack } = this.state;
+    const { error, componentStack, copyState } = this.state;
     if (!error) return this.props.children;
-    const isZh = this.props.isZh !== false;
+    const isZh = this.props.isZh ?? document.documentElement.lang.startsWith('zh');
+    const diagnostic = [error.stack || error.message, componentStack].filter(Boolean).join('\n\n');
+    const copy = async () => {
+      try {
+        await navigator.clipboard.writeText(diagnostic);
+        this.setState({ copyState: 'copied' });
+      } catch {
+        this.setState({ copyState: 'failed' });
+      }
+    };
     return (
-      <div
-        style={{
-          minHeight: '100vh',
-          display: 'grid',
-          placeItems: 'center',
-          padding: 24,
-          background: 'var(--za-app-bg, #F4F6F9)',
-          color: 'var(--graphite-base, #1a1d21)',
-          fontFamily: 'system-ui, -apple-system, sans-serif',
-        }}
-      >
-        <div style={{ maxWidth: 520, display: 'grid', gap: 12 }}>
-          <h1 style={{ margin: 0, fontSize: 18 }}>{isZh ? '界面渲染失败' : 'UI render failed'}</h1>
-          <p style={{ margin: 0, lineHeight: 1.5, opacity: 0.8 }}>
-            {isZh
-              ? '应用启动时发生错误。可尝试重新加载；若持续白屏，请完全退出后重启 Peer Agent。'
-              : 'The app failed while rendering. Try reloading; if it stays blank, fully quit and relaunch Peer Agent.'}
+      <main style={{
+        minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24, boxSizing: 'border-box',
+        background: 'var(--chrome-canvas, Canvas)', color: 'var(--graphite-base, CanvasText)',
+        font: '14px/1.55 system-ui, -apple-system, sans-serif',
+      }}>
+        <section aria-labelledby="peer-recovery-heading" style={{
+          maxWidth: 520, minWidth: 0, display: 'grid', gap: 14, padding: 28,
+          border: '1px solid var(--chrome-hairline, GrayText)', borderRadius: 'var(--ui-radius-panel)',
+          background: 'var(--paper-raised, Canvas)', boxShadow: 'var(--shadow-popover, none)',
+        }}>
+          <h1 id="peer-recovery-heading" style={{ margin: 0, fontSize: 22 }}>{isZh ? 'Peer 遇到了一点问题' : 'Peer ran into a problem'}</h1>
+          <p style={{ margin: 0, color: 'var(--graphite-soft, CanvasText)' }}>
+            {isZh ? '界面暂时无法显示。请尝试重新加载 Peer。'
+              : 'Something interrupted the interface. Try reloading Peer to continue.'}
           </p>
-          <pre
-            style={{
-              margin: 0,
-              padding: 12,
-              borderRadius: 'var(--ui-radius-panel)',
-              background: 'rgba(0,0,0,0.06)',
-              whiteSpace: 'pre-wrap',
-              wordBreak: 'break-word',
-              fontSize: 12,
-            }}
-          >
-            {error.message}
-            {componentStack ? `\n${componentStack}` : ''}
-          </pre>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            style={{
-              justifySelf: 'start',
-              padding: '8px 12px',
-              borderRadius: 'var(--ui-radius-control)',
-              border: '1px solid var(--graphite-base, #1A1D21)',
-              background: 'var(--graphite-base, #1A1D21)',
-              color: 'var(--za-accent-ink, #F7F9FC)',
-              cursor: 'pointer',
-            }}
-          >
-            {isZh ? '重新加载' : 'Reload'}
-          </button>
-        </div>
-      </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button type="button" onClick={() => window.location.reload()} style={{
+              ...actionStyle, background: 'var(--graphite-base, CanvasText)', color: 'var(--za-accent-ink, Canvas)',
+            }}>{isZh ? '重新加载 Peer' : 'Reload Peer'}</button>
+            <button type="button" onClick={() => void copy()} style={{
+              ...actionStyle, background: 'var(--control-fill, ButtonFace)', color: 'var(--graphite-base, ButtonText)',
+            }}>{isZh ? '复制诊断信息' : 'Copy diagnostics'}</button>
+          </div>
+          {copyState !== 'idle' ? <p role="status" style={{ margin: 0 }}>
+            {copyState === 'copied' ? (isZh ? '已复制诊断信息' : 'Diagnostics copied')
+              : (isZh ? '复制失败。可以展开诊断详情并手动复制。' : 'Copy failed. Open the diagnostic details to copy them manually.')}
+          </p> : null}
+          <style>{`.peer-recovery-details summary::-webkit-details-marker { display: none; }
+            .peer-recovery-details[open] summary svg { transform: rotate(90deg); }`}</style>
+          <details className="peer-recovery-details">
+            <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <PeerIcon name="chevronRight" size={14} />
+              {isZh ? '诊断详情' : 'Diagnostic details'}
+            </summary>
+            <pre style={{
+              padding: 12, borderRadius: 'var(--ui-radius-control)', background: 'var(--control-fill, ButtonFace)',
+              color: 'var(--graphite-base, CanvasText)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12,
+            }}>{diagnostic}</pre>
+          </details>
+        </section>
+      </main>
     );
   }
 }

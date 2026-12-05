@@ -199,10 +199,10 @@ impl Responses {
         let mut calls = Vec::new();
         let mut ids = HashSet::new();
         for item in self.items.into_values() {
-            if !ids.insert(item.call_id) {
+            if !ids.insert(item.call_id.clone()) {
                 return Err(ModelError::new("model_call_id_invalid"));
             }
-            calls.push(call(item.name, &item.args)?);
+            calls.push(call(item.name, &item.args, Some(item.call_id))?);
         }
         finish(
             self.text,

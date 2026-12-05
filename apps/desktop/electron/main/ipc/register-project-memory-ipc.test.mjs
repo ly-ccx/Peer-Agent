@@ -15,8 +15,8 @@ function harness(ports) {
   registration.register({ handle: (channel, handler) => handlers.set(channel, handler) });
   assert.deepEqual([...handlers.keys()], [
     'project-memory:list', 'project-memory:policy', 'project-memory:pin',
-    'project-memory:forget', 'project-memory:restore', 'project-memory:edit',
-    'project-memory:export', 'project-memory:set-switches',
+    'project-memory:forget', 'project-memory:purge', 'project-memory:consolidate', 'project-memory:restore', 'project-memory:edit',
+    'project-memory:export', 'project-memory:candidates-list', 'project-memory:candidates-resolve', 'project-memory:propose-undo', 'project-memory:propose-rescope', 'project-memory:learned-receipt', 'project-memory:set-switches',
   ]);
   return (action, args) => handlers.get(`project-memory:${action}`)({}, args);
 }
@@ -45,6 +45,8 @@ test('every memory IPC invokes the matching Native Core port', async () => {
       projectMemoryList: async () => ({ ok: true, policy: disabled, items: [] }),
       projectMemoryPin: pass('pin'),
       projectMemoryForget: pass('forget'),
+      projectMemoryPurge: pass('purge'),
+      projectMemoryConsolidate: pass('consolidate'),
       projectMemoryRestore: pass('restore'),
       projectMemoryEdit: pass('edit'),
       projectMemorySetSwitches: async args => {
@@ -56,17 +58,17 @@ test('every memory IPC invokes the matching Native Core port', async () => {
   }));
   assert.deepEqual((await run('policy', { workspaceId })).policy, disabled);
   assert.deepEqual((await run('list', { workspaceId })).items, []);
-  for (const action of ['pin', 'forget', 'restore', 'edit']) {
+  for (const action of ['pin', 'forget', 'purge', 'consolidate', 'restore', 'edit']) {
     assert.equal((await run(action, { workspaceId, id: 'one' })).ok, true);
   }
-  assert.deepEqual(calls.map(([action]) => action), ['pin', 'forget', 'restore', 'edit']);
-  assert.deepEqual(changed, Array(4).fill(workspaceId));
+  assert.deepEqual(calls.map(([action]) => action), ['pin', 'forget', 'purge', 'consolidate', 'restore', 'edit']);
+  assert.deepEqual(changed, Array(6).fill(workspaceId));
   assert.deepEqual(await run('set-switches', patch), partial);
 });
 
 test('memory IPC fails closed when the native owner is unavailable', async () => {
   const run = harness(createProjectMemoryService());
-  for (const action of ['policy', 'list', 'pin', 'forget', 'restore', 'edit', 'set-switches']) {
+  for (const action of ['policy', 'list', 'pin', 'forget', 'purge', 'consolidate', 'restore', 'edit', 'set-switches']) {
     assert.deepEqual(await run(action, { workspaceId }), { ok: false, code: 'MEMORY_POLICY_UNAVAILABLE' });
   }
 });

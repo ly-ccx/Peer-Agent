@@ -51,5 +51,5 @@ test('only the open coordination card moves the session to needs you and live pr
   assert.equal(workPanelGroups(null, indexBotWork([escalated], true)).needsYou[0]?.lane, 'needsYou');
   assert.equal(mergeTaskDetail(handoff, escalated)?.coordinationDecision, undefined);
   assert.equal(formatDrawerSessionStatus(question, createI18n('en-US')), "Main Bot is handling the sub-agent's question");
-  assert.equal(formatDrawerSessionStatus(handoff, createI18n('zh-CN')), '已收到你的决定，主 Bot 正在交接续跑');
+  assert.equal(formatDrawerSessionStatus(handoff, createI18n('zh-CN')), '已收到你的决定，主机器人正在安排继续处理。');
 });

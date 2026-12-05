@@ -127,7 +127,7 @@ impl SessionSupervisor {
         &self,
         req: MessageSessionRequest<'_>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message(req, None, &[], &Default::default())
+        self.deliver_session_message(req, None, &[], &Default::default(), None)
     }
 
     pub(crate) fn deliver_session_message(
@@ -136,16 +136,25 @@ impl SessionSupervisor {
         parent: Option<(&str, bool)>,
         attachments: &[Value],
         answer: &super::parent_coordination::AnswerIdentity<'_>,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message_inner(req, parent, attachments, answer, None)
+        self.deliver_session_message_inner(req, parent, attachments, answer, None, handoff)
     }
 
     pub(crate) fn message_matter_session(
         &self,
         req: MessageSessionRequest<'_>,
         matter: crate::matter::RunBinding,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message_inner(req, None, &[], &Default::default(), Some(matter))
+        self.deliver_session_message_inner(
+            req,
+            None,
+            &[],
+            &Default::default(),
+            Some(matter),
+            handoff,
+        )
     }
 
     fn deliver_session_message_inner(
@@ -155,6 +164,7 @@ impl SessionSupervisor {
         attachments: &[Value],
         answer: &super::parent_coordination::AnswerIdentity<'_>,
         matter: Option<crate::matter::RunBinding>,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         if !req.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -269,7 +279,15 @@ impl SessionSupervisor {
                 }
                 self.check_recovery_gates(&plan)?;
             }
-            return self.follow_up_finished_session(req, plan, &status, epoch, attachments, matter);
+            return self.follow_up_finished_session(
+                req,
+                plan,
+                &status,
+                epoch,
+                attachments,
+                matter,
+                handoff,
+            );
         }
         let is_waiting = matches!(status.as_str(), "waiting_user" | "waiting_agent");
         if req.intent == "answer" && !is_waiting {
@@ -305,15 +323,16 @@ impl SessionSupervisor {
         let at = now_iso();
         let answered = req.intent == "answer";
         let message_id = format!("worker-input-{conv_id}-{seq}");
-        self.append_session_input(
-            &conv_id,
-            json!({
-                "id": message_id, "role": "user",
-                "kind": if answered { "user_input" } else { "user_correction" },
-                "content": text, "followUpEpoch": epoch, "steerSeq": seq,
-                "attachments": attachments, "createdAt": at,
-            }),
-        )?;
+        let mut message = json!({
+            "id": message_id, "role": "user",
+            "kind": if answered { "user_input" } else { "user_correction" },
+            "content": text, "followUpEpoch": epoch, "steerSeq": seq,
+            "attachments": attachments, "createdAt": at,
+        });
+        if let Some(handoff) = handoff {
+            message["directHandoff"] = json!(handoff);
+        }
+        self.append_session_input(&conv_id, message)?;
         if is_waiting || status == "paused" {
             if self.load_worker_checkpoint(&plan)?.is_some() {
                 plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);
@@ -335,6 +354,7 @@ impl SessionSupervisor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn follow_up_finished_session(
         &self,
         req: MessageSessionRequest<'_>,
@@ -343,6 +363,7 @@ impl SessionSupervisor {
         epoch: u64,
         attachments: &[Value],
         mut matter: Option<crate::matter::RunBinding>,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         let at = now_iso();
         let text = req.text.trim();
@@ -414,6 +435,7 @@ impl SessionSupervisor {
                 json!(self.parent_question_round_limit(req.workspace_id));
             origin["continueWorkerConversation"] = json!(true);
             origin["followUpPrompt"] = json!(text);
+            origin["followUpDirectHandoff"] = json!(handoff);
             origin["anchorMessageIds"] = json!(anchors);
             origin["executionGeneration"] = json!(uuid::Uuid::new_v4().to_string());
             origin["workerTurnsUsed"] = json!(0);
@@ -427,6 +449,9 @@ impl SessionSupervisor {
             plan["failure"] = Value::Null;
             plan["verificationReport"] = Value::Null;
             plan["modelReviewSourceRevision"] = Value::Null;
+            plan.as_object_mut()
+                .expect("plan object")
+                .remove("matterResultGit");
             queue(&mut plan, &at);
             self.write_plan(&plan)?;
             if let Some(worker_cid) = plan["delegationOrigin"]["workerConversationId"]
@@ -506,9 +531,12 @@ impl SessionSupervisor {
             None,
             Some(attachments),
             None,
-            matter.or_else(|| {
-                crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"])
-            }),
+            matter
+                .or_else(|| {
+                    crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"])
+                })
+                .map(|binding| (binding, origin["requireIndependentVerifier"] == true)),
+            handoff,
         )?;
         self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
         Ok(outcome(

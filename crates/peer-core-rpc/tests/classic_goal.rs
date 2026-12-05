@@ -347,6 +347,8 @@ async fn init_client(client: &mut RpcGoalTestClient, next_id: &mut u64) {
             "classic.conversations",
             "classic.usage",
             "classic.skills",
+            "routine",
+            "group.chat",
             "classic.mcp",
             "classic.llm",
             "project.memory",

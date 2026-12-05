@@ -37,10 +37,10 @@ test('worktree lineage renders the stored branch names, short SHA and full detai
   const row = stage(binding);
   assert.match(row, /Peer-Agent/);
   assert.match(row, /PeerAgent\/dev\/0\.1\.0@15f4a144.*data-icon="arrowRight".*feat\/scope/);
-  assert.match(row, /独立 Worktree/);
+  assert.match(row, /独立工作目录（Git worktree）/);
   const scope = details(binding);
   assert.match(scope, new RegExp(`title="${sha}"`));
-  assert.match(scope, /切出基线.*开发分支.*工作树路径.*\/tmp\/task/);
+  assert.match(scope, /切出基线.*开发分支.*工作目录路径.*\/tmp\/task/);
 });
 
 test('legacy commit-only, direct execution and empty bindings do not invent facts', () => {
@@ -51,7 +51,7 @@ test('legacy commit-only, direct execution and empty bindings do not invent fact
   const direct = lineage({ executionIsolation: 'none', targetWorkspacePath: '/ws', worktreePath: '/stale' });
   assert.match(stage(direct), /主工作区/);
   assert.match(details(direct), /无独立任务分支/);
-  assert.doesNotMatch(details(direct), /\/stale|工作树路径/);
+  assert.doesNotMatch(details(direct), /\/stale|工作目录路径/);
   assert.equal(stage(lineage()), '');
   assert.equal(details(lineage({ targetBranch: '' })), '');
 });
@@ -84,6 +84,6 @@ test('verified isolation displays the selected ref and preserves detached and di
     taskBranch: 'PeerAgent/task/fix-frozen', worktreePath: '/tmp/task',
   });
   assert.equal(binding?.targetBranch, null);
-  assert.match(details(binding), /未绑定命名分支.*origin\/stable@15f4a144/);
-  assert.match(details(binding), /主目录未提交本地修改未纳入本次隔离树/);
+  assert.match(details(binding), /当前提交未关联到有名称的分支.*origin\/stable@15f4a144/);
+  assert.match(details(binding), /主目录里未提交的改动没有带入这个独立工作目录/);
 });

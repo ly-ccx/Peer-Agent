@@ -124,7 +124,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
       const chrome = getComputedStyle(element);
       const gap = Number.parseFloat(chrome.getPropertyValue('--bot-float-gap')) || 0;
       const collapsedInlineGap = Number.parseFloat(chrome.getPropertyValue('--resource-collapsed-inline-gap')) || 0;
-      const next = { ...resourceLayoutBounds(element.clientWidth, column, gap, MAIN_MIN_WIDTH + profileWidth, WORKBENCH_MIN_WIDTH, collapsedInlineGap), viewport: element.clientWidth };
+      const next = { ...resourceLayoutBounds(element.clientWidth, column, gap, MAIN_MIN_WIDTH + profileWidth, workbench.activeTab === 'browser' ? 340 : WORKBENCH_MIN_WIDTH, collapsedInlineGap), viewport: element.clientWidth };
       if (next.navigationCollapsed && element.dataset.resourceOpen === 'true' && columnElement?.contains(document.activeElement)) {
         focusAfterIntent.current = true; setFocusRequest(value => value + 1); setFocusArea('primary');
       }
@@ -136,7 +136,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     const column = element.querySelector('.bot-column'); if (column) observer?.observe(column);
     window.addEventListener('resize', measure);
     return () => { observer?.disconnect(); window.removeEventListener('resize', measure); };
-  }, [layoutElement, active, ready, workbench.open, profileWidth]);
+  }, [layoutElement, active, ready, workbench.open, workbench.activeTab, profileWidth]);
   useLayoutEffect(() => {
     if (!focusAfterIntent.current) return;
     focusAfterIntent.current = false;

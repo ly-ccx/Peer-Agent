@@ -1,5 +1,14 @@
 #![forbid(unsafe_code)]
 mod bot_direct_step;
+pub mod browser;
+pub mod design_selection;
+pub mod group_chat;
+pub mod pages;
+pub mod presence;
+pub mod prompt_skill;
+pub mod routine;
+pub mod vault;
+pub mod workspace;
 pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};
 mod conversation_shell;
 mod local_read;
@@ -77,7 +86,9 @@ pub mod interactive_result;
 mod permission_digest;
 mod store;
 mod transcript;
-pub use transcript::{TranscriptCursor, TranscriptPage, TranscriptRange, TranscriptRow};
+pub use transcript::{
+    CONTEXT_BOUNDARY_KIND, TranscriptCursor, TranscriptPage, TranscriptRange, TranscriptRow,
+};
 
 pub use bounded_json::{
     DecodedJson, JsonDecodeError, JsonLimits, JsonSelection, ProjectedJson, ProjectionError,
@@ -187,3 +198,6 @@ pub use conversation_execution::{
 };
 
 pub mod memory;
+pub mod project_matter;
+
+pub mod reply_trace;

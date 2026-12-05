@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { DraftDocumentPage } from '../editing/DraftDocumentPage';
 import { resourceEditRegistry } from '../editing/resourceEditRegistry';
 import { RasterImageView } from '../file-preview/RasterImageView';
@@ -149,15 +150,12 @@ const RESOURCE_ICON_PROPS = {
 
 function DocumentIcon() {
   return (
-    <svg {...RESOURCE_ICON_PROPS}>
-      <path d="M6 3h8l4 4v14H6z" />
-      <path d="M14 3v5h5" />
-    </svg>
+    <PeerIcon name="fileText" />
   );
 }
 
 function AddIcon() {
-  return <svg {...RESOURCE_ICON_PROPS}><path d="M12 5v14M5 12h14" /></svg>;
+  return <PeerIcon name="plus" />;
 }
 
 export function DocumentView({
@@ -641,7 +639,7 @@ function DocumentPage({ idPrefix, isZh, tab: fileTarget, active, onModeChange }:
       {(mode === 'diff' ? diff.error : isImage ? image.error : content.error) ? <p role="alert">{isZh ? '刷新失败，保留上次预览。请重新读取；预览不代表最新文件或核验结果。' : 'Refresh failed. The previous preview is preserved. Read again; this preview is not proof of current file contents or verification.'}</p> : null}
       {actions.get('open').error ? <p role="alert">{isZh ? '打开或默认编辑器保存未确认，请检查路径后重试。' : 'Opening or saving the default editor was not confirmed. Check the path and try again.'}</p> : null}
       {mode !== 'diff' && documentAdapterNotice(fileTarget.absPath, isZh) ? <p className="resource-adapter-notice" role="status">{documentAdapterNotice(fileTarget.absPath, isZh)}</p> : null}
-      {content.value?.ok && content.value.resolvedFrom && !content.value.resolvedPath && kind === 'markdown' && mode === 'preview' ? <p className="resource-adapter-notice" role="status">{isZh ? '读取服务未返回准确文件位置，相对链接暂不可用；绝对路径仍可显式打开。' : 'The reader did not return an exact file location. Relative links are unavailable; explicit absolute paths remain usable.'}</p> : null}
+      {content.value?.ok && content.value.resolvedFrom && !content.value.resolvedPath && kind === 'markdown' && mode === 'preview' ? <p className="resource-adapter-notice" role="status">{isZh ? '还不能确定文件位置，暂时无法打开相对链接。仍可以打开完整路径。' : 'The reader did not return an exact file location. Relative links are unavailable; explicit absolute paths remain usable.'}</p> : null}
       <div className="workbench-diff-body" aria-busy={mode === 'diff' ? diff.loading : isImage ? image.loading : content.loading}>
         <DocumentPreviewContext.Provider value={navigation}>{mode === 'diff' ? renderDiff() : mode === 'source' ? renderSource() : renderPreview()}</DocumentPreviewContext.Provider>
       </div>

@@ -1,3 +1,4 @@
+import { electronTestWindowPath } from './electron-test-launch.mjs';
 import { openReplyDetails, closeReplyDetails, hoverBotReply, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -29,10 +30,10 @@ export function withChatDetailClocks(messages) {
       ...round,
       toolCalls: round.toolCalls.map(call => {
         if (!Object.hasOwn(elapsed, call.name)) return call;
-        const { startedAtMs, endedAtMs, ...fields } = call;
+        const { startedAtMs, endedAtMs, durationMs, ...fields } = call;
         assert.equal(typeof startedAtMs, 'number');
         assert.ok(endedAtMs >= startedAtMs);
-        return elapsed[call.name] === null ? fields : { ...fields, startedAtMs, endedAtMs: startedAtMs + elapsed[call.name] };
+        return elapsed[call.name] === null ? fields : { ...fields, startedAtMs, endedAtMs: startedAtMs + elapsed[call.name], durationMs: elapsed[call.name] };
       }),
     })) };
   });
@@ -67,19 +68,22 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   assert.ok(density > 0);
   // Capture the actual view for hover states: surface capture temporarily drops
   // Chromium's :hover even while the pointer, layout and scroll remain unchanged.
-  const nativeView = await evaluateElectronMain(app, ({ app, BrowserWindow }, { url, viewport }) => {
+  const nativeView = await evaluateElectronMain(app, ({ app, BrowserWindow }, { url, viewport, modulePath }) => {
     const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === url);
     if (!window) throw Error('fixture window missing');
     const previous = window.getContentSize();
-    // Quick Chat can hide the main window. A native-view capture requires a
-    // visible, composited window; keep that precondition explicit.
-    app.show?.();
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+    const { silentElectronTest } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
+    // CI retains the original native window setup. The local fixture keeps
+    // its painted surface available without activating the OS window.
+    if (!silentElectronTest) {
+      app.show?.();
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+    }
     window.setContentSize(viewport.width, viewport.height);
     return { previous, size: window.getContentSize() };
-  }, { url: page.url(), viewport: entryViewport });
+  }, { url: page.url(), viewport: entryViewport, modulePath: electronTestWindowPath });
   nativeView.density = density;
   assert.deepEqual(nativeView.size, [entryViewport.width, entryViewport.height], 'native window matches the established CSS viewport');
   for (const theme of ['dark', 'light']) {
@@ -92,8 +96,11 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
         && animation.effect?.target?.checkVisibility()).length), count => count === 0, 5000);
     await composer.focus(); await page.mouse.move(1, 1);
     const button = firstReply.getByRole('button', { name: '回复详情', exact: true });
-    await page.waitForFunction(node => getComputedStyle(node).opacity === '0', await button.elementHandle());
-    assert.equal(await firstReply.getByRole('button', { name: '引用', exact: true }).evaluate(node => getComputedStyle(node).opacity), '0');
+    const bar = firstReply.locator('.bot-message-actions');
+    const idleOpacity = await bar.getAttribute('data-latest') === 'true' ? '0.78' : '0';
+    await page.waitForFunction(({ node, expected }) => getComputedStyle(node).opacity === expected,
+      { node: await bar.elementHandle(), expected: idleOpacity });
+    assert.equal(await firstReply.getByRole('button', { name: '引用回复', exact: true }).count(), 1);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `reply-entry-idle-${theme}.png`) });
     await firstReply.evaluate(async node => {
       const animations = node.closest('.bot-shell').getAnimations({ subtree: true }).filter(animation =>
@@ -102,9 +109,9 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
     });
     await checkReplyPresence({ page, reply: firstReply, report, until, state: `short-question-${theme}` });
     const pointer = await hoverBotReply(page, firstReply, button);
-    assert.equal(await button.evaluate(node => getComputedStyle(node).opacity), '1');
+    assert.equal(await bar.evaluate(node => getComputedStyle(node).opacity), '1');
     const beforeCapture = await firstReply.evaluate(node => ({ hovered: node.matches(':hover'),
-      opacity: getComputedStyle(node.querySelector('.bot-reply-context > button')).opacity,
+      opacity: getComputedStyle(node.querySelector('.bot-message-actions')).opacity,
       bounds: node.getBoundingClientRect().toJSON(), top: node.closest('.bot-thread').scrollTop }));
     assert.equal(beforeCapture.hovered, true);
     // Electron's frame capture works for its native window even when Chromium
@@ -121,9 +128,9 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
     assert.equal(capture.height, Math.round(entryViewport.height * capture.density), 'native hover capture covers the full viewport height');
     writeFileSync(path.join(captureDirectory, `reply-entry-hover-${theme}.png`), bytes);
     const afterCapture = await firstReply.evaluate(node => ({ hovered: node.matches(':hover'),
-      opacity: getComputedStyle(node.querySelector('.bot-reply-context > button')).opacity,
+      opacity: getComputedStyle(node.querySelector('.bot-message-actions')).opacity,
       bounds: node.getBoundingClientRect().toJSON(), top: node.closest('.bot-thread').scrollTop }));
-    entryChecks.push({ theme, visibleAtRest: false, pointer, beforeCapture, afterCapture, capture });
+    entryChecks.push({ theme, visibleAtRest: idleOpacity !== '0', pointer, beforeCapture, afterCapture, capture });
     assert.equal(afterCapture.hovered, true, 'real pointer remains over the reply during capture');
     assert.equal(afterCapture.opacity, '1', `details remain visible in captured hover state: ${JSON.stringify(entryChecks.at(-1))}`);
     assert.deepEqual(afterCapture.bounds, beforeCapture.bounds, 'hover capture preserves reply geometry');
@@ -136,13 +143,14 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   await openReplyDetails(page, firstReply);
   report.replyDetailsEntry = { themes: entryChecks, keyboard: true, leftAligned: true, unifiedActivity: true };
   const timed = page.locator('.bot-turn-process');
-  if (!await timed.evaluate(node => node.open)) await timed.locator(':scope > summary').click();
-  await timed.locator('.bot-tool-step > summary .bot-process-elapsed').first().waitFor({ state: 'visible' });
-  const times = await timed.locator('.bot-tool-step > summary .bot-process-elapsed').allTextContents();
-  assert.deepEqual(await timed.locator('.bot-tool-step-label').allTextContents(), ['查看工作会话', '读取文件', '查询工作会话']);
-  assert.deepEqual(times, ['2 秒', '少于 1 秒']);
+  const readBurst = timed.locator('.bot-trace-burst > summary');
+  if (await readBurst.count()) await readBurst.click();
+  await timed.locator('.bot-trace-duration').filter({ hasText: '2.3s' }).waitFor({ state: 'visible' });
+  const times = await timed.locator('.bot-trace-step > summary .bot-trace-duration').allTextContents();
+  assert.deepEqual(await timed.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
+  assert.deepEqual(times, ['0.2s', '2.3s', '']);
   assert.doesNotMatch(await timed.innerText(), /(?:^|\s)0 秒/);
-  assert.equal(await timed.locator('.bot-tool-step').first().locator('.bot-process-elapsed').count(), 0);
+  assert.equal(await timed.locator('.bot-trace-step').last().locator('.bot-trace-duration').innerText(), '');
   const timingViewport = page.viewportSize();
   const timingTheme = await page.evaluate(() => document.documentElement.dataset.theme);
   for (const [width, theme] of [[1280, 'dark'], [760, 'light']]) {
@@ -152,15 +160,17 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
       .filter(animation => animation.playState === 'running'
         && Number.isFinite(animation.effect?.getComputedTiming().endTime)
         && animation.effect?.target?.checkVisibility()).length), count => count === 0, 5000);
-    await timed.locator('.bot-tool-step > summary .bot-process-elapsed').first().waitFor({ state: 'visible' });
+    await timed.locator('.bot-trace-step > summary .bot-trace-duration').first().waitFor({ state: 'visible' });
     assert.equal(await timed.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `process-timing-${theme}.png`) });
   }
   await page.setViewportSize(timingViewport);
   await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, timingTheme);
-  await timed.locator(':scope > summary').click();
-  await until(() => timed.evaluate(node => node.getBoundingClientRect().height
-    - node.querySelector(':scope > summary').getBoundingClientRect().height), height => height <= 2, 5000);
+  const step = timed.locator('.bot-trace-step').first();
+  await step.locator('summary').click();
+  await step.locator('.bot-trace-step-detail').waitFor({ state: 'visible' });
+  await step.locator('summary').click();
+  await step.locator('.bot-trace-step-detail').waitFor({ state: 'hidden' });
   report.replyDetailsEntry.collapsedHeight = true;
   report.processTiming = { subsecond: true, seconds: true, persisted: true, unknownHidden: true, narrowFits: true };
   await page.locator('.bot-reply-rounds > summary').click();

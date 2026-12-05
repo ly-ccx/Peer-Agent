@@ -47,7 +47,7 @@ function TaskComparison({ workspaceId, active, isZh }: { readonly workspaceId: s
     {selectedExists && (source.loaded || source.error) && !source.value ? <p role="alert">{isZh ? '此任务缺少可确认的仓库或起始提交，无法自动比较。现有成果保留。' : 'This task has no confirmed repository or baseline commit. Existing work is preserved.'}</p> : null}
     {selectedExists && source.value ? <>
       <p className="resource-source-label">{source.value.isolated
-        ? (isZh ? '任务起点与任务工作树的当前内容比较；不代表已验收交付。' : 'Task baseline compared with its current worktree; not an accepted delivery.')
+        ? (isZh ? '这里比较任务开始时和现在的工作目录。签收状态请看任务详情。' : 'Task baseline compared with its current worktree; not an accepted delivery.')
         : (isZh ? '此任务未隔离执行，比较可能包含其他本地改动。' : 'This task is not isolated. The comparison may include other local changes.')}</p>
       <ComparisonRead key={`${sessionId}:${source.value.root}:${source.value.base}`} workspaceId={workspaceId} path={source.value.root}
         root={source.value.root} fromRef={source.value.base} active={active} isZh={isZh} task={source.value.task} />
@@ -69,7 +69,7 @@ export function ResourceChanges({ workspaceId, path, root, isZh, active }: {
     </select></div>
     {mode === 'range' ? <form className="resource-range" onSubmit={event => { event.preventDefault(); setRange(current => ({ from: from.trim(), to: to.trim(), revision: current.revision + 1 })); }}>
       <input aria-label={isZh ? '起始引用' : 'Base revision'} value={from} onChange={event => setFrom(event.target.value)} />
-      <input aria-label={isZh ? '目标引用（空为工作树）' : 'Target revision (empty for working tree)'} value={to} onChange={event => setTo(event.target.value)} />
+      <input aria-label={isZh ? '要比较的 Git 引用（留空使用工作目录）' : 'Target revision (empty for working tree)'} value={to} onChange={event => setTo(event.target.value)} />
       <button type="submit" className="ui-button">{isZh ? '比较' : 'Compare'}</button>
     </form> : null}
     {(['working', 'staged', 'range', 'task'] as const).map(view => <div key={view} hidden={mode !== view} inert={mode !== view}

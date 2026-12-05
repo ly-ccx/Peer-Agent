@@ -1,3 +1,4 @@
+import { setBotTheme } from './bot-theme-settings.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -11,8 +12,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
   const cases = [];
   const settingsCases = [];
   const openAppearance = async () => {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('button', { name: '外观', exact: true }).click();
     await page.locator('.appearance-panel').waitFor();
   };
@@ -21,6 +21,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     await page.locator('.app-settings-page').waitFor({ state: 'detached' });
   };
   const inspectSettings = async (theme, material, reduced = false) => {
+    await page.locator('.app-settings-page.is-settled').waitFor();
     const actual = await page.locator('.app-settings-page').evaluate(shell => {
       const nav = shell.querySelector('.settings-nav'), content = shell.querySelector('.settings-content');
       const n = nav.getBoundingClientRect(), c = content.getBoundingClientRect(), s = shell.getBoundingClientRect();
@@ -49,9 +50,9 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `settings-floating-${suffix}.png`) });
   };
   const choose = async (theme, material, inspect = false) => {
+    await setBotTheme(page, theme);
     await openAppearance();
-    await page.getByRole('radio', { name: theme === 'dark' ? '深色' : '浅色', exact: true }).click();
-    if (nativeGlass) await page.getByRole('group', { name: '窗口材质', exact: true }).getByRole('button', { name: material === 'glass' ? '毛玻璃' : '实色', exact: true }).click();
+    if (nativeGlass) await page.getByRole('radiogroup', { name: '窗口材质', exact: true }).getByRole('radio', { name: material === 'glass' ? '毛玻璃' : '实色', exact: true }).click();
     await until(() => page.evaluate(() => [document.documentElement.dataset.theme, document.documentElement.dataset.windowMaterial]),
       state => state[0] === theme && (!nativeGlass || state[1] === material));
     if (inspect) await inspectSettings(theme, material);
@@ -61,11 +62,11 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     await page.setViewportSize({ width: 1280, height: 860 });
     await openAppearance();
     if (nativeGlass) {
-      const controls = page.getByRole('group', { name: '窗口材质', exact: true });
+      const controls = page.getByRole('radiogroup', { name: '窗口材质', exact: true });
       for (const [label, value] of [['实色', 'solid'], ['毛玻璃', 'glass']]) {
-        const button = controls.getByRole('button', { name: label, exact: true });
+        const button = controls.getByRole('radio', { name: label, exact: true });
         await button.focus(); await button.press('Space');
-        await until(() => button.getAttribute('aria-pressed'), value => value === 'true');
+        await until(() => button.getAttribute('aria-checked'), value => value === 'true');
         await until(() => page.evaluate(() => window.peerAgent.getSettings()), settings => settings.appearance?.windowMaterial === value);
       }
     }
@@ -137,13 +138,15 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     report.windowMaterial = { passed: true, cases, settingsCases, settingsKeyboard: nativeGlass, settingsPersisted: nativeGlass,
       reducedTransparency: true, nativeGlass, scope: 'Production appearance IPC and renderer over an isolated home; native desktop blur compositing needs visual review' };
   } finally {
-    if (!await page.locator('.app-settings-page').count()) await openAppearance();
-    const originalMode = previous.appearance?.mode ?? 'system';
-    await page.getByRole('radio', { name: ({ dark: '深色', light: '浅色', system: '跟随系统' })[originalMode], exact: true }).click();
-    if (nativeGlass) await page.getByRole('group', { name: '窗口材质', exact: true }).getByRole('button', {
-      name: previous.appearance?.windowMaterial === 'solid' ? '实色' : '毛玻璃', exact: true,
-    }).click();
-    await closeAppearance();
+    if (await page.locator('.app-settings-page').count()) await closeAppearance();
+    if (nativeGlass) {
+      await openAppearance();
+      await page.getByRole('radiogroup', { name: '窗口材质', exact: true }).getByRole('radio', {
+        name: previous.appearance?.windowMaterial === 'solid' ? '实色' : '毛玻璃', exact: true,
+      }).click();
+      await closeAppearance();
+    }
+    await setBotTheme(page, previous.appearance?.mode ?? 'system');
     await page.evaluate(({ previous, previousTheme }) => {
       document.documentElement.dataset.theme = previousTheme;
       return window.peerAgent.updateSettings({ appearance: previous.appearance ?? {} });

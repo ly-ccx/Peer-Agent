@@ -43,7 +43,7 @@ impl Fixture {
         host.ensure_lease(&workspace).unwrap();
         for (scope, kind, text) in [
             ("project", "fact", CANARY),
-            ("user", "preference", GLOBAL_CANARY),
+            ("user", "user_preference", GLOBAL_CANARY),
         ] {
             host.memory()
                 .write(&WriteMemoryRequest {
@@ -53,7 +53,7 @@ impl Fixture {
                     workspace_id: (scope == "project").then_some(workspace.as_str()),
                     trust: "stated",
                     source_refs: vec!["fixture:memory".into()],
-                    pinned: false,
+                    pinned: scope == "user",
                     anchor_message_id: None,
                     expires_at: None,
                     topic_key: None,
@@ -194,7 +194,7 @@ fn curator_output() -> String {
 }
 
 fn task_event(id: &str, text: &str) -> Value {
-    json!({"eventId": id, "kind": "session_verified", "at": now_iso(),
+    json!({"eventId": id, "memorySourceOrigin":"matter_delivery", "kind": "session_verified", "at": now_iso(),
         "payload": {"summary": text}})
 }
 

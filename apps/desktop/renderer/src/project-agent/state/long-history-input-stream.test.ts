@@ -305,6 +305,7 @@ test('real composer and markdown components keep long-history state local for ke
     fullScans: number; tailUpdates: number; markdownAtRest: number; markdownAfterChunks: number;
     keyMs: number; chunkMs: number; draft: string; tail: string;
     closedStable: boolean; writes: number; submits: number;
+    composition: { draftDuring: string; writesDuring: number; committed: string; writesAfter: number; commits: number; afterCancel: string };
   }> } };
   const sandbox = {
     window: view, document: view.document, Event: DomEvent, HTMLElement: DomNode, Element: DomNode,
@@ -333,6 +334,12 @@ test('real composer and markdown components keep long-history state local for ke
   assert.equal(result.draft, '字'.repeat(40));
   assert.ok(result.keyMs < 250, `per-character composer ${result.keyMs.toFixed(1)}ms`);
   assert.equal(result.submits, 0);
+  assert.equal(result.composition.draftDuring, result.draft);
+  assert.equal(result.composition.writesDuring, 0);
+  assert.equal(result.composition.committed, result.draft + '中文');
+  assert.equal(result.composition.writesAfter, 1);
+  assert.equal(result.composition.commits, 1);
+  assert.equal(result.composition.afterCancel, result.composition.committed);
   assert.equal(calls.includes('inputPredictionRequest'), false);
   assert.equal(calls.some(name => name.startsWith('llm')), false);
   assert.equal(result.tail.endsWith('一点'), true);

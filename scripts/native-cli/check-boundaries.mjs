@@ -6,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const expected = readFileSync(resolve(root, 'VERSION'), 'utf8').trim();
 const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1'], { cwd: root, encoding: 'utf8' }));
-const names = ['peer-protocol', 'peer-tui', 'peer-cli', 'peer-store', 'peer-runtime', 'peer-project-agent', 'peer-core-rpc'];
+const names = ['peer-browser', 'peer-protocol', 'peer-tui', 'peer-cli', 'peer-store', 'peer-runtime', 'peer-project-agent', 'peer-core-rpc'];
 for (const name of names) {
   const pkg = metadata.packages.find(p => p.name === name);
   if (!pkg || pkg.version !== expected || pkg.publish?.length !== 0) throw Error(`${name}: version/publish contract mismatch`);
 }
+const browser = metadata.packages.find(p => p.name === 'peer-browser');
+if (browser.dependencies.some(d => /^peer-(?:runtime|core-rpc|project-agent|cli|tui)$/.test(d.name))) throw Error('peer-browser depends on a concrete host or UI');
 const ui = metadata.packages.find(p => p.name === 'peer-tui');
 if (ui.dependencies.some(d => /^peer-(?:cli|store|runtime|providers|project-agent|credential|core-rpc)/.test(d.name))) throw Error('TUI depends on a concrete privileged Host adapter');
 const coreRpc = metadata.packages.find(p => p.name === 'peer-core-rpc');

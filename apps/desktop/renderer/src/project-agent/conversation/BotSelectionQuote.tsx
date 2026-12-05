@@ -37,11 +37,11 @@ function inspectAllEntries() {
     }
     return;
   }
-  const text = selection?.toString().replace(/\s+/g, ' ').trim() ?? '';
+  const text = selection?.toString() ?? '';
   for (const entry of quoteEntries) {
     if (entry.selecting.current || entry.toolbar.current?.contains(document.activeElement)) continue;
     const body = entry.root.current;
-    if (body && text && body.contains(range.startContainer) && body.contains(range.endContainer)) {
+    if (body && text.trim() && body.contains(range.startContainer) && body.contains(range.endContainer)) {
       entry.setSelected({ range: range.cloneRange(), text });
     } else if (entry.active.current) {
       entry.setSelected(null);
@@ -174,6 +174,7 @@ export const BotSelectionQuote = memo(function BotSelectionQuote({ root, label, 
     inert={!position}
     style={{ left: position?.left ?? 0, top: position?.top ?? 0, visibility: position ? 'visible' : 'hidden' }}
     onMouseDown={event => event.preventDefault()}
+    onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); }}
     onClick={() => {
       onQuote(selected.text);
       window.getSelection()?.removeAllRanges(); setSelected(null);

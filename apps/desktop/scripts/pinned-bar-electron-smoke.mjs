@@ -2,7 +2,7 @@
 // Conversation history is seeded test data; no provider requests or tool execution are simulated.
 // Run after `pnpm --filter @peer-agent/desktop build`.
 import assert from 'node:assert/strict';
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowPath } from './electron-test-launch.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises';
@@ -48,7 +48,7 @@ let app, page, passed = false;
 const deadline = setTimeout(() => { console.error('PINNED_DEADLINE', root); app?.process().kill('SIGTERM'); }, 180000);
 console.log('PINNED_ROOT', root);
 try {
-  app = await electron.launch({ executablePath: require('electron'), args: [entry], env, timeout: 25000 });
+  app = await launchElectronTest({ executablePath: require('electron'), args: [entry], env, timeout: 25000 });
   for (const stream of [app.process().stdout, app.process().stderr]) stream?.on('data', (data) => logs.push(data.toString()));
   for (let i = 0; i < 150 && !page; i++) {
     page = app.windows().find((window) => window.url() === indexUrl);
@@ -118,11 +118,12 @@ try {
     assert.ok(Math.abs(actual.scrollTop - expected.scrollTop) < 1, `${name}: scroll position moved`);
   };
   for (const width of [1440, 1040]) {
-    await app.evaluate(({ BrowserWindow }, { indexUrl, width }) => {
+    await app.evaluate(({ BrowserWindow }, { indexUrl, width, modulePath }) => {
       const window = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL() === indexUrl);
       window.setContentSize(width, 900);
-      window.show();
-    }, { indexUrl, width });
+      const { silentElectronTest } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
+      if (!silentElectronTest) window.show();
+    }, { indexUrl, width, modulePath: electronTestWindowPath });
     for (const workbenchOpen of [false, true]) {
       await setWorkbench(workbenchOpen);
       for (const monitorOpen of [false, true]) {
@@ -183,7 +184,7 @@ try {
   await setWorkbench(true);
   await setMonitor(true);
   for (const width of [1440, 1040]) {
-    await app.evaluate(({ BrowserWindow }, { indexUrl, width }) => {
+    await app.evaluate(({ BrowserWindow }, { indexUrl, width, modulePath }) => {
       BrowserWindow.getAllWindows().find((w) => w.webContents.getURL() === indexUrl).setContentSize(width, 900);
     }, { indexUrl, width });
     await page.waitForTimeout(400);

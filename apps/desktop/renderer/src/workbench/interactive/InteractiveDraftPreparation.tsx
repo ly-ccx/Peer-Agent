@@ -24,9 +24,9 @@ export function InteractiveDraftPreparation({ session, isZh }: { readonly sessio
       aria-busy={state.draftPreparation === 'preparing'} onClick={() => { void session.prepareDraft(fields); }}>{isZh ? '将当前条件放入草稿' : 'Add current conditions to draft'}</button>
       {state.draftPreparation === 'failed' && state.preparationError !== 'followup_input_incomplete' ? <button type="button" className="ui-button is-compact" disabled={unavailable || busy || closed}
         onClick={() => { void session.prepareDraft(); }}>{isZh ? '重试原条件交回' : 'Retry captured conditions'}</button> : null}</div>
-    {unavailable ? <p className="interactive-caption">{isZh ? '当前宿主暂不支持条件交回，试算和保存仍可使用。' : 'This host cannot prepare conditions for discussion. Calculation and saving remain available.'}</p>
-      : state.draftPreparation === 'preparing' ? <p role="status">{isZh ? '正在将所选条件放入原 Bot 草稿…' : 'Preparing the selected conditions in the original Bot draft…'}</p>
-      : state.draftPreparation === 'prepared' ? <p role="status">{isZh ? '已放入原 Bot 草稿。请在原对话中审阅并发送。' : 'Added to the original Bot draft. Review and send from that conversation.'}</p>
+    {unavailable ? <p className="interactive-caption">{isZh ? '这里暂时不能把条件发回原对话。你仍可试算和保存。' : 'This host cannot prepare conditions for discussion. Calculation and saving remain available.'}</p>
+      : state.draftPreparation === 'preparing' ? <p role="status">{isZh ? '正在把选中的条件加入原机器人的草稿…' : 'Preparing the selected conditions in the original Bot draft…'}</p>
+      : state.draftPreparation === 'prepared' ? <p role="status">{isZh ? '已加入原机器人的草稿。请在原对话中检查并发送。' : 'Added to the original Bot draft. Review and send from that conversation.'}</p>
       : state.draftPreparation === 'failed' ? <p className="interactive-notice" role="alert">{failure(state.draftError, isZh)}</p> : null}
   </section>;
 }

@@ -1,3 +1,4 @@
+import { createI18n } from '@peer-agent/i18n';
 import type { LocalAccessLevel } from '@peer-agent/protocol';
 
 // chat 表达层的偏好领域定义（类型 + 常量 + 类型守卫）——纯逻辑，无副作用、不依赖 React。
@@ -238,7 +239,7 @@ export function accessLevelLabel(level: LocalAccessLevel, isZh: boolean): string
 }
 
 export function accessLevelTitle(level: LocalAccessLevel, isZh: boolean): string {
-  if (level === 'full_local') return isZh ? '自动批准所有本地工具调用；请只在信任当前任务时使用' : 'Auto-approve all local tool calls; use only when you trust the current task';
+  if (level === 'full_local') return createI18n(isZh ? 'zh-CN' : 'en-US').t('access.full_local_hint');
   if (level === 'session_local') return isZh ? '自动批准低/中风险命令；高风险动作仍会询问' : 'Auto-approve low/medium-risk commands; high-risk actions still ask';
   if (level === 'restricted_local') return isZh ? '使用受限本地访问' : 'Use restricted local access';
   return isZh ? '所有本地动作都先询问' : 'Ask before local actions';

@@ -1,6 +1,7 @@
 //! Project only the committed history needed by a Bot turn.
 use super::{MAX_BOT_HISTORY_MESSAGES, UserAnchorCandidate, compaction_marker};
 use crate::{ProjectInput, quote_scope::QuotedMessages};
+use peer_protocol::CONTEXT_BOUNDARY_KIND;
 use peer_store::{ConversationStore, StoreError};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -19,6 +20,8 @@ pub(super) struct TurnHistory {
     pub retry_rows: Vec<Value>,
     pub yield_row: Option<Value>,
     boundary: Option<(usize, Value)>,
+    segment_start: usize,
+    segment_user_start: usize,
     live: VecDeque<(Value, usize)>,
     live_bytes: usize,
     ordinal: usize,
@@ -32,8 +35,12 @@ fn anchored(message: &Value, key: &str, anchors: &[String]) -> bool {
 }
 
 pub(super) fn model_row(message: &Value) -> bool {
-    compaction_marker(message).is_none()
-        && !matches!(message["kind"].as_str(), Some("agent_turn" | "system_card"))
+    message["meta"]["crossProjectObservation"] != true
+        && compaction_marker(message).is_none()
+        && !matches!(
+            message["kind"].as_str(),
+            Some("agent_turn" | "system_card" | CONTEXT_BOUNDARY_KIND)
+        )
         && matches!(message["role"].as_str(), Some("user" | "assistant"))
         && (!message["content"].as_str().unwrap_or("").trim().is_empty()
             || (message["role"] == "user"
@@ -114,9 +121,27 @@ impl TurnHistory {
             .strip_prefix("input-")
             .is_some_and(|id| deferred.contains(id));
         self.quoted_messages.observe(&row, || {
+            if row["meta"]["crossProjectObservation"] == true {
+                return false;
+            }
             !is_deferred && !anchors.iter().any(|anchor| anchor == id)
         });
         if kind == "user_input" && is_deferred {
+            return;
+        }
+        if kind == CONTEXT_BOUNDARY_KIND {
+            // Keep identities for existing work and receipts. Their excerpts
+            // can reach the model through reply-anchor repair diagnostics.
+            for user in &mut self.users[self.segment_user_start..] {
+                user.text.clear();
+            }
+            self.segment_user_start = self.users.len();
+            self.segment_start = ordinal + 1;
+            self.boundary = None;
+            self.live.clear();
+            self.live_bytes = 0;
+            self.retry_rows.clear();
+            self.yield_row = None;
             return;
         }
         if compaction_marker(&row).is_some() {
@@ -237,11 +262,15 @@ pub(super) fn read_turn_history(
             id,
             || (VecDeque::<(Value, usize)>::new(), None, (0, 0)),
             |(rows, stopped_card, (ordinal, total_bytes)), row, bytes| {
+                let at = *ordinal;
+                *ordinal += 1;
+                if at < history.segment_start {
+                    return Ok(());
+                }
                 let before = history
                     .boundary
                     .as_ref()
-                    .is_some_and(|(at, _)| *ordinal < *at);
-                *ordinal += 1;
+                    .is_some_and(|(marker, _)| at < *marker);
                 if retry_turn.is_some_and(|id| row["turnId"] == id)
                     && row["kind"] == "system_card"
                     && row["card"] == "agent_stopped"
@@ -288,4 +317,64 @@ pub(super) fn read_turn_history(
         .model_rows
         .extend(history.live.drain(..).map(|(row, _)| row));
     Ok(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn newer_compaction_retains_only_origins_from_the_current_segment() {
+        let home = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(home.path());
+        let at = "2026-12-03T00:00:00Z";
+        let id = "bot-main";
+        store
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(id),
+                    title: "Peer",
+                    workspace_id: "ws",
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: at,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        for row in [
+            json!({"id":"old","role":"user","content":"First segment"}),
+            json!({"id":"old-compact","role":"assistant","_compaction":{"summary":"Old summary"}}),
+            json!({"id":"split","role":"assistant","kind":CONTEXT_BOUNDARY_KIND}),
+            json!({"id":"retained","role":"user","content":"Current segment origin"}),
+            json!({"id":"new-compact","role":"assistant","_compaction":{
+                "summary":"Current summary",
+                "historySelection":{"retainedMessageIds":["old","retained"]}
+            }}),
+            json!({"id":"live","role":"assistant","content":"Current segment reply"}),
+        ] {
+            store.append_message_idempotent(id, &row, at, None).unwrap();
+        }
+        let history = read_turn_history(&store, id, &[], &HashSet::new(), &[]).unwrap();
+        assert!(history.user_ids.contains("old"));
+        assert!(
+            history
+                .users
+                .iter()
+                .any(|user| user.message_id == "old" && user.text.is_empty())
+        );
+        let projected = super::super::load_bot_history(home.path(), "ws", &history.model_rows);
+        assert_eq!(
+            projected.continuity_summary.as_deref(),
+            Some("Current summary")
+        );
+        assert_eq!(
+            projected.committed_message_ids,
+            [Some("retained".into()), Some("live".into())]
+        );
+    }
 }

@@ -319,10 +319,11 @@ impl NativeConversationRuntime {
                 || grant
                     .get("capabilityId")
                     .is_some_and(|c| c != &pending.capability_id)
-                || peer_protocol::approval_args_digest(&segment["args"])
-                    .ok()
-                    .as_deref()
-                    != Some(pending.args_digest.as_str())
+                || !peer_protocol::browser::matches_recorded_arguments(
+                    &pending.capability_id,
+                    &segment["args"],
+                    &pending.args_digest,
+                )
             {
                 continue;
             }

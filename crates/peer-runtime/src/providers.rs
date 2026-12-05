@@ -13,6 +13,7 @@ use std::{
     pin::Pin,
     sync::Arc,
 };
+pub mod browser;
 mod file;
 mod git;
 pub(crate) mod goal;
@@ -95,6 +96,7 @@ pub struct ProviderCall {
     conversation: String,
     tool_call: String,
     started_at: String,
+    pub(crate) browser_owner: Option<browser::BrowserCallAuthority>,
     pub(crate) goal_runner: Option<peer_store::OrdinaryRunner>,
 }
 impl ProviderCall {
@@ -103,6 +105,7 @@ impl ProviderCall {
             conversation: conversation.into(),
             tool_call: tool_call.into(),
             started_at: started_at.into(),
+            browser_owner: None,
             goal_runner: None,
         }
     }
@@ -132,8 +135,17 @@ pub trait PreparedEffect {
     }
     fn projection(&mut self, _id: &str) {}
     fn args(&self) -> &Value;
+    fn working_directory(&self) -> Option<&Path> {
+        None
+    }
     fn write_scope_facts(&self) -> Option<Value> {
         None
+    }
+    fn requires_once_approval(&self) -> bool {
+        false
+    }
+    fn requires_scoped_approval(&self) -> bool {
+        false
     }
     fn requires_process_approval(&self) -> bool {
         false
@@ -181,6 +193,12 @@ pub trait PreparedEffect {
     ) -> Result<EffectFuture, HostError>;
 }
 pub trait CapabilityProvider {
+    fn legacy_screenshot(&self, _workspace: &Path, _args: &Value) -> Result<Value, HostError> {
+        Err(HostError("legacy_browser_target_unavailable"))
+    }
+    fn browser_manager(&self) -> Option<Arc<peer_browser::managed::TargetManager>> {
+        None
+    }
     fn manifests(&self) -> Vec<(String, Value)>;
     fn prepare(
         &mut self,
@@ -223,6 +241,8 @@ pub struct RuntimeProjection {
     id: String,
 }
 pub struct ProviderRegistry {
+    data_home: Option<PathBuf>,
+    pub(crate) browser_targets: Option<Arc<peer_browser::managed::TargetManager>>,
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
 }
@@ -239,12 +259,36 @@ impl Default for ProviderRegistry {
     }
 }
 impl ProviderRegistry {
+    pub(crate) fn add_managed_browser(&mut self) {
+        self.add_browser_if_available(browser::BrowserProvider::available());
+    }
+
+    fn add_browser_if_available(&mut self, chromium: bool) {
+        let embedded = self
+            .data_home
+            .as_deref()
+            .is_some_and(peer_browser::host_bridge::DesktopRegistration::available);
+        if chromium || embedded {
+            self.register(Box::<browser::BrowserProvider>::default());
+        }
+    }
+    pub(crate) async fn close_browsers(&self) -> Result<(), HostError> {
+        if let Some(manager) = &self.browser_targets {
+            manager
+                .close_all()
+                .await
+                .map_err(|_| HostError("browser_cleanup_incomplete"))?;
+        }
+        Ok(())
+    }
     pub fn for_project_agent() -> Self {
         Self::builtins(true, ShellHostMode::OneShot)
     }
 
     fn builtins(result_reader_in_all_chat_modes: bool, shell_mode: ShellHostMode) -> Self {
         Self {
+            browser_targets: None,
+            data_home: None,
             write_scope: None,
             providers: vec![
                 Box::<file::FileProvider>::default(),
@@ -291,6 +335,7 @@ impl ProviderRegistry {
         }
         let ordinary = matches!(shell_mode, ShellHostMode::Conversation);
         let mut registry = Self::builtins(ordinary || !skills.mounted.is_empty(), shell_mode);
+        registry.data_home = Some(home.to_owned());
         if !skills.mounted.is_empty() {
             registry
                 .providers
@@ -319,19 +364,48 @@ impl ProviderRegistry {
     /// Register an additional governed capability provider into this registry.
     /// All tools still pass through `project_for_mode` before becoming model-visible.
     pub fn register(&mut self, provider: Box<dyn CapabilityProvider>) {
+        if let Some(manager) = provider.browser_manager() {
+            if self.browser_targets.is_some() {
+                return;
+            }
+            self.browser_targets = Some(manager);
+        }
         self.providers.push(provider);
     }
     pub fn project(&self) -> Result<RuntimeProjection, HostError> {
-        let mut tools = Vec::new();
+        self.project_with_targets(None)
+    }
+    fn project_with_targets(
+        &self,
+        allowed: Option<&[String]>,
+    ) -> Result<RuntimeProjection, HostError> {
+        let mut tools: Vec<ProjectedTool> = Vec::new();
         for (provider, p) in self.providers.iter().enumerate() {
             for (alias, manifest) in p.manifests() {
-                if tools.iter().any(|t: &ProjectedTool| t.alias == alias) {
-                    return Err(HostError("projection_alias_conflict"));
-                }
                 let capability: String = manifest["capabilityId"]
                     .as_str()
                     .ok_or(HostError("manifest_invalid"))?
                     .into();
+                if let Some(index) = tools.iter().position(|tool| tool.alias == alias) {
+                    let prior = &tools[index].capability;
+                    let managed = |id: &str| {
+                        peer_protocol::browser::BrowserCapability::from_id(id)
+                            .is_some_and(|cap| cap.names().0 == alias)
+                    };
+                    let classic = |id: &str| id.starts_with("local.web.control.");
+                    if !(managed(prior) && classic(&capability)
+                        || classic(prior) && managed(&capability))
+                    {
+                        return Err(HostError("projection_alias_conflict"));
+                    }
+                    // A Classic host with no explicit target selection keeps its own adapter.
+                    let select_managed =
+                        allowed.is_some_and(|ids| ids.iter().any(|id| managed(id)));
+                    if managed(prior) == select_managed {
+                        continue;
+                    }
+                    tools.remove(index);
+                }
                 let mut manifest = manifest;
                 if self.write_scope.is_some() {
                     if capability.starts_with("local.mcp.") {
@@ -364,7 +438,8 @@ impl ProviderRegistry {
         mode: RuntimeMode,
         allowlist: Option<&[String]>,
     ) -> Result<RuntimeProjection, HostError> {
-        self.project()?.restrict(mode, allowlist)
+        self.project_with_targets(allowlist)?
+            .restrict(mode, allowlist)
     }
     pub fn prepare(
         &mut self,
@@ -387,14 +462,17 @@ impl ProviderRegistry {
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         let tool = projection
-            .tools
-            .iter()
-            .find(|t| t.alias == alias)
+            .lookup(alias)
             .ok_or(HostError("tool_not_projected"))?;
         let provider = self
             .providers
             .get_mut(tool.provider)
             .ok_or(HostError("tool_not_projected"))?;
+        let args = if alias == "browser_screenshot" && tool.capability == "local.browser.observe" {
+            provider.legacy_screenshot(workspace, &args)?
+        } else {
+            args
+        };
         let mut effect = provider.prepare_in_scope(
             &tool.capability,
             args,
@@ -420,10 +498,21 @@ impl RuntimeProjection {
             .collect()
     }
     pub fn capability(&self, alias: &str) -> Option<&str> {
+        self.lookup(alias).map(|tool| tool.capability.as_str())
+    }
+    fn lookup(&self, alias: &str) -> Option<&ProjectedTool> {
         self.tools
             .iter()
-            .find(|t| t.alias == alias)
-            .map(|t| t.capability.as_str())
+            .find(|tool| tool.alias == alias)
+            .or_else(|| {
+                (alias == "browser_screenshot")
+                    .then(|| {
+                        self.tools
+                            .iter()
+                            .find(|t| t.capability == "local.browser.observe")
+                    })
+                    .flatten()
+            })
     }
     pub(crate) fn tool_names(&self) -> Vec<&str> {
         self.tools.iter().map(|t| t.alias.as_str()).collect()

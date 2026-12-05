@@ -38,7 +38,7 @@
   --za-workbench-current-width: var(--za-workbench-width, 420px);
 }
 
-:root[data-sidebar-collapsed='true'] .app-layout {
+:root[data-sidebar-collapsed='true']:not([data-workbench-maximized='true']) .app-layout {
   grid-template-columns: 0 minmax(0, 1fr) var(--za-workbench-current-width, 0px);
 }
 
@@ -821,7 +821,7 @@
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-panel);
   background: var(--paper-raised);
-  box-shadow: var(--shadow-popover, 0 12px 32px rgb(0 0 0 / 18%));
+  box-shadow: var(--shadow-popover);
   -webkit-app-region: no-drag;
 }
 .sidebar-context-menu button {

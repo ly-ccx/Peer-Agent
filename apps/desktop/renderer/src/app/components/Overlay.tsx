@@ -45,7 +45,7 @@ export function Overlay({
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
   readonly id?: string;
   /** Return true when an inner confirmation consumed Escape. */
-  readonly onEscape?: () => boolean;
+  readonly onEscape?: (requestClose: () => void) => boolean;
   /** Return false to retain the live layer while its editor resolves unsaved work. */
   readonly onRequestClose?: () => boolean | Promise<boolean>;
   /** Optional destination for an action that continues in another visible control. */
@@ -78,7 +78,7 @@ export function Overlay({
   useEffect(() => () => closePreparation.cancel(), [closePreparation]);
   const anchorRef = useRef<HTMLElement | null>(anchor ?? null); anchorRef.current = anchor ?? null;
   const layer = useInteractionLayer(true, { roots: [panelRef], trigger: restoreFocusRef ?? (anchor ? anchorRef : undefined), modal: !anchor, closeOnTriggerRemoval: Boolean(anchor), outside: closeOnBackdrop,
-    onClose: onClose ? () => requestClose() : undefined, onEscape });
+    onClose: onClose ? () => requestClose() : undefined, onEscape: onEscape ? () => onEscape(requestClose) : undefined });
   useFocusScope(panelRef, !anchor, { trap: true, restoreFocus: false, ownsScope: () => Boolean(layer.current) && interactionLayers.topInteractive() === layer.current });
   const [placement, setPlacement] = useState<CSSProperties>({ visibility: 'hidden' });
 

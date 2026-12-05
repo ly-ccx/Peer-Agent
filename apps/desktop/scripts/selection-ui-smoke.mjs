@@ -1,5 +1,5 @@
 // Full Desktop UI smoke using a loopback-only fake provider and fresh data.
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -34,7 +34,7 @@ const deadline = setTimeout(() => {
   process.exit(2);
 }, 50000);
 try {
-  app = await electron.launch({ args: [desktop, `--user-data-dir=${path.join(home, 'chromium')}`], env, timeout: 6000 });
+  app = await launchElectronTest({ args: [desktop, `--user-data-dir=${path.join(home, 'chromium')}`], env, timeout: 6000 });
   const waitForMainWindow = async () => {
     const until = Date.now() + 8000;
     while (Date.now() < until) {
@@ -290,7 +290,7 @@ try {
   const firstProcess = app.process();
   await app.close();
   assert.equal(firstProcess.exitCode, 0);
-  app = await electron.launch({ args: [desktop, `--user-data-dir=${path.join(home, 'chromium')}`], env, timeout: 6000 });
+  app = await launchElectronTest({ args: [desktop, `--user-data-dir=${path.join(home, 'chromium')}`], env, timeout: 6000 });
   let restored = await waitForMainWindow();
   restored.setDefaultTimeout(5000);
   await restored.locator(`[data-conversation-id="${parentId}"]`).click();
@@ -346,7 +346,7 @@ try {
         { type: 'text', content: final },
       ];
       await writeFile(historyPath, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
-      app = await electron.launch({ args: [desktop, `--user-data-dir=${path.join(home, 'chromium')}`], env, timeout: 6000 });
+      app = await launchElectronTest({ args: [desktop, `--user-data-dir=${path.join(home, 'chromium')}`], env, timeout: 6000 });
       restored = await waitForMainWindow();
       restored.setDefaultTimeout(5000);
       await restored.locator(`[data-conversation-id="${parentId}"]`).click();

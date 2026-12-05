@@ -38,6 +38,14 @@ pub(crate) trait CognitionHost {
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         None
     }
+    /// A frozen memory payload uses a guarded generation transport. Ancillary
+    /// provider counters cannot receive that payload outside the same guard.
+    fn allow_remote_input_count(&self) -> bool {
+        true
+    }
+    fn is_inherited_input(&self, _content: &str) -> bool {
+        false
+    }
     fn request_input(&self, _projected: &Value) -> Option<(usize, &str)> {
         None
     }
@@ -57,9 +65,8 @@ pub(crate) trait CognitionHost {
     /// live effects use the exact predecessor and successor during long waits.
     fn advance_owned_source(
         &mut self,
-        _previous: &str,
-        _revision: &str,
-        _content_revision: u64,
+        _previous: &HistorySnapshot,
+        _next: &HistorySnapshot,
     ) -> Result<(), HostError> {
         Ok(())
     }
@@ -229,7 +236,7 @@ impl ContextPipeline {
             .capacity
             .publish(phase, milliseconds(&now())?)
             .map_err(HostError)?;
-        Ok(store.write_context_snapshot(history, &snapshot)?)
+        Ok(store.write_execution_context_snapshot(history, &snapshot)?)
     }
     pub fn finish(&mut self, home: &Path) -> Result<(), HostError> {
         let store = ConversationStore::new(home);
@@ -282,9 +289,9 @@ impl ContextPipeline {
                     .expect("canonical history");
                 let index = index.min(messages.len());
                 messages.insert(index, json!({"role":"user","content":content}));
-                index
+                (index, host.is_inherited_input(content))
             });
-            let prepared = f
+            let mut prepared = f
                 .model
                 .prepare_request_with_tool_results(
                     system["rendered"].as_str().unwrap(),
@@ -294,14 +301,15 @@ impl ContextPipeline {
                     &encoding,
                 )
                 .map_err(|e| HostError(e.code))?;
-            if let Some(index) = inserted {
+            if let Some((index, inherited)) = inserted {
+                prepared.inherited_memory = inherited;
                 projected["messages"]
                     .as_array_mut()
                     .expect("canonical history")
                     .remove(index);
             }
             let fingerprint = prepared.fingerprint().to_owned();
-            let counted = if self.capacity.should_count() {
+            let counted = if self.capacity.should_count() && host.allow_remote_input_count() {
                 match host
                     .wait(prepared.count_input_tokens(f.owned), f.owned, f.external)
                     .await?
@@ -470,7 +478,7 @@ impl ContextPipeline {
             .ok_or(HostError("context_revision_limit"))?;
         let marker=peer_protocol::build_compaction_marker(&json!({"method":method,"summary":summary,"originalMessageCount":messages.len(),"beforeTokens":before["authoritativeInputTokens"],"historySelection":{"version":1,"compactionEpoch":epoch,"retainedMessageIds":[retained]}})).map_err(HostError)?;
         let store = ConversationStore::new(f.home);
-        let committed=store.commit_message(&checked,&json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","content":summary,"createdAt":now(),"_compaction":marker}),&now(),None)?;
+        let committed=store.commit_execution_message(&checked,&json!({"id":uuid::Uuid::new_v4().to_string(),"role":"user","content":summary,"createdAt":now(),"_compaction":marker}),&now(),None)?;
         #[cfg(feature = "test-fixtures")]
         if std::env::var("PEER_NATIVE_CONTEXT_FAULT").ok().as_deref() == Some("after_marker")
             && f.home.join(".native-cli-fixture").is_file()
@@ -479,7 +487,7 @@ impl ContextPipeline {
         }
         // Never synthesize an in-memory history that differs from a cold read.
         let reloaded = store.read_execution_history(&self.conversation)?;
-        if reloaded.source_revision != committed.snapshot.source_revision {
+        if !reloaded.same_execution_source(&committed.snapshot) {
             return Err(peer_store::StoreError::ContextConflict.into());
         }
         let rebuilt = project_history(&reloaded.history.messages).map_err(HostError)?;
@@ -488,11 +496,7 @@ impl ContextPipeline {
         }
         self.capacity.compacted().map_err(HostError)?;
         self.live = LiveHistory::default();
-        host.advance_owned_source(
-            &checked.source_revision,
-            &committed.snapshot.source_revision,
-            committed.snapshot.history.content_revision,
-        )?;
+        host.advance_owned_source(&checked, &committed.snapshot)?;
         self.persist_for_host(host, &store, &reloaded, "post_compaction")?;
         host.on_compacted()?;
         Ok((method.to_owned(), messages.len()))
@@ -506,11 +510,7 @@ impl ContextPipeline {
         phase: &'static str,
     ) -> Result<HistorySnapshot, HostError> {
         let committed = self.persist(store, history, phase)?;
-        host.advance_owned_source(
-            &history.source_revision,
-            &committed.source_revision,
-            committed.history.content_revision,
-        )?;
+        host.advance_owned_source(history, &committed)?;
         Ok(committed)
     }
 }

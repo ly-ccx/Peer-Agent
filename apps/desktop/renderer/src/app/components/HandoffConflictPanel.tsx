@@ -1,3 +1,4 @@
+import { useConfirm } from './ConfirmProvider';
 import { useMemo, useState } from 'react';
 
 import { clientApi } from '../../clientApi';
@@ -35,6 +36,7 @@ const CHOICE_HINT: Record<HandoffConflictChoice, string> = {
  * keep_taskline 动 git 目标线，应用前弹确认（permissionConfirmed）。
  */
 export function HandoffConflictPanel({ planId, targetBranch, conflicts, onResolved }: Props) {
+  const confirm = useConfirm();
   const [choices, setChoices] = useState<Record<string, HandoffConflictChoice>>(() =>
     Object.fromEntries(conflicts.map((c) => [c.path, 'keep_taskline' as HandoffConflictChoice])),
   );
@@ -81,10 +83,8 @@ export function HandoffConflictPanel({ planId, targetBranch, conflicts, onResolv
       let permissionConfirmed = false;
       if (needsGrant) {
         // 高影响：keep_taskline 会动 git 目标线。先弹确认。
-        // eslint-disable-next-line no-alert
-        permissionConfirmed = window.confirm(
-          `「保留任务线」会把任务线版本合并进 ${dest}，并覆盖工作区同名文件（旧版存为 .worktree-backup，不丢）。\n\n确定继续吗？`,
-        );
+        permissionConfirmed = await confirm({ tone: 'danger', confirmText: '合并', message:
+          `「保留任务线」会把任务线版本合并进 ${dest}，并覆盖工作区同名文件（旧版存为 .worktree-backup，不丢）。\n\n确定继续吗？` });
         if (!permissionConfirmed) { setBusy(false); return; }
       }
       const res = await clientApi.goalPlansResolveHandoffConflicts({ planId, resolutions, permissionConfirmed });

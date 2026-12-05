@@ -58,7 +58,7 @@ export function assertFrostTheme(metrics, theme) {
 
 export async function captureDocumentFrost({ page, reply, panel, activeDocument, theme, selectMode, shot, audit, commit }) {
   await theme('dark');
-  await reply.locator('.bot-reply-context > button').first().press('Enter');
+  await reply.locator('.bot-message-action-details').press('Enter');
   const replyDetails = panel.locator('.bot-reply-details');
   const returnPill = panel.locator('.resource-return-detail');
   await replyDetails.waitFor();

@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Shipping quote</title>
+<button>Compare delivery</button><span id="baseline"></span>
+<script>
+addEventListener('load', () => {
+  for (let i = 0; i < 4; i++) {
+    baseline.textContent = 'Child bytes ' + new TextEncoder().encode(document.documentElement.outerHTML).length;
+  }
+});
+</script></html>

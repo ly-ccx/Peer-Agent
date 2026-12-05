@@ -350,3 +350,74 @@ fn execution_window_preserves_compaction_origins_and_keeps_tool_pairs_together()
         [rows[3].clone()],
     );
 }
+
+#[test]
+fn marker_and_retained_origin_share_the_4096_row_execution_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("conversations");
+    fs::create_dir(&dir).unwrap();
+    let mut body = fs::File::create(dir.join("budget.jsonl")).unwrap();
+    for row in [
+        json!({"id":"origin","role":"user","content":"source"}),
+        json!({"id":"marker","role":"user","content":"summary","_compaction":{"summary":"summary","historySelection":{
+            "version":1,"compactionEpoch":1,"retainedMessageIds":["origin"]}}}),
+    ] {
+        writeln!(body, "{row}").unwrap();
+    }
+    for n in 0..4096 {
+        writeln!(
+            body,
+            "{}",
+            json!({"id":format!("tail-{n}"),"role":"user","content":"x"})
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.join("index.jsonl"),
+        "{\"id\":\"budget\",\"contentRevision\":1,\"messageCount\":4098}\n",
+    )
+    .unwrap();
+    let rows = ConversationStore::new(root.path())
+        .read_execution_history("budget")
+        .unwrap()
+        .history
+        .messages;
+    assert_eq!(rows.len(), 4096);
+    for (i, id) in [
+        (0, "origin"),
+        (1, "marker"),
+        (2, "tail-2"),
+        (4095, "tail-4095"),
+    ] {
+        assert_eq!(rows[i]["id"], id);
+    }
+}
+
+#[test]
+fn oversized_prefix_falls_back_and_keeps_oldest_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let directory = root.path().join("conversations");
+    fs::create_dir_all(&directory).unwrap();
+    write_rows(&directory, CONVERSATION, 8193, &json!("old"));
+    let appended = store
+        .append_message_idempotent(
+            CONVERSATION,
+            &json!({"id":"after-limit","role":"assistant","content":"ok"}),
+            AT,
+            None,
+        )
+        .unwrap();
+    assert_eq!(appended.snapshot.history.content_revision, 8194);
+    assert_eq!(
+        store
+            .append_message_idempotent(
+                CONVERSATION,
+                &json!({"id":"old-0","role":"assistant","content":"collision"}),
+                AT,
+                None
+            )
+            .unwrap_err(),
+        StoreError::VersionChanged
+    );
+}

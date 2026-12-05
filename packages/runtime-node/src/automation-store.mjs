@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { withRecoverableDirectoryLock } from './model-config-file.mjs';
 import { pathOf } from './data-store.mjs';
 
 const SCHEMA_VERSION = 1;
@@ -23,11 +24,14 @@ function clone(value) {
   return value == null ? value : structuredClone(value);
 }
 
-function writeJsonAtomic(filePath, value) {
+function writeJsonAtomic(filePath, value, checkOwned) {
   mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  renameSync(tmp, filePath);
+  try {
+    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    checkOwned();
+    renameSync(tmp, filePath);
+  } finally { rmSync(tmp, { force: true }); }
 }
 
 function readJson(filePath) {
@@ -138,21 +142,44 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
     }
   }
 
-  function readDefinitionsEnvelope() {
-    const value = readJson(definitionsFile);
-    if (!value || value.schemaVersion !== SCHEMA_VERSION || !Array.isArray(value.definitions)) {
-      return { schemaVersion: SCHEMA_VERSION, definitions: [] };
+  function readDefinitionsEnvelope(forWrite = false) {
+    let document;
+    try {
+      document = JSON.parse(readFileSync(definitionsFile, 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') return { schemaVersion: SCHEMA_VERSION, definitions: [] };
+      if (!(error instanceof SyntaxError)) throw error;
+      throw Object.assign(new Error('Invalid Automation definitions JSON', { cause: error }),
+        { code: 'AUTOMATION_DEFINITIONS_CORRUPT' });
     }
-    return {
-      schemaVersion: SCHEMA_VERSION,
-      definitions: value.definitions.filter((item) => {
-        try { validateDefinition(item); return true; } catch { return false; }
-      }),
-    };
+    if (document?.schemaVersion > SCHEMA_VERSION || document?.minimumWriterVersion > SCHEMA_VERSION) {
+      if (!forWrite) return { schemaVersion: document.schemaVersion, definitions: [] };
+      throw Object.assign(new Error('Automation definitions require a newer writer'), {
+        code: 'AUTOMATION_WRITER_VERSION_UNSUPPORTED', schemaVersion: document.schemaVersion,
+        minimumWriterVersion: document.minimumWriterVersion,
+      });
+    }
+    if (!Array.isArray(document?.definitions) || !Number.isSafeInteger(document.schemaVersion)
+      || document.schemaVersion < 1 || (document.minimumWriterVersion !== undefined
+        && !Number.isSafeInteger(document.minimumWriterVersion))) {
+      throw Object.assign(new Error('Invalid Automation definitions envelope'), { code: 'AUTOMATION_DEFINITIONS_CORRUPT' });
+    }
+    if (forWrite) document.definitions.forEach(validateDefinition);
+    else document.definitions = document.definitions.filter((item) => {
+      try { validateDefinition(item); return true; } catch { return false; }
+    });
+    return document;
   }
 
-  function persistDefinitions(definitions) {
-    writeJsonAtomic(definitionsFile, { schemaVersion: SCHEMA_VERSION, definitions });
+  function writer(action) {
+    return (...args) => withRecoverableDirectoryLock(definitionsFile, (checkOwned) => {
+      readDefinitionsEnvelope(true);
+      return action(checkOwned, ...args);
+    });
+  }
+
+  function persistDefinitions(definitions, checkOwned) {
+    writeJsonAtomic(definitionsFile, { schemaVersion: SCHEMA_VERSION, definitions }, checkOwned);
   }
 
   function listDefinitions({ workspacePath, statuses, query } = {}) {
@@ -171,7 +198,7 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
     return clone(readDefinitionsEnvelope().definitions.find((item) => item.automationId === id) || null);
   }
 
-  function createDefinition(input, { now = new Date().toISOString(), automationId = randomUUID() } = {}) {
+  function createDefinition(checkOwned, input, { now = new Date().toISOString(), automationId = randomUUID() } = {}) {
     const definitions = readDefinitionsEnvelope().definitions;
     if (definitions.some((item) => item.automationId === automationId)) throw new Error('automation_already_exists');
     const definition = validateDefinition({
@@ -184,12 +211,12 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
       updatedAt: now,
     });
     definitions.push(definition);
-    persistDefinitions(definitions);
+    persistDefinitions(definitions, checkOwned);
     emit({ type: 'definition_changed', automationId });
     return clone(definition);
   }
 
-  function replaceDefinition(next, { expectedVersion } = {}) {
+  function replaceDefinition(checkOwned, next, { expectedVersion } = {}) {
     validateDefinition(next);
     const envelope = readDefinitionsEnvelope();
     const index = envelope.definitions.findIndex((item) => item.automationId === next.automationId);
@@ -198,12 +225,12 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
     if (expectedVersion != null && current.version !== expectedVersion) throw new Error('automation_version_conflict');
     if (next.version !== current.version + 1) throw new Error('automation_version_must_increment');
     envelope.definitions[index] = clone(next);
-    persistDefinitions(envelope.definitions);
+    persistDefinitions(envelope.definitions, checkOwned);
     emit({ type: 'definition_changed', automationId: next.automationId });
     return clone(next);
   }
 
-  function updateDefinition(automationId, expectedVersion, updater, { now = new Date().toISOString() } = {}) {
+  function updateDefinition(checkOwned, automationId, expectedVersion, updater, { now = new Date().toISOString() } = {}) {
     const current = getDefinition(automationId);
     if (!current) throw new Error('automation_not_found');
     if (current.version !== expectedVersion) throw new Error('automation_version_conflict');
@@ -216,10 +243,10 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
       version: current.version + 1,
       updatedAt: now,
     };
-    return replaceDefinition(next, { expectedVersion });
+    return replaceDefinition(checkOwned, next, { expectedVersion });
   }
 
-  function updateDefinitionRuntimeFacts(automationId, patch, { now = new Date().toISOString() } = {}) {
+  function updateDefinitionRuntimeFacts(checkOwned, automationId, patch, { now = new Date().toISOString() } = {}) {
     const allowed = new Set([
       'status', 'pauseReason', 'consecutiveFailures', 'lastScheduledAt', 'lastRunAt', 'nextRunAt',
     ]);
@@ -238,7 +265,7 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
       updatedAt: now,
     });
     envelope.definitions[index] = next;
-    persistDefinitions(envelope.definitions);
+    persistDefinitions(envelope.definitions, checkOwned);
     emit({ type: 'definition_changed', automationId });
     return clone(next);
   }
@@ -274,9 +301,10 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
     return listRuns().find((run) => run.idempotencyKey === key) || null;
   }
 
-  function createRun(input, { runId = randomUUID(), now = new Date().toISOString() } = {}) {
+  function createRun(checkOwned, input, { runId = randomUUID(), now = new Date().toISOString() } = {}) {
     ensure();
     if (existsSync(runFile(runId))) throw new Error('automation_run_already_exists');
+    invalidateRunsListCache();
     if (findRunByIdempotencyKey(input.idempotencyKey)) throw new Error('automation_run_idempotency_conflict');
     const run = validateRun({
       ...clone(input),
@@ -285,26 +313,27 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
       createdAt: now,
       attentionVersion: Number.isInteger(input.attentionVersion) ? input.attentionVersion : 0,
     });
-    writeJsonAtomic(runFile(runId), { schemaVersion: SCHEMA_VERSION, run });
+    writeJsonAtomic(runFile(runId), { schemaVersion: SCHEMA_VERSION, run }, checkOwned);
     invalidateRunsListCache();
     emit({ type: 'run_changed', automationId: run.automationId, runId });
     return clone(run);
   }
 
-  function updateRun(runId, updater) {
+  function updateRun(checkOwned, runId, updater) {
     const current = getRun(runId);
     if (!current) throw new Error('automation_run_not_found');
     const patch = typeof updater === 'function' ? updater(clone(current)) : updater;
     const next = validateRun({ ...current, ...clone(patch), runId: current.runId, automationId: current.automationId });
-    writeJsonAtomic(runFile(runId), { schemaVersion: SCHEMA_VERSION, run: next });
+    writeJsonAtomic(runFile(runId), { schemaVersion: SCHEMA_VERSION, run: next }, checkOwned);
     invalidateRunsListCache();
     emit({ type: 'run_changed', automationId: next.automationId, runId });
     return clone(next);
   }
 
-  function deleteRun(runId) {
+  function deleteRun(checkOwned, runId) {
     const current = getRun(runId);
     if (!current) return false;
+    checkOwned();
     rmSync(runFile(runId), { force: true });
     invalidateRunsListCache();
     emit({ type: 'run_changed', automationId: current.automationId, runId });
@@ -324,7 +353,7 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
     });
   }
 
-  function setRuntimeState(patch, { now = new Date().toISOString() } = {}) {
+  function setRuntimeState(checkOwned, patch, { now = new Date().toISOString() } = {}) {
     const current = getRuntimeState();
     const next = {
       ...current,
@@ -332,7 +361,7 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
       activeRunIds: [...new Set((patch.activeRunIds ?? current.activeRunIds).filter(Boolean))],
       updatedAt: now,
     };
-    writeJsonAtomic(runtimeFile, { schemaVersion: SCHEMA_VERSION, runtime: next });
+    writeJsonAtomic(runtimeFile, { schemaVersion: SCHEMA_VERSION, runtime: next }, checkOwned);
     emit({ type: 'runtime_changed', state: next });
     return clone(next);
   }
@@ -347,18 +376,18 @@ export function createAutomationStore({ storeDir = pathOf('automations'), onChan
     get storeDir() { return storeDir; },
     listDefinitions,
     getDefinition,
-    createDefinition,
-    replaceDefinition,
-    updateDefinition,
-    updateDefinitionRuntimeFacts,
+    createDefinition: writer(createDefinition),
+    replaceDefinition: writer(replaceDefinition),
+    updateDefinition: writer(updateDefinition),
+    updateDefinitionRuntimeFacts: writer(updateDefinitionRuntimeFacts),
     listRuns,
     getRun,
     findRunByIdempotencyKey,
-    createRun,
-    updateRun,
-    deleteRun,
+    createRun: writer(createRun),
+    updateRun: writer(updateRun),
+    deleteRun: writer(deleteRun),
     getRuntimeState,
-    setRuntimeState,
+    setRuntimeState: writer(setRuntimeState),
     setOnChange,
   };
 }

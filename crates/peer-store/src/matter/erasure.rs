@@ -235,6 +235,8 @@ fn scrub_document(doc: &mut Value) {
     doc["constraints"] = serde_json::json!([]);
     doc["doneMeans"] = ERASED.into();
     doc["lastDecisionReceipt"] = Value::Null;
+    doc["review"] = Value::Null;
+    doc["pullRequestLinks"] = serde_json::json!([]);
     doc["needsYouDecision"] = Value::Null;
     doc["needsYou"] = false.into();
     if doc["waiting"].is_object() {
@@ -266,6 +268,11 @@ fn redact_delivery(delivery: &mut Value) {
         delivery["summary"] = ERASED.into();
         delivery["artifacts"] = serde_json::json!([]);
         delivery["acceptance"] = Value::Null;
+        delivery["review"] = Value::Null;
+        delivery["evidenceRefs"] = serde_json::json!([]);
+        delivery["deliverables"] = serde_json::json!([]);
+        delivery["fileSnapshots"] = serde_json::json!([]);
+        delivery["diffArtifact"] = Value::Null;
     }
 }
 

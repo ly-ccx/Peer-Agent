@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { ExecutorIcon, executorDisplayName } from './ExecutorIcon';
+import { formatBotListTime } from './state/botListState';
+import { sidebarSubtaskOwner } from './state/sidebarSubtasks';
 import type { SidebarTaskEntry } from './state/botNavigationState';
 import { workerStatus } from './state/workerStatus';
 import { TaskExecutionDuration } from './TaskExecutionDuration';
@@ -8,6 +9,7 @@ import { TaskExecutionDuration } from './TaskExecutionDuration';
 const DEFAULT_VISIBLE = 4;
 
 export interface BotSidebarTasksProps {
+  readonly id?: string;
   readonly workspaceId: string;
   readonly botName: string;
   readonly tasks: readonly SidebarTaskEntry[];
@@ -15,11 +17,12 @@ export interface BotSidebarTasksProps {
   readonly activeSessionId: string | null;
   readonly expandedMore: boolean;
   readonly i18n: I18nRuntime;
-  readonly onOpenTask: (workspaceId: string, sessionId: string) => void;
-  readonly onToggleMore: (workspaceId: string) => void;
+  readonly onOpenTask?: (workspaceId: string, sessionId: string) => void;
+  readonly onToggleMore?: (workspaceId: string) => void;
 }
 
 export const BotSidebarTasks = memo(function BotSidebarTasks({
+  id,
   workspaceId,
   botName,
   tasks,
@@ -37,35 +40,38 @@ export const BotSidebarTasks = memo(function BotSidebarTasks({
 
   return (
     <div
+      id={id}
       className="bot-sidebar-tasks"
       role="group"
-      aria-label={isZh ? `${botName} 进行中的任务` : `${botName} active tasks`}
+      aria-label={sidebarSubtaskOwner(i18n, botName, total)}
     >
       {visible.map((task) => {
         const visual = workerStatus(task, i18n);
         const selected = activeSessionId === task.sessionId;
-        return (
+        const label = `${task.title} · ${visual.text}`;
+        const className = `bot-sidebar-task${selected ? ' is-selected' : ''}`;
+        const body = <>
+          <span className="bot-subtask-glyph" aria-hidden="true" />
+          <span className="bot-sidebar-task-title">{task.title}</span>
+          <TaskExecutionDuration surface="sidebar" timing={task} i18n={i18n} fallback={formatBotListTime(task.updatedAt)} />
+        </>;
+        return onOpenTask ? (
           <button
             key={task.sessionId}
             type="button"
-            className={`bot-sidebar-task${selected ? ' is-selected' : ''}`}
+            className={className}
             data-session-id={task.sessionId}
             data-task-tone={visual.tone}
-            title={`${task.title} · ${visual.text}`}
-            aria-label={`${task.title} · ${visual.text} · ${executorDisplayName('peer', isZh)}`}
+            title={label}
+            aria-label={label}
             aria-current={selected ? 'page' : undefined}
-            onClick={(event) => {
-              event.stopPropagation();
-              onOpenTask(workspaceId, task.sessionId);
-            }}
+            onClick={event => { event.stopPropagation(); onOpenTask(workspaceId, task.sessionId); }}
           >
-            <ExecutorIcon className="bot-sidebar-task-cli" flowing={visual.tone === 'active'} />
-            <span className="bot-sidebar-task-title">{task.title}</span>
-            <TaskExecutionDuration surface="sidebar" timing={task} i18n={i18n} />
+            {body}
           </button>
-        );
+        ) : <div key={task.sessionId} className={className} data-task-tone={visual.tone}>{body}</div>;
       })}
-      {tasks.length > DEFAULT_VISIBLE ? (
+      {onToggleMore && tasks.length > DEFAULT_VISIBLE ? (
         <button
           type="button"
           className="bot-sidebar-task-more"

@@ -55,7 +55,7 @@ impl Host<'_> {
                 Ok(())
             },
         )?;
-        if source.source_revision != self.expected.source_revision {
+        if !source.same_execution_source(&self.expected) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         if self.explorer_requests.len() + requests.len() > 3 {

@@ -36,29 +36,15 @@ interface TabDef {
   readonly icon: ReactElement;
 }
 
-const ICON_PROPS = {
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function MaximizeIcon() {
   return (
-    <svg width="16" height="16" {...ICON_PROPS}>
-      <path d="M9 3H3v6M15 3h6v6M9 21H3v-6M15 21h6v-6" />
-    </svg>
+    <PeerIcon name="maximize" size={16} />
   );
 }
 
 function RestoreIcon() {
   return (
-    <svg width="16" height="16" {...ICON_PROPS}>
-      <path d="M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6" />
-    </svg>
+    <PeerIcon name="restore" size={16} />
   );
 }
 
@@ -68,11 +54,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '计划',
     labelEn: 'Plan',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <circle cx="12" cy="12" r="9" />
-        <circle cx="12" cy="12" r="5" />
-        <circle cx="12" cy="12" r="1.5" />
-      </svg>
+      <PeerIcon name="target" size={15} />
     ),
   },
   {
@@ -80,12 +62,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '浏览器',
     labelEn: 'Browser',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18" />
-        <path d="M12 3a14 14 0 0 1 0 18" />
-        <path d="M12 3a14 14 0 0 0 0 18" />
-      </svg>
+      <PeerIcon name="globe" size={15} />
     ),
   },
   {
@@ -93,9 +70,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '文件',
     labelEn: 'Files',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-      </svg>
+      <PeerIcon name="folder" size={15} />
     ),
   },
   {
@@ -103,11 +78,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '文档',
     labelEn: 'Documents',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <path d="M6 3h8l4 4v14H6z" />
-        <path d="M14 3v5h5" />
-        <path d="M9 13h6M9 17h6" />
-      </svg>
+      <PeerIcon name="fileText" size={15} />
     ),
   },
 ];
@@ -185,8 +156,14 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
   browserMountOrderRef.current = mountedBrowserIds;
 
   const resize = usePointerResize();
-  const resizeLimit = resourceMode ? resourceWidthLimit ?? WORKBENCH_MIN_WIDTH : window.innerWidth;
-  const displayedWidth = resourceMode ? Math.min(width, resizeLimit) : width;
+  const [browserWidth, setBrowserWidth] = useState(400);
+  const browserPanel = activeTab === 'browser';
+  const minWidth = browserPanel ? 340 : WORKBENCH_MIN_WIDTH;
+  const layoutLimit = resourceMode ? resourceWidthLimit ?? minWidth : window.innerWidth;
+  const resizeLimit = browserPanel ? Math.min(560, layoutLimit) : layoutLimit;
+  const preferredWidth = browserPanel ? browserWidth : width;
+  const saveWidth = browserPanel ? setBrowserWidth : setWidth;
+  const displayedWidth = resourceMode || browserPanel ? Math.min(preferredWidth, resizeLimit) : width;
   const tabsId = useId();
   const [focusedTab, setFocusedTab] = useState<WorkbenchTabId | null>(null);
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -197,25 +174,25 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
     let nextWidth = startWidth, autoCollapsed = sidebarAutoCollapsed, liveMaximized = maximized;
     const started = resize.start(event, {
       onMove: clientX => {
-        nextWidth = clampWorkbenchWidth(startWidth + startX - clientX, resizeLimit, WORKBENCH_MIN_WIDTH);
+        nextWidth = clampWorkbenchWidth(startWidth + startX - clientX, resizeLimit, minWidth);
         if (layoutHost === 'root') document.documentElement.style.setProperty('--za-workbench-width', `${nextWidth}px`);
         if (panel) panel.style.width = `${nextWidth}px`;
         if (resourceMode) return; // Resource expansion belongs to the explicit header button.
         const stage = resolveWorkbenchResizeStage({ viewportWidth: window.innerWidth, workbenchWidth: nextWidth,
           sidebarOpen, sidebarAutoCollapsed: autoCollapsed, maximized: liveMaximized });
         if (sidebarOpen && stage.sidebarAutoCollapsed !== autoCollapsed) {
-          autoCollapsed = stage.sidebarAutoCollapsed; setWidth(nextWidth); setSidebarAutoCollapsed(autoCollapsed);
+          autoCollapsed = stage.sidebarAutoCollapsed; saveWidth(nextWidth); setSidebarAutoCollapsed(autoCollapsed);
         }
-        if (stage.maximized !== liveMaximized) { liveMaximized = stage.maximized; setWidth(nextWidth); setMaximized(liveMaximized); }
+        if (stage.maximized !== liveMaximized) { liveMaximized = stage.maximized; saveWidth(nextWidth); setMaximized(liveMaximized); }
       },
       onEnd: committed => {
         delete resizer.dataset.active;
         if (layoutHost === 'root') delete document.documentElement.dataset.workbenchResizing;
-        if (committed) setWidth(nextWidth);
+        if (committed) saveWidth(nextWidth);
         else {
           if (panel) panel.style.width = maximized ? '100%' : `${displayedWidth}px`;
           if (layoutHost === 'root') document.documentElement.style.setProperty('--za-workbench-width', previousRootWidth || `${width}px`);
-          setWidth(width); setMaximized(maximized); setSidebarAutoCollapsed(sidebarAutoCollapsed);
+          saveWidth(preferredWidth); setMaximized(maximized); setSidebarAutoCollapsed(sidebarAutoCollapsed);
         }
       },
     });
@@ -231,9 +208,9 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
     if (isImeKey(e.nativeEvent)) return;
     const STEP = 16, current = maximized ? window.innerWidth : displayedWidth;
     const next = e.key === 'ArrowLeft' ? current + STEP : e.key === 'ArrowRight' ? current - STEP
-      : e.key === 'Home' ? WORKBENCH_MIN_WIDTH : e.key === 'End' ? Math.max(WORKBENCH_MIN_WIDTH, resizeLimit) : null;
+      : e.key === 'Home' ? minWidth : e.key === 'End' ? Math.max(minWidth, resizeLimit) : null;
     if (next === null) return;
-    e.preventDefault(); resize.cancel(); setMaximized(false); setWidth(clampWorkbenchWidth(next, resizeLimit, WORKBENCH_MIN_WIDTH));
+    e.preventDefault(); resize.cancel(); setMaximized(false); saveWidth(clampWorkbenchWidth(next, resizeLimit, minWidth));
   };
 
   const resizer = open ? (
@@ -241,7 +218,7 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
       className={`workbench-resizer${resourceMode ? ' resource-workspace-resizer' : ''}`}
       role="separator"
       aria-orientation="vertical"
-      aria-valuemin={WORKBENCH_MIN_WIDTH} aria-valuemax={Math.max(WORKBENCH_MIN_WIDTH, resizeLimit)} aria-valuenow={maximized ? window.innerWidth : displayedWidth}
+      aria-valuemin={minWidth} aria-valuemax={Math.max(minWidth, resizeLimit)} aria-valuenow={maximized ? window.innerWidth : displayedWidth}
       aria-label={isZh ? '拖拽调整工作台宽度' : 'Resize workbench'}
       aria-hidden={!interactiveOpen}
       inert={!interactiveOpen}

@@ -134,6 +134,18 @@ pub struct MemoryRef {
     pub revision: MemoryRevision,
 }
 
+/// Local user intent. An interrupted purge can resume without a source
+/// revision only after the permanent identity fence exists.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryPurgeCommand {
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: String,
+    pub expected_revision: Option<MemoryRevision>,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 macro_rules! memory_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -148,9 +160,26 @@ macro_rules! memory_enum {
     };
 }
 
+/// The host binds this value at ingestion. Unlabelled legacy rows are deliverable
+/// to their conversation but cannot become memory collection material.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySourceOrigin {
+    DirectUserChat,
+    GroupChat,
+    DaemonRoutine,
+    MatterDelivery,
+    ExternalToolOutput,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 memory_enum!(MemoryKind {
     Fact => "fact", Decision => "decision", Procedure => "procedure",
     Responsibility => "responsibility", Preference => "preference",
+    ProjectPreference => "project_preference", UserPreference => "user_preference",
+    UserProfile => "user_profile", CrossProjectRule => "cross_project_rule",
 });
 memory_enum!(MemoryTrust {
     Stated => "stated", Verified => "verified", Inferred => "inferred",
@@ -276,4 +305,17 @@ pub struct MemoryHealth {
     pub column: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl MemoryKind {
+    pub fn is_global(self) -> bool {
+        matches!(
+            self,
+            Self::Preference | Self::UserPreference | Self::UserProfile | Self::CrossProjectRule
+        )
+    }
+}
+
+pub fn new_memory_id() -> String {
+    ulid::Ulid::new().to_string()
 }

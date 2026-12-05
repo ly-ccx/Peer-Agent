@@ -19,6 +19,8 @@ export interface AgentProcessEntry {
 }
 
 export interface BotEvidenceInspect extends ProjectAgentEvidenceReadResult {
+  readonly turnId?: string;
+  readonly matterId?: string;
   readonly ok: boolean;
   readonly evidenceRef: string;
   readonly kind: NonNullable<ProjectAgentEvidenceReadResult['kind']>;
@@ -52,7 +54,7 @@ export function agentProcessEntries(rounds: readonly BotToolRound[]): AgentProce
       entries.push({
         name: call.name,
         ...toolPresentation(call.name),
-        status: resultStatus(call.result),
+        status: toolResultStatus(call.result),
         summary: call.name === 'post_reply' ? '' : toolActivitySummary(call.input),
         ...countOf(call.name, call.result),
         input: inputPreview.text, result: resultPreview.text, inputPreview, resultPreview,
@@ -91,17 +93,17 @@ export function toolPresentation(name: string): { labelKey: TranslationKey; icon
   return { labelKey: 'projectAgent.process.tool', icon: 'terminal' };
 }
 
-function piles(value: unknown, depth = 0): Record<string, unknown>[] {
+export function toolResultRecords(value: unknown, depth = 0): Record<string, unknown>[] {
   if (depth > 6) return [];
-  if (typeof value === 'string') { try { return piles(JSON.parse(value), depth + 1); } catch { return []; } }
+  if (typeof value === 'string') { try { return toolResultRecords(JSON.parse(value), depth + 1); } catch { return []; } }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
   const row = value as Record<string, unknown>;
   const preview = row.outputPreview as Record<string, unknown> | undefined;
-  return [row, ...piles(row.output ?? preview?.legacyResult ?? row.legacyResult ?? preview, depth + 1)];
+  return [row, ...toolResultRecords(row.output ?? preview?.legacyResult ?? row.legacyResult ?? preview, depth + 1)];
 }
 
-function resultStatus(result: unknown): AgentProcessEntry['status'] {
-  const rows = piles(result);
+export function toolResultStatus(result: unknown): AgentProcessEntry['status'] {
+  const rows = toolResultRecords(result);
   if (rows.some(row => ['cancelled', 'aborted'].includes(String(row.status)))) return 'cancelled';
   if (rows.some(row => row.ok === false || row.success === false || row.error || ['failed', 'denied', 'timeout'].includes(String(row.status)))) return 'failed';
   if (rows.some(row => row.suppressed === true || ['silent', 'digest'].includes(String(row.surfacing ?? (row.meta as Record<string, unknown> | undefined)?.surfacing)))) return 'suppressed';
@@ -124,7 +126,7 @@ export function toolStepStatus(
   const absent = !result?.text && result?.truncated !== true;
   // Task cancel aborts the turn as a failure before tool-result. That is not a failed read.
   if (absent && (status === 'error' || (status === 'unknown' && outcome === 'error'))) return 'cancelled';
-  if (status === 'error') return resultStatus(result?.text) === 'cancelled' ? 'cancelled' : 'failed';
+  if (status === 'error') return toolResultStatus(result?.text) === 'cancelled' ? 'cancelled' : 'failed';
   if (status === 'cancelled') return 'cancelled';
   if (status === 'unknown' && outcome) return outcome === 'stopped' ? 'stopped' : 'failed';
   return stepLabel(status);
@@ -142,7 +144,7 @@ export function toolPreviewText(
 
 function countOf(name: string, result: unknown): { count?: number } {
   if (name !== 'list_sessions') return {};
-  for (const row of piles(result)) {
+  for (const row of toolResultRecords(result)) {
     const items = row.sessions ?? row.items;
     if (Array.isArray(items)) return { count: items.length };
   }

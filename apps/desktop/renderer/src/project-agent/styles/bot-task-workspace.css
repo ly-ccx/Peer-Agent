@@ -442,3 +442,11 @@
 .bot-task-stop-btn:disabled {
   color: var(--graphite-mute);
 }
+
+.bot-task-decision { margin: 8px 14px; padding: 12px; background: var(--paper-sheet); border: 1px solid var(--graphite-hairline); border-radius: var(--ui-radius-inset); }
+.bot-task-decision strong { display: flex; gap: 6px; align-items: center; }
+.bot-task-decision p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; }
+.bot-command-output { background: var(--paper-sunken); padding: 8px 12px; border-inline-start: 2px solid var(--graphite-hairline); }
+.bot-command-output[data-stream="stderr"] { background: var(--state-danger-soft); border-color: var(--state-danger); }
+.bot-command-output h4 { font-size: 12px; margin: 0; }
+.bot-command-output pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px var(--font-mono); }

@@ -81,8 +81,8 @@ export function WorkHistory({ i18n, rows, loading, unavailable, restoreFocusRef,
   return <Overlay ariaLabel={history} panelClassName="bot-sheet bot-work-history" {...{ onClose, restoreFocusRef }}>
     {({ requestClose }) => <>
       <div className="bot-sheet-head"><h2>{history}</h2>
-        <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
-          <PeerIcon name="close" size={18} />
+        <button type="button" className="pa-overlay-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
+          <PeerIcon name="close" size={16} />
         </button>
       </div>
       <input className="ui-input" type="search" aria-label={search} placeholder={search} value={query} onChange={event => setQuery(event.target.value)} />

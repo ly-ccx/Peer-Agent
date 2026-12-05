@@ -315,12 +315,12 @@ function checkLock(lock, owner) {
 
 // Shared mkdir protocol with Rust. Only a proven dead local owner is eligible
 // for online recovery. Legacy and incomplete lock bodies stay busy.
-export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
+export function withRecoverableDirectoryLock(file, action, { timeoutMs = 1000 } = {}) {
   mkdirSync(path.dirname(file), { recursive: true });
   const canonical = canonicalFile(file);
   const lock = `${canonical}.lock`;
   const existing = owners.get(canonical);
-  if (existing) { checkLock(lock, existing); return action(); }
+  if (existing) { checkLock(lock, existing); return action(() => checkLock(lock, existing)); }
   const host = hostname();
   const metadata = { version: 1, pid: process.pid, host, createdAtMs: Date.now(), nonce: randomUUID() };
   if (!validHost(host) || metadata.createdAtMs <= 0) fail('model_config_lock_invalid');
@@ -357,7 +357,7 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
   checkLock(lock, owner);
   owners.set(canonical, owner);
   try {
-    const result = action();
+    const result = action(() => checkLock(lock, owner));
     if (result && typeof result.then === 'function') fail('model_config_async_transaction');
     checkLock(lock, owner);
     return result;
@@ -367,12 +367,20 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
     catch { ownershipError(owner); }
   }
 }
+export function withModelConfigLock(file, action, options) {
+  return withRecoverableDirectoryLock(file, () => action(), options);
+}
+
 export function replaceModelConfigFile(file, expected, value) {
   return withModelConfigLock(file, () => {
     validate(value);
-    const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+    const content = `${JSON.stringify(value, null, 2)}\n`;
+    const bytes = Buffer.from(content);
     if (bytes.length > MAX_BYTES) fail('model_config_limit');
-    if (readModelConfigFile(file).revision !== expected) fail('model_config_changed');
+    const current = readModelConfigFile(file);
+    if (current.revision !== expected) fail('model_config_changed');
+    // Identical UTF-8 bytes leave the revision and file-watch identity intact.
+    if (current.content === content) return current;
     const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
     const canonical = canonicalFile(file);
     const owner = owners.get(canonical);

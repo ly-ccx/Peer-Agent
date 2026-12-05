@@ -19,7 +19,7 @@ export interface LiveToolRevealPlan {
   readonly waitMs: number;
 }
 
-function activeToolSegment(activity: ProjectAgentActivity | undefined): ProjectAgentToolActivity | undefined {
+export function activeToolSegment(activity: ProjectAgentActivity | undefined): ProjectAgentToolActivity | undefined {
   if (!activity || !isActivityRunning(activity) || activity.phase !== 'tool') return undefined;
   const segments = activity.segments ?? [];
   for (let index = segments.length - 1; index >= 0; index -= 1) {

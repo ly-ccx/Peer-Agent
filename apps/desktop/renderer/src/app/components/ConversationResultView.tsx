@@ -347,7 +347,7 @@ export function ConversationResultView({
           {listedArtifacts.length > 0 ? (
             <ul className="conversation-result-view__artifact-list">
               {listedArtifacts.map((artifact) => (
-                <AcceptanceArtifactButton key={`${artifact.kind}:${artifact.ref}`} artifact={artifact} />
+                <AcceptanceArtifactButton key={`${artifact.kind}:${artifact.ref}`} artifact={artifact} isZh={isZh} />
               ))}
             </ul>
           ) : null}
@@ -383,7 +383,7 @@ export function ConversationResultView({
   );
 }
 
-function AcceptanceArtifactButton({ artifact }: { readonly artifact: TaskOverviewArtifact }) {
+function AcceptanceArtifactButton({ artifact, isZh }: { readonly isZh: boolean; readonly artifact: TaskOverviewArtifact }) {
   const canOpen = Boolean(artifact.openPath);
   return (
     <li className="task-artifact-shell">
@@ -407,7 +407,7 @@ function AcceptanceArtifactButton({ artifact }: { readonly artifact: TaskOvervie
             ) : null}
           </span>
         ) : null}
-        <span className="task-artifact-action">{artifact.actionLabel}</span>
+        <span className="task-artifact-action">{canOpen ? artifact.actionLabel : (isZh ? '此设备没有可打开的文件位置' : 'No file location on this device')}</span>
       </button>
     </li>
   );

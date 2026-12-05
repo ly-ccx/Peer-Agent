@@ -12,6 +12,11 @@ use crate::{
 use peer_store::{ConversationStore, ResourceReservation};
 use std::{future::Future, pin::Pin, time::Duration};
 pub trait PermissionInput {
+    /// The host can present a typed, local, one-time project creation review.
+    fn supports_project_creation_review(&self) -> bool {
+        false
+    }
+
     fn decide<'a>(
         &'a mut self,
         prompt: Value,
@@ -394,7 +399,7 @@ impl NativeSessionHost {
     fn append_episode_message(&self, conversation: &str, message: &Value) -> Result<(), HostError> {
         let store = ConversationStore::new(&self.home);
         let snapshot = store.read_execution_history(conversation)?;
-        store.commit_message(&snapshot, message, &now(), None)?;
+        store.commit_execution_message(&snapshot, message, &now(), None)?;
         Ok(())
     }
     pub(super) fn persist_episode_pause(

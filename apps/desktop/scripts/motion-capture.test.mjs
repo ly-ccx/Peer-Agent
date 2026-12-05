@@ -5,7 +5,7 @@ import { installMotionCapture } from './motion-capture.mjs';
 
 // Virtual browser time makes missing input/frames and the CI late-click trace
 // deterministic. Real components, native events and CSS have separate Electron coverage.
-function browser(kind,expectedClicks) {
+function browser(kind,expectedClicks,transitionEndsAt=0) {
   let now=0,next=0,frames=true;const tasks=new Map();
   const schedule=(callback,ms)=>{const id=++next;tasks.set(id,{at:now+ms,callback});return id};
   const control = () => {
@@ -14,7 +14,8 @@ function browser(kind,expectedClicks) {
       removeEventListener: (_, listener) => listeners.delete(listener), querySelector: () => ({}) };
   };
   const trigger = control(), close = control();
-  const panel={dataset:{motionOpen:'true'},inert:false,querySelector:()=>close,getAnimations:()=>[],
+  const panel={dataset:{motionOpen:'true'},inert:false,querySelector:()=>close,
+    getAnimations:()=>now < transitionEndsAt ? [{transitionProperty:'transform',playState:'running'}] : [],
     parentElement:{querySelector:()=>null,getBoundingClientRect:()=>({right:800})},
     getBoundingClientRect:()=>({right:800,width:352})};
   const node={...trigger,open:true,querySelector:()=>trigger,getBoundingClientRect:()=>({height:100})};
@@ -29,6 +30,16 @@ function browser(kind,expectedClicks) {
     async advance(ms){const end=now+ms;while(true){const entry=[...tasks].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at||a[0]-b[0])[0];if(!entry)break;tasks.delete(entry[0]);now=entry[1].at;entry[1].callback();}now=end;await Promise.resolve();}
   };
 }
+test('panel: an active CSS transition extends sampling beyond the minimum observation', async () => {
+  const b = browser('panel', 1, 760);
+  b.click();
+  await b.advance(700);
+  assert.equal(b.result, undefined);
+  await b.advance(80);
+  assert.equal(b.result.timedOut, false);
+  assert.ok(b.result.observationMs >= 760);
+  assert.equal(b.pending, 0);
+});
 for(const kind of ['disclosure','panel']) {
   test(`${kind}: a5900ms real input gets at least480ms of observation`,async()=>{
     const b=browser(kind,1);await b.advance(5900);b.click();await b.advance(100);

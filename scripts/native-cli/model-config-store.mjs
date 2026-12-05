@@ -67,7 +67,7 @@ async function concurrentWrites() {
   const native=child(binary,[root,'increment','30']);children.push(native);
   const module=pathToFileURL(resolve('apps/desktop/electron/main/llm-config-store.mjs')).href;
   const script=`import {createLlmConfigStore} from ${JSON.stringify(module)};
-const secrets=new Map();const store=createLlmConfigStore({configFile:${JSON.stringify(file)},credentialClient:{getSecret:k=>secrets.get(k)??null,setSecret:(k,v)=>secrets.set(k,v),deleteSecret:k=>secrets.delete(k)}});
+const secrets=new Map();const store=createLlmConfigStore({configFile:${JSON.stringify(file)},credentialDataHome:${JSON.stringify(root)},credentialClient:{getSecret:k=>secrets.get(k)??null,setSecret:(k,v)=>secrets.set(k,v),deleteSecret:k=>secrets.delete(k)}});
 for(let i=0;i<20;i++)store.addProvider({provider:'openai',model:'fixture-'+i});`;
   const desktop=child(process.execPath,['--input-type=module','-e',script]);children.push(desktop);
   await Promise.all(children.map(c=>c.result));same();

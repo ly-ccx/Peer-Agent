@@ -4,7 +4,9 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocaleCode } from '@peer-agent/protocol';
 import { useState } from 'react';
 import { UnsavedChangesProvider, useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
+import { Overlay } from './Overlay';
 import { deferPanel } from './deferPanel';
+import { PeerIcon } from '../../ui/icons';
 const AppearancePanel = deferPanel(() => import('../../appearance/AppearancePanel').then(module => ({ default: module.AppearancePanel })));
 const ArchivedConversationsPanel = deferPanel(() => import('./ArchivedConversationsPanel').then(module => ({ default: module.ArchivedConversationsPanel })));
 const GeneralPanel = deferPanel(() => import('./GeneralPanel').then(module => ({ default: module.GeneralPanel })));
@@ -18,7 +20,9 @@ const UsageStatsPanel = deferPanel(() => import('../../settings/UsageStatsPanel'
 const ModelRoutingPanel = deferPanel(() => import('./settings/ModelRoutingPanel').then(module => ({ default: module.ModelRoutingPanel })));
 const DeveloperPanel = deferPanel(() => import('./settings/DeveloperPanel').then(module => ({ default: module.DeveloperPanel })));
 
-export type SettingsSection = 'general' | 'providers' | 'routing' | 'model' | 'instructions' | 'git' | 'developer' | 'shortcuts' | 'appearance' | 'updates' | 'archived' | 'usage' | 'remote';
+const WorkspaceVault = deferPanel(() => import('../../project-agent/workspace/WorkspaceVault').then(module => ({ default: module.WorkspaceVault })));
+
+export type SettingsSection = 'general' | 'providers' | 'routing' | 'model' | 'instructions' | 'git' | 'developer' | 'shortcuts' | 'appearance' | 'updates' | 'archived' | 'usage' | 'remote' | 'rules';
 // 注：model 仅为 deep-link 兼容别名，导航只展示「服务商」。
 // 注：skills/插件已提升为主侧栏一级页面，不再作为设置分区。
 type SettingsGroup = { readonly label: string; readonly items: ReadonlyArray<{ key: SettingsSection; label: string }>; readonly lowPriority?: boolean };
@@ -38,6 +42,7 @@ const SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'archived',
   'usage',
   'remote',
+  'rules',
 ]);
 
 function resolveSettingsSection(value: string | null | undefined): SettingsSection {
@@ -68,7 +73,11 @@ function SettingsPageContent({
   availableLocales,
   i18n,
   initialSection = 'general',
+  ruleId,
   onBack,
+  onOpenBot,
+  onOpenHistory,
+  onOpenCapabilities,
   onLocaleChanged,
   onReplyLanguageChanged,
   onSystemInstructionsChanged,
@@ -80,7 +89,11 @@ function SettingsPageContent({
   readonly i18n: I18nRuntime;
   /** 打开设置页时落到的分区；首启连接服务应传 `providers`。 */
   readonly initialSection?: SettingsSection | null;
+  readonly ruleId?: string;
+  readonly onOpenBot: (workspaceId: string) => void;
   readonly onBack: () => void;
+  readonly onOpenHistory?: () => void;
+  readonly onOpenCapabilities?: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
   readonly onSystemInstructionsChanged?: (value: string) => void;
@@ -118,6 +131,10 @@ function SettingsPageContent({
       label: isZh ? '连接' : 'Connectivity',
       items: [{ key: 'remote', label: isZh ? '远程访问' : 'Remote access' }],
     },
+    {
+      label: isZh ? '安全' : 'Security',
+      items: [{ key: 'rules', label: i18n.t('workspace.vault') }],
+    },
     { label: isZh ? '应用' : 'Application', items: [{ key: 'updates', label: isZh ? '更新与关于' : 'Updates & about' }] },
     {
       label: isZh ? '归档' : 'Archived',
@@ -125,29 +142,37 @@ function SettingsPageContent({
       lowPriority: true,
     },
   ];
-  // 搜索仅过滤左侧分区导航项（按 label 子串匹配），不做跨面板深搜。
+  const keywords: Record<SettingsSection, string> = {
+    general:'外观 主题 浅色 深色 跟随系统 theme appearance light dark system 界面语言 回复语言 机器人 主动性 勿扰时段 每日摘要 交互结果 输入预测 建议 language reply quiet hours digest prediction',
+    appearance:'外观 玻璃 透明 字号 代码字体 差异标记 appearance font size glass diff',
+    instructions:'系统指令 自定义指令 个人偏好 personalization instructions',
+    shortcuts:'应用内快捷键 新建任务 恢复默认 键盘 shortcut new task keyboard',
+    providers:'模型渠道 连接 服务商 API Key 登录 自定义兼容接口 上下文 推理 定价 成本 多模态 备用视觉 provider model connection vision reasoning',
+    model:'模型 model', routing:'默认模型 路由 角色 档位 回退 推理强度 模型参数 default routing fallback role tier',
+    usage:'模型用量 调用次数 总用量 缓存读写 估算费用 每日趋势 热力图 usage cost cache tokens',
+    git:'分支前缀 提交 合并 工作树 git branch prefix worktree',
+    developer:'高级 产品界面 经典界面 机器人界面 宿主 运行诊断 classic bot shell host diagnostic',
+    remote:'网关 远程访问 配对 设备 授权 连接状态 gateway device pairing remote access',
+    rules:'权限 全局规则 审批 已撤销 共享模板 浏览器 记忆 global rules permissions approvals browser templates',
+    updates:'更新与关于 当前版本 渠道 检查更新 反馈 发布说明 预览版 updates release notes version channel',
+    archived:'已归档会话 恢复 对话 归档 archived conversations restore',
+  };
   const normalizedQuery = query.trim().toLowerCase();
   const visibleGroups = groups
-    .map((group) => ({ ...group, items: group.items.filter((item) => !normalizedQuery || item.label.toLowerCase().includes(normalizedQuery)) }))
+    .map((group) => ({ ...group, items: group.items.filter((item) => !normalizedQuery || [group.label, item.label, keywords[item.key]].join(' ').toLowerCase().includes(normalizedQuery)) }))
     .filter((group) => group.items.length > 0);
 
   return (
     <div className="settings-page">
       <aside className="settings-nav" aria-label={i18n.t('app.settings')}>
         <header className="settings-nav-header">
-          <button type="button" onClick={() => navigate(onBack)} aria-label={i18n.t('app.settings')}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M19 12H5" />
-              <path d="m12 19-7-7 7-7" />
-            </svg>
+          <button type="button" onClick={() => navigate(onBack)} aria-label={i18n.t('app.settings')} data-overlay-autofocus>
+            <PeerIcon name="back" size={18} />
             <strong>{i18n.t('app.settings')}</strong>
           </button>
         </header>
         <div className="settings-nav-search">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="7" />
-            <path d="m21 21-4.3-4.3" />
-          </svg>
+          <PeerIcon name="search" size={15} />
           <input
             type="search"
             value={query}
@@ -169,14 +194,26 @@ function SettingsPageContent({
                     type="button"
                     className={`settings-nav-item ${section === item.key ? 'active' : ''}`}
                     aria-current={section === item.key ? 'page' : undefined}
+                    autoFocus={initialSection === 'rules' && item.key === 'rules'}
                     onClick={() => { if (section !== item.key) navigate(() => setSection(item.key)); }}
                   >
+                    {item.key === 'rules' && <PeerIcon name="shieldAlert" size={15} className="settings-nav-icon" />}
                     {item.label}
                   </button>
                 ))}
               </section>
             ))
           )}
+          {!normalizedQuery && (onOpenHistory || onOpenCapabilities) ? (
+            <section className="settings-nav-group">
+              {onOpenHistory ? <button type="button" className="settings-nav-item" onClick={() => navigate(onOpenHistory)}>
+                {i18n.t('projectAgent.list.history')}
+              </button> : null}
+              {onOpenCapabilities ? <button type="button" className="settings-nav-item" onClick={() => navigate(onOpenCapabilities)}>
+                {i18n.t('projectAgent.list.capabilities')}
+              </button> : null}
+            </section>
+          ) : null}
         </nav>
       </aside>
 
@@ -220,6 +257,8 @@ function SettingsPageContent({
           <ModelRoutingPanel i18n={i18n} />
         ) : section === 'usage' ? (
           <UsageStatsPanel i18n={i18n} />
+        ) : section === 'rules' ? (
+          <WorkspaceVault onOpenBot={id => navigate(() => onOpenBot(id))} i18n={i18n} ruleId={ruleId} />
         ) : section === 'remote' ? (
           <RemoteAccessPanel i18n={i18n} />
         ) : (
@@ -230,6 +269,27 @@ function SettingsPageContent({
   );
 }
 
-export function SettingsPage(props: Parameters<typeof SettingsPageContent>[0]) {
-  return <UnsavedChangesProvider i18n={props.i18n}><SettingsPageContent {...props} /></UnsavedChangesProvider>;
+type SettingsPageProps = Parameters<typeof SettingsPageContent>[0];
+
+function SettingsDialog(props: SettingsPageProps) {
+  const navigate = useGuardedNavigation();
+  return (
+    <Overlay
+      ariaLabel={props.i18n.t('app.settings')}
+      panelClassName="app-settings-page"
+      backdropClassName="settings-backdrop"
+      closeOnBackdrop={false}
+      onClose={props.onBack}
+      onEscape={requestClose => {
+        navigate(requestClose);
+        return true;
+      }}
+    >
+      {({ requestClose }) => <SettingsPageContent {...props} onBack={requestClose} />}
+    </Overlay>
+  );
+}
+
+export function SettingsPage(props: SettingsPageProps) {
+  return <UnsavedChangesProvider i18n={props.i18n}><SettingsDialog {...props} /></UnsavedChangesProvider>;
 }
