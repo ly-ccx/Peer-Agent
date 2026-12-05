@@ -76,3 +76,5 @@
 .bot-model-control .bot-model-source { overflow-wrap: anywhere; }
 
 @media (max-width: 420px) { .bot-settings-row.bot-model-settings-row { grid-template-columns: minmax(0, 1fr); } }
+
+.bot-composer-runtime { display: inline-flex; align-items: center; gap: 4px; color: var(--graphite-soft); white-space: nowrap; }

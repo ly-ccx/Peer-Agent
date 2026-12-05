@@ -1,3 +1,4 @@
+import { FrozenExecutorBadge } from '../ExecutorIcon';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { formatDrawerSessionStatus } from '../state/drawerState';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
@@ -34,7 +35,7 @@ export function BotWorkSessionRow({ row, now, selected, unread, i18n, onOpen }: 
       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
     </svg>
-    <span className="bot-work-panel-row-title">{title}</span>
+    <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} />{title}</span>
     {row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {relative ? <time dateTime={row.timestamp}>{relative}</time> : null}

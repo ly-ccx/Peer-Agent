@@ -400,6 +400,7 @@ export type ProjectAgentStopResponseResult =
   | { readonly ok: false; readonly code: 'PROJECT_AGENT_DISABLED' | 'NOT_FOUND' | 'HOST_OFFLINE' | 'STALE_TURN' | 'INVALID_INPUT' };
 
 export interface BotListSession {
+  readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
   readonly matterId?: string;
   readonly matterNumber?: number;
   readonly followUpEpoch?: number;

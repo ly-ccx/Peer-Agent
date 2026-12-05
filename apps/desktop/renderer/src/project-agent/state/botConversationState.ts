@@ -1,3 +1,4 @@
+import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
 import { readTraceModelSpans, readTraceSummary, readTraceTool, traceNumber } from './replyTraceFacts.ts';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
@@ -49,6 +50,7 @@ export interface BotChatCardAction {
 }
 
 export interface BotChatCard {
+  readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly cardId: string;
   readonly kind: string;
   readonly content: string;
@@ -72,6 +74,7 @@ export interface BotChatCard {
 export { agentFailurePresentation } from './recoveryPresentation.ts';
 
 export interface BotChatMeta {
+  readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly workId?: string;
   readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
   readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
@@ -734,8 +737,10 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
     typeof value === 'number' && Number.isFinite(value) && value >= 0);
   const modelLabel = readString(record.modelLabel) || readString(raw.modelLabel);
   const modelId = readString(record.modelId) || readString(raw.modelId);
-  if (!hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
+  const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity ?? raw.runtimeIdentity);
+  if (!runtimeIdentity && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
+    ...(runtimeIdentity ? { runtimeIdentity } : {}),
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
     ...(startedAt || durationMs !== undefined ? { diagnosticTiming: {
@@ -795,7 +800,9 @@ export function readBotCards(value: unknown): BotChatCard[] {
     const resolved = record.resolvedState === 'resolved' || record.resolvedState === 'open'
       ? record.resolvedState
       : undefined;
+    const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
     cards.push({
+      ...(runtimeIdentity ? { runtimeIdentity } : {}),
       cardId,
       kind: readString(record.kind) || 'card',
       ...(typeof record.policyRevision === 'string' || typeof record.policyRevision === 'number' ? { policyRevision: record.policyRevision } : {}),

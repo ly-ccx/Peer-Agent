@@ -97,6 +97,7 @@ export type Matter = MatterBrief & Omit<MatterSummary, 'waitReason'> & {
   historyWithheld?: boolean;
 };
 export type MatterRun = {
+  readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
   sessionId: string;
   followUpEpoch: number;
   role: string;

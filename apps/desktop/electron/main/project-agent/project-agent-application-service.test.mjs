@@ -1304,3 +1304,23 @@ test('search reports a failed index read and retries without treating it as an e
   });
   assert.deepEqual(await nativeService.search({ query: 'notes' }), { ok: false, code: 'SEARCH_UNAVAILABLE' });
 });
+
+test('Core receives runtime binding patches, explicit clears and single-input overrides without reinterpretation', async () => {
+  const calls = [];
+  const bridge = {
+    isAvailable: () => true, isProjectBotHostActive: () => true,
+    projectProfileUpdate: async request => { calls.push(request); return { ok: false, code: 'runtime_model_outside_scope' }; },
+    projectBotSubmitInput: async request => { calls.push(request); return { ok: true }; },
+  };
+  const service = createProjectAgentApplicationService({ enabled: () => true, directory: { list: () => [] }, classicCoreBridge: bridge });
+  const runtime = { kind: 'codex', model: 'test-model', effort: 'high' };
+  const profile = { workspaceId: 'w', runtimeBinding: runtime };
+  assert.equal((await service.updateProfile(profile)).code, 'runtime_model_outside_scope');
+  await service.updateProfile({ ...profile, runtimeBinding: null });
+  await service.submitInput({ workspaceId: 'w', inputId: 'i', text: 'test', runtimeOverride: runtime });
+  assert.deepEqual(calls, [profile, { workspaceId: 'w', runtimeBinding: null },
+    { workspaceId: 'w', inputId: 'i', text: 'test', surface: 'desktop', runtimeOverride: runtime }]);
+  bridge.isAvailable = bridge.isProjectBotHostActive = () => false;
+  assert.equal((await service.updateProfile(profile)).code, 'peer_core_not_ready');
+  assert.equal((await service.submitInput({ workspaceId: 'w', runtimeOverride: runtime })).code, 'peer_core_not_ready');
+});

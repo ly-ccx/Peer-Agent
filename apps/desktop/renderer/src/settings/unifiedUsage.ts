@@ -1,0 +1,60 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { UnifiedUsageQuery, UnifiedUsageSnapshot } from '@peer-agent/protocol';
+import { clientApi } from '../clientApi';
+
+export interface UsageRead {
+  snapshot?: UnifiedUsageSnapshot;
+  stale?: boolean;
+  loading?: boolean;
+  error?: string;
+}
+
+/** Each reader is scoped to the selected filters and the Desktop account generation. */
+export function useUnifiedUsage(query: UnifiedUsageQuery, accountRevision = '', enabled = true, refreshSequence = 0): { read: UsageRead; load: (official?: boolean) => Promise<void> } {
+  const identity = JSON.stringify([query, accountRevision]);
+  const [result, setResult] = useState<UsageRead & { identity: string }>({ identity });
+  const sequence = useRef(0);
+  const lastSnapshot = useRef<{ identity: string; snapshot: UnifiedUsageSnapshot } | undefined>(undefined);
+  const load = useCallback(async (official = false) => {
+    const ticket = ++sequence.current;
+    const [params] = JSON.parse(identity) as [UnifiedUsageQuery, string];
+    setResult(previous => ({ ...(previous.identity === identity ? previous : {}), identity, loading: true }));
+    try {
+      const snapshot = await clientApi.usageGetSnapshot(official ? { ...params, refreshSubscription: true, refreshVendor: true } : params);
+      if (sequence.current === ticket) {
+        lastSnapshot.current = { identity, snapshot };
+        setResult({ identity, snapshot });
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (sequence.current !== ticket) return;
+      const offline = /peer_core_not_ready|disconnected|(?:connection|transport) closed|Peer Core (?:stdio|daemon|RPC|client).*?(?:exit|closed|timeout|not ready|failed to become ready)|ECONN(?:REFUSED|RESET)|EPIPE/i.test(msg);
+      const previous = lastSnapshot.current;
+      if (!offline) lastSnapshot.current = undefined;
+      setResult(offline && previous?.identity === identity
+        ? { identity, snapshot: previous.snapshot, stale: true, error: msg }
+        : { identity, error: msg });
+    }
+  }, [identity]);
+  useEffect(() => {
+    if (enabled) void load();
+    return () => { sequence.current++; };
+  }, [load, enabled, refreshSequence]);
+  return { read: result.identity === identity ? result : {}, load };
+}
+export function usageReason(code: string | undefined, zh: boolean) {
+  const reasons: Record<string, [string, string]> = {
+    refresh_not_requested: ['尚未请求刷新', 'Refresh has not been requested'],
+    channel_required: ['请选择具体渠道查看预算与官方余额', 'Select a channel to view its budget and balances'],
+    account_changed: ['账号代次已变更，请刷新', 'The account changed. Refresh to update'],
+    account_unverified: ['尚未核实当前账号', 'The current account is unverified'],
+    subscription_unavailable: ['当前渠道无可用官方订阅配额', 'Official subscription quota is unavailable for this channel'],
+    source_unavailable: ['数据来源不可用', 'Observation source unavailable'],
+  };
+  return reasons[code ?? '']?.[zh ? 0 : 1] ?? code ?? (zh ? '暂无观测' : 'No observation');
+}
+export function observationTime(value: unknown, zh: boolean) {
+  if (typeof value !== 'number' && typeof value !== 'string') return '';
+  const date = new Date(typeof value === 'number' ? value * 1000 : value);
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString(zh ? 'zh-CN' : 'en-US');
+}

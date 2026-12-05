@@ -445,7 +445,7 @@ export function BotProfileDrawer({
       ) : null}
       {memory.tab === 'brain' ? (
         <div className="bot-drawer-tab bot-brain-tab">
-          <BotPolicyFields profile={profile} models={modelControls.models} views={modelControls.views} busy={modelControls.busy} i18n={i18n}
+          <BotPolicyFields profile={profile} onProfile={onProfile} models={modelControls.models} views={modelControls.views} busy={modelControls.busy} i18n={i18n}
             modelFeedback={modelControls}
             feedback={<BotModelFeedback state={modelControls} i18n={i18n} showSaving={false} />}
             onChange={patch => patch.modelPolicy ? modelControls.save(patch.modelPolicy) : undefined} />

@@ -1,3 +1,4 @@
+import { RuntimeEngines } from '../../settings/RuntimeEngines';
 import { emptyForm, descriptorFor, defaultAuthMethod, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
 import { ManualModelConnection } from './ManualModelConnection';
 import './settings-section-header.css';
@@ -994,6 +995,8 @@ export function LlmSettingsPanel({
           })()}
         </div>
       ) : (
+        <>
+        <RuntimeEngines zh={i18n.locale.startsWith('zh')} modelCount={providers.length} />
         <section className="llm-connected-group" aria-label={i18n.locale === 'zh-CN' ? '已连接服务' : 'Connected services'}>
           <header className="llm-connected-band">
             <h2>{i18n.locale === 'zh-CN' ? '已连接服务' : 'Connected services'}</h2>
@@ -1098,7 +1101,7 @@ export function LlmSettingsPanel({
                     ))}
                   </div>
                 </div>
-                <AccountUsageDetails
+                <AccountUsageDetails groupId={g.groupId} accountIdentity={accountUsageViewIdentity(head)}
                   quota={currentAccountUsage(quotaResults[head.id], head)}
                   loading={quotaLoadingId === head.id}
                   zh={i18n.locale === 'zh-CN'}
@@ -1113,6 +1116,7 @@ export function LlmSettingsPanel({
         })}
           </div>
         </section>
+        </>
       )}</MotionSurface>
 
       {!catalogOpen ? <FormFeedback i18n={i18n} {...fallbackVision} onReload={fallbackVision.reload} onRetry={fallbackVision.save} /> : null}
