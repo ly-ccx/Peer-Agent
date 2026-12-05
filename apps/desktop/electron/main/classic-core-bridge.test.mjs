@@ -4443,3 +4443,29 @@ test('Bot changes publish after the refreshed cache and a late full response pre
   await new Promise(setImmediate);
   assert.deepEqual(events[1], { payload: { workspaceIds: ['ws'], memoryPolicyChanged: true }, recovery: { status: 'ready' } });
 });
+
+test('a host snapshot started before deletion cannot make the archived Bot online again', async () => {
+  const pending = [];
+  const client = {
+    isReady: () => true,
+    request(method) {
+      if (method === 'project.bot.delete') return Promise.resolve({ ok: true, archived: true });
+      assert.equal(method, 'project.bot.hostStatus');
+      return new Promise(resolve => pending.push(resolve));
+    },
+  };
+  const bridge = createClassicCoreBridge({ getClient: () => client });
+  const initial = bridge.projectBotHostStatus();
+  pending.shift()({ enabled: true, ownedWorkspaces: ['archived'], recoveryStatus: { archived: { status: 'ready' } } });
+  await initial;
+  assert.equal(bridge.isProjectBotWorkspaceOnline('archived'), true);
+
+  const stale = bridge.projectBotHostStatus();
+  await bridge.projectBotDelete({ workspaceId: 'archived', phase: 'finalize' });
+  assert.equal(bridge.isProjectBotWorkspaceOnline('archived'), false);
+  pending.shift()({ enabled: true, ownedWorkspaces: ['archived', 'other'], recoveryStatus: { archived: { status: 'ready' } } });
+  await stale;
+  assert.equal(bridge.isProjectBotWorkspaceOnline('archived'), false);
+  assert.equal(bridge.readProjectBotRecovery('archived'), null);
+  assert.equal(bridge.isProjectBotWorkspaceOnline('other'), true);
+});
