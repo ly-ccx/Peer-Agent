@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "peer-browser"
-version = "0.1.0-rc.50"
+version = "0.1.0-rc.51"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
