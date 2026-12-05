@@ -2,6 +2,26 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.52 - 2026-12-06
+
+### 新增、改进与修复
+
+- #513、#514、#516。每个 Bot 可绑定 Peer 内置引擎、本机 Codex App-Server、本机 Claude Code 或通用 ACP 代理，支持单轮覆盖与重启恢复。Claude Code 保留 Peer 工具审批。统一查看 Peer 账本、经授权的本机日志、官方订阅额度与消耗预估、渠道月度预算与服务商官方余额。
+- #519、#520。桌面侧栏新增「额度与用量」弹窗，提供周期与来源筛选、重置倒计时、费用和 Tokens 活动图及本机日志授权。内置 1,242 款模型的离线定价目录，按实付、手工单价、适用官方价格和目录参考择优取值。USD 和 CNY 独立汇总，订阅按 API 标价的折算参考单独列出。
+- #512、#515、#522。支持本机跨 Bot 异步邮件、按主题及接收条件精准广播、独占资源排队和租约到期回收。桌面与原生 TUI 支持查看租约与协作状态并控制全机或单 Bot 静音。
+- #517、#521。长任务按进展运行，检测停滞并压缩重复上下文。30 分钟上限适用于无人值守后台任务。Bot 可自行管理一次性或周期任务，全局 Peer 延续跨轮上下文和子任务结果。归档旧证据索引，加快搜索与多仓定位，降低长对话的空闲开销。
+- #518、#522、#524、#525。精简收起态顶栏，集中管理六个窗口快捷键与发送键。修复窄侧栏中英文更新区间距、归档状态恢复、任务证据归属与 Windows MSVC 兼容性。
+- 同步官网、双语指南、产品说明和站点更新日志。经典任务界面在本版仍可使用。
+
+### Highlights (English)
+
+- #513, #514, #516. Bind the built-in Peer engine, local Codex App-Server, local Claude Code or a compatible ACP agent per Bot, with one-turn overrides and restart recovery. Review Claude Code tool actions in Peer. See Peer ledger usage, opt-in local logs, official subscription quotas and depletion projections, channel budgets and official balances together.
+- #519, #520. Desktop’s Usage & Quotas dialog adds period and source filters, reset countdowns, cost and token activity, and local-log consent. The offline catalog covers 1,242 models and uses actual charges, manual rates, applicable official rates and catalog estimates in that order. It totals USD and CNY separately and labels subscription API list-price estimates separately.
+- #512, #515, #522. Local Bots can exchange asynchronous mail, target broadcasts by topic and recipient eligibility, and queue for exclusive resources with expiring leases. Desktop and the native TUI show coordination and leases, with global and per-Bot mute controls.
+- #517, #521. Long tasks continue while making progress, with stall detection and repeated-context compaction. Unattended background tasks have a 30-minute deadline. Bots manage one-off and recurring Routines, and global Peer carries over context and subtask results. Archiving the old evidence index reduces idle overhead, and search and Git queries handle large or multi-repository folders more efficiently.
+- #518, #522, #524, #525. Streamline the collapsed sidebar and bring six window shortcuts and the send-key preference into Settings. Fix narrow-sidebar updater spacing in both languages, recovery of archived state, task evidence attribution and Windows MSVC compatibility.
+- Update the website, bilingual guide, product overview and website changelog. The classic task interface remains available in this release.
+
 ## 0.1.0-rc.51 - 2026-12-05
 
 ### 新增、改进与修复
@@ -32,7 +52,7 @@ All notable changes to Peer Agent are tracked here.
 
 - #439、#447、#448。主对话和任务书线程中的 Bot 按当前授权读写文件、运行命令、检索公网及使用已连接的 Skill/MCP 工具。支持直接执行、后台委派、长操作提示及安全交接，共享本机资源保护。Desktop 将详细审批和默认折叠的 28 px 工具步骤留在对话中。Native TUI 用 `F5` / `Shift+F5` 查看持久步骤，待批本机操作让出前台执行时间。
 - #437、#442。Desktop 与 Native TUI 将任务书和委派任务统一为紧凑单行清单，移除旧会话认领。Desktop 使用 32 px 行高，修正面板按钮关闭态及气泡、计数和悬停样式。短回复随内容收缩，长文、代码块及表格可占满可用宽度。
-- #438。探头猫主题色同步头像背景与聊天气泡，支持搭配或清空 19° 头饰和颈饰，随机组合达 3,584 种。
+- #438。探头猫主题色同步头像背景与聊天气泡，支持搭配或清空 头饰和颈饰，随机组合达 3,584 种。
 - #440、#444。平台托管的写任务默认绑定独立 Git worktree，支持多仓选仓、固定基线和准备失败后重试。约束写入范围并隔离临时与构建目录，支持验证冲突回滚、合回、清理和重启核对。
 - #435、#441、#443、#446。Desktop 缓存最近 Bot 视图与阅读位置并在后台更新，读取失败或访问权限变化时可恢复。Core 增量读取历史并隔离不同类型的阻塞操作，Desktop 复用 Git 观察和模型目录。
 - #432、#433、#449。升级重启时替换旧版常驻 Core。并发追加执行证据时允许工具结果正常落盘，并修复资源账本首次初始化的竞态。
@@ -44,7 +64,7 @@ All notable changes to Peer Agent are tracked here.
 
 - #439, #447, #448. The Bot in the main conversation or a Matter thread can use file, shell, web, Skill and MCP tools within current permissions. Direct work and background delegation share local resource safeguards, with progress updates and safe handoff. Desktop keeps detailed approvals and collapsed 28 px step summaries in the conversation. Native TUI preserves tool steps for `F5` / `Shift+F5` and yields foreground execution while a local approval is pending.
 - #437, #442. Desktop and Native TUI group Matters and delegated tasks in one compact, single-line list and retire legacy session claiming. Desktop uses 32 px rows, fixes the closed panel toggle state and aligns bubbles, count badges and hover backgrounds. Short replies fit their content, and longer replies, code and tables can fill the available width.
-- #438. The peek-in cat’s theme color links the avatar background and chat bubbles. Add or clear 19° headwear and neckwear, or randomize across 3,584 combinations.
+- #438. The peek-in cat’s theme color links the avatar background and chat bubbles. Add or clear headwear and neckwear, or randomize across 3,584 combinations.
 - #440, #444. Managed write tasks default to separate Git worktrees, with explicit repository selection, fixed baselines and retryable setup failures. Peer enforces write boundaries, separates temporary and build directories, and can verify rollback on integration conflicts, clean up safely and reconcile after a restart.
 - #435, #441, #443, #446. Desktop restores recent Bot views and reading positions while refreshing in the background, and recovers from failed reads or changes in access. Core reads history incrementally and schedules separate classes of blocking work. Desktop shares Git watchers and the model catalog.
 - #432, #433, #449. Desktop replaces the previous background Core on upgrade. Tool results settle during concurrent evidence appends, and the resource ledger is initialized safely under concurrent use.
@@ -79,7 +99,7 @@ All notable changes to Peer Agent are tracked here.
 - #411 · ADR 141 第二阶段。工作现场新增任务书，详情展示任务约定、活动与执行、交付与证据。「需要你」卡片支持快捷决策和文字答复，单顶栏面包屑串起任务书与只读执行详情。Native CLI 提供 `peer bots matter list/show/comment`。
 - #423 · Peer TUI 2.0（Peer Frost v2 Terminal Edition）。F4/F6 打开统一五态工作现场，提供三段式任务书、快捷决策、独立线程评论与 Run 协同记录。Ctrl+B 切 Bot，超宽屏三栏、窄屏浮层、Obsidian/Paper 与 ANSI-256 降级，改善 CJK 顶栏和通过/失败标记。
 - #422。Desktop 窄屏工作现场收进 Bot 主区并使用轻淡罩，侧栏和顶栏可直接操作。主区宽度达到 720px 时保持 344px 停靠。
-- #418、#416、#412。新增八款从左下角以 19° 倾角探头的绘本猫头像，保留既有头像配置。Frost v2 文档预览缩紧阅读与文件控件，工作计划弹层和 Bot 侧栏状态提示更清楚。
+- #418、#416、#412。新增八款从左下角探头的绘本猫头像，保留既有头像配置。Frost v2 文档预览缩紧阅读与文件控件，工作计划弹层和 Bot 侧栏状态提示更清楚。
 - #413、#414。可明确批准工作区外单个文件的只读预览，从证据返回时恢复原回复详情和焦点。
 - #421。旧回复滚出虚拟列表后，关闭回复详情会将焦点交还对话滚动区，并保留当前阅读位置。
 - #415、#419。为无效 Shell 命令提供诊断，允许委派 Worker 在同一轮次修正。记忆写入降级时保留已提交的委派回执，防止重复派工。
@@ -92,7 +112,7 @@ All notable changes to Peer Agent are tracked here.
 - #411 · ADR 141 Phase 2. The Work Panel adds Matters with the brief, activity and runs, and delivery with evidence. Needs You cards accept quick decisions and written replies. One breadcrumb header links Matter detail and read-only runs. Native CLI adds `peer bots matter list/show/comment`.
 - #423 · Peer TUI 2.0 (Peer Frost v2 Terminal Edition). F4 and F6 open the shared five-state Work Panel, with three-part Matter details, quick decisions, thread comments and Run coordination records. Ctrl+B switches Bots. The redesign adds three columns on very wide terminals, a narrow overlay, Obsidian and Paper with ANSI-256 fallback, and clearer CJK headers and pass/fail markers.
 - #422. On narrow Desktop layouts the Work Panel floats inside the Bot’s main area with a subtle overlay. The sidebar and header stay usable. The panel docks at 344px when the main area reaches 720px.
-- #418, #416, #412. Eight storybook cats peek in at 19° from the lower left and reuse existing avatar settings. Frost v2 document previews use compact reading and file controls. The Working Plan popover and Bot sidebar indicators are clearer.
+- #418, #416, #412. Eight storybook cats peek in from the lower left and reuse existing avatar settings. Frost v2 document previews use compact reading and file controls. The Working Plan popover and Bot sidebar indicators are clearer.
 - #413, #414. Explicitly approve read-only preview of a single file outside the workspace. Returning from evidence restores the original reply detail and focus.
 - #421. Closing an older reply’s details after it scrolls out of the virtualized list returns focus to the conversation scroller and preserves the reading position.
 - #415, #419. Invalid Shell input gives Workers a reason they can act on in the same turn. Memory fallback preserves committed delegation receipts and prevents duplicate dispatches.
