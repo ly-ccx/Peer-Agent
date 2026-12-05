@@ -3401,10 +3401,23 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
             assert_eq!(card["replyTo"], json!(["input-inp-model-err-1"]));
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for MODEL_UNAVAILABLE card: {conv}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let host = client
+                .call("project.bot.hostStatus", json!({"workspaceId": ws_id}))
+                .await;
+            let inputs = client
+                .call(
+                    "project.bot.readConversation",
+                    json!({"workspaceId": ws_id, "view": "interactions"}),
+                )
+                .await;
+            panic!(
+                "timed out waiting for MODEL_UNAVAILABLE card: {conv}; loader checks={}; recovery={}; input blocker={}",
+                load_checked.load(Ordering::SeqCst),
+                host["recoveryStatus"],
+                inputs["deliveryBlocker"]
+            );
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 

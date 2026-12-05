@@ -355,6 +355,14 @@ fn adr151_process_participant() {
     let p = plan(&bot, "from-other-host");
     supervisor.save_plan_json(&p).unwrap();
     let bus = scheduler.bus().unwrap();
+    // Process startup can outlast the expiry case's short lease on Windows.
+    // Advertise readiness after opening the shared store and queueing the plan.
+    std::fs::write(home.join("child-ready"), "ready").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !home.join("lease-armed").exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         supervisor
             .promote_queued(&bot, host.holds_lease(&bot))
@@ -461,6 +469,22 @@ fn adr151_g04_g05_g06_real_process_admission() {
             .spawn()
             .unwrap();
         let until = Instant::now() + Duration::from_secs(10);
+        while !f.home.path().join("child-ready").exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if expire {
+            let r = resource
+                .request(a, "epoch", HostResourceKind::GpuExclusive, 800, false)
+                .unwrap();
+            assert!(r["lease"]["token"].as_u64().unwrap() > token);
+            assert_eq!(
+                resource.release(Some(a), id, token).unwrap()["released"],
+                false
+            );
+        }
+        std::fs::write(f.home.path().join("lease-armed"), "armed").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while !f.home.path().join("child-queued").exists() {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
@@ -473,16 +497,8 @@ fn adr151_g04_g05_g06_real_process_admission() {
         assert!(f.home.path().join("child-ran").exists());
         std::fs::remove_file(f.home.path().join("child-ran")).unwrap();
         std::fs::remove_file(f.home.path().join("child-queued")).unwrap();
-        if !expire {
-            let r = resource
-                .request(a, "epoch", HostResourceKind::GpuExclusive, 800, false)
-                .unwrap();
-            assert!(r["lease"]["token"].as_u64().unwrap() > token);
-            assert_eq!(
-                resource.release(Some(a), id, token).unwrap()["released"],
-                false
-            );
-        }
+        std::fs::remove_file(f.home.path().join("child-ready")).unwrap();
+        std::fs::remove_file(f.home.path().join("lease-armed")).unwrap();
     }
     println!(
         "G04 processes=2 blocked=1 concurrent_preemptions=0 resumed=1; G05 ttl_ms=800 deadlocks=0 resumed=1; G06 stale_effects=0"
@@ -976,6 +992,8 @@ fn adr151_g05_owner_process_exit_releases_waiting_host() {
         .env("PEER_BUS_TEST_RECIPIENT", &f.ids[1])
         .spawn()
         .unwrap();
+    wait("child-ready");
+    std::fs::write(f.home.path().join("lease-armed"), "armed").unwrap();
     wait("child-queued");
     assert!(!f.home.path().join("child-ran").exists());
     let start = Instant::now();
