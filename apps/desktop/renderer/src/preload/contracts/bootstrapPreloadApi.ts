@@ -1,3 +1,4 @@
+import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
 import type {
   CapabilityManifest,
@@ -1745,25 +1746,12 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly updateRemoteAccess: (patch: RemoteAccessPatch) => Promise<RemoteAccessIpcResult>;
   readonly applyRemoteAccess: () => Promise<RemoteAccessIpcResult>;
   readonly onAppearanceChanged: (listener: (appearance: unknown) => void) => () => void;
-  readonly getShortcutStatus: () => Promise<{
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
-  readonly updateShortcut: (
-    action: 'newTask',
-    accelerator: string,
-  ) => Promise<{
-    success?: boolean;
-    error?: string | null;
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
-  readonly resetShortcut: (action: 'newTask') => Promise<{
-    success?: boolean;
-    error?: string | null;
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
+  readonly getShortcutStatus: () => Promise<ShortcutSnapshot>;
+  readonly updateShortcut: (...change: [WindowShortcut, string] | ['sendMessage', SendMessageShortcut]) => Promise<ShortcutSaveResult>;
+  readonly setShortcutRecording: (active: boolean) => Promise<boolean>;
+  readonly resetShortcut: (action: WindowShortcut | 'all') => Promise<ShortcutSaveResult>;
+  readonly onShortcutsChanged: (listener: (snapshot: ShortcutSnapshot) => void) => () => void;
+  readonly onShortcutAction: (listener: (action: MenuShortcut) => void) => () => void;
   // ── Appshots（P0a：ADR 59，用户手势捕获前台窗口）──
   readonly appshotCapture: () => Promise<{
     ok: boolean;

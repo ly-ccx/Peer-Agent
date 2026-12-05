@@ -1,3 +1,5 @@
+import { displayShortcut, useDesktopShortcutHandler, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
+import { interactionLayers } from '../../app/components/interactionLayers';
 import { BrowserEvidenceContext } from './BrowserEvidenceLink';
 import { GlobalBotModelConnection } from './GlobalBotModelConnection';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -218,6 +220,13 @@ export function BotConversation({
       setStartingConversation(false);
     }
   };
+  const { bindings } = useDesktopShortcuts();
+  useDesktopShortcutHandler(action => {
+    if (action !== 'newConversation' || interactionLayers.modal() || thread.current?.closest('[inert], [hidden]')) return;
+    if (global && canStartConversation) void startConversation();
+    else thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus({ preventScroll: true });
+    return true;
+  }, viewing && !taskWorkspace && !matterPane);
   const creationCards = directCards.filter(card => card.refs?.capabilityId === PROJECT_CREATION_CAPABILITY);
   const visibleTurns = new Set(conversation.viewRows.flatMap(row => row.type === 'reply'
     ? [row.activity?.turnId, ...row.messages.map(message => message.turnId)] : []));
@@ -251,7 +260,7 @@ export function BotConversation({
     } as CSSProperties}>
       {global && viewing && !taskWorkspace && !matterPane && newConversationTarget ? createPortal(
       <button type="button" className="bot-profile is-icon"
-        title={i18n.t('globalBot.conversation.new')} aria-label={i18n.t('globalBot.conversation.new')}
+        title={`${i18n.t('globalBot.conversation.new')} (${displayShortcut(bindings.newConversation.accelerator)})`} aria-label={i18n.t('globalBot.conversation.new')}
         disabled={!canStartConversation} onClick={() => void startConversation()}>
         <PeerIcon name="plus" size={16} />
       </button>, newConversationTarget) : null}

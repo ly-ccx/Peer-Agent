@@ -112,7 +112,7 @@ function SettingsPageContent({
         { key: 'general', label: i18n.t('settings.general') },
         { key: 'appearance', label: i18n.t('appearance.title') },
         { key: 'instructions', label: isZh ? '个性化' : 'Personalization' },
-        { key: 'shortcuts', label: isZh ? '快捷键' : 'Keyboard shortcuts' },
+        { key: 'shortcuts', label: i18n.t('shortcuts.title') },
       ],
     },
     {
@@ -146,7 +146,7 @@ function SettingsPageContent({
     general:'外观 主题 浅色 深色 跟随系统 theme appearance light dark system 界面语言 回复语言 机器人 主动性 勿扰时段 每日摘要 交互结果 输入预测 建议 language reply quiet hours digest prediction',
     appearance:'外观 玻璃 透明 字号 代码字体 差异标记 appearance font size glass diff',
     instructions:'系统指令 自定义指令 个人偏好 personalization instructions',
-    shortcuts:'应用内快捷键 新建任务 恢复默认 键盘 shortcut new task keyboard',
+    shortcuts:'应用内快捷键 新建对话 新建机器人 发送消息 恢复默认 键盘 shortcut conversation bot send keyboard',
     providers:'模型渠道 连接 服务商 API Key 登录 自定义兼容接口 上下文 推理 定价 成本 多模态 备用视觉 provider model connection vision reasoning',
     model:'模型 model', routing:'默认模型 路由 角色 档位 回退 推理强度 模型参数 default routing fallback role tier',
     usage:'模型用量 调用次数 总用量 缓存读写 估算费用 每日趋势 热力图 usage cost cache tokens',
@@ -244,7 +244,7 @@ function SettingsPageContent({
             onGitBranchPrefixChanged={onGitBranchPrefixChanged}
           />
         ) : section === 'shortcuts' ? (
-          <ShortcutsPanel />
+          <ShortcutsPanel i18n={i18n} />
         ) : section === 'updates' ? (
           <UpdatesPanel i18n={i18n} />
         ) : section === 'archived' ? (

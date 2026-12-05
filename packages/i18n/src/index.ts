@@ -17,6 +17,50 @@ export const DEFAULT_LOCALE: LocaleCode = 'zh-CN';
 export const AVAILABLE_LOCALES = ['zh-CN', 'en-US'] as const satisfies readonly LocaleCode[];
 
 export type TranslationKey =
+  | 'shortcuts.title'
+  | 'shortcuts.description'
+  | 'shortcuts.filter'
+  | 'shortcuts.resetAll'
+  | 'shortcuts.reset'
+  | 'shortcuts.windowGroup'
+  | 'shortcuts.inputGroup'
+  | 'shortcuts.navigationGroup'
+  | 'shortcuts.globalSearch'
+  | 'shortcuts.globalSearch.description'
+  | 'shortcuts.toggleSidebar'
+  | 'shortcuts.toggleSidebar.description'
+  | 'shortcuts.newConversation'
+  | 'shortcuts.newConversation.description'
+  | 'shortcuts.newBot'
+  | 'shortcuts.newBot.description'
+  | 'shortcuts.toggleDrawer'
+  | 'shortcuts.toggleDrawer.description'
+  | 'shortcuts.filterBots'
+  | 'shortcuts.filterBots.description'
+  | 'shortcuts.send'
+  | 'shortcuts.newline'
+  | 'shortcuts.composerHint'
+  | 'shortcuts.stop'
+  | 'shortcuts.switchBots'
+  | 'shortcuts.history'
+  | 'shortcuts.openSettings'
+  | 'shortcuts.closeLayer'
+  | 'shortcuts.back'
+  | 'shortcuts.forward'
+  | 'shortcuts.expandSidebar'
+  | 'shortcuts.collapseSidebar'
+  | 'shortcuts.record'
+  | 'shortcuts.recording'
+  | 'shortcuts.recordingHelp'
+  | 'shortcuts.conflict'
+  | 'shortcuts.available'
+  | 'shortcuts.loading'
+  | 'shortcuts.conflictDetail'
+  | 'shortcuts.reserved'
+  | 'shortcuts.invalid'
+  | 'shortcuts.saveFailed'
+  | 'shortcuts.retry'
+  | 'shortcuts.noMatches'
   | BotBusTranslationKey
   | PersistentWorkspaceKey
   | 'workspace.scheduleDetails'
@@ -44,8 +88,6 @@ export type TranslationKey =
   | 'searchChats.workspace.unassigned'
   | 'searchChats.empty'
   | 'searchChats.untitled'
-  | 'searchChats.newTask'
-  | 'searchChats.shortcut'
   | 'app.search'
   | 'app.plugins'
   | 'app.agents'
@@ -1810,6 +1852,50 @@ type TranslationValues = Record<string, string | number>;
 
 const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
   'zh-CN': {
+    'shortcuts.title': '快捷键',
+    'shortcuts.description': "管理窗口内的快捷键与发送方式。",
+    'shortcuts.filter': "筛选操作或按键",
+    'shortcuts.resetAll': "全部恢复默认",
+    'shortcuts.reset': "恢复默认",
+    'shortcuts.windowGroup': "常用与窗口",
+    'shortcuts.inputGroup': "对话与输入",
+    'shortcuts.navigationGroup': "导航与快速切换",
+    'shortcuts.globalSearch': "全局搜索",
+    'shortcuts.globalSearch.description': "搜索机器人、对话、任务和记忆。",
+    'shortcuts.toggleSidebar': "收起或展开侧栏",
+    'shortcuts.toggleSidebar.description': "显示或隐藏机器人侧栏。",
+    'shortcuts.newConversation': "新建对话",
+    'shortcuts.newConversation.description': "在 Peer 新开对话，或聚焦项目机器人的输入框。",
+    'shortcuts.newBot': "新建机器人",
+    'shortcuts.newBot.description': "打开新建机器人面板。",
+    'shortcuts.toggleDrawer': "机器人档案与任务抽屉",
+    'shortcuts.toggleDrawer.description': "打开或关闭当前机器人的档案与任务抽屉。",
+    'shortcuts.filterBots': "筛选侧栏机器人",
+    'shortcuts.filterBots.description': "聚焦侧栏筛选。",
+    'shortcuts.send': "发送消息",
+    'shortcuts.newline': "当前换行快捷键：{key}",
+    'shortcuts.composerHint': "{send} 发送，{newline} 换行",
+    'shortcuts.stop': "停止当前回复",
+    'shortcuts.switchBots': "切换列表前 9 个机器人",
+    'shortcuts.history': "后退或前进",
+    'shortcuts.openSettings': "打开设置",
+    'shortcuts.closeLayer': "关闭当前抽屉或浮层",
+    'shortcuts.back': "后退",
+    'shortcuts.forward': "前进",
+    'shortcuts.expandSidebar': "展开侧栏",
+    'shortcuts.collapseSidebar': "收起侧栏",
+    'shortcuts.record': "录制{action}的快捷键",
+    'shortcuts.recording': "按下快捷键…",
+    'shortcuts.recordingHelp': "按下新的快捷键组合，Esc 取消。",
+    'shortcuts.conflict': "冲突",
+    'shortcuts.available': "可用",
+    'shortcuts.loading': "读取中…",
+    'shortcuts.conflictDetail': "此组合与其他操作冲突。请选择另一组按键。",
+    'shortcuts.reserved': "此组合已由系统或固定操作使用。",
+    'shortcuts.invalid': "请按下有效的修饰键和按键组合。",
+    'shortcuts.saveFailed': "快捷键未保存，请重试。",
+    'shortcuts.retry': "快捷键读取失败，重试",
+    'shortcuts.noMatches': "没有匹配的快捷键。",
     "projectAgent.chat.taskFallback": "这个任务",
     "projectAgent.chat.inputTooLong": "消息太长。请缩短后再发送（最多 100000 个 UTF-16 单元，部分字符占两个单元）。",
     "projectAgent.background.title": "后台运行",
@@ -1861,8 +1947,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'searchChats.workspace.unassigned': '未关联工作区',
     'searchChats.empty': '未找到相关任务',
     'searchChats.untitled': '未命名任务',
-    'searchChats.newTask': '新建任务',
-    'searchChats.shortcut': '⌘K',
     'app.search': '搜索',
     'app.plugins': '插件',
     'app.agents': '助手',
@@ -3607,6 +3691,50 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'header.capabilities.status.unavailable': '不可用',
   },
   'en-US': {
+    'shortcuts.title': 'Keyboard shortcuts',
+    'shortcuts.description': "Manage window shortcuts and message sending.",
+    'shortcuts.filter': "Filter by action or key",
+    'shortcuts.resetAll': "Reset all",
+    'shortcuts.reset': "Reset",
+    'shortcuts.windowGroup': "General and window",
+    'shortcuts.inputGroup': "Conversation and input",
+    'shortcuts.navigationGroup': "Navigation and switching",
+    'shortcuts.globalSearch': "Global search",
+    'shortcuts.globalSearch.description': "Find bots, conversations, tasks, and memories.",
+    'shortcuts.toggleSidebar': "Toggle sidebar",
+    'shortcuts.toggleSidebar.description': "Show or hide the bot sidebar.",
+    'shortcuts.newConversation': "New conversation",
+    'shortcuts.newConversation.description': "Start a new conversation in Peer or focus the project bot composer.",
+    'shortcuts.newBot': "New bot",
+    'shortcuts.newBot.description': "Open the new bot panel.",
+    'shortcuts.toggleDrawer': "Bot profile and tasks",
+    'shortcuts.toggleDrawer.description': "Open or close the current bot’s profile and tasks.",
+    'shortcuts.filterBots': "Filter sidebar bots",
+    'shortcuts.filterBots.description': "Focus the sidebar filter.",
+    'shortcuts.send': "Send message",
+    'shortcuts.newline': "New line shortcut: {key}",
+    'shortcuts.composerHint': "{send} to send, {newline} for a new line",
+    'shortcuts.stop': "Stop current reply",
+    'shortcuts.switchBots': "Switch to one of the first 9 bots",
+    'shortcuts.history': "Back or forward",
+    'shortcuts.openSettings': "Open settings",
+    'shortcuts.closeLayer': "Close the current drawer or popover",
+    'shortcuts.back': "Back",
+    'shortcuts.forward': "Forward",
+    'shortcuts.expandSidebar': "Expand sidebar",
+    'shortcuts.collapseSidebar': "Collapse sidebar",
+    'shortcuts.record': "Record shortcut for {action}",
+    'shortcuts.recording': "Press shortcut…",
+    'shortcuts.recordingHelp': "Press a shortcut combination or press Esc to cancel.",
+    'shortcuts.conflict': "Conflict",
+    'shortcuts.available': "Available",
+    'shortcuts.loading': "Loading…",
+    'shortcuts.conflictDetail': "This combination conflicts with another action. Choose different keys.",
+    'shortcuts.reserved': "This combination is used by the system or a fixed action.",
+    'shortcuts.invalid': "Press a supported modifier and key combination.",
+    'shortcuts.saveFailed': "The shortcut could not be saved. Try again.",
+    'shortcuts.retry': "Could not load shortcuts. Retry",
+    'shortcuts.noMatches': "No matching shortcuts.",
     "projectAgent.chat.taskFallback": "that task",
     "projectAgent.chat.inputTooLong": "Messages support up to 100000 UTF-16 units. Shorten the draft before sending.",
     "projectAgent.background.title": "Background runs",
@@ -3658,8 +3786,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'searchChats.workspace.unassigned': 'Unassigned workspace',
     'searchChats.empty': 'No tasks found',
     'searchChats.untitled': 'Untitled',
-    'searchChats.newTask': 'New task',
-    'searchChats.shortcut': '⌘K',
     'app.search': 'Search',
     'app.plugins': 'Plugins',
     'app.agents': 'Agents',

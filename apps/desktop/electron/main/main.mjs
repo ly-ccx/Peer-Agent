@@ -68,7 +68,7 @@ import {
 } from './session-import/import-cookies.mjs';
 import { applyCookiesToSession } from './session-import/apply-cookies.mjs';
 import { createPasswordVaultStore } from './password-vault-store.mjs';
-import { buildAppMenu } from './app-menu.mjs';
+import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from './app-menu.mjs';
 import { createLocalShellProvider } from './runtime-gateway/local-shell-provider.mjs';
 import { getApplicationShellTasks, disposeApplicationShellTasks } from './runtime-gateway/application-shell-tasks.mjs';
 import {
@@ -366,9 +366,8 @@ let peerCoreDisposing = false;
 let lastProjectAgentShell = null;
 const settingsStore = createSettingsStore({
   onChange: (partial, next) => {
-    if (!partial || typeof partial !== 'object') return;
-    const touchesBotPolicy = Object.hasOwn(partial, 'projectAgent');
-    if (!touchesBotPolicy) return;
+    if (partial?.shortcuts && app.isReady()) rebuildAppMenu();
+    if (!partial || !Object.hasOwn(partial, 'projectAgent')) return;
     const nextShell = next?.projectAgent?.shell === 'classic' ? 'classic' : 'bots';
     const switchedFromClassic = lastProjectAgentShell === 'classic' && nextShell !== 'classic';
     lastProjectAgentShell = nextShell;
@@ -2226,12 +2225,7 @@ function registerDesktopIpcHost() {
         shellOpenExternal: (url) => shell.openExternal(url),
       }),
     },
-    shortcuts: {
-      status: () => shortcutService.status(),
-      update: (action, accelerator) =>
-        shortcutService.update(action, accelerator),
-      reset: (action) => shortcutService.reset(action),
-    },
+    shortcuts: { ...shortcutService, setRecording: setShortcutRecording },
     bootstrap: {
       getBootstrap: async () => ({
         session: sessionStore.getSession(),
@@ -2832,15 +2826,15 @@ function createWindow() {
   });
   installPageCanvasHost(mainWindow.webContents, session);
   mainWindow.__peerAgentMainWindow = true;
+  installShortcutMenuRouting(mainWindow);
+  rebuildAppMenu();
   trustedWindowRegistry.registerWindow({
     window: mainWindow,
     role: 'main',
     allowedLocations: [getTrustedRendererLocation()],
   });
 
-  // 全屏状态作为窗口的权威事实，由主进程广播给渲染层。
-  // macOS 原生全屏会隐藏交通灯，但 :fullscreen CSS 伪类在 Electron 原生全屏下不可靠，
-  // 因此渲染层不能自行推断，必须以此事件为准来收掉为交通灯预留的顶部留白。
+  // Electron native fullscreen changes traffic-light spacing independently of :fullscreen.
   const sendFullscreenState = () => {
     if (mainWindow.isDestroyed()) return;
     mainWindow.webContents.send('window:fullscreen-changed', {
@@ -2879,6 +2873,7 @@ function rebuildAppMenu() {
     isDev,
     locale: sessionStore.getSession().locale,
     hasActiveBrowser: getActiveWebContentsId() != null,
+    mainWindow: getPeerAgentMainWindow(), shortcuts: shortcutService.status(),
     onReloadBrowser: () => {
       const id = getActiveWebContentsId();
       if (id == null) return;
@@ -4107,10 +4102,6 @@ function startDesktopAffordances() {
   // Appshots T3.1: absorb the one-time window-list binary compile + first-exec
   // security scan at startup (still useful for settings-test capture latency).
   void appshotService.warmup();
-
-  // 自定义应用菜单替换 Electron 默认菜单：移除生产环境整窗 Reload/Force Reload，
-  // ⌘R 收归为「刷新内嵌浏览器页」（初始无活动浏览器页时置灰）。
-  rebuildAppMenu();
 
   // 自动更新：通道按「设置项优先，回退版本号语义」解析（beta / stable）。
   // 渲染层负责表达（版本徽标红点 / 摘要弹窗 / 进度条），事件经 updater:event 广播。

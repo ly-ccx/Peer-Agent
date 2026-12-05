@@ -1,3 +1,4 @@
+import { displayShortcut, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
 import { PeerIcon } from '../../ui/icons';
 import { isImeKey } from '../state/compositionGuard';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -13,7 +14,7 @@ export type { SearchConversationHit } from './conversationSearchGrouping';
 
 type PaletteItem =
   | { readonly kind: 'conversation'; readonly conversation: SearchConversationHit }
-  | { readonly kind: 'new-task' };
+  | { readonly kind: 'new-conversation' };
 
 export interface ProjectSearchHit {
   readonly id: string;
@@ -35,7 +36,7 @@ interface ConversationSearchPaletteProps {
   readonly onClose: () => void;
   readonly onSelectConversation: (hit: SearchConversationHit) => void | Promise<void>;
   readonly onSelectHit?: (hit: ProjectSearchHit) => void;
-  readonly onNewTask: () => void | Promise<void>;
+  readonly onNewConversation: () => void | Promise<void>;
 }
 
 function normalizeSearchQuery(query?: string): string {
@@ -200,8 +201,9 @@ export function ConversationSearchPalette({
   onClose,
   onSelectConversation,
   onSelectHit,
-  onNewTask,
+  onNewConversation,
 }: ConversationSearchPaletteProps) {
+  const { bindings } = useDesktopShortcuts();
   const [query, setQuery] = useState('');
   const [catalog, setCatalog] = useState<readonly SearchConversationHit[]>([]);
   const [botHits, setBotHits] = useState<readonly ProjectSearchHit[]>([]);
@@ -298,7 +300,7 @@ export function ConversationSearchPalette({
       conversation,
     }));
     // P0 Suggested: only "New task", always available at the end of the list.
-    return [...conversationItems, { kind: 'new-task' }];
+    return [...conversationItems, { kind: 'new-conversation' }];
   }, [results]);
 
   useEffect(() => {
@@ -314,14 +316,14 @@ export function ConversationSearchPalette({
   }, [activeIndex, open, items.length]);
 
   const activateItem = useCallback(async (item: PaletteItem, requestClose: () => void) => {
-    if (item.kind === 'new-task') {
+    if (item.kind === 'new-conversation') {
       requestClose();
-      await onNewTask();
+      await onNewConversation();
       return;
     }
     requestClose();
     await onSelectConversation(item.conversation);
-  }, [onNewTask, onSelectConversation]);
+  }, [onNewConversation, onSelectConversation]);
 
   if (!open) return null;
 
@@ -401,7 +403,7 @@ export function ConversationSearchPalette({
               autoComplete="off"
               spellCheck={false}
             />
-            <kbd className="conversation-search-kbd">{i18n.t('searchChats.shortcut')}</kbd>
+            <kbd className="conversation-search-kbd">{displayShortcut(bindings.globalSearch.accelerator)}</kbd>
           </div>
 
           <div className="conversation-search-body" ref={listRef}>
@@ -488,10 +490,10 @@ export function ConversationSearchPalette({
                 className={`conversation-search-item conversation-search-item-suggested${activeIndex === results.length ? ' is-active' : ''}`}
                 data-search-index={results.length}
                 onMouseEnter={() => setActiveIndex(results.length)}
-                onClick={() => { void activateItem({ kind: 'new-task' }, requestClose); }}
+                onClick={() => { void activateItem({ kind: 'new-conversation' }, requestClose); }}
               >
                 <div className="conversation-search-item-main">
-                  <div className="conversation-search-item-title">{i18n.t('searchChats.newTask')}</div>
+                  <div className="conversation-search-item-title">{i18n.t('shortcuts.newConversation')}</div>
                 </div>
               </button>
             )}

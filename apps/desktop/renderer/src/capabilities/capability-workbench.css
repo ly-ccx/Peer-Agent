@@ -1027,23 +1027,28 @@
     cursor: not-allowed;
   }
 
-  /* ── MCP 卡片网格 + Drawer（对齐 Skills 视觉语言） ── */
   .mcp-grid-wrap {
     @apply min-w-0;
   }
 
-  .mcp-card {
+  .mcp-card-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .mcp-card-grid > .mcp-card.skill-card {
+    border: 0;
+    border-bottom: 1px solid var(--chrome-hairline);
+    border-radius: 0;
+    background: transparent;
     cursor: pointer;
   }
 
+  .mcp-card-grid > .mcp-card.skill-card:hover { background: var(--chrome-hover); }
+
   .mcp-card .skill-card-desc {
     word-break: break-all;
-  }
-
-  .mcp-card-badge {
-    @apply inline-flex items-center rounded-[var(--ui-radius-pill)] px-2 text-[10px] font-medium uppercase leading-[18px];
-    color: var(--state-danger);
-    background: var(--state-danger-soft);
   }
 
   .mcp-drawer-credentials .mcp-credential-list {

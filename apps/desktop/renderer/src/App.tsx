@@ -4,7 +4,7 @@ import { useResourceFeedbackPreparations } from './workbench/feedback/useResourc
 import { NativeBrowserWindow } from './workbench/NativeBrowserWindow';
 import { NativeResourceWindow } from './workbench/NativeResourceWindow';
 import { useSettingsAwarePage, requestSettingsNavigation } from './ui/forms/settingsNavigation';
-import { isImeKey } from './chat/state/compositionGuard';
+import { interactionLayers } from './app/components/interactionLayers';
 import { I18nContext } from './app/I18nContext';
 import { createI18n } from '@peer-agent/i18n';
 import type { AcceptanceCloseVerdict, LlmProviderConfigView } from '@peer-agent/protocol';
@@ -37,7 +37,7 @@ import {
 import { getAutomationCopy } from './automations/automationI18n';
 import { BrandStartupLoader } from './app/components/BrandStartupLoader';
 import { FullDiskAccessStartupGate } from './app/components/FullDiskAccessStartupGate';
-import { displayShortcut } from './app/components/ShortcutsPanel';
+import { displayShortcut, useDesktopShortcutHandler, useDesktopShortcuts } from './app/state/desktopShortcuts';
 import { useConfirm } from './app/components/ConfirmProvider';
 import { navigateToNotificationConversation } from './app/state/notificationConversationNavigation';
 import { CONVERSATION_LIST_PAGE_SIZE, useDesktopBootstrap } from './app/state/useDesktopBootstrap';
@@ -71,30 +71,6 @@ import { publishProjectAgentShell } from './project-agent/onboarding/botShell';
 import { useBotListShell } from './project-agent/state/useBotList';
 
 const ClassicShellLayout = lazy(() => import('./app/components/ClassicShellLayout'));
-
-const DEFAULT_NEW_TASK_SHORTCUT = 'CommandOrControl+N';
-
-function eventMatchesAccelerator(event: KeyboardEvent, accelerator: string): boolean {
-  const parts = accelerator.split('+').filter(Boolean);
-  if (parts.length < 2) return false;
-  const keyPart = parts[parts.length - 1]!;
-  const modifiers = new Set(parts.slice(0, -1));
-  const wantsMeta = modifiers.has('Command') || modifiers.has('Cmd') || modifiers.has('CommandOrControl') || modifiers.has('CmdOrCtrl') || modifiers.has('Super') || modifiers.has('Meta');
-  const wantsCtrl = modifiers.has('Control') || modifiers.has('Ctrl') || modifiers.has('CommandOrControl') || modifiers.has('CmdOrCtrl');
-  const wantsAlt = modifiers.has('Alt') || modifiers.has('Option');
-  const wantsShift = modifiers.has('Shift');
-  const key = event.key.length === 1 ? event.key.toUpperCase() : event.key === ' ' ? 'Space' : event.key;
-  if (key !== keyPart && key.toLowerCase() !== keyPart.toLowerCase()) return false;
-  if (wantsAlt !== event.altKey) return false;
-  if (wantsShift !== event.shiftKey) return false;
-  if (modifiers.has('CommandOrControl') || modifiers.has('CmdOrCtrl')) {
-    if (!(event.metaKey || event.ctrlKey)) return false;
-  } else {
-    if (wantsMeta !== event.metaKey) return false;
-    if (wantsCtrl !== event.ctrlKey) return false;
-  }
-  return true;
-}
 
 type AppPage = 'chat' | 'home' | 'automations' | 'tools' | 'settings';
 /** 任务/历史/会话不再作为一级全屏页，改为 Drawer 承载。 */
@@ -798,25 +774,7 @@ function MainApp() {
 
 
 
-  const [newTaskShortcut, setNewTaskShortcut] = useState(DEFAULT_NEW_TASK_SHORTCUT);
-
-  const refreshNewTaskShortcut = useCallback(async () => {
-    try {
-      const status = await clientApi.getShortcutStatus();
-      const configured = status?.newTask?.configured;
-      if (typeof configured === 'string' && configured.trim()) {
-        setNewTaskShortcut(configured);
-      } else {
-        setNewTaskShortcut(DEFAULT_NEW_TASK_SHORTCUT);
-      }
-    } catch {
-      setNewTaskShortcut(DEFAULT_NEW_TASK_SHORTCUT);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshNewTaskShortcut();
-  }, [refreshNewTaskShortcut]);
+  const { bindings } = useDesktopShortcuts();
 
   const handleOpenSearch = useCallback(() => {
     setSearchOpen(true);
@@ -882,26 +840,21 @@ function MainApp() {
     };
   }, [activeWorkspace, handleNewChat, refreshConversations]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeKey(event)) return;
-      const key = event.key.toLowerCase();
-      // ⌘K / Ctrl+K toggles Search Chats palette.
-      if ((event.metaKey && key === 'k') || (event.ctrlKey && key === 'k')) {
-        event.preventDefault();
-        setSearchOpen((open) => !open);
-        return;
-      }
-      // Configurable app-local "new task" shortcut (default ⌘/Ctrl+N).
-      // Match ⌘K: fire even when focus is in composer/input fields.
-      if (eventMatchesAccelerator(event, newTaskShortcut)) {
-        event.preventDefault();
-        void handleNewChat();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNewChat, newTaskShortcut]);
+  useDesktopShortcutHandler(action => {
+    if (action === 'globalSearch' && (searchOpen || !interactionLayers.modal())) {
+      setSearchOpen(open => !open);
+      return true;
+    }
+    if (action === 'settings' && (searchOpen || !interactionLayers.modal())) {
+      setSearchOpen(false);
+      openSettings('general');
+      return true;
+    }
+    if (action === 'newConversation' && !botListShell.active && !interactionLayers.modal()) {
+      void handleNewChat();
+      return true;
+    }
+  }, showMainShell);
 
   const handleSelectConversation = useCallback((id: string, workspacePath?: string | null) => {
     const target = conversations.find((conversation) => conversation.id === id);
@@ -1035,7 +988,7 @@ function MainApp() {
                 <BotResourceLayout owner={botResourceOwner} active={activePage === 'chat'} isZh={isZh}>
                 <BotListShell
                   onResourceOwnerChange={setBotResourceOwner}
-                  onOpenSearch={() => setSearchOpen(true)}
+                  onOpenSearch={handleOpenSearch}
                   i18n={i18n}
                   isZh={isZh}
                   activePage={activePage}
@@ -1081,7 +1034,8 @@ function MainApp() {
               activePage={activePage}
               i18n={i18n}
               onNewChat={handleNewChat}
-              newTaskShortcutLabel={displayShortcut(newTaskShortcut)}
+              newConversationShortcutLabel={displayShortcut(bindings.newConversation.accelerator)}
+              searchShortcutLabel={displayShortcut(bindings.globalSearch.accelerator)}
               onOpenSearch={handleOpenSearch}
               onSelectConversation={handleSelectConversation}
               onRenameConversation={handleRenameConversation}
@@ -1333,7 +1287,6 @@ function MainApp() {
                 setActivePage('chat');
                 void refreshProviders();
                 void refreshSettings();
-                void refreshNewTaskShortcut();
               }}
               onLocaleChanged={refreshBootstrap}
               onReplyLanguageChanged={setReplyLanguage}
@@ -1366,7 +1319,7 @@ function MainApp() {
             setActivePage('chat');
             setSearchOpen(false);
           }}
-          onNewTask={async () => {
+          onNewConversation={async () => {
             setSearchOpen(false);
             await handleNewChat();
           }}

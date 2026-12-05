@@ -644,230 +644,195 @@
   }
 }
 
-/* ── 快捷键分区 · 复用通用设置布局，键位使用低噪声键帽表达 ── */
-.shortcuts-panel {
-  gap: var(--space-5);
-}
+/* ── 快捷键 ── */
+.shortcuts-panel { gap: var(--space-5); }
 
 .shortcuts-panel__header {
-  align-items: flex-start;
-}
-
-.shortcuts-panel__header > div {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.shortcuts-panel__header h2,
-.shortcuts-panel__header p {
-  margin: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
 }
 
 .shortcuts-panel__header h2 {
+  margin: 0;
   color: var(--graphite-base);
   font-size: 1.18rem;
   line-height: 1.35;
 }
 
-.shortcuts-panel__header p {
+.shortcuts-panel__header p,
+.shortcut-description span,
+.shortcut-feedback {
+  margin: var(--space-1) 0 0;
   color: var(--graphite-soft);
-  font-size: 0.82rem;
-  line-height: 1.55;
+  font-size: 0.78rem;
+  line-height: 1.45;
 }
 
-.shortcut-group {
-  gap: 0;
-  padding: 0;
-  overflow: hidden;
+.shortcut-header-actions,
+.shortcut-controls,
+.shortcut-key-pair {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
-.shortcut-group-heading {
-  padding: var(--space-4) var(--space-5);
-  border-bottom: 1px solid var(--chrome-hairline);
-  background: color-mix(in srgb, var(--control-fill) 56%, transparent);
+.shortcut-header-actions input {
+  width: min(172px, 45vw);
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-sunken);
+  color: var(--graphite-base);
+  font: inherit;
+  font-size: 0.78rem;
 }
 
-.shortcut-group-heading h3 {
-  margin: 0 0 4px;
+.shortcut-group h3 {
+  margin: 0;
+  padding: 0 0 var(--space-2);
   color: var(--graphite-base);
   font-size: 0.92rem;
 }
 
-.shortcut-group-heading p,
-.shortcut-description span {
-  margin: 0;
-  color: var(--graphite-soft);
-  font-size: 0.78rem;
-  line-height: 1.5;
-}
-
-.shortcut-row {
+.shortcut-row,
+.shortcut-reference > div {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-5);
-  min-height: 76px;
-  padding: var(--space-4) var(--space-5);
-}
-
-.shortcut-group + .shortcut-group {
-  margin-top: var(--space-4);
+  min-width: 0;
+  min-height: 50px;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--chrome-hairline);
 }
 
 .shortcut-description {
   display: flex;
-  flex: 1 1 auto;
   min-width: 0;
   flex-direction: column;
-  gap: 4px;
 }
 
-.shortcut-description strong {
+.shortcut-description strong,
+.shortcut-reference dt {
   color: var(--graphite-base);
-  font-size: 0.88rem;
+  font-size: 0.84rem;
   font-weight: 600;
 }
 
-.shortcut-controls {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--space-3);
+.shortcut-controls { flex: none; }
+
+.shortcut-recorder,
+.shortcut-reset {
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
 }
 
 .shortcut-recorder {
-  display: inline-flex;
-  min-width: 132px;
-  min-height: 36px;
-  align-items: center;
-  justify-content: center;
-  padding: 5px 9px;
-  border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-control);
-  background: var(--control-fill);
-  color: var(--graphite-base);
-  cursor: pointer;
-  font: inherit;
-  transition: border-color var(--za-motion-fast), background var(--za-motion-fast), box-shadow var(--za-motion-fast);
-}
-
-.shortcut-recorder:hover {
-  border-color: var(--chrome-hairline-strong);
-  background: var(--paper-hover);
-}
-
-.shortcut-recorder:focus-visible,
-.shortcut-recorder.is-recording {
-  border-color: var(--azure-seal);
-  outline: none;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--azure-seal) 16%, transparent);
-}
-
-.shortcut-recorder kbd {
-  display: inline-flex;
-  align-items: center;
-  min-height: 23px;
-  padding: 0 8px;
-  border: 1px solid var(--chrome-hairline-strong);
-  border-bottom-color: color-mix(in srgb, var(--chrome-hairline-strong) 72%, var(--graphite-base));
-  border-radius: var(--ui-radius-control);
-  background: var(--paper-raised);
-  box-shadow: 0 1px 0 var(--chrome-hairline);
-  color: var(--graphite-base);
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.shortcut-recorder__prompt {
+  min-width: 116px;
   color: var(--graphite-soft);
-  font-size: 0.78rem;
+}
+
+.shortcut-recorder:is(:hover, .is-recording),
+.shortcut-reset:hover:not(:disabled) {
+  background: var(--chrome-hover);
+}
+
+.shortcut-recorder.is-recording {
+  color: var(--graphite-base);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+}
+
+.shortcuts-panel kbd {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-sunken);
+  color: var(--graphite-base);
+  font: 600 0.76rem/1 var(--font-mono);
+  white-space: nowrap;
 }
 
 .shortcut-state {
   display: inline-flex;
-  min-width: 54px;
   align-items: center;
-  gap: 6px;
-  color: var(--graphite-soft);
+  gap: 5px;
+  min-width: 66px;
   font-size: 0.75rem;
+  color: var(--graphite-soft);
 }
 
 .shortcut-state__dot {
   width: 6px;
   height: 6px;
   border-radius: var(--ui-radius-circle);
-  background: currentColor;
-  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);
+  background: var(--graphite-mute);
 }
 
-.shortcut-state.is-ok {
-  color: var(--state-success);
+.shortcut-state.is-ok .shortcut-state__dot { background: var(--state-success); }
+.shortcut-state.is-error .shortcut-state__dot { background: var(--state-danger); }
+
+.shortcut-reset { color: var(--azure-seal); }
+.shortcut-reset:disabled { color: var(--graphite-mute); cursor: default; }
+
+.shortcut-send-choice {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-sunken);
 }
 
-.shortcut-state.is-error {
-  color: var(--state-danger);
-}
-
-.shortcut-reset {
-  min-height: 32px;
-  padding: 0 8px;
-  border: 0;
+.shortcut-send-choice button {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control-compact);
   background: transparent;
-  color: var(--azure-seal);
-  cursor: pointer;
-  font-size: 0.78rem;
-  transition: color var(--za-motion-fast), background var(--za-motion-fast);
-}
-
-.shortcut-reset:not(:disabled):hover {
-  background: color-mix(in srgb, var(--azure-seal) 9%, transparent);
-}
-
-.shortcut-reset:disabled {
-  color: var(--graphite-mute);
-  cursor: default;
-}
-
-.shortcut-feedback {
-  min-height: 18px;
-  margin: 0;
-  padding: 0 var(--space-5) var(--space-4);
-  font-size: 0.75rem;
-  line-height: 1.5;
-}
-
-.shortcut-feedback {
   color: var(--graphite-soft);
+  font: 600 0.76rem/1.4 var(--font-mono);
+  cursor: pointer;
 }
 
-.shortcut-feedback:empty {
-  display: none;
+.shortcut-send-choice button:hover { background: var(--chrome-hover); }
+.shortcut-send-choice button.active {
+  border-color: var(--chrome-keycap-border);
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+  box-shadow: var(--chrome-keycap-shadow);
 }
 
-@media (max-width: 760px) {
-  .shortcut-row {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
+.shortcut-reference {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--space-5);
+  margin: 0;
+}
 
-  .shortcut-controls {
-    width: 100%;
-    flex-wrap: wrap;
-  }
+.shortcut-reference dd { margin: 0; }
+.shortcut-feedback:empty { margin: 0; }
 
-  .shortcut-recorder {
-    min-width: 144px;
-  }
+@media (max-width: 840px) {
+  .shortcut-reference { grid-template-columns: minmax(0, 1fr); }
+}
 
-  .shortcut-reset {
-    margin-left: auto;
-  }
+@media (max-width: 610px) {
+  .shortcut-row { align-items: flex-start; flex-direction: column; }
+  .shortcut-controls { flex-wrap: wrap; }
 }
 
 @media (max-width: 640px) {

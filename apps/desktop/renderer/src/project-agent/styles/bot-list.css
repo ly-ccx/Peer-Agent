@@ -785,17 +785,44 @@
   overflow: hidden;
 }
 
+.bot-shell.is-sidebar-collapsed {
+  position: relative;
+}
+
 .bot-shell.is-sidebar-collapsed .bot-main {
-  margin-inline-start: var(--resource-collapsed-inline-gap, var(--space-2, 8px));
+  margin: 38px 8px 8px 8px;
 }
 
-:root[data-os='darwin'] .bot-shell.is-sidebar-collapsed .bot-main-head {
-  padding-left: 78px;
+.bot-collapsed-chrome-bar {
+  --motion-enter-from: -4px;
+  position: absolute;
+  inset: 0 0 auto 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 38px;
+  padding: 0 14px;
+  background: var(--chrome-raised);
+  -webkit-app-region: drag;
 }
 
-.bot-sidebar-expand {
-  flex: none;
+:root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar {
+  padding-left: 76px;
+}
+
+.bot-collapsed-chrome-bar .bot-util-btn {
+  width: 26px;
+  height: 26px;
+  margin-block-start: 2px;
   -webkit-app-region: no-drag;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-collapsed-chrome-bar,
+  .bot-column {
+    animation: none;
+    transition: none;
+  }
 }
 
 .bot-main-stage-convo {
@@ -1662,6 +1689,10 @@ html[data-vibrancy='true'] {
 html[data-vibrancy='true'] .bot-shell {
   padding: var(--bot-float-gap);
   background: var(--window-chrome-fill);
+}
+
+html[data-vibrancy='true'] .bot-shell.is-sidebar-collapsed {
+  padding: 0;
 }
 
 /* 负 margin 抵消壳层 padding：左栏贴住窗口左缘与上下，玻璃直达边缘，

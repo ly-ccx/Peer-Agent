@@ -368,6 +368,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'shell:tasks:list',
   'shell:tasks:stop',
   'shell:tasks:stop-active',
+  'shortcuts:recording',
   'shortcuts:reset',
   'shortcuts:status',
   'shortcuts:update',
@@ -490,6 +491,8 @@ const EVENT_CHANNELS = Object.freeze([
   // Task and Bot notifications still route here. Keep the existing wire name.
   'quick-chat:open-conversation',
   'runtime:event',
+  'shortcuts:action',
+  'shortcuts:changed',
   'tray:more',
   'tray:new-chat',
   'updater:event',
