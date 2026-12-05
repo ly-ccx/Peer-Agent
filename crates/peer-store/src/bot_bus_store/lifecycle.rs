@@ -144,26 +144,57 @@ impl BusTransaction<'_> {
         self.execute("INSERT INTO bus_rates VALUES(?1,?2,?3,?4) ON CONFLICT(bot,bucket) DO UPDATE SET tokens=excluded.tokens,at=excluded.at",params![bot,bucket,tokens-1.0,now])?;
         Ok(())
     }
-    pub fn check_route(
-        &self,
-        sender: &str,
-        to: &str,
-        correlation: &str,
-        now: i64,
-        merged: bool,
-    ) -> Result<()> {
+    pub fn check_route(&self, sender: &str, to: &str, correlation: &str, now: i64) -> Result<()> {
         let cutoff = now.saturating_sub(60_000);
         self.execute("DELETE FROM bus_routes WHERE at<=?1", [cutoff])?;
         let rounds:u32=self.query_row("SELECT min((SELECT count(*) FROM bus_routes WHERE issuer=?1 AND recipient=?2 AND correlation=?3),(SELECT count(*) FROM bus_routes WHERE issuer=?2 AND recipient=?1 AND correlation=?3))",params![sender,to,correlation],|r|r.get(0))?;
         if rounds >= 6 {
             return Err(wire::LOOP.into());
         }
-        if !merged {
-            self.execute(
-                "INSERT INTO bus_routes VALUES(?1,?2,?3,?4)",
-                params![sender, to, correlation, now],
-            )?;
+        self.execute(
+            "INSERT INTO bus_routes VALUES(?1,?2,?3,?4)",
+            params![sender, to, correlation, now],
+        )?;
+        Ok(())
+    }
+    /// Check and record every edge of a broadcast under the same writer lock.
+    /// Reverse edges alone can close a loop, so a new correlation needs no
+    /// per-recipient history queries.
+    pub fn broadcast_routes(
+        &self,
+        sender: &str,
+        correlation: &str,
+        now: i64,
+        edges: &[(&str, bool)],
+    ) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
         }
+        self.execute(
+            "DELETE FROM bus_routes WHERE at<=?1",
+            [now.saturating_sub(60_000)],
+        )?;
+        let edges = serde_json::to_string(edges).map_err(|_| wire::INVALID)?;
+        let bindings = params![sender, correlation, edges];
+        let looped: bool = self.query_row(
+            "SELECT EXISTS(
+                SELECT issuer FROM bus_routes WHERE recipient=?1 AND correlation=?2
+                AND issuer IN (SELECT value ->> 0 FROM json_each(?3))
+                GROUP BY issuer HAVING count(*) >= 6
+                AND EXISTS (SELECT 1 FROM bus_routes forward WHERE forward.issuer=?1
+                    AND forward.recipient=bus_routes.issuer AND forward.correlation=?2
+                    LIMIT 1 OFFSET 5))",
+            bindings,
+            |row| row.get(0),
+        )?;
+        if looped {
+            return Err(wire::LOOP.into());
+        }
+        self.execute(
+            "INSERT INTO bus_routes(issuer,recipient,correlation,at)
+             SELECT ?1, value ->> 0, ?2, ?4 FROM json_each(?3) WHERE (value ->> 1)=0",
+            params![sender, correlation, edges, now],
+        )?;
         Ok(())
     }
     pub fn message(&self, id: &str) -> Result<Option<Vec<u8>>> {

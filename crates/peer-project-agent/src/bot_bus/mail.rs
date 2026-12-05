@@ -218,7 +218,7 @@ impl BotMailHub<'_> {
                     r.correlation_id.as_deref(),
                     self.0.max_hops,
                 )?;
-                tx.check_route(bot, &r.recipient_bot_id, &corr, at, false)?;
+                tx.check_route(bot, &r.recipient_bot_id, &corr, at)?;
                 tx.rate(bot, false, at)?;
                 let id = wire::new_id()?;
                 let packet = wire::bounded(
@@ -322,13 +322,7 @@ impl BotMailHub<'_> {
                 }
                 cat.0.bind_workers(tx.workers()?);
                 let sender = signed(&cat.0, bot, Some(run))?;
-                tx.check_route(
-                    bot,
-                    &env.verified_sender.bot_id,
-                    &env.correlation_id,
-                    at,
-                    false,
-                )?;
+                tx.check_route(bot, &env.verified_sender.bot_id, &env.correlation_id, at)?;
                 tx.rate(bot, false, at)?;
                 let parsed = serde_json::to_value(&ack).map_err(|_| wire::INVALID)?;
                 let body = Body {
@@ -532,7 +526,7 @@ impl HostBroadcastBus<'_> {
                     packet: &wire::bounded(&record, wire::PACKET_BYTES)?,
                 })?;
                 let mutes = tx.mutes()?;
-                let mut hits = 0;
+                let mut edges = Vec::new();
                 let mut new_wake = false;
                 for recipient in cat
                     .0
@@ -569,7 +563,7 @@ impl HostBroadcastBus<'_> {
                             refs: &r.artifact_refs,
                         },
                     )?;
-                    let d = tx.deliver(
+                    let write = tx.deliver(
                         &id,
                         OutboxDelivery {
                             envelope: &env,
@@ -582,15 +576,16 @@ impl HostBroadcastBus<'_> {
                             window_ms: Some(self.0.window_ms),
                         },
                     )?;
-                    tx.check_route(bot, &d.recipient, &corr, at, d.merged)?;
-                    hits += 1;
-                    new_wake |= wake && !d.merged;
+                    let merged = write == store::DeliveryWrite::Merged;
+                    edges.push((recipient.sender.bot_id.as_str(), merged));
+                    new_wake |= wake && !merged;
                 }
+                tx.broadcast_routes(bot, &corr, at, &edges)?;
                 if new_wake {
                     tx.rate(bot, true, at)?;
                 }
                 tx.audit(at, "broadcast_published", &id, bot)?;
-                Ok(json!({"broadcastId":id,"correlationId":corr,"recipients":hits}))
+                Ok(json!({"broadcastId":id,"correlationId":corr,"recipients":edges.len()}))
             })
             .map_err(|e| self.0.audit_rejection(bot, e))?;
         Ok(result)

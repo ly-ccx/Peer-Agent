@@ -59,11 +59,8 @@ fn pct(samples: &mut [Duration], p: usize) -> f64 {
     samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.
 }
 
-#[test]
-fn adr151_g03_p01_p02_p06() {
-    let f = Fixture::new(200);
-    let workers: Vec<_> = f
-        .ids
+fn heavy_workers(f: &Fixture) -> Vec<resource::WorkerPermit> {
+    f.ids
         .iter()
         .skip(1)
         .take(10)
@@ -73,7 +70,13 @@ fn adr151_g03_p01_p02_p06() {
                 .unwrap()
                 .unwrap()
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn adr151_g03_p06() {
+    let f = Fixture::new(200);
+    let _workers = heavy_workers(&f);
     let corr = wire::new_id().unwrap();
     let start = Instant::now();
     for i in 0..20 {
@@ -102,6 +105,18 @@ fn adr151_g03_p01_p02_p06() {
         assert_eq!(env[0].coalesced_count, 20);
         f.bus.finish_deliveries(&env, false, None).unwrap();
     }
+    println!(
+        "G03 bots=200 targeted=10 sleeping_wakes=0; P06 updates=20 deliveries_per_bot=1 coalesced_count=20"
+    );
+}
+
+// Full WAL commits include the device sync. Run the latency gates serially on
+// the candidate, independently of other suites writing to the same volume.
+#[test]
+fn adr151_p01_p02() {
+    let f = Fixture::new(200);
+    let _workers = heavy_workers(&f);
+    f.bus.list().unwrap();
     let mut filtering = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
@@ -133,12 +148,9 @@ fn adr151_g03_p01_p02_p06() {
         checks.push(start.elapsed());
     }
     let p01 = pct(&mut checks, 99);
-    println!(
-        "G03 bots=200 targeted=10 sleeping_wakes=0; P06 updates=20 deliveries_per_bot=1 coalesced_count=20; P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6}"
-    );
+    println!("P01 n=10000 p99_ms={p01:.6}; P02 n=45 p95_ms={p02:.6}");
     assert!(p01 < 0.05);
     assert!(p02 < 2.0);
-    drop(workers);
 }
 
 #[test]
@@ -304,6 +316,32 @@ fn adr151_g07_g09() {
             .code,
         wire::LOOP
     );
+    let err = f
+        .bus
+        .store
+        .transaction(|tx| {
+            tx.broadcast_routes(&f.ids[0], &corr, now(), &[(f.ids[1].as_str(), true)])
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), wire::LOOP);
+    let broadcast_corr = wire::new_id().unwrap();
+    f.bus
+        .store
+        .transaction(|tx| {
+            let at = now();
+            for _ in 0..6 {
+                tx.broadcast_routes(&f.ids[0], &broadcast_corr, at, &[(&f.ids[1], false)])?;
+                tx.broadcast_routes(&f.ids[1], &broadcast_corr, at, &[(&f.ids[0], false)])?;
+            }
+            assert_eq!(
+                tx.check_route(&f.ids[1], &f.ids[0], &broadcast_corr, at)
+                    .unwrap_err()
+                    .code(),
+                wire::LOOP
+            );
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(wire::validate_hops(4, 3), Err(wire::LOOP));
     assert_eq!(wire::validate_hops(6, 5), Err(wire::LOOP));
     let before = f
@@ -506,6 +544,21 @@ fn rss_bytes() -> u64 {
 }
 #[test]
 fn adr151_p05_retention_soak() {
+    // Measure this store's RSS independently of parallel test fixtures.
+    const CHILD: &str = "PEER_BUS_RETENTION_MEASUREMENT";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bot_bus::tests::adr151_p05_retention_soak",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let f = Fixture::new(2);
     let start = now();
     f.bus.list().unwrap();

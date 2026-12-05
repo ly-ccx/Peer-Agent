@@ -4,7 +4,13 @@ use peer_protocol::bot_bus::{self as wire, BotBusDeliveryEnvelope};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::{fs, path::Path, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
+};
 
 pub type Result<T> = std::result::Result<T, BusError>;
 const DAY: i64 = 86_400_000;
@@ -56,6 +62,7 @@ pub struct CommittedBusChanges {
 pub struct BotBusStore {
     root: BoundDirectory,
     identity: crate::sqlite_file::SqliteFile,
+    writer: Arc<Mutex<()>>,
     connection: Mutex<Connection>,
     listener: Option<Box<dyn Fn(CommittedBusChanges) + Send + Sync>>,
 }
@@ -78,19 +85,35 @@ pub struct OutboxDelivery<'a> {
     pub priority: u8,
     pub window_ms: Option<u16>,
 }
-pub struct StoredDelivery {
-    pub recipient: String,
-    pub id: String,
-    pub ready: i64,
-    pub can_wake: bool,
-    pub merged: bool,
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum DeliveryWrite {
+    Inserted,
+    Merged,
 }
+
+// SQLite arbitrates across processes. Admit one local writer at a time so
+// independent hosts in this process cannot exhaust one another's busy timeout.
+fn writer_for(file: PathBuf) -> Result<Arc<Mutex<()>>> {
+    static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    let mut writers = WRITERS.lock().map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
+    if let Some(writer) = writers.get(&file).and_then(Weak::upgrade) {
+        return Ok(writer);
+    }
+    writers.retain(|_, writer| writer.strong_count() > 0);
+    let writer = Arc::new(Mutex::new(()));
+    writers.insert(file, Arc::downgrade(&writer));
+    Ok(writer)
+}
+
 impl BotBusStore {
     pub fn open(home: &Path) -> Result<Self> {
         let root = BoundDirectory::open(home)
             .and_then(|dir| dir.child("coordination", true))
             .map_err(|_| BusError::Rejected("BUS_STORAGE_UNAVAILABLE"))?;
         let file = root.path().join("bot-bus.sqlite");
+        let writer = writer_for(root.path().canonicalize()?.join("bot-bus.sqlite"))?;
+        let guard = writer.lock().map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         for suffix in ["", "-wal", "-shm", "-journal"] {
             match fs::symlink_metadata(root.path().join(format!("bot-bus.sqlite{suffix}"))) {
                 Ok(meta) if meta.is_file() => {}
@@ -108,7 +131,15 @@ impl BotBusStore {
         )?;
         db.set_prepared_statement_cache_capacity(64);
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")?;
+        // Each standalone host owns a connection. Bound the private page cache
+        // independently of retention size and the shared WAL index.
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+             PRAGMA foreign_keys=ON;
+             PRAGMA cache_size=-512;
+             PRAGMA auto_vacuum=INCREMENTAL;
+             PRAGMA journal_mode=WAL;",
+        )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => tx.execute_batch(include_str!("bot_bus_schema.sql"))?,
@@ -117,7 +148,9 @@ impl BotBusStore {
         }
         root.check_current().map_err(|_| "BUS_STORAGE_CHANGED")?;
         tx.commit()?;
+        drop(guard);
         Ok(Self {
+            writer,
             root,
             identity,
             connection: Mutex::new(db),
@@ -135,6 +168,7 @@ impl BotBusStore {
         self.listener = Some(Box::new(listener));
     }
     pub fn transaction<T>(&self, f: impl FnOnce(&BusTransaction<'_>) -> Result<T>) -> Result<T> {
+        let guard = self.writer.lock().map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         let mut db = self
             .connection
             .lock()
@@ -157,6 +191,7 @@ impl BotBusStore {
             .map_err(|_| "BUS_STORAGE_CHANGED")?;
         tx.commit()?;
         drop(db);
+        drop(guard);
         if let Some(listener) = &self.listener {
             listener(changes);
         }
@@ -171,6 +206,7 @@ impl BotBusStore {
             tx.sql.execute("DELETE FROM bus_audit_log WHERE at<?1",[cutoff])?;
             Ok(())
         })?;
+        let _guard = self.writer.lock().map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         let db = self
             .connection
             .lock()
@@ -216,7 +252,7 @@ impl BusTransaction<'_> {
         });
         Ok(seq)
     }
-    pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<StoredDelivery> {
+    pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<DeliveryWrite> {
         let env = delivery.envelope;
         let recipient = &env.recipient_bot_id;
         let now = env.received_at_ms;
@@ -232,43 +268,36 @@ impl BusTransaction<'_> {
             if !(250..=1000).contains(&window) || topic.is_none() {
                 return Err(wire::INVALID.into());
             }
-            let prior: Option<(String,i64,u32)>=self.query_row(
-                "SELECT d.id,d.ready,d.coalesced FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.topic=?2 AND d.correlation=?3 AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4 AND m.issuer=?6 ORDER BY d.ready LIMIT 1",
-                params![recipient,topic,env.correlation_id,now,delivery.can_wake,env.verified_sender.bot_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            if let Some((id, due, count)) = prior {
+            let prior: Option<(String,u32)>=self.query_row(
+                "SELECT d.id,d.coalesced FROM bus_deliveries d INDEXED BY delivery_merge JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.topic=?2 AND d.correlation=?3 AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4 AND m.issuer=?6 ORDER BY d.ready LIMIT 1",
+                params![recipient,topic,env.correlation_id,now,delivery.can_wake,env.verified_sender.bot_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((id, count)) = prior {
                 let mut merged = env.clone();
                 merged.delivery_id = id.clone();
                 merged.coalesced_count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
                 let bytes = wire::bounded(&merged, wire::PACKET_BYTES)?;
                 self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes,merged.coalesced_count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
-                return Ok(StoredDelivery {
-                    recipient: recipient.clone(),
-                    id,
-                    ready: due,
-                    can_wake: delivery.can_wake,
-                    merged: true,
-                });
+                return Ok(DeliveryWrite::Merged);
             }
         }
-        let unread:u32=self.query_row("SELECT count(*) FROM bus_deliveries WHERE recipient=?1 AND expires>?2 AND state IN ('pending','delivering','awaiting_async_reply')",params![recipient,now],|r|r.get(0))?;
-        if unread >= 64 {
+        let bytes = wire::bounded(env, wire::PACKET_BYTES)?;
+        let inserted = self.execute(
+            "INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope)
+             SELECT ?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13
+             WHERE NOT EXISTS(SELECT 1 FROM bus_deliveries WHERE recipient=?3 AND expires>?14
+                 AND state IN ('pending','delivering','awaiting_async_reply') LIMIT 1 OFFSET 63)",
+            params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,ready,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes,now],
+        )?;
+        if inserted == 0 {
             return Err("BUS_INBOX_FULL".into());
         }
-        let bytes = wire::bounded(env, wire::PACKET_BYTES)?;
-        self.execute("INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13)",params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,ready,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes])?;
         if delivery.can_wake {
             self.changes
                 .borrow_mut()
                 .wakes
                 .push((recipient.clone(), ready));
         }
-        Ok(StoredDelivery {
-            recipient: recipient.clone(),
-            id: env.delivery_id.clone(),
-            ready,
-            can_wake: delivery.can_wake,
-            merged: false,
-        })
+        Ok(DeliveryWrite::Inserted)
     }
     pub fn claim(&self, recipient: &str, now: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
         let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
