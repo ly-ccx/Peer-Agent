@@ -62,7 +62,7 @@ test('Desktop projects only enabled role capabilities and returns real file obse
   assert.equal(published.result.status, 'success', JSON.stringify(published.result.outputPreview));
   assert.equal(approvals, 1); assert.equal(published.grant.granted, true);
   assert.deepEqual(runtime.resultStore.getVersion(published.result.outputPreview.reference).content.bindings.facts, rows);
-  assert.equal(plans.listEvidenceIndex()[0].userArtifacts[0].kind, 'interactive');
+  assert.equal(plans.listEvidenceIndex(plan)[0].userArtifacts[0].kind, 'interactive');
   enabled = false;
   assert.deepEqual(capabilities(profile), []);
   assert.equal(interactiveMaterialCaptureEnabled(toolContext), false);

@@ -53,6 +53,24 @@ export function writeBotShellHistory(home, conversationId, messages) {
   writeFileSync(file, index.join('\n') + '\n');
 }
 
+export function fixtureFileRead({ toolCallId, file, label, body }) {
+  const createdAt = new Date().toISOString();
+  const artifactRef = pathToFileURL(file).href;
+  const capabilityId = 'local.file.read';
+  const grant = { grantId: `grant-${toolCallId}`, toolCallId, capabilityId, granted: true, duration: 'once', decidedAt: createdAt };
+  return {
+    id: `message-${toolCallId}`, role: 'assistant', content: '', createdAt,
+    permissionGrants: [grant],
+    segments: [{
+      type: 'tool-call', tool: 'read_file', toolCallId, args: { path: file },
+      result: { toolCallId, capabilityId, status: 'success', completedAt: createdAt, outputPreview: {},
+        evidence: { evidenceId: `evidence-${toolCallId}`, toolCallId, permissionGrantId: grant.grantId,
+          summary: 'Isolated file observation', artifactRefs: [artifactRef], bodyPreview: { kind: 'file', text: body },
+          userArtifacts: [{ kind: 'file', ref: artifactRef, path: file, label }] } },
+    }],
+  };
+}
+
 export function seedBotShellHome({ home, projectRoot = null, scale = RC_SCALE } = {}) {
   const resolved = assertIsolatedHome(home);
   for (const key of Object.keys(RC_SCALE)) assert.ok(Number.isInteger(scale[key]) && scale[key] >= 0, `invalid ${key}`);
