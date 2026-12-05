@@ -71,7 +71,7 @@ peer browser revoke <selection-id> --json
 
 在项目 Bot 视图，macOS 按 `Cmd+N`，Windows 和 Linux 按 `Ctrl+N`，可打开新建项目 Bot 面板。
 
-桌面端提供 macOS、Windows 和 Linux x64 安装包。Linux 可选 AppImage 或 `.deb`。AppImage 按安装渠道检查更新。
+桌面端提供 macOS、Windows 和 Linux x64 安装包。Linux 可选 `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`。AppImage 预览版通过 `beta-linux.yml` 检查更新，提供 Linux 更新的稳定版使用 `latest-linux.yml`。
 
 在「设置 → 通用」切换主题。机器人设置里的小猫工坊支持搭配毛色、头饰和颈饰，也可随机搭配。主题色会同步到头像背景和聊天气泡。对话旁可打开 Markdown、带行号的源码或 Diff。符合条件的工作区外文件需确认后才能单次只读预览。
 

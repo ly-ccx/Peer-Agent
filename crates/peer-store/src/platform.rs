@@ -108,12 +108,23 @@ pub(crate) fn metadata_dev_ino(meta: &Metadata) -> (u64, u64) {
     }
 }
 
-/// The Windows metadata compatibility token has no NTFS file index. The
-/// interactive cache also observes the actual volume and file identity.
+/// Observe the filesystem identity of a file or directory without following
+/// a final symlink or reparse point. Use this for local path comparisons.
+#[cfg(unix)]
+pub fn path_dev_ino(path: &Path) -> io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(io::Error::other("not a regular file or directory"));
+    }
+    Ok(metadata_dev_ino(&meta))
+}
+
 #[cfg(windows)]
-pub(crate) fn physical_file_key(path: &Path) -> Result<(u64, u64), StoreError> {
+pub fn path_dev_ino(path: &Path) -> io::Result<(u64, u64)> {
     use winsafe::{HFILE, co};
-    let name = path.to_str().ok_or(StoreError::InvalidInput)?;
+    let name = path.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid Unicode in file path")
+    })?;
     let (file, _) = HFILE::CreateFile(
         name,
         co::GENERIC::default(),
@@ -125,14 +136,25 @@ pub(crate) fn physical_file_key(path: &Path) -> Result<(u64, u64), StoreError> {
         None,
         None,
     )
-    .map_err(|_| StoreError::ReadFailed)?;
+    .map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))?;
     let info = file
         .GetFileInformationByHandle()
-        .map_err(|_| StoreError::ReadFailed)?;
+        .map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))?;
     if info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT) {
-        return Err(StoreError::ReadFailed);
+        return Err(io::Error::other("reparse point"));
     }
     Ok((u64::from(info.dwVolumeSerialNumber), info.nFileIndex()))
+}
+
+#[cfg(windows)]
+pub(crate) fn physical_file_key(path: &Path) -> Result<(u64, u64), StoreError> {
+    path_dev_ino(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            StoreError::InvalidInput
+        } else {
+            StoreError::ReadFailed
+        }
+    })
 }
 
 pub(crate) fn metadata_times_ns(meta: &Metadata) -> (i128, i128) {

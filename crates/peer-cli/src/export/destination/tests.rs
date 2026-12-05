@@ -63,6 +63,20 @@ fn publication_uncertainty_retains_the_committed_copy_and_explicit_fresh_force_c
     let snapshot = source(root.path());
     let path = root.path().join("out.md");
     fs::write(&path, "old").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        let original = root.path().join("data/conversations/a.jsonl");
+        let created = fs::metadata(original).unwrap().created().unwrap();
+        // Reproduce the collision without relying on the system clock tick.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().created().unwrap(), created);
+    }
     let destination =
         Destination::inspect(&root.path().join("data"), path.to_str().unwrap(), true).unwrap();
     let result = destination.publish_with_sync(
