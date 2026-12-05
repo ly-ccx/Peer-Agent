@@ -16,6 +16,8 @@ pub use tool_artifacts::{
 };
 pub use web_artifacts::{WebArtifactError, WebArtifactPublication, WebArtifactStore};
 mod evidence;
+mod evidence_retirement;
+pub use evidence_retirement::{EvidenceRetirement, retire_legacy_evidence};
 mod files;
 mod model_config;
 mod platform;
@@ -23,7 +25,11 @@ pub use approvals::{
     APPROVAL_REVIEW_MAX_BYTES, ApprovalDecision, ApprovalState, ApprovalStore, HostApproval,
     ProjectTurnApproval, WorkerApproval,
 };
-pub use evidence::{EvidenceIndexStore, HostToolEvidence};
+pub use evidence::HostToolEvidence;
+#[cfg(feature = "test-fixtures")]
+mod legacy_evidence_fixture;
+#[cfg(feature = "test-fixtures")]
+pub use legacy_evidence_fixture::EvidenceIndexStore;
 pub use model_config::{ModelConfigSnapshot, ModelConfigStore, ModelConfigTransaction};
 pub use platform::path_dev_ino;
 #[cfg(windows)]
@@ -69,6 +75,8 @@ mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;
 mod conversation_records;
+mod conversation_tool_provenance;
+pub use conversation_tool_provenance::ToolProvenance;
 pub mod delegation_handoff;
 pub use conversation_records::ConversationIndexSnapshot;
 mod conversation_terminal;

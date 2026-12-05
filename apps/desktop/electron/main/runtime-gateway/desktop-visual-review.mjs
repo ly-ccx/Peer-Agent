@@ -79,7 +79,7 @@ export async function runDesktopVisualReview({ handle, provider, resolvedChannel
  }),
     });
     combined.throwIfAborted();
-    return review.finish(execution.response, { goalPlanStore: review.goalPlanStore, workspacePath: review.workspacePath,
+    return await review.finish(execution.response, { goalPlanStore: review.goalPlanStore, workspacePath: review.workspacePath,
       conversationId: review.plan.conversationId, streamId });
   } catch (error) {
     if (typeof error?.message === 'string' && error.message.startsWith('visual-review-')) {
@@ -113,7 +113,7 @@ export async function runPlanVisualVerifier({
 }) {
   const providerService = getDesktopPreviewService(goalPlanStore, workspacePath);
   if (!providerService?.prepareVisualReview) throw new Error('visual-review-service-unavailable');
-  const handle = providerService.prepareVisualReview(plan.planId, verifierRunId, signal);
+  const handle = await providerService.prepareVisualReview(plan.planId, verifierRunId, signal);
   if (llmChatService) {
     let terminal = null;
     try {

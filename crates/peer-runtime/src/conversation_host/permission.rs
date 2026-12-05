@@ -1181,7 +1181,11 @@ impl Host<'_> {
                         requires_scoped_approval: false,
                         call: &grant.call,
                         capability: &grant.capability,
-                        tool: "git_query",
+                        tool: if grant.capability == "local.search.aggregate" {
+                            "batch_search"
+                        } else {
+                            "git_query"
+                        },
                         resource_scopes: &[],
                         args,
                     },

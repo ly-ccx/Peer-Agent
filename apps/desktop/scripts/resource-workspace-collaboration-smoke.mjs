@@ -9,7 +9,7 @@ import { launchElectronTest } from './electron-test-launch.mjs';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { createGoalPlanStore } from '@peer-agent/runtime-node';
-import { seedBotShellHome } from './seed-bot-shell-home.mjs';
+import { fixtureFileRead, seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url)), root = mkdtempSync(path.join(tmpdir(), 'peer-resource-collab-')), home = path.join(root, 'data');
@@ -22,11 +22,20 @@ const base = '# 协作验收文档\n\n这是保留的原始正文。\n', propose
 writeFileSync(file, base); writeFileSync(untouched, 'EXISTING_RESULT_DO_NOT_REPLAY');
 const git = (...args) => execFileSync('git', ['-C', bot.path, ...args], { encoding: 'utf8' }).trim();
 git('init', '--quiet'); git('add', '.'); git('-c', 'user.name=Collaboration Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'synthetic baseline');
+const toolCallId = 'collaboration-fixture';
+const evidenceRef = `tool-result://${toolCallId}`, artifactRef = pathToFileURL(file).href;
+const sessionId = 'collaboration-session';
+const model = { providerId: 'test', modelId: 'test', modelProviderId: 'test', family: 'test' };
+const plan = createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') }).createPlan({
+  planId: 'collaboration-plan', conversationId: bot.conversationId, title: '协作验收', goal: '确认原始正文',
+  delegationOrigin: { workspaceId: bot.workspaceId, sessionId, parentConversationId: bot.conversationId,
+    anchorMessageId: 'collaboration-anchor', inputId: 'collaboration-input',
+    modelSelection: { worker: model, explorer: model, verifier: model, source: { worker: 'global' }, resolvedAt: new Date().toISOString() } },
+});
+assert.equal(plan.delegationOrigin.workspaceId, bot.workspaceId);
+writeBotShellHistory(home, bot.conversationId, [fixtureFileRead({ toolCallId, file,
+  label: '协作验收文档', body: 'Synthetic canonical evidence body' })]);
 const conversation = path.join(home, 'conversations', bot.conversationId + '.jsonl'), originalHistory = readFileSync(conversation);
-const evidenceRef = 'tool-result://collaboration-fixture', artifactRef = pathToFileURL(file).href;
-createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') }).recordEvidenceRefs({ evidenceRefs: [evidenceRef], conversationId: bot.conversationId,
-  capabilityId: 'local.file.read', toolName: 'read_file', bodyPreview: { kind: 'file', text: 'Synthetic canonical evidence body' },
-  userArtifacts: [{ kind: 'file', ref: artifactRef, path: file, label: '协作验收文档' }] });
 const entry = path.join(root, 'entry.mjs'); writeFileSync(entry, `import {app} from 'electron';app.setPath('userData',${JSON.stringify(path.join(root, 'chromium'))});await import(${JSON.stringify(pathToFileURL(path.join(source, 'apps/desktop/electron/main/main.mjs')).href)});`);
 const report = { root, theme, synthetic: true, checks: [], screenshots: [], pageErrors: [], scope: 'Production Electron main/preload/renderer + real temporary files, local SQLite/permissions/Provider. No real model, personal task or installed-build claim.' };
 const owned = createOwnedProcessRegistry(), logs = []; let app, handle, page, server;
@@ -50,8 +59,15 @@ try {
   await active().getByRole('heading', { name: '协作验收文档', exact: true }).waitFor();
   const delivery = await page.evaluate(async ({ evidenceRef, workspaceId }) => window.peerAgent.projectAgentReadEvidence({ evidenceRef, context: { workspaceId } }), { evidenceRef, workspaceId: bot.workspaceId });
   assert.equal(delivery.deliveryStatus, 'available'); assert.equal(delivery.deliveries[0].artifactRef, artifactRef);
-  const denied = await page.evaluate(async ({ evidenceRef, workspaceId }) => window.peerAgent.projectAgentReadEvidence({ evidenceRef, context: { workspaceId } }), { evidenceRef, workspaceId: fixture.bots[1].workspaceId });
-  assert.equal(denied.deliveryStatus, 'scope_denied'); report.checks.push('R7 actual canonical evidence projection and other-Bot denial through main preload/IPC');
+  const foreignWorkspace = fixture.bots[1].workspaceId;
+  const foreign = await page.evaluate(async ({ evidenceRef, workspaceId }) => window.peerAgent.projectAgentReadEvidence({ evidenceRef, context: { workspaceId } }), { evidenceRef, workspaceId: foreignWorkspace });
+  assert.equal(foreign.deliveryStatus, 'unavailable');
+  assert.ok(!foreign.deliveries?.length);
+  const denied = await page.evaluate(async ({ evidenceRef, context }) => window.peerAgent.projectAgentReadEvidence({ evidenceRef, context }),
+    { evidenceRef, context: { workspaceId: foreignWorkspace, task: { planId: plan.planId, sessionId } } });
+  assert.equal(denied.deliveryStatus, 'scope_denied');
+  assert.ok(!denied.deliveries?.length);
+  report.checks.push('R7 actual canonical evidence projection and other-Bot denial through main preload/IPC');
 
   await active().locator('.resource-document-body p').first().evaluate(node => { const range = document.createRange(); range.selectNodeContents(node); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); document.dispatchEvent(new Event('selectionchange')); });
   await active().getByRole('button', { name: '针对这段提问', exact: true }).click();

@@ -573,12 +573,9 @@ fn native_model_file_shell_result_evidence_and_pause_use_the_public_composition_
     assert_eq!(plan["status"], "paused");
     assert_eq!(plan["delegationOrigin"]["phase"], "paused");
     assert_eq!(plan["tasks"][0]["status"], "pending");
-    assert!(
-        f.root
-            .path()
-            .join("goal-plans/evidence-index.jsonl")
-            .is_file()
-    );
+    let observations = peer_store::ToolProvenance::new(f.root.path())
+        .list_for_conversation("c", None)
+        .unwrap();
     let history = f.history();
     let tools: Vec<_> = history
         .iter()
@@ -588,6 +585,11 @@ fn native_model_file_shell_result_evidence_and_pause_use_the_public_composition_
     for m in tools {
         assert_ne!(m["segments"][0]["toolCallId"], "upstream-id");
         assert_eq!(m["segments"][0]["result"]["status"], "success");
+        assert!(
+            observations
+                .iter()
+                .any(|row| row["toolCallId"] == m["segments"][0]["toolCallId"])
+        );
     }
     assert_eq!(server.requests.lock().unwrap().len(), 4);
 }

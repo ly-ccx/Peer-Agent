@@ -1036,6 +1036,7 @@ const chatStreamApplicationService = createChatStreamApplicationService({
 desktopPreviewProvider = !isPackaged && !isManagedPreview
   ? createLocalDesktopPreviewProvider({
     workspaceRoot, userDataPath: dataHome, goalPlanStore, nativeImage,
+    verifyGoalImage: async request => (await peerCoreClient?.request("browser.host.checkObservation", request))?.current === true,
     hostVisualReview: createDesktopHostVisualReview({
       runVerifier: (input) => runPlanVisualVerifier({
         ...input,
@@ -1744,13 +1745,14 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
 
 const embeddedBrowserHost = createEmbeddedBrowserHost({
   dataHome,
-  recordGoal: ({goal, source, generation, toolCallId}) => {
+  recordGoal: ({goal, source, generation, documentEpoch, toolCallId}) => {
     if (!webUiCapture || browserOwner(source.conversation) !== source.bot) throw Error('BROWSER_SCOPE_DENIED');
-    const image = nativeImage.createFromBuffer(Buffer.from(goal.image, 'base64'));
+    const png = Buffer.from(goal.image, 'base64');
+    const image = nativeImage.createFromBuffer(png);
     const size = image.getSize();
     if (image.isEmpty() || size.width !== goal.width || size.height !== goal.height) throw Error('BROWSER_IMAGE_INVALID');
     return webUiCapture.capture({planId:goal.planId, conversationId:source.conversation, toolCallId,
-      instanceId:generation, png:image.toPNG(), ...size, finalUrl:source.wc.getURL(), renderedText:goal.contentFingerprint}).artifactRef;
+      instanceId:generation, documentEpoch, png, ...size, finalUrl:source.wc.getURL(), renderedText:goal.contentFingerprint}).artifactRef;
   },
   invalidateGoal: (conversationId, instanceId, action) => webUiCapture?.invalidateAfterAction({conversationId, instanceId, action}),
   recipientFor: feedbackRecipientForConversation,
@@ -2174,7 +2176,7 @@ const goalApplicationService = createGoalApplicationService({
     const document = buildPlanEvidenceExport(plan, {
       findIndexRecords: (refs) => (
         typeof goalPlanStore.findEvidenceIndexRecords === 'function'
-          ? goalPlanStore.findEvidenceIndexRecords(refs)
+          ? goalPlanStore.findEvidenceIndexRecords(refs, plan)
           : []
       ),
     });

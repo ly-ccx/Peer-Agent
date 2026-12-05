@@ -17,7 +17,7 @@ export function projectUiCompletion(plan, readUiDelivery, readEvidenceIndex) {
     } else if (snapshot?.required === true && Array.isArray(snapshot.requirements)
       && snapshot.requirements.length > 0 && Array.isArray(snapshot.observations)
       && Array.isArray(snapshot.judgments)) {
-      const known = new Set(readEvidenceIndex()
+      const known = new Set(readEvidenceIndex(plan)
         .filter(record => record.planId === plan.planId
           && (!plan.conversationId || record.conversationId === plan.conversationId))
         .map(record => record.evidenceRef));

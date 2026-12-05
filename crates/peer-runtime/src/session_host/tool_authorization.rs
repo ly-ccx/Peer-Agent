@@ -11,6 +11,7 @@ pub(super) struct ToolAuthorizationRequest<'a> {
     pub tool: &'a str,
     pub scopes: &'a [ExecutionResourceScope],
     pub read_path: Result<Option<&'a Path>, HostError>,
+    pub discovers_read_scopes: bool,
     pub workspace: &'a Path,
     pub hooks: Option<&'a peer_store::HookConfig>,
     pub require_confirmation: bool,
@@ -78,7 +79,7 @@ impl NativeSessionHost {
                 return Ok(result);
             }
         };
-        if let Some(path) = read_path {
+        if read_path.is_some() || request.discovers_read_scopes {
             if request.identity.permission != ProviderPermission::Read {
                 return Err(HostError("read_scope_capability_denied"));
             }
@@ -91,12 +92,17 @@ impl NativeSessionHost {
                             request.workspace.into(),
                         )
                         .await?;
-                        let target = ResolvedReadScope::observe(
-                            path.into(),
-                            request.identity.capability_id.into(),
-                            request.workspace.into(),
-                        )
-                        .await?;
+                        let target = match read_path {
+                            Some(path) => Some(
+                                ResolvedReadScope::observe(
+                                    path.into(),
+                                    request.identity.capability_id.into(),
+                                    request.workspace.into(),
+                                )
+                                .await?,
+                            ),
+                            None => None,
+                        };
                         Ok::<_, HostError>((workspace, target))
                     },
                     owned,
@@ -111,8 +117,10 @@ impl NativeSessionHost {
                     return Ok(result);
                 }
             };
-            admitted = workspace.covers(Path::new(&target.facts.path));
-            scope = Some(if admitted { workspace.clone() } else { target });
+            if let Some(target) = target {
+                admitted = workspace.covers(Path::new(&target.facts.path));
+                scope = Some(if admitted { workspace.clone() } else { target });
+            }
             result.reads = Some(ReadScopes::new(workspace, request.tool.to_owned()));
         }
         result.scope = scope.as_ref().map(|s| s.value());

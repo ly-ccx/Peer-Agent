@@ -56,22 +56,3 @@ pub(super) fn startup_result<'a>(
             == Some(process))
     .then_some(result)
 }
-
-pub(super) fn shall_allow_next_tool(
-    run: &ConversationExecution,
-    history: &HistorySnapshot,
-    rows: &[Value],
-) -> bool {
-    run.pending_tools.iter().all(|pending| {
-        startup_result(run, history, pending).is_some_and(|result| {
-            rows.iter().any(|row| {
-                row["conversationId"] == run.identity.conversation_id
-                    && row["streamId"] == run.identity.stream_id
-                    && row["toolCallId"] == result["toolCallId"]
-                    && row["capabilityId"] == result["capabilityId"]
-                    && row["createdAt"] == result["completedAt"]
-                    && row["artifactRefs"] == result["evidence"]["artifactRefs"]
-            })
-        })
-    })
-}

@@ -235,6 +235,7 @@ pub struct AdmittedBrowserScope<'a> {
 /// The transaction orders the first transport poll with Vault and Bot revocation.
 pub struct BrowserImageGate {
     owner: String,
+    home: std::path::PathBuf,
     database: rusqlite::Connection,
 }
 
@@ -643,6 +644,7 @@ impl super::PolicyStore {
         Ok(BrowserImageGate {
             database,
             owner: workspace.to_owned(),
+            home: self.home.clone(),
         })
     }
 
@@ -674,10 +676,61 @@ pub struct GoalImageReceipt {
     pub document_epoch: u64,
     pub plan_id: String,
     pub artifact_ref: String,
+    pub artifact_hash: String,
+    pub desktop_connection: String,
 }
 
+/// Desktop presentation requests identify a previously settled capture.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalImagePresentation {
+    pub conversation_id: String,
+    pub tool_call_id: String,
+    pub grant_id: String,
+    pub plan_id: String,
+    pub artifact_ref: String,
+    pub artifact_hash: String,
+    pub document_epoch: u64,
+    pub target_generation: String,
+}
+
+/// A weak observation of the live Host target. A disconnected or rebuilt
+/// target returns no witness after restart.
+pub type GoalImageTarget = std::sync::Arc<dyn Fn() -> Option<(String, u64)> + Send + Sync>;
+
+struct LiveGoalImage {
+    plan_id: String,
+    tool_call: String,
+    observe: GoalImageTarget,
+}
+type LiveGoalTargets = std::collections::HashMap<(std::path::PathBuf, String), LiveGoalImage>;
+static LIVE_GOAL_TARGETS: std::sync::LazyLock<std::sync::Mutex<LiveGoalTargets>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LiveGoalTargets::new()));
+
 impl super::PolicyStore {
-    /// Keep revocation ordered with the Evidence log commit, including recovery.
+    pub fn verify_desktop_goal_image(
+        &self,
+        connection: &str,
+        image: &GoalImagePresentation,
+    ) -> Result<()> {
+        let (_gate, receipt) = self.verified_goal_image(
+            &image.conversation_id,
+            &image.tool_call_id,
+            &image.grant_id,
+            &image.artifact_ref,
+        )?;
+        if receipt.desktop_connection != connection
+            || receipt.plan_id != image.plan_id
+            || receipt.document_epoch != image.document_epoch
+            || receipt.target_generation != image.target_generation
+            || receipt.artifact_hash != image.artifact_hash
+        {
+            return Err(RuleError::Scope);
+        }
+        Ok(())
+    }
+
+    /// Validate the Vault receipt and the current live target for this Plan.
     pub(crate) fn verified_goal_image(
         &self,
         conversation: &str,
@@ -705,7 +758,19 @@ impl super::PolicyStore {
         let gate = BrowserImageGate {
             database: db,
             owner: receipt.owner.clone(),
+            home: self.home.clone(),
         };
+        let current = LIVE_GOAL_TARGETS.lock().map_err(|_| RuleError::Scope)?;
+        let target = current
+            .get(&(self.home.clone(), conversation.into()))
+            .ok_or(RuleError::Scope)?;
+        if target.plan_id != receipt.plan_id
+            || target.tool_call != call
+            || (target.observe)()
+                != Some((receipt.target_generation.clone(), receipt.document_epoch))
+        {
+            return Err(RuleError::Scope);
+        }
         gate.verify_goal_image(&receipt, &crate::ToolArtifactStore::new(&self.home))?;
         Ok((gate, receipt))
     }
@@ -725,6 +790,12 @@ impl BrowserImageGate {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
             || uuid::Uuid::parse_str(&r.target_generation).is_err()
+            || uuid::Uuid::parse_str(&r.desktop_connection).is_err()
+            || r.artifact_hash.len() != 64
+            || !r
+                .artifact_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
             || r.artifact_ref
                 .strip_prefix("local-web-ui-artifact://")
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
@@ -765,8 +836,13 @@ impl BrowserImageGate {
         self,
         receipt: &GoalImageReceipt,
         artifacts: &crate::ToolArtifactStore,
+        observe: GoalImageTarget,
     ) -> Result<()> {
         self.verify_goal_image(receipt, artifacts)?;
+        let mut current = LIVE_GOAL_TARGETS.lock().map_err(|_| RuleError::Scope)?;
+        if observe() != Some((receipt.target_generation.clone(), receipt.document_epoch)) {
+            return Err(RuleError::Scope);
+        }
         let key = call_key(&receipt.conversation, &receipt.tool_call)?;
         publish_receipt(
             &self.database,
@@ -775,6 +851,21 @@ impl BrowserImageGate {
             &serde_json::json!(receipt),
         )?;
         self.database.execute_batch("COMMIT")?;
+        let key = (self.home.clone(), receipt.conversation.clone());
+        if current.len() >= 1024
+            && !current.contains_key(&key)
+            && let Some(old) = current.keys().next().cloned()
+        {
+            current.remove(&old);
+        }
+        current.insert(
+            key,
+            LiveGoalImage {
+                plan_id: receipt.plan_id.clone(),
+                tool_call: receipt.tool_call.clone(),
+                observe,
+            },
+        );
         Ok(())
     }
 
@@ -1014,7 +1105,7 @@ mod embedded_grant_tests {
 mod goal_delivery_tests {
     use super::*;
     use crate::{
-        EvidenceIndexStore, HostToolEvidence, PolicyStore, ToolArtifactStore,
+        HostToolEvidence, PolicyStore, ToolArtifactStore,
         browser_image::{ImageCapture, SensitivityClass},
     };
     use serde_json::json;
@@ -1035,7 +1126,6 @@ mod goal_delivery_tests {
             .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, "now", None)
             .unwrap();
         let artifacts = ToolArtifactStore::new(home.path());
-        let index = EvidenceIndexStore::new(home.path());
         let scope = destination(
             "https://example.test",
             TargetKind::EmbeddedWorkbench,
@@ -1127,31 +1217,38 @@ mod goal_delivery_tests {
                 document_epoch: 2,
                 plan_id: "plan-a".into(),
                 artifact_ref: format!("local-web-ui-artifact://{}", uuid::Uuid::new_v4()),
+                artifact_hash: "a".repeat(64),
+                desktop_connection: uuid::Uuid::new_v4().to_string(),
             };
             let grant_row = json!({"toolCallId":call,"grantId":grant,"granted":true,"duration":"once","decidedAt":time});
             let output = json!({"goalPlanId":"plan-a","documentEpoch":2,"goalTargetGeneration":goal.target_generation,"goalArtifactRef":goal.artifact_ref});
             let result = json!({"toolCallId":call,"completedAt":time,"status":"success","output":output,"outputPreview":{},
                 "evidence":{"toolCallId":call,"evidenceId":"ev","summary":"Observed","artifactRefs":[goal.artifact_ref]}});
             let report = |res: &serde_json::Value, plan| {
-                index.register(
-                    &HostToolEvidence {
-                        conversation_id: conversation,
-                        plan_id: plan,
-                        stream_id: Some("turn"),
-                        tool_name: "browser_observe",
-                        capability_id: "local.browser.observe",
-                        tool_call_id: call,
-                        grant: &grant_row,
-                        result: res,
-                    },
-                    None,
-                )
+                (HostToolEvidence {
+                    conversation_id: conversation,
+                    plan_id: plan,
+                    stream_id: Some("turn"),
+                    tool_name: "browser_observe",
+                    capability_id: "local.browser.observe",
+                    tool_call_id: call,
+                    grant: &grant_row,
+                    result: res,
+                })
+                .project(home.path(), None)
             };
             assert!(report(&result, None).is_err());
+            let current = std::sync::Arc::new(std::sync::Mutex::new(Some((
+                goal.target_generation.clone(),
+                goal.document_epoch,
+            ))));
             let bound = policy
                 .classic_image_gate(home.path(), conversation)
                 .unwrap()
-                .bind_goal_image(&goal, &artifacts);
+                .bind_goal_image(&goal, &artifacts, {
+                    let current = current.clone();
+                    std::sync::Arc::new(move || current.lock().unwrap().clone())
+                });
             if class == SensitivityClass::D3 {
                 assert!(bound.is_err());
                 continue;
@@ -1161,12 +1258,57 @@ mod goal_delivery_tests {
             let mut wrong = result.clone();
             wrong["output"]["goalPlanId"] = json!("other");
             assert!(report(&wrong, None).is_err());
+            for (field, value) in [
+                ("documentEpoch", json!(3)),
+                (
+                    "goalTargetGeneration",
+                    json!(uuid::Uuid::new_v4().to_string()),
+                ),
+                (
+                    "goalArtifactRef",
+                    json!(format!("local-web-ui-artifact://{}", uuid::Uuid::new_v4())),
+                ),
+            ] {
+                let mut forged = result.clone();
+                forged["output"][field] = value;
+                assert!(report(&forged, None).is_err(), "{field}");
+            }
+            let mut presentation = GoalImagePresentation {
+                conversation_id: goal.conversation.clone(),
+                tool_call_id: goal.tool_call.clone(),
+                grant_id: goal.grant.clone(),
+                plan_id: goal.plan_id.clone(),
+                artifact_ref: goal.artifact_ref.clone(),
+                artifact_hash: goal.artifact_hash.clone(),
+                document_epoch: goal.document_epoch,
+                target_generation: goal.target_generation.clone(),
+            };
+            assert!(
+                policy
+                    .verify_desktop_goal_image(&goal.desktop_connection, &presentation)
+                    .is_ok()
+            );
+            assert!(
+                policy
+                    .verify_desktop_goal_image("another-client", &presentation)
+                    .is_err()
+            );
+            presentation.artifact_hash = "b".repeat(64);
+            assert!(
+                policy
+                    .verify_desktop_goal_image(&goal.desktop_connection, &presentation)
+                    .is_err()
+            );
             let saved = report(&result, None).unwrap();
             assert!(saved.iter().all(|r| r["planId"] == "plan-a"));
-            let file = home.path().join("goal-plans/evidence-index.jsonl");
-            let before = std::fs::read(&file).unwrap();
             assert_eq!(report(&result, None).unwrap(), saved);
-            assert_eq!(std::fs::read(file).unwrap(), before);
+            *current.lock().unwrap() =
+                Some((goal.target_generation.clone(), goal.document_epoch + 1));
+            assert!(report(&result, None).is_err());
+            *current.lock().unwrap() =
+                Some((uuid::Uuid::new_v4().to_string(), goal.document_epoch));
+            assert!(report(&result, None).is_err());
+            *current.lock().unwrap() = Some((goal.target_generation.clone(), goal.document_epoch));
             policy
                 .revoke_classic_browser_call(home.path(), conversation, call, "revoke")
                 .unwrap();

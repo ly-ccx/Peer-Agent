@@ -1001,7 +1001,7 @@ async fn run_publish(
         return build_published_outcome(ctx, &store, &receipt);
     }
 
-    // Durably reconcile pending publication into `goal-plans/evidence-index.jsonl`
+    // Verify the committed receipt and content version in the publication transaction.
     match store.reconcile_pending(&ctx.owner) {
         Ok(_) => {
             if let Ok(Some(final_receipt)) =
@@ -1094,16 +1094,20 @@ fn build_published_outcome(
     if receipt["unchanged"] == true {
         output["unchanged"] = json!(true);
     }
-    // IMPORTANT: Keep `artifacts` empty here because `reconcile_pending` already durably
-    // registered the canonical `interactive-result://...` EvidenceIndex row with `planId`,
-    // `conversationId = plan.conversationId`, `createdAt`, and `userArtifacts`. Leaving
-    // `artifacts` empty prevents `conversation_host::tool` from registering a second
-    // worker-conversation-scoped merge over the canonical interactive evidence row.
+    if receipt["unchanged"] != true
+        && let Some(artifacts) = receipt["indexEntry"].get("userArtifacts")
+    {
+        output["userArtifacts"] = artifacts.clone();
+        output["publicationCreatedAt"] = receipt["indexEntry"]["createdAt"].clone();
+    }
     EffectOutcome {
         status: "success",
         output,
         error: None,
-        artifacts: vec![],
+        artifacts: (!artifact_ref.is_empty())
+            .then_some(artifact_ref)
+            .into_iter()
+            .collect(),
         ended: true,
         materialization: None,
         input_diagnostic: None,
@@ -1266,7 +1270,6 @@ mod tests {
         verifier::resolve_work_session_profile_with_interactive,
     };
     use peer_protocol::HostSurface;
-    use peer_store::EvidenceIndexStore;
     use std::pin::Pin;
     use tempfile::tempdir;
 
@@ -1602,7 +1605,7 @@ mod tests {
         assert_eq!(bad.output["diagnostic"]["code"], "invalid_program");
         assert_eq!(bad.output["diagnostic"]["repair"]["remaining"], 2);
 
-        // Second call succeeds, writes store.sqlite + evidence-index.jsonl with real specHash.
+        // The next call commits the real specHash and its publication receipt.
         let ok = run_publish(
             &worker_ctx,
             &json!({
@@ -1621,15 +1624,18 @@ mod tests {
         .await;
         assert_eq!(ok.status, "success");
         assert_eq!(ok.output["publicationStatus"], "published");
-        assert!(ok.artifacts.is_empty());
         let artifact_ref = ok.output["artifactRef"].as_str().unwrap().to_owned();
         assert!(artifact_ref.starts_with("interactive-result://ws-ir-pub/conv-bot-pub/"));
 
-        // EvidenceIndex contains the canonical interactive userArtifact record bound to plan-pub-1.
-        let rows = EvidenceIndexStore::new(dir.path())
-            .find(std::slice::from_ref(&artifact_ref), None)
+        assert_eq!(ok.artifacts.as_slice(), std::slice::from_ref(&artifact_ref));
+        let store = InteractiveResultStore::new(dir.path());
+        let receipt = store
+            .get_operation(&worker_ctx.owner, "sess-pub-1", "call-ok-1")
+            .unwrap()
             .unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(receipt["publicationStatus"], "published");
+        let rows = [receipt["indexEntry"].clone()];
+        assert_eq!(rows[0]["evidenceRef"], artifact_ref);
         assert_eq!(rows[0]["planId"], "plan-pub-1");
         assert_eq!(rows[0]["conversationId"], "sess-pub-1");
         assert_eq!(rows[0]["userArtifacts"][0]["kind"], "interactive");
@@ -1754,10 +1760,15 @@ mod tests {
             recorded.lock().unwrap().as_slice(),
             std::slice::from_ref(&artifact_ref)
         );
-        let rows = EvidenceIndexStore::new(dir.path())
-            .find(&[artifact_ref], None)
+        assert_eq!(ok.artifacts.as_slice(), std::slice::from_ref(&artifact_ref));
+        let store = InteractiveResultStore::new(dir.path());
+        let receipt = store
+            .get_operation(&ctx.owner, "conv-bot-direct", "tc-bot-direct-1")
+            .unwrap()
             .unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(receipt["publicationStatus"], "published");
+        let rows = [receipt["indexEntry"].clone()];
+        assert_eq!(rows[0]["evidenceRef"], artifact_ref);
         assert_eq!(rows[0]["planId"], "bot-reply:turn-1");
         assert_eq!(rows[0]["conversationId"], "conv-bot-direct");
     }

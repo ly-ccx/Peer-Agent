@@ -3,7 +3,7 @@
 use super::*;
 use crate::{live_execution::Ownership, recorder};
 use peer_protocol::{ConversationExecution, NativeProcessState as Process, NativeProcessStop};
-use peer_store::{ConversationRecovery, EvidenceIndexStore, HostToolEvidence};
+use peer_store::{ConversationRecovery, HostToolEvidence};
 use std::time::Instant;
 
 impl NativeConversationRuntime {
@@ -344,25 +344,23 @@ impl NativeConversationRuntime {
             {
                 continue;
             }
-            EvidenceIndexStore::new(&self.home).register(
-                &HostToolEvidence {
-                    conversation_id: &run.identity.conversation_id,
-                    plan_id: (message["kind"] == "agent_activity"
-                        && (message["nativeVerifierId"].is_string()
-                            || message["nativeExplorerId"].is_string()))
-                    .then(|| message["nativeGoalPlanId"].as_str())
-                    .flatten(),
-                    stream_id: Some(&run.identity.stream_id),
-                    tool_name: segment["tool"]
-                        .as_str()
-                        .ok_or(HostError("conversation_execution_invalid"))?,
-                    capability_id: &pending.capability_id,
-                    tool_call_id: &pending.tool_call_id,
-                    grant,
-                    result,
-                },
-                None,
-            )?;
+            (HostToolEvidence {
+                conversation_id: &run.identity.conversation_id,
+                plan_id: (message["kind"] == "agent_activity"
+                    && (message["nativeVerifierId"].is_string()
+                        || message["nativeExplorerId"].is_string()))
+                .then(|| message["nativeGoalPlanId"].as_str())
+                .flatten(),
+                stream_id: Some(&run.identity.stream_id),
+                tool_name: segment["tool"]
+                    .as_str()
+                    .ok_or(HostError("conversation_execution_invalid"))?,
+                capability_id: &pending.capability_id,
+                tool_call_id: &pending.tool_call_id,
+                grant,
+                result,
+            })
+            .project(&self.home, None)?;
             guard.settle_tool(store, &pending.tool_call_id, &pending.message_id, &now())?;
         }
         Ok(())

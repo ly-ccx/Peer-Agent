@@ -886,8 +886,8 @@ fn observed_delegated_provider_result_survives_unproven_post_hook_start() {
     let result = work_hook_result(&fixture, "local.file.write");
     assert_eq!(result["status"], "success");
     let reference = format!("tool-result://{}", result["toolCallId"].as_str().unwrap());
-    let indexed = peer_store::EvidenceIndexStore::new(fixture.root.path())
-        .find(&[reference], None)
+    let indexed = peer_store::ToolProvenance::new(fixture.root.path())
+        .find_for_conversation("c", &[reference], None)
         .unwrap();
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0]["toolCallId"], result["toolCallId"]);

@@ -428,7 +428,7 @@ impl SessionSupervisor {
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
         let guard;
-        let (started, run_id) = {
+        let (mut started, run_id) = {
             let _transition = self.transition_lock()?;
             if !holds_lease() {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -475,6 +475,19 @@ impl SessionSupervisor {
         updated["delegationOrigin"]["verifierConversationId"] = Value::Null;
         let review = self.observe_delivery_review(&updated);
         self.evaluate_deterministic_criteria(&mut updated);
+        if updated["criterionResults"] != started["criterionResults"] {
+            let _transition = self.transition_lock()?;
+            if !holds_lease() {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            if self.read_plan(plan_id)? != started {
+                return Err(ProjectError::code("session_state_changed"));
+            }
+            // Persist the observed tool facts under this verifier run while the
+            // independently adjudicated verdict still awaits the model response.
+            started["criterionResults"] = updated["criterionResults"].clone();
+            self.write_plan(&started)?;
+        }
         let mut refs = self.indexed_evidence_refs_for_plan(&updated);
         self.verify_plan(
             &mut updated,
@@ -708,7 +721,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(duplicate.code, "verifier_in_progress");
-            let refs = sup.indexed_evidence_refs_for_plan(&plan);
+            let active = sup.read_plan("plan-reverify-fence").unwrap();
+            let refs = sup.indexed_evidence_refs_for_plan(&active);
             assert!(!refs.is_empty());
             match expected_error {
                 "CANCELLED" => {
@@ -922,8 +936,23 @@ mod tests {
         });
         sup.save_plan_json(&plan).unwrap();
 
-        // Register seed leaf evidence in host Evidence index so close gate can pass.
-        let ev_store = EvidenceIndexStore::new(home.path());
+        let at = "2026-11-25T01:00:31.000Z";
+        sup.conversations
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some("reverify-settle"),
+                    title: "Original worker",
+                    workspace_id: &ws_id,
+                    workspace_path: workspace.path().to_str(),
+                    role: "work_session",
+                    parent_conversation_id: Some(&parent_id),
+                    mode: "goal",
+                    created_at: at,
+                },
+                None,
+                None,
+            )
+            .unwrap();
         let grant = json!({
             "grantId": "g-seed",
             "toolCallId": "call-seed",
@@ -934,6 +963,7 @@ mod tests {
         });
         let result_rec = json!({
             "toolCallId": "call-seed",
+            "capabilityId": "local.file.read",
             "status": "success",
             "completedAt": "2026-11-25T01:00:31.000Z",
             "outputPreview": { "ok": true },
@@ -944,22 +974,13 @@ mod tests {
                 "artifactRefs": [],
             }
         });
-        let registered = ev_store
-            .register(
-                &HostToolEvidence {
-                    conversation_id: "reverify-settle",
-                    plan_id: Some("plan-reverify-settle"),
-                    stream_id: Some("s-seed"),
-                    tool_name: "read_file",
-                    capability_id: "local.file.read",
-                    tool_call_id: "call-seed",
-                    grant: &grant,
-                    result: &result_rec,
-                },
-                None,
-            )
-            .unwrap();
-        let leaf_ref = registered[0]["evidenceRef"].as_str().unwrap().to_owned();
+
+        sup.conversations.append_message_idempotent("reverify-settle", &json!({
+            "id":"original-observation","role":"assistant","content":"","streamId":"s-seed",
+            "segments":[{"type":"tool-call","tool":"read_file","toolCallId":"call-seed","result":result_rec}],
+            "permissionGrants":[grant],
+        }), at, None).unwrap();
+        let leaf_ref = "tool-result://call-seed";
         let mut seeded_plan = sup.read_plan("plan-reverify-settle").unwrap();
         seeded_plan["tasks"][0]["evidenceRefs"] = json!([leaf_ref]);
         sup.save_plan_json(&seeded_plan).unwrap();
@@ -977,7 +998,7 @@ mod tests {
             Duration::from_secs(60),
         )
         .unwrap();
-        let leaf_ref_for_srv = leaf_ref.clone();
+        let leaf_ref_for_srv = leaf_ref;
         let server = tokio::spawn(async move {
             let (mut stream, _) = socket.accept().await.unwrap();
             let mut headers = Vec::new();

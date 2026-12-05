@@ -49,9 +49,10 @@ export function createEvidenceDeliveryProjection({ getConversationId, getPlan, g
       if (deliveries.length >= 8) break;
       if (artifact?.kind === 'interactive') {
         const value = normalizeInteractiveUserArtifact(artifact);
-        const expectedConversationId = directBotInteractive ? botConversationId : plan?.conversationId;
+        const ownerConversations = directBotInteractive ? [botConversationId]
+          : [plan?.conversationId, plan?.delegationOrigin?.workerConversationId].filter(id);
         if (!value || seen.has(value.ref) || (!task && !directBotInteractive) || record.capabilityId !== INTERACTIVE_PUBLISH_CAPABILITY || record.toolName !== INTERACTIVE_PUBLISH_TOOL
-          || record.evidenceRef !== value.ref || !id(record.toolCallId) || record.conversationId !== expectedConversationId
+          || record.evidenceRef !== value.ref || !id(record.toolCallId) || !ownerConversations.includes(record.conversationId)
           || value.reference.owner.workspaceId !== workspaceId || value.reference.owner.conversationId !== botConversationId) continue;
         seen.add(value.ref);
         deliveries.push({ evidenceRef: record.evidenceRef, artifactRef: value.ref, kind: 'interactive', label: value.label,

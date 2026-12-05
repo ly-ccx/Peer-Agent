@@ -18,13 +18,19 @@ const draft = { publication: { kind: 'create' }, title: 'Budget', textFallback: 
 function fixture(t, storeOptions = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'interactive-provider-')));
   const index = createGoalPlanStore({ storeDir: path.join(root, 'goals') });
+  const plans = new Map();
+  const planFor = conversationId => {
+    if (!plans.has(conversationId)) plans.set(conversationId, index.createPlan({ title: conversationId, goal: "Publish", conversationId }));
+    return plans.get(conversationId);
+  };
+  planFor("worker-a");
   const clock = storeOptions.now ?? now;
   const store = createInteractiveResultStore({ rootDir: path.join(root, 'runtime'), now: clock,
     assertCompatibility: () => index.assertInteractiveEvidenceCompatible(), ...storeOptions });
   const states = createInteractiveStateStore({ resultStore: store, now });
   const counts = { permissions: 0, materialReads: 0, sourceAdmissions: 0, permissionDataLevels: [] };
   let active = true, indexAvailable = true, acknowledgeIndex = true, approve = true, role = 'session_worker', allowResult = true, allowFollowup = true, conversationId = 'worker-a', dataLevel = 'D2_sensitive';
-  const authority = ({ call }) => ({ owner, role, source: { conversationId, planId: 'plan-a', sessionId: 'session-a', executionEpoch: 'epoch-a', toolCallId: call.toolCallId },
+  const authority = ({ call }) => ({ owner, role, source: { conversationId, planId: planFor(conversationId).planId, sessionId: 'session-a', executionEpoch: 'epoch-a', toolCallId: call.toolCallId },
     dataLevel, currentDataLevel: () => store.ownerDataLevel(owner, dataLevel), capabilityIds: [PUBLISH, INSPECT], assertCurrent: () => active,
     admitResult: () => allowResult, admitPublication: () => allowResult, admitFollowup: () => allowFollowup });
   const materialSource = createInteractiveMaterialSource({ now: clock,
@@ -34,7 +40,7 @@ function fixture(t, storeOptions = {}) {
     assertInteractiveEvidenceCompatible: () => index.assertInteractiveEvidenceCompatible(),
     recordEvidenceRefs: (entry, options) => { assert.equal(options.durable, true); if (!indexAvailable) throw Error('index offline'); const rows = index.recordEvidenceRefs(entry, options);
       if (!acknowledgeIndex) throw Error('index confirmation lost'); return rows; },
-    findEvidenceIndexRecords: refs => index.findEvidenceIndexRecords(refs),
+    findEvidenceIndexRecords: (refs, plan) => index.findEvidenceIndexRecords(refs, plan),
   } });
   const execute = (capabilityId, args, id = 'publish-a', context = {}) => provider.executeCapability({ call: { toolCallId: id, capabilityId, arguments: args } }, {
     requestPermission: async request => { counts.permissions++; counts.permissionDataLevels.push(request.dataLevel);
@@ -43,6 +49,7 @@ function fixture(t, storeOptions = {}) {
   const inspect = (reference, view, extras = {}, id = 'inspect-a') => execute(INSPECT, { target: { kind: 'result', reference }, view, ...extras }, id);
   t.after(() => { states.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return { root, index, store, states, provider, counts, publish, inspect, execute,
+    planFor, records: () => [...plans.values()].flatMap(plan => index.listEvidenceIndex(plan)),
     setActive: value => { active = value; }, setIndex: value => { indexAvailable = value; }, setApproval: value => { approve = value; },
     setRole: value => { role = value; }, setAdmission: value => { allowResult = value; }, setFollowup: value => { allowFollowup = value; },
     setConversation: value => { conversationId = value; }, setIndexAcknowledged: value => { acknowledgeIndex = value; }, setDataLevel: value => { dataLevel = value; } };
@@ -53,7 +60,7 @@ test('real Provider publishes through scoped approval, isolated validation, SQLi
   assert.equal(result.grant.scope.kind, 'interactive-result'); assert.equal(f.counts.permissions, 1);
   assert.equal(result.grant.scope.source.conversationId, 'worker-a'); assert.equal(result.grant.scope.source.executionEpoch, 'epoch-a');
   const ref = result.result.outputPreview.reference;
-  const records = f.index.findEvidenceIndexRecords([result.result.outputPreview.artifactRef]);
+  const records = f.index.findEvidenceIndexRecords([result.result.outputPreview.artifactRef], f.planFor("worker-a"));
   assert.equal(records[0].userArtifacts[0].kind, 'interactive');
   assert.deepEqual(records[0].userArtifacts[0].reference, ref);
   assert.equal(records[0].conversationId, 'worker-a');
@@ -75,7 +82,7 @@ test('denial, stale identity, invalid program and real validation cancellation n
   const controller = new AbortController(); controller.abort();
   assert.equal((await f.execute(PUBLISH, draft, 'aborted', { signal: controller.signal })).result.status, 'cancelled');
   assert.deepEqual(f.store.listPending(owner), []);
-  assert.deepEqual(f.index.listEvidenceIndex(), []);
+  assert.deepEqual(f.records(), []);
 });
 test('committed pending publication reports actual effect, survives cancellation and reconciles without replay or permission', async t => {
   const f = fixture(t); f.setIndex(false);
@@ -113,7 +120,7 @@ test('failed preparation pins call parameters and permits only two content repai
   const status = await f.execute(INSPECT, { target: { kind: 'publication', reference: { owner, conversationId: 'worker-a', toolCallId: 'bad-a' } }, view: 'metadata' }, 'read-bad');
   assert.equal(status.result.outputPreview.publicationStatus, 'not_committed');
   assert.equal(status.result.outputPreview.preparationStatus, 'failed');
-  assert.equal(f.index.listEvidenceIndex().length, 0);
+  assert.equal(f.records().length, 0);
 });
 
 test('an unsettled preparation is unknown and cannot be executed again by replay', async t => {
@@ -129,7 +136,7 @@ test('an unsettled preparation is unknown and cannot be executed again by replay
   const status = await f.execute(INSPECT, { target: { kind: 'publication', reference: failed.callRef }, view: 'metadata' }, 'inspect-unsettled');
   assert.equal(status.result.outputPreview.preparationStatus, 'prepared');
   assert.equal(status.result.outputPreview.publicationStatus, 'unknown');
-  assert.equal(f.index.listEvidenceIndex().length, 0);
+  assert.equal(f.records().length, 0);
 });
 
 test('a successful corrected candidate resets the content repair budget for a subsequent independent result', async t => {
@@ -143,11 +150,11 @@ test('a lost durable index acknowledgment reconciles without another index row o
   const f = fixture(t); f.setIndexAcknowledged(false);
   const failed = await f.publish();
   assert.equal(failed.result.outputPreview.publicationStatus, 'index_pending');
-  const file = path.join(f.root, 'goals', 'evidence-index.jsonl'), bytes = statSync(file).size;
+  const file = path.join(f.root, "goals", f.planFor("worker-a").planId + ".json"), bytes = statSync(file).size;
   f.setIndexAcknowledged(true);
   assert.equal(f.provider.recoverOwner(owner, () => true)[0].publicationStatus, 'published');
   assert.equal(statSync(file).size, bytes);
-  assert.equal(f.index.listEvidenceIndex().length, 1);
+  assert.equal(f.records().length, 1);
   assert.equal(f.counts.permissions, 1);
 });
 
@@ -158,16 +165,16 @@ test('recovery losing the current owner lease cannot clear the pending responsib
   const recovery = createInteractiveResultProvider({ store: f.store, index: {
     assertInteractiveEvidenceCompatible: () => true,
     recordEvidenceRefs(entry, options) { f.index.recordEvidenceRefs(entry, options); owned = false; },
-    findEvidenceIndexRecords: refs => f.index.findEvidenceIndexRecords(refs),
+    findEvidenceIndexRecords: (refs, plan) => f.index.findEvidenceIndexRecords(refs, plan),
   } });
   const first = recovery.recoverOwner(owner, () => owned);
   assert.equal(first[0].code, 'interactive_execution_stale');
   assert.equal(f.store.listPending(owner).length, 1);
-  assert.equal(f.index.listEvidenceIndex().length, 1);
+  assert.equal(f.records().length, 1);
   owned = true; f.setIndex(true);
   assert.equal(f.provider.recoverOwner(owner, () => owned)[0].publicationStatus, 'published');
   assert.deepEqual(f.store.getVersion(pending.result.outputPreview.reference).reference, pending.result.outputPreview.reference);
-  assert.equal(f.index.listEvidenceIndex().length, 1);
+  assert.equal(f.records().length, 1);
 });
 test('the same model wire call ID in two worker conversations has separate canonical publication evidence', async t => {
   const f = fixture(t), first = await f.publish();
@@ -175,7 +182,7 @@ test('the same model wire call ID in two worker conversations has separate canon
   const second = await f.publish();
   assert.equal(second.result.status, 'success', JSON.stringify(second.result.outputPreview));
   assert.notEqual(first.result.outputPreview.artifactRef, second.result.outputPreview.artifactRef);
-  const records = f.index.listEvidenceIndex();
+  const records = f.records();
   assert.equal(records.length, 2); assert.deepEqual(records.map(row => row.conversationId), ['worker-a', 'worker-b']);
   assert.equal(records.every(row => row.toolCallId === 'publish-a'), true);
 });
@@ -189,7 +196,7 @@ test('identical model-data revision preserves the original artifact and capture 
   const revised = await f.publish({ ...input, publication: { kind: 'revise', base: ref } }, 'publish-b');
   assert.equal(revised.result.status, 'success'); assert.equal(revised.result.outputPreview.unchanged, true);
   assert.deepEqual(revised.result.outputPreview.reference, ref); assert.equal(f.store.getVersion(ref).provenance[0].capturedAt, capturedAt);
-  assert.equal(f.index.listEvidenceIndex().length, 1);
+  assert.equal(f.records().length, 1);
 });
 test('a stricter actual context classification cannot be lost by an otherwise identical tool-data revision', async t => {
   const f = fixture(t);
@@ -217,7 +224,7 @@ test('a failed commit rolls back both the operation and the in-transaction prepa
   assert.equal(failed.result.outputPreview.publicationStatus, 'not_committed');
   assert.equal(failed.result.outputPreview.diagnostic.repair, undefined);
   assert.equal(f.store.getAttempt({ owner, conversationId: 'worker-a', toolCallId: 'publish-a' }).phase, 'failed');
-  assert.equal(f.index.listEvidenceIndex().length, 0);
+  assert.equal(f.records().length, 0);
   f.store.finishAttempt = originalFinish;
   block = false;
   assert.equal((await f.publish(draft, 'new-call')).result.status, 'success');
@@ -308,7 +315,7 @@ test('classification is checked before approval and a stricter post-approval sou
   } });
   assert.equal(result.result.outputPreview.reason, 'material_classification_changed');
   assert.equal(result.result.outputPreview.publicationStatus, 'not_committed');
-  assert.equal(f.index.listEvidenceIndex().length, 0);
+  assert.equal(f.records().length, 0);
 });
 
 test('a stricter owner observation while approval is pending invalidates that scope even without input references', async t => {
@@ -320,7 +327,7 @@ test('a stricter owner observation while approval is pending invalidates that sc
   } });
   assert.equal(result.result.outputPreview.reason, 'material_classification_changed');
   assert.equal(result.result.outputPreview.publicationStatus, 'not_committed');
-  assert.equal(f.index.listEvidenceIndex().length, 0);
+  assert.equal(f.records().length, 0);
   assert.equal(f.store.ownerDataLevel(owner, 'D2_sensitive'), 'D4_regulated');
 });
 test('legacy lossy appends, wrappers and already-open append descriptors preserve the original canonical publication and owner', async t => {
@@ -329,17 +336,17 @@ test('legacy lossy appends, wrappers and already-open append descriptors preserv
   // This descriptor predates the new kind, as in an already-running older process.
   const fd = openSync(file, 'a'); t.after(() => closeSync(fd));
   const result = await f.publish(), ref = result.result.outputPreview.reference;
-  const original = f.index.findEvidenceIndexRecords([result.result.outputPreview.artifactRef])[0];
+  const original = f.index.findEvidenceIndexRecords([result.result.outputPreview.artifactRef], f.planFor("worker-a"))[0];
   const lossy = legacyNormalize({ ...original, conversationId: 'wrong-parent', toolName: 'goal_update_task', createdAt: now() });
   assert.equal(lossy.userArtifacts, undefined, 'the fixed old normalizer actually drops the new kind');
   writeSync(fd, JSON.stringify(lossy) + '\n');
   // An old provider re-indexing the same call also drops the new union member.
   appendFileSync(file, JSON.stringify({ ...lossy, toolName: 'publish_interactive_result' }) + '\n');
   const nextHost = createGoalPlanStore({ storeDir: path.dirname(file) });
-  const actual = nextHost.findEvidenceIndexRecords([result.result.outputPreview.artifactRef])[0];
+  const actual = nextHost.findEvidenceIndexRecords([result.result.outputPreview.artifactRef], f.planFor("worker-a"))[0];
   assert.equal(actual.conversationId, 'worker-a'); assert.equal(actual.toolName, 'publish_interactive_result');
   assert.deepEqual(actual.userArtifacts[0].reference, ref);
-  const full = nextHost.listEvidenceIndex().find(record => record.evidenceRef === result.result.outputPreview.artifactRef);
+  const full = nextHost.listEvidenceIndex(f.planFor("worker-a")).find(record => record.evidenceRef === result.result.outputPreview.artifactRef);
   assert.deepEqual(full.userArtifacts[0].reference, ref); assert.equal(full.conversationId, 'worker-a');
   assert.equal(nextHost.assertInteractiveEvidenceCompatible(), true);
 });

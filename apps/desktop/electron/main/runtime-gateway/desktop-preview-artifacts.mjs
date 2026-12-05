@@ -80,19 +80,21 @@ function validatePng(bytes, width, height) {
 // browser_screenshot。用另一个宿主的工具回执顶替，不构成该要求的证据。
 const HOST_TOOL_IDENTITY = {
   desktop: { capabilityId: 'local.desktop.preview', toolName: 'desktop_preview' },
-  web: { capabilityId: 'local.web.control.screenshot', toolName: 'browser_screenshot' },
 };
 function matchesIndex(record, stored) {
   const expected = HOST_TOOL_IDENTITY[stored.host ?? 'desktop'];
   return record?.planId === stored.planId && record?.conversationId === stored.conversationId
     && record?.toolCallId === stored.toolCallId && record?.evidenceRef === stored.evidenceRef
-    && !!expected && (record.capabilityId === expected.capabilityId && record.toolName === expected.toolName
-      || stored.host === 'web' && record.capabilityId === 'local.browser.observe' && ['browser_observe','browser_screenshot'].includes(record.toolName))
+    && (expected && record.capabilityId === expected.capabilityId && record.toolName === expected.toolName
+      || stored.host === 'web' && record.capabilityId === 'local.browser.observe'
+        && ['browser_observe', 'browser_screenshot'].includes(record.toolName)
+        && record.targetGeneration === stored.instanceId && record.documentEpoch === stored.documentEpoch
+        && typeof record.grantId === "string" && record.grantId.length > 0)
     && record.artifactRefs?.includes(stored.artifactRef);
 }
 
 /** Durable retrieval only: never mints model admission or a visual judgment. */
-export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot, goalPlanStore }) {
+export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot, goalPlanStore, verifyGoalImage }) {
   userDataPath = realpathSync(userDataPath);
   const workspace = realpathSync(workspaceRoot);
   const directory = path.join(userDataPath, 'ui-delivery', 'artifacts');
@@ -103,6 +105,9 @@ export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot,
     }
     const host = observation.host ?? 'desktop';
     if (!['desktop', 'web'].includes(host)) throw new Error('preview-host-invalid');
+    if (host === 'web' && (!Number.isSafeInteger(observation.documentEpoch) || observation.documentEpoch < 0)) {
+      throw new Error('preview-document-epoch-invalid');
+    }
     ensurePreviewDirectory(userDataPath, 'ui-delivery/artifacts');
     const id = randomUUID();
     const record = { version: 1, artifactRef: `${HOST_PREFIX[host]}${id}`, artifactHash: hash(png),
@@ -110,6 +115,7 @@ export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot,
       toolCallId, evidenceRef: `tool-result://${toolCallId}`, requirementRevision: previewRequirementRevision(plan),
       sourceFingerprint: observation.sourceFingerprint, buildFingerprint: observation.buildFingerprint,
       instanceId: observation.instanceId, host, scene: observation.scene ?? 'application', capturedAt: new Date().toISOString(), width, height };
+    if (host === 'web') record.documentEpoch = observation.documentEpoch;
     const filePath = path.join(directory, `${id}.png`);
     writeFileSync(filePath, png, { flag: 'wx', mode: 0o600 });
     const temporary = path.join(directory, `${id}.json.tmp`);
@@ -117,7 +123,7 @@ export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot,
     renameSync(temporary, path.join(directory, `${id}.json`));
     return { ...record, filePath };
   }
-  function read(ref, scope, expectedObservation) {
+  function metadata(ref, scope, expectedObservation) {
     const refHost = hostOfRef(ref);
     const match = typeof ref === 'string' && refHost ? HOST_REF[refHost].exec(ref) : null;
     if (!match || !scope?.planId || !scope?.conversationId) throw new Error('preview-artifact-scope');
@@ -140,6 +146,9 @@ export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot,
     if (stored.host !== undefined && !['desktop', 'web'].includes(stored.host)) throw new Error('preview-artifact-host');
     // ref 前缀与记录声明的宿主必须一致，否则同一张图可以借改前缀换个宿主。
     if ((stored.host ?? 'desktop') !== refHost) throw new Error('preview-artifact-host-mismatch');
+    if (refHost === 'web' && (!Number.isSafeInteger(stored.documentEpoch) || stored.documentEpoch < 0)) {
+      throw new Error('preview-document-epoch-invalid');
+    }
     const planWorkspace = plan.executionWorkspacePath || plan.targetWorkspacePath || plan.originWorkspacePath;
     if (planWorkspace) {
       try {
@@ -152,7 +161,7 @@ export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot,
       }
     }
     // Read the durable index, not a caller-provided claim or a stale in-memory lookup.
-    const indexed = goalPlanStore.listEvidenceIndex().findLast(record => record.evidenceRef === stored.evidenceRef);
+    const indexed = goalPlanStore.listEvidenceIndex(plan).findLast(record => record.evidenceRef === stored.evidenceRef);
     if (!matchesIndex(indexed, stored)) {
       throw new Error('preview-artifact-unindexed');
     }
@@ -162,20 +171,48 @@ export function createDesktopPreviewArtifactStore({ userDataPath, workspaceRoot,
       }
       if ((expectedObservation.scene ?? 'application') !== (stored.scene ?? 'application')) throw new Error('preview-observation-scene-mismatch');
       if ((expectedObservation.host ?? 'desktop') !== (stored.host ?? 'desktop')) throw new Error('preview-observation-host-mismatch');
+      if (refHost === 'web' && stored.documentEpoch !== expectedObservation.documentEpoch) throw new Error('preview-observation-mismatch');
       if (expectedObservation.admittedToRunId !== '') throw new Error('preview-admission-unimplemented');
     }
-    const { bytes, filePath } = readPreviewFile(userDataPath, `${relative}.png`, MAX_PNG);
+    return { stored, indexed, relative };
+  }
+  function readPixels({ stored, relative }) {
+    const { bytes, filePath } = readPreviewFile(userDataPath, relative + ".png", MAX_PNG);
     if (hash(bytes) !== stored.artifactHash) throw new Error('preview-artifact-hash');
     validatePng(bytes, stored.width, stored.height);
-    return { ...stored, filePath }; // No image bytes in presentation/Evidence.
+    return { ...stored, filePath, bytes };
+  }
+  function read(ref, scope, expectedObservation) {
+    const record = metadata(ref, scope, expectedObservation);
+    if (record.stored.host === 'web') throw new Error('preview-artifact-unverified');
+    const { bytes, ...stored } = readPixels(record);
+    return stored;
+  }
+  async function assertCurrentGoalImage(ref, scope, expectedObservation) {
+    const record = metadata(ref, scope, expectedObservation);
+    if (record.stored.host !== 'web') return record;
+    const { stored, indexed } = record;
+    const request = { conversationId: stored.conversationId, toolCallId: stored.toolCallId,
+      grantId: indexed.grantId, planId: stored.planId, artifactRef: stored.artifactRef,
+      artifactHash: stored.artifactHash, documentEpoch: stored.documentEpoch, targetGeneration: stored.instanceId };
+    if (await verifyGoalImage?.(request) !== true) throw new Error('visual-review-current-image-missing');
+    return record;
+  }
+  async function readVerified(ref, scope, expectedObservation) {
+    const image = readPixels(await assertCurrentGoalImage(ref, scope, expectedObservation));
+    if (image.host === 'web') await assertCurrentGoalImage(ref, scope, expectedObservation);
+    return image;
   }
   function resolveArtifact(ref, evidenceRecord, scope = evidenceRecord) {
-    if (typeof ref !== 'string' || !ref.startsWith('local-desktop-preview-artifact:')) return undefined;
+    if (typeof ref !== 'string') return undefined;
+    if (ref.startsWith('local-web-ui-artifact:')) return {};
+    if (!ref.startsWith('local-desktop-preview-artifact:')) return undefined;
     try {
       const record = read(ref, scope);
       if (!matchesIndex(evidenceRecord, record)) throw new Error('preview-artifact-index-mismatch');
       return { openPath: record.filePath };
     } catch { return {}; } // Handled but invalid: no arbitrary path fallback.
   }
-  return { write, read, resolveArtifact };
+  return { write, read, resolveArtifact, readVerified, assertCurrentGoalImage,
+    readMetadata: (ref, scope, expectedObservation) => metadata(ref, scope, expectedObservation).stored };
 }

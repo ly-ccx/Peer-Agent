@@ -1,3 +1,4 @@
+import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { useConversationGitEnvironment } from '../hooks/useConversationGitEnvironment';
 import { useComposerAttachmentIntake } from '../hooks/useComposerAttachmentIntake';
 import { useThreadScrollGesture } from '../hooks/useThreadScrollGesture';
@@ -503,14 +504,11 @@ export function ChatSurface({
     }
     const delayMs = Math.max(0, providerRecoveryNotice.delayMs ?? 0);
     const startedAt = Date.now();
-    const computeRemaining = () =>
-      Math.max(0, Math.ceil((delayMs - (Date.now() - startedAt)) / 1000));
-    setConnectionRetryRemainingSeconds(computeRemaining());
-    // 1s is enough for "约 Xs 后重试"; 250ms forced 4 React updates/sec for the whole ChatSurface.
-    const intervalId = window.setInterval(() => {
-      setConnectionRetryRemainingSeconds(computeRemaining());
-    }, 1000);
-    return () => window.clearInterval(intervalId);
+    return subscribeVisibleClock(now => {
+      const remainingMs = Math.max(0, delayMs - (now - startedAt));
+      setConnectionRetryRemainingSeconds(Math.ceil(remainingMs / 1000));
+      return remainingMs === 0 ? null : remainingMs % 1000 || 1000;
+    });
   }, [
     providerRecoveryNotice?.kind,
     providerRecoveryNotice?.status,

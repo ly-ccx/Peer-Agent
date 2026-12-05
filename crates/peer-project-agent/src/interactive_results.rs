@@ -12,17 +12,14 @@ use peer_protocol::interactive_result::{
     interactive_digest, interactive_json_digest, interactive_token,
 };
 use peer_runtime::CancellationToken;
-use peer_store::{DirectoryLock, EvidenceIndexStore};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashSet},
-    fs::{self, OpenOptions},
+    fs,
     future::Future,
-    io::Write,
     path::{Path, PathBuf},
     pin::Pin,
-    time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -31,7 +28,6 @@ pub const INTERACTIVE_INSPECT_TOOL: &str = "inspect_interactive_result";
 pub const INTERACTIVE_RESULTS_PER_BOT: usize = 256;
 pub const INTERACTIVE_STORE_BYTES: usize = 128 * 1024 * 1024;
 pub const INTERACTIVE_TOMBSTONE_LIMIT: usize = 256;
-const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_CATEGORY: &str = "interactive-cleanup";
 const LIBRARY_VERSION: &str = "1.0.0";
 
@@ -1053,11 +1049,7 @@ impl InteractiveResultStore {
         }
     }
 
-    pub fn mark_indexed(
-        &self,
-        call_ref: &Value,
-        actual_index_record: &Value,
-    ) -> Result<Value, ProjectError> {
+    fn settle_publication(&self, call_ref: &Value) -> Result<Value, ProjectError> {
         let owner: InteractiveOwner = serde_json::from_value(call_ref["owner"].clone())
             .map_err(|_| ProjectError::code("interactive_call_invalid"))?;
         Self::validate_owner(&owner)?;
@@ -1093,48 +1085,42 @@ impl InteractiveResultStore {
                 saved["publicationStatus"] = json!("published");
                 return Ok(saved);
             }
-            let expected = &saved["indexEntry"];
-            let fields_match = [
-                "evidenceRef",
-                "planId",
-                "conversationId",
-                "toolCallId",
-                "capabilityId",
-                "toolName",
-                "createdAt",
-            ]
-            .iter()
-            .all(|f| actual_index_record[*f] == expected[*f]);
-            let stream_match = expected
-                .get("streamId")
-                .and_then(Value::as_str)
-                .is_none_or(|s| actual_index_record["streamId"].as_str() == Some(s));
-            let art_ref = saved["metadata"]["artifactRef"].as_str().unwrap_or("");
-            let has_art_ref = actual_index_record["artifactRefs"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(art_ref)));
-            let spec_hash = expected["userArtifacts"][0]["specHash"]
-                .as_str()
-                .unwrap_or("");
-            let expected_ref = &saved["reference"];
-            let has_user_art = actual_index_record["userArtifacts"]
-                .as_array()
-                .is_some_and(|a| {
-                    a.iter().any(|u| {
-                        u["kind"] == "interactive"
-                            && u["ref"].as_str() == Some(art_ref)
-                            && canonical_eq(&u["reference"], expected_ref)
-                            && u["specHash"].as_str() == Some(spec_hash)
-                    })
-                });
-            if !fields_match || !stream_match || !has_art_ref || !has_user_art {
-                return Err(ProjectError::code("publication_index_conflict"));
-            }
-
             let reference: InteractiveResultReference =
                 serde_json::from_value(saved["reference"].clone())
                     .map_err(|_| ProjectError::code("interactive_storage_corrupt"))?;
-            let _ = Self::load_version_inner(&conn, &reference, true, false)?;
+            let (metadata, body, current) =
+                Self::load_version_inner(&conn, &reference, true, false)?;
+            let entry = &saved["indexEntry"];
+            let locator = reference.locator();
+            if phase != "index_pending"
+                || current != phase
+                || reference.owner != owner
+                || !canonical_eq(&saved["callRef"], call_ref)
+                || metadata["operationId"] != op_id
+                || metadata["source"]["conversationId"] != conv_id
+                || metadata["source"]["toolCallId"] != call_id
+                || entry["evidenceRef"] != locator
+                || entry["conversationId"] != conv_id
+                || entry["toolCallId"] != call_id
+                || entry["planId"] != metadata["source"]["planId"]
+                || entry["capabilityId"]
+                    != peer_protocol::interactive_result::INTERACTIVE_PUBLISH_CAPABILITY
+                || entry["toolName"] != peer_protocol::interactive_result::INTERACTIVE_PUBLISH_TOOL
+                || !entry["artifactRefs"]
+                    .as_array()
+                    .is_some_and(|refs| refs.contains(&json!(locator)))
+                || !entry["userArtifacts"].as_array().is_some_and(|artifacts| {
+                    artifacts.iter().any(|artifact| {
+                        artifact["kind"] == "interactive"
+                            && artifact["ref"] == locator
+                            && canonical_eq(&artifact["reference"], &saved["reference"])
+                            && artifact["specHash"] == body["content"]["specHash"]
+                            && artifact["label"] == body["content"]["title"]
+                    })
+                })
+            {
+                return Err(ProjectError::code("publication_index_conflict"));
+            }
 
             conn.execute(
                 "UPDATE operations SET phase = 'published' WHERE id = ?1",
@@ -1158,8 +1144,7 @@ impl InteractiveResultStore {
         }
     }
 
-    /// Append any `index_pending` interactive result `indexEntry` records into
-    /// `goal-plans/evidence-index.jsonl` and mark their operations `published`.
+    /// Settle pending publications from the owned SQLite receipt and content version.
     pub fn reconcile_pending(&self, owner: &InteractiveOwner) -> Result<Vec<Value>, ProjectError> {
         Self::validate_owner(owner)?;
         let Some(conn) = self.open_ro(&owner.workspace_id)? else {
@@ -1183,56 +1168,13 @@ impl InteractiveResultStore {
             return Ok(Vec::new());
         }
 
-        let evidence_file = self.data_home.join("goal-plans/evidence-index.jsonl");
-        if let Some(dir) = evidence_file.parent() {
-            fs::create_dir_all(dir).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-        }
-        let evidence_store = EvidenceIndexStore::new(&self.data_home);
-        let mut reconciled = Vec::new();
-
-        for raw in rows {
-            let receipt: Value = serde_json::from_str(&raw)
-                .map_err(|_| ProjectError::code("interactive_storage_corrupt"))?;
-            let entry = &receipt["indexEntry"];
-            let ev_ref = entry["evidenceRef"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ProjectError::code("interactive_storage_corrupt"))?
-                .to_owned();
-
-            // Check if already indexed; otherwise append with DirectoryLock
-            let existing = evidence_store
-                .find(std::slice::from_ref(&ev_ref), None)
-                .unwrap_or_default();
-            let actual = if let Some(first) = existing.into_iter().next() {
-                first
-            } else {
-                let _lock = DirectoryLock::acquire(&evidence_file, LOCK_TIMEOUT, None)?;
-                let mut line = serde_json::to_string(entry)
-                    .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
-                line.push('\n');
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&evidence_file)
-                    .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-                f.write_all(line.as_bytes())
-                    .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-                f.sync_all()
-                    .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-                drop(_lock);
-                evidence_store
-                    .find(std::slice::from_ref(&ev_ref), None)
-                    .map_err(|_| ProjectError::code("publication_index_pending"))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| ProjectError::code("publication_index_pending"))?
-            };
-
-            let indexed = self.mark_indexed(&receipt["callRef"], &actual)?;
-            reconciled.push(indexed);
-        }
-        Ok(reconciled)
+        rows.into_iter()
+            .map(|raw| {
+                let receipt: Value = serde_json::from_str(&raw)
+                    .map_err(|_| ProjectError::code("interactive_storage_corrupt"))?;
+                self.settle_publication(&receipt["callRef"])
+            })
+            .collect()
     }
 
     fn load_version_inner(

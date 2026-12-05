@@ -7,12 +7,12 @@ const same = (a, b) => encode(a) === encode(b);
 
 /** A portable Tool Result is a display fallback only. The original publication stays device-local. */
 export function createPortableInteractiveSummaryReader({ goalPlanStore, readWorkHistory }) {
-  return function readPortableSummary(rawReference) {
+  return function readPortableSummary(rawReference, planId) {
     const reference = normalizeInteractiveReference(rawReference);
-    if (!reference || typeof readWorkHistory !== 'function') return null;
+    if (!reference || !interactiveToken(planId) || typeof readWorkHistory !== 'function') return null;
     const { owner } = reference, ref = interactiveArtifactRef(reference);
     try {
-      const [record] = goalPlanStore.findEvidenceIndexRecords([ref]);
+      const [record] = goalPlanStore.findEvidenceIndexRecords([ref], planId);
       const artifact = record?.userArtifacts?.map(normalizeInteractiveUserArtifact).find(row => row?.ref === ref);
       if (record?.evidenceRef !== ref || record.capabilityId !== INTERACTIVE_PUBLISH_CAPABILITY || record.toolName !== INTERACTIVE_PUBLISH_TOOL
         || !record.artifactRefs?.includes(ref) || !artifact || !same(artifact.reference, reference)

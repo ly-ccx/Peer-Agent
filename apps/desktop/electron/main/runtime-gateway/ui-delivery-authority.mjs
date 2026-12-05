@@ -58,7 +58,7 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
    * record therefore degrades to "needs a new review" instead of granting a pass. */
   function verifiedJudgments(state) {
     const latest = state.observations.at(-1);
-    const indexed = new Set(goalPlanStore.listEvidenceIndex().map(record => record.evidenceRef));
+    const indexed = new Set(goalPlanStore.listEvidenceIndex(state.planId).map(record => record.evidenceRef));
     const verified = new Map();
     for (const judgment of state.judgments) {
       if (!latest || judgment?.requirementId !== latest.requirementId
@@ -136,19 +136,16 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
       requirementRevision: state.requirementRevision, admittedToRunId: '' });
     save(plan.planId, state);
   }
-  function indexedDesktopPreview(planId) {
-    // 列表会对每个已完成计划走到「不需要验收」分支。证据索引是追加式大文件，
-    // 这里只问 planId 是否出现过桌面预览产物，不能每次 listEvidenceIndex() 全量解析。
-    if (typeof goalPlanStore.hasDesktopPreviewEvidence === 'function') {
-      return goalPlanStore.hasDesktopPreviewEvidence(planId);
-    }
-    return goalPlanStore.listEvidenceIndex().some(record =>
-      record.planId === planId && record.capabilityId === 'local.desktop.preview'
-      && record.artifactRefs?.some(ref => ref.startsWith('local-desktop-preview-artifact://')));
+  function hasPreviewEvidence(planId) {
+    return goalPlanStore.listEvidenceIndex(planId).some(record => record.planId === planId
+      && (record.capabilityId === 'local.desktop.preview'
+        && record.artifactRefs?.some(ref => ref.startsWith('local-desktop-preview-artifact://'))
+        || record.capabilityId === 'local.browser.observe' && record.grantId && record.targetGeneration
+        && record.artifactRefs?.some(ref => ref.startsWith('local-web-ui-artifact://'))));
   }
   function read(planId, hostPlan) {
     if (!present(markerFor(planId))) {
-      if (present(fileFor(planId)) || indexedDesktopPreview(planId)) {
+      if (present(fileFor(planId)) || hasPreviewEvidence(planId)) {
         throw new Error('preview-requirement-marker-missing');
       }
       return { required: false };
@@ -171,10 +168,13 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
       || inMemory?.signal?.aborted === true;
     // A persisted judgment is only honored while it is bound to the latest image and
     // its review Evidence is still indexed. Nothing here trusts the model or raw disk.
+    const web = state.host === 'web';
+    const observations = web && state.invalidatedAt ? [] : state.observations;
     const admitted = revoked || state.capturing ? new Map() : verifiedJudgments(state);
+    if (web) for (const [ref, judgment] of admitted) if (judgment.decision !== 'failed') admitted.delete(ref);
     if (state.scene !== undefined && !['application', 'background-runtime'].includes(state.scene)) throw new Error('preview-scene-invalid');
-    const latestIndex = state.observations.length - 1;
-    for (const [index, observation] of state.observations.entries()) {
+    const latestIndex = observations.length - 1;
+    for (const [index, observation] of observations.entries()) {
       if (observation.requirementId !== 'ui-artifact' || observation.host !== (state.host ?? 'desktop')) {
         throw new Error('preview-observation-mismatch');
       }
@@ -192,10 +192,11 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
       // 同一套受治理的 UI 产物仓服务两种宿主；read() 会按 ref 前缀与记录声明的宿主
       // 交叉校验，所以桌面产物不可能靠改前缀冒充网页产物（反之亦然）。
       if (!artifacts?.read) throw new Error('preview-artifact-store-missing');
-      artifacts.read(observation.artifactRef, plan, observation);
+      if (web && index === latestIndex) artifacts.readMetadata(observation.artifactRef, plan, observation);
+      else if (!web) artifacts.read(observation.artifactRef, plan, observation);
     }
     const current = currentIdentity(state.conversationId, state.host ?? 'desktop');
-    const latest = state.observations.at(-1);
+    const latest = observations.at(-1);
     const fresh = current && current.sourceFingerprint === state.sourceFingerprint;
     // A closed preview is not a new requirement. Evaluate the captured image; a live
     // instance that moved still projects as a different identity so the old shot is stale.
@@ -207,12 +208,12 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
             buildFingerprint: latest.buildFingerprint, instanceId: latest.instanceId }
         : { requirementRevision: revisionOf(plan), buildFingerprint: 'unavailable', instanceId: 'closed' };
     const snapshot = { required: true, requirements: [{ id: 'ui-artifact', host: state.host ?? 'desktop', ...identity }],
-      observations: state.observations.map(item => ({ ...item,
+      observations: observations.map(({ filePath, ...item }) => ({ ...item, ...(!web && filePath ? { filePath } : {}),
         admittedToRunId: admitted.get(item.artifactRef)?.modelRunId ?? '' })),
       judgments: [...admitted.values()].map(({ requirementId, observationRef, modelRunId, evidenceRef, decision, reason }) =>
         ({ requirementId, observationRef, modelRunId, evidenceRef, decision, reason })) };
     const review = reviews.get(planId);
-    if (review && !review.signal?.aborted && review.key === reviewKey(snapshot)) {
+    if (review && !revoked && !review.signal?.aborted && review.key === reviewKey(snapshot)) {
       snapshot.observations = snapshot.observations.map(item => item.artifactRef === review.artifactRef
         ? { ...item, admittedToRunId: review.judgment.modelRunId } : item);
       snapshot.judgments = [{ ...review.judgment }];
@@ -274,13 +275,13 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
       modelRunId: proof.modelRunId, evidenceRef,
       decision: assessment.verdict === 'inconclusive' ? 'unknown' : assessment.verdict,
     };
-    reviews.set(planId, { key: request.key, signal: request.signal, artifactRef: observation.artifactRef, judgment });
     revokedPlans.delete(planId);
     // A host review is durable: persist the minted judgment next to the image it judged,
     // so a restart re-reads a pass that is still backed by indexed review Evidence
     // instead of silently degrading to judgment-missing. The admission itself stays
     // derived (never stored) and is re-derived from a verified judgment on every read.
     persistJudgment(planId, observation, judgment);
+    reviews.set(planId, { key: request.key, signal: request.signal, artifactRef: observation.artifactRef, judgment });
     return { passed: assessment.verdict === 'passed', verdict: assessment.verdict,
       scene: observation.scene ?? 'application', artifactRef: observation.artifactRef,
       evidenceRefs: [observation.evidenceRef, evidenceRef],
@@ -333,7 +334,7 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
     markRevoked(planId);
   }
   /** 网页没有关闭义务，改用失效规则：受治理截图之后若同一计划再发生改动页面的浏览器
-   * 动作，该截图立即不再构成证据（观察与判定一并清空）。这样「先截图、再改页面、再宣称
+   * 动作，该截图立即不再构成证据（保留历史观察与判定）。这样「先截图、再改页面、再宣称
    * 完成」不成立。只作用于同一会话内的网页宿主要求，不触碰桌面链。 */
   function invalidateWebRequirements(conversationId, reason, instanceId) {
     const invalidated = [];
@@ -347,7 +348,7 @@ export function createUiDeliveryAuthority({ userDataPath, goalPlanStore, current
       if ((state?.host ?? 'desktop') !== 'web' || state.conversationId !== conversationId || !state.planId) continue;
       if (instanceId && state.instanceId !== instanceId) continue;
       markRevoked(state.planId);
-      save(state.planId, { ...state, observations: [], judgments: [],
+      save(state.planId, { ...state,
         invalidatedReason: reason ?? 'web-page-changed', invalidatedAt: new Date().toISOString() });
       invalidated.push(state.planId);
     }

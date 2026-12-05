@@ -10,6 +10,8 @@ mod edit;
 pub(super) use batch::BatchSearchProvider;
 mod locale;
 mod scan;
+#[cfg(test)]
+pub(crate) use scan::SCANNED_DIRECTORIES;
 mod target;
 mod write;
 const READ_BYTES: usize = 2_000_000;
@@ -52,10 +54,7 @@ struct RunGuard {
 }
 impl RunGuard {
     fn authorize_path(&self, path: &Path) -> Result<(), HostError> {
-        if self.port.confined_reads {
-            self.runtime.block_on(self.port.read_scope(path.into()))?;
-        }
-        Ok(())
+        self.runtime.block_on(self.port.read_scope(path.into()))
     }
 
     fn open_read(&self, path: &Path) -> Result<std::fs::File, HostError> {
@@ -403,6 +402,10 @@ impl PreparedEffect for FileEffect {
         self.write_scope
             .as_ref()
             .map(|scope| scope.facts("provider_path_checks"))
+    }
+
+    fn read_scope(&self) -> Result<Option<&Path>, HostError> {
+        Ok((self.operation == Operation::Search).then_some(self.path.as_path()))
     }
 
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {

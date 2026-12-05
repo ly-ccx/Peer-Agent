@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ManagedShellTask } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
 
-/** One polling reader shared by the footer status and its open panel. */
+/** One reader shared by the open monitor and its run details. */
 export function useBackgroundRuns() {
   const [snapshot, setSnapshot] = useState<readonly ManagedShellTask[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -24,9 +24,22 @@ export function useBackgroundRuns() {
   }, []);
   useEffect(() => {
     mounted.current = true;
-    void reload();
-    const timer = window.setInterval(() => void reload(), 2500);
-    return () => { mounted.current = false; window.clearInterval(timer); };
+    return () => { mounted.current = false; };
+  }, []);
+  const observe = useCallback(() => {
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      void reload();
+      timer = window.setInterval(() => void reload(), 2500);
+    };
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      document.removeEventListener('visibilitychange', sync);
+      window.clearInterval(timer);
+    };
   }, [reload]);
-  return { snapshot, error, reload };
+  return { snapshot, error, reload, observe };
 }

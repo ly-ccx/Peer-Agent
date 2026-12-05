@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createGoalPlanStore } from '@peer-agent/runtime-node';
@@ -19,7 +19,12 @@ function fixture(t) {
   const home = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'peer-web-capture-test-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const store = createGoalPlanStore({ storeDir: path.join(home, 'plans') });
-  const options = { userDataPath: home, workspaceRoot: home, goalPlanStore: store };
+  const calls = [];
+  let current = null;
+  const options = { userDataPath: home, workspaceRoot: home, goalPlanStore: store, async verifyGoalImage(request) {
+    calls.push(request);
+    return current !== null && Object.keys(current).every(key => current[key] === request[key]);
+  } };
   const artifacts = createDesktopPreviewArtifactStore(options);
   const authority = createUiDeliveryAuthority({ ...options, artifacts });
   const scheduled = [];
@@ -35,11 +40,25 @@ function fixture(t) {
   const shot = (extra = {}, target = plan, conversationId = 'web-conversation') => {
     const args = { ...captureArgs({ plan: target }, extra), conversationId, planId: target.planId };
     const stored = capture.capture(args);
-    recordIndex(store, { planId: target.planId, conversationId, toolCallId: args.toolCallId, stored,
-      toolName: 'browser_screenshot', capabilityId: 'local.web.control.screenshot' });
+    current = { planId: target.planId, conversationId, toolCallId: args.toolCallId, grantId: "host-grant",
+      artifactRef: stored.artifactRef, artifactHash: stored.artifactHash,
+      documentEpoch: args.documentEpoch, targetGeneration: args.instanceId };
+    const directory = path.join(home, "conversations");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(path.join(directory, "index.jsonl"), JSON.stringify({ id: conversationId, contentRevision: 1 }) + "\n");
+    const evidence = { toolCallId: args.toolCallId, artifactRefs: [stored.artifactRef], permissionGrantId: "host-grant",
+      visualEpoch: { goalPlanId: target.planId, documentEpoch: args.documentEpoch,
+        goalTargetGeneration: args.instanceId, goalArtifactRef: stored.artifactRef } };
+    const result = { status: "success", capabilityId: "local.browser.observe", completedAt: stored.capturedAt,
+      toolCallId: args.toolCallId, evidence };
+    const message = { id: args.toolCallId, role: "assistant",
+      permissionGrants: [{ toolCallId: args.toolCallId, grantId: "host-grant", granted: true }],
+      segments: [{ type: "tool-call", tool: "browser_observe", toolCallId: args.toolCallId, result }] };
+    appendFileSync(path.join(directory, conversationId + ".jsonl"), JSON.stringify(message) + "\n");
     return stored;
   };
-  return { home, store, plan, other, authority, artifacts, capture, scheduled, shot };
+  return { home, store, plan, other, authority, artifacts, capture, scheduled, shot, calls,
+    setCurrent: value => { current = value; } };
 }
 
 // 生产链里工具结果会把自己的 evidence/artifact ref 写进证据索引；受治理产物必须已入索引，
@@ -52,7 +71,7 @@ function recordIndex(store, { planId, conversationId, toolCallId, stored, toolNa
 
 const captureArgs = (f, extra = {}) => ({ planId: f.plan.planId, conversationId: 'web-conversation',
   toolCallId: 'web-shot', png, width: 1, height: 1, finalUrl: 'https://example.test/panel',
-  renderedText: 'panel body', instanceId: 'tab-1', ...extra });
+  renderedText: 'panel body', instanceId: 'tab-1', documentEpoch: 4, ...extra });
 
 test('governed-capture/writes-into-shared-store-and-registers-observation', t => {
   const f = fixture(t);
@@ -67,6 +86,13 @@ test('governed-capture/writes-into-shared-store-and-registers-observation', t =>
   assert.equal(snapshot.observations[0].instanceId, 'tab-1');
   assert.equal(snapshot.observations[0].sourceFingerprint, hash('https://example.test/panel'));
   assert.equal(snapshot.observations[0].buildFingerprint, hash('panel body'));
+});
+
+test('a canonical web receipt preserves the review obligation when the requirement files are missing', t => {
+  const f = fixture(t);
+  f.shot();
+  rmSync(path.join(f.home, 'ui-delivery'), { recursive: true });
+  assert.throws(() => f.authority.read(f.plan.planId), /preview-requirement-marker-missing/);
 });
 
 test('governed-capture/schedules-host-review-once-with-failure-reporting', t => {
@@ -179,4 +205,27 @@ test('binding/failed-judgment-then-invalidation-cannot-force-a-pass', t => {
   assert.equal(f.authority.read(f.plan.planId).judgments[0].decision, 'failed');
   f.capture.invalidateAfterAction({ conversationId: 'web-conversation', action: 'type' });
   assert.equal(f.authority.read(f.plan.planId).judgments.length, 0);
+});
+
+test("ADR 152 G02 web preview requires the live Core receipt before reading bytes", async t => {
+  const f = fixture(t);
+  const stored = f.shot();
+  assert.throws(() => f.artifacts.read(stored.artifactRef, f.plan), /preview-artifact-unverified/);
+  const captured = await f.artifacts.readVerified(stored.artifactRef, f.plan);
+  assert.deepEqual(captured.bytes, png);
+  const receipt = f.calls.at(-1);
+  assert.equal(receipt.documentEpoch, 4);
+  assert.equal(receipt.targetGeneration, "tab-1");
+  assert.equal(receipt.grantId, "host-grant");
+  for (const changed of [{ documentEpoch: 5 }, { targetGeneration: "tab-2" },
+    { planId: f.other.planId }, { grantId: "different-grant" }, { artifactHash: "0".repeat(64) }]) {
+    f.setCurrent({ ...receipt, ...changed });
+    await assert.rejects(f.artifacts.readVerified(stored.artifactRef, f.plan), /visual-review-current-image-missing/);
+  }
+  f.setCurrent(receipt);
+  await assert.rejects(f.artifacts.readVerified(stored.artifactRef, f.other), /preview-artifact-record/);
+  f.capture.invalidateAfterAction({ conversationId: f.plan.conversationId, action: "navigate" });
+  const history = JSON.parse(readFileSync(path.join(f.home, "ui-delivery", hash(f.plan.planId) + ".json"), "utf8"));
+  assert.equal(history.observations[0].artifactRef, stored.artifactRef);
+  assert.equal(f.authority.read(f.plan.planId).observations.length, 0);
 });

@@ -691,14 +691,15 @@ impl ExecutionResourceStore {
                         false
                     }
                     Some(_) if record.phase == Phase::Active => true,
-                    Some(ref call) => crate::EvidenceIndexStore::new(home)
-                        .find(&[format!("tool-result://{call}")], None)
+                    Some(ref call) => crate::ToolProvenance::new(home)
+                        .list_for_conversation(&run.identity.conversation_id, None)
                         .map_err(|_| ResourceError::ReconciliationInvalid)?
                         .iter()
                         .any(|row| {
                             row["conversationId"] == run.identity.conversation_id
                                 && row["streamId"] == run.identity.stream_id
                                 && row["toolCallId"] == call.as_str()
+                                && row["evidenceRef"] == format!("tool-result://{call}")
                         }),
                 };
                 record.phase = if proven {

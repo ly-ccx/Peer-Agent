@@ -38,12 +38,19 @@ pub(super) fn verified_delivery(
     {
         return Err(unavailable());
     }
-    let indexed = peer_store::EvidenceIndexStore::new(home)
-        .find(&report.evidence_refs, None)
+    let indexed = peer_store::ToolProvenance::new(home)
+        .list_for_plan_record(&plan, None)
         .map_err(|_| unavailable())?;
     let mut seen = HashSet::new();
     let mut artifacts = Vec::new();
-    for row in &indexed {
+    for row in indexed.iter().filter(|row| {
+        row["evidenceRef"].as_str().is_some_and(|reference| {
+            report
+                .evidence_refs
+                .iter()
+                .any(|wanted| wanted == reference)
+        })
+    }) {
         let owner = &row["conversationId"];
         if row["planId"] != plan["planId"]
             && ![

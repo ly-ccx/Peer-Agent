@@ -1111,6 +1111,30 @@ impl ServerContext {
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::not_initialized());
         }
+        if method == "browser.host.checkObservation" && params.get("artifactRef").is_some() {
+            let image: peer_store::vault_rules::browser::GoalImagePresentation =
+                serde_json::from_value(params)
+                    .map_err(|_| RpcError::invalid_params("Invalid goal image scope"))?;
+            let connection = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|slot| slot.desktop_browser.as_ref())
+                .map(|host| host.generation().to_owned())
+                .ok_or_else(|| RpcError::unauthorized("Registered Desktop host required"))?;
+            let home = self.config.data_home.clone();
+            let current = tokio::task::spawn_blocking(move || {
+                peer_store::PolicyStore::new(&home)
+                    .verify_desktop_goal_image(&connection, &image)
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            return Ok(json!({"current":current}));
+        }
         if matches!(
             method,
             "browser.host.checkObservation" | "browser.host.revokeObservation"
@@ -1550,6 +1574,13 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    match crate::daemon::lock_daemon_lifetime(&config.data_home) {
+        Ok(_lock) => crate::daemon::retire_legacy_evidence(&config.data_home),
+        Err(error) => eprintln!(
+            "peer core evidence retirement deferred ({:?})",
+            error.kind()
+        ),
+    }
     let engine = CoreEngine::new(config, shutdown, None)?;
     let conn_result = serve_connection(Arc::clone(&engine), reader, writer).await;
     engine.shutdown_and_drain().await;

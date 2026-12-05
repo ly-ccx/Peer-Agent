@@ -1,6 +1,6 @@
 import { MotionDetails } from '../../app/components/MotionDetails';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { SessionVerificationDetail } from '@peer-agent/protocol';
+import type { BotDocumentReference, SessionVerificationDetail } from '@peer-agent/protocol';
 import { EvidencePreview } from './EvidencePreview';
 import { PeerIcon } from '../../ui/icons';
 
@@ -21,7 +21,10 @@ const checkResultLabels = {
 } as const;
 
 /** Task facts stay here; the main bot owns the explanation delivered to the user. */
-export function TaskVerification({ detail, i18n }: { readonly detail: SessionVerificationDetail; readonly i18n: I18nRuntime }) {
+export function TaskVerification({ detail, i18n, workspaceId, task, matterId }: {
+  readonly detail: SessionVerificationDetail; readonly i18n: I18nRuntime; readonly workspaceId?: string;
+  readonly task?: BotDocumentReference['task']; readonly matterId?: string;
+}) {
   return <section className="bot-task-verification" aria-label={i18n.t('projectAgent.drawer.task.verification')} data-outcome={detail.outcome}>
     <h3>{i18n.t('projectAgent.drawer.task.verification')}</h3>
     <p>{i18n.t(verdictLabels[detail.outcome])}</p>
@@ -33,7 +36,8 @@ export function TaskVerification({ detail, i18n }: { readonly detail: SessionVer
           : check.result === 'passed' ? 'projectAgent.drawer.task.verificationPassed' : 'projectAgent.drawer.task.verificationFailed')}</dd>
       </div>)}
     </dl>
-    <EvidencePreview refs={[...new Set(detail.checks.flatMap(check => check.evidenceRefs).concat(detail.outputs.map(output => output.evidenceRef)))]} i18n={i18n} />
+    <EvidencePreview refs={[...new Set(detail.checks.flatMap(check => check.evidenceRefs).concat(detail.outputs.map(output => output.evidenceRef)))]}
+      i18n={i18n} workspaceId={workspaceId} task={task} matterId={matterId} />
     {detail.outputs.length ? <MotionDetails><summary><PeerIcon name="chevronRight" size={13} />{i18n.t('resources.outputs')}</summary>
       {detail.outputs.map((output, index) => <section key={`${output.evidenceRef}-${index}`}><h4>{output.name}</h4><p>{output.summary}</p>
         {output.truncated ? <p>{i18n.t('projectAgent.process.truncated')}</p> : null}</section>)}

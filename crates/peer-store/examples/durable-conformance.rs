@@ -1,7 +1,7 @@
 //! Explicit synthetic fixture; never invoked by the native CLI.
 use peer_store::{
-    ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, EvidenceIndexStore,
-    HostApproval, HostToolEvidence, NewConversation,
+    ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, HostApproval,
+    HostToolEvidence, NewConversation, ToolProvenance,
 };
 use serde_json::{Value, json};
 use std::{
@@ -89,19 +89,25 @@ fn main() {
                 lock.release()?;
                 Value::Null
             }
-            "evidence_register" => json!(EvidenceIndexStore::new(&root).register(
-                &HostToolEvidence {
-                    conversation_id: "conversation",
+            "evidence_commit" => {
+                let call = v["result"]["toolCallId"].as_str().unwrap();
+                let facts = HostToolEvidence {
+                    conversation_id: id,
                     plan_id: Some("plan"),
                     stream_id: Some("stream"),
                     tool_name: "write_file",
                     capability_id: "local.file.write",
-                    tool_call_id: id,
+                    tool_call_id: call,
                     grant: &v["grant"],
                     result: &v["result"],
-                },
-                None
-            )?),
+                };
+                let rows = facts.project(&root, None)?;
+                let snapshot = s.read_committed(id, None, 8 * 1024 * 1024)?;
+                s.commit_message(&snapshot, &json!({"id":call,"role":"assistant","content":"","createdAt":at,
+                    "streamId":"stream","nativeGoalPlanId":"plan","permissionGrants":[v["grant"]],
+                    "segments":[{"type":"tool-call","tool":"write_file","toolCallId":call,"result":v["result"]}]}), at, None)?;
+                json!(rows)
+            }
             "evidence_find" => {
                 let refs: Vec<String> = v["refs"]
                     .as_array()
@@ -109,7 +115,10 @@ fn main() {
                     .iter()
                     .map(|r| r.as_str().unwrap().to_owned())
                     .collect();
-                json!(EvidenceIndexStore::new(&root).find(&refs, None)?)
+                json!(ToolProvenance::new(&root).find_for_conversation(id, &refs, None)?)
+            }
+            "evidence_retire" => {
+                json!(peer_store::retire_legacy_evidence(&root)?)
             }
             "approval_list" => json!(a.list(workspace, None)?),
             "approval_open" => a.open(

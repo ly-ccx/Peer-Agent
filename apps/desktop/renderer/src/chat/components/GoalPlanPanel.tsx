@@ -1,3 +1,4 @@
+import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import '../styles/goal-panel.css';
 import { motionDurationMs, watchVisualMotion } from '../../app/state/visualMotion';
 import { PeerIcon } from '../../ui/icons';
@@ -356,9 +357,10 @@ function useLiveNowMs(enabled: boolean): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!enabled) return undefined;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    return subscribeVisibleClock(now => {
+      setNowMs(now);
+      return 1000;
+    });
   }, [enabled]);
   return nowMs;
 }

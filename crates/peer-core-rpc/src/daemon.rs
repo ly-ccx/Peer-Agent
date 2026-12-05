@@ -177,7 +177,7 @@ pub fn cleanup_stale_descriptor(data_home: &Path, existing: &DaemonDescriptor) {
     }
 }
 
-fn lock_daemon_lifetime(data_home: &Path) -> io::Result<File> {
+pub(crate) fn lock_daemon_lifetime(data_home: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -278,6 +278,12 @@ impl Drop for DaemonArtifactsGuard {
     }
 }
 
+pub(crate) fn retire_legacy_evidence(home: &Path) {
+    if let Err(error) = peer_store::retire_legacy_evidence(home) {
+        eprintln!("peer core evidence retirement deferred ({})", error.code());
+    }
+}
+
 pub async fn serve_daemon(
     config: CoreServerConfig,
     options: DaemonOptions,
@@ -303,6 +309,8 @@ pub async fn serve_daemon(
     } else if fs::metadata(daemon_descriptor_path(&config.data_home)).is_ok() {
         let _ = fs::remove_file(daemon_descriptor_path(&config.data_home));
     }
+
+    retire_legacy_evidence(&config.data_home);
 
     let (transport, endpoint) =
         resolve_daemon_endpoint(&config.data_home, options.socket_override.as_deref())?;

@@ -178,16 +178,21 @@ fn public_goal_update_uses_an_actual_file_observation_for_the_owned_leaf() {
         plan["tasks"][0]["evidenceRefs"].as_array().unwrap().len(),
         1
     );
-    let evidence_index = peer_store::EvidenceIndexStore::new(fixture.home());
+    let provenance = peer_store::ToolProvenance::new(fixture.home())
+        .list_for_plan(plan_id, None)
+        .unwrap();
     for worker in workers {
         assert_eq!(worker["status"], "completed");
         let refs = worker["report"]["evidenceRefs"].as_array().unwrap();
         assert_eq!(refs.len(), 1);
         let reference = refs[0].as_str().unwrap();
         assert_ne!(reference, "tool-result://fabricated");
-        let evidence = evidence_index.find(&[reference.into()], None).unwrap();
-        assert_eq!(evidence[0]["planId"], plan_id);
-        assert_eq!(evidence[0]["toolName"], "read_file");
+        let evidence = provenance
+            .iter()
+            .find(|row| row["evidenceRef"] == reference)
+            .unwrap();
+        assert_eq!(evidence["planId"], plan_id);
+        assert_eq!(evidence["toolName"], "read_file");
         assert_ne!(plan["tasks"][0]["evidenceRefs"][0], reference);
     }
     assert_ne!(

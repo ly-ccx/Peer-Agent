@@ -17,18 +17,20 @@ export function createWebUiCapture({ goalPlanStore, authority, artifacts, hostVi
   // 会改动页面、从而让先前截图不再代表当前交付物的动作。
   const PAGE_CHANGING = new Set(['navigate', 'click', 'type', 'key', 'drag', 'input', 'document', 'closed']);
 
-  function capture({ planId, conversationId, toolCallId, png, width, height, finalUrl, renderedText, instanceId, scene = 'application' }) {
+  function capture({ planId, conversationId, toolCallId, png, width, height, finalUrl, renderedText, instanceId, documentEpoch, scene = 'application' }) {
     const plan = planId ? goalPlanStore.getPlan(planId) : null;
     if (!plan) throw new Error('web-plan-missing');
     if (!conversationId || plan.conversationId !== conversationId) throw new Error('web-plan-conversation-mismatch');
     if (!instanceId) throw new Error('web-instance-missing');
+    if (!Number.isSafeInteger(documentEpoch) || documentEpoch < 0) throw new Error('web-document-epoch-invalid');
     const identity = { instanceId, sourceFingerprint: hash(finalUrl), buildFingerprint: hash(renderedText) };
     authority.requirePreview(plan, identity, 'web');
     authority.beginObservation(plan, scene);
-    const stored = artifacts.write({ plan, observation: { ...identity, host: 'web', scene }, toolCallId, png, width, height });
-    authority.recordObservation(plan, stored);
+    const stored = artifacts.write({ plan, observation: { ...identity, host: 'web', scene, documentEpoch }, toolCallId, png, width, height });
+    const { filePath, ...observation } = stored;
+    authority.recordObservation(plan, observation);
     // 观察登记后由宿主调度同一条独立复核；失败必须落成可诊断判定（第 30.2 节）。
-    hostVisualReview?.schedule?.(plan, stored, {
+    hostVisualReview?.schedule?.(plan, observation, {
       goalPlanStore,
       workspacePath: workspaceRoot,
       onFailure: (failedPlanId, reason) => {

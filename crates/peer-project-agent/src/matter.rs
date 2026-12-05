@@ -24,6 +24,7 @@ pub(crate) mod memory;
 mod projection;
 mod pull_requests;
 mod review;
+pub(crate) use review::result_evidence;
 mod thread;
 pub(crate) mod tools;
 pub use projection::{DetailPage, ListPage};

@@ -48,7 +48,7 @@ export function createInteractiveVerification({ resultStore, feedback, goalPlanS
   const currentOwner = owner => !disposed && enabled?.(owner.workspaceId) === true && holdsLease?.(owner.workspaceId) === true
     && getBotConversationId?.(owner.workspaceId) === owner.conversationId;
   const messagesFor = plan => conversationStore?.getPersistedConversationHistory?.(plan.conversationId)?.messages ?? [];
-  const recordsFor = refs => goalPlanStore.findEvidenceIndexRecords(refs);
+  const recordsFor = (refs, plan) => goalPlanStore.findEvidenceIndexRecords(refs, plan);
   function targetsFor(plan) {
     const origin = plan?.delegationOrigin, owner = { workspaceId: origin?.workspaceId, conversationId: origin?.parentConversationId };
     const messages = messagesFor(plan), required = interactiveVerificationRequired(plan, messages);
@@ -76,7 +76,8 @@ export function createInteractiveVerification({ resultStore, feedback, goalPlanS
       if (!sourceOrigin || sourceOrigin.workspaceId !== owner.workspaceId || sourceOrigin.parentConversationId !== owner.conversationId
         || sourcePlan.conversationId !== fixed.source.conversationId || sourceOrigin.sessionId !== fixed.source.sessionId
         || fixed.source.planId !== plan.planId && !selectedRefs.has(key)) throw problem('interactive_verification_target_denied');
-      const record = recordsFor([fixed.evidenceRef]).find(row => row.evidenceRef === fixed.evidenceRef);
+      const publication = resultStore.getOperation({ owner, conversationId: fixed.source.conversationId, toolCallId: fixed.source.toolCallId });
+      const record = publication?.publicationStatus === "published" && publication.indexEntry;
       const artifact = record?.userArtifacts?.map(normalizeInteractiveUserArtifact).find(item => item?.ref === fixed.artifactRef);
       if (!record || !artifact || !same(artifact.reference, reference) || artifact.specHash !== fixed.content.specHash
         || record.planId !== fixed.source.planId || record.conversationId !== fixed.source.conversationId || record.toolCallId !== fixed.source.toolCallId
@@ -127,7 +128,7 @@ export function createInteractiveVerification({ resultStore, feedback, goalPlanS
         assertCurrent();
         if (report.passed !== true) return report;
         const refs = (report.evidenceRefs ?? []).filter(ref => allowed.has(ref) && isInteractiveInspectionEvidenceRef(ref));
-        const receipts = recordsFor(refs).flatMap(row => {
+        const receipts = recordsFor(refs, plan).flatMap(row => {
           const receipt = normalizeInteractiveInspectionReceipt(row.interactiveInspection);
           return receipt && row.evidenceRef === interactiveInspectionEvidenceRef(receipt.evidenceId) && row.capabilityId === INSPECT
             && row.toolName === 'inspect_interactive_result' && row.planId === plan.planId && row.conversationId === plan.conversationId

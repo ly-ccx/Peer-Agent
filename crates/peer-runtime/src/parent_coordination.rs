@@ -3,7 +3,7 @@ use crate::{capability::CapabilityError, read_scope::ResolvedReadScope};
 use peer_protocol::{
     CoordinationArtifactRef, CoordinationOption, ParentNoticePayload, ParentQuestionPayload,
 };
-use peer_store::{EvidenceIndexStore, memory_markdown::legacy_memory_secret_reason};
+use peer_store::{ConversationStore, memory_markdown::legacy_memory_secret_reason};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
@@ -136,12 +136,9 @@ pub fn validate_coordination_artifact(
             }
         }
         CoordinationArtifactRef::Evidence { r#ref } => {
-            let rows = EvidenceIndexStore::new(home)
-                .find(std::slice::from_ref(r#ref), None)
-                .map_err(|_| invalid())?;
-            if !rows
-                .iter()
-                .any(|row| row["conversationId"] == worker_conversation)
+            if !ConversationStore::new(home)
+                .owns_tool_references(worker_conversation, &[r#ref])
+                .map_err(|_| invalid())?
             {
                 return Err(invalid());
             }

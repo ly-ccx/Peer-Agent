@@ -108,13 +108,17 @@ export function BotMessageList({
   readonly emptyContent?: ReactNode;
   readonly trailing?: ReactNode;
 }) {
-  const activeReplyActivity = rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null));
+  const activeReplyActivity = useMemo(
+    () => rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null)),
+    [rows],
+  );
   const showToolMood = useLiveToolReveal(activeReplyActivity?.type === 'reply' ? activeReplyActivity.activity : undefined);
   const loadingOlderRef = useRef(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const previousRows = useRef({ keys: new Set(rows.map(conversationRowKey)), followRequestId });
+  const rowKeys = useMemo(() => new Set(rows.map(conversationRowKey)), [rows]);
+  const previousRows = useRef({ keys: rowKeys, followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
-  useLayoutEffect(() => { previousRows.current = { keys: new Set(rows.map(conversationRowKey)), followRequestId }; }, [rows, followRequestId]);
+  useLayoutEffect(() => { previousRows.current = { keys: rowKeys, followRequestId }; }, [rowKeys, followRequestId]);
   const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest });
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
@@ -133,20 +137,25 @@ export function BotMessageList({
     if (target) { request.done = true; if (!card) target.tabIndex = -1; target.focus({ preventScroll: true }); }
   }, [focusTaskRequest, taskMessageVisible, scroll.scrollerRef]);
   const highlighted = useMessageHighlight(highlightedId, highlightRequestId, scroll.visibleRows.some(row => replyRowContains(row, highlightedId)));
-  const references = replyReferencesForRows(rows);
+  const references = useMemo(() => replyReferencesForRows(rows), [rows]);
   const taskReferences = useMemo(() => threadTaskReferences(rows, workIndex), [rows, workIndex]);
-  const messages = rows.flatMap(row => row.type === 'reply' ? [...row.messages] : row.type === 'message' ? [row.message] : []);
-  const anchors = replyAnchorsForMessages(messages, { user: i18n.t('projectAgent.chat.you'), bot: label });
-  const replied = repliedUserIds(messages);
-  let latestReply: BotConversationViewRow | undefined;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index];
-    if (row && row.type !== 'separator' && row.message?.kind === 'agent_reply'
-      && (row.type !== 'reply' || !replyRowRunning(row))) {
-      latestReply = row;
-      break;
+  const messages = useMemo(() => rows.flatMap(
+    row => row.type === 'reply' ? [...row.messages] : row.type === 'message' ? [row.message] : [],
+  ), [rows]);
+  const userLabel = i18n.t('projectAgent.chat.you');
+  const anchors = useMemo(
+    () => replyAnchorsForMessages(messages, { user: userLabel, bot: label }),
+    [messages, userLabel, label],
+  );
+  const replied = useMemo(() => repliedUserIds(messages), [messages]);
+  const latestReply = useMemo(() => {
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index];
+      if (row && row.type !== 'separator' && row.message?.kind === 'agent_reply'
+        && (row.type !== 'reply' || !replyRowRunning(row))) return row;
     }
-  }
+    return undefined;
+  }, [rows]);
   const loadOlder = async () => {
     if (!onLoadOlder || loadingOlderRef.current) return;
     loadingOlderRef.current = true;

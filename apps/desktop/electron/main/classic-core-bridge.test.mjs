@@ -36,6 +36,7 @@ import {
   createInteractiveViewService,
 } from '@peer-agent/runtime-node/interactive-results';
 import { INTERACTIVE_CONTEXT } from '@peer-agent/interactive-content/context';
+import { parseInteractiveArtifactRef } from '@peer-agent/protocol';
 import { createProjectMemoryService } from './project-agent/project-memory-service.mjs';
 import { createProjectObjectivesService } from './project-agent/project-objectives-service.mjs';
 import { createProjectAgentApplicationService } from './project-agent/project-agent-application-service.mjs';
@@ -1728,6 +1729,7 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
     binaryPath,
     dataHome,
     clientInfo: { name: 'peer-desktop-bot-e2e', version: '0.1.0-test' },
+    env: { PATH: root },
     onNotification: bridge.handleNotification,
     hostHandlers: bridge.createHostHandlers(),
     onUnexpectedExit: bridge.handleUnexpectedExit,
@@ -1906,8 +1908,15 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
     id: 'turn-e2e-1',
     role: 'assistant',
     kind: 'agent_turn',
+    streamId: 'turn-e2e-1',
     content: 'checked',
     createdAt: '2026-11-21T09:00:00.000Z',
+    permissionGrants: [{ grantId: 'grant-q-e2e', toolCallId: 'q-e2e', capabilityId: 'local.delegation.get_session',
+      granted: true, duration: 'once', decidedAt: '2026-11-21T09:00:00.000Z' }],
+    segments: [{ type: 'tool-call', tool: 'get_session', toolCallId: 'q-e2e', result: {
+      toolCallId: 'q-e2e', capabilityId: 'local.delegation.get_session', status: 'success', outputPreview: {}, completedAt: '2026-11-21T09:00:00.000Z',
+      evidence: { toolCallId: 'q-e2e', evidenceId: 'ev-q-e2e', permissionGrantId: 'grant-q-e2e', summary: 'Query complete', artifactRefs: [] },
+    } }],
     meta: {
       diagnosticTiming: {
         startedAt: '2026-11-21T09:00:00.000Z',
@@ -2051,33 +2060,20 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
 
   mkdirSync(path.join(dataHome, 'shell-artifacts', '2026-11-21', 'sh-e2e'), { recursive: true });
   writeFileSync(path.join(dataHome, 'shell-artifacts', '2026-11-21', 'sh-e2e', 'stdout.txt'), 'e2e stdout ok\n');
-  writeFileSync(
-    path.join(dataHome, 'goal-plans', 'evidence-index.jsonl'),
-    `${[
-      JSON.stringify({
-        evidenceRef: 'tool-result://q-e2e',
-        conversationId: botConv.id,
-        streamId: 'turn-e2e-1',
-        toolName: 'get_session',
-        capabilityId: 'local.delegation.get_session',
-        createdAt: '2026-11-21T09:00:00.000Z',
-      }),
-      JSON.stringify({
-        evidenceRef: 'local-shell-artifact://sh-e2e/stdout',
-        conversationId: childConv.id,
-        planId: 'plan-ops-e2e',
-        toolName: 'shell_exec',
-        createdAt: '2026-11-21T09:01:00.000Z',
-        artifactRefs: ['local-shell-artifact://sh-e2e/stdout'],
-        userArtifacts: [{
-          kind: 'code-change',
-          ref: `file://${path.join(wsPath, 'index.ts')}`,
-          label: 'index.ts',
-          preview: { kind: 'code', diffLines: ['-a', '+b'] },
-        }],
-      }),
-    ].join('\n')}\n`,
-  );
+  const shellAt = '2026-11-21T09:01:00.000Z';
+  conversationStore.appendMessage(childConv.id, {
+    id: 'shell-e2e', role: 'assistant', content: '', createdAt: shellAt,
+    permissionGrants: [{ grantId: 'grant-shell-e2e', toolCallId: 'shell-e2e', capabilityId: 'local.shell.exec',
+      granted: true, duration: 'once', decidedAt: shellAt }],
+    segments: [{ type: 'tool-call', tool: 'shell_exec', toolCallId: 'shell-e2e', result: {
+      toolCallId: 'shell-e2e', capabilityId: 'local.shell.exec', status: 'success', outputPreview: {}, completedAt: shellAt,
+      evidence: { toolCallId: 'shell-e2e', evidenceId: 'ev-shell-e2e', permissionGrantId: 'grant-shell-e2e',
+        hostPlanId: 'plan-ops-e2e', summary: 'Shell complete', artifactRefs: ['local-shell-artifact://sh-e2e/stdout'],
+        userArtifacts: [{ kind: 'code-change', ref: `file://${path.join(wsPath, 'index.ts')}`, label: 'index.ts',
+          preview: { kind: 'code', diffLines: ['-a', '+b'] } }],
+      },
+    } }],
+  });
 
   // Exercise real JS inputDrafts store + fallback on resourceFeedback
   const inputDrafts = createProjectInputDraftStore({
@@ -2087,7 +2083,9 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
 
   // Exercise local readEvidence fallback (e.g. if interactive ref delegates back to JS)
   const localEvidenceReader = createEvidenceReader({
-    findRecords: (refs) => goalPlanStore.findEvidenceIndexRecords(refs),
+    findRecords: (refs, context) => context?.task
+      ? goalPlanStore.findEvidenceIndexRecords(refs, context.task.planId)
+      : goalPlanStore.findConversationEvidenceRecords(refs, botConv.id),
     readMessages: (id) => conversationStore.getPersistedConversationHistory(id)?.messages ?? [],
     readArtifact: () => '',
     readScopedExternal: createScopedExternalEvidenceReader({
@@ -2269,12 +2267,13 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
 
     // 4. readEvidence: batch, query redaction, shell artifact + scoped delivery, watch evidence + scope denied
     const evBatch = await appService.readEvidence({
+      context: { workspaceId },
       evidenceRefs: ['tool-result://q-e2e', 'local-shell-artifact://sh-e2e/stdout', 'tool-result://q-e2e'],
     });
     assert.equal(evBatch.ok, true);
     assert.equal(evBatch.items.length, 2);
 
-    const evQuery = await appService.readEvidence({ evidenceRef: 'tool-result://q-e2e' });
+    const evQuery = await appService.readEvidence({ evidenceRef: 'tool-result://q-e2e', context: { workspaceId } });
     assert.equal(evQuery.ok, true);
     assert.equal(evQuery.summary, 'Deploy Bearer [REDACTED_TOKEN]\nDone');
 
@@ -4084,6 +4083,22 @@ test('E2E: Rust peer-native worker publishes OpenUI interactive card via host.in
 
     // 2. Desktop local evidence reader verifies publication proof & returns interactive delivery!
     const evidence = readEvidenceBody(publishedArtifactRef, { context: { workspaceId } });
+    const publication = interactive.resultStore.getVersionMetadata(parseInteractiveArtifactRef(publishedArtifactRef));
+    const sourcePlan = goalPlanStore.getPlan(publication.source.planId);
+    const [ownedPublication] = goalPlanStore.findEvidenceIndexRecords([publishedArtifactRef], sourcePlan);
+    assert.equal(ownedPublication?.toolName, 'publish_interactive_result', JSON.stringify({
+      planId: sourcePlan?.planId, conversationId: sourcePlan?.conversationId, workerConversationId: sourcePlan?.delegationOrigin?.workerConversationId,
+      reference: publishedArtifactRef, observations: goalPlanStore.listEvidenceIndex(sourcePlan).map(row => ({
+        evidenceRef: row.evidenceRef, toolName: row.toolName, createdAt: row.createdAt, toolCallId: row.toolCallId })),
+    }));
+    assert.equal(ownedPublication.createdAt, publication.createdAt);
+    const originalOperation = interactive.resultStore.getOperation({ owner: publication.reference.owner,
+      conversationId: publication.source.conversationId, toolCallId: publication.source.toolCallId });
+    assert.deepEqual(ownedPublication.userArtifacts, originalOperation.indexEntry.userArtifacts);
+    assert.equal(ownedPublication.conversationId, sourcePlan.delegationOrigin.workerConversationId);
+    assert.equal(ownedPublication.toolCallId, publication.source.toolCallId);
+    assert.equal(ownedPublication.planId, publication.source.planId);
+    assert.ok(interactive.publications.resolveEvidence(publishedArtifactRef, { workspaceId }));
     assert.equal(evidence.availability, 'available', `evidence unavailable: ${JSON.stringify(evidence)}`);
     assert.equal(evidence.deliveryStatus, 'available');
     assert.equal(evidence.deliveries.length, 1);

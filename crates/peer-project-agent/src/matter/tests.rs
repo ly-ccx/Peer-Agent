@@ -259,7 +259,7 @@ fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
 #[test]
 fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     use peer_store::{
-        EvidenceIndexStore, HostToolEvidence,
+        HostToolEvidence,
         memory_governance::{CandidateChannel, CandidateState},
     };
 
@@ -274,25 +274,22 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
         .unwrap();
     assert!(service.outbox(scope).unwrap().is_empty());
     let at = now();
-    let evidence = EvidenceIndexStore::new(home.path())
-        .register(
-            &HostToolEvidence {
-                conversation_id: "worker-delivery",
-                plan_id: Some("matter-verified-plan"),
-                stream_id: None,
-                tool_name: "check",
-                capability_id: "local.shell.exec",
-                tool_call_id: "verification",
-                grant: &json!({"toolCallId":"verification","grantId":"grant",
+    let evidence = (HostToolEvidence {
+        conversation_id: "worker-delivery",
+        plan_id: Some("matter-verified-plan"),
+        stream_id: None,
+        tool_name: "check",
+        capability_id: "local.shell.exec",
+        tool_call_id: "verification",
+        grant: &json!({"toolCallId":"verification","grantId":"grant",
                     "granted":true,"duration":"once","decidedAt":at}),
-                result: &json!({"toolCallId":"verification","status":"success","completedAt":at,
+        result: &json!({"toolCallId":"verification","status":"success","completedAt":at,
                     "outputPreview":{},"evidence":{"toolCallId":"verification",
                     "evidenceId":"matter-evidence","summary":"Compatibility verified",
                     "artifactRefs":["artifact:test-report"]}}),
-            },
-            None,
-        )
-        .unwrap();
+    })
+    .project(home.path(), None)
+    .unwrap();
     let evidence_ref = evidence[0]["evidenceRef"].as_str().unwrap();
     supervisor
         .save_plan_json(&json!({
@@ -303,6 +300,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
             "tasks":[{"taskId":"compatibility","status":"completed","evidenceRefs":[evidence_ref]}],
             "successCriteria":[{"id":"old","kind":"model_review","description":"Old files remain readable"}],
             "verificationReport":{"passed":true,"evidenceRefs":[evidence_ref]},
+            "criterionResults":[{"criterionId":"old","hostToolProvenance":evidence}],
             "resultAcceptance":{"acceptedBy":"policy","acceptedAt":at},
         }))
         .unwrap();

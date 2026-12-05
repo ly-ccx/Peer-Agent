@@ -1271,3 +1271,6 @@ mod browser_soak;
 
 #[path = "adr151.rs"]
 mod adr151;
+
+#[path = "adr152_artifact_scope.rs"]
+mod adr152_artifact_scope;

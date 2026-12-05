@@ -19,7 +19,7 @@ export function recordInteractiveInspection({ call, authority, request, output, 
   index.recordEvidenceRefs({ evidenceRef, evidenceRefs: [evidenceRef], planId: receipt.execution.planId, conversationId: receipt.conversationId,
     toolCallId: receipt.toolCallId, capabilityId: 'local.interactive.inspect', toolName: 'inspect_interactive_result',
     createdAt: receipt.observedAt, interactiveInspection: receipt }, { durable: true });
-  const actual = index.findEvidenceIndexRecords([evidenceRef]).find(row => row.evidenceRef === evidenceRef);
+  const actual = index.findEvidenceIndexRecords([evidenceRef], receipt.execution.planId).find(row => row.evidenceRef === evidenceRef);
   if (!actual?.interactiveInspection || encode(actual.interactiveInspection) !== encode(receipt)) throw problem('interactive_inspection_index_unconfirmed');
   guard(); return evidenceRef;
 }

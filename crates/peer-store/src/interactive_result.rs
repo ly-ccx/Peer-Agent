@@ -15,7 +15,6 @@ use std::path::Path;
 mod cleanup;
 mod local;
 pub use cleanup::{InteractiveCleanupRequest, read_interactive_cleanup_receipt};
-mod portable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractiveReadError(&'static str);
@@ -42,15 +41,7 @@ pub fn read_interactive_result(
         return Err(InteractiveReadError("interactive_reference_invalid"));
     }
     let profile = profile_identity(home, &reference.owner).ok_or(DENIED)?;
-    let result = match local::read_local(home, reference)? {
-        Some(summary) => summary,
-        None => {
-            let portable = portable::read_portable(home, reference).ok_or(UNAVAILABLE)?;
-            // A newly registered local version, pending operation or tombstone
-            // still takes precedence over an already-read portable summary.
-            local::read_local(home, reference)?.unwrap_or(portable)
-        }
-    };
+    let result = local::read_local(home, reference)?.ok_or(UNAVAILABLE)?;
     if profile_identity(home, &reference.owner).as_ref() != Some(&profile) {
         return Err(DENIED);
     }

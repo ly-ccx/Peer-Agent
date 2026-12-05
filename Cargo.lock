@@ -2287,6 +2287,7 @@ dependencies = [
  "iana-time-zone",
  "image",
  "peer-protocol",
+ "peer-store",
  "proptest",
  "regex",
  "rusqlite",

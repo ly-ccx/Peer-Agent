@@ -1,3 +1,4 @@
+import { subscribeVisibleClock } from '../state/visibleClock';
 import { MotionSurface } from '../components/MotionSurface';
 import { useInteractionLayer } from '../hooks/useInteractionLayer';
 import { watchVisualMotion } from '../state/visualMotion';
@@ -173,8 +174,10 @@ function useLiveDurationMs(item: TaskOverviewItem): number | undefined {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!isLive) return undefined;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    return subscribeVisibleClock(now => {
+      setNowMs(now);
+      return 1000;
+    });
   }, [isLive, item.taskId]);
   if (!isLive || typeof snapshotRef.current.durationMs !== 'number') return item.durationMs;
   return snapshotRef.current.durationMs + Math.max(0, nowMs - snapshotRef.current.capturedAt);

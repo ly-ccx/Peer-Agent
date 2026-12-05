@@ -64,7 +64,7 @@ export function seedClassicUiFixture({ home }) {
 }
 
 /** Inactive legacy surfaces: bundle the actual components without adding a product route. */
-async function buildLegacyComponentFixture({ captureDirectory, classicFixture }) {
+export async function buildLegacyComponentFixture({ captureDirectory, classicFixture }) {
   const { build } = await import('vite');
   const desktop = fileURLToPath(new URL('..', import.meta.url));
   const output = path.join(captureDirectory, 'legacy-components');
