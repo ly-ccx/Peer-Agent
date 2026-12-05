@@ -96,18 +96,9 @@ pub struct OutboxMessage<'a> {
     pub packet: &'a [u8],
 }
 pub struct OutboxDelivery<'a> {
-    pub envelope: &'a mut BotBusDeliveryEnvelope,
+    pub envelope: &'a BotBusDeliveryEnvelope,
     pub can_wake: bool,
     pub priority: u8,
-}
-pub struct BroadcastCoalescing {
-    ready: i64,
-    pending: HashMap<String, (String, u32)>,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum DeliveryWrite {
-    Inserted,
-    Merged,
 }
 
 // SQLite arbitrates across processes. Admit one local writer at a time so
@@ -313,88 +304,11 @@ impl BusTransaction<'_> {
         });
         Ok(seq)
     }
-    /// Find the earliest still-coalescible envelope per target while the
-    /// caller holds the same IMMEDIATE transaction that writes the fan-out.
-    pub fn broadcast_coalescing(
-        &self,
-        targets: &[&str],
-        envelope: &BotBusDeliveryEnvelope,
-        can_wake: bool,
-        window_ms: u16,
-    ) -> Result<BroadcastCoalescing> {
-        let topic = envelope.topic.ok_or(wire::INVALID)?.as_str();
-        if !(250..=1000).contains(&window_ms) {
-            return Err(wire::INVALID.into());
-        }
-        let now = envelope.received_at_ms;
-        let mut pending = HashMap::new();
-        if !targets.is_empty() {
-            let targets = serde_json::to_string(targets).map_err(|_| wire::INVALID)?;
-            let mut query = self.sql.prepare_cached(
-                "SELECT d.recipient,d.id,d.coalesced
-                 FROM json_each(?1) AS target CROSS JOIN bus_deliveries d INDEXED BY delivery_merge
-                 JOIN bus_messages m ON m.id=d.message
-                 WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
-                   AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
-                   AND m.issuer=?6 ORDER BY d.ready,d.id",
-            )?;
-            let mut rows = query.query(params![
-                targets,
-                topic,
-                envelope.correlation_id,
-                now,
-                can_wake,
-                envelope.verified_sender.bot_id
-            ])?;
-            while let Some(row) = rows.next()? {
-                pending
-                    .entry(row.get(0)?)
-                    .or_insert((row.get(1)?, row.get(2)?));
-            }
-        }
-        Ok(BroadcastCoalescing {
-            ready: now.saturating_add(i64::from(window_ms)),
-            pending,
-        })
-    }
-
-    pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<DeliveryWrite> {
-        self.write_delivery(message, delivery, None)
-    }
-
-    pub fn deliver_broadcast(
-        &self,
-        message: &str,
-        delivery: OutboxDelivery<'_>,
-        coalescing: &mut BroadcastCoalescing,
-    ) -> Result<DeliveryWrite> {
-        self.write_delivery(message, delivery, Some(coalescing))
-    }
-
-    fn write_delivery(
-        &self,
-        message: &str,
-        delivery: OutboxDelivery<'_>,
-        coalescing: Option<&mut BroadcastCoalescing>,
-    ) -> Result<DeliveryWrite> {
+    pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<()> {
         let env = delivery.envelope;
         let now = env.received_at_ms;
         let topic = env.topic.as_ref().map(wire::BroadcastTopic::as_str);
-        let ready = coalescing.as_ref().map_or(now, |batch| batch.ready);
         let mut bytes = self.delivery_bytes.borrow_mut();
-        if let Some((mut id, count)) =
-            coalescing.and_then(|batch| batch.pending.remove(&env.recipient_bot_id))
-        {
-            let count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
-            std::mem::swap(&mut env.delivery_id, &mut id);
-            let original_count = std::mem::replace(&mut env.coalesced_count, count);
-            let encoded = encode_delivery(env, &mut bytes);
-            std::mem::swap(&mut env.delivery_id, &mut id);
-            env.coalesced_count = original_count;
-            encoded?;
-            self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes.as_slice(),count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
-            return Ok(DeliveryWrite::Merged);
-        }
         encode_delivery(env, &mut bytes)?;
         let recipient = &env.recipient_bot_id;
         let inserted = self.execute(
@@ -402,7 +316,7 @@ impl BusTransaction<'_> {
              SELECT ?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13
              WHERE NOT EXISTS(SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox WHERE recipient=?3 AND expires>?14
                  AND state IN ('pending','delivering','awaiting_async_reply') LIMIT 1 OFFSET 63)",
-            params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,ready,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes.as_slice(),now],
+            params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,now,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes.as_slice(),now],
         )?;
         if inserted == 0 {
             return Err("BUS_INBOX_FULL".into());
@@ -411,9 +325,9 @@ impl BusTransaction<'_> {
             self.changes
                 .borrow_mut()
                 .wakes
-                .push((recipient.clone(), ready));
+                .push((recipient.clone(), now));
         }
-        Ok(DeliveryWrite::Inserted)
+        Ok(())
     }
     pub fn claim(&self, recipient: &str, now: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
         let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
@@ -449,8 +363,10 @@ fn encode_delivery(envelope: &BotBusDeliveryEnvelope, bytes: &mut Vec<u8>) -> Re
     Ok(())
 }
 
+mod broadcast;
 mod leases;
 mod lifecycle;
+pub use broadcast::BroadcastRecipient;
 pub use leases::{LeaseChange, LeaseRequest, StoredLease, WorkerRegistration};
 pub use lifecycle::{AuditEvent, DeliveryAction};
 

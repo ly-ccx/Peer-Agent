@@ -195,6 +195,46 @@ fn adr151_broadcast_routing_observes_local_and_external_commits() {
 }
 
 #[test]
+fn adr151_full_inbox_rolls_back_broadcast_fanout() {
+    let f = Fixture::new(3);
+    let _workers = heavy_workers(&f);
+    let at = now();
+    for i in 0..64 {
+        let mail = serde_json::from_value(json!({
+            "recipientBotId": f.ids[1], "mailKind": "status", "title": "Build status",
+            "summary": "In progress", "idempotencyKey": format!("inbox-{i}")
+        }))
+        .unwrap();
+        BotMailHub(&f.bus)
+            .send_at(&f.ids[0], "build", None, mail, at - (64 - i) * 4000)
+            .unwrap();
+    }
+
+    let correlation = wire::new_id().unwrap();
+    let publish = || f.publish(0, &correlation, "deliver-to-both", false);
+    assert_eq!(publish().unwrap_err().code, "BUS_INBOX_FULL");
+    f.bus
+        .store
+        .transaction(|tx| {
+            assert!(tx.replay(&f.ids[0], "deliver-to-both", now())?.is_none());
+            assert!(tx.read_passive(&f.ids[2], now() + 1000)?.is_empty());
+            tx.mute(&f.ids[1], true, now())
+        })
+        .unwrap();
+
+    assert_eq!(publish().unwrap()["recipients"], 1);
+    let delivered = f
+        .bus
+        .store
+        .transaction(|tx| tx.read_passive(&f.ids[2], now() + 1000))
+        .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].correlation_id, correlation);
+    assert_eq!(delivered[0].verified_sender.bot_id, f.ids[0]);
+    assert_eq!(delivered[0].recipient_bot_id, f.ids[2]);
+}
+
+#[test]
 fn adr151_p01_p02() {
     let _stress = BUS_STRESS_WORKLOAD
         .lock()
@@ -207,6 +247,7 @@ fn adr151_p01_p02() {
     let mut outside_commit = Vec::new();
     let mut before_admission = Vec::new();
     let mut transaction_body = Vec::new();
+    let mut paired = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
         let start = Instant::now();
@@ -220,8 +261,11 @@ fn adr151_p01_p02() {
         filtering.push(elapsed);
         wal_sync.push(commit);
         outside_commit.push(elapsed.saturating_sub(commit));
-        before_admission.push(timing.admitted.duration_since(start));
-        transaction_body.push(timing.started.duration_since(timing.admitted));
+        let admission = timing.admitted.duration_since(start);
+        let body = timing.started.duration_since(timing.admitted);
+        before_admission.push(admission);
+        transaction_body.push(body);
+        paired.push((elapsed, admission, body, commit));
     }
     let p02 = pct(&mut filtering, 95);
     let wal = pct(&mut wal_sync, 95);
@@ -257,6 +301,13 @@ fn adr151_p01_p02() {
     } else {
         2.0
     };
+    if p02 >= p02_limit {
+        paired.sort_unstable_by_key(|sample| sample.0);
+        println!(
+            "slowest P02 samples (total, admission, transaction body, COMMIT) {:?}",
+            &paired[paired.len() - 6..]
+        );
+    }
     assert!(
         p02 < p02_limit,
         "P02 p95 {p02:.6} ms exceeds {p02_limit} ms"

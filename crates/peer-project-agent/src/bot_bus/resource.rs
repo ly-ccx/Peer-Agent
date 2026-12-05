@@ -89,7 +89,7 @@ fn notify_change(
             if muted.contains("*") || muted.contains(&bot) || muted.contains(&l.holder) {
                 continue;
             }
-            let mut env = Delivery {
+            let env = Delivery {
                 kind: wire::EnvelopeKind::Broadcast,
                 mail: wire::MailKind::Question,
                 topic: Some(topic(l.resource)),
@@ -113,7 +113,7 @@ fn notify_change(
             tx.deliver(
                 &id,
                 OutboxDelivery {
-                    envelope: &mut env,
+                    envelope: &env,
                     can_wake: true,
                     priority: 3,
                 },
