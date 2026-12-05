@@ -930,6 +930,16 @@ mod tests {
                 None,
             );
             let cards = crate::cards::project_workspace_cards(home.path(), scope, &[], at).unwrap();
+            let attention = host
+                .directory()
+                .list_attention(
+                    Some(scope),
+                    &std::collections::HashMap::from([(
+                        scope.clone(),
+                        host.supervisor().list_bot_sessions(scope),
+                    )]),
+                )
+                .unwrap();
             let matter_detail = MatterService::new(home.path())
                 .get(scope, matter, &DetailPage::default())
                 .unwrap();
@@ -958,6 +968,15 @@ mod tests {
                     .iter()
                     .find(|row| row["sessionId"] == session_id)
                     .unwrap();
+                let attention_card = attention
+                    .iter()
+                    .find_map(|item| {
+                        item.card
+                            .as_ref()
+                            .filter(|card| card["refs"]["approvalId"] == session_id)
+                    })
+                    .unwrap();
+                assert_eq!(card, attention_card);
                 for row in [summary, &detail, card, run] {
                     assert_eq!(row.get("runtimeIdentity"), expected, "{row}");
                 }
