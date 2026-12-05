@@ -228,7 +228,10 @@ impl ProjectHostRuntime {
                                 Err(e) => (false, Some(e.code.into())),
                             }
                         }
-                        Ok(Err(e)) => (false, Some(e)),
+                        Ok(Err(super::RoleLoadFailure::Model(detail))) => (false, Some(detail)),
+                        Ok(Err(super::RoleLoadFailure::Runtime(denied))) => {
+                            (false, Some(denied.code.into()))
+                        }
                         Err(_) => (false, Some("MODEL_TIMEOUT".into())),
                     };
                     if let Err(e) = bus_for_turn.finish_deliveries(&batch, busy, error.as_deref()) {

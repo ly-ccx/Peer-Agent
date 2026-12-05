@@ -642,14 +642,22 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     if !is_valid_workspace_id(workspace_id) {
         return Ok(ok_fail("INVALID_INPUT"));
     }
+    let runtime_override = match params.get("runtimeOverride") {
+        None => None,
+        Some(value) => {
+            match serde_json::from_value::<peer_protocol::runtime_harness::RuntimeBinding>(
+                value.clone(),
+            ) {
+                Ok(binding) if binding.validate().is_ok() => Some(binding),
+                _ => return Ok(ok_fail("invalid_runtime_binding")),
+            }
+        }
+    };
     let host = ctx.project_host.host();
-    if host
-        .profiles()
-        .read(workspace_id)
-        .filter(BotProfile::is_active)
-        .is_none()
-    {
-        return Ok(ok_fail("NOT_FOUND"));
+    match host.profiles().read_strict(workspace_id) {
+        Ok(Some(profile)) if profile.is_active() => (),
+        Ok(_) => return Ok(ok_fail("NOT_FOUND")),
+        Err(error) => return Ok(ok_fail(error.code)),
     }
 
     let input_id = params
@@ -827,8 +835,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         history_confirmed: None,
     };
     let input_result = match matter_id {
-        Some(id) => host.submit_matter_input(&input_request, id),
-        None => host.submit_user_input_full(&input_request),
+        Some(id) => {
+            host.submit_matter_input_with_runtime(&input_request, id, runtime_override.as_ref())
+        }
+        None => host.submit_user_input_with_runtime(&input_request, runtime_override.as_ref()),
     };
     let input = match input_result {
         Ok(i) => i,

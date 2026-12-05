@@ -243,7 +243,13 @@ impl ProjectHostRuntime {
             } else {
                 RoutineRunStatus::Failed
             };
-            run.reason = Some("MODEL_UNAVAILABLE".into());
+            run.reason = Some(
+                match model {
+                    Ok(Err(error)) => error.code(),
+                    _ => "MODEL_PREPARATION_TIMEOUT",
+                }
+                .into(),
+            );
             self.publish_routine(&service, &run).await;
             return;
         };

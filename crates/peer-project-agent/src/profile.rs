@@ -230,6 +230,8 @@ pub struct BotProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_binding: Option<peer_protocol::runtime_harness::RuntimeBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_policy: Option<BotCapabilityPolicy>,
     #[serde(default = "default_status")]
     pub status: String,
@@ -388,10 +390,7 @@ impl BotProfileStore {
         self.read_strict(workspace_id).ok().flatten()
     }
 
-    pub(crate) fn read_strict(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Option<BotProfile>, ProjectError> {
+    pub fn read_strict(&self, workspace_id: &str) -> Result<Option<BotProfile>, ProjectError> {
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
@@ -406,7 +405,14 @@ impl BotProfileStore {
             return Err(corrupt());
         }
         let raw = fs::read(&target).map_err(|_| corrupt())?;
-        let parsed: BotProfile = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
+        let document: Value = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
+        if let Some(value) = document.get("runtimeBinding") {
+            let binding: peer_protocol::runtime_harness::RuntimeBinding =
+                serde_json::from_value(value.clone())
+                    .map_err(|_| ProjectError::code("invalid_runtime_binding"))?;
+            binding.validate().map_err(ProjectError::code)?;
+        }
+        let parsed: BotProfile = serde_json::from_value(document).map_err(|_| corrupt())?;
         if parsed.workspace_id != workspace_id || parsed.display_name.is_empty() {
             return Err(corrupt());
         }
@@ -527,6 +533,10 @@ impl BotProfileStore {
                         return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
                     }
                 }
+                target.remove("runtimeBinding");
+                if let Some(binding) = stored.get("runtimeBinding") {
+                    target.insert("runtimeBinding".into(), binding.clone());
+                }
                 target.remove("memoryEnabled");
                 if let Some(flag) = stored.get("memoryEnabled") {
                     if !flag.is_boolean() {
@@ -594,6 +604,7 @@ impl BotProfileStore {
             acceptance_policy: None,
             auto_handoff_on_policy_accept: false,
             model_policy: None,
+            runtime_binding: None,
             capability_policy: None,
             status: "active".to_owned(),
             readme_offer: None,
@@ -677,6 +688,54 @@ impl BotProfileStore {
             &lock,
             true,
         )
+    }
+
+    /// Apply only the binding to the document re-read under the shared profile
+    /// lock. Other profile writers preserve this independently owned field.
+    pub fn set_runtime_binding(
+        &self,
+        workspace: &str,
+        binding: Option<peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<BotProfile, ProjectError> {
+        if !is_valid_workspace_id(workspace) {
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
+        }
+        let lock = self.lock_profile(workspace, true)?;
+        let mut current = self
+            .read_strict(workspace)?
+            .filter(|p| p.is_active())
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if let Some(binding) = &binding {
+            peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
+                .map_err(ProjectError::code)?;
+            if binding.model.is_some() || binding.effort.is_some() {
+                let home = self
+                    .projects_dir
+                    .parent()
+                    .ok_or_else(|| ProjectError::code("invalid_data_home"))?;
+                for role in ["project_agent", "session_worker"] {
+                    peer_runtime::model_catalog::resolve_harness_model(
+                        home,
+                        role,
+                        current.model_policy.as_ref(),
+                        binding,
+                    )
+                    .map_err(|e| ProjectError::new(e.code, e.detail))?;
+                }
+            }
+        }
+        if current.runtime_binding == binding {
+            return Ok(current);
+        }
+        current.runtime_binding = binding;
+        current.updated_at = Some(now_iso());
+        let mut bytes = serde_json::to_vec_pretty(&current)
+            .map_err(|_| ProjectError::code("SERIALIZE_ERROR"))?;
+        bytes.push(b'\n');
+        crate::atomic_write_guarded(&self.profile_file(workspace), &bytes, || {
+            Ok(lock.check_owned()?)
+        })?;
+        Ok(current)
     }
 
     /// Persist updates to an existing bot profile, preserving immutable `createdAt`.
@@ -1163,6 +1222,41 @@ mod tests {
             serde_json::to_string_pretty(&serde_json::to_value(profile).unwrap()).unwrap();
         encoded.push('\n');
         assert_eq!(encoded.as_bytes(), original.as_bytes());
+    }
+
+    #[test]
+    fn stale_profile_save_preserves_concurrent_runtime_patch() {
+        let dir = tempdir().unwrap();
+        let store = BotProfileStore::new(dir.path());
+        let ws = "a28421b8-08eb-4d5b-8301-9a782ad86787";
+        let (mut stale, _) = store
+            .create(&CreateBotProfile {
+                workspace_id: ws,
+                display_name: "Before",
+                managed: false,
+                agent_conversation_id: "chat",
+                avatar_salt: "",
+            })
+            .unwrap();
+        let binding = peer_protocol::runtime_harness::RuntimeBinding::default();
+        stale.display_name = "After".into();
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.save(stale).unwrap());
+            scope.spawn(|| {
+                store
+                    .set_runtime_binding(ws, Some(binding.clone()))
+                    .unwrap()
+            });
+        });
+        let current = store.read_strict(ws).unwrap().unwrap();
+        assert_eq!(current.display_name, "After");
+        assert_eq!(current.runtime_binding.as_ref(), Some(&binding));
+        store.set_runtime_binding(ws, None).unwrap();
+        assert!(
+            !std::fs::read_to_string(store.profile_file(ws))
+                .unwrap()
+                .contains("runtimeBinding")
+        );
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub mod routine_migration;
 pub mod routine_schedule;
 pub mod routines;
 pub mod runner;
+mod runtime_binding;
 pub mod scheduler;
 mod search_cache;
 pub mod search_index;

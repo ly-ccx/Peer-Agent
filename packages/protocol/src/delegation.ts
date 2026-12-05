@@ -470,6 +470,7 @@ export type ProjectInputAttachment = {
 );
 
 export interface ProjectInput {
+  readonly runtimeOverride?: import('./project.ts').RuntimeBinding;
   readonly inputId: string;
   readonly workspaceId: string;
   readonly surface: InputSurface;

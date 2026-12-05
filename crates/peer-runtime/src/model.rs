@@ -196,6 +196,11 @@ impl NativeModel {
             .map_err(|_| ModelError::new("model_request_invalid"))
     }
 
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.generation
+            .supports_reasoning
+            .then_some(self.generation.effort.as_str())
+    }
     pub fn model_id(&self) -> &str {
         &self.model
     }

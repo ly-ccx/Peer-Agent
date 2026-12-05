@@ -64,6 +64,7 @@ mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
+mod runtime_identity;
 mod verification;
 mod worktree_lifecycle;
 pub(crate) use worktree_lifecycle::{
@@ -2782,6 +2783,45 @@ impl SessionSupervisor {
         detail: &str,
         holds_lease: bool,
     ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(workspace_id, session_id, code, detail, holds_lease, None)
+    }
+
+    pub fn fail_runtime_admission(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        denied: &peer_runtime::harness::RuntimeDenied,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        let message = denied
+            .blockers
+            .iter()
+            .map(|b| b.reason.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            denied.code,
+            if message.is_empty() {
+                denied.code
+            } else {
+                &message
+            },
+            holds_lease,
+            Some(denied),
+        )
+    }
+
+    fn fail_session_with_receipt(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        code: &str,
+        detail: &str,
+        holds_lease: bool,
+        denied: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -2789,10 +2829,16 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
-        self.fail_plan(&mut plan, code, detail)
+        self.fail_plan(&mut plan, code, detail, denied)
     }
 
-    fn fail_plan(&self, plan: &mut Value, code: &str, detail: &str) -> Result<bool, ProjectError> {
+    fn fail_plan(
+        &self,
+        plan: &mut Value,
+        code: &str,
+        detail: &str,
+        denied: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2811,6 +2857,9 @@ impl SessionSupervisor {
             "message": detail,
             "at": at,
         });
+        if let Some(receipt) = denied {
+            plan["failure"]["runtimeAdmission"] = json!(receipt);
+        }
         let mut failed_tasks = 0usize;
         if let Some(tasks) = plan["tasks"].as_array_mut() {
             for t in tasks {
@@ -2860,6 +2909,7 @@ impl SessionSupervisor {
                 error
                     .failure_message()
                     .unwrap_or("The host could not run the delegated task."),
+                None,
             )?;
             return Ok(());
         }
@@ -3104,10 +3154,11 @@ impl SessionSupervisor {
                     return Err(ProjectError::code("INVALID_PLAN"));
                 }
             };
-            let bot_cap_policy = self
-                .profiles
-                .read(workspace_id)
-                .and_then(|p| p.capability_policy);
+            let profile = self.profiles.read_strict(workspace_id)?;
+            let frozen_runtime = self
+                .worker_runtime_identity(&plan, profile.as_ref(), worker_model, &owns_lease)
+                .await?;
+            let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
                 &target_ws,
@@ -3394,6 +3445,11 @@ impl SessionSupervisor {
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
+                .with_worker_runtime(
+                    frozen_runtime.clone(),
+                    workspace_id,
+                    origin["matterId"].as_str(),
+                )
                 .with_delegated_attachments(input_attachments, move |attachment| {
                     crate::attachments::resolve_workspace_image_data_url(
                         &image_home,
@@ -3600,6 +3656,26 @@ impl SessionSupervisor {
                     return Err(err.into());
                 }
             };
+            if let Some(error) = &conv_out.model_error
+                && let Some(receipt) = crate::runtime_binding::interruption(
+                    &self.data_home,
+                    worker_model.provider_id(),
+                    &frozen_runtime,
+                    &conv_out.session_id,
+                    origin["matterId"].as_str(),
+                    error,
+                )
+            {
+                let _guard = self.transition_lock()?;
+                let mut latest = self.read_plan(&plan_id)?;
+                if owns_lease()
+                    && latest["delegationOrigin"]["runtimeAdmission"]["identity"]["attemptId"]
+                        == frozen_runtime.attempt_id
+                {
+                    latest["delegationOrigin"]["usageInterruption"] = receipt;
+                    self.write_plan(&latest)?;
+                }
+            }
             if conv_out.error == Some("execution_resource_waiting") {
                 let _transition = self.transition_lock()?;
                 let mut current = self.read_plan(&plan_id)?;

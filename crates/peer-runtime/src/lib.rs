@@ -21,6 +21,7 @@ mod execution_budget;
 pub mod git_probe;
 pub mod git_read;
 pub mod goal_facts;
+pub mod harness;
 pub mod hook_policy;
 mod hook_process;
 pub mod http_fetch;
@@ -43,6 +44,7 @@ pub mod subscription_quota;
 pub mod system_context;
 pub mod tool_markup;
 pub mod usage_accounting;
+pub mod usage_snapshot;
 pub use cognition::{
     build_compaction_summary_input, build_structural_compaction_summary, compaction_summary_prompts,
 };
