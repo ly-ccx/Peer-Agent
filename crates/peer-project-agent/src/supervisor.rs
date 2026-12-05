@@ -3077,10 +3077,12 @@ impl SessionSupervisor {
                     return Err(ProjectError::code("INVALID_PLAN"));
                 }
             };
-            let bot_cap_policy = self
-                .profiles
-                .read(workspace_id)
-                .and_then(|p| p.capability_policy);
+            let profile = self.profiles.read_strict(workspace_id)?;
+            if let Some(binding) = profile.as_ref().and_then(|p| p.runtime_binding.as_ref()) {
+                peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
+                    .map_err(ProjectError::code)?;
+            }
+            let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
                 &target_ws,

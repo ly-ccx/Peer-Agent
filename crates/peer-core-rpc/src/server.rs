@@ -1426,6 +1426,9 @@ impl ServerContext {
             "classic.conversations.addUsage" => {
                 classic_conversations::handle_add_usage(self, params)
             }
+            "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
+            "runtime.list" => crate::runtime_rpc::list(params),
+            "runtime.probe" => crate::runtime_rpc::probe(params).await,
             "classic.usage.stats" => classic_usage::handle_stats(self, params),
             "classic.usage.daily" => classic_usage::handle_daily(self, params),
             "classic.usage.day" => classic_usage::handle_day(self, params),

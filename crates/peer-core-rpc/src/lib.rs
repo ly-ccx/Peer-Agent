@@ -29,6 +29,7 @@ mod project_io;
 mod project_matter;
 pub mod protocol;
 mod routines;
+mod runtime_rpc;
 pub mod server;
 mod transport;
 mod vault;

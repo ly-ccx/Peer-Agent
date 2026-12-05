@@ -122,6 +122,8 @@ mod transcript;
 pub use transcript::{TranscriptError, TranscriptLimit, TranscriptLimits, TranscriptReader};
 pub mod channel_budget;
 pub mod matter;
+pub mod usage_accounts;
+pub mod usage_index;
 pub mod usage_queries;
 
 pub(crate) use files::identity;

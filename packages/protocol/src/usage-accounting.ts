@@ -46,7 +46,7 @@ export interface RuntimeTurnUsage extends UsageAmounts {
 
 /** ADR131 canonical billing snapshot. It never seeds context or proves execution. */
 export interface NativeRuntimeUsageSnapshot {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly knownAmountsOnly: true;
   readonly workId: string;
   readonly execution: SessionExecutionIdentity;
@@ -55,6 +55,16 @@ export interface NativeRuntimeUsageSnapshot {
   readonly attribution: {
     readonly id: string; readonly streamId: string; readonly at: string;
     readonly modelProviderId: string; readonly model: string; readonly groupId?: string | null;
+    readonly runtimeKind?: import('./project.ts').RuntimeKind;
+    readonly runtimeInstanceId?: string;
+    readonly botId?: string;
+    readonly matterId?: string;
+    readonly accountScope?: string;
+    readonly accountUsageRevision?: string;
+    readonly runId?: string;
+    readonly turnId?: string;
+    readonly attemptId?: string;
+    readonly source?: 'peer_provider' | 'runtime_protocol';
     readonly role: 'work_session'; readonly workspaceId: string;
     readonly providerName?: string | null; readonly estimatedCostUsd?: number | null; readonly pricingSource?: string | null;
   };

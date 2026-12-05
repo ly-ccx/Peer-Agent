@@ -1,0 +1,122 @@
+//! The control plane selects an engine by identity. Executable paths, arguments,
+//! environment variables and authorization never cross this contract.
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    #[default]
+    Peer,
+    Codex,
+    ClaudeCode,
+    Acp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeBinding {
+    pub kind: RuntimeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_product_id: Option<String>,
+}
+
+impl RuntimeBinding {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for id in [
+            &self.model,
+            &self.effort,
+            &self.profile_override,
+            &self.acp_product_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !(1..=256).contains(&id.len())
+                || !id.as_bytes()[0].is_ascii_alphanumeric()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".:_-/".contains(&b))
+                || id
+                    .split('/')
+                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
+            {
+                return Err("invalid_runtime_binding");
+            }
+        }
+        if self.acp_product_id.is_some() != (self.kind == RuntimeKind::Acp)
+            || self
+                .profile_override
+                .as_deref()
+                .is_some_and(|id| id.contains(['/', ':']))
+        {
+            return Err("invalid_runtime_binding");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalBridge {
+    Host,
+    Callback,
+    Sandbox,
+    ReadOnly,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSource {
+    Subscription,
+    ApiLedger,
+    Log,
+    Combined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCapabilities {
+    pub supports_direct_chat: bool,
+    pub supports_persistent_thread: bool,
+    pub supports_mid_turn_steer: bool,
+    pub supports_approval_bridge: ApprovalBridge,
+    pub supports_mcp_passthrough: bool,
+    pub supports_browser_native: bool,
+    pub supports_resume: bool,
+    pub supports_cancel: bool,
+    pub quota_source: QuotaSource,
+    pub models: Vec<String>,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeProbeResult {
+    pub kind: RuntimeKind,
+    pub instance_id: String,
+    pub version: Option<String>,
+    pub protocol: Option<String>,
+    pub capabilities: Option<RuntimeCapabilities>,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeFrozenIdentity {
+    pub run_runtime_kind: RuntimeKind,
+    pub runtime_instance_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub profile_revision: Option<String>,
+    pub account_scope: Option<String>,
+    pub account_usage_revision: Option<String>,
+    pub worktree_id: Option<String>,
+    pub run_id: String,
+    pub turn_id: String,
+    pub attempt_id: String,
+}
