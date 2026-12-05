@@ -34,6 +34,7 @@ function seedPlan() {
   const plan = store.createPlan({
     title: '重构鉴权',
     goal: '把鉴权抽到独立模块',
+    conversationId: 'conv-refactor',
     successCriteria: ['全部测试通过'],
     tasks: [
       { taskId: 't1', order: 0, title: '抽接口', status: 'pending', evidenceRefs: [] },
@@ -74,7 +75,7 @@ describe('local goal provider', () => {
   });
 
   it('records completed worker evidence while explicitly deferring semantic self-review to the host', async () => {
-    const plan = store.createPlan({ title: '只读报告', goal: '核查目录',
+    const plan = store.createPlan({ title: '只读报告', goal: '核查目录', conversationId: 'conv-report',
       successCriteria: [{ id: 'quality', kind: 'model_review', description: '报告完整' }],
       tasks: [{ taskId: 'inspect', title: '读取目录', status: 'pending', evidenceRefs: [] }] });
     store.recordApproval(plan.planId, { decision: 'approve' });

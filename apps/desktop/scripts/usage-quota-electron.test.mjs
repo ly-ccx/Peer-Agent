@@ -408,14 +408,18 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   assert.equal(await page.evaluate(() => localStorage.getItem('peer.usage.local-logs')), '[]');
 
   for (const locale of ['zh-CN', 'en-US']) {
-    for (const view of ['update', 'install']) {
-      await ready(view, 'light', locale);
+    for (const [view, theme] of [['update', 'light'], ['install', 'light'], ['update', 'dark'], ['install', 'dark']]) {
+      await ready(view, theme, locale);
       await page.locator('.bot-upgrade').waitFor();
+      await page.evaluate(() => document.fonts.ready);
       const footer = await page.evaluate(footerMetrics);
-      metrics[`${view}-240-${locale}`] = footer;
-      assert.ok(footer.version.right <= footer.upgrade.x);
-      assert.ok(footer.version.scrollWidth <= footer.version.clientWidth);
-      assert.ok(footer.upgrade.right <= footer.footer.right);
+      const name = `${view}-240-${locale}${theme === 'dark' ? '-dark' : ''}`;
+      metrics[name] = footer;
+      const details = JSON.stringify({ view, theme, locale, ...footer });
+      assert.ok(footer.version.right <= footer.upgrade.x, details);
+      assert.ok(footer.version.scrollWidth <= footer.version.clientWidth, details);
+      assert.ok(footer.upgrade.right <= footer.footer.right, details);
+      await capture(`${name}.png`);
     }
   }
   metrics.pageErrors = errors;

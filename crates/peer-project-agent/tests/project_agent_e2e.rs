@@ -11696,6 +11696,46 @@ async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
     );
 }
 
+#[test]
+fn mock_model_preserves_the_first_response_after_partial_http_requests() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+
+    let server = start_mock_server(vec![Box::new(|request| {
+        assert_eq!(request, &json!({"complete": true}));
+        sse_text("first response")
+    })]);
+    let (address, _) = server
+        .endpoint
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    for partial in [
+        "POST /chat/completions HTTP/1.1\r\n",
+        "POST /chat/completions HTTP/1.1\r\nContent-Length: 17\r\n\r\n{",
+    ] {
+        let mut connection = TcpStream::connect(address).unwrap();
+        connection.write_all(partial.as_bytes()).unwrap();
+    }
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    connection
+        .write_all(
+            b"POST /chat/completions HTTP/1.1\r\nContent-Length: 17\r\n\r\n{\"complete\":true}",
+        )
+        .unwrap();
+    let mut response = String::new();
+    connection.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.contains("first response"));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn working_plan_projects_worker_progress_and_archives_on_in_place_followup() {
     let home = tempdir().unwrap();

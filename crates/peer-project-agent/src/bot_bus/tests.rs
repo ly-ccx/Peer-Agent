@@ -125,6 +125,33 @@ fn heavy_workers(f: &Fixture) -> Vec<resource::WorkerPermit> {
 }
 
 #[test]
+fn borrowed_broadcast_worker_snapshot_preserves_the_durable_wire_fields() {
+    let workers = [WorkerRegistration {
+        id: "worker".into(),
+        bot: "recipient".into(),
+        session: "session".into(),
+        title: "Check \"release\"".into(),
+        resource_tags: vec!["gpu".into(), "cargo".into()],
+        started: 500,
+        host: "host".into(),
+    }];
+    let borrowed = wire::RecipientLocalSnapshot {
+        active_workers: [workers[0].snapshot(3_200)],
+    };
+    let bytes = serde_json::to_vec(&borrowed).unwrap();
+    assert_eq!(
+        bytes,
+        serde_json::to_vec(&worker_snapshot(&workers, 3_200)).unwrap()
+    );
+    let decoded: wire::RecipientLocalSnapshot = serde_json::from_slice(&bytes).unwrap();
+    let worker = &decoded.active_workers[0];
+    assert_eq!(worker.run_id, "session");
+    assert_eq!(worker.task_title, "Check \"release\"");
+    assert_eq!(worker.elapsed_sec, 2);
+    assert_eq!(worker.resource_tags, ["gpu", "cargo"]);
+}
+
+#[test]
 fn adr151_g03_p06() {
     let _stress = BUS_STRESS_WORKLOAD
         .lock()
@@ -328,6 +355,14 @@ fn adr151_process_participant() {
     let p = plan(&bot, "from-other-host");
     supervisor.save_plan_json(&p).unwrap();
     let bus = scheduler.bus().unwrap();
+    // Process startup can outlast the expiry case's short lease on Windows.
+    // Advertise readiness after opening the shared store and queueing the plan.
+    std::fs::write(home.join("child-ready"), "ready").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !home.join("lease-armed").exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         supervisor
             .promote_queued(&bot, host.holds_lease(&bot))
@@ -434,6 +469,22 @@ fn adr151_g04_g05_g06_real_process_admission() {
             .spawn()
             .unwrap();
         let until = Instant::now() + Duration::from_secs(10);
+        while !f.home.path().join("child-ready").exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if expire {
+            let r = resource
+                .request(a, "epoch", HostResourceKind::GpuExclusive, 800, false)
+                .unwrap();
+            assert!(r["lease"]["token"].as_u64().unwrap() > token);
+            assert_eq!(
+                resource.release(Some(a), id, token).unwrap()["released"],
+                false
+            );
+        }
+        std::fs::write(f.home.path().join("lease-armed"), "armed").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while !f.home.path().join("child-queued").exists() {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
@@ -446,16 +497,8 @@ fn adr151_g04_g05_g06_real_process_admission() {
         assert!(f.home.path().join("child-ran").exists());
         std::fs::remove_file(f.home.path().join("child-ran")).unwrap();
         std::fs::remove_file(f.home.path().join("child-queued")).unwrap();
-        if !expire {
-            let r = resource
-                .request(a, "epoch", HostResourceKind::GpuExclusive, 800, false)
-                .unwrap();
-            assert!(r["lease"]["token"].as_u64().unwrap() > token);
-            assert_eq!(
-                resource.release(Some(a), id, token).unwrap()["released"],
-                false
-            );
-        }
+        std::fs::remove_file(f.home.path().join("child-ready")).unwrap();
+        std::fs::remove_file(f.home.path().join("lease-armed")).unwrap();
     }
     println!(
         "G04 processes=2 blocked=1 concurrent_preemptions=0 resumed=1; G05 ttl_ms=800 deadlocks=0 resumed=1; G06 stale_effects=0"
@@ -949,6 +992,8 @@ fn adr151_g05_owner_process_exit_releases_waiting_host() {
         .env("PEER_BUS_TEST_RECIPIENT", &f.ids[1])
         .spawn()
         .unwrap();
+    wait("child-ready");
+    std::fs::write(f.home.path().join("lease-armed"), "armed").unwrap();
     wait("child-queued");
     assert!(!f.home.path().join("child-ran").exists());
     let start = Instant::now();

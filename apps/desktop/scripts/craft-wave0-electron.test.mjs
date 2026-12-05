@@ -73,6 +73,7 @@ function installFixtureApi() {
   let revision = 0;
   const subscribe = () => () => {};
   window.peerAgent = {
+    onShortcutsChanged: subscribe,
     onProjectAgentChanged: subscribe,
     onProjectAgentConversationChanged: subscribe,
     projectAgentListAttention: async () => ({ ok: true, items: [

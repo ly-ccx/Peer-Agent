@@ -4,7 +4,8 @@ CREATE TABLE bus_messages (
     idempotency_key TEXT NOT NULL,
     correlation TEXT NOT NULL,
     created INTEGER NOT NULL,
-    packet BLOB NOT NULL CHECK(length(packet) <= 65536)
+    packet BLOB NOT NULL CHECK(length(packet) <= 65536),
+    broadcast_context BLOB CHECK(length(broadcast_context) <= 65536)
 );
 CREATE INDEX message_replay ON bus_messages(issuer,idempotency_key,created DESC);
 CREATE INDEX message_retention ON bus_messages(created);
@@ -27,11 +28,11 @@ CREATE TABLE bus_deliveries (
     receipt BLOB CHECK(length(receipt) <= 16384),
     UNIQUE(message,recipient)
 );
-CREATE INDEX delivery_ready ON bus_deliveries(recipient,state,can_wake,ready);
-CREATE INDEX IF NOT EXISTS delivery_inbox ON bus_deliveries(recipient,state,expires);
-CREATE INDEX delivery_merge ON bus_deliveries(recipient,topic,correlation,state,ready);
+CREATE INDEX delivery_wake_ready ON bus_deliveries(recipient,ready) WHERE state='pending' AND can_wake=1;
+CREATE INDEX delivery_inbox ON bus_deliveries(recipient,expires,state)
+    WHERE state IN ('pending','delivering','awaiting_async_reply');
+CREATE INDEX delivery_merge ON bus_deliveries(topic,correlation,recipient,ready) WHERE state='pending';
 CREATE INDEX delivery_expiry ON bus_deliveries(state,expires);
-CREATE INDEX delivery_message ON bus_deliveries(message);
 CREATE TABLE bus_fencing_seq (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), token INTEGER NOT NULL CHECK(token>=0)
 );
@@ -59,7 +60,7 @@ CREATE TABLE bus_audit_log (
 );
 CREATE INDEX audit_retention ON bus_audit_log(at);
 CREATE TABLE bus_mutes (bot TEXT PRIMARY KEY);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 CREATE TABLE worker_registrations (
     id TEXT PRIMARY KEY, bot TEXT NOT NULL, session TEXT NOT NULL, title TEXT NOT NULL,
     resource_tags TEXT NOT NULL, started INTEGER NOT NULL, host TEXT NOT NULL

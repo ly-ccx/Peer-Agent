@@ -178,9 +178,11 @@ export function createClassicCoreBridge({
       hostStatusAppliedSeq = requestSeq;
       projectBotHostActive = snapshot.enabled === true;
       if (Array.isArray(snapshot.ownedWorkspaces)) {
-        botOwnedWorkspaces.clear();
-        for (const id of snapshot.ownedWorkspaces) {
-          if (typeof id === 'string' && id) botOwnedWorkspaces.add(id);
+        const owned = new Set(snapshot.ownedWorkspaces);
+        for (const id of new Set([...botOwnedWorkspaces, ...owned])) {
+          if (typeof id !== 'string' || !id || (scopedHostStatusAppliedSeq.get(id) ?? 0) > requestSeq) continue;
+          if (owned.has(id)) botOwnedWorkspaces.add(id);
+          else botOwnedWorkspaces.delete(id);
         }
       }
     }
@@ -1538,8 +1540,11 @@ export function createClassicCoreBridge({
   }
 
   async function projectBotDelete(params = {}) {
+    const generation = hostStatusGeneration;
     const res = await requireClient().request('project.bot.delete', params || {}, { timeoutMs: 60_000 });
-    if ((res?.ok || res?.archived) && typeof params?.workspaceId === 'string') {
+    if (generation === hostStatusGeneration && (res?.ok || res?.archived) && typeof params?.workspaceId === 'string') {
+      // A status request already in flight can still report the pre-delete lease.
+      scopedHostStatusAppliedSeq.set(params.workspaceId, ++hostStatusRequestSeq);
       botOwnedWorkspaces.delete(params.workspaceId);
       botActivities.delete(params.workspaceId);
       botAgentStatuses.delete(params.workspaceId);

@@ -10,6 +10,7 @@ pub struct BotRuntime {
     pub team: Option<String>,
     pub repos: Vec<String>,
 }
+
 pub(super) fn worker_snapshot(
     workers: &[WorkerRegistration],
     now: i64,
@@ -17,11 +18,12 @@ pub(super) fn worker_snapshot(
     wire::RecipientLocalSnapshot {
         active_workers: workers
             .iter()
+            .map(|worker| worker.snapshot(now))
             .map(|w| wire::ActiveWorkerSnapshot {
-                run_id: w.session.clone(),
-                task_title: w.title.clone(),
-                elapsed_sec: now.saturating_sub(w.started).max(0) as u64 / 1000,
-                resource_tags: w.resource_tags.clone(),
+                run_id: w.run_id.to_owned(),
+                task_title: w.task_title.to_owned(),
+                elapsed_sec: w.elapsed_sec,
+                resource_tags: w.resource_tags.to_vec(),
             })
             .collect(),
     }
@@ -234,6 +236,12 @@ impl WorkersByBot {
 
     pub(super) fn get(&self, bot: &str) -> &[WorkerRegistration] {
         self.0.get(bot).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub(super) fn active(&self) -> impl Iterator<Item = (&str, &[WorkerRegistration])> {
+        self.0
+            .iter()
+            .map(|(bot, workers)| (bot.as_str(), workers.as_slice()))
     }
 }
 

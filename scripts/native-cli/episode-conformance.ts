@@ -77,17 +77,35 @@ for(const receipt of roots){const root=receipt.root;assert.ok(existsSync(join(ro
   const db=new Database(join(root,'project-runtime/execution-resources.sqlite'),{readonly:true});try{
    assert.equal(resources.revision(),(db.query('SELECT COALESCE(MAX(revision),0) AS revision FROM resource_events').get() as any).revision);
    const active=db.query("SELECT value FROM claims WHERE state!='released' ORDER BY id").all().map((r:any)=>JSON.parse(r.value));assert.deepEqual(resources.snapshot().sort((a,b)=>a.claimId.localeCompare(b.claimId)),active.sort((a,b)=>a.claimId.localeCompare(b.claimId)));
-   for(const event of db.query("SELECT resource,operationId FROM resource_events WHERE operationId LIKE 'tool-result://%'").all() as any[]){
-    const id=event.operationId.slice('tool-result://'.length);
-    const owned = [...new Set([raw.conversationId, raw.delegationOrigin?.workerConversationId].filter(Boolean))];
-    const messages = owned.flatMap(conversationId => conversations.getPersistedConversationHistory(conversationId).messages);
-    const message = messages.find((row: any) => row.segments?.some((segment: any) => segment.toolCallId === id));
-    const segment = message?.segments.find((row: any) => row.toolCallId === id);
-    assert.equal(segment?.result?.status,'success');assert.equal(segment?.tool,'write_file');
+   const resourceClaims = db.query<{ planId: string; value: string }, [string]>(
+    'SELECT planId,value FROM claims WHERE resource=?',
+   );
+   for (const event of db.query<{ resource: string; operationId: string }, []>(
+    "SELECT resource,operationId FROM resource_events WHERE operationId LIKE 'tool-result://%'",
+   ).all()) {
+    const id = event.operationId.slice('tool-result://'.length);
+    // The recovery fixture can materialize a file in a later plan and conversation.
+    const owned = new Set<string>();
+    for (const claim of resourceClaims.all(event.resource)) {
+     if (JSON.parse(claim.value).identity === 'missing') continue;
+     const owner = plans.getPlan(claim.planId);
+     assert.equal(owner?.planId, claim.planId);
+     for (const conversationId of [owner.conversationId, owner.delegationOrigin?.workerConversationId]) {
+      if (conversationId) owned.add(conversationId);
+     }
+    }
+    const paired = [...owned].flatMap(conversationId =>
+     conversations.getPersistedConversationHistory(conversationId).messages.flatMap((message: any) =>
+      (message.segments ?? []).filter((segment: any) => segment.toolCallId === id)
+       .map((segment: any) => ({ message, segment }))));
+    assert.equal(paired.length, 1, `Expected one receipt for ${event.operationId} in ${receipt.case}`);
+    const [{ message, segment }] = paired;
+    assert.equal(segment.result?.status, 'success');
+    assert.equal(segment.tool, 'write_file');
     assert.equal(segment.result.evidence.toolCallId, id);
     assert.ok(message.permissionGrants.some((grant: any) => grant.toolCallId === id && grant.granted === true
       && grant.grantId === segment.result.evidence.permissionGrantId));
-    const claim:any=db.query('SELECT value FROM claims WHERE resource=?').get(event.resource);assert.ok(claim);assert.notEqual(JSON.parse(claim.value).identity,'missing');cases++;
+    cases++;
    }
    if(receipt.case?.includes('created_file_can_be_read')){assert.equal(projected.messages.filter(m=>m.role==='tool').length,4);assert.ok(db.query("SELECT 1 FROM resource_events WHERE operationId LIKE 'tool-result://%'").get());cases++;}
    cases++;

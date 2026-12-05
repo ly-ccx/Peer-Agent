@@ -626,9 +626,18 @@
   padding: 0 var(--bot-column-gutter);
 }
 
-/* Keep the full RC suffix alongside the wider English capsules at 240px. */
+/* Give localized labels and the full RC suffix priority over spare footer space. */
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) {
+  --bot-footer-update-space: clamp(0px, calc(var(--peer-bot-list-width, 292px) - 240px), 6px);
   padding-inline: clamp(5px, calc(var(--peer-bot-list-width, 292px) - 235px), var(--bot-column-gutter));
+}
+
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  padding-inline: min(var(--space-1), var(--bot-footer-update-space));
+}
+
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
+  min-width: var(--bot-footer-update-space);
 }
 
 .bot-settings-button {

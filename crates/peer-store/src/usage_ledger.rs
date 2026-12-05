@@ -4,7 +4,7 @@ use crate::{
     durable_jsonl as log, files, valid_id,
 };
 use peer_protocol::{
-    DecimalAmount, JsonDecodeError, JsonLimits, RuntimeTurnUsage,
+    DecimalAmount, JsonDecodeError, JsonLimits, RequestSpend, RuntimeTurnUsage,
     approval_args_digest as stable_json_digest, decode_json_bounded, javascript_json_string,
     javascript_trim, model_pricing::CostBasis,
 };
@@ -93,6 +93,94 @@ fn equal(a: &Value, b: &Value) -> Result<bool> {
     Ok(stable_json_digest(a).map_err(|_| invalid())?
         == stable_json_digest(b).map_err(|_| invalid())?)
 }
+fn attribution_cost_basis(row: &Value) -> CostBasis {
+    if row["source"] == "runtime_protocol"
+        && matches!(row["runtimeKind"].as_str(), Some("codex" | "claude_code"))
+    {
+        CostBasis::SubscriptionEquivalent
+    } else {
+        CostBasis::ApiActual
+    }
+}
+
+fn same_request_spend(old: &Value, usage: &RuntimeTurnUsage) -> bool {
+    if old.is_null() {
+        return usage.request_breakdown.is_empty();
+    }
+    let Ok(old) = serde_json::from_value::<Vec<RequestSpend>>(old.clone()) else {
+        return false;
+    };
+    let stored = RuntimeTurnUsage {
+        request_breakdown: old,
+        ..usage.counts_only()
+    };
+    stored.valid_breakdown()
+        && stored.request_breakdown.len() == usage.request_breakdown.len()
+        && stored
+            .request_breakdown
+            .into_iter()
+            .zip(&usage.request_breakdown)
+            .all(|(mut saved, current)| {
+                if saved.money() != current.money()
+                    || saved.cost_basis.unwrap_or(CostBasis::ApiActual)
+                        != current.cost_basis.unwrap_or(CostBasis::ApiActual)
+                {
+                    return false;
+                }
+                // Keep every non-pricing request fact in the equality check.
+                saved.currency.clone_from(&current.currency);
+                saved.estimated_cost = current.estimated_cost;
+                saved.estimated_cost_usd = current.estimated_cost_usd;
+                saved.cost_basis = current.cost_basis;
+                &saved == current
+            })
+}
+
+fn same_turn_price(old: &Value, current: &Value, breakdown: bool) -> Result<bool> {
+    // The request breakdown is already verified. Legacy writers left some
+    // turn price projections empty even when all request prices were present.
+    for key in ["currency", "costBasis", "catalogVersion", "pricingSource"] {
+        let before = &old[key];
+        let after = &current[key];
+        if key == "costBasis" && !breakdown {
+            let basis = |row: &Value| {
+                row.get("costBasis")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!(attribution_cost_basis(row)))
+            };
+            if after.is_null() || basis(old) == basis(current) {
+                continue;
+            }
+        } else if after.is_null() || (before.is_null() && breakdown) || equal(before, after)? {
+            continue;
+        }
+        return Ok(false);
+    }
+    let usd_amount = |row: &Value| -> Value {
+        if row["estimatedCostUsd"].is_null()
+            && row["currency"].as_str().is_none_or(|c| c == "USD")
+            && let Ok(exact) = serde_json::from_value::<DecimalAmount>(row["estimatedCost"].clone())
+        {
+            return json!(exact.as_f64());
+        }
+        row["estimatedCostUsd"].clone()
+    };
+    let saved_usd = usd_amount(old);
+    let retry_usd = usd_amount(current);
+    if !retry_usd.is_null()
+        && !(saved_usd.is_null() && breakdown)
+        && !equal(&saved_usd, &retry_usd)?
+    {
+        return Ok(false);
+    }
+    if !old["estimatedCost"].is_null() && !current["estimatedCost"].is_null() {
+        let decimal =
+            |row: &Value| serde_json::from_value::<DecimalAmount>(row["estimatedCost"].clone());
+        return Ok(matches!((decimal(old), decimal(current)), (Ok(a), Ok(b)) if a == b));
+    }
+    Ok(true)
+}
 fn counters(meta: &Value) -> Value {
     json!({"lifetimeUsage":meta.get("lifetimeUsage").unwrap_or(&Value::Null),"runtimeTurnCount":meta.get("runtimeTurnCount").unwrap_or(&Value::Null)})
 }
@@ -124,12 +212,7 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
     if !usage.valid_breakdown() {
         return Err(invalid());
     }
-    if attribution["source"] == "runtime_protocol"
-        && matches!(
-            attribution["runtimeKind"].as_str(),
-            Some("codex" | "claude_code")
-        )
-    {
+    if attribution_cost_basis(attribution) == CostBasis::SubscriptionEquivalent {
         row["costBasis"] = json!(CostBasis::SubscriptionEquivalent);
     }
     if !usage.request_breakdown.is_empty() {
@@ -636,7 +719,6 @@ impl ConversationStore {
                 "cacheReadTokens",
                 "cacheWriteTokens",
                 "totalTokens",
-                "requestBreakdown",
             ] {
                 if !equal(&old[key], &row[key])? {
                     return Err(StoreError::UsageConflict);
@@ -648,12 +730,6 @@ impl ConversationStore {
                 "groupId",
                 "model",
                 "providerName",
-                "estimatedCostUsd",
-                "estimatedCost",
-                "currency",
-                "costBasis",
-                "catalogVersion",
-                "pricingSource",
                 "role",
                 "workspaceId",
             ]
@@ -662,8 +738,25 @@ impl ConversationStore {
             .copied()
             {
                 if !row[key].is_null() && !equal(&old[key], &row[key])? {
+                    // Native stream attribution is derived from the stream ID.
+                    // Old unattributed rows cannot contradict a derived field.
+                    if old["schemaVersion"].as_u64().unwrap_or(1) == 1
+                        && !peer_protocol::RUNTIME_USAGE_FIELDS
+                            .iter()
+                            .any(|key| attribution.get(*key).is_some())
+                        && peer_protocol::RUNTIME_USAGE_FIELDS.contains(&key)
+                        && old[key].is_null()
+                        && old["streamId"] == row["streamId"]
+                    {
+                        continue;
+                    }
                     return Err(StoreError::UsageConflict);
                 }
+            }
+            if !same_request_spend(&old["requestBreakdown"], usage)
+                || !same_turn_price(&old, &row, !usage.request_breakdown.is_empty())?
+            {
+                return Err(StoreError::UsageConflict);
             }
             return Ok(Some(
                 json!({"lifetimeUsage":lifetime(&rows[pos])?,"ledgerRow":old}),

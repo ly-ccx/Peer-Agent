@@ -1,9 +1,11 @@
 //! Broadcast fan-out shares one SQLite writer and one serialized envelope body.
+use super::packets::BROADCAST_DELTA;
 use super::*;
 use rusqlite::{
     ToSql, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
+use serde::{Serialize, Serializer};
 use std::{fmt::Write, ops::Range};
 
 // Bound both SQLite parameter count and packet memory when a topic reaches
@@ -11,38 +13,47 @@ use std::{fmt::Write, ops::Range};
 const FANOUT_CHUNK_SIZE: usize = 16;
 static FANOUT_INSERTS: LazyLock<[String; FANOUT_CHUNK_SIZE]> = LazyLock::new(|| {
     std::array::from_fn(|slot| {
-        let mut placeholders = String::new();
+        let mut sql = String::from(
+            "INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope) VALUES ",
+        );
         for row in 0..=slot {
-            let first = 12 + row * 3;
-            write!(placeholders, ",(?{first},?{},?{})", first + 1, first + 2)
-                .expect("formatting a String cannot fail");
+            if row > 0 {
+                sql.push(',');
+            }
+            let first = 11 + row * 3;
+            write!(
+                sql,
+                "(?{first},?1,?{},?2,?3,'pending',?4,?5,?6,?7,?8,?9,?10,?{})",
+                first + 1,
+                first + 2
+            )
+            .expect("formatting a String cannot fail");
         }
-        format!(
-            "WITH fanout(id,recipient,envelope) AS (VALUES {})
-             INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope)
-             SELECT id,?1,recipient,?2,?3,'pending',?4,?5,?6,?7,?8,?9,?10,envelope
-             FROM fanout
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM fanout target WHERE EXISTS (
-                     SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox
-                     WHERE recipient=target.recipient AND expires>?11
-                       AND state IN ('pending','delivering','awaiting_async_reply') LIMIT 1 OFFSET 63))",
-            &placeholders[1..],
-        )
+        sql
     })
 });
 
 pub struct BroadcastRecipient<'a> {
     pub bot_id: &'a str,
-    pub snapshot: wire::RecipientLocalSnapshot,
+    pub workers: &'a [WorkerRegistration],
+}
+
+struct WorkerSnapshots<'a> {
+    workers: &'a [WorkerRegistration],
+    now: i64,
+}
+
+impl Serialize for WorkerSnapshots<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.workers.iter().map(|worker| worker.snapshot(self.now)))
+    }
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EnvelopeTarget<'a> {
+struct EnvelopeAddress<'a> {
     delivery_id: &'a str,
     recipient_bot_id: &'a str,
-    recipient_snapshot: &'a wire::RecipientLocalSnapshot,
     coalesced_count: u32,
 }
 
@@ -63,7 +74,7 @@ impl ToSql for BorrowedValue<'_> {
 impl BusTransaction<'_> {
     pub fn deliver_broadcast<'a>(
         &self,
-        message: &str,
+        record: &wire::BroadcastRecord,
         delivery: OutboxDelivery<'_>,
         targets: &[BroadcastRecipient<'a>],
         window_ms: u16,
@@ -74,15 +85,17 @@ impl BusTransaction<'_> {
             return Err(wire::INVALID.into());
         }
         if targets.is_empty() {
+            self.insert_broadcast_packet(record, None)?;
             return Ok(Vec::new());
         }
-        let mut prior = self.broadcast_merge_candidates(targets, &delivery, topic)?;
+        let message = &record.broadcast_id;
+        let shared_bound = self.insert_broadcast_packet(record, Some(envelope))?;
+        let mut prior = self.admit_broadcast_targets(targets, &delivery, topic)?;
         let now = envelope.received_at_ms;
         let ready = now.saturating_add(i64::from(window_ms));
-        let body = shared_envelope_json(envelope)?;
+        let mut exact_shared_len = None;
         let mut bytes = self.delivery_bytes.borrow_mut();
         let chunk_capacity = FANOUT_CHUNK_SIZE.min(targets.len());
-        bytes.reserve(body.len() * chunk_capacity);
         let mut edges = Vec::with_capacity(targets.len());
         let mut pending = Vec::with_capacity(chunk_capacity);
         for chunk in targets.chunks(FANOUT_CHUNK_SIZE) {
@@ -94,13 +107,18 @@ impl BusTransaction<'_> {
                     Some((id, count)) => (id, count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?),
                     None => (wire::new_id()?, envelope.coalesced_count),
                 };
-                let position = append_envelope(
-                    &body,
-                    &EnvelopeTarget {
+                let position = append_snapshot(
+                    envelope,
+                    shared_bound,
+                    &mut exact_shared_len,
+                    &EnvelopeAddress {
                         delivery_id: &id,
                         recipient_bot_id: target.bot_id,
-                        recipient_snapshot: &target.snapshot,
                         coalesced_count: count,
+                    },
+                    WorkerSnapshots {
+                        workers: target.workers,
+                        now,
                     },
                     &mut bytes,
                 )?;
@@ -127,27 +145,39 @@ impl BusTransaction<'_> {
         Ok(edges)
     }
 
-    /// Find the earliest still-coalescible envelope per target under the
-    /// same IMMEDIATE transaction that writes the fan-out.
-    fn broadcast_merge_candidates(
+    /// Resolve coalescing and inbox capacity together before binding any
+    /// envelope bytes. A merge uses its existing slot even in a full inbox.
+    fn admit_broadcast_targets(
         &self,
         targets: &[BroadcastRecipient<'_>],
         delivery: &OutboxDelivery<'_>,
         topic: &str,
     ) -> Result<HashMap<String, (String, u32)>> {
         let env = delivery.envelope;
-        let ids: Vec<_> = targets.iter().map(|t| t.bot_id).collect();
-        let targets = serde_json::to_string(&ids).map_err(|_| wire::INVALID)?;
+        let mut ids = Vec::new();
+        serde_json::Serializer::new(&mut ids)
+            .collect_seq(targets.iter().map(|target| target.bot_id))
+            .map_err(|_| wire::INVALID)?;
+        let ids = std::str::from_utf8(&ids).map_err(|_| wire::INVALID)?;
         let mut query = self.sql.prepare_cached(
-            "SELECT d.recipient,d.id,d.coalesced
-             FROM json_each(?1) AS target CROSS JOIN bus_deliveries d INDEXED BY delivery_merge
-             JOIN bus_messages m ON m.id=d.message
-             WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
-               AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
-               AND m.issuer=?6 ORDER BY d.ready,d.id",
+            "SELECT target.value, existing.id, existing.coalesced,
+                    existing.id IS NULL AND EXISTS (
+                        SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox
+                        WHERE recipient=target.value AND expires>?4
+                          AND state IN ('pending','delivering','awaiting_async_reply')
+                        LIMIT 1 OFFSET 63)
+             FROM json_each(?1) AS target
+             LEFT JOIN bus_deliveries existing ON existing.id=CASE WHEN EXISTS (
+                 SELECT 1 FROM bus_deliveries INDEXED BY delivery_merge
+                 WHERE topic=?2 AND correlation=?3 AND state='pending') THEN (
+                 SELECT d.id FROM bus_deliveries d INDEXED BY delivery_merge
+                 JOIN bus_messages m ON m.id=d.message
+                 WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
+                   AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
+                   AND m.issuer=?6 ORDER BY d.ready,d.id LIMIT 1) END",
         )?;
         let mut rows = query.query(params![
-            targets,
+            ids,
             topic,
             env.correlation_id,
             env.received_at_ms,
@@ -156,9 +186,12 @@ impl BusTransaction<'_> {
         ])?;
         let mut pending = HashMap::new();
         while let Some(row) = rows.next()? {
-            pending
-                .entry(row.get(0)?)
-                .or_insert((row.get(1)?, row.get(2)?));
+            if row.get(3)? {
+                return Err("BUS_INBOX_FULL".into());
+            }
+            if let Some(id) = row.get(1)? {
+                pending.insert(row.get(0)?, (id, row.get(2)?));
+            }
         }
         Ok(pending)
     }
@@ -173,8 +206,7 @@ impl BusTransaction<'_> {
         bytes: &[u8],
     ) -> Result<()> {
         let env = delivery.envelope;
-        let mut values = Vec::with_capacity(11 + rows.len() * 3);
-        values.extend([
+        let common = [
             ValueRef::Text(message.as_bytes()),
             ValueRef::Text(topic.as_bytes()),
             ValueRef::Text(env.correlation_id.as_bytes()),
@@ -187,20 +219,19 @@ impl BusTransaction<'_> {
                 .map_or(ValueRef::Null, ValueRef::Integer),
             ValueRef::Integer(i64::from(env.attempt)),
             ValueRef::Integer(i64::from(env.coalesced_count)),
-            ValueRef::Integer(env.received_at_ms),
-        ]);
-        for row in rows {
-            values.extend([
+        ];
+        let targets = rows.iter().flat_map(|row| {
+            [
                 ValueRef::Text(row.id.as_bytes()),
                 ValueRef::Text(row.recipient.as_bytes()),
                 ValueRef::Blob(&bytes[row.bytes.clone()]),
-            ]);
-        }
+            ]
+        });
         let sql = &FANOUT_INSERTS[rows.len() - 1];
-        if self.execute(sql, params_from_iter(values.into_iter().map(BorrowedValue)))? != rows.len()
-        {
-            return Err("BUS_INBOX_FULL".into());
-        }
+        self.execute(
+            sql,
+            params_from_iter(common.into_iter().chain(targets).map(BorrowedValue)),
+        )?;
         if delivery.can_wake {
             self.changes
                 .borrow_mut()
@@ -212,36 +243,82 @@ impl BusTransaction<'_> {
 }
 
 fn shared_envelope_json(envelope: &BotBusDeliveryEnvelope) -> Result<Vec<u8>> {
-    // Derive common fields from the canonical wire type so new shared fields
-    // are serialized automatically. The target struct supplies these four keys.
-    let mut value = serde_json::to_value(envelope).map_err(|_| wire::INVALID)?;
-    let object = value.as_object_mut().ok_or(wire::INVALID)?;
-    for key in [
-        "deliveryId",
-        "recipientBotId",
-        "recipientSnapshot",
-        "coalescedCount",
-    ] {
-        object.shift_remove(key);
+    // An exhaustive pattern makes additions to the canonical envelope an
+    // explicit choice between shared fields and EnvelopeTarget.
+    macro_rules! encode_shared_fields {
+        ($($field:ident: $kind:ty),+ $(,)?) => {{
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SharedEnvelope<'a> {
+                $($field: &'a $kind),+
+            }
+            let BotBusDeliveryEnvelope {
+                delivery_id: _,
+                recipient_bot_id: _,
+                recipient_snapshot: _,
+                coalesced_count: _,
+                $($field),+
+            } = envelope;
+            serde_json::to_vec(&SharedEnvelope { $($field),+ }).map_err(|_| wire::INVALID.into())
+        }};
     }
-    serde_json::to_vec(&value).map_err(|_| wire::INVALID.into())
+    encode_shared_fields!(
+        envelope_kind: wire::EnvelopeKind,
+        mail_kind: wire::MailKind,
+        verified_sender: wire::VerifiedSender,
+        topic: Option<wire::BroadcastTopic>,
+        correlation_id: String,
+        in_reply_to: Option<String>,
+        requested_action: wire::RequestedAction,
+        lease_context: Option<wire::LeaseContext>,
+        reply_contract: wire::ReplyContract,
+        content_trust: wire::ContentTrustBoundary,
+        title: String,
+        summary: String,
+        structured_payload: Option<serde_json::Value>,
+        artifact_refs: Vec<String>,
+        attempt: u8,
+        received_at_ms: i64,
+        expires_at_ms: i64,
+    )
 }
 
-fn append_envelope(
-    body: &[u8],
-    target: &EnvelopeTarget<'_>,
+fn append_snapshot(
+    envelope: &BotBusDeliveryEnvelope,
+    shared_bound: usize,
+    exact_shared_len: &mut Option<usize>,
+    address: &EnvelopeAddress<'_>,
+    active_workers: WorkerSnapshots<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<Range<usize>> {
     let start = bytes.len();
-    serde_json::to_writer(&mut *bytes, target).map_err(|_| wire::INVALID)?;
-    // Both sides are serde-encoded JSON objects. Join the properties without
-    // escaping the shared strings again for every recipient.
-    let _ = bytes.pop();
-    bytes.push(b',');
-    bytes.extend_from_slice(&body[1..]);
+    bytes.push(BROADCAST_DELTA);
+    serde_json::to_writer(
+        &mut *bytes,
+        &wire::RecipientLocalSnapshot { active_workers },
+    )
+    .map_err(|_| wire::INVALID)?;
     let end = bytes.len();
-    if end - start > wire::PACKET_BYTES {
-        return Err(wire::TOO_LARGE.into());
+    let snapshot_len = end - start - 1;
+    // Merging the two JSON objects removes one brace and adds the snapshot
+    // property. Each byte in an address may require six bytes when escaped.
+    let snapshot_overhead = snapshot_len + b",\"recipientSnapshot\":".len() - 1;
+    let address_bound = 128 + 6 * (address.delivery_id.len() + address.recipient_bot_id.len());
+    if shared_bound + snapshot_overhead + address_bound > wire::PACKET_BYTES {
+        let shared_len = match exact_shared_len {
+            Some(len) => *len,
+            None => {
+                let len = shared_envelope_json(envelope)?.len();
+                *exact_shared_len = Some(len);
+                len
+            }
+        };
+        let address_len = serde_json::to_vec(address)
+            .map_err(|_| wire::INVALID)?
+            .len();
+        if shared_len + snapshot_overhead + address_len > wire::PACKET_BYTES {
+            return Err(wire::TOO_LARGE.into());
+        }
     }
     Ok(start..end)
 }
