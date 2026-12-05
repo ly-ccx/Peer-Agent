@@ -1,9 +1,12 @@
 //! The configuration and generation barrier for all project memory consumers.
 
+mod gate_queue;
+
 use super::migration::{
     MemoryRootStatus, checked_path, device_directory, memory_root_status, read_small,
 };
 use crate::{ProjectError, atomic_write, is_valid_workspace_id, now_iso, parse_iso_ms, sha256_hex};
+use gate_queue::{GateQueue, Mode, Permit};
 use peer_store::{DirectoryLock, StoreError, memory_migration_io::MemoryMigrationLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -250,29 +253,36 @@ fn profile_name(workspace: &str) -> String {
 pub struct PolicyGate {
     root: PathBuf,
     directory: PathBuf,
+    // Drop the OS lock before admitting the next local holder.
     lock: MemoryMigrationLock,
+    permit: Permit,
 }
 
 impl PolicyGate {
     pub(crate) fn acquire(root: &Path) -> Result<Self, ProjectError> {
-        Self::acquire_mode(root, false)
+        Self::acquire_mode(root, Mode::Write, Instant::now() + TIMEOUT)
     }
 
-    fn acquire_mode(root: &Path, shared: bool) -> Result<Self, ProjectError> {
+    fn acquire_mode(root: &Path, mode: Mode, deadline: Instant) -> Result<Self, ProjectError> {
+        let unavailable = || ProjectError::code("memory_policy_unavailable");
         let directory = device_directory(root, "project-runtime/memory-policy")?;
-        let began = Instant::now();
-        let lock_directory = if shared {
-            MemoryMigrationLock::acquire_shared
-        } else {
-            MemoryMigrationLock::acquire
+        let permit = GateQueue::for_directory(&directory)
+            .map_err(|_| unavailable())?
+            .acquire(mode, deadline)
+            .ok_or_else(unavailable)?;
+        let lock_directory = match mode {
+            Mode::Read => MemoryMigrationLock::acquire_shared,
+            Mode::Write => MemoryMigrationLock::acquire,
         };
         let lock = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(unavailable());
+            }
             match lock_directory(&directory) {
                 Ok(lock) => break lock,
-                Err(StoreError::LockBusy) if began.elapsed() < TIMEOUT => {
-                    thread::sleep(Duration::from_millis(3));
-                }
-                Err(_) => return Err(ProjectError::code("memory_policy_unavailable")),
+                Err(StoreError::LockBusy) => thread::sleep(remaining.min(Duration::from_millis(3))),
+                Err(_) => return Err(unavailable()),
             }
         };
         lock.check(&directory)?;
@@ -280,18 +290,18 @@ impl PolicyGate {
             root: root.to_owned(),
             directory,
             lock,
+            permit,
         })
     }
 
     pub(super) fn evaluate(&self, workspace: &str) -> Result<EffectiveMemoryPolicy, ProjectError> {
-        self.evaluate_mode(workspace, true)?
+        self.evaluate_mode(workspace)?
             .ok_or_else(|| ProjectError::code("memory_policy_unavailable"))
     }
 
     fn evaluate_mode(
         &self,
         workspace: &str,
-        writable: bool,
     ) -> Result<Option<EffectiveMemoryPolicy>, ProjectError> {
         if !valid_scope(workspace) {
             return Err(ProjectError::code("invalid_memory_scope"));
@@ -332,7 +342,7 @@ impl PolicyGate {
         policy.policy_epoch = settings.epoch.max(project.epoch);
         policy.collection_since_ms = settings.changed_at_ms.max(project.changed_at_ms);
         if generations.epoch != before {
-            if !writable {
+            if self.permit.mode == Mode::Read {
                 return Ok(None);
             }
             let bytes = serde_json::to_vec(&generations)
@@ -373,27 +383,19 @@ impl PolicyGate {
     pub fn open_read(
         root: &Path,
         workspace: &str,
-    ) -> Result<(MemoryMigrationLock, EffectiveMemoryPolicy), ProjectError> {
-        let start = Instant::now();
+    ) -> Result<(Self, EffectiveMemoryPolicy), ProjectError> {
+        if !valid_scope(workspace) {
+            return Err(ProjectError::code("invalid_memory_scope"));
+        }
+        let deadline = Instant::now() + TIMEOUT;
         loop {
-            let mut gate = Self::acquire_mode(root, true)?;
-            if let Some(policy) = gate.evaluate_mode(workspace, false)? {
-                return Ok((gate.lock, policy));
+            let gate = Self::acquire_mode(root, Mode::Read, deadline)?;
+            if let Some(policy) = gate.evaluate_mode(workspace)? {
+                return Ok((gate, policy));
             }
-            drop(gate.lock);
-            if start.elapsed() >= TIMEOUT {
-                return Err(ProjectError::code("memory_policy_unavailable"));
-            }
-            match MemoryMigrationLock::acquire(&gate.directory) {
-                Ok(lock) => {
-                    gate.lock = lock;
-                    gate.evaluate(workspace)?;
-                }
-                // A competing reader can publish the generation and already
-                // hold a shared guard. Go back through the shared read path.
-                Err(StoreError::LockBusy) => thread::sleep(Duration::from_millis(3)),
-                Err(_) => return Err(ProjectError::code("memory_policy_unavailable")),
-            }
+            drop(gate);
+            let writer = Self::acquire_mode(root, Mode::Write, deadline)?;
+            writer.evaluate(workspace)?;
         }
     }
 }
@@ -517,7 +519,7 @@ pub(crate) fn inspect_memory_policy(root: &Path, workspace: &str) -> EffectiveMe
 }
 
 pub fn effective_memory_policy(root: &Path, workspace: &str) -> EffectiveMemoryPolicy {
-    match PolicyGate::open(root, workspace) {
+    match PolicyGate::open_read(root, workspace) {
         Ok((_, policy)) => policy,
         Err(error) => closed(root, workspace, error.code),
     }
@@ -550,8 +552,8 @@ pub fn apply_memory_policy(
             profile_commit: if change_profile { Invalid } else { Unchanged },
         };
     }
-    let (settings_commit, profile_commit, effective) =
-        if let Ok((gate, before)) = PolicyGate::open(root, workspace) {
+    let (settings_commit, profile_commit, effective) = match PolicyGate::open(root, workspace) {
+        Ok((gate, before)) => {
             let settings_lock = change_settings.then(|| config_lock(root, "settings.json"));
             let profile_path = profile_name(workspace);
             let profile_lock = change_profile.then(|| config_lock(root, &profile_path));
@@ -585,21 +587,21 @@ pub fn apply_memory_policy(
                 .evaluate(workspace)
                 .unwrap_or_else(|error| closed(root, workspace, error.code));
             (settings_commit, profile_commit, effective)
-        } else {
-            (
-                if change_settings {
-                    CommitStatus::Failed
-                } else {
-                    Unchanged
-                },
-                if change_profile {
-                    CommitStatus::Failed
-                } else {
-                    Unchanged
-                },
-                effective_memory_policy(root, workspace),
-            )
-        };
+        }
+        Err(error) => (
+            if change_settings {
+                CommitStatus::Failed
+            } else {
+                Unchanged
+            },
+            if change_profile {
+                CommitStatus::Failed
+            } else {
+                Unchanged
+            },
+            closed(root, workspace, error.code),
+        ),
+    };
     let completed = |status| matches!(status, Unchanged | CommitStatus::Applied);
     AppliedPolicyReceipt {
         ok: effective.policy_epoch != 0 && completed(settings_commit) && completed(profile_commit),
