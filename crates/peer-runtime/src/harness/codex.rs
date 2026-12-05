@@ -118,13 +118,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub enum CodexOperation {
+pub enum CodexOperation<'a> {
     Open {
         model: Option<String>,
         resume: Option<String>,
     },
     Start {
         identity: Box<RuntimeFrozenIdentity>,
+        transcript: Box<super::HarnessTranscript>,
         input: String,
     },
     Steer(String),
@@ -134,7 +135,8 @@ pub enum CodexOperation {
     /// permission and exec-policy modifications are never sent on this port.
     Decide {
         ticket: uuid::Uuid,
-        allow_once: bool,
+        approval: Option<super::HarnessApproval<'a>>,
+        checkout: Option<Box<super::WorkerCheckout>>,
     },
     Close,
 }
@@ -171,6 +173,7 @@ struct PendingApproval {
     ticket: uuid::Uuid,
     rpc_id: Value,
     deadline: Instant,
+    proposed: Value,
 }
 pub struct CodexAppServerHarness {
     cli: ManagedCli,
@@ -179,6 +182,7 @@ pub struct CodexAppServerHarness {
     thread: Option<String>,
     turn: Option<String>,
     attempt: Option<RuntimeFrozenIdentity>,
+    transcript: Option<Box<super::HarnessTranscript>>,
     pending: Option<PendingApproval>,
     seen: BTreeSet<String>,
     items: BTreeMap<String, Value>,
@@ -208,6 +212,7 @@ impl CodexAppServerHarness {
             turn: None,
             attempt: None,
             pending: None,
+            transcript: None,
             seen: Default::default(),
             items: Default::default(),
             frames: Default::default(),
@@ -278,8 +283,8 @@ impl CodexAppServerHarness {
                     self.cli.send(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported callback"}})).await.map_err(|_|"runtime_disconnected")?;
                     continue;
                 }
-                let item = p["itemId"].as_str().and_then(|key| self.items.get(key));
-                let observed = item.is_some_and(|item| match method {
+                let item = p["itemId"].as_str().and_then(|key| self.items.remove(key));
+                let observed = item.as_ref().is_some_and(|item| match method {
                     "item/commandExecution/requestApproval" => {
                         item["type"] == "commandExecution"
                             && p["command"].is_string()
@@ -296,7 +301,8 @@ impl CodexAppServerHarness {
                 if !matches
                     || !observed
                     || !unique
-                    || p["grantRoot"].is_string()
+                    || !p["grantRoot"].is_null()
+                    || !p["additionalPermissions"].is_null()
                     || !p["networkApprovalContext"].is_null()
                     || !p["proposedExecpolicyAmendment"].is_null()
                     || !p["proposedNetworkPolicyAmendments"].is_null()
@@ -309,11 +315,12 @@ impl CodexAppServerHarness {
                     ticket,
                     rpc_id: id.clone(),
                     deadline: Instant::now() + Duration::from_secs(10),
+                    proposed: item.clone().ok_or("runtime_approval_missing")?,
                 });
                 return Ok(CodexObservation::Approval {
                     ticket,
                     method: method.into(),
-                    item: item.cloned().unwrap_or_default(),
+                    item: item.unwrap_or_default(),
                     params: p.clone(),
                 });
             }
@@ -326,6 +333,15 @@ impl CodexAppServerHarness {
                 if !matches!(status.as_str(), "completed" | "failed" | "interrupted") {
                     return Err("runtime_invalid_frame");
                 }
+                self.transcript
+                    .as_ref()
+                    .ok_or("runtime_receipt_required")?
+                    .finish(
+                        self.attempt.as_ref().ok_or("runtime_invalid_identity")?,
+                        &status,
+                        self.thread.as_deref().ok_or("runtime_invalid_identity")?,
+                    )?;
+                self.transcript = None;
                 self.turn = None;
                 self.items.clear();
                 self.seen.clear();
@@ -372,7 +388,7 @@ impl CodexAppServerHarness {
         Err("runtime_message_limit")
     }
 
-    async fn operate(&mut self, op: CodexOperation) -> Result<CodexObservation, &'static str> {
+    async fn operate(&mut self, op: CodexOperation<'_>) -> Result<CodexObservation, &'static str> {
         match op {
             CodexOperation::Open { model, resume } if self.thread.is_none() => {
                 let mut params = json!({"cwd":self.cwd,"sandbox":"read-only","approvalPolicy":"on-request","model":model});
@@ -397,10 +413,17 @@ impl CodexAppServerHarness {
                     effort: reply["reasoningEffort"].as_str().map(str::to_owned),
                 })
             }
-            CodexOperation::Start { identity, input }
-                if self.attempt.is_none() && self.thread.is_some() =>
-            {
+            CodexOperation::Start {
+                identity,
+                transcript,
+                input,
+            } if self.attempt.is_none() && self.thread.is_some() => {
                 let params = json!({"threadId":self.thread,"input":[{"type":"text","text":input}],"model":identity.model,"effort":identity.effort});
+                transcript.begin(
+                    &identity,
+                    self.thread.as_deref().ok_or("runtime_invalid_identity")?,
+                )?;
+                self.transcript = Some(transcript);
                 self.attempt = Some(*identity);
                 let result = self.request("turn/start", params).await?;
                 let id = wire_id(&result["turn"]["id"])?;
@@ -423,10 +446,42 @@ impl CodexAppServerHarness {
                 Ok(CodexObservation::Ack)
             }
             CodexOperation::Next if self.pending.is_none() => self.next().await,
-            CodexOperation::Decide { ticket, allow_once } => {
+            CodexOperation::Decide {
+                ticket,
+                approval,
+                checkout,
+            } => {
                 let p = self.pending.take().ok_or("runtime_approval_missing")?;
                 let valid = p.ticket == ticket && p.deadline > Instant::now();
-                self.decision(&p.rpc_id, valid && allow_once).await?;
+                let within_scope = if p.proposed["type"] == "fileChange" {
+                    checkout
+                        .as_ref()
+                        .zip(self.attempt.as_ref())
+                        .is_some_and(|(scope, frozen)| scope.covers(frozen, &self.cwd, &p.proposed))
+                } else {
+                    // Only this inert command has a verified read-only argument
+                    // and effect. Arbitrary shell text cannot inherit this grant.
+                    p.proposed["command"] == "pwd" && p.proposed["cwd"] == json!(self.cwd)
+                };
+                let capability = if p.proposed["type"] == "fileChange" {
+                    "local.file.edit"
+                } else {
+                    "local.shell.exec"
+                };
+                let permitted = approval
+                    .zip(self.attempt.as_ref())
+                    .is_some_and(|(grant, f)| {
+                        super::approval::digest(&p.proposed).is_some_and(|d| {
+                            grant.permits(
+                                f,
+                                p.proposed["id"].as_str().unwrap_or(""),
+                                capability,
+                                &d,
+                            )
+                        })
+                    });
+                self.decision(&p.rpc_id, valid && permitted && within_scope)
+                    .await?;
                 if !valid {
                     return Err("runtime_approval_expired");
                 }
@@ -436,9 +491,9 @@ impl CodexAppServerHarness {
         }
     }
 }
-impl HarnessRuntime<CodexOperation> for CodexAppServerHarness {
+impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
     type Output = Result<CodexObservation, &'static str>;
-    async fn drive(&mut self, op: CodexOperation) -> Self::Output {
+    async fn drive(&mut self, op: CodexOperation<'a>) -> Self::Output {
         if matches!(op, CodexOperation::Close) {
             if !self.poisoned && self.turn.is_some() {
                 let _ = tokio::time::timeout(

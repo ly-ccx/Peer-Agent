@@ -130,7 +130,7 @@ impl HostPermissionGrant {
     pub(crate) fn conversation_id(&self) -> &str {
         &self.authority.conversation
     }
-    pub(super) fn identity(&self) -> HostCallIdentity<'_> {
+    pub(crate) fn identity(&self) -> HostCallIdentity<'_> {
         self.authority.identity()
     }
     pub(super) fn shell_lifetime_authority(&self) -> ShellLifetimeAuthority {

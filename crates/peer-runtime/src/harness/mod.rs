@@ -1,5 +1,7 @@
 //! Engine discovery is local and non-billable. A successful initialization
 //! describes the transport independently of authorization to run a turn.
+mod approval;
+pub use approval::HarnessApproval;
 mod admission;
 pub use admission::{HarnessRole, RuntimeDenied};
 mod claude;
@@ -9,9 +11,12 @@ pub use claude::{ClaudeCodeHarness, ClaudeTurn};
 mod private_hook;
 #[cfg(unix)]
 pub use private_hook::run_helper;
+mod checkout;
+pub use checkout::WorkerCheckout;
 mod codex;
 mod driver;
 mod process;
+mod transcript;
 pub use codex::{CodexAppServerHarness, CodexObservation, CodexOperation};
 pub use driver::HarnessRuntime;
 use peer_protocol::runtime_harness::*;
@@ -19,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub use transcript::HarnessTranscript;
 
 pub struct RuntimeCatalog;
 

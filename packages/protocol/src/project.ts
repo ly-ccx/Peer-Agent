@@ -158,6 +158,7 @@ export interface RuntimeProbeResult {
 
 export interface RuntimeFrozenIdentity {
   readonly runRuntimeKind: RuntimeKind;
+  readonly modelProviderId?: string;
   readonly runtimeInstanceId: string;
   readonly model: string | null;
   readonly effort: string | null;

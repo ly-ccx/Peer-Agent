@@ -82,12 +82,21 @@ mod session {
         dispatched: Option<RuntimeFrozenIdentity>,
         closed: bool,
     }
+    type Authorize<'a> = dyn FnMut(
+            &RuntimeFrozenIdentity,
+            &str,
+            &str,
+            &str,
+            &str,
+        ) -> Option<crate::harness::HarnessApproval<'a>>
+        + 'a;
     pub struct ClaudeTurn<'a> {
         pub identity: RuntimeFrozenIdentity,
         pub prompt: &'a str,
+        pub transcript: &'a crate::harness::HarnessTranscript,
         pub cancel: &'a CancellationToken,
         /// Recheck the lease, projection, scope and exact one-time grant.
-        pub authorize: &'a mut dyn FnMut(&RuntimeFrozenIdentity, &str, &str, &str, &str) -> bool,
+        pub authorize: &'a mut Authorize<'a>,
         pub output: &'a mut dyn FnMut(&Value) -> Result<(), &'static str>,
     }
     impl ClaudeCodeHarness {
@@ -165,6 +174,7 @@ mod session {
             if !self.closed && self.dispatched.is_some() {
                 let _=tokio::time::timeout(Duration::from_millis(45),self.cli.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}}))).await;
             }
+            self.bridge.revoke();
             self.closed = true;
             self.cli
                 .stop()
@@ -179,12 +189,23 @@ mod session {
                 )
                 .await
                 .map_err(|_| "runtime_disconnected")?;
+            let mut observed = std::collections::BTreeSet::new();
             for _ in 0..8192 {
                 let group = self.cli.group();
+                let mut authorize = |identity: &RuntimeFrozenIdentity,
+                                     lease: &str,
+                                     id: &str,
+                                     tool: &str,
+                                     digest: &str| {
+                    tool == "Read"
+                        && (turn.authorize)(identity, lease, id, tool, digest).is_some_and(
+                            |grant| grant.permits(identity, id, "local.file.read", digest),
+                        )
+                };
                 let line = tokio::select! {
                     biased;
                     _=turn.cancel.cancelled()=>return Err("runtime_cancelled"),
-                    served=self.bridge.service(group,&self.session,&self.scope,&turn.identity,&self.lease,turn.authorize)=>{
+                    served=self.bridge.service(group,&self.session,&self.scope,&turn.identity,&self.lease,&mut authorize)=>{
                         served.map_err(|_|"runtime_private_hook_denied")?;
                         continue;
                     }
@@ -204,6 +225,13 @@ mod session {
                 }
                 match event["type"].as_str() {
                     Some("assistant") => {
+                        if let Some(id) = event["message"]["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty() && s.len() <= 256)
+                        {
+                            observed.insert(id.to_owned());
+                        }
+
                         if let Some(content) = event["message"]["content"].as_array() {
                             for block in content.iter().filter(|b| b["type"] == "tool_use") {
                                 self.bridge
@@ -218,7 +246,57 @@ mod session {
                         (turn.output)(&event)?;
                     }
                     Some("stream_event" | "rate_limit_event") => (turn.output)(&event)?,
-                    Some("result") => return Ok(event),
+                    Some("result") => {
+                        let usage = &event["usage"];
+                        if !observed.is_empty()
+                            && let (Some(input), Some(output)) = (
+                                usage["input_tokens"].as_u64(),
+                                usage["output_tokens"].as_u64(),
+                            )
+                        {
+                            let optional = |key: &str| {
+                                if usage[key].is_null() {
+                                    Ok(0)
+                                } else {
+                                    usage[key].as_u64().ok_or("runtime_invalid_usage")
+                                }
+                            };
+                            let cached = optional("cache_read_input_tokens")?;
+                            let written = optional("cache_creation_input_tokens")?;
+                            let total = [input, output, cached, written]
+                                .into_iter()
+                                .try_fold(0u64, u64::checked_add)
+                                .ok_or("runtime_invalid_usage")?;
+                            let usage = peer_protocol::RuntimeTurnUsage {
+                                provider_request_count: observed.len() as u64,
+                                amounts: peer_protocol::UsageAmounts {
+                                    input_tokens: input,
+                                    output_tokens: output,
+                                    cache_read_tokens: cached,
+                                    cache_write_tokens: written,
+                                    total_tokens: total,
+                                },
+                                request_breakdown: vec![],
+                            };
+                            turn.transcript.settle_usage(
+                                &turn.identity,
+                                &self.session,
+                                observed
+                                    .first()
+                                    .filter(|_| observed.len() == 1)
+                                    .map(String::as_str),
+                                &usage,
+                            )?;
+                        }
+                        let status = if event["subtype"] == "success" && event["is_error"] != true {
+                            "completed"
+                        } else {
+                            "failed"
+                        };
+                        turn.transcript
+                            .finish(&turn.identity, status, &self.session)?;
+                        return Ok(event);
+                    }
                     _ => (),
                 }
             }
@@ -234,9 +312,11 @@ mod session {
             if turn.cancel.is_cancelled() {
                 return Err("runtime_cancelled");
             }
+            turn.transcript.begin(&turn.identity, &self.session)?;
             self.dispatched = Some(turn.identity.clone());
             match tokio::time::timeout(Duration::from_secs(300), self.stream(&mut turn)).await {
                 Ok(Ok(result)) => {
+                    self.bridge.revoke();
                     self.dispatched = None;
                     Ok(result)
                 }

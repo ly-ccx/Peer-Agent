@@ -122,6 +122,8 @@ pub struct RuntimeProbeResult {
 pub struct RuntimeFrozenIdentity {
     pub run_runtime_kind: RuntimeKind,
     pub runtime_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub profile_revision: Option<String>,

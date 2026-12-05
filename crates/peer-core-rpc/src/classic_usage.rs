@@ -121,16 +121,30 @@ struct ChannelBudgetUpdate {
     config: peer_protocol::ChannelSpendBudgetConfig,
 }
 
-pub fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub async fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let query: ChannelBudgetQuery = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("Invalid channel budget query"))?;
-    let budget = peer_store::channel_budget::channel_budget(
+    let snapshot = snapshot(
         &ctx.config.data_home,
-        &query.group_id,
-        query.now_utc.as_deref(),
+        Query {
+            budget_at: query.now_utc,
+            filters: peer_store::usage_index::Filter {
+                group_id: Some(query.group_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &ctx.peer.shutdown_child_token(),
     )
-    .map_err(|err| RpcError::invalid_params(err.code()))?;
-    serde_json::to_value(budget).map_err(|_| RpcError::internal_error("channel_budget_unavailable"))
+    .await
+    .map_err(RpcError::invalid_params)?;
+    snapshot.l4.get("budget").cloned().ok_or_else(|| {
+        RpcError::invalid_params(
+            snapshot.l4["missingReason"]
+                .as_str()
+                .unwrap_or("channel_budget_unavailable"),
+        )
+    })
 }
 
 pub fn handle_save_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

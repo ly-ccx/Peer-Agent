@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Query {
+    #[serde(skip)]
+    pub budget_at: Option<String>,
     pub schema_version: Option<u32>,
     pub classic: Option<ClassicProjection>,
     pub filters: Filter,
@@ -33,12 +35,13 @@ pub struct UnifiedUsageSnapshot {
     l1: Value,
     l2: Vec<Value>,
     l3: Value,
-    l4: Value,
+    pub l4: Value,
+    interruptions: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classic: Option<Value>,
 }
 fn unavailable(reason: &str) -> Value {
-    json!({"status":"unavailable","missingReason":reason})
+    json!({"status":"unavailable","freshness":"unavailable","missingReason":reason})
 }
 fn now() -> String {
     time::OffsetDateTime::now_utc()
@@ -50,7 +53,7 @@ fn layer(index: &mut UsageIndex, root: &Path, kind: Source, q: &Filter) -> Value
         Ok(coverage) => match index.page(kind, q) {
             Ok(page) => {
                 json!({"source":kind,"status":if coverage.partial {"partial"} else {"observed"},
-                "coverage":coverage,"observedAt":now(),"page":page,"unit":"tokens"})
+                "coverage":coverage,"observedAt":now(),"freshness":"current","page":page,"unit":"tokens"})
             }
             Err(_) => unavailable("usage_query_failed"),
         },
@@ -98,6 +101,9 @@ pub async fn snapshot(
                 .as_ref()
                 .is_none_or(|s| s == &g.account_usage_revision)
     });
+    let session_only = first.is_none()
+        && query.filters.account_scope.is_none()
+        && query.filters.account_usage_revision.is_none();
     let current_budget = channel.as_deref().filter(|_| {
         scoped
             || query.filters.account_scope.is_none()
@@ -120,10 +126,10 @@ pub async fn snapshot(
             l2.push(json!({"source":kind,"observation":observation}));
         }
         let l4 = match current_budget.as_deref() {
-            Some(id) => match peer_store::channel_budget::channel_budget(&home_local,id,None) {
+            Some(id) => match peer_store::channel_budget::channel_budget(&home_local,id,query.budget_at.as_deref()) {
                 Ok(view) => json!({"status":if view.local_budget.is_some() {"observed"} else {"unavailable"},
-                    "currency":"USD","source":"channel_spend_budget","observedAt":now(),"budget":view}),
-                Err(_) => unavailable("budget_unavailable"),
+                    "currency":"USD","source":"channel_spend_budget","observedAt":now(),"warning":view.local_budget.as_ref().filter(|b|b.percent_used.is_some_and(|p|p>=85.)).map(|_|"local_budget_warning"),"freshness":"current","budget":view}),
+                Err(error) => unavailable(error.code()),
             },
             None => unavailable("channel_required"),
         };
@@ -135,21 +141,20 @@ pub async fn snapshot(
     } else {
         "refresh_not_requested"
     });
-    if let (true, Some(ch), Some(g)) = (
-        query.refresh_subscription && scoped,
+    if let (true, Some(ch)) = (
+        query.refresh_subscription && (scoped || session_only),
         channel.as_deref(),
-        first.as_ref(),
     ) {
         l3 = match subscription_quota::fetch_subscription_windows(home, ch, cancel).await {
             None => unavailable("subscription_unavailable"),
-            Some(windows) if account(ch).ok().flatten().as_ref() == Some(g) => {
+            Some(windows) if account(ch).ok().flatten() == first => {
                 let observed = time::OffsetDateTime::now_utc().unix_timestamp();
                 let mut store =
                     UsageAccounts::open(home).map_err(|_| "account_store_unavailable")?;
                 let mut facts = Vec::new();
                 for window in windows {
-                    let prediction = match window.resets_at.as_deref() {
-                        Some(reset) => store
+                    let prediction = match (window.resets_at.as_deref(), first.as_ref()) {
+                        (Some(reset), Some(g)) => store
                             .subscription_sample(
                                 ch,
                                 g,
@@ -159,14 +164,14 @@ pub async fn snapshot(
                                 window.used_percent,
                             )
                             .map_err(|_| "account_changed")?,
-                        None => None,
+                        _ => None,
                     };
                     facts.push(
                         json!({"warning":(window.remaining_percent<=15).then_some("low_remaining"),
                         "unit":"percent","window":window,"burnRate":prediction}),
                     );
                 }
-                json!({"status":"observed","source":"official_subscription","observedAt":observed,"windows":facts})
+                json!({"status":"observed","source":"official_subscription","freshness":"current","observedAt":observed,"windows":facts})
             }
             Some(_) => unavailable("account_changed"),
         };
@@ -179,7 +184,7 @@ pub async fn snapshot(
         match vendor::fetch(home, ch, cancel).await {
             Ok(official) => {
                 if !official.windows.is_empty() {
-                    l3 = json!({"status":"observed","source":"official_api","observedAt":at,"windows":official.windows});
+                    l3 = json!({"status":"observed","source":"official_api","freshness":"current","observedAt":at,"windows":official.windows});
                 }
                 l4["vendor"] = json!({"source":"official_api","status":if official.balances.is_empty() && official.spend.is_empty() {"unavailable"}else{"observed"},
                         "observedAt":at,"balances":official.balances,"spend":official.spend});
@@ -188,6 +193,12 @@ pub async fn snapshot(
             Err(code) => l4["vendor"] = unavailable(code),
         }
     }
+    let interruptions = match (scoped, channel.as_deref(), first.as_ref()) {
+        (true, Some(ch), Some(g)) => UsageAccounts::open(home)
+            .and_then(|db| db.interruptions(ch, g))
+            .map_err(|_| "account_state_unavailable")?,
+        _ => vec![],
+    };
     if let Some(start) = start_revision
         && UsageAccounts::source_revision(home).map_err(|_| "account_state_unavailable")? != start
     {
@@ -209,6 +220,7 @@ pub async fn snapshot(
         l2,
         l3,
         l4,
+        interruptions,
         classic,
     })
 }

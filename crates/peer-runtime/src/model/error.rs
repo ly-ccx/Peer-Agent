@@ -262,6 +262,21 @@ impl ModelError {
         self
     }
 
+    /// A 429 alone establishes a rejection, not exhaustion of a billing pool.
+    pub fn limit_kind(&self) -> Option<&'static str> {
+        if self.code == super::gemini_error::SPEND
+            || self.provider_code.is_some_and(|v| QUOTA_CODES.contains(&v))
+        {
+            Some("quota_exhausted")
+        } else if self.code == super::gemini_error::UNKNOWN {
+            Some("usage_limit_unknown")
+        } else if self.is_usage_limit() {
+            Some("rate_limited")
+        } else {
+            None
+        }
+    }
+
     pub fn is_usage_limit(&self) -> bool {
         self.http_status == Some(429)
             || self.code.contains("rate_limit")

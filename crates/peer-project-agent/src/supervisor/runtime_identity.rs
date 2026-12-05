@@ -1,6 +1,6 @@
 use super::{NativeModel, ProjectError, SessionSupervisor, Value, json};
 use crate::BotProfile;
-use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
+use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
 
 impl SessionSupervisor {
     pub(super) async fn worker_runtime_identity(
@@ -21,13 +21,10 @@ impl SessionSupervisor {
             let frozen: RuntimeFrozenIdentity =
                 serde_json::from_value(entry["identity"].clone())
                     .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
-            if frozen.run_runtime_kind != RuntimeKind::Peer
-                || frozen.run_id != plan_id
-                || frozen.model.as_deref() != Some(model.model_id())
-                || frozen.effort.as_deref() != model.reasoning_effort()
-            {
+            if frozen.run_id != plan_id {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
+            crate::runtime_binding::validate_frozen(&self.data_home, &frozen, model)?;
             Ok(frozen)
         };
         if current(&origin["runtimeAdmission"]) {

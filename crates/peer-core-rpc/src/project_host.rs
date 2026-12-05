@@ -67,6 +67,14 @@ enum RoleLoadFailure {
     Model(String),
     Runtime(peer_runtime::harness::RuntimeDenied),
 }
+impl RoleLoadFailure {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Runtime(error) => error.code,
+            Self::Model(_) => "MODEL_UNAVAILABLE",
+        }
+    }
+}
 impl From<String> for RoleLoadFailure {
     fn from(detail: String) -> Self {
         Self::Model(detail)
@@ -1372,7 +1380,7 @@ impl ProjectHostRuntime {
             _ = turn_cancel.cancelled() => return,
             result = tokio::time::timeout(
                 MODEL_PREPARATION_TIMEOUT,
-                self.prepare_role_model(workspace_id,"project_agent",prepared.as_ref().and_then(|d|d.first_runtime_override()),true,&turn_cancel),
+                self.prepare_direct_model(workspace_id,conv_id.as_deref(),prepared.as_ref(),&turn_cancel),
             ) => result,
         };
         let bot_model = match model_result {
@@ -1856,6 +1864,51 @@ impl ProjectHostRuntime {
                 }
             }
         }
+    }
+
+    async fn prepare_direct_model(
+        &self,
+        workspace: &str,
+        conversation: Option<&str>,
+        prepared: Option<&peer_project_agent::host::PreparedInputDelivery>,
+        cancel: &CancellationToken,
+    ) -> Result<(NativeModel, Option<String>), RoleLoadFailure> {
+        if let (Some(delivery), Some(cid)) = (prepared, conversation)
+            && let Some(frozen) = delivery
+                .frozen_input_runtime(self.host.conversations(), cid)
+                .map_err(|e| e.code.to_owned())?
+            && let Some(id) = frozen.model_provider_id
+        {
+            if frozen.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
+                return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
+            }
+            let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
+            let model = if let Some(loader) = &self.model_loader {
+                loader(
+                    self.data_home.clone(),
+                    Some(id.clone()),
+                    frozen.effort,
+                    false,
+                    cancel.clone(),
+                )
+                .await
+                .map_err(|e| e.message)?
+                .model
+            } else {
+                load_model(&self.data_home, &selection, cancel)
+                    .await
+                    .map_err(|e| e.code.to_owned())?
+            };
+            return Ok((model, Some(id)));
+        }
+        self.prepare_role_model(
+            workspace,
+            "project_agent",
+            prepared.and_then(|p| p.first_runtime_override()),
+            true,
+            cancel,
+        )
+        .await
     }
 
     async fn load_worker_model(

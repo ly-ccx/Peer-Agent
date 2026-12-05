@@ -27,6 +27,7 @@ pub(crate) fn freeze_direct(
     Ok(RuntimeFrozenIdentity {
         run_runtime_kind: RuntimeKind::Peer,
         runtime_instance_id: "local:peer".into(),
+        model_provider_id: Some(model.provider_id().into()),
         model: Some(model.model_id().into()),
         effort: model.reasoning_effort().map(str::to_owned),
         profile_revision: profile.map(|p| crate::sha256_json(&json!(p))),
@@ -45,4 +46,69 @@ pub(crate) async fn admit(
     peer_runtime::harness::RuntimeCatalog::admit(binding, role)
         .await
         .map_err(|denied| ProjectError::new(denied.code, json!(denied).to_string()))
+}
+
+/// Preserve the attempt before returning a provider rejection. Its durable
+/// conversation remains the authority for steps, pending effects and Evidence.
+pub(crate) fn interruption(
+    home: &Path,
+    model_provider: &str,
+    frozen: &RuntimeFrozenIdentity,
+    conversation: &str,
+    matter: Option<&str>,
+    error: &peer_runtime::model::ModelError,
+) -> Option<serde_json::Value> {
+    let kind = error.limit_kind()?;
+    let channel = model_provider
+        .split_once("::")
+        .map_or(model_provider, |(id, _)| id);
+    let mut receipt = json!({"kind":kind,"observedAt":crate::now_iso(),"retryAfterMs":error.retry_after_ms,
+        "runtimeIdentity":frozen,"conversationId":conversation,"matterId":matter,"resumePolicy":"reconcile_attempt"});
+    if frozen.account_scope.is_some() && frozen.account_usage_revision.is_some() {
+        let indexed = UsageAccounts::open(home).and_then(|db| {
+            db.record_interruption(
+                channel,
+                frozen,
+                &receipt,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        });
+        if !matches!(indexed, Ok(true)) {
+            receipt["indexStatus"] = json!("generation_unavailable");
+        }
+    }
+    Some(receipt)
+}
+
+pub(crate) fn validate_frozen(
+    home: &Path,
+    frozen: &RuntimeFrozenIdentity,
+    model: &NativeModel,
+) -> Result<(), ProjectError> {
+    if frozen.run_runtime_kind != RuntimeKind::Peer
+        || frozen.model.as_deref() != Some(model.model_id())
+        || frozen.effort.as_deref() != model.reasoning_effort()
+        || frozen
+            .model_provider_id
+            .as_deref()
+            .is_some_and(|p| p != model.provider_id())
+    {
+        return Err(ProjectError::code("frozen_runtime_unavailable"));
+    }
+    if frozen.account_usage_revision.is_some() {
+        let channel = model
+            .provider_id()
+            .split_once("::")
+            .map_or(model.provider_id(), |(id, _)| id);
+        let current = UsageAccounts::open(home)
+            .and_then(|mut db| db.peer_channel(home, channel))
+            .map_err(|_| ProjectError::code("account_state_unavailable"))?;
+        if !current.is_some_and(|g| {
+            Some(&g.account_scope) == frozen.account_scope.as_ref()
+                && Some(&g.account_usage_revision) == frozen.account_usage_revision.as_ref()
+        }) {
+            return Err(ProjectError::code("frozen_account_changed"));
+        }
+    }
+    Ok(())
 }

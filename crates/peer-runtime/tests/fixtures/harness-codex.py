@@ -34,6 +34,19 @@ mode = msg["params"]["input"][0]["text"]
 if mode == "disconnect":
     sys.exit(0)
 ack(msg, {"turn": {"id": "u"}})
+if mode.startswith("managed-"):
+    path = "artifact.txt" if mode != "managed-escape" else os.path.join(os.getcwd(), "..", "escape.txt")
+    proposal = {"id": "edit", "type": "fileChange", "changes":[{"path":path, "kind":{"type":"update"}, "diff":"-base\n+reviewed candidate\n"}]}
+    event("item/started",item=proposal)
+    send({"id":130,"method":"item/fileChange/requestApproval","params":{"threadId":"t","turnId":"u","itemId":"edit","startedAtMs":1}})
+    decision=read()["result"]["decision"]
+    assert (decision=="accept")==(mode=="managed-allow")
+    if decision=="accept":
+        with open(path, "w", encoding="utf-8") as artifact:
+            artifact.write("reviewed candidate\n")
+    event("item/completed",item=proposal)
+    event("turn/completed",turn={"id":"u","status":"completed"})
+    sys.exit(0)
 ack(request("turn/steer"), {"turnId": "u"})
 event("item/agentMessage/delta", itemId="i", delta="candidate")
 event("thread/tokenUsage/updated", tokenUsage={"total":{"inputTokens":3,"outputTokens":1}})
@@ -41,7 +54,7 @@ send({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"
 item = {"id":"i","type":"commandExecution","command":"pwd","cwd":os.getcwd()}
 event("item/started", item=item)
 params={"threadId":"t","turnId":"u","itemId":"i","startedAtMs":1,"command":"pwd","cwd":os.getcwd()}
-for idx, cmd, expected in [(120,"pwd","accept"),(120,"pwd","decline"),(121,"altered","decline")]:
+for idx, cmd, expected in [(120,"pwd","accept"),(120,"pwd","decline"),(121,"altered","decline"),(122,"pwd","decline")]:
     send({"id":idx,"method":"item/commandExecution/requestApproval","params":{**params,"command":cmd}})
     answer=read()
     assert answer["id"]==idx and answer["result"]["decision"]==expected

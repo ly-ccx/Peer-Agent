@@ -3369,7 +3369,11 @@ impl SessionSupervisor {
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
-                .with_worker_runtime(frozen_runtime, workspace_id, origin["matterId"].as_str())
+                .with_worker_runtime(
+                    frozen_runtime.clone(),
+                    workspace_id,
+                    origin["matterId"].as_str(),
+                )
                 .with_delegated_attachments(input_attachments, move |attachment| {
                     crate::attachments::resolve_workspace_image_data_url(
                         &image_home,
@@ -3576,6 +3580,26 @@ impl SessionSupervisor {
                     return Err(err.into());
                 }
             };
+            if let Some(error) = &conv_out.model_error
+                && let Some(receipt) = crate::runtime_binding::interruption(
+                    &self.data_home,
+                    worker_model.provider_id(),
+                    &frozen_runtime,
+                    &conv_out.session_id,
+                    origin["matterId"].as_str(),
+                    error,
+                )
+            {
+                let _guard = self.transition_lock()?;
+                let mut latest = self.read_plan(&plan_id)?;
+                if owns_lease()
+                    && latest["delegationOrigin"]["runtimeAdmission"]["identity"]["attemptId"]
+                        == frozen_runtime.attempt_id
+                {
+                    latest["delegationOrigin"]["usageInterruption"] = receipt;
+                    self.write_plan(&latest)?;
+                }
+            }
             if conv_out.error == Some("execution_resource_waiting") {
                 let _transition = self.transition_lock()?;
                 let mut current = self.read_plan(&plan_id)?;

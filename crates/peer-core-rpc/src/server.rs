@@ -1428,11 +1428,13 @@ impl ServerContext {
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
             "runtime.list" => crate::runtime_rpc::list(params),
-            "runtime.probe" => crate::runtime_rpc::probe(params).await,
+            "runtime.probe" => crate::runtime_rpc::probe(self, params).await,
             "classic.usage.stats" => classic_usage::handle_stats(self, params).await,
             "classic.usage.daily" => classic_usage::handle_daily(self, params).await,
             "classic.usage.day" => classic_usage::handle_day(self, params).await,
-            "classic.usage.channelBudget" => classic_usage::handle_channel_budget(self, params),
+            "classic.usage.channelBudget" => {
+                classic_usage::handle_channel_budget(self, params).await
+            }
             "classic.usage.saveChannelBudget" => {
                 classic_usage::handle_save_channel_budget(self, params)
             }

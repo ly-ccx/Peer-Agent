@@ -55,7 +55,10 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
     let mut f = Fact::default();
     match source {
         Source::Peer => {
-            if v["usageScope"] != "runtime_turn" {
+            let is_turn = v["usageScope"] == "runtime_turn";
+            let request = matches!(v["usageScope"].as_str(), None | Some("provider_request"))
+                && v.get("schemaVersion").is_none_or(|n| n == 1);
+            if !is_turn && !request {
                 return Ok(None);
             }
             match v.get("schemaVersion").and_then(Value::as_u64) {
@@ -74,13 +77,21 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.bot_id = id(&v["botId"]);
             f.workspace_id = id(&v["workspaceId"]);
             f.matter_id = id(&v["matterId"]);
-            f.group_id = id(&v["groupId"]);
+            f.group_id = id(&v["groupId"]).or_else(|| {
+                let model = id(&v["modelProviderId"])?;
+                let (group, _) = model.split_once("::")?;
+                (!group.is_empty()).then(|| group.to_owned())
+            });
             f.account_scope = id(&v["accountScope"]);
             f.account_usage_revision = id(&v["accountUsageRevision"]);
             f.run_id = id(&v["runId"]);
             f.attempt_id = id(&v["attemptId"]);
-            f.turns = Some(1);
-            let count = n(&v["providerRequestCount"])?;
+            f.turns = is_turn.then_some(1);
+            let count = if request && v["providerRequestCount"].is_null() {
+                1
+            } else {
+                n(&v["providerRequestCount"])?
+            };
             if count == 0 {
                 return Err(());
             }
@@ -157,8 +168,7 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
                 .checked_sub(f.cache_read_tokens)
                 .ok_or(())?;
             f.output_tokens = n(&u["output_tokens"])?;
-            // A rollout records a cumulative series. Publish only the latest
-            // cumulative observation. It cannot identify provider requests.
+            // The scanner subtracts a prior confirmed observation on this file generation.
         }
     }
     Ok(Some(f))

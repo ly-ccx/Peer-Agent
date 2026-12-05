@@ -86,7 +86,7 @@ pub(super) struct Bridge {
     socket: PathBuf,
     nonce: String,
     listener: UnixListener,
-    projected: HashMap<String, (String, String)>,
+    projected: HashMap<String, (String, String, std::time::Instant)>,
     consumed: HashSet<String>,
 }
 impl Bridge {
@@ -106,6 +106,9 @@ impl Bridge {
             projected: HashMap::new(),
             consumed: HashSet::new(),
         })
+    }
+    pub(super) fn revoke(&mut self) {
+        self.projected.clear();
     }
     pub(super) fn settings(&self, helper: &Path) -> io::Result<String> {
         fn quote(path: &Path) -> io::Result<String> {
@@ -128,8 +131,14 @@ impl Bridge {
         {
             return Err(io::Error::other("invalid or duplicate tool request"));
         }
-        self.projected
-            .insert(id.into(), (name.into(), digest(args)?));
+        self.projected.insert(
+            id.into(),
+            (
+                name.into(),
+                digest(args)?,
+                std::time::Instant::now() + DEADLINE,
+            ),
+        );
         Ok(())
     }
     pub(super) async fn service(
@@ -167,7 +176,9 @@ impl Bridge {
             let observed = self.projected.remove(&cb.id);
             let allow = self.consumed.len() < 512
                 && self.consumed.insert(cb.id.clone())
-                && observed.as_ref() == Some(&(cb.tool.clone(), cb.digest.clone()))
+                && observed.is_some_and(|(tool, digest, deadline)| {
+                    tool == cb.tool && digest == cb.digest && std::time::Instant::now() < deadline
+                })
                 && allowed(frozen, lease, &cb.id, &cb.tool, &cb.digest)
                 && std::time::Instant::now() < until;
             let reply = json!({"id":cb.id,"digest":cb.digest,"nonce":cb.nonce,"allow":allow});

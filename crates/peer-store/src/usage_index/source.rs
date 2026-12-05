@@ -79,13 +79,31 @@ pub(super) fn open(root: &Path, rel: &Path) -> io::Result<(File, (u64, u64))> {
         )?)
     };
     #[cfg(windows)]
-    let file = {
+    let (_directory_guards, file) = {
+        // Deny rename/deletion while checking descendants. OPEN_REPARSE_POINT
+        // applies only to the final component of a CreateFile operation.
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use winsafe::co::{FILE_ATTRIBUTE, FILE_FLAG, FILE_SHARE};
+        let mut directories = Vec::new();
         let mut dir = root.to_owned();
-        for part in rel.parent().into_iter().flat_map(Path::iter) {
-            dir.push(part);
-            crate::path_dev_ino(&dir)?;
+        for part in
+            std::iter::once(None).chain(rel.parent().into_iter().flat_map(Path::iter).map(Some))
+        {
+            if let Some(part) = part {
+                dir.push(part);
+            }
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE::READ | FILE_SHARE::WRITE).raw())
+                .custom_flags((FILE_FLAG::BACKUP_SEMANTICS | FILE_FLAG::OPEN_REPARSE_POINT).raw())
+                .open(&dir)?;
+            let meta = handle.metadata()?;
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE::REPARSE_POINT.raw() != 0 {
+                return Err(io::Error::other("invalid log directory"));
+            }
+            directories.push(handle);
         }
-        crate::platform::open_readonly_nofollow(&path)?
+        (directories, crate::platform::open_readonly_nofollow(&path)?)
     };
     if !file.metadata()?.is_file()
         || crate::path_dev_ino(&path)? != before

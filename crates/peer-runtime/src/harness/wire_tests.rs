@@ -21,6 +21,7 @@ fn identity(kind: RuntimeKind) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
         run_runtime_kind: kind,
         runtime_instance_id: "local:fixture".into(),
+        model_provider_id: None,
         model: Some("fixture".into()),
         effort: None,
         profile_revision: None,
@@ -32,6 +33,23 @@ fn identity(kind: RuntimeKind) -> RuntimeFrozenIdentity {
         attempt_id: "attempt".into(),
     }
 }
+fn conversation(home: &Path) -> String {
+    peer_store::ConversationStore::new(home)
+        .create_with_model(
+            &peer_store::NewConversation {
+                title: "Fixture",
+                workspace_path: None,
+                mode: "chat",
+                created_at: "2026-12-05T00:00:00Z",
+            },
+            None,
+            None,
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
 #[tokio::test]
 async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
     let dir = tempfile::tempdir().unwrap();
@@ -42,6 +60,8 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
         include_str!("../../tests/fixtures/harness-codex.py"),
     );
     for mode in ["normal", "disconnect"] {
+        let conversation = conversation(&scope);
+        let transcript = || super::HarnessTranscript::new(&scope, &conversation, "bot", None);
         let mut h = CodexAppServerHarness::connect(&exe, &scope, &scope)
             .await
             .unwrap();
@@ -56,6 +76,7 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
         let start = h
             .drive(Op::Start {
                 identity: Box::new(identity(RuntimeKind::Codex)),
+                transcript: Box::new(transcript()),
                 input: mode.into(),
             })
             .await;
@@ -63,6 +84,16 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
             assert_eq!(start, Err("runtime_attempt_effect_unknown"));
             assert_eq!(h.unresolved_attempt().unwrap().attempt_id, "attempt");
             assert_eq!(h.drive(Op::Next).await, Err("runtime_session_closed"));
+            drop(h);
+            let frozen = identity(RuntimeKind::Codex);
+            assert_eq!(
+                transcript().receipt(&frozen).unwrap().unwrap()["phase"],
+                "dispatch"
+            );
+            assert_eq!(
+                transcript().begin(&frozen, "t"),
+                Err("runtime_attempt_previously_dispatched")
+            );
             continue;
         }
         assert_eq!(start, Ok(Event::Turn("u".into())));
@@ -86,7 +117,8 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
         assert_eq!(
             h.drive(Op::Decide {
                 ticket,
-                allow_once: true
+                checkout: None,
+                approval: Some(super::HarnessApproval::fixture())
             })
             .await,
             Ok(Event::Ack)
@@ -128,6 +160,7 @@ async fn claude_stream_through_real_private_helper() {
         "deny",
         "altered",
         "revoked",
+        "expired",
         "cancel",
         "disconnect",
     ] {
@@ -142,6 +175,8 @@ async fn claude_stream_through_real_private_helper() {
         )
         .await
         .unwrap();
+        let cid = conversation(&scope);
+        let transcript = super::HarnessTranscript::new(&scope, &cid, "bot", None);
         let token = crate::CancellationToken::new();
         if mode == "cancel" {
             let t = token.clone();
@@ -164,6 +199,7 @@ async fn claude_stream_through_real_private_helper() {
             .drive(ClaudeTurn {
                 identity: identity(RuntimeKind::ClaudeCode),
                 prompt: mode,
+                transcript: &transcript,
                 cancel: &token,
                 authorize: &mut |f, lease, id, tool, args| {
                     assert_eq!(
@@ -178,7 +214,7 @@ async fn claude_stream_through_real_private_helper() {
                         )
                     );
                     grants += 1;
-                    mode == "allow"
+                    (mode == "allow").then(super::HarnessApproval::fixture)
                 },
                 output: &mut |_| Ok(()),
             })
@@ -195,8 +231,166 @@ async fn claude_stream_through_real_private_helper() {
                     "denied"
                 }
             );
-            assert_eq!(grants, usize::from(mode != "altered"));
+            assert_eq!(grants, usize::from(!matches!(mode, "altered" | "expired")));
             h.stop().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
+    use peer_protocol::{ConversationExecutionIdentity, ExecutionResourceOwner};
+    use peer_store::{ExecutionResourceStore, ResourceAcquire};
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path().canonicalize().unwrap();
+    let main = home.join("primary");
+    fs::create_dir(&main).unwrap();
+    let git = |at: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(at)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&main, &["init", "-b", "main"]);
+    fs::write(main.join("artifact.txt"), "base\n").unwrap();
+    git(&main, &["add", "artifact.txt"]);
+    git(&main, &["commit", "-m", "base"]);
+    let baseline = git(&main, &["rev-parse", "HEAD"]);
+    let tree = home.join("goal-plans/worktrees/run/run");
+    fs::create_dir_all(tree.parent().unwrap()).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            tree.to_str().unwrap(),
+            baseline.trim(),
+        ],
+    );
+    let exe = install(
+        &home,
+        "codex",
+        include_str!("../../tests/fixtures/harness-codex.py"),
+    );
+    let mut store = ExecutionResourceStore::open_or_initialize(&home).unwrap();
+    let mut frozen = identity(RuntimeKind::Codex);
+    let (dev, ino) = peer_store::path_dev_ino(&tree).unwrap();
+    frozen.worktree_id = Some(format!("{dev:x}-{ino:x}"));
+    let at = "2026-12-05T00:00:00Z";
+    for mode in [
+        "managed-unclaimed",
+        "managed-escape",
+        "managed-revoked",
+        "managed-allow",
+    ] {
+        frozen.attempt_id = uuid::Uuid::new_v4().to_string();
+        let cid = conversation(&home);
+        let owner = ExecutionResourceOwner::NativeWorker {
+            workspace_id: "bot".into(),
+            execution: ConversationExecutionIdentity {
+                conversation_id: cid.clone(),
+                stream_id: frozen.attempt_id.clone(),
+            },
+            tool_call_id: None,
+            host_epoch: "lease".into(),
+        };
+        let ResourceAcquire::Acquired(claim) = store
+            .acquire_owned(
+                owner,
+                &[peer_store::checkout_write_scope(&tree).unwrap()],
+                None,
+                at,
+            )
+            .unwrap()
+        else {
+            panic!("checkout unavailable")
+        };
+        let checkout =
+            super::WorkerCheckout::bind(&home, &tree, &main, &frozen, claim.clone(), "lease")
+                .unwrap();
+        assert!(
+            super::WorkerCheckout::bind(&home, &main, &main, &frozen, claim.clone(), "lease")
+                .is_err()
+        );
+        let mut driver = CodexAppServerHarness::connect(&exe, &tree, &home)
+            .await
+            .unwrap();
+        driver
+            .drive(Op::Open {
+                model: Some("fixture".into()),
+                resume: None,
+            })
+            .await
+            .unwrap();
+        driver
+            .drive(Op::Start {
+                identity: Box::new(frozen.clone()),
+                input: mode.into(),
+                transcript: Box::new(super::HarnessTranscript::new(&home, &cid, "bot", None)),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver.drive(Op::Next).await.unwrap(),
+            Event::Item {
+                completed: false,
+                ..
+            }
+        ));
+        let Event::Approval { ticket, .. } = driver.drive(Op::Next).await.unwrap() else {
+            panic!("approval required")
+        };
+        if mode == "managed-revoked" {
+            store.finish_owned(&claim, at).unwrap();
+        }
+        driver
+            .drive(Op::Decide {
+                ticket,
+                approval: Some(super::HarnessApproval::fixture()),
+                checkout: (mode != "managed-unclaimed").then(|| Box::new(checkout)),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver.drive(Op::Next).await.unwrap(),
+            Event::Item {
+                completed: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            driver.drive(Op::Next).await.unwrap(),
+            Event::Completed { .. }
+        ));
+        driver.drive(Op::Close).await.unwrap();
+        if mode != "managed-revoked" {
+            store.finish_owned(&claim, at).unwrap();
+        }
+        let diff = git(
+            &tree,
+            &["diff", "--no-ext-diff", "HEAD", "--", "artifact.txt"],
+        );
+        assert_eq!(
+            diff.contains("+reviewed candidate"),
+            mode == "managed-allow"
+        );
+        assert_eq!(git(&main, &["status", "--porcelain"]), "");
+        assert_eq!(git(&main, &["rev-parse", "HEAD"]), baseline);
+        assert!(!tree.parent().unwrap().join("escape.txt").exists());
     }
 }

@@ -222,6 +222,46 @@ impl PreparedInputDelivery {
             .first()
             .and_then(|i| i.runtime_override.as_ref())
     }
+    pub fn frozen_input_runtime(
+        &self,
+        store: &ConversationStore,
+        parent: &str,
+    ) -> Result<Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity>, ProjectError> {
+        let Some(input) = self.inputs.pending_execution.first() else {
+            return Ok(None);
+        };
+        let cid = input.thread_target.conversation(parent);
+        let Some(execution) = store.read_conversation_execution(cid)? else {
+            return Ok(None);
+        };
+        let turn = &execution.identity.stream_id;
+        if execution.attribution["workspaceId"] != input.workspace_id
+            || store
+                .read_committed_message(cid, turn)?
+                .history
+                .messages
+                .iter()
+                .any(|m| m["kind"] == "agent_turn")
+        {
+            return Ok(None);
+        }
+        let intake = store.read_committed_message(cid, &format!("direct-intake-{turn}"))?;
+        let expected = crate::sha256_json(
+            &json!({"kind":"user","anchors":[format!("input-{}",input.input_id)],"events":[]}),
+        );
+        intake
+            .history
+            .messages
+            .iter()
+            .find(|m| m["turnId"] == *turn && m["directIntakeDigest"] == expected)
+            .and_then(|m| m.get("runtimeIdentity"))
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|_| ProjectError::code("invalid_runtime_identity"))
+            })
+            .transpose()
+    }
+
     pub fn has_pending_execution(&self) -> bool {
         !self.inputs.pending_execution.is_empty()
     }
@@ -3820,6 +3860,9 @@ impl NativeProjectHost {
         if let Some(qid) = answer_to.strip_prefix("card:question:reply:") {
             let existing = self.inputs.list(req.workspace_id)?;
             if let Some(found) = existing.iter().find(|i| i.input_id == req.input_id) {
+                if binding.is_some() && found.runtime_override.as_ref() != binding {
+                    return Err(ProjectError::code("input_runtime_conflict"));
+                }
                 return Ok(found.clone());
             }
             if existing

@@ -31,7 +31,9 @@ impl UsageAccounts {
           CREATE TABLE IF NOT EXISTS scopes(instance TEXT,channel TEXT,account TEXT,scope TEXT NOT NULL,PRIMARY KEY(instance,channel,account));
           CREATE TABLE IF NOT EXISTS generations(instance TEXT,channel TEXT,scope TEXT,stamp TEXT,revision TEXT,PRIMARY KEY(instance,channel));
           CREATE TABLE IF NOT EXISTS samples(instance TEXT,channel TEXT,scope TEXT,revision TEXT,window TEXT,unit TEXT,reset TEXT,
-            observed INTEGER,used INTEGER,PRIMARY KEY(instance,channel,scope,revision,window,unit,reset));")?;
+            observed INTEGER,used INTEGER,PRIMARY KEY(instance,channel,scope,revision,window,unit,reset));
+          CREATE TABLE IF NOT EXISTS interruptions(instance TEXT,channel TEXT,scope TEXT,revision TEXT,
+            attempt TEXT,observed INTEGER,receipt TEXT,PRIMARY KEY(instance,channel,scope,revision,attempt));")?;
         Ok(Self { db })
     }
     pub fn source_revision(home: &Path) -> Result<String> {
@@ -104,6 +106,51 @@ impl UsageAccounts {
             account_scope: scope,
             account_usage_revision: revision,
         }))
+    }
+
+    /// Keep a recovery pointer only for the generation that actually dispatched
+    /// the turn. History, Evidence and pending tool outcomes stay with its owner.
+    pub fn record_interruption(
+        &self,
+        channel: &str,
+        identity: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        receipt: &serde_json::Value,
+        observed: i64,
+    ) -> Result<bool> {
+        let changed = self.db.execute(
+            "INSERT INTO interruptions
+            SELECT instance,channel,scope,revision,?5,?6,?7 FROM generations
+            WHERE instance=?1 AND channel=?2 AND scope=?3 AND revision=?4
+            ON CONFLICT(instance,channel,scope,revision,attempt) DO UPDATE SET
+            observed=excluded.observed,receipt=excluded.receipt WHERE excluded.observed>=observed",
+            params![
+                identity.runtime_instance_id,
+                channel,
+                identity.account_scope,
+                identity.account_usage_revision,
+                identity.attempt_id,
+                observed,
+                serde_json::to_string(receipt)?
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+    pub fn interruptions(
+        &self,
+        channel: &str,
+        g: &AccountGeneration,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self.db.prepare("SELECT i.receipt FROM interruptions i JOIN generations g USING(instance,channel,scope,revision)
+            WHERE i.instance='local:peer' AND i.channel=?1 AND i.scope=?2 AND i.revision=?3
+            ORDER BY i.observed DESC, i.attempt LIMIT 50")?;
+        let mut receipts = Vec::new();
+        for row in stmt.query_map(
+            params![channel, g.account_scope, g.account_usage_revision],
+            |r| r.get::<_, String>(0),
+        )? {
+            receipts.push(serde_json::from_str(&row?)?);
+        }
+        Ok(receipts)
     }
 
     /// Accept one official percentage observation. Use only consecutive samples
@@ -180,13 +227,23 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let frozen:peer_protocol::runtime_harness::RuntimeFrozenIdentity=serde_json::from_value(serde_json::json!({
+            "runRuntimeKind":"peer","runtimeInstanceId":"local:peer","runId":"run","turnId":"turn","attemptId":"att",
+            "accountScope":a.account_scope,"accountUsageRevision":a.account_usage_revision
+        })).unwrap();
+        let recovery = serde_json::json!({"conversationId":"work","worktreeId":"tree","kind":"quota_exhausted"});
+        assert!(db.record_interruption("c", &frozen, &recovery, 12).unwrap());
         drop(db);
         let mut db = UsageAccounts::open(dir.path()).unwrap();
+        assert_eq!(db.interruptions("c", &a).unwrap(), vec![recovery.clone()]);
         let b = db
             .observe("local:peer", "c", Some("b"), "2")
             .unwrap()
             .unwrap();
         assert_ne!(a, b);
+        assert!(!db.record_interruption("c", &frozen, &recovery, 22).unwrap());
+        assert!(db.interruptions("c", &a).unwrap().is_empty());
+        assert!(db.interruptions("c", &b).unwrap().is_empty());
         assert!(
             db.subscription_sample("c", &a, "5h", "reset-a", 21, 30)
                 .is_err()

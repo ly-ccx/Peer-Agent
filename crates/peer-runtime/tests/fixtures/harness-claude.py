@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 
 def arg(key):
     return sys.argv[sys.argv.index(key)+1]
@@ -33,12 +34,14 @@ if mode=="cancel":
     sys.exit(0)
 args={"file_path":os.path.join(os.getcwd(),"approved.txt")}
 block={"type":"tool_use","id":"read1","name":"Read","input":args}
-send({"type":"assistant","session_id":session,"message":{"content":[block]}})
+send({"type":"assistant","session_id":session,"message":{"id":"msg-fixture","content":[block]}})
 def run(arguments):
     event={"hook_event_name":"PreToolUse","session_id":session,"cwd":os.getcwd(),"tool_use_id":"read1","tool_name":"Read","tool_input":arguments}
     p=subprocess.run(helper,input=json.dumps(event),text=True,capture_output=True,timeout=5,check=True)
     return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"]
 
+if mode=="expired":
+    time.sleep(2.15)
 allowed=run({"file_path":"altered"} if mode=="altered" else args)
 if allowed=="allow":
     with open(args["file_path"],encoding="utf-8") as file:

@@ -619,6 +619,19 @@ impl ProjectAgentRunner {
     ) -> TurnEndKind {
         let formatted = err.format_diagnostic();
         if !cancel.is_cancelled() {
+            if let Some(frozen) = ctx.runtime
+                && let Some(receipt) = crate::runtime_binding::interruption(
+                    &self.data_home,
+                    ctx.model_provider,
+                    frozen,
+                    ctx.conversation_id,
+                    ctx.matter_id,
+                    err,
+                )
+                && let Ok(mut latest) = ctx.interruption.lock()
+            {
+                *latest = Some(receipt);
+            }
             let signal = if err.code == ModelError::AUTH_REJECTED {
                 Some(FailureHoldSignal::AuthRejected)
             } else if err.is_usage_limit() {
@@ -675,7 +688,7 @@ impl ProjectAgentRunner {
             Ok(out) => (out.tripped, out.open_until),
             Err(_) => (false, None),
         };
-        let (content, meta) = if tripped {
+        let (content, mut meta) = if tripped {
             let mut m = json!({
                 "circuitOpenUntil": open_until,
                 "errorCode": code,
@@ -706,6 +719,11 @@ impl ProjectAgentRunner {
             }
             (format!("代理暂时不可用：{reason}"), m)
         };
+        if let Ok(mut interruption) = ctx.interruption.lock()
+            && let Some(receipt) = interruption.take()
+        {
+            meta["usageInterruption"] = receipt;
+        }
         let at = now_iso();
         let card = ctx.conv_store.append_message_idempotent(
             ctx.conversation_id,
@@ -748,6 +766,10 @@ impl ProjectAgentRunner {
 }
 
 struct TurnFailureCtx<'a> {
+    runtime: Option<&'a peer_protocol::runtime_harness::RuntimeFrozenIdentity>,
+    model_provider: &'a str,
+    matter_id: Option<&'a str>,
+    interruption: Mutex<Option<Value>>,
     conv_store: &'a ConversationStore,
     workspace_id: &'a str,
     conversation_id: &'a str,
@@ -2860,14 +2882,15 @@ impl ProjectAgentRunner {
                 .map_err(|_| ProjectError::code("invalid_runtime_identity"))
                 .and_then(
                     |identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity>| {
-                        if identity.as_ref().is_some_and(|snapshot| {
-                            snapshot.run_runtime_kind
-                                != peer_protocol::runtime_harness::RuntimeKind::Peer
-                                || snapshot.turn_id != turn_id
-                                || snapshot.model.as_deref() != Some(model.model_id())
-                                || snapshot.effort.as_deref() != model.reasoning_effort()
-                        }) {
-                            return Err(ProjectError::code("frozen_runtime_unavailable"));
+                        if let Some(snapshot) = &identity {
+                            if snapshot.turn_id != turn_id {
+                                return Err(ProjectError::code("frozen_runtime_unavailable"));
+                            }
+                            crate::runtime_binding::validate_frozen(
+                                &self.data_home,
+                                snapshot,
+                                model,
+                            )?;
                         }
                         Ok(identity)
                     },
@@ -4107,6 +4130,10 @@ impl ProjectAgentRunner {
             None => (None, Vec::new()),
         };
         let failure_ctx = TurnFailureCtx {
+            runtime: frozen_runtime.as_ref(),
+            model_provider: model.provider_id(),
+            matter_id: matter_context.as_ref().and_then(|m| m["matterId"].as_str()),
+            interruption: Mutex::default(),
             conv_store: &conv_store,
             workspace_id: opts.workspace_id,
             conversation_id: opts.conversation_id,

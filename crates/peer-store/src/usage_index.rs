@@ -77,6 +77,8 @@ struct Cursor {
     skip_to: u64,
     prefix: String,
     boundary: String,
+    #[serde(default)]
+    codex_totals: Option<[u64; 3]>,
     damaged: u64,
     gaps: u64,
 }
@@ -104,6 +106,12 @@ impl UsageIndex {
             CREATE TABLE IF NOT EXISTS observations(stream TEXT NOT NULL,source TEXT NOT NULL,event TEXT NOT NULL,fact TEXT NOT NULL,
                PRIMARY KEY(stream,event));
             CREATE INDEX IF NOT EXISTS observations_protocol_key ON observations(source,json_extract(fact,'$.upstreamKey'));")?;
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            DELETE FROM observations WHERE source='codex' AND event='cumulative';
+            DELETE FROM cursors WHERE source='codex' AND json_type(state,'$.codex_totals') IS NULL;
+            COMMIT;",
+        )?;
         Ok(Self { db })
     }
 
@@ -137,7 +145,6 @@ impl UsageIndex {
                 }
             };
             coverage.files += 1;
-            let size = file.metadata()?.len();
             loop {
                 let budget = remaining.min(BATCH);
                 if budget == 0 {
@@ -145,7 +152,7 @@ impl UsageIndex {
                     break;
                 }
                 let (bytes, done, trailing, damaged, gaps) =
-                    self.scan(&mut file, identity, &stream, kind, size, budget)?;
+                    self.scan(&mut file, identity, &stream, kind, budget)?;
                 remaining -= bytes;
                 coverage.scanned_bytes += bytes;
                 if done || bytes == 0 {
@@ -174,12 +181,12 @@ impl UsageIndex {
         identity: (u64, u64),
         stream: &str,
         kind: Source,
-        size: u64,
         budget: u64,
     ) -> Result<(u64, bool, bool, u64, u64)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let size = file.metadata()?.len();
         let saved: Option<String> = tx
             .query_row("SELECT state FROM cursors WHERE stream=?1", [stream], |r| {
                 r.get(0)
@@ -243,18 +250,35 @@ impl UsageIndex {
                     .map_err(|_| ())
                     .and_then(|v| facts::project(kind, &v))
                 {
-                    Ok(Some(f)) => {
+                    Ok(Some(mut f)) => {
                         let key = if kind == Source::Codex {
-                            "cumulative".to_owned()
+                            let totals = [f.input_tokens, f.cache_read_tokens, f.output_tokens];
+                            match c.codex_totals.replace(totals) {
+                                Some(previous)
+                                    if previous.iter().zip(totals).all(|(a, b)| *a <= b) =>
+                                {
+                                    f.input_tokens -= previous[0];
+                                    f.cache_read_tokens -= previous[1];
+                                    f.output_tokens -= previous[2];
+                                    (previous != totals)
+                                        .then(|| format!("{}:{position}", c.generation))
+                                }
+                                _ => {
+                                    c.gaps += 1;
+                                    None
+                                }
+                            }
                         } else {
-                            serde_json::to_string(&(&f.conversation_id, &f.event_id))?
+                            Some(serde_json::to_string(&(&f.conversation_id, &f.event_id))?)
                         };
-                        upsert.execute(params![
-                            stream,
-                            kind.name(),
-                            key,
-                            serde_json::to_string(&f)?
-                        ])?;
+                        if let Some(key) = key {
+                            upsert.execute(params![
+                                stream,
+                                kind.name(),
+                                key,
+                                serde_json::to_string(&f)?
+                            ])?;
+                        }
                     }
                     Ok(None) => (),
                     Err(()) => c.damaged += 1,
@@ -485,6 +509,31 @@ mod tests {
             index.page(Source::Claude, &Filter::default()).unwrap()["rows"],
             json!([])
         );
+    }
+    #[test]
+    fn codex_counts_confirmed_deltas_after_restart_and_resets() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-session.jsonl");
+        let sample = |input: u64| {
+            serde_json::json!({"timestamp":"2026-12-05T01:00:00Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":1}}}})
+        };
+        fs::write(&path, format!("{}\n{}\n", sample(20), sample(25))).unwrap();
+        UsageIndex::open(root.path())
+            .unwrap()
+            .refresh(root.path(), Source::Codex)
+            .unwrap();
+        let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(log, "{}\n{}\n{}", sample(25), sample(2), sample(6)).unwrap();
+        let mut index = UsageIndex::open(root.path()).unwrap();
+        let coverage = index.refresh(root.path(), Source::Codex).unwrap();
+        assert_eq!(coverage.gaps, 2);
+        let page = index.page(Source::Codex, &Filter::default()).unwrap();
+        assert_eq!(page["totals"]["inputTokens"], 9);
+        assert_eq!(page["totals"]["observations"], 2);
+        assert!(page["totals"]["providerRequestCount"].is_null());
     }
     #[test]
     fn counts_matched_protocol_requests_once_across_logs_and_ledger() {

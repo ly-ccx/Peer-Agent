@@ -654,13 +654,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         }
     };
     let host = ctx.project_host.host();
-    if host
-        .profiles()
-        .read(workspace_id)
-        .filter(BotProfile::is_active)
-        .is_none()
-    {
-        return Ok(ok_fail("NOT_FOUND"));
+    match host.profiles().read_strict(workspace_id) {
+        Ok(Some(profile)) if profile.is_active() => (),
+        Ok(_) => return Ok(ok_fail("NOT_FOUND")),
+        Err(error) => return Ok(ok_fail(error.code)),
     }
 
     let input_id = params
