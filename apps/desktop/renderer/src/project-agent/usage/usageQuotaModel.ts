@@ -20,12 +20,14 @@ export type QuotaItem = {
   readonly name?: string;
   readonly remaining?: number;
   readonly reset?: string;
+  readonly fast?: boolean;
   readonly amount?: number;
   readonly limit?: number;
   readonly currency?: string;
   readonly metadata?: string;
   readonly observedAt?: string | number;
   readonly partial?: boolean;
+  readonly unavailable?: boolean;
 };
 
 export function quotaTone(remaining: number | undefined): QuotaTone {
@@ -59,7 +61,7 @@ function subscriptionScope(provider: LlmProviderConfigView, fields: Readonly<Rec
   return 'vendor';
 }
 
-export function quotaItems(channels: readonly ChannelUsage[]): QuotaItem[] {
+export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()): QuotaItem[] {
   const result: QuotaItem[] = [];
   for (const { groupId, provider, snapshot } of channels) {
     const { l3, l4 } = snapshot;
@@ -68,13 +70,20 @@ export function quotaItems(channels: readonly ChannelUsage[]): QuotaItem[] {
       for (const [index, item] of windows.entries()) {
         const window = typeof item.window === 'object' ? asFields(item.window) : item;
         const name = string(window.window) ?? string(window.id);
-        const remaining = percent(window.remainingPercent);
-        const reset = string(window.resetsAt ?? window.reset);
+        const resetValue = window.resetsAt ?? window.reset;
+        const reset = string(resetValue) ?? (typeof resetValue === 'number' ? String(resetValue) : undefined);
+        const resetAt = timestamp(reset);
+        const remaining = resetAt <= now ? undefined : percent(window.remainingPercent);
+        const prediction = asFields(item.burnRate);
+        const sampleEnd = timestamp(numeric(prediction.sampleEnd) ?? string(prediction.sampleEnd));
+        const limitAt = timestamp(numeric(prediction.estimatedLimitAt) ?? string(prediction.estimatedLimitAt));
+        const fast = prediction.kind === 'prediction' && sampleEnd <= now && now - sampleEnd <= 20 * 60_000
+          && limitAt < resetAt && resetAt > now;
         const remainingUnits = numeric(window.remaining);
         const unit = string(window.unit);
         result.push({
           id: JSON.stringify([groupId, 'window', name, index, observedAt]),
-          scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt,
+          scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt, fast,
           metadata: remainingUnits === undefined || !unit ? undefined : `${remainingUnits.toLocaleString()} ${unit}`,
         });
       }
@@ -84,12 +93,17 @@ export function quotaItems(channels: readonly ChannelUsage[]): QuotaItem[] {
       if (l3.vendor) appendWindows(l3.vendor.windows, l3.vendor.observedAt);
     }
     const budget = l4.budget?.localBudget;
-    if (budget) {
+    const budgetUnavailable = provider.spendBudget?.enabled === true && !l4.budget;
+    if (budget || budgetUnavailable) {
+      const amount = numeric(budget?.estimatedSpendUsd);
+      const limit = numeric(budget?.effectiveLimitUsd);
+      const remaining = limit !== undefined && limit > 0 && budget?.percentUsed != null
+        ? percent(100 - budget.percentUsed) : undefined;
       result.push({
         id: JSON.stringify([groupId, 'budget']), scope: 'peer', channel, kind: 'budget',
-        currency: l4.currency ?? 'USD', amount: numeric(budget.estimatedSpendUsd), limit: numeric(budget.effectiveLimitUsd),
-        remaining: budget.percentUsed == null ? undefined : percent(100 - budget.percentUsed),
-        reset: budget.nextResetAtUtc, partial: budget.coverage !== 'complete',
+        currency: 'USD', amount, limit, remaining,
+        reset: budget?.nextResetAtUtc, partial: Boolean(budget && budget.coverage !== 'complete'),
+        unavailable: budgetUnavailable,
       });
     }
     if (l4.vendor?.status === 'observed') {
@@ -136,8 +150,13 @@ export function activeDays(daily: readonly UsageDailyBucket[] | undefined, perio
   return daily?.slice(-(period === 'daily' ? 1 : period === '7d' ? 7 : 30)) ?? [];
 }
 
+export function needsBudgetSetup(items: readonly QuotaItem[], loading: boolean, partial: boolean): boolean {
+  return !loading && !partial && !items.some(item => item.kind === 'budget' && (item.unavailable || (item.limit ?? 0) > 0));
+}
+
 export type ActivityTotals = {
   readonly tokens: number;
+  readonly cacheHitRate: number | undefined;
   readonly apiActual: UsageCurrencyTotals;
   readonly subscriptionEquivalent: UsageCurrencyTotals;
   readonly sessions: number;
@@ -147,6 +166,7 @@ export type ActivityTotals = {
 
 export function activityTotals(days: readonly UsageDailyBucket[], source?: ActivitySource): ActivityTotals {
   let tokens = 0, sessions = 0, missingPrices = 0, observations = 0;
+  let input = 0, cacheRead = 0;
   const apiActual: Record<string, number> = {};
   const subscriptionEquivalent: Record<string, number> = {};
   const add = (target: Record<string, number>, costs: UsageCurrencyTotals) => {
@@ -161,23 +181,32 @@ export function activityTotals(days: readonly UsageDailyBucket[], source?: Activ
     sessions += entry.sessions;
     observations += entry.observations;
     missingPrices += entry.missingPrices;
+    const tokenRows = source ? [day.bySource[source]] : Object.values(day.bySource);
+    for (const row of tokenRows) {
+      input += row?.inputTokens ?? 0;
+      cacheRead += row?.cacheReadTokens ?? 0;
+    }
     const legacy = entry.estimatedCostUsd == null ? {} : { USD: entry.estimatedCostUsd };
     const cli = source === 'codex' || source === 'claude_code';
     add(apiActual, entry.apiActualByCurrency ?? (cli ? {} : legacy));
     add(subscriptionEquivalent, entry.subscriptionEquivalentByCurrency ?? (cli ? legacy : {}));
   }
-  return { tokens, apiActual, subscriptionEquivalent, sessions, missingPrices, observations };
+  const cacheHitRate = input + cacheRead > 0 ? 100 * cacheRead / (input + cacheRead) : undefined;
+  return { tokens, cacheHitRate, apiActual, subscriptionEquivalent, sessions, missingPrices, observations };
 }
 
 export function formatTokens(amount: number, locale: string): string {
   return new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(amount);
 }
 
-export function formatCurrencyTotals(totals: UsageCurrencyTotals | undefined, locale: string): string {
+export function currencyAmounts(totals: UsageCurrencyTotals | undefined, locale: string): string[] {
   const rank = (currency: string) => currency === 'USD' ? 0 : currency === 'CNY' ? 1 : 2;
   return Object.entries(totals ?? {}).sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
-    .flatMap(([currency, amount]) => typeof amount === 'number' ? [formatMoney(amount, currency, locale)] : [])
-    .join(' · ');
+    .flatMap(([currency, amount]) => typeof amount === 'number' ? [formatMoney(amount, currency, locale)] : []);
+}
+
+export function formatCurrencyTotals(totals: UsageCurrencyTotals | undefined, locale: string): string {
+  return currencyAmounts(totals, locale).join(' · ');
 }
 
 export function formatMoney(amount: number, currency: string | undefined, locale: string): string {
