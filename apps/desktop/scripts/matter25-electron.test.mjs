@@ -71,11 +71,13 @@ const branches = ['feat-rc51-craft-wave3','feat-rc51-workbench','feat-rc51-core'
 const now = Date.now(), stamp = minutes => new Date(now - minutes * 60000).toISOString();
 const sessions = names.map((title,i) => ({ title, sessionId:'run-'+i, followUpEpoch:0, status:i ? 'accepted' : 'running', cancelable:!i,
   startedAt:stamp(i ? i*10 + 32 : 18), endedAt:i ? stamp(i*6) : undefined, updatedAt:stamp(i*6) }));
-const runs = sessions.map((s,i) => ({ sessionId:s.sessionId, followUpEpoch:0, role:'worker', state:i ? 'settled' : 'running', hostStatus:s.status, git:{taskBranch:branches[i]} }));
+const runs = sessions.map((s,i) => ({ sessionId:s.sessionId, planId:'plan-'+i, followUpEpoch:0, role:'worker', state:i ? 'settled' : 'running', hostStatus:s.status, git:{taskBranch:branches[i]} }));
 const workIndex = { byId: new Map(sessions.map(s=>[s.sessionId,s])) };
 const deliver = (deliverableId,kind,label,sourceRef,run) => ({ deliverableId,kind,label,sourceRef,validity:'available',candidateVersion:1,runRef:runs[run] });
 const matter = { matterId:'release', number:172, title:'全产品界面质感审计与整体工艺重构', goal:'按双主题实拍逐项核对工作台、任务手册与对象图标。', status:'in_progress', origin:{kind:'bot_chat'},
   revision:8, briefRevision:1, doneMeans:['核心操作回归','工作台双主题实拍','交付预览与来源','最终验收'].map((text,i)=>({id:String(i),text,status:i===3?'open':'met'})),
+  review:{ briefRevision:1, candidate:{ sessionId:'run-1', followUpEpoch:0, resultRevision:'frozen-review' },
+    criteria:[{ criterionId:'0', status:'met', evidenceRefs:['proof-review'], summary:'核对原执行记录' }] },
   deliverables:[
     deliver('report','file','静默启动回归报告.md',{bytes:14541,evidenceRef:'proof-report'},1),
     deliver('patch','diff','craft-wave2-workbench.diff',{bytes:58240},1),
@@ -119,7 +121,7 @@ function Fixture(){
       onOpenTask={noop} onOpen={noop} onHighlight={noop} onAttention={noop} i18n={i18n}/></aside>
       <main className="frame"><header className="bot-main-head is-matter">{icons ? <strong>Peer · 对象图标检视</strong> : <MatterBreadcrumb workspaceId="desktop" botName="Peer-Agent" matter={matter} isZh={zh} titleId="crumb" onBot={noop} onMatter={noop}/>}</header>
       {icons ? <IconSheet/> : <MatterDetailView workspaceId="desktop" matterId="release" hidden={false} read={{...read,value:{...read.value,runs:activeRuns}}} workIndex={workIndex} i18n={i18n} isZh={zh}
-        onRun={run=>window.calls.push({openRun:run.sessionId,epoch:run.followUpEpoch})} onEvidence={ref=>window.calls.push({openEvidence:ref})}/>}</main></div>
+        onRun={run=>window.calls.push({openRun:run.sessionId,epoch:run.followUpEpoch})} onEvidence={(ref, _turnId, task)=>window.calls.push({openEvidence:ref, task})}/>}</main></div>
   </TaskCancellationProvider></ConfirmProvider>;
 }
 createRoot(document.getElementById('root')).render(<Fixture/>);
@@ -167,6 +169,9 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     assert.equal(await page.locator('.matter-object-section .matter-object-grid .matter-evidence').count(), 4);
     if (theme === 'light') await capture('matter25-real-light.png');
     if (theme === 'dark') await capture('matter25-real-expanded-dark.png');
+    await page.locator('.matter-ledger-criteria').getByRole('button', { name: '证据', exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.calls.at(-1)),
+      { openEvidence: 'proof-review', task: { sessionId: 'run-1', planId: 'plan-1', followUpEpoch: 0 } });
     await page.locator('.matter-ledger-run [data-matter-run]').last().click();
     assert.equal(await page.evaluate(() => window.calls.at(-1).openRun), 'run-5');
     await page.locator('.matter-object-section .matter-evidence').filter({ hasText: 'PR #496' }).click();
