@@ -163,20 +163,13 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     assert.equal(await gallery.locator('img').count(), 4);
     assert.equal(await gallery.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 4);
     await page.waitForFunction(() => [...document.querySelectorAll('.matter-gallery img')].every(img => img.complete && img.naturalWidth));
-    assert.equal(await page.locator('.matter-run-chip').count(), 3);
-    assert.equal(await page.locator('.matter-overview .matter-object-grid .matter-evidence').count(), 4);
-    const more = page.getByRole('button', { name: '+3 个子任务' });
+    assert.equal(await page.locator('.matter-ledger-run [data-matter-run]').count(), 6);
+    assert.equal(await page.locator('.matter-object-section .matter-object-grid .matter-evidence').count(), 4);
     if (theme === 'light') await capture('matter25-real-light.png');
-    await more.click();
-    assert.equal(await page.locator('.matter-run-tile').count(), 6);
-    const columns = () => page.locator('.matter-run-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length);
-    assert.equal(await columns(), 3);
     if (theme === 'dark') await capture('matter25-real-expanded-dark.png');
-    await page.locator('.matter-run-tile').last().click();
+    await page.locator('.matter-ledger-run [data-matter-run]').last().click();
     assert.equal(await page.evaluate(() => window.calls.at(-1).openRun), 'run-5');
-    await page.getByRole('button', { name: '收起全部子任务' }).click();
-    assert.equal(await page.locator('.matter-run-tile').count(), 0);
-    await page.locator('.matter-pr-chip').click();
+    await page.locator('.matter-object-section .matter-evidence').filter({ hasText: 'PR #496' }).click();
     await page.getByRole('dialog').getByRole('link', { name: /pull\/496/ }).waitFor();
     await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state:'detached' });
@@ -190,13 +183,11 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     await lightbox.getByRole('img', { name: '群聊与成员头像.png' }).waitFor();
     await page.keyboard.press('Escape');
     await lightbox.waitFor({ state:'detached' });
-    await page.locator('.matter-run-chip .bot-task-cancel button').click();
+    await page.locator('.matter-ledger-run .bot-task-cancel button').click();
     assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), { workspaceId:'desktop',sessionId:'run-0',reason:'user_cancelled' });
-    assert.equal(await page.locator('.matter-run-chip[data-active="true"]').count(), 0);
-    await more.click();
-    for (const [width, n] of [[600,2],[360,1]]) {
+    assert.equal(await page.locator('.matter-ledger-run [data-status="running"]').count(), 5);
+    for (const width of [600, 360]) {
       await resize(width, 820);
-      assert.equal(await columns(), n);
       assert.ok(await page.locator('.matter-detail-scroll').evaluate(el => el.scrollWidth <= el.clientWidth));
     }
   }

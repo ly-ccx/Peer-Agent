@@ -43,7 +43,8 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
   const listed = cards.filter(item => !shots.some(shot => shot.id === item.deliverableId));
   const uncited = artifacts.filter(item => !refs.has(item.ref ?? '') && !items.some(delivery =>
     (!!item.ref && delivery.sourceRef.artifactRef === item.ref) || delivery.label === (item.title || item.label || item.path)));
-  const count = listed.length + legacy.length + uncited.length;
+  const unavailable = [...indexed.values()].filter(item => item.validity !== 'available');
+  const count = listed.length + legacy.length + uncited.length + unavailable.length;
   const [selected, select] = useState<string | null>(null);
   const item = selected ? indexed.get(selected) : undefined;
   const target = item?.validity === 'available' ? item : undefined;
@@ -67,12 +68,18 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
       stringValue(source.observedState), stringValue(source.commit).slice(0, 8), (run && runSession(run, workIndex)?.title) || matter.title].filter(Boolean).join(' · ');
   }
   return <>
-    <MatterRunDock runs={runs} workIndex={workIndex} prs={items.filter(item => item.kind === 'pr')} onPr={open} onRun={onRun} loadMore={loadMore} i18n={i18n} />
+    <MatterRunDock runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
     {count > 0 && <section className="matter-object-section">
-      <h3>{zh ? `关键交付与证据 · ${count} 项` : `Deliverables and evidence · ${count}`}</h3>
       <div className="matter-object-grid">
         {listed.map(item => <MatterObjectCard key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}
           title={item.label} meta={metadata(item)} onOpen={() => open(item)} />)}
+        {unavailable.map(item => {
+          const reclaimed = item.kind === 'worktree' && item.reasonCode === 'WORKTREE_MISSING';
+          const status = reclaimed ? (zh ? '已回收' : 'Reclaimed')
+            : item.validity === 'changed' ? (zh ? '来源已变更' : 'Source changed')
+            : item.validity === 'pending' ? (zh ? '等待核验' : 'Awaiting verification') : (zh ? '来源不可用' : 'Source unavailable');
+          return <MatterObjectCard key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)} title={item.label} meta={status} />;
+        })}
         {legacy.map(ref => {
           const artifact = artifacts.find(item => item.ref === ref);
           const title = artifact?.title || artifact?.label || artifact?.path || ref;

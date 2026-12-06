@@ -785,3 +785,7 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   color: var(--state-danger);
 }
 .settings-permissions .ws-approval-revoke:hover { background: var(--state-danger-soft); }
+
+.ws-project-materials { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-4); font-size: 12px; color: var(--graphite-soft); }
+.ws-project-materials summary { display: flex; align-items: center; gap: var(--space-2); padding-block: var(--space-1); list-style: none; cursor: pointer; }
+.ws-project-materials details:not([open]) > summary > svg { transform: rotate(-90deg); }

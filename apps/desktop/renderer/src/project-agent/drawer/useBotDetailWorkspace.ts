@@ -13,7 +13,7 @@ export function useBotDetailWorkspace(
   const workspace = useResourceWorkspace();
   const show = workspace?.showDetails, clear = workspace?.clearDetail, updateTitle = workspace?.updateDetailTitle;
   const restored = useRef<BotInspect | null>(null);
-  const reference = botDetailReference(workspaceId, memory, inspect);
+  const reference = botDetailReference(workspaceId, inspect);
   const key = resourceDetailKey(reference);
   const ready = !!workspace?.ready && workspace.owner?.workspaceId === workspaceId;
   useLayoutEffect(() => { if (ready && !inspect) clear?.(); }, [ready, clear, !!inspect]);

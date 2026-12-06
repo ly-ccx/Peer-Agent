@@ -5,6 +5,7 @@ export const WINDOW_SHORTCUTS = Object.freeze({
   toggleSidebar: primary + '+\\',
   newConversation: primary + '+N',
   newBot: primary + '+Shift+N',
+  // Keep the persisted action ID for custom Work Panel bindings.
   toggleDrawer: primary + '+Shift+P',
   filterBots: primary + '+F',
 });

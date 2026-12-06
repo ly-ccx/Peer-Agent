@@ -287,7 +287,7 @@ test('compact work rows use status icons while agent activity retains the Peer e
   assert.match(taskMarkup, /data-status="running"/);
   assert.match(taskMarkup, /viewBox="0 0 16 16"/);
   assert.match(taskMarkup, /class="bot-work-panel-row-title">调研主流 Agent 的 ACP 支持<\/span>/);
-  assert.match(taskMarkup, /<time dateTime="2026-11-26T01:00:00Z">5m<\/time>/);
+  assert.match(taskMarkup, /<time dateTime="2026-11-26T01:00:00Z" title="[^"]+">5m<\/time>/);
   assert.doesNotMatch(taskMarkup, /data-executor-kind/);
 
   const activityMarkup = renderToStaticMarkup(createElement(AgentActivityRow, {
@@ -531,7 +531,7 @@ test('task list, task detail, approvals and Matter history keep their frozen eng
   for (const external of [true, false]) {
     const runtimeIdentity = external ? { runRuntimeKind: 'codex' as const } : undefined;
     const frozenSession = { sessionId: 'run', status: 'running', runtimeIdentity };
-    const frozenRun = { state: 'completed', runtimeIdentity };
+    const frozenRun = { sessionId: 'run', followUpEpoch: 0, state: 'completed', runtimeIdentity };
     const frozenApproval = { cardId: 'decision', kind: 'approval' as const, content: 'review', runtimeIdentity };
     let profile = { runtimeBinding: { kind: 'codex' as protocol.RuntimeKind } };
     const read = () => {
@@ -543,15 +543,16 @@ test('task list, task detail, approvals and Matter history keep their frozen eng
         createElement(ApprovalReceipt, { card: { ...frozenApproval, ...profile }, i18n }),
         createElement(BotWorkSessionRow, { row: workPanelState.workPanelGroups(null, work).doing[0], now: 1, i18n, onOpen() {} }),
         createElement(BotSidebarTasks, { workspaceId: 'ws', botName: 'Peer', tasks: rows.items, total: rows.total, activeSessionId: null, expandedMore: false, i18n, onOpenTask() {}, onToggleMore() {} }),
-        createElement(MatterRunDock, { runs: [run], prs: [], workIndex: work, onRun() {}, onPr() {}, i18n }),
+        createElement(MatterRunDock, { runs: [run], workIndex: work, onRun() {}, i18n }),
       ].map(element => renderToStaticMarkup(element));
     };
     const original = read();
     profile = { runtimeBinding: { kind: 'peer' } };
     const rebound = read();
     for (const [i, markup] of rebound.entries()) {
-      assert.equal(original[i]?.includes('data-executor-kind="codex"'), external);
-      assert.equal(markup.includes('data-executor-kind="codex"'), external);
+      const engine = i === 3 ? '<code>Codex</code>' : 'data-executor-kind="codex"';
+      assert.equal(original[i]?.includes(engine), external, original[i]);
+      assert.equal(markup.includes(engine), external);
       assert.doesNotMatch(markup, /data-executor-kind="peer"/);
     }
   }

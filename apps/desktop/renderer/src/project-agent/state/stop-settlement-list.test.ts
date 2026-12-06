@@ -3,7 +3,7 @@ import test from 'node:test';
 import { projectWorkSession, type DelegationOrigin, type GoalRunnerStatus } from '@peer-agent/protocol';
 import { groupDrawerSessions, readDrawerSession, taskGroup } from './drawerState.ts';
 import { indexBotWork } from './botWorkState.ts';
-import { workPanelGroups } from './botWorkPanelState.ts';
+import { canResumeArchivedSession, workPanelGroups } from './botWorkPanelState.ts';
 
 function listed(id: string, origin: Record<string, unknown>, runnerStatus: GoalRunnerStatus = 'running') {
   const session = readDrawerSession(projectWorkSession({
@@ -58,6 +58,8 @@ test('task list and collaboration agents follow the same stop settlement', () =>
   assert.ok(indexed);
   const panel = workPanelGroups(null, indexBotWork([stopping, awaiting, legacy, cancelled, child, indexed], true));
   assert.deepEqual(panel.closed.map(row => row.id), ['session:cancelled']);
+  assert.equal(canResumeArchivedSession(cancelled), false);
+  assert.equal(canResumeArchivedSession(awaiting), false);
   assert.deepEqual(panel.doing.map(row => row.id), ['session:awaiting', 'session:child', 'session:legacy', 'session:stopping']);
   assert.deepEqual(Object.values(groupDrawerSessions([indexed!])).flat(), []);
 });

@@ -46,6 +46,7 @@ import { checkLongHistoryRender } from './long-history-render-checks.mjs';
 // lifecycle scenarios additionally execute the production view_image Provider.
 import { checkStartupSurface } from './startup-surface-checks.mjs';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, cpSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -81,6 +82,7 @@ const replyTraceAudit = args.includes('--reply-trace-audit');
 const replyDetailsOnly = args.includes('--reply-details-only');
 const chatDetailsOnly = replyDetailsOnly || args.includes('--chat-details-only');
 const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
+const hiddenWorkPanelAudit = workPanelAudit;
 const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
@@ -591,6 +593,8 @@ delete env.PEER_MODEL_ID;
 delete env.PEER_MODEL_BASE_URL;
 const owned = createOwnedProcessRegistry();
 const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim(),
+  sourceTree: execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: source, encoding: 'utf8' }).trim(),
+  ...(workPanelAudit ? { nativeCoreSha256: createHash('sha256').update(readFileSync(nativeCore)).digest('hex') } : {}),
   sourceDirty: Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: source, encoding: 'utf8' }).trim()),
   synthetic: true, scale: fixture.scale, platform: process.platform, startedAt: new Date().toISOString(),
   validationMode: mode.kind, catalogPerfEnforced,
@@ -1083,7 +1087,7 @@ try {
   assert.match(hostStartup, /botHost=active\(owned=[1-9]/, 'the isolated Electron must start the real owning Rust Bot Host');
   report.nativeHost = hostStartup;
   report.shellReadyMs = Date.now() - Date.parse(report.startedAt);
-  if (!stopResumeOnly && !hiddenReplyDetailsAudit) await page.bringToFront();
+  if (!stopResumeOnly && !hiddenReplyDetailsAudit && !hiddenWorkPanelAudit && !accessibilityOnly && !focusedWorkSurfaces) await page.bringToFront();
   else if (stopResumeOnly && process.env.CI !== 'true') {
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win => win.isVisible() || win.isFocused())), false,
       'Stop evidence uses a hidden, unfocused Electron window');
@@ -1093,7 +1097,7 @@ try {
   report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
     visible: window.isVisible(), focused: window.isFocused(),
   }));
-  if (hiddenReplyDetailsAudit) assert.deepEqual(report.initialNativeWindowState, { visible: false, focused: false });
+  if (hiddenReplyDetailsAudit || hiddenWorkPanelAudit) assert.deepEqual(report.initialNativeWindowState, { visible: false, focused: false });
   if (!adr152RendererAudit) {
     await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
   }
@@ -1140,8 +1144,7 @@ try {
     await auditReplyTrace({ page, report, captureDirectory: artifactDirectory ?? root });
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
-    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
-      selectFullBot: () => selectBotByName(page, 'project-000') });
+    await auditWorkPanel({ page, app, report, directory: artifactDirectory, home, workspaceId: fixture.bots[0].workspaceId });
   } else if (accessibilityOnly) {
     await checkBotShellAccessibility({ page, app, until, report, captureDirectory: artifactDirectory || root,
       fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
@@ -1312,7 +1315,7 @@ try {
     if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
     if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
-  if (hiddenReplyDetailsAudit) {
+  if (hiddenReplyDetailsAudit || hiddenWorkPanelAudit) {
     report.finalNativeWindowState = await nativeWindow.evaluate(window => ({
       visible: window.isVisible(), focused: window.isFocused(),
     }));
@@ -1320,7 +1323,7 @@ try {
   }
   }
   assert.deepEqual(report.pageErrors, []);
-  if (l1Smoke || replyDetailsAudit) assert.deepEqual(report.consoleErrors, []);
+  if (l1Smoke || replyDetailsAudit || workPanelAudit) assert.deepEqual(report.consoleErrors, []);
   assert.equal(logs.some(line => line.includes('ERR_PEER_DESKTOP_IPC_UNAUTHORIZED')), false, 'no window role may call a forbidden channel');
   assert.deepEqual(model.errors, [], 'controlled model service must complete without fixture errors');
   report.ok = true;

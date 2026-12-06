@@ -1,3 +1,4 @@
+import { BotProjectMaterials } from './BotProjectMaterials';
 import { displayShortcut, useDesktopShortcutHandler, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
 import { interactionLayers } from '../../app/components/interactionLayers';
 import { BrowserEvidenceContext } from './BrowserEvidenceLink';
@@ -70,7 +71,11 @@ export function BotConversation({
   expandedReplyId,
   onCloseReplyDetails,
   workPanelTarget = null,
+  projectMaterialsTarget,
   suppressWorkPanel,
+  onCloseMatterPane,
+  coverWorkPanel,
+  onRevealWorkPanel,
   newConversationTarget = null,
   taskWorkspace,
   matterPane,
@@ -114,8 +119,12 @@ export function BotConversation({
   readonly replyDetailsTarget?: HTMLElement | null;
   readonly expandedReplyId?: string | null;
   readonly onCloseReplyDetails?: () => void;
+  readonly coverWorkPanel?: boolean;
+  readonly onRevealWorkPanel?: () => void;
+  readonly onCloseMatterPane?: () => void;
   readonly suppressWorkPanel?: boolean;
   readonly workPanelTarget?: HTMLElement | null;
+  readonly projectMaterialsTarget?: HTMLElement | null;
   readonly newConversationTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
   readonly matterPane?: ReactNode;
@@ -243,13 +252,15 @@ export function BotConversation({
     <BrowserEvidenceContext.Provider value={onInspect ? openEvidence : null}>
     <BotInputContext.Provider value={conversation.answer}>
     <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
-    <BotWorkPanel suppressed={suppressWorkPanel} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
-      recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
+    {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
+      rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
+    <BotWorkPanel suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
+      headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
       obligationGrants={obligations.grants} onOpenDocuments={onOpenDocuments} onOpenAutomations={onOpenAutomations}
       widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference}
-      onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
+      onOpenBot={() => onTaskConversation({})} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {
         const context = taskConversationContext(workspaceId, sessionId, conversation.messages, workIndex);

@@ -1,308 +1,246 @@
-import { botThemeOption } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assertWorkPanelGeometry, checkScopedOverlayDismissal, openWorkPanel, readWorkPanelGeometry, recordPanelMotion, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { botThemeOption } from './bot-theme-settings.mjs';
+import { checkWorkPanelShortcut } from './bot-shell-accessibility-checks.mjs';
+import { openWorkPanel, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 
-async function selectAppearance(page, appearance) {
-  const current = await page.evaluate(() => document.documentElement.dataset.theme);
-  if (current === appearance) return [];
-  await page.locator('.bot-settings-button').click();
-  const option = botThemeOption(page, appearance);
-  await option.waitFor();
-  const snapshots = await page.evaluateHandle(appearance => ({ ready: new Promise(resolve => {
-    const root = document.documentElement;
-    const readPaint = () => {
-      const panel = document.querySelector('.bot-work-panel');
-      const scrim = document.querySelector('.bot-work-panel-scrim');
-      const style = getComputedStyle(panel);
-      return { theme: root.dataset.theme, background: style.backgroundColor, border: style.borderLeftColor,
-        scrim: scrim && getComputedStyle(scrim).backgroundColor,
-        transitions: [style.transitionProperty, ...(scrim ? [getComputedStyle(scrim).transitionProperty] : [])],
-        colorAnimations: [panel, scrim].filter(Boolean).flatMap(node => node.getAnimations()
-          .map(animation => animation.transitionProperty).filter(property => /^(background|border)/.test(property))) };
-    };
-    const observer = new MutationObserver(() => {
-      if (root.dataset.theme !== appearance) return;
-      observer.disconnect();
-      requestAnimationFrame(() => {
-        const first = readPaint();
-        requestAnimationFrame(() => resolve([first, readPaint()]));
-      });
-    });
-    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
-  }) }), appearance);
-  await option.click();
-  const frames = await snapshots.evaluate(result => result.ready);
-  await page.locator('.settings-nav-header button').click();
-  await snapshots.dispose();
-  const dark = appearance === 'dark';
-  for (const frame of frames) {
-    assert.equal(frame.theme, appearance);
-    assert.equal(frame.background, dark ? 'rgb(25, 25, 28)' : 'rgb(255, 255, 255)');
-    assert.equal(frame.border, dark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 15, 22, 0.09)');
-    assert.deepEqual(frame.transitions, frame.scrim ? ['transform, opacity', 'opacity'] : ['transform, opacity']);
-    assert.deepEqual(frame.colorAnimations, []);
-    if (frame.scrim) assert.equal(frame.scrim, dark ? 'rgba(0, 0, 0, 0.18)' : 'rgba(18, 18, 22, 0.06)');
-  }
-  return frames;
-}
-
-async function auditReducedMotion(page, toggle, wide) {
-  const sample = () => page.locator('.bot-main-body').evaluate(body => {
-    const panel = body.querySelector('.bot-work-panel'), primary = body.querySelector('.bot-work-primary');
-    const scrim = body.querySelector('.bot-work-panel-scrim');
-    return { runningAnimations: body.getAnimations({ subtree: true }).filter(animation => animation.playState === 'running').length,
-      durations: [panel, primary, ...(scrim ? [scrim] : [])].map(node => getComputedStyle(node).transitionDuration),
-      panelHidden: panel.hidden, scrimMounted: Boolean(scrim) };
-  });
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  try {
-    const open = await sample();
-    assert.deepEqual(open, { runningAnimations: 0, durations: wide ? ['0s', '0s'] : ['0s', '0s', '0s'],
-      panelHidden: false, scrimMounted: !wide });
-    await toggle.click();
-    const closed = await sample();
-    assert.deepEqual(closed, { runningAnimations: 0, durations: ['0s', '0s'], panelHidden: true, scrimMounted: false });
-    await toggle.click();
-    const reopened = await sample();
-    assert.deepEqual(reopened, open);
-    return { open, closed, reopened };
-  } finally {
-    await page.emulateMedia({ reducedMotion: 'no-preference' });
-  }
-}
-
+const retryTitle = '修复分支面板循环刷新导致基线无法选择';
+const ledgerTitle = '合并重复刷新并锁定基线选择';
 export function seedUnifiedWork(home, bot) {
   const plans = path.join(home, 'goal-plans');
   mkdirSync(plans, { recursive: true });
-  const fixtures = [
-    ['dispatch', '分析临时目录可清理项（重跑）', 'running', 2],
-    ['failure', '分析临时目录可清理项', 'failed', 13],
-    ['success', '验证并发布 Peer Agent 候选版本', 'completed', 37],
-    ['cancelled', '复测工作区访问与资源设置', 'cancelled', 180],
-    ['earlier', '整理更新圆环验收记录', 'completed', 300],
-  ];
-  const index = fixtures.map(([id, title, status, minutesAgo]) => {
-    const stamp = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const closed = Array.from({ length: 178 }, (_, index) => ({
+    id: `archive-${index}`, title: index < 3 ? retryTitle : `归档任务 ${index + 1}`,
+    status: index < 3 ? 'failed' : 'completed', index,
+  }));
+  const records = closed.map(({ id, title, status, index }) => {
+    const stamp = new Date(Date.now() - (index + 60) * 60_000).toISOString();
     const entry = { planId: `audit-plan-${id}`, conversationId: `audit-worker-${id}`, title, status, createdAt: stamp, updatedAt: stamp };
     const plan = { ...entry, goal: title, targetWorkspacePath: bot.path,
       delegationOrigin: { workspaceId: bot.workspaceId, sessionId: `audit-${id}`, parentConversationId: bot.conversationId,
-        workerConversationId: entry.conversationId, phase: status, lastWorkerOutput: title },
+        workerConversationId: entry.conversationId, phase: status,
+        ...(index < 3 ? { workId: 'audit-legacy-retry-work', error: { code: 'WORKER_MODEL_UNAVAILABLE' } } : {}),
+        ...(index > 0 && index < 3 ? { supersededBy: `audit-archive-${index - 1}` } : {}),
+      },
       ...(status === 'completed' ? { resultAcceptance: { acceptedAt: stamp, acceptedBy: 'user' } } : {}),
     };
     writeFileSync(path.join(plans, `${entry.planId}.json`), JSON.stringify(plan));
     return entry;
   });
-  writeFileSync(path.join(plans, 'index.jsonl'), index.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  writeFileSync(path.join(plans, 'index.jsonl'), records.map(entry => JSON.stringify(entry)).join('\n') + '\n');
 }
 
-async function captureUnifiedStates(page, resize, directory, selectEmptyBot, audit) {
-  const shots = path.join(directory, 'shots');
-  mkdirSync(shots, { recursive: true });
-  const toggle = page.locator('.bot-work-panel-toggle');
-  const panel = page.locator('.bot-work-panel');
-  const close = panel.locator('.matter-icon-button');
-  await resize(1440, 940);
-  audit.colors = {};
-  await openWorkPanel(page);
-  const pending = panel.locator('[data-group="needsYou"] .bot-work-panel-row').first();
-  await pending.focus();
-  await page.keyboard.press('Enter');
-  await page.waitForFunction(() => document.activeElement?.classList.contains('matter-decision'));
-  await page.locator('.matter-breadcrumb-button').first().click();
-  await page.waitForFunction(() => document.activeElement?.matches('[data-group="needsYou"] .bot-work-panel-row'));
-  const more = panel.getByRole('button', { name: '再显示 1 项' });
-  await more.click();
-  assert.equal(await panel.locator('[data-group="closed"] .bot-work-panel-row').count(), 4);
-  await panel.getByRole('button', { name: '收起多余项' }).click();
-  await panel.locator('.bot-work-panel-history').click();
-  const archive = page.getByRole('dialog', { name: '历史' });
-  await archive.getByRole('searchbox').fill('更新圆环');
-  assert.equal(await archive.locator('.bot-work-panel-row').count(), 1);
-  await archive.locator('.bot-work-panel-row').click();
-  await page.locator('.bot-task-workspace').waitFor();
-  await page.locator('.bot-crumb-parent').click();
-  await page.locator('.bot-task-workspace').waitFor({ state: 'hidden' });
-  const dispatch = panel.locator('[data-session-id="audit-dispatch"]');
-  await dispatch.click();
-  await page.locator('.bot-task-workspace').waitFor();
-  await page.locator('.bot-crumb-parent').click();
-  await page.locator('.bot-task-workspace').waitFor({ state: 'hidden' });
-  for (const appearance of ['light', 'dark']) {
-    const dark = appearance === 'dark';
-    await openWorkPanel(page);
-    await selectAppearance(page, appearance);
-    await panel.locator('[data-group="needsYou"] [data-status="attention"]').waitFor();
-    await panel.locator('[data-group="doing"] [data-session-id="audit-dispatch"]').waitFor();
-    await panel.locator('[data-group="doing"] [data-matter-row]').waitFor();
-    assert.equal(await panel.locator('[data-group="closed"] .bot-work-panel-row').count(), 3);
-    for (const status of ['failed', 'delivered', 'cancelled']) {
-      const row = panel.locator(`[data-group="closed"] [data-status="${status}"]`);
-      assert.equal(await row.locator('svg').count(), 1);
+async function selectAppearance(page, appearance) {
+  if (await page.evaluate(() => document.documentElement.dataset.theme) === appearance) return;
+  await page.locator('.bot-settings-button').click();
+  await botThemeOption(page, appearance).click();
+  await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, appearance);
+  await page.locator('.settings-nav-header button').click();
+}
+
+function seedLedgerLinks(home, workspaceId, matterId, activeId) {
+  // These recorded attempts and the PR projection belong only to the isolated
+  // fixture. The production Rust host reads the same tables used by a real Bot.
+  const db = new DatabaseSync(path.join(home, 'project-runtime', 'matters.sqlite'));
+  try {
+    const row = db.prepare('SELECT document FROM matters WHERE scope = ? AND matter_id = ?').get(workspaceId, matterId);
+    const document = JSON.parse(row.document);
+    const at = document.createdAt;
+    db.exec('BEGIN IMMEDIATE');
+    db.prepare("UPDATE matters SET document = json_set(document, '$.status', 'in_progress') WHERE scope = ? AND matter_id = ?")
+      .run(workspaceId, activeId);
+    for (const kind of ['codex', 'opencode']) {
+      const sessionId = `audit-ledger-${kind}`;
+      const run = { sessionId, followUpEpoch: 0, role: 'worker', state: 'settled', executionMode: 'read_only_review',
+        startedAt: at, endedAt: at, hostStatus: 'accepted',
+        runtimeIdentity: { runRuntimeKind: kind, runtimeInstanceId: `audit-${kind}`, runId: sessionId, attemptId: sessionId, turnId: sessionId } };
+      const donor = JSON.parse(readFileSync(path.join(home, 'goal-plans', 'audit-plan-archive-4.json'), 'utf8'));
+      const planId = `audit-plan-ledger-${kind}`;
+      const title = kind === 'codex' ? '根因修复与并发去重' : '独立复现与验收检查';
+      const indexFile = path.join(home, 'goal-plans', 'index.jsonl');
+      const entry = { planId, conversationId: `audit-worker-ledger-${kind}`, title, status: 'completed', createdAt: at, updatedAt: at };
+      donor.delegationOrigin = { ...donor.delegationOrigin, sessionId, workerConversationId: entry.conversationId };
+      writeFileSync(path.join(home, 'goal-plans', `${planId}.json`), JSON.stringify({ ...donor, ...entry, goal: title }));
+      writeFileSync(indexFile, readFileSync(indexFile, 'utf8') + JSON.stringify(entry) + '\n');
+      db.prepare('INSERT INTO matter_session_owners (scope, session_id, matter_id) VALUES (?, ?, ?)').run(workspaceId, sessionId, matterId);
+      db.prepare('INSERT INTO matter_runs (scope, session_id, matter_id, follow_up_epoch, document) VALUES (?, ?, ?, 0, ?)')
+        .run(workspaceId, sessionId, matterId, JSON.stringify(run));
     }
-    await panel.getByRole('button', { name: '再显示 1 项' }).waitFor();
-    await panel.locator('.bot-work-panel-automations[open]').waitFor();
-    await page.mouse.move(700, 110);
-    const color = async locator => locator.evaluate(node => {
-      const style = getComputedStyle(node);
-      return { fill: style.backgroundColor, border: style.borderTopColor };
-    });
-    const active = await color(toggle);
-    assert.deepEqual(active, { fill: dark ? 'rgb(58, 58, 65)' : 'rgb(220, 220, 226)', border: 'rgba(0, 0, 0, 0)' });
-    const bubble = (await color(page.locator('.bot-user-content').last())).fill;
-    const count = (await color(panel.locator('.bot-work-panel-count'))).fill;
-    assert.equal(count, bubble);
-    const history = panel.locator('.bot-work-panel-history');
-    await history.hover();
-    await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-history')).backgroundColor === fill, bubble);
-    const actionHover = (await color(history)).fill;
-    const row = panel.locator('[data-session-id="audit-dispatch"]');
-    await panel.locator('[data-status="failed"]').hover();
-    await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-row[data-status="failed"]')).backgroundColor === fill, bubble);
-    const rowHover = (await color(panel.locator('[data-status="failed"]'))).fill;
-    const selected = (await color(row)).fill;
-    assert.equal(selected, dark ? 'rgb(46, 46, 52)' : 'rgb(232, 232, 236)');
-    await panel.locator('.bot-work-panel-heading').click();
-    await page.mouse.move(700, 110);
-    await page.screenshot({ path: path.join(shots, `${appearance}-open-full.png`), scale: 'css' });
-    await close.click();
-    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-    await waitForWorkPanelMotion(page);
-    await page.mouse.move(700, 110);
-    const closed = await color(toggle);
-    assert.deepEqual(closed, { fill: 'rgba(0, 0, 0, 0)', border: 'rgba(0, 0, 0, 0)' });
-    await page.screenshot({ path: path.join(shots, `${appearance}-closed-toggle.png`), scale: 'css' });
-    await toggle.hover();
-    const hoverFill = dark ? 'rgb(49, 49, 55)' : 'rgb(230, 230, 235)';
-    await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-toggle')).backgroundColor === fill, hoverFill);
-    const hover = await color(toggle);
-    await toggle.click();
-    await waitForWorkPanelMotion(page);
-    assert.deepEqual(await color(toggle), active, 'expanded overrides hover');
-    await close.focus();
-    await page.keyboard.press('Escape');
-    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-    audit.colors[appearance] = { active, closed, hover, bubble, count, actionHover, rowHover, selected };
+    document.pullRequestLinks = [{ deliverableId: 'audit-pr', kind: 'pr', label: 'PR #544 · 分支面板刷新去重',
+      sourceRef: { repository: 'fixture/peer-agent', observedState: 'draft', url: 'https://example.invalid/fixture/pull/544' },
+      candidateVersion: null, runRef: null, validity: 'available' }];
+    db.prepare('UPDATE matters SET document = ? WHERE scope = ? AND matter_id = ?').run(JSON.stringify(document), workspaceId, matterId);
+    db.exec('COMMIT');
+  } finally {
+    db.close();
   }
-  await selectEmptyBot();
-  await openWorkPanel(page);
-  await selectAppearance(page, 'light');
-  await panel.getByText('暂无事项', { exact: true }).waitFor();
-  assert.equal(await panel.locator('[data-group], .bot-work-panel-count').count(), 0);
-  await page.screenshot({ path: path.join(shots, 'light-empty.png'), scale: 'css' });
 }
 
-/** Product renderer and native window with real Matter commands through the Rust Bot Host. */
-export async function auditWorkPanel({ page, app, report, directory, workspaceId, selectEmptyBot, selectFullBot }) {
-  const screenshots = path.join(directory, 'screenshots');
-  mkdirSync(screenshots, { recursive: true });
-  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
-  const matterTitle = '核查工作现场与历史交付';
-  const matter = await page.evaluate(({ workspaceId, matterTitle }) => window.peerAgent.projectMatter({
-    method: 'create', workspaceId, operationId: 'floating-work-panel-audit',
-    brief: { title: matterTitle, goal: '核对交付记录和对应证据', doneMeans: '每项结果可追溯' },
-  }), { workspaceId, matterTitle });
-  assert.equal(matter.ok, true, JSON.stringify(matter));
-  const decision = await page.evaluate(async workspaceId => {
-    const create = window.peerAgent.projectMatter;
-    const item = await create({ method: 'create', workspaceId, operationId: 'unified-work-decision',
-      brief: { title: '确认设置兼容性修复方案', goal: '核对设置重启后的保留策略', doneMeans: '确认迁移范围' } });
-    if (!item.ok) return item;
-    return create({ method: 'update', workspaceId, matterId: item.matterId, operationId: 'unified-work-ask',
-      revision: item.revision, briefRevision: item.briefRevision,
-      patch: { decision: { context: '两组旧配置均可迁移。', question: '保留两组旧配置吗？',
-        options: [{ id: 'keep', label: '都保留', recommended: true }, { id: 'current', label: '只保留当前配置' }] } } });
-  }, workspaceId);
-  assert.equal(decision.ok, true, JSON.stringify(decision));
-  const row = page.locator(`.bot-work-panel [data-matter-row="${matter.matterId}"]`);
+async function checkContrast(page, selector) {
+  const measured = await page.locator(selector).evaluate(el => {
+    const rgb = value => value.match(/[\d.]+/g)?.map(Number) ?? [];
+    const composite = (top, bottom) => [0, 1, 2].map(i => top[i] * (top[3] ?? 1) + bottom[i] * (1 - (top[3] ?? 1)));
+    const luminance = value => value.map(c => c / 255).map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4)
+      .reduce((sum, component, i) => sum + component * [.2126, .7152, .0722][i], 0);
+    const layers = [];
+    for (let node = el; node; node = node.parentElement) {
+      const color = rgb(getComputedStyle(node).backgroundColor);
+      if (color.length) layers.unshift(color);
+    }
+    const background = layers.reduce((sum, layer) => composite(layer, sum), [255, 255, 255]);
+    const text = composite(rgb(getComputedStyle(el).color), background);
+    const a = luminance(background), b = luminance(text);
+    return { text, background, ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+  });
+  assert.ok(measured.ratio >= 4.5, `${selector}: ${measured.ratio}`);
+  return measured;
+}
+
+/** Live Electron renderer and real Rust Bot Host, running against isolated records. */
+export async function auditWorkPanel({ page, app, report, directory, home, workspaceId }) {
+  mkdirSync(directory, { recursive: true });
   const nativeWindow = await app.browserWindow(page);
-  // Exercise the narrow renderer in the native window without changing the product's minimum window size.
-  await nativeWindow.evaluate(window => window.setMinimumSize(760, 720));
-  const resize = async (width, height) => {
-    await nativeWindow.evaluate((window, size) => window.setContentSize(...size), [width, height]);
-    await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, [width, height]);
+  const assertHidden = async () => assert.deepEqual(await nativeWindow.evaluate(window => ({
+    visible: window.isVisible(), focused: window.isFocused(),
+  })), { visible: false, focused: false });
+  await assertHidden();
+  const cdp = await page.context().newCDPSession(page);
+  await nativeWindow.evaluate(window => window.setContentSize(1440, 900));
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+  await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 900);
+  const audit = report.workPanelAudit = { captures: [], measurements: {} };
+  const capture = async name => {
+    await assertHidden();
+    const png = await page.screenshot({ path: path.join(directory, name), scale: 'device', animations: 'disabled' });
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2880, 1800]);
+    audit.captures.push({ name, width: 2880, height: 1800, sha256: createHash('sha256').update(png).digest('hex') });
   };
-  const audit = report.workPanelAudit = { cases: [], themeFrames: [], motion: {}, reducedMotion: {} };
-  await captureUnifiedStates(page, resize, directory, selectEmptyBot, audit);
-  await selectFullBot();
-  for (const [name, width, height, appearance, wide] of [
-    ['01-light-wide-floating-card', 1440, 940, 'light', true],
-    ['02-dark-wide-floating-card', 1440, 940, 'dark', true],
-    ['03-light-narrow-floating-card', 820, 760, 'light', false],
-    ['04-dark-narrow-floating-card', 820, 760, 'dark', false],
-  ]) {
-    await resize(width, height);
-    await openWorkPanel(page);
-    await row.waitFor();
-    await waitForWorkPanelMotion(page);
-    const frames = await selectAppearance(page, appearance);
-    if (frames.length) audit.themeFrames.push({ appearance, wide, frames });
-    const bounds = await readWorkPanelGeometry(page);
-    assert.equal(bounds.wide, wide);
-    assertWorkPanelGeometry(bounds, appearance);
-    if (wide) assert.ok(bounds.visibleBubbleCount > 0, 'capture must show a right-aligned user bubble');
-    const screenshot = `${name}.png`;
-    const png = await page.screenshot({ path: path.join(screenshots, screenshot), scale: 'css' });
-    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [width, height]);
-    audit.cases.push({ screenshot, width, height, appearance, ...bounds });
-  }
-
-  for (const [mode, width, height, wide] of [['wide', 1440, 940, true], ['narrow', 820, 760, false]]) {
-    await resize(width, height);
-    await openWorkPanel(page);
-    for (const appearance of ['light', 'dark']) {
-      const frames = await selectAppearance(page, appearance);
-      assert.equal(frames.length, 2);
-      audit.themeFrames.push({ appearance, wide, frames });
-    }
-    const motionOptions = { wide, scaleFactor: report.nativeDisplay.scaleFactor };
-    audit.motion[mode] = {
-      close: await recordPanelMotion(page, toggle, false, motionOptions),
-      reverseEntrance: await recordPanelMotion(page, toggle, true, { ...motionOptions, reverse: true }),
-      open: await recordPanelMotion(page, toggle, true, motionOptions),
-      reverseExit: await recordPanelMotion(page, toggle, false, { ...motionOptions, reverse: true }),
-    };
-    audit.reducedMotion[mode] = await auditReducedMotion(page, toggle, wide);
-  }
-  audit.dismissal = await checkScopedOverlayDismissal(page);
+  await selectAppearance(page, 'dark');
+  await checkWorkPanelShortcut({ page });
   await openWorkPanel(page);
-  await row.click();
-  const detail = page.locator('.matter-detail');
-  await detail.locator('.matter-composer').waitFor();
-  await page.locator('.bot-main-head').getByRole('heading', { name: new RegExp(`^#\\d+ ${matterTitle}$`) }).waitFor();
-  assert.deepEqual(await detail.locator('.matter-section > .matter-caption > span:first-child').allTextContents(),
-    ['① 约定与产物', '② 执行与依据', '③ 协作与决定']);
-  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-  audit.matterNavigation = { matterId: matter.matterId, overlayClosed: true, detailSections: 3, detailComposerVisible: true };
-  await page.locator('.matter-breadcrumb-button').click();
-  await page.locator('.bot-composer textarea').waitFor();
-
-  const stage = page.locator('.bot-work-layout');
-  const stageWidth = () => stage.evaluate(node => node.getBoundingClientRect().width);
-  const viewportWidth = await page.evaluate(() => innerWidth);
-  const sidebarAndGutters = viewportWidth - await stageWidth();
-  audit.breakpoint = [];
-  for (const width of [739, 740]) {
-    await page.setViewportSize({ width: sidebarAndGutters + width, height: 760 });
-    await page.waitForFunction(wide => document.querySelector('.bot-work-layout').dataset.workPanelWide === String(wide), width === 740);
-    await openWorkPanel(page);
-    await waitForWorkPanelMotion(page);
-    const bounds = await readWorkPanelGeometry(page);
-    assert.equal(bounds.body.width, width);
-    assertWorkPanelGeometry(bounds, 'dark');
-    audit.breakpoint.push({ width, wide: bounds.wide, panelWidth: bounds.panel.width });
+  const header = page.locator('.bot-main-head');
+  const actions = header.locator(':is(.bot-cap-trigger, .bot-work-panel-toggle, button[aria-label="工作区"])');
+  assert.equal(await actions.count(), 3);
+  assert.deepEqual(await actions.evaluateAll(nodes => nodes.map(node => node.matches('.bot-cap-trigger') ? 'capabilities'
+    : node.matches('.bot-work-panel-toggle') ? 'workPanel' : 'workspace')), ['capabilities', 'workPanel', 'workspace']);
+  assert.equal(await header.locator('[data-profile-drawer]').count(), 0);
+  audit.measurements.headerActions = 3;
+  const panel = page.locator('.bot-work-panel');
+  const archive = panel.locator('.bot-work-panel-archive');
+  await panel.getByText('当前没有活跃任务书', { exact: true }).waitFor();
+  assert.equal(await archive.evaluate(el => el.open), false);
+  assert.equal(await archive.locator('[data-session-id]').count(), 0);
+  await panel.locator('.bot-work-panel-history').click();
+  await archive.getByRole('searchbox').fill(retryTitle);
+  const chain = archive.locator('.bot-work-history-chain');
+  await chain.getByText('已收拢 3 次尝试', { exact: false }).waitFor();
+  assert.equal(await chain.count(), 1);
+  await chain.locator('summary').click();
+  assert.equal(await chain.locator('[data-session-id]').count(), 3);
+  assert.equal(await chain.getByRole('button', { name: '恢复', exact: true }).count(), 0);
+  audit.measurements.groupedAttempts = 3;
+  const loadMore = archive.locator('button.bot-work-panel-more');
+  for (let i = 0; i < 4 && await loadMore.count(); i++) {
+    const oldCount = await archive.locator(':scope > summary').innerText();
+    await loadMore.click();
+    await page.waitForFunction(count => document.querySelector('.bot-work-panel-archive > summary').innerText !== count, oldCount);
   }
-  await page.setViewportSize({ width: 1180, height: 760 });
-  await page.waitForFunction(() => document.querySelector('.bot-work-layout').dataset.workPanelWide === 'true');
-  const before = await stageWidth();
-  await page.locator('.bot-main-head').getByRole('button', { name: '工作区', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.bot-work-layout').dataset.workPanelWide === 'false');
-  await openWorkPanel(page);
+  await archive.getByRole('searchbox').fill('');
+  await archive.locator(':scope > summary').click();
+  assert.equal(await archive.locator(':scope > summary .bot-work-panel-group-count').innerText(), '178');
+  audit.measurements.legacyRetryAndFiller = 178;
+  audit.measurements.emptyContrast = await checkContrast(page, '.bot-work-panel-empty p');
+  await capture('obsidian-workpanel-empty-178hist.png');
+  await panel.locator('.bot-work-panel-history').click();
+  await archive.getByRole('searchbox').fill(retryTitle);
+  await chain.locator('summary').waitFor();
+  await capture('obsidian-workpanel-hist-deduped.png');
+  await archive.locator(':scope > summary').click();
+
+  const receipt = await page.evaluate(async ({ workspaceId, ledgerTitle }) => {
+    const rpc = window.peerAgent.projectMatter;
+    const create = (operationId, title, doneMeans) => rpc({
+      method: 'create', workspaceId, operationId, brief: { title, goal: '保持展开中的选择与读位。', doneMeans },
+    });
+    const active = await create('parallel-work', '核对双主题回归与旧数据恢复', [{ id: 'screens', text: '双主题实拍可回读' }]);
+    if (!active.ok) return active;
+    const item = await create('ledger-review', ledgerTitle, [
+      { id: 'source', text: '定位刷新时覆盖基线的根因' },
+      { id: 'snapshot', text: '合并并发刷新并保留当前选择' },
+      { id: 'review', text: 'Paper 与 Obsidian 完成回归核对' },
+    ]);
+    if (!item.ok) return item;
+    const receipt = await rpc({ method: 'update', workspaceId, matterId: item.matterId, revision: item.revision,
+      briefRevision: item.briefRevision, operationId: 'ledger-decision',
+      patch: { decision: { context: '窗口重新获得焦点时也会触发同一刷新通路。', question: '要同时收拢失焦恢复刷新吗？',
+        options: [{ id: 'together', label: '一并收拢失焦恢复刷新', recommended: true, summary: '复用已定位的刷新入口' },
+          { id: 'only', label: '先修复分支面板', summary: '把失焦恢复留给下一次修改' }] } } });
+    return { ...receipt, activeId: active.matterId };
+  }, { workspaceId, ledgerTitle });
+  assert.equal(receipt.ok, true, JSON.stringify(receipt));
+  seedLedgerLinks(home, workspaceId, receipt.matterId, receipt.activeId);
+  const note = await page.evaluate(({ workspaceId, matterId }) => window.peerAgent.projectMatter({
+    method: 'comment', workspaceId, matterId, operationId: 'ledger-proof-milestone',
+    body: '已复现下拉展开期间基线被覆盖。独立核查记录已挂到任务书。',
+  }), { workspaceId, matterId: receipt.matterId });
+  assert.equal(note.ok, true, JSON.stringify(note));
+  const active = panel.locator('[data-work-matters] [data-matter-row]');
+  await active.nth(1).waitFor();
+  assert.equal(await active.locator('[data-crafted-kind="matter"]').count(), 2);
+  await capture('obsidian-workpanel-active-matters.png');
+  await active.filter({ hasText: ledgerTitle }).click();
+  const detail = page.locator('.ws-matter .matter-detail');
+  await detail.locator('[data-matter-decision]').waitFor();
+  await page.waitForFunction(() => document.activeElement?.hasAttribute('data-matter-decision'));
+  await detail.locator('.matter-ledger-run').nth(1).waitFor();
+  await detail.getByText('PR #544 · 分支面板刷新去重', { exact: true }).waitFor();
+  assert.equal(await detail.locator('.matter-ledger-section').count(), 4);
+  const dossierContrast = () => checkContrast(page, '.matter-ledger-cover h2');
+  audit.measurements.obsidianDossierContrast = await dossierContrast();
+  await detail.locator('.matter-detail-scroll').evaluate(node => { node.scrollTop = 0; });
+  await capture('obsidian-matter-dossier-thin.png');
+
+  const composer = detail.locator('.matter-composer textarea');
+  await composer.fill('保留分栏切换前的草稿');
+  await page.getByRole('button', { name: '全宽', exact: true }).click();
+  assert.equal(await page.locator('.ws-matter').getAttribute('data-full'), 'true');
+  await page.getByRole('button', { name: '分栏', exact: true }).click();
+  assert.equal(await composer.inputValue(), '保留分栏切换前的草稿');
+  await composer.fill('');
+  audit.measurements.fullWidthDraftRetained = true;
+  const run = detail.locator('[data-matter-run]').first();
+  const runKey = await run.getAttribute('data-matter-run');
+  await run.click();
+  await page.locator('.bot-task-workspace').waitFor();
+  await page.locator('.matter-breadcrumb-button').last().click();
+  await page.waitForFunction(id => document.activeElement?.getAttribute('data-matter-run') === id, runKey);
+  await detail.locator('.matter-detail-scroll').evaluate(node => { node.scrollTop = 0; });
+  await selectAppearance(page, 'light');
+  audit.measurements.paperDossierContrast = await dossierContrast();
+  await capture('paper-matter-dossier-thin.png');
+  await selectAppearance(page, 'dark');
+  await detail.getByRole('button', { name: '静默备注', exact: true }).click();
+  await composer.fill('只记录此条备注。');
+  await detail.getByRole('button', { name: '发送', exact: true }).click();
+  await detail.getByText('只记录此条备注。', { exact: true }).waitFor();
+  audit.measurements.noteRecorded = true;
+  await page.getByRole('button', { name: '关闭任务书', exact: true }).click();
   await waitForWorkPanelMotion(page);
-  const bounds = await readWorkPanelGeometry(page);
-  assertWorkPanelGeometry(bounds, 'dark');
-  audit.resourceSplit = { before, after: bounds.body.width, panelWidth: bounds.panel.width, wide: bounds.wide };
-  assert.deepEqual(report.consoleErrors, []);
-  assert.deepEqual(report.pageErrors, []);
+  await page.evaluate(id => localStorage.setItem(`peer.projectAgent.drawer.${id}`, JSON.stringify({ tab: 'tasks' })), workspaceId);
+  await page.locator('.bot-row').filter({ hasText: 'project-001' }).click();
+  await page.waitForFunction(() => document.querySelector('.bot-main-title')?.textContent === 'project-001');
+  await page.locator('.bot-row').filter({ hasText: 'project-000' }).click();
+  await page.waitForFunction(() => document.querySelector('.bot-main-title')?.textContent === 'project-000');
+  await header.getByRole('button', { name: '机器人设置', exact: true }).click();
+  const tabs = page.locator('.bot-drawer-tabs');
+  await tabs.getByRole('tab', { selected: true, name: '通用', exact: true }).waitFor();
+  assert.equal(await tabs.getByRole('tab').count(), 4);
+  assert.equal(await tabs.getByRole('tab', { selected: true }).count(), 1);
+  audit.measurements.settingsTabs = { total: 4, selected: 1 };
+  await capture('obsidian-bot-settings-clean.png');
+  audit.localCapture = { platform: process.platform, window: 'hidden and unfocused', data: 'isolated fixture driven by native Core' };
+  assert.ok(readFileSync(path.join(directory, audit.captures[0].name)).length > 0);
 }

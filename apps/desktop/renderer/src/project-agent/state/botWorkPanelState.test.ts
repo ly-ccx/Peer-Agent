@@ -8,10 +8,11 @@ import {
   workPanelActivity,
   workPanelCards,
   workPanelGroups,
+  workHistoryChains,
+  canResumeArchivedSession,
   workPanelMaterialSections,
   workPanelMaterials,
   workPanelNeedsUser,
-  workPanelPreviewLimit,
 } from './botWorkPanelState.ts';
 
 const session = (sessionId: string, parentSessionId?: string, status = 'running') => readDrawerSession({
@@ -60,8 +61,6 @@ test('deduplication and authoritative timestamps apply before preview and counts
   assert.deepEqual(groups.needsYou.map(row => [row.id, row.status]), [['matter:brief', 'attention']]);
   assert.deepEqual(groups.doing, []);
   assert.deepEqual(groups.closed.map(row => row.status), ['delivered', 'failed', 'delivered', 'cancelled']);
-  assert.equal(groups.closed.length - workPanelPreviewLimit('closed'), 1);
-  assert.equal(workPanelPreviewLimit('doing'), 5);
 });
 
 test('pending questions and approvals link back to their source; resolved cards disappear', () => {
@@ -194,4 +193,23 @@ test('direct approval and settled tool steps stay in their reply through work pr
   assert.deepEqual(workPanelGroups(null, indexBotWork([], true), workPanelCards([reply([directCard])])),
     { needsYou: [], doing: [], closed: [] });
   assert.equal(normalizeBotMessage({ id: 'text', kind: 'agent_reply', turnId: 'pure', content: 'Hello.' })?.directSteps, undefined);
+});
+
+test('unrelated same-title failures stay separate while host replacements collapse across loaded pages', () => {
+  const rows = [
+    readDrawerSession({ sessionId: 'first', title: 'same title', status: 'failed', supersededBy: 'second' })!,
+    readDrawerSession({ sessionId: 'second', title: 'same title', status: 'failed', supersededBy: 'third' })!,
+    readDrawerSession({ sessionId: 'third', title: 'same title', status: 'failed' })!,
+    readDrawerSession({ sessionId: 'independent', title: 'same title', status: 'failed' })!,
+  ];
+  const archive = (sessions: typeof rows) => workHistoryChains(workPanelGroups(null, indexBotWork(sessions, true)).closed);
+  assert.equal(archive([rows[0]!, rows[3]!]).length, 2, 'missing successor stays readable');
+  const full = archive(rows);
+  assert.equal(full.length, 2);
+  const chain = full.find(group => group.row.sessionId === 'third');
+  assert.deepEqual(chain?.attempts.map(row => row.sessionId), ['first', 'second', 'third']);
+  assert.equal(chain?.row.status, 'failed');
+  assert.equal(canResumeArchivedSession(rows[1]!), false);
+  assert.equal(canResumeArchivedSession({ status: 'paused' }), true);
+  assert.equal(canResumeArchivedSession({ status: 'paused', supersededBy: 'third' }), false);
 });

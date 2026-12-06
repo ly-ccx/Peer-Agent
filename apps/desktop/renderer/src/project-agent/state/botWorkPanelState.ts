@@ -48,6 +48,7 @@ type WorkPanelTarget =
 export interface WorkPanelRow {
   readonly id: string;
   readonly matterId?: string;
+  readonly matterNumber?: number;
   readonly sessionId?: string;
   readonly title: string;
   readonly timestamp: string;
@@ -94,6 +95,7 @@ const sessionTimestamp = (session: DrawerSession) => session.updatedAt || sessio
 
 function sessionStatus(session: DrawerSession): WorkPanelStatus {
   const status = session.status;
+  if (session.followUp?.reason === 'stop_unconfirmed') return 'waiting';
   if (status === 'cancelled' || status === 'superseded') return 'cancelled';
   if (status === 'failed' || status === 'verification_failed' || session.verification?.outcome === 'failed') return 'failed';
   if (['accepted', 'delivered', 'succeeded'].includes(status)) return 'delivered';
@@ -107,7 +109,54 @@ export function workPanelNeedsUser(session: DrawerSession): boolean {
   return session.followUp ? session.followUp.owner === 'user' : session.status === 'waiting_user' || session.status === 'result_ready';
 }
 
-export const workPanelPreviewLimit = (lane: WorkPanelLane) => lane === 'closed' ? 3 : 5;
+export const canResumeArchivedSession = (session: Pick<DrawerSession, 'status' | 'supersededBy' | 'followUp'>) =>
+  session.status === 'paused' && !session.supersededBy && (!session.followUp || session.followUp.reason === 'paused');
+
+/** The terminal attempt is the summary. Only explicit host edges connect loaded legacy records. */
+export function workHistoryChains(rows: readonly WorkPanelRow[]) {
+  const byId = new Map(rows.flatMap(row => row.session ? [[row.session.sessionId, row] as const] : []));
+  const successors = new Map<string, Set<string>>();
+  const link = (from: string, to?: string) => {
+    if (!to || from === to || !byId.has(from) || !byId.has(to)) return;
+    const parent = byId.get(from)?.session;
+    const child = byId.get(to)?.session;
+    if (parent?.workId && child?.workId && parent.workId !== child.workId) return;
+    const targets = successors.get(from) ?? new Set<string>();
+    targets.add(to);
+    successors.set(from, targets);
+  };
+  for (const session of [...byId.values()].flatMap(row => row.session ? [row.session] : [])) {
+    link(session.sessionId, session.supersededBy);
+    if (session.supersedes) link(session.supersedes, session.sessionId);
+    const coordination = session.coordination;
+    if (coordination?.action === 'replace' && coordination.executionEffect === 'applied' && session.workId) {
+      const prior = coordination.priorSessionId;
+      const replacement = coordination.replacementSessionId;
+      if (prior && replacement && byId.get(prior)?.session?.workId === session.workId
+        && byId.get(replacement)?.session?.workId === session.workId) link(prior, replacement);
+    }
+  }
+  const terminal = (id: string) => {
+    const visited = new Set<string>();
+    let current = id;
+    while (!visited.has(current)) {
+      visited.add(current);
+      const next = successors.get(current);
+      if (!next?.size) return current;
+      if (next.size !== 1) return id;
+      current = next.values().next().value!;
+    }
+    return id;
+  };
+  const groups = new Map<string, { row: WorkPanelRow; attempts: WorkPanelRow[] }>();
+  for (const row of rows) {
+    const summary = row.session ? byId.get(terminal(row.session.sessionId)) ?? row : row;
+    const group = groups.get(summary.id) ?? { row: summary, attempts: [] };
+    group.attempts.push(row);
+    groups.set(summary.id, group);
+  }
+  return [...groups.values()].sort((a, b) => time(b.row.timestamp) - time(a.row.timestamp) || a.row.id.localeCompare(b.row.id));
+}
 
 /** Session facts are the scoped host projection of delegated GoalPlans. Merge by host identity before grouping. */
 export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
@@ -124,11 +173,12 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
   const linkedDecisions = new Map<string, { target: WorkPanelTarget; timestamp: string }>();
   const rows: WorkPanelRow[] = [];
   for (const session of sessions.values()) {
-    if (session.followUp?.reason === 'obligation_indexed' && !decisions.has(session.sessionId)) continue;
+    if (session.followUp?.reason === 'obligation_indexed' && !decisions.has(session.sessionId)
+      && !['failed', 'superseded', 'accepted', 'cancelled'].includes(session.status)) continue;
     const { sessionId, matterId } = session;
     const timestamp = sessionTimestamp(session);
     const status = sessionStatus(session);
-    const closed = status === 'failed' || status === 'delivered' || status === 'cancelled';
+    const closed = status === 'failed' || status === 'delivered' || status === 'cancelled' || canResumeArchivedSession(session);
     const target = decisions.get(sessionId) ?? ((session.coordinationDecision || (!closed && workPanelNeedsUser(session))) ? { kind: 'blocker', id: sessionId } as const : undefined);
     if (matterId && matters.has(matterId)) {
       const previous = linkedDecisions.get(matterId);
@@ -137,8 +187,6 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     }
     // Keep the existing decision reachable while its parent row is unavailable.
     if (matterId && !target) continue;
-    const successor = session.supersededBy && sessions.get(session.supersededBy);
-    if (session.status === 'superseded' && successor && successor.sessionId !== sessionId && !target) continue;
     rows.push({ id: `session:${sessionId}`, sessionId, session, title: session.title, timestamp,
       lane: target ? 'needsYou' : closed ? 'closed' : 'doing', status: target ? 'attention' : status,
       target: target ?? { kind: 'task', id: sessionId } });
@@ -147,7 +195,7 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     const decision = linkedDecisions.get(matter.matterId);
     const needsYou = matter.needsYou || Boolean(decision);
     const closed = matter.status === 'delivered' || matter.status === 'cancelled';
-    rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, title: matter.title,
+    rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, matterNumber: matter.number, title: matter.title,
       timestamp: decision && time(decision.timestamp) > time(matter.lastEffectiveChangeAt) ? decision.timestamp : matter.lastEffectiveChangeAt,
       lane: needsYou ? 'needsYou' : closed ? 'closed' : 'doing',
       status: needsYou ? 'attention' : closed ? matter.status as 'delivered' | 'cancelled' : matter.status === 'in_progress' ? 'running' : 'waiting',
