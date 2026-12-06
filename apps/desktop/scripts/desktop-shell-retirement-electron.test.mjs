@@ -26,6 +26,8 @@ test('retired shell preferences open the production Bot shell in both themes and
   const sandbox = mkdtempSync(path.join(tmpdir(), 'peer-shell-retirement-'));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
   const entry = path.join(sandbox, 'entry.mjs');
+  const { name, version } = JSON.parse(readFileSync(path.join(desktop, 'package.json')));
+  writeFileSync(path.join(sandbox, 'package.json'), JSON.stringify({ name, version, main: 'entry.mjs', type: 'module' }));
   const report = { commit: revision('HEAD'), tree: revision('HEAD^{tree}'), coreSha256: hash(readFileSync(core)), themes: {} };
 
   for (const [mode, theme] of [['light', 'paper'], ['dark', 'obsidian']]) {
@@ -36,7 +38,9 @@ test('retired shell preferences open the production Bot shell in both themes and
       const profileFile = path.join(home, 'projects', bot.workspaceId, 'profile.json');
       const profile = JSON.parse(readFileSync(profileFile));
       const names = ['项目助手', '代码助手', '文档助手'];
-      writeFileSync(profileFile, JSON.stringify({ ...profile, displayName: names[index] }));
+      const colors = ['#475569', '#0891b2', '#d97706'];
+      const avatar = { kind: 'generated', shape: 'circle', color: colors[index], variant: 0 };
+      writeFileSync(profileFile, JSON.stringify({ ...profile, displayName: names[index], avatar }));
     }
     const createdAt = new Date().toISOString();
     writeBotShellHistory(home, bots[0].conversationId, [
@@ -78,12 +82,13 @@ test('retired shell preferences open the production Bot shell in both themes and
       delete env[key];
     }
     if (existsSync(credentialHelper)) env.PEER_CREDENTIAL_HELPER_PATH = credentialHelper;
-    const app = await launchElectronTest({ args: [entry], cwd: desktop, env });
+    const app = await launchElectronTest({ args: [sandbox], cwd: desktop, env });
     const consoleErrors = [];
     const pageErrors = [];
     const missingCss = [];
     const shots = {};
     try {
+      assert.equal(await app.evaluate(({ app }) => app.getVersion()), version);
       const page = await app.firstWindow();
       page.setDefaultTimeout(12000);
       page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text()); });
