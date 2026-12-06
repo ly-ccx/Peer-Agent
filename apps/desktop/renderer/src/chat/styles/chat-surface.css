@@ -288,7 +288,7 @@
   transform: translateY(-1px);
 }
 .chat-empty-card:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 .chat-empty-card-icon {
@@ -367,8 +367,9 @@
 }
 
 .chat-scroll-bottom-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-ring, var(--ui-focus-glow)), var(--shadow-popover);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+  box-shadow: var(--shadow-popover);
 }
 
 /* ── Messages ── */
@@ -479,11 +480,11 @@
   width: 100%;
   min-height: 96px;
   resize: vertical;
-  border: 1px solid var(--ui-selected-border, var(--azure-seal));
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control);
   padding: var(--space-3);
   color: var(--graphite-base);
-  background: var(--chrome-canvas);
+  background: var(--paper-sunken);
   font: inherit;
   line-height: 1.5;
 }
@@ -918,7 +919,7 @@
   min-width: 0;
   padding: 2px 8px;
   border-radius: var(--ui-radius-pill);
-  border: 1px solid color-mix(in srgb, var(--azure-soft) 35%, transparent);
+  border: 1px solid transparent;
   background: color-mix(in srgb, var(--azure-soft) 14%, transparent);
   color: var(--graphite-base);
 }
@@ -1536,7 +1537,7 @@
   background: var(--composer-addon-hover-bg);
 }
 .ctx-usage:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--ui-accent, var(--azure-seal)) 52%, transparent);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 .ctx-ring {
@@ -1761,7 +1762,7 @@
 }
 
 .reasoning-effort-trigger:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--ui-accent, var(--azure-seal)) 52%, transparent);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 
@@ -1887,8 +1888,8 @@
   color: var(--graphite-soft);
 }
 .composer-edit-banner-cancel:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 .chat-composer {
@@ -1908,7 +1909,7 @@
   transition: border-color var(--za-motion-medium), box-shadow var(--za-motion-medium);
 }
 .chat-composer:focus-within {
-  border-color: var(--graphite-base);
+  border-color: var(--ui-focus-color);
   box-shadow: var(--shadow-soft, var(--shadow-composer)), 0 0 0 3px var(--ui-focus-glow);
 }
 
@@ -2283,8 +2284,8 @@
   flex-shrink: 0;
 }
 .attachment-thumb-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 .attachment-thumb {
   display: block;
@@ -2402,7 +2403,7 @@
   border-radius: var(--ui-radius-control);
   background: color-mix(in srgb, var(--azure-seal) 12%, transparent);
   color: var(--azure-seal);
-  border: 1px solid color-mix(in srgb, var(--azure-seal) 22%, transparent);
+  border: 1px solid transparent;
 }
 .message-queue-badge-icon {
   display: block;
@@ -2485,8 +2486,8 @@
   color: var(--graphite-base);
 }
 .message-queue-force-send:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 .message-queue-edit {
   display: inline-flex;
@@ -2511,8 +2512,8 @@
   color: var(--graphite-base);
 }
 .message-queue-edit:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 .message-queue-remove {
   display: inline-flex;
@@ -2534,8 +2535,8 @@
   color: var(--state-danger);
 }
 .message-queue-remove:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 /* Codex 风格：队列收敛为紧凑单行，操作仅在 hover / 键盘聚焦时出现。 */
@@ -3184,8 +3185,7 @@
   letter-spacing: 0.02em;
   color: color-mix(in srgb, var(--azure-seal) 62%, var(--graphite-mute));
 }
-.message-rail-item-compaction:hover .message-rail-compaction-line,
-.message-rail-item-compaction:focus-visible .message-rail-compaction-line {
+.message-rail-item-compaction:hover .message-rail-compaction-line {
   background: var(--azure-seal);
 }
 .message-rail-item-compaction:hover .message-rail-compaction-label,
@@ -3199,7 +3199,8 @@
   outline: none;
 }
 .message-rail-item:focus-visible {
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
 }
 
 /* 导航高亮:scrollToMessage 命中后短暂闪烁目标消息。 */
@@ -3270,8 +3271,8 @@
   cursor: default;
 }
 .chat-find-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 /* 匹配高亮:CSS Custom Highlight API,不向消息 DOM 注入节点。 */
@@ -3631,7 +3632,7 @@
   align-items: center;
   padding: 1px 7px;
   border-radius: var(--ui-radius-pill);
-  border: 1px solid color-mix(in srgb, var(--azure-seal) 28%, transparent);
+  border: 1px solid transparent;
   background: color-mix(in srgb, var(--azure-seal) 12%, transparent);
   color: var(--azure-seal);
   font-size: 0.68rem;
@@ -3709,7 +3710,7 @@
 }
 
 .chat-header-title-input:focus {
-  border-color: var(--azure-seal);
+  border-color: var(--ui-focus-color);
   box-shadow: 0 0 0 2px var(--ui-focus-glow);
 }
 
@@ -3751,8 +3752,8 @@
 
 .chat-header-action-btn:focus-visible,
 .chat-header-menu-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 /* ── Header Context Menu ── */
@@ -3849,14 +3850,14 @@
 }
 
 .chat-header-cap-pill.active {
+  border-color: transparent;
   background: var(--chrome-active);
-  border-color: var(--chrome-hairline);
   color: var(--graphite-base);
 }
 
 .chat-header-cap-pill:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 .chat-header-cap-pill svg {
@@ -3983,7 +3984,7 @@ button.chat-header-cap-item:hover {
 }
 
 button.chat-header-cap-item:focus-visible {
-  outline: 2px solid var(--focus-ring, var(--azure-seal));
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 
@@ -4048,8 +4049,8 @@ button.chat-header-cap-item:focus-visible {
 }
 
 .chat-header-cap-service-head:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 .chat-header-cap-service-caret {

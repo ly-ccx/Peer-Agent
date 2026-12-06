@@ -151,7 +151,6 @@
 
 .bot-tb-status.is-open {
   background: var(--control-composer);
-  border-color: var(--chrome-hairline);
 }
 
 .bot-tb-status.is-idle {
@@ -187,7 +186,7 @@
   gap: 5px;
   height: 28px;
   padding: 0 10px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--control-composer);
   color: var(--graphite-soft);
@@ -217,7 +216,6 @@
 .bot-tb-chip.is-toggle-active {
   background: var(--control-fill-active, var(--chrome-hover));
   color: var(--graphite-base);
-  border-color: color-mix(in srgb, var(--graphite-base) 24%, var(--chrome-hairline));
 }
 
 .bot-tb-chip.is-open,
@@ -261,7 +259,7 @@
   padding: 0 5px 0 8px;
   border-radius: var(--ui-radius-chip);
   background: color-mix(in srgb, var(--azure-seal) 12%, var(--control-composer));
-  border: 1px solid color-mix(in srgb, var(--azure-seal) 28%, var(--chrome-hairline));
+  border: 1px solid transparent;
   color: var(--graphite-base);
   font-size: 11.5px;
   font-weight: 560;
@@ -451,8 +449,8 @@
 }
 
 .bot-tray-search:focus-within {
-  border-color: var(--azure-seal);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--azure-seal) 18%, transparent);
+  border-color: var(--ui-focus-color);
+  box-shadow: 0 0 0 2.5px var(--ui-focus-glow);
   background: var(--control-composer);
 }
 

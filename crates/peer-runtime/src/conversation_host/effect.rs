@@ -89,6 +89,8 @@ impl Host<'_> {
         grant: &mut ToolGrant,
         dispatch: &str,
     ) -> Result<(EffectOutcome, Option<HostError>, bool), HostError> {
+        #[cfg(test)]
+        let mut batch_probe = super::tests::batch_search::observe_launch(&grant.capability);
         self.validate_grant(grant, effect.args())?;
         self.admit_tool_resources(&grant.call)?;
         let args = effect.args().clone();
@@ -317,11 +319,16 @@ impl Host<'_> {
                 _=tick.tick(),if stopped.is_none()=>{
                     self.check_background_shells();
                     if let Err(e)=self.validate_grant(grant,&args).and_then(|_| check_browser()){self.owned.cancel();stopped=Some(e);}
-                    // If checking a long transcript took a full interval, a second
-                    // ready tick would preempt the browser's pending admission reply.
-                    if browser_grant.is_some(){tick.reset();}
+                    // A source fallback or slow policy read can take a full
+                    // interval. Give pending admissions a chance to run before
+                    // another periodic check becomes ready.
+                    tick.reset();
                 },
                 request=requests.recv(),if !closed && !publishing_goal=>{
+                    #[cfg(test)]
+                    if let Some(probe) = &mut batch_probe {
+                        probe.admission(request.as_ref());
+                    }
                     tokio::task::yield_now().await;
                     let valid=self.validate_grant(grant,&args).and_then(|_| self.validate_pending_browser_grant()).and_then(|_| check_browser()).and_then(|_| self.admit_tool_resources(&grant.call));
                     if let Err(e)=valid {if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}
@@ -477,6 +484,10 @@ impl Host<'_> {
             {
                 stopped = stopped.or(Some(e));
             }
+        }
+        #[cfg(test)]
+        if let Some(probe) = &mut batch_probe {
+            probe.record_stop(stopped);
         }
         Ok((outcome, stopped, false))
     }

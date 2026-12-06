@@ -27,7 +27,7 @@ export function MessageActionBar({ i18n, content, latest = false, onQuote, detai
   const detailsLabel = i18n.t('projectAgent.chat.context.details');
 
   return <div className="bot-message-actions" data-latest={latest} data-pinned={Boolean(details?.expanded)}>
-    {canCopy && <CopyButton text={content} zh={i18n.locale.startsWith('zh')} label={i18n.t('projectAgent.chat.copyContent')}
+    {canCopy && <CopyButton useDataTip text={content} zh={i18n.locale.startsWith('zh')} label={i18n.t('projectAgent.chat.copyContent')}
       className="bot-message-action-icon bot-message-action-copy" />}
     {onQuote ? <button type="button" className="bot-message-action-icon" data-tip={quoteLabel} aria-label={quoteLabel}
       onClick={event => {

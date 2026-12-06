@@ -705,23 +705,10 @@ impl PreparedRequest<'_> {
             request_identity
                 .zip(model.pricing.group_id.as_ref())
                 .map(|((id, at), group_id)| {
-                    use peer_protocol::model_pricing::CostBasis;
                     let price = model
                         .pricing
                         .quote(model, observation.as_ref(), &spend_facts, &at);
-                    let cost_basis = if price
-                        .as_ref()
-                        .is_some_and(|p| p.source == "provider_actual")
-                        || model
-                            .generation
-                            .auth_method
-                            .as_deref()
-                            .is_none_or(|method| method == "api_key")
-                    {
-                        CostBasis::ApiActual
-                    } else {
-                        CostBasis::SubscriptionEquivalent
-                    };
+                    let cost_basis = pricing::RequestPricing::cost_basis(model, price.as_ref());
                     Arc::new(peer_protocol::RequestSpend {
                         id,
                         at,

@@ -1,12 +1,114 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const requireDesktop = createRequire(new URL('../apps/desktop/package.json', import.meta.url));
+// Use the same CSS parser as the renderer's Vite build.
+const { parse, list } = createRequire(requireDesktop.resolve('vite/package.json'))('postcss');
 const radiusName = /^--ui-radius-(detail|chip|control(?:-compact)?|row|sheet|panel|modal|inset|message|composer|pill|circle|avatar)$/;
 const iconGlyph = /^[\s→←↑↓↗↘↙↖▶▼►▾▸◀▲✕×✓✔✖⚠⚙☰★☆◆◇●○+−\-\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+$/u;
 const privateGlyph = /[\uE000-\uF8FF]/u;
+
+const focusSelector = /:focus(?:-visible|-within)?(?![\w-])/i;
+const focusEdge = /^(?:outline(?:-color)?|box-shadow|border(?:-(?:top|right|bottom|left|block|inline|start|end))*(?:-color)?)$/i;
+const focusColorToken = /^--(?:ui-focus-(?:color|glow|ring)|za-focus)$/;
+const accentToken = /var\(\s*--(?:azure-[\w-]+|state-info|state-confirm|ui-accent)(?![\w-])/i;
+const borderProperty = /^border(?:-(?:color|style|width|(?:top|right|bottom|left|block|inline|start|end)(?:-[\w-]+)?))?$/i;
+
+const borderlessClasses = new Set([
+  'pa-dropdown-item', 'pa-dropdown-tab', 'llm-catalog-item', 'model-selection-provider-option',
+  'bot-new', 'mcp-row__remove', 'code-copy-btn',
+  'mcp-status', 'personalization-preset-chip', 'model-routing-tier-badge', 'model-routing-chip',
+  'model-routing-resolved-pill', 'skill-capsule-pill', 'message-queue-badge', 'chat-header-automation-badge',
+  'chat-header-cap-pill', 'bot-coordination-recommended', 'bot-coordination-badge', 'bot-coordination-disposition',
+  'approval-card-action-pill', 'bot-bus-lease-pill', 'bot-cap-tag', 'bot-cap-builtin-pill',
+  'matter-badge', 'matter-lineage', 'matter-chip', 'matter-run-chip', 'matter-pr-chip', 'matter-run-more',
+  'bot-tb-status', 'bot-tb-chip', 'bot-task-ref-chip', 'bot-work-panel-count', 'account-usage-status',
+  'llm-provider-chip', 'llm-badge-default', 'llm-metadata-state', 'llm-model-connection-badge', 'llm-catalog-status',
+  'za-status-badge', 'sidebar-version-dev-tag', 'workbench-diff-badge', 'resource-source-label', 'resource-native-window-error',
+]);
+
+function isBlueRgb([r, g, b]) {
+  const max = Math.max(r, g, b);
+  const spread = max - Math.min(r, g, b);
+  if (spread <= 7 || max === r) return false;
+  const hue = max === g ? 120 + (b - r) * 60 / spread : 240 + (r - g) * 60 / spread;
+  return hue >= 165 && hue <= 260;
+}
+
+function hasBlueLiteral(value) {
+  for (const [hex] of value.matchAll(/#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b/gi)) {
+    const channels = hex.slice(1).match(hex.length <= 5 ? /./g : /../g).slice(0, 3);
+    if (isBlueRgb(channels.map(channel => parseInt(channel.length === 1 ? channel.repeat(2) : channel, 16)))) return true;
+  }
+  for (const [, channels] of value.matchAll(/\brgba?\(([^()]*)\)/gi)) {
+    const rgb = channels.trim().split(/[\s,/]+/).slice(0, 3).map(channel =>
+      channel.endsWith('%') ? parseFloat(channel) * 2.55 : Number(channel));
+    if (isBlueRgb(rgb)) return true;
+  }
+  for (const [, angle, unit] of value.matchAll(/\bhsla?\(\s*(-?\d*\.?\d+)(deg|rad|grad|turn)?(?=[\s,])/gi)) {
+    const degrees = Number(angle) * ({ turn: 360, rad: 180 / Math.PI, grad: 0.9 }[unit] ?? 1);
+    const hue = (degrees % 360 + 360) % 360;
+    if (hue >= 165 && hue <= 260) return true;
+  }
+  return /(?<![#\w-])(?:blue|aqua|cyan|deepskyblue|dodgerblue|royalblue|steelblue|lightskyblue)(?![\w-])/i.test(value);
+}
+
+function targetsBorderlessSurface(selector) {
+  return list.comma(selector).some(branch => {
+    const subject = list.space(branch.replace(/\s*([+>~])\s*/g, ' $1 ')).at(-1) ?? '';
+    if (subject.includes('::')) return false;
+    const positive = subject.replace(/:not\([^()]*\)/g, '');
+    return [...positive.matchAll(/\.([\w-]+)/g)].some(([, name]) => borderlessClasses.has(name))
+      || /\[role\s*=\s*['"]?menuitem(?:checkbox|radio)?['"]?\]/i.test(positive)
+      || /\.pa-overflow-menu\b/.test(branch) && /^button\b/.test(subject)
+      || /\.permission-gate-strip[\w-]*\b/.test(branch) && /\.badge\b/.test(subject)
+      || /^(?:span|code)(?![\w-])/.test(subject)
+        && /\.(?:empty-actions|context-row|row-meta|za-card-meta|timeline-summary|timeline-iteration|timeline-tool|message-meta)(?![\w-])/.test(branch);
+  });
+}
+
+function isInvisibleBorder(value) {
+  // Transparent borders may reserve layout space. Color overrides are checked separately.
+  return /^(?:(?:0(?:px)?|none|hidden|transparent)\s*)+$|^\d+(?:\.\d+)?px\s+(?:solid|dashed)\s+transparent$/i.test(value.trim());
+}
+
+function checkCssEdges(file, css, fail) {
+  const relative = file.replaceAll('\\', '/').replace(/^.*\/renderer\/src\//, '');
+  const isTokenSheet = relative === 'styles/tokens.css';
+  css.walkDecls(focusColorToken, declaration => {
+    if (accentToken.test(declaration.value) || hasBlueLiteral(declaration.value)) {
+      fail(declaration.source.start.offset, 'Focus color tokens must stay neutral');
+    } else if (!isTokenSheet) {
+      fail(declaration.source.start.offset, 'Define focus color tokens in styles/tokens.css');
+    }
+  });
+  if (isTokenSheet) return;
+  css.walkRules(rule => {
+    const selector = rule.selector.replace(/\s+/g, ' ').trim();
+    const focused = focusSelector.test(selector);
+    const borderless = targetsBorderlessSurface(selector);
+    if (!focused && !borderless) return;
+    let forcedColors = false;
+    for (let parent = rule.parent; parent; parent = parent.parent) {
+      if (parent.name === 'media' && /^\(forced-colors:\s*active\)$/.test(parent.params)) forcedColors = true;
+    }
+    rule.walkDecls(declaration => {
+      const { prop, value } = declaration;
+      if (declaration.parent !== rule) return;
+      if (focused && focusEdge.test(prop) && (accentToken.test(value) || hasBlueLiteral(value))) {
+        fail(declaration.source.start.offset, 'Use neutral --ui-focus-* tokens for focus indicators');
+      }
+      if (borderless && !forcedColors && borderProperty.test(prop) && !isInvisibleBorder(value)
+          && !(focused && /^(?:border-color|border)$/.test(prop) && /var\(--ui-focus-color\)/.test(value))) {
+        fail(declaration.source.start.offset, 'Keep the menu option, light icon button or badge borderless');
+      }
+    });
+  });
+}
 
 export function checkUiSource(file, source) {
   const errors = [];
@@ -33,18 +135,26 @@ export function checkUiSource(file, source) {
           fail(match.index, 'Tailwind rounding must use a semantic UI radius');
       }
     }
-    for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      const [, selector, body] = match;
+    let parsed;
+    try {
+      parsed = parse(source, { from: file });
+    } catch (error) {
+      return [`${file}:${error.line ?? 1}: ${error.reason ?? error.message}`];
+    }
+    checkCssEdges(file, parsed, fail);
+    parsed.walkRules(rule => {
+      const { selector } = rule;
+      const body = rule.nodes.map(node => node.toString()).join(';');
       // Dots, progress bars, switch geometry, sheen, separators and tooltip tips
       // are surfaces. Directional/stroke control icons must be SVG.
       if (/icon|chevron|spin|arrow|loading-mark/.test(selector) && !/tooltip|sidebar-conv-spinner|tool-progress-spinner/.test(selector)
         && (/spin|loading-mark/.test(selector) || /transform:[^;]*rotate/.test(body))
         && (/border(?:-(?:top|right|bottom|left))?\s*:[^;]*(?:solid|dashed)/.test(body) || /@apply[^;]*\bborder-(?:[trbl]|[1248])\b/.test(body)))
-        fail(match.index, 'CSS draws a control icon; use PeerIcon or an existing SVG');
+        fail(rule.source.start.offset, 'CSS draws a control icon; use PeerIcon or an existing SVG');
       if (/font-family\s*:[^;]*(?:FontAwesome|Material Icons|iconfont|IcoMoon)/i.test(body)
         || /content\s*:\s*['"][→←↑↓▶▼►▾▸✓✔✕⚠\\]/.test(body))
-        fail(match.index, 'Font/generated icon; use SVG');
-    }
+        fail(rule.source.start.offset, 'Font/generated icon; use SVG');
+    });
     return errors;
   }
   if (!/\.[jt]sx?$/.test(file)) return errors;
@@ -110,5 +220,5 @@ export function checkUiTree(directory = path.join(root, 'apps/desktop/renderer/s
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const errors = checkUiTree();
   if (errors.length) { console.error(errors.join('\n')); process.exitCode = 1; }
-  else console.log('UI radius and SVG conventions passed.');
+  else console.log('UI radius, SVG, focus and border conventions passed.');
 }

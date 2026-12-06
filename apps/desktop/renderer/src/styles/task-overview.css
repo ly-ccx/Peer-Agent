@@ -373,7 +373,7 @@
   }
 
   .task-overview-section-link:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--azure-seal) 45%, transparent);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: 2px;
     color: var(--graphite-base);
   }
@@ -433,7 +433,7 @@
   }
 
   .task-overview-discussion-link:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--azure-seal) 45%, transparent);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: 2px;
   }
 
@@ -1760,7 +1760,7 @@
 }
 
 .conversation-result-drawer__icon-close:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 
@@ -2192,7 +2192,7 @@
 }
 
 .conversation-result-view__continue button:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--azure-seal) 55%, transparent);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 

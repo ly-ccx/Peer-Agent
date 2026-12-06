@@ -88,20 +88,9 @@
     cursor: not-allowed;
   }
 
-  button:focus-visible,
-  select:focus-visible,
   summary:focus-visible {
-    outline: 1px solid var(--ui-focus-glow);
-    outline-offset: 1px;
-  }
-
-  input:focus,
-  input:focus-visible,
-  textarea:focus,
-  textarea:focus-visible {
-    outline: none;
-    box-shadow: none;
-    -webkit-focus-ring-color: transparent;
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
 
   /* ::selection 由 tokens.css 顶层接管（cinnabar-trace 极淡晕染，文本可读性优先）*/

@@ -16,6 +16,8 @@ type Button = ReactElement<{
   'aria-expanded'?: boolean;
   'aria-description'?: string;
   'data-copied'?: boolean;
+  'data-tip'?: string;
+  title?: string;
   'data-failed'?: boolean;
   children?: unknown;
 }>;
@@ -87,6 +89,14 @@ function buttons(bar: Bar | null): Button[] {
   }
   return collect(bar?.props.children);
 }
+
+test('copy exposes the localized Frost tooltip without a duplicate native title', () => {
+  const bar = mountBar(async () => {});
+  const copy = buttons(bar.render())[0]!.props;
+  assert.equal(copy['data-tip'], '复制内容');
+  assert.equal(copy.title, undefined);
+  bar.unmount();
+});
 
 test('copy writes the full Markdown and reverts after exactly 1600ms', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

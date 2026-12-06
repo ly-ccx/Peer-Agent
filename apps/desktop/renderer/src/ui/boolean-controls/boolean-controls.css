@@ -21,7 +21,7 @@
 
 .peer-switch:focus-visible,
 .peer-checkbox-input:focus-visible + .peer-checkbox-box {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 

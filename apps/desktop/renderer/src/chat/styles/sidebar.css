@@ -79,7 +79,7 @@
   .codex-sidebar-actions button:focus-visible,
   .sidebar-search-row:focus-visible,
   .sidebar-search-row:focus-within {
-    border-color: var(--ui-selected-border);
+    border-color: var(--ui-focus-color);
     outline: none !important;
     box-shadow: 0 0 0 2px var(--ui-focus-ring);
   }
@@ -138,7 +138,7 @@
 
   .sidebar-top .sidebar-new-chat:focus-visible {
     outline: none;
-    border-color: var(--ui-selected-border);
+    border-color: var(--ui-focus-color);
     box-shadow: 0 0 0 2px var(--ui-focus-ring);
   }
 
@@ -210,7 +210,7 @@
   }
 
   .sidebar-top .sidebar-automation-nav:focus-visible {
-    border-color: var(--ui-selected-border);
+    border-color: var(--ui-focus-color);
     outline: none;
     box-shadow: 0 0 0 2px var(--ui-focus-ring);
   }

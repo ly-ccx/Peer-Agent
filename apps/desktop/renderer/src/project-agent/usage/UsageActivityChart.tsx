@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { UsageDailyBucket } from '@peer-agent/protocol';
-import { activityTotals, formatCurrencyTotals, formatMoney, formatTokens, type ActivitySource, type ActivityTotals } from './usageQuotaModel';
+import { Tooltip } from '../../app/components/Tooltip';
+import { PeerIcon } from '../../ui/icons/PeerIcon';
+import { activityTotals, currencyAmounts, formatCurrencyTotals, formatMoney, formatTokens, type ActivitySource, type ActivityTotals } from './usageQuotaModel';
 
 const costFields = ['apiActualByCurrency', 'subscriptionEquivalentByCurrency'] as const;
 type CostField = typeof costFields[number];
@@ -16,10 +18,10 @@ type Props = {
   readonly totals: ActivityTotals;
   readonly sources: readonly ActivitySource[];
   readonly names: Readonly<Record<ActivitySource, string>>;
-  readonly period: string;
+  readonly methodology: string;
 };
 
-export function UsageActivityChart({ i18n, locale, days, totals, sources, names, period, metric, onMetricChange }: Props) {
+export function UsageActivityChart({ i18n, locale, days, totals, sources, names, methodology, metric, onMetricChange }: Props) {
   const [highlight, setHighlight] = useState<ActivitySource | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
   const [focused, setFocused] = useState<number | null>(null);
@@ -49,7 +51,7 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
   const dayLabelFormat = new Intl.ListFormat(locale, { type: 'unit' });
   const dateLabel = (day: UsageDailyBucket) => dates.format(new Date(`${day.date}T00:00:00Z`));
   const valueLabel = (value: ActivityTotals) => {
-    if (!cost) return formatTokens(value.tokens, 'en-US');
+    if (!cost) return value.tokens.toLocaleString(locale);
     const api = formatCurrencyTotals(value.apiActual, locale);
     const equivalent = formatCurrencyTotals(value.subscriptionEquivalent, locale);
     if (api || equivalent) return [api, equivalent && `≈ ${equivalent}`].filter(Boolean).join(' / ');
@@ -59,21 +61,41 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
   const day = current == null ? undefined : days[current];
   const daySources = day ? sources.map(source => ({ source, totals: activityTotals([day], source) })) : [];
   const dayTotal = day && activityTotals([day], sources.length === 1 ? sources[0] : undefined);
+  const [primaryCost, ...extraCosts] = currencyAmounts(totals.apiActual, locale);
+  const [primaryReference, ...extraReferences] = currencyAmounts(totals.subscriptionEquivalent, locale);
+  const reference = [primaryReference, ...extraReferences].filter(Boolean).join(' · ');
+  const heroValue = cost
+    ? primaryCost ?? (primaryReference ? `≈ ${primaryReference}` : valueLabel(totals))
+    : formatTokens(totals.tokens, 'en-US');
+  const heroDetail = [
+    cost && !primaryCost && primaryReference
+      ? t('projectAgent.usageQuota.subscriptionEquivalent') : sessionLabel(totals.sessions),
+    cost && extraCosts.length > 0 && `+ ${extraCosts.join(' · ')}`,
+    cost && primaryCost && reference && t('projectAgent.usageQuota.subscriptionTotal', { amount: reference }),
+    cost && !primaryCost && extraReferences.length > 0 && `≈ ${extraReferences.join(' · ')}`,
+    !cost && totals.cacheHitRate !== undefined && t('projectAgent.usageQuota.cacheSummary', { percent: Math.round(totals.cacheHitRate) }),
+  ].filter(Boolean).join(' · ');
+  const readout = day ? [dateLabel(day), ...daySources.map(({ source, totals }) =>
+    `${names[source]} ${valueLabel(totals)}`)].join(' · ') : t('projectAgent.usageQuota.inspectDay');
 
   return <section className="usage-quota-activity" aria-label={t('projectAgent.usageQuota.activity')}>
     <div className="usage-quota-chart-head">
       <div className="usage-quota-chart-headline">
-        <strong>{totals.observations ? valueLabel(totals) : '—'}</strong>
-        <span>{sessionLabel(totals.sessions)} · {period}</span>
-        {cost && totals.missingPrices > 0 && <small>{t('projectAgent.usageQuota.unpriced', { count: totals.missingPrices })}</small>}
+        <strong>{totals.observations ? heroValue : '—'}</strong>
+        {totals.observations > 0 && <span>{heroDetail}</span>}
       </div>
-      <div className="usage-quota-metric" role="group" aria-label={t('projectAgent.usageQuota.metric')}>
-        {cost && currencies.length > 1 && <select aria-label={t('projectAgent.usageQuota.currency')}
-          value={currency} onChange={event => setDisplayCurrency(event.currentTarget.value)}>
-          {currencies.map(item => <option key={item} value={item}>{item}</option>)}
-        </select>}
-        <button type="button" aria-pressed={cost} onClick={() => onMetricChange('cost')}>{t('projectAgent.usageQuota.cost')}</button>
-        <button type="button" aria-pressed={!cost} onClick={() => onMetricChange('tokens')}>Tokens</button>
+      <div className="usage-quota-chart-controls">
+        <div className="usage-quota-metric" role="group" aria-label={t('projectAgent.usageQuota.metric')}>
+          <button type="button" aria-pressed={cost} onClick={() => onMetricChange('cost')}>{t('projectAgent.usageQuota.cost')}</button>
+          <button type="button" aria-pressed={!cost} onClick={() => onMetricChange('tokens')}>Tokens</button>
+        </div>
+        {cost && currencies.length > 1 && <div className="usage-quota-currency">
+          <select aria-label={t('projectAgent.usageQuota.currency')} value={currency}
+            onChange={event => setDisplayCurrency(event.currentTarget.value)}>
+            {currencies.map(item => <option key={item} value={item}>{item}</option>)}
+          </select>
+          <PeerIcon name="chevronDown" size={10} />
+        </div>}
       </div>
     </div>
     <div className="usage-quota-legend">
@@ -135,7 +157,7 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
         </div>
         {sources.length > 0 && <div className="usage-quota-x-axis" data-length={days.length} aria-hidden="true">
           {days.map((value, index) => {
-            if (days.length > 7 && index !== 0 && index !== Math.floor(days.length / 2) && index !== days.length - 1) return null;
+            if (index !== 0 && index !== Math.floor(days.length / 2) && index !== days.length - 1) return null;
             return <span key={value.date}>{dateLabel(value)}</span>;
           })}
         </div>}
@@ -160,9 +182,16 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
                 </div>;
               })}
           </> : <div className="usage-quota-tooltip-total"><span>{t('projectAgent.usageQuota.dayTotal')}</span><span>{valueLabel(dayTotal)}</span></div>}
-          {cost && dayTotal.missingPrices > 0 && <small>{t('projectAgent.usageQuota.unpriced', { count: dayTotal.missingPrices })}</small>}
         </div>}
       </div>
     </div>
+    <footer className="usage-quota-chart-footer">
+      {sources.length > 0 && totals.observations > 0 && <span className="usage-quota-readout" title={day ? readout : undefined}>{readout}</span>}
+      <Tooltip content={methodology}>
+        <span className="usage-quota-methodology" tabIndex={0}>
+          <PeerIcon name="info" size={12} />{t('projectAgent.usageQuota.methodology')}
+        </span>
+      </Tooltip>
+    </footer>
   </section>;
 }

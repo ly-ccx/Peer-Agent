@@ -75,6 +75,6 @@ test('Automation surfaces, controls, states and focus use semantic token roles',
     /\.automation-bound-workspace,\.automation-bound-timezone\{[^}]*background:var\(--paper-sheet\)/,
   );
   assert.match(automationCss, /background:var\(--control-fill\)/);
-  assert.match(automationCss, /:focus-visible\{[^}]*var\(--ui-focus-glow\)/);
+  assert.match(automationCss, /:focus-visible\{[^}]*var\(--ui-focus-color\)/);
   assert.match(automationCss, /::placeholder\{color:var\(--graphite-mute\)\}/);
 });
