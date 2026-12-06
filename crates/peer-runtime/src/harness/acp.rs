@@ -1,0 +1,783 @@
+//! Bounded ACP NDJSON client. Setup, turn and reverse RPC IDs have separate
+//! lifetimes. The transport never dispatches a local capability on its own.
+use super::{
+    HarnessTranscript, RuntimePool,
+    cli_resolve::ResolvedLaunch,
+    pool::{LaunchKey, Lease, Process},
+    process::ManagedCli,
+};
+use crate::manifest::{FrozenRuntimeInstance, contains_secret};
+use peer_protocol::{
+    RuntimeTurnUsage, UsageAmounts,
+    runtime_harness::{ApprovalBridge, QuotaSource, RuntimeCapabilities, RuntimeFrozenIdentity},
+    runtime_manifest::{RuntimeManifest, RuntimeTransport},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const FRAME_LIMIT: usize = 1024 * 1024;
+const SETUP_BUDGET: Duration = Duration::from_secs(5);
+const WRITE_BUDGET: Duration = Duration::from_secs(2);
+const CANCEL_BUDGET: Duration = Duration::from_millis(1500);
+
+pub struct GenericAcpClientDriver {
+    cli: ManagedCli,
+    cwd: PathBuf,
+    wire_version: u64,
+    agent: Value,
+    sequence: u64,
+    session: Option<String>,
+    model: Option<String>,
+    turn: Option<Turn>,
+    pending: Option<AcpPermission>,
+    deferred: VecDeque<Value>,
+}
+
+struct Turn {
+    request_id: u64,
+    acknowledged: bool,
+    running: bool,
+    terminal: Option<String>,
+    keep_process: bool,
+    seen_approvals: HashSet<String>,
+    identity: RuntimeFrozenIdentity,
+    transcript: HarnessTranscript,
+}
+
+pub struct AcpOpened {
+    pub model: Option<String>,
+    pub resume_diagnostic: Option<&'static str>,
+}
+
+#[derive(Debug)]
+pub enum AcpEvent {
+    Text(String),
+    Thought(String),
+    Tool { id: String, update: Value },
+    Usage { used: u64, size: u64 },
+    Permission(AcpPermission),
+    Completed { reason: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpPermission {
+    rpc_id: Value,
+    allowed_once: Option<String>,
+    denied: Option<String>,
+    pub tool: Value,
+}
+
+impl AcpPermission {
+    fn from_request(frame: &Value) -> Self {
+        let mut request = Self {
+            rpc_id: frame["id"].clone(),
+            allowed_once: None,
+            denied: None,
+            tool: frame["params"]["toolCall"].clone(),
+        };
+        let Some(options) = frame["params"]["options"]
+            .as_array()
+            .filter(|options| options.len() <= 32)
+        else {
+            return request;
+        };
+        let mut unique = std::collections::HashSet::new();
+        for option in options {
+            let Some(id) = safe_id(&option["optionId"]).filter(|id| unique.insert(id.clone()))
+            else {
+                request.allowed_once = None;
+                request.denied = None;
+                break;
+            };
+            match option["kind"].as_str() {
+                Some("allow_once") if request.allowed_once.is_none() => {
+                    request.allowed_once = Some(id)
+                }
+                Some("reject_once") if request.denied.is_none() => request.denied = Some(id),
+                _ => {}
+            }
+        }
+        request
+    }
+}
+
+impl GenericAcpClientDriver {
+    pub(super) async fn connect(
+        manifest: &RuntimeManifest,
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+        probe: bool,
+    ) -> Result<Self, &'static str> {
+        if manifest.transport != RuntimeTransport::AcpStdio || args.is_empty() {
+            return Err("runtime_acp_transport_unavailable");
+        }
+        let cli = ManagedCli::spawn_acp(launch, args, cwd, probe, manifest.acp_policy.as_ref())
+            .await
+            .map_err(|_| "runtime_spawn_failed")?;
+        let mut client = Self {
+            cli,
+            cwd: cwd.into(),
+            wire_version: 0,
+            agent: Value::Null,
+            sequence: 0,
+            session: None,
+            model: None,
+            turn: None,
+            pending: None,
+            deferred: VecDeque::new(),
+        };
+        let info = json!({"name":"peer", "version":env!("CARGO_PKG_VERSION")});
+        // V1 servers recognize clientInfo/clientCapabilities and explicitly
+        // select 1 when receiving the newer version. No reconnect or replay.
+        let params = json!({"protocolVersion":2,"info":info,"capabilities":{},"clientInfo":info,"clientCapabilities":{}});
+        let result = client
+            .request("initialize", params)
+            .await
+            .and_then(|agent| {
+                client.wire_version = match agent["protocolVersion"].as_u64() {
+                    Some(version @ (1 | 2)) => version,
+                    _ => return Err("runtime_acp_version_unsupported"),
+                };
+                client.agent = agent;
+                Ok(())
+            });
+        if let Err(error) = result {
+            client.stop().await?;
+            return Err(error);
+        }
+        Ok(client)
+    }
+
+    pub(super) fn capabilities(
+        &self,
+        manifest: &RuntimeManifest,
+        verified: bool,
+    ) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            supports_direct_chat: manifest.capabilities.direct_chat && verified,
+            supports_persistent_thread: manifest.capabilities.persistent_thread
+                && self.can_resume(),
+            supports_mid_turn_steer: false,
+            supports_approval_bridge: if verified && manifest.capabilities.approval_bridge {
+                ApprovalBridge::Callback
+            } else {
+                ApprovalBridge::ReadOnly
+            },
+            supports_mcp_passthrough: false,
+            supports_browser_native: false,
+            supports_resume: self.can_resume(),
+            supports_cancel: manifest.capabilities.mid_turn_cancel,
+            supports_pre_dispatch_round_limit: false,
+            supports_process_tree_containment: cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                windows
+            )),
+            quota_source: QuotaSource::Log,
+            models: vec![],
+            efforts: vec![],
+        }
+    }
+
+    pub(super) fn agent_matches_version(&self, version: &str) -> bool {
+        let info = if self.wire_version == 1 {
+            "agentInfo"
+        } else {
+            "info"
+        };
+        self.agent[info]["version"]
+            .as_str()
+            .is_some_and(|reported| reported.strip_prefix('v').unwrap_or(reported) == version)
+    }
+
+    fn can_resume(&self) -> bool {
+        if self.wire_version == 1 {
+            self.agent["agentCapabilities"]["loadSession"] == true
+        } else {
+            self.agent["capabilities"]["session"].is_object()
+        }
+    }
+
+    fn can_close(&self) -> bool {
+        self.wire_version == 2 && self.can_resume()
+            || self.agent["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.cli.pid()
+    }
+
+    pub(super) async fn stop(&mut self) -> Result<(), &'static str> {
+        if self.turn.is_none()
+            && self.can_close()
+            && let Some(session) = self.session.take()
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(100),
+                self.request("session/close", json!({"sessionId": session})),
+            )
+            .await;
+        }
+        self.cli
+            .stop()
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")
+    }
+
+    async fn send(&mut self, value: Value) -> Result<(), &'static str> {
+        tokio::time::timeout(WRITE_BUDGET, self.cli.send(&value))
+            .await
+            .map_err(|_| "runtime_protocol_timeout")?
+            .map_err(|_| "runtime_disconnected")
+    }
+
+    async fn frame(&mut self) -> Result<Value, &'static str> {
+        let line = self
+            .cli
+            .line(FRAME_LIMIT)
+            .await
+            .map_err(|_| "runtime_disconnected")?;
+        let frame: Value = serde_json::from_slice(&line).map_err(|_| "runtime_invalid_frame")?;
+        if frame["jsonrpc"] != "2.0" || !frame.is_object() {
+            return Err("runtime_invalid_frame");
+        }
+        Ok(frame)
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<u64, &'static str> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("runtime_message_limit")?;
+        let id = self.sequence;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        Ok(id)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
+        tokio::time::timeout(SETUP_BUDGET, async {
+            let id = self.call(method, params).await?;
+            loop {
+                let frame = self.frame().await?;
+                if frame["method"].is_string() {
+                    self.reject_out_of_turn(&frame).await?;
+                } else if frame["id"] == id {
+                    return result(frame);
+                } else {
+                    return Err("runtime_invalid_frame");
+                }
+            }
+        })
+        .await
+        .map_err(|_| "runtime_protocol_timeout")?
+    }
+
+    async fn reject_out_of_turn(&mut self, frame: &Value) -> Result<(), &'static str> {
+        if !rpc_id(&frame["id"]) {
+            return Ok(());
+        }
+        if frame["method"] == "session/request_permission" {
+            self.respond(&AcpPermission::from_request(frame), false, false)
+                .await
+        } else {
+            self.send(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"Method not supported"}})).await
+        }
+    }
+
+    pub async fn open(
+        &mut self,
+        resume: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<AcpOpened, &'static str> {
+        if self.turn.is_some() || self.pending.is_some() || !self.deferred.is_empty() {
+            return Err("runtime_invalid_transition");
+        }
+        if let Some(session) = self.session.as_deref()
+            && Some(session) != resume
+            && self.can_close()
+        {
+            self.request("session/close", json!({"sessionId":session}))
+                .await?;
+            self.session = None;
+        }
+        let base = json!({"cwd":self.cwd,"mcpServers":[]});
+        let (options, resume_diagnostic) = match resume {
+            Some(session) if self.session.as_deref() == Some(session) => (None, None),
+            Some(session) if self.can_resume() => {
+                if safe_id(&json!(session)).is_none() {
+                    return Err("runtime_invalid_identity");
+                }
+                let mut params = base.clone();
+                params["sessionId"] = json!(session);
+                let method = if self.wire_version == 1 {
+                    "session/load"
+                } else {
+                    "session/resume"
+                };
+                match self.request(method, params).await {
+                    Ok(response) => {
+                        if !response["sessionId"].is_null() && response["sessionId"] != session {
+                            return Err("runtime_scope_mismatch");
+                        }
+                        self.session = Some(session.to_owned());
+                        (Some(response), None)
+                    }
+                    Err(
+                        reason @ ("runtime_acp_method_unsupported" | "runtime_acp_session_missing"),
+                    ) => (Some(self.new_session(base).await?), Some(reason)),
+                    Err(error) => return Err(error),
+                }
+            }
+            previous => {
+                let diagnostic = previous.map(|_| "runtime_acp_resume_unsupported");
+                (Some(self.new_session(base).await?), diagnostic)
+            }
+        };
+        if let Some(options) = options {
+            self.model = current_model(&options);
+        }
+        if let Some(model) = model
+            && self.model.as_deref() != Some(model)
+        {
+            let session = self
+                .session
+                .as_deref()
+                .ok_or("runtime_invalid_transition")?;
+            let selection = self
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId":session, "configId":"model","value":model}),
+                )
+                .await?;
+            self.model = current_model(&selection);
+            if self.model.as_deref() != Some(model) {
+                return Err("runtime_model_unavailable");
+            }
+        }
+        Ok(AcpOpened {
+            model: self.model.clone(),
+            resume_diagnostic,
+        })
+    }
+
+    async fn new_session(&mut self, params: Value) -> Result<Value, &'static str> {
+        let response = self.request("session/new", params).await?;
+        self.session = Some(safe_id(&response["sessionId"]).ok_or("runtime_invalid_identity")?);
+        Ok(response)
+    }
+
+    pub async fn start(
+        &mut self,
+        identity: RuntimeFrozenIdentity,
+        transcript: HarnessTranscript,
+        input: &str,
+    ) -> Result<(), &'static str> {
+        if self.turn.is_some() || self.pending.is_some() || input.len() > FRAME_LIMIT / 8 {
+            return Err("runtime_invalid_transition");
+        }
+        let session = self
+            .session
+            .as_deref()
+            .ok_or("runtime_invalid_transition")?;
+        let mut params = json!({"sessionId":session,"prompt":[{"type":"text","text":input}]});
+        if self.wire_version == 2 {
+            params["idempotencyKey"] = json!(identity.attempt_id);
+        }
+        transcript.begin(&identity, session)?;
+        // Record dispatch before the interruptible write. A partially sent
+        // prompt never returns this connection to the idle pool.
+        self.turn = Some(Turn {
+            request_id: self.sequence + 1,
+            acknowledged: false,
+            running: false,
+            terminal: None,
+            keep_process: true,
+            seen_approvals: HashSet::new(),
+            identity,
+            transcript,
+        });
+        self.call("session/prompt", params).await?;
+        Ok(())
+    }
+
+    pub async fn next(&mut self) -> Result<AcpEvent, &'static str> {
+        loop {
+            let frame = match self.deferred.pop_front() {
+                Some(frame) => frame,
+                None => self.frame().await?,
+            };
+            if let Some(event) = self.translate(frame).await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    async fn translate(&mut self, frame: Value) -> Result<Option<AcpEvent>, &'static str> {
+        if frame["method"] == "$/cancel_request" {
+            let cancelled = self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.rpc_id == frame["params"]["requestId"]);
+            if cancelled {
+                self.resolve_permission(false, true).await?;
+            }
+            return Ok(None);
+        }
+        let current = self
+            .session
+            .as_deref()
+            .ok_or("runtime_invalid_transition")?;
+        let turn = self.turn.as_mut().ok_or("runtime_invalid_transition")?;
+        if !frame["method"].is_string() {
+            if frame["id"] != turn.request_id || turn.acknowledged {
+                return Err("runtime_invalid_frame");
+            }
+            let reply = result(frame)?;
+            if self.wire_version == 1 {
+                if let Some(usage) = reported_usage(&reply["_meta"]["usage"]) {
+                    turn.transcript
+                        .settle_usage(&turn.identity, current, None, &usage)?;
+                }
+                turn.terminal = Some(
+                    reply["stopReason"]
+                        .as_str()
+                        .ok_or("runtime_invalid_frame")?
+                        .to_owned(),
+                );
+            } else if safe_id(&reply["messageId"]).is_none() {
+                return Err("runtime_invalid_frame");
+            }
+            turn.acknowledged = true;
+            return self.complete();
+        }
+        let params = &frame["params"];
+        let same_session = params["sessionId"] == current;
+        if frame["method"] == "session/request_permission"
+            && rpc_id(&frame["id"])
+            && same_session
+            && self.pending.is_none()
+            && turn.seen_approvals.insert(frame["id"].to_string())
+        {
+            let request = AcpPermission::from_request(&frame);
+            self.pending = Some(request.clone());
+            return Ok(Some(AcpEvent::Permission(request)));
+        }
+        if frame["method"] != "session/update" || rpc_id(&frame["id"]) || !same_session {
+            self.reject_out_of_turn(&frame).await?;
+            return Ok(None);
+        }
+        let update = &params["update"];
+        let event = match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => text_update(update).map(AcpEvent::Text),
+            Some("agent_thought_chunk") => text_update(update).map(AcpEvent::Thought),
+            Some("tool_call" | "tool_call_update") => {
+                safe_id(&update["toolCallId"]).map(|id| AcpEvent::Tool {
+                    id,
+                    update: update.clone(),
+                })
+            }
+            Some("usage_update") => update["used"]
+                .as_u64()
+                .zip(update["size"].as_u64())
+                .map(|(used, size)| AcpEvent::Usage { used, size }),
+            Some("state_update") if self.wire_version == 2 => {
+                turn.keep_process &= !update["background"]
+                    .as_array()
+                    .is_some_and(|work| !work.is_empty());
+                match update["state"].as_str() {
+                    Some("running" | "requires_action") => turn.running = true,
+                    Some("idle") if turn.running => {
+                        turn.terminal = Some(
+                            update["stopReason"]
+                                .as_str()
+                                .unwrap_or("unknown")
+                                .to_owned(),
+                        );
+                        return self.complete();
+                    }
+                    _ => {}
+                }
+                None
+            }
+            _ => None,
+        };
+        Ok(event)
+    }
+
+    fn complete(&mut self) -> Result<Option<AcpEvent>, &'static str> {
+        let Some(turn) = self.turn.as_mut() else {
+            return Ok(None);
+        };
+        if !turn.acknowledged || turn.terminal.is_none() || self.pending.is_some() {
+            return Ok(None);
+        }
+        let turn = self.turn.take().expect("active turn");
+        let session = self
+            .session
+            .as_deref()
+            .ok_or("runtime_invalid_transition")?;
+        let reason = turn.terminal.expect("settled ACP turn");
+        let status = match reason.as_str() {
+            "end_turn" => "completed",
+            "cancelled" => "interrupted",
+            _ => "failed",
+        };
+        turn.transcript.finish(&turn.identity, status, session)?;
+        if !turn.keep_process {
+            self.session = None;
+        }
+        Ok(Some(AcpEvent::Completed { reason }))
+    }
+
+    async fn respond(
+        &mut self,
+        permission: &AcpPermission,
+        allow: bool,
+        cancelled: bool,
+    ) -> Result<(), &'static str> {
+        let option = if cancelled {
+            None
+        } else if allow {
+            permission.allowed_once.as_ref()
+        } else {
+            permission.denied.as_ref()
+        };
+        let outcome = option.map_or_else(
+            || json!({"outcome":"cancelled"}),
+            |id| json!({"outcome":"selected","optionId":id}),
+        );
+        self.send(json!({"jsonrpc":"2.0","id":permission.rpc_id,"result":{"outcome":outcome}}))
+            .await
+    }
+
+    pub async fn resolve_permission(
+        &mut self,
+        allow: bool,
+        cancelled: bool,
+    ) -> Result<(), &'static str> {
+        let request = self.pending.take().ok_or("runtime_approval_missing")?;
+        self.respond(&request, allow, cancelled).await
+    }
+
+    pub(super) async fn waiting_for_permission(&mut self) -> Result<(), &'static str> {
+        loop {
+            let frame = self.frame().await?;
+            if frame["method"] == "$/cancel_request"
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|request| request.rpc_id == frame["params"]["requestId"])
+            {
+                return Ok(());
+            }
+            if frame["method"] == "session/update"
+                && !rpc_id(&frame["id"])
+                && self.deferred.len() < 16
+                && !(frame["params"]["update"]["sessionUpdate"] == "state_update"
+                    && frame["params"]["update"]["state"] == "idle")
+            {
+                self.deferred.push_back(frame);
+            } else {
+                return Err("runtime_approval_interleaved");
+            }
+        }
+    }
+
+    pub async fn cancel(&mut self) -> Result<(), &'static str> {
+        if self.turn.is_none() {
+            return Ok(());
+        }
+        let cancelled = tokio::time::timeout(CANCEL_BUDGET, async {
+            let session = self
+                .session
+                .as_deref()
+                .ok_or("runtime_invalid_transition")?;
+            self.send(
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
+            )
+            .await?;
+            if self.pending.is_some() {
+                self.resolve_permission(false, true).await?;
+            }
+            loop {
+                match self.next().await? {
+                    AcpEvent::Completed { .. } => return Ok::<_, &'static str>(()),
+                    AcpEvent::Permission(_) => self.resolve_permission(false, true).await?,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        if !matches!(cancelled, Ok(Ok(()))) {
+            self.stop().await?;
+            if let Some(turn) = self.turn.take() {
+                let session = self
+                    .session
+                    .as_deref()
+                    .ok_or("runtime_invalid_transition")?;
+                turn.transcript
+                    .finish(&turn.identity, "interrupted", session)?;
+            }
+            self.session = None;
+        }
+        Ok(())
+    }
+}
+
+fn rpc_id(value: &Value) -> bool {
+    value.is_i64() || value.is_u64() || value.as_str().is_some_and(|id| id.len() <= 256)
+}
+
+fn safe_id(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 256
+                && !id.chars().any(char::is_control)
+                && !contains_secret(id)
+        })
+        .map(str::to_owned)
+}
+
+fn current_model(options: &Value) -> Option<String> {
+    options["configOptions"]
+        .as_array()
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|option| option["id"] == "model" || option["category"] == "model")
+        })
+        .and_then(|option| safe_id(&option["currentValue"]))
+        .or_else(|| safe_id(&options["models"]["currentModelId"]))
+}
+
+fn result(frame: Value) -> Result<Value, &'static str> {
+    match frame["error"]["code"].as_i64() {
+        Some(-32601) => Err("runtime_acp_method_unsupported"),
+        Some(-32000) => Err("runtime_acp_auth_required"),
+        Some(-32002) => Err("runtime_acp_session_missing"),
+        Some(_) => Err("runtime_acp_request_failed"),
+        None => frame
+            .get("result")
+            .filter(|value| value.is_object() && frame.get("error").is_none())
+            .cloned()
+            .ok_or("runtime_invalid_frame"),
+    }
+}
+
+fn text_update(update: &Value) -> Option<String> {
+    (update["content"]["type"] == "text").then_some(())?;
+    Some(update["content"]["text"].as_str()?.to_owned())
+}
+
+fn reported_usage(usage: &Value) -> Option<RuntimeTurnUsage> {
+    let input = usage["inputTokens"].as_u64()?;
+    let output = usage["outputTokens"].as_u64()?;
+    Some(RuntimeTurnUsage {
+        amounts: UsageAmounts {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input.checked_add(output)?,
+            ..UsageAmounts::default()
+        },
+        provider_request_count: usage["providerRequestCount"].as_u64()?,
+        request_breakdown: Vec::new(),
+    })
+}
+
+/// The project host may return a lease to the pool only after a confirmed end.
+pub struct AcpLease(Lease);
+
+impl AcpLease {
+    pub fn driver(&mut self) -> &mut GenericAcpClientDriver {
+        match self.0.process() {
+            Process::Acp(driver) => driver,
+            _ => unreachable!("ACP pool key returned another transport"),
+        }
+    }
+
+    pub async fn finish(mut self, reusable: bool) -> Result<(), &'static str> {
+        let driver = self.driver();
+        let reusable = reusable
+            && driver.turn.is_none()
+            && driver.session.is_some()
+            && driver.pending.is_none()
+            && driver.deferred.is_empty();
+        self.0.finish(reusable).await
+    }
+
+    pub async fn acquire(
+        home: &Path,
+        cwd: &Path,
+        instance: &FrozenRuntimeInstance,
+        binding: &peer_protocol::runtime_harness::RuntimeBinding,
+    ) -> Result<Self, &'static str> {
+        let cwd = cwd.canonicalize().map_err(|_| "runtime_scope_mismatch")?;
+        binding.validate()?;
+        if binding.kind != instance.kind()
+            || !instance.instance.settings.enabled
+            || binding.profile_override.is_some()
+            || binding.effort.is_some()
+            || binding.acp_product_id.as_deref() != Some(&instance.manifest().id)
+        {
+            return Err("runtime_instance_manifest_mismatch");
+        }
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+            return Err("runtime_process_tree_containment_unavailable");
+        }
+        let manifest = instance.manifest();
+        if manifest.acp_policy.is_none()
+            || !manifest.capabilities.direct_chat
+            || !manifest.capabilities.mid_turn_cancel
+        {
+            return Err("runtime_acp_policy_unverified");
+        }
+        let launch = super::instance::resolve_instance(instance, None).await?;
+        let settings = &instance.instance.settings;
+        let fingerprint = super::instance::launch_fingerprint(instance, &launch, Value::Null)?;
+        let key = LaunchKey::new(home, instance, &cwd, fingerprint);
+        let ttl = Duration::from_secs(u64::from(settings.idle_release_minutes) * 60);
+        let args = super::instance::acp_args(instance);
+        let lease = RuntimePool::global()
+            .acquire(key, instance.revision, ttl, async move || {
+                let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
+                let probe = super::instance::resolve_instance(instance, Some(dir.path())).await?;
+                let version =
+                    super::instance::probe_version(manifest, &probe, dir.path(), &[]).await?;
+                if probe.program != launch.program {
+                    return Err("runtime_launch_changed");
+                }
+                if manifest
+                    .acp_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.verified_version != version)
+                {
+                    return Err("runtime_acp_policy_unverified");
+                }
+                let mut driver =
+                    GenericAcpClientDriver::connect(manifest, &launch, &args, &cwd, false).await?;
+                if !super::instance::acp_policy_matches(manifest, &driver, &version) {
+                    driver.stop().await?;
+                    return Err("runtime_acp_policy_unverified");
+                }
+                Ok(Process::Acp(Box::new(driver)))
+            })
+            .await?;
+        Ok(Self(lease))
+    }
+}
+
+#[path = "acp_approval.rs"]
+mod approval;
+pub use approval::AcpApprovalBridge;
+
+#[cfg(all(test, unix))]
+#[path = "acp_tests.rs"]
+pub(super) mod tests;

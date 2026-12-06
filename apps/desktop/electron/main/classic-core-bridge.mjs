@@ -1686,6 +1686,8 @@ export function createClassicCoreBridge({
       ? requireClient().request('runtime.list', {})
       : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
+    runtimePoolStatus: async () => requireClient().request('runtime.pool.status', {}),
+    runtimePoolRelease: async params => requireClient().request('runtime.pool.release', params),
     usageGetSnapshot: async query => requireClient().request('usage.snapshot', query, { timeoutMs: 60_000 }),
     getUsageStats,
     getUsageDaily,

@@ -407,6 +407,8 @@ const INVOKE_CHANNELS = Object.freeze([
   'usage:daily',
   'usage:day',
   'runtime:list',
+  'runtime:pool:release',
+  'runtime:pool:status',
   'runtime:probe',
   'usage:snapshot',
   'usage:stats',

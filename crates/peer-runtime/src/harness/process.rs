@@ -14,6 +14,12 @@ pub(super) const PROBE_CLEANUP_BUDGET: Duration = Duration::from_millis(750);
 
 const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
 
+pub(super) enum CliEnvironment<'a> {
+    Native,
+    Extra(&'a [(&'a str, &'a str)]),
+    Acp(Option<&'a peer_protocol::runtime_manifest::RuntimeAcpPolicy>),
+}
+
 pub(super) struct ManagedCli {
     child: Box<dyn ChildWrapper>,
     #[cfg(unix)]
@@ -27,6 +33,8 @@ pub(super) struct ManagedCli {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     marker: String,
     stopped: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    stop_budget: Duration,
 }
 
 #[cfg(unix)]
@@ -54,7 +62,7 @@ impl ManagedCli {
         cwd: &Path,
         home: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, Some(home), false, &[]).await
+        Self::start(launch, args, cwd, Some(home), false, CliEnvironment::Native).await
     }
 
     pub(super) async fn spawn_production(
@@ -62,7 +70,25 @@ impl ManagedCli {
         args: &[&str],
         cwd: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, None, false, &[]).await
+        Self::start(launch, args, cwd, None, false, CliEnvironment::Native).await
+    }
+
+    pub(super) async fn spawn_acp(
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+        probe: bool,
+        policy: Option<&peer_protocol::runtime_manifest::RuntimeAcpPolicy>,
+    ) -> io::Result<Self> {
+        Self::start(
+            launch,
+            args,
+            cwd,
+            probe.then_some(cwd),
+            false,
+            CliEnvironment::Acp(policy),
+        )
+        .await
     }
 
     pub(super) async fn spawn_with_environment(
@@ -72,7 +98,15 @@ impl ManagedCli {
         home: Option<&Path>,
         environment: &[(&str, &str)],
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, home, false, environment).await
+        Self::start(
+            launch,
+            args,
+            cwd,
+            home,
+            false,
+            CliEnvironment::Extra(environment),
+        )
+        .await
     }
 
     async fn start(
@@ -81,7 +115,7 @@ impl ManagedCli {
         cwd: &Path,
         probe_home: Option<&Path>,
         #[cfg_attr(windows, allow(unused_variables))] capture_exit: bool,
-        environment: &[(&str, &str)],
+        environment: CliEnvironment<'_>,
     ) -> io::Result<Self> {
         #[cfg(unix)]
         let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
@@ -108,6 +142,19 @@ impl ManagedCli {
                     let Some(name) = name.to_str() else {
                         return false;
                     };
+                    if matches!(environment, CliEnvironment::Acp(_)) {
+                        return matches!(
+                            name,
+                            "HOME"
+                                | "USERPROFILE"
+                                | "USER"
+                                | "LOGNAME"
+                                | "TMPDIR"
+                                | "TMP"
+                                | "TEMP"
+                                | "LANG"
+                        );
+                    }
                     name.starts_with("LC_")
                         || matches!(
                             name,
@@ -129,6 +176,22 @@ impl ManagedCli {
                         )
                         || cfg!(windows) && matches!(name, "USERPROFILE" | "TMP" | "TEMP")
                 }));
+            }
+            if matches!(environment, CliEnvironment::Acp(_))
+                && let Some(home) = probe_home
+            {
+                for (name, dir) in [
+                    ("XDG_CONFIG_HOME", "config"),
+                    ("XDG_DATA_HOME", "data"),
+                    ("XDG_STATE_HOME", "state"),
+                    ("XDG_CACHE_HOME", "cache"),
+                ] {
+                    c.env(name, home.join(dir));
+                }
+                c.env_remove("CODEX_HOME").env_remove("CLAUDE_CONFIG_DIR");
+            }
+            if let CliEnvironment::Acp(Some(policy)) = environment {
+                c.envs(&policy.environment);
             }
             if let Some((name, path)) = &launch.config_override {
                 c.env(name, path);
@@ -153,7 +216,9 @@ impl ManagedCli {
                 }
                 c.stderr(Stdio::null());
             }
-            c.envs(environment.iter().copied());
+            if let CliEnvironment::Extra(items) = environment {
+                c.envs(items.iter().copied());
+            }
             c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
         });
         cmd.wrap(KillOnDrop);
@@ -200,7 +265,26 @@ impl ManagedCli {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             marker,
             stopped: false,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            stop_budget: match environment {
+                // Keep the native stop deadline below the 500 ms regression
+                // gate while allowing two process snapshots under contention.
+                CliEnvironment::Native => Duration::from_millis(400),
+                CliEnvironment::Extra(_) => Duration::from_millis(275),
+                CliEnvironment::Acp(_) => Duration::from_millis(700),
+            },
         })
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        #[cfg(unix)]
+        {
+            self.pid
+        }
+        #[cfg(windows)]
+        {
+            self.child.id().unwrap_or_default()
+        }
     }
 
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -240,8 +324,9 @@ impl ManagedCli {
         budget: Duration,
         limit: usize,
         output_error: &'static str,
+        environment: CliEnvironment<'_>,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut cli = Self::start(launch, args, dir, Some(dir), true, &[])
+        let mut cli = Self::start(launch, args, dir, Some(dir), true, environment)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         let outcome = tokio::time::timeout(budget, async {
@@ -284,12 +369,11 @@ impl ManagedCli {
     }
 
     pub(super) async fn stop(&mut self) -> io::Result<()> {
-        let budget = if cfg!(any(target_os = "macos", target_os = "linux")) {
-            275
-        } else {
-            375
-        };
-        self.stop_with_budget(Duration::from_millis(budget)).await
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let budget = self.stop_budget;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let budget = Duration::from_millis(375);
+        self.stop_with_budget(budget).await
     }
 
     pub(super) async fn stop_with_budget(&mut self, budget: Duration) -> io::Result<()> {

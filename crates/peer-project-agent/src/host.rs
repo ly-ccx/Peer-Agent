@@ -1226,6 +1226,7 @@ impl NativeProjectHost {
                     selection.binding.kind,
                     peer_protocol::runtime_harness::RuntimeKind::Codex
                         | peer_protocol::runtime_harness::RuntimeKind::ClaudeCode
+                        | peer_protocol::runtime_harness::RuntimeKind::Acp
                 )
                 && report.bot_turns_run > 0
             {

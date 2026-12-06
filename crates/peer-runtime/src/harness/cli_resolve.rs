@@ -764,6 +764,7 @@ esac
             VERSION_PROBE_BUDGET,
             256,
             "runtime_invalid_version",
+            super::super::process::CliEnvironment::Native,
         )
         .await
         .unwrap();
@@ -803,7 +804,8 @@ esac
                     dir,
                     Duration::from_millis(100),
                     256,
-                    "runtime_invalid_version"
+                    "runtime_invalid_version",
+                    super::super::process::CliEnvironment::Native,
                 )
                 .await,
                 Err(code)

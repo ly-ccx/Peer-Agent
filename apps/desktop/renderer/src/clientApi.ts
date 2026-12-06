@@ -238,6 +238,8 @@ const unavailableApi: ClientApi = {
   conversationsList: unavailableMethod('conversationsList'),
   runtimeList: unavailableMethod('runtimeList'),
   runtimeProbe: unavailableMethod('runtimeProbe'),
+  runtimePoolStatus: unavailableMethod('runtimePoolStatus'),
+  runtimePoolRelease: unavailableMethod('runtimePoolRelease'),
   usageGetSnapshot: unavailableMethod('usageGetSnapshot'),
   usageGetStats: unavailableMethod('usageGetStats'),
   modelRoutingGet: unavailableMethod('modelRoutingGet'),

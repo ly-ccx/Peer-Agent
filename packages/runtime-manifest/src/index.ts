@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import type { RuntimeProbeResult } from '@peer-agent/protocol';
+import type { RuntimePoolReleaseInput, RuntimePoolReleaseResult, RuntimePoolStatus, RuntimeProbeResult } from '@peer-agent/protocol';
 import schema from '../schema/runtime-manifest.schema.json' with { type: 'json' };
 
 export type RuntimeCategory = 'builtin' | 'native_cli' | 'acp' | 'custom_acp';
@@ -75,6 +75,10 @@ export interface RuntimeManifest {
   readonly category: RuntimeCategory;
   readonly transport: RuntimeTransport;
   readonly discovery: RuntimeDiscoverySpec;
+  readonly acpPolicy?: {
+    readonly verifiedVersion: string;
+    readonly environment: Readonly<Record<string, string>>;
+  };
   readonly authModes: readonly RuntimeAuthModeSpec[];
   readonly permissionMapping: RuntimePermissionProjection;
   readonly capabilities: RuntimeDeclaredCapabilities;
@@ -154,6 +158,14 @@ export interface RuntimeInstancesProbeResult {
 }
 
 export interface RuntimeManifestRpc {
+  'runtime.pool.status': {
+    params: Record<string, never>;
+    result: RuntimePoolStatus;
+  };
+  'runtime.pool.release': {
+    params: RuntimePoolReleaseInput;
+    result: RuntimePoolReleaseResult;
+  };
   'runtime.manifests.list': {
     params: Record<string, never>;
     result: { schemaVersion: 1; manifests: readonly RuntimeManifest[] };

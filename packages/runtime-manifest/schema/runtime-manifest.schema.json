@@ -115,6 +115,21 @@
         "defaultAcpArgs"
       ]
     },
+    "acpPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verifiedVersion", "environment"],
+      "properties": {
+        "verifiedVersion": { "type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$" },
+        "environment": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 12,
+          "propertyNames": { "pattern": "^[A-Z][A-Z0-9_]{2,63}$" },
+          "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        }
+      }
+    },
     "authModes": {
       "type": "array",
       "items": {
@@ -418,6 +433,10 @@
     "settingsSchema"
   ],
   "allOf": [
+    {
+      "if": { "required": ["acpPolicy"] },
+      "then": { "properties": { "transport": { "const": "acp_stdio" } } }
+    },
     {
       "if": {
         "properties": {

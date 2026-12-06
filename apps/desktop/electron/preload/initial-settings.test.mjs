@@ -57,6 +57,8 @@ test('generated preload forwards runtime bindings, one-turn overrides, explicit 
   const cases = [
     ['runtimeList', 'runtime:list'],
     ['runtimeProbe', 'runtime:probe', { kind: 'codex' }],
+    ['runtimePoolStatus', 'runtime:pool:status'],
+    ['runtimePoolRelease', 'runtime:pool:release', { instanceId: 'opencode-default' }],
     ['usageGetSnapshot', 'usage:snapshot', query],
     ['projectAgentUpdateProfile', 'project-agent:update-profile', { workspaceId: 'local', runtimeBinding: binding }],
     ['projectAgentUpdateProfile', 'project-agent:update-profile', { workspaceId: 'local', runtimeBinding: null }],

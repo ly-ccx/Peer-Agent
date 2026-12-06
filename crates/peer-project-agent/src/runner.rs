@@ -8,6 +8,7 @@
 //! `agent_turn` / `agent_unavailable` records, and logs canonical usage to
 //! `usage/requests.jsonl`.
 
+mod acp;
 mod claude;
 mod codex;
 mod direct_projection;
@@ -2786,8 +2787,12 @@ impl ProjectAgentRunner {
                     .run_claude_turn(opts, selection, admission.retry_turn, cancel)
                     .await;
             }
+            RuntimeKind::Acp => {
+                return self
+                    .run_acp_turn(opts, selection, admission.retry_turn, cancel)
+                    .await;
+            }
             RuntimeKind::Peer => {}
-            _ => return Err(ProjectError::code("runtime_execution_driver_pending")),
         }
         let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
         self.run_turn_with_verifier(opts, model, verifier, admission, cancel)

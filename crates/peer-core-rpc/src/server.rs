@@ -897,6 +897,9 @@ impl CoreEngine {
         self.streams.cancel_all();
         self.hub.fail_all_pending("Core server shutting down");
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.drain_background()).await;
+        let _ = peer_runtime::harness::RuntimePool::global()
+            .release(&self.config.data_home, None)
+            .await;
         self.local_stop.cancel();
         let handle = self
             .local_thread
@@ -1373,7 +1376,10 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
-            if matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode) {
+            if matches!(
+                binding.kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+            ) {
                 let store =
                     peer_runtime::manifest::RuntimeInstanceStore::new(&self.config.data_home);
                 let instance = match store.freeze(Some(&binding)) {
@@ -1385,6 +1391,15 @@ impl ServerContext {
                         peer_runtime::harness::admit_codex_instance(&instance, &binding)
                             .await
                             .map(drop)
+                    }
+                    RuntimeKind::Acp => {
+                        let probe = peer_runtime::harness::probe_instance(&instance).await;
+                        if !probe.admitted {
+                            return Ok(
+                                json!({"ok":false,"code":probe.admission_code,"diagnostics":probe.observed.admission_blockers}),
+                            );
+                        }
+                        Ok(())
                     }
                     _ => peer_runtime::harness::admit_claude_instance(&instance, &binding)
                         .await
@@ -1403,6 +1418,9 @@ impl ServerContext {
                 .project_io
                 .run(Arc::clone(self), method.into(), lane, params, handle)
                 .await;
+        }
+        if let Some(operation) = method.strip_prefix("runtime.pool.") {
+            return crate::runtime_rpc::pool(self, operation, params).await;
         }
         if let Some(operation) = method.strip_prefix("runtime.instances.") {
             return crate::runtime_rpc::instances(self, operation, params).await;

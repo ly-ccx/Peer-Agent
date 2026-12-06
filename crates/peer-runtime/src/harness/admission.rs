@@ -136,6 +136,7 @@ impl RuntimeCatalog {
         let expected_protocol = match binding.kind {
             RuntimeKind::Codex => Some("codex_app_server"),
             RuntimeKind::ClaudeCode => Some("claude_stream_json"),
+            RuntimeKind::Acp => Some("acp_stdio"),
             _ => None,
         };
         if expected_protocol.is_some()

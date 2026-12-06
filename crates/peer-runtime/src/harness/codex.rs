@@ -99,6 +99,7 @@ pub(super) async fn schema(
         std::time::Duration::from_millis(3_000),
         1024,
         "runtime_schema_unavailable",
+        super::process::CliEnvironment::Native,
     )
     .await?;
     let verified = |filename: &str, required: &[&str]| {
@@ -438,6 +439,32 @@ impl CodexAppServerHarness {
             _ => Sandbox::ReadOnly,
         };
         Ok(harness)
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.cli.pid()
+    }
+
+    pub(super) async fn stop_process(&mut self) -> Result<(), &'static str> {
+        self.poisoned = true;
+        self.cli
+            .stop()
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")
+    }
+
+    pub(super) fn reset_for_reuse(&mut self) -> bool {
+        if self.poisoned
+            || self.turn.is_some()
+            || self.attempt.is_some()
+            || self.pending.is_some()
+            || !self.frames.is_empty()
+        {
+            return false;
+        }
+        self.thread = None;
+        self.model = None;
+        true
     }
 
     async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {

@@ -120,6 +120,8 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, run
     owner('runtime-ipc', (ipc) => {
       ipc.handle('runtime:list', () => runtime.list());
       ipc.handle('runtime:probe', (_event, params) => runtime.probe(params));
+      ipc.handle('runtime:pool:status', () => runtime.poolStatus());
+      ipc.handle('runtime:pool:release', (_event, params) => runtime.poolRelease(params));
     }),
     owner('usage-ipc', (ipc) => {
       ipc.handle('usage:snapshot', (_event, query = {}) => usagePorts.snapshot(query));
