@@ -83,7 +83,7 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
         onChange={event => setQuery(event.target.value)} />
       {matches.map(({ row, attempts }) => attempts.length === 1 ? renderAttempt(row) : (
         <details className="bot-work-history-chain" key={row.id}>
-          <summary data-work-row={row.id}>
+          <summary data-work-row={`chain:${row.id}`}>
             <span className="bot-work-history-chain-title">{row.title}</span>
             <span className="bot-work-history-chain-meta">
               <span className="bot-work-status-dot" data-status={row.status} aria-hidden="true" />

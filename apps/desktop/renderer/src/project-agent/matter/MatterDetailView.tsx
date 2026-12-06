@@ -1,4 +1,4 @@
-import { MatterEvidence } from './MatterEvidence';
+import { MatterEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -31,8 +31,6 @@ function references(activity: MatterActivity): string[] {
   const value = activity.payload?.evidenceRefs;
   return Array.isArray(value) ? [...new Set(value.filter((ref): ref is string => typeof ref === 'string'))] : [];
 }
-
-type OpenMatterEvidence = (ref: string, turnId?: string, task?: { sessionId: string; planId: string; followUpEpoch: number }) => void;
 
 const milestoneKinds = new Set([
   'created', 'matter_created', 'matter_delivered', 'delivered', 'matter_reopened', 'reopened',
@@ -201,7 +199,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
                 const message = typeof payload.messageId === 'string' && !payload.sourceUnavailable ? messages.get(payload.messageId) : undefined;
                 const turnId = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
                 const task = run && typeof target.planId === 'string'
-                  ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch } : undefined;
+                  ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch } : matterEvidenceTask(run);
                 const kind = activity.kind === 'run_dispatched' ? 'run_dispatch_rejected' : activity.kind;
                 const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
                 const actor = isZh ? actorLabels[activity.actorKind] ?? activity.actorKind : activity.actorKind.replaceAll('_', ' ');
@@ -290,6 +288,9 @@ function MatterCover({ matter, runs, botName, isZh, onOrigin, onEvidence, create
   const criteria = typeof matter.doneMeans === 'string' ? [{ id: 'done', text: matter.doneMeans, status: 'open' }] : matter.doneMeans;
   const review = matter.delivery?.review ?? (matter.review?.briefRevision === matter.briefRevision ? matter.review : undefined);
   const reviewed = new Map(review?.criteria.map(criterion => [criterion.criterionId, criterion]));
+  const candidate = review?.candidate;
+  const proofTask = candidate && 'sessionId' in candidate ? matterEvidenceTask(runs.find(run =>
+    run.sessionId === candidate.sessionId && run.followUpEpoch === candidate.followUpEpoch)) : undefined;
   const met = criteria.filter(item => item.status === 'met').length;
   return <>
     <header className="matter-ledger-cover">
@@ -316,7 +317,7 @@ function MatterCover({ matter, runs, botName, isZh, onOrigin, onEvidence, create
           <span className="matter-criterion-mark" data-status={item.status || 'open'}><PeerIcon name={item.status === 'met' ? 'check' : item.status === 'waived' ? 'minus' : 'circle'} size={14} /></span>
           <span>{item.text}</span>
           <small>{item.status === 'met' ? (isZh ? '已验' : 'Verified') : item.status === 'waived' ? (isZh ? '已豁免' : 'Waived') : (isZh ? '待验' : 'Pending')}</small>
-          {refs.map(ref => <button key={ref} className="matter-text-button" type="button" onClick={() => onEvidence(ref)}>
+          {refs.map(ref => <button key={ref} className="matter-text-button" type="button" onClick={() => onEvidence(ref, undefined, proofTask)}>
             {isZh ? '证据' : 'Evidence'}<PeerIcon name="arrowUpRight" size={11} />
           </button>)}
         </li>;
@@ -359,12 +360,17 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, ac
       </button>}
     </div>}
     {matter.cancelReason && <p>{matter.cancelReason}</p>}
-    {deliveries.map((delivery, index) => <div className="matter-ledger-banner" key={delivery.deliveredAt} data-tone="success">
-      <header><strong>{zh ? '交付快照' : 'Delivery snapshot'} {deliveries.length - index}</strong><MatterTime value={delivery.deliveredAt} isZh={zh} /></header>
-      <p>{delivery.summary}</p>
-      <MatterEvidence i18n={i18n} owner={zh ? '交付快照' : 'Delivery snapshot'} refs={delivery.evidenceRefs ?? []} onOpen={onEvidence}
-        context={{ workspaceId, matterId: matter.matterId }} />
-    </div>)}
+    {deliveries.map((delivery, index) => {
+      const candidate = delivery.review?.candidate;
+      const task = candidate && 'sessionId' in candidate ? matterEvidenceTask(runs.find(run =>
+        run.sessionId === candidate.sessionId && run.followUpEpoch === candidate.followUpEpoch)) : undefined;
+      return <div className="matter-ledger-banner" key={delivery.deliveredAt} data-tone="success">
+        <header><strong>{zh ? '交付快照' : 'Delivery snapshot'} {deliveries.length - index}</strong><MatterTime value={delivery.deliveredAt} isZh={zh} /></header>
+        <p>{delivery.summary}</p>
+        <MatterEvidence i18n={i18n} owner={zh ? '交付快照' : 'Delivery snapshot'} refs={delivery.evidenceRefs ?? []}
+          onOpen={ref => onEvidence(ref, undefined, task)} context={{ workspaceId, matterId: matter.matterId, task }} />
+      </div>;
+    })}
     {change && <form className="matter-actions" onSubmit={event => { event.preventDefault(); onSubmit(); }}>
       <input aria-label={zh ? '原因' : 'Reason'} value={reason} onChange={event => onReason(event.target.value)} maxLength={1000} required autoFocus />
       <button type="submit" className="matter-ghost" disabled={busy || !reason.trim()}>{zh ? '确认' : 'Confirm'} {actionLabel}</button>

@@ -1,8 +1,16 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { ProjectAgentEvidenceReadRequest } from '@peer-agent/protocol';
+import type { MatterRun, ProjectAgentEvidenceReadRequest } from '@peer-agent/protocol';
 import { CraftedObjectIcon, PeerIcon, resolveCraftedObjectKind, type CraftedObjectKind } from '../../ui/icons';
 import { evidenceLabel, evidenceTime } from '../drawer/EvidenceView';
 import { useEvidenceSources } from '../conversation/useEvidenceSources';
+
+type MatterEvidenceTask = { sessionId: string; planId: string; followUpEpoch: number };
+export type OpenMatterEvidence = (ref: string, turnId?: string, task?: MatterEvidenceTask) => void;
+
+export function matterEvidenceTask(run: MatterRun | undefined): MatterEvidenceTask | undefined {
+  if (!run?.planId) return;
+  return { sessionId: run.sessionId, planId: run.planId, followUpEpoch: run.followUpEpoch };
+}
 
 export function MatterObjectCard({ kind, title, meta, iconSize, onOpen }: {
   kind: CraftedObjectKind; title: string; meta: string; iconSize?: number; onOpen?: () => void;
