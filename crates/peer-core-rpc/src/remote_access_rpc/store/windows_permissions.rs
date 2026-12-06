@@ -5,16 +5,14 @@ use std::{
 };
 
 fn powershell_for_acl(path: &Path) -> io::Result<Command> {
-    let system_root = std::env::var_os("SystemRoot")
-        .ok_or_else(|| io::Error::other("Windows system directory unavailable"))?;
-    let powershell = Path::new(&system_root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    let mut command = Command::new(powershell);
+    let powershell = peer_store::windows_system_directory()
+        .ok_or_else(|| io::Error::other("Windows system directory unavailable"))?
+        .join("WindowsPowerShell/v1.0");
+    let mut command = Command::new(powershell.join("powershell.exe"));
     command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
+        // A PowerShell 7 parent can supply modules incompatible with Windows PowerShell.
+        .env("PSModulePath", powershell.join("Modules"))
         .env("PEER_REMOTE_ACCESS_ACL_PATH", path)
         .stdin(Stdio::null());
     Ok(command)
