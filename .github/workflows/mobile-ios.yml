@@ -1,0 +1,112 @@
+name: Mobile iOS
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/mobile-ios.yml'
+      - 'apps/mobile-ios/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/peer-client-core/**'
+      - 'crates/peer-mobile-ffi/**'
+      - 'crates/peer-protocol/**'
+
+permissions:
+  contents: read
+
+jobs:
+  ios-simulator:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/mobile-ios
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-ios
+          cache-on-failure: true
+      - name: Install XcodeGen and identify the simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          output="$RUNNER_TEMP/peer-ios-evidence"
+          mkdir -p "$output"
+          {
+            git show -s --format='commit=%H%ntree=%T'
+            xcodebuild -version
+            swift --version
+          } | tee "$output/source.txt"
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/peer-simulators.json"
+          simulator="$(python3 -c '
+          import json, sys
+          devices = json.load(open(sys.argv[1]))["devices"]
+          for runtime in sorted(devices, key=lambda key: tuple(
+              int(part) for part in key.rsplit(".iOS-", 1)[-1].split("-")
+          ) if ".iOS-" in key else (), reverse=True):
+              iphones = [d for d in devices[runtime] if ".iOS-" in runtime
+                         and d["isAvailable"] and d["name"].startswith("iPhone")]
+              if iphones:
+                  print(iphones[0]["udid"])
+                  break
+          else:
+              raise SystemExit("No available iPhone Simulator")
+          ' "$RUNNER_TEMP/peer-simulators.json")"
+          echo "id=$simulator" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$simulator"
+          echo "simulator=$simulator" >> "$output/source.txt"
+      - name: Generate Swift bindings and build the iOS XCFramework
+        run: |
+          set -eo pipefail
+          Scripts/build-ffi.sh 2>&1 | tee "$RUNNER_TEMP/peer-ios-evidence/ffi.log"
+      - name: Test the Swift 6 package
+        working-directory: apps/mobile-ios/Packages/PeerMobileKit
+        run: |
+          set -eo pipefail
+          swift test 2>&1 | tee "$RUNNER_TEMP/peer-ios-evidence/swift-test.log"
+      - name: Generate Xcode project and build for testing
+        env:
+          PEER_SIMULATOR: ${{ steps.simulator.outputs.id }}
+        run: |
+          set -eo pipefail
+          xcodegen generate
+          xcodebuild -project PeerMobile.xcodeproj -scheme PeerMobile \
+            -destination "platform=iOS Simulator,id=$PEER_SIMULATOR" \
+            -derivedDataPath "$RUNNER_TEMP/peer-ios-build" \
+            CODE_SIGNING_ALLOWED=NO build-for-testing 2>&1 | tee "$RUNNER_TEMP/peer-ios-evidence/build-for-testing.log"
+      - name: Run iOS tests and export Paper and Obsidian snapshots
+        env:
+          PEER_SIMULATOR: ${{ steps.simulator.outputs.id }}
+        run: |
+          set -eo pipefail
+          output="$RUNNER_TEMP/peer-ios-evidence"
+          xcrun simctl bootstatus "$PEER_SIMULATOR" -b
+          xcodebuild -project PeerMobile.xcodeproj -scheme PeerMobile \
+            -destination "platform=iOS Simulator,id=$PEER_SIMULATOR" \
+            -derivedDataPath "$RUNNER_TEMP/peer-ios-build" \
+            -parallel-testing-enabled NO -resultBundlePath "$output/PeerMobile.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test-without-building 2>&1 | tee "$output/xcodebuild-test.log"
+          xcrun xcresulttool export attachments --path "$output/PeerMobile.xcresult" --output-path "$output/snapshots"
+          test "$(find "$output/snapshots" -type f -name '*.png' | wc -l | tr -d ' ')" -ge 18
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: peer-mobile-ios-simulator
+          path: ${{ runner.temp }}/peer-ios-evidence
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: success()
+        with:
+          name: peer-mobile-ios-xcframework
+          path: |
+            apps/mobile-ios/Generated/PeerMobileFFI.xcframework
+            apps/mobile-ios/Generated/Swift
+          if-no-files-found: error
