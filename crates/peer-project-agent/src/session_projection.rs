@@ -18,6 +18,7 @@ use peer_protocol::javascript_json_string;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -930,26 +931,30 @@ pub fn build_session_report(
 /// Mirror `packages/runtime-node/src/project-agent/verification-completion.mjs#verificationContentHash`.
 pub fn verification_content_hash(plan: &Value, report: &Value) -> String {
     let mut parts = vec![
-        plan.get("planId").cloned().unwrap_or(Value::Null),
-        plan.get("goal").cloned().unwrap_or(Value::Null),
-        plan.get("tasks").cloned().unwrap_or(Value::Null),
-        plan.get("successCriteria").cloned().unwrap_or(Value::Null),
-        plan.get("criterionResults").cloned().unwrap_or(Value::Null),
-        plan.get("manualConfirmations")
-            .cloned()
-            .unwrap_or(Value::Null),
-        plan.get("deliveryBinding").cloned().unwrap_or(Value::Null),
-        report.clone(),
+        &plan["planId"],
+        &plan["goal"],
+        &plan["tasks"],
+        &plan["successCriteria"],
+        &plan["criterionResults"],
+        &plan["manualConfirmations"],
+        &plan["deliveryBinding"],
+        report,
     ];
     if plan["delegationOrigin"]["takeover"]["repair"].as_bool() == Some(true) {
-        parts.push(
-            plan["delegationOrigin"]["takeover"]["binding"]
-                .get("executionEpoch")
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
+        parts.push(&plan["delegationOrigin"]["takeover"]["binding"]["executionEpoch"]);
     }
-    sha256_json(&Value::Array(parts))
+    // A goal at the JS encoder's size limit already forces the existing
+    // serde fallback. Feed those same bytes directly into the digest.
+    if plan["goal"]
+        .as_str()
+        .is_some_and(|goal| goal.len() >= 1024 * 1024)
+    {
+        let mut hasher = Sha256::new();
+        if serde_json::to_writer(&mut hasher, &parts).is_ok() {
+            return format!("{:x}", hasher.finalize());
+        }
+    }
+    sha256_json(&Value::Array(parts.into_iter().cloned().collect()))
 }
 
 /// Mirror `packages/runtime-node/src/project-agent/session-observation-revision.mjs`.
@@ -1878,12 +1883,11 @@ fn project_session_value(
         obl_disp.as_deref(),
     );
 
-    let report = build_session_report(plan, session_id, &lc.status, child_messages);
-    let mut report_without_status = report.clone();
-    if let Some(obj) = report_without_status.as_object_mut() {
+    let mut report = build_session_report(plan, session_id, &lc.status, child_messages);
+    if let Some(obj) = report.as_object_mut() {
         obj.remove("status");
     }
-    let source_rev = verification_content_hash(plan, &report_without_status);
+    let source_rev = verification_content_hash(plan, &report);
     let obs_rev = session_observation_revision(plan, &source_rev);
 
     let spawn_conv_id = opt_str(&plan["conversationId"]).unwrap_or(&summary.conversation_id);
@@ -2585,6 +2589,30 @@ mod tests {
     use rusqlite::Connection;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn large_goal_hash_matches_the_existing_serialized_revision() {
+        let plan = json!({
+            "planId": "plan-large",
+            "goal": "历史".repeat(180_000),
+            "delegationOrigin": {"takeover": {"repair": true, "binding": {"executionEpoch": "qa"}}},
+        });
+        let report = json!({"summary": "已复核", "taskBrief": &plan["goal"]});
+        assert_eq!(
+            verification_content_hash(&plan, &report),
+            sha256_json(&json!([
+                plan["planId"],
+                plan["goal"],
+                null,
+                null,
+                null,
+                null,
+                null,
+                report,
+                "qa",
+            ]))
+        );
+    }
 
     #[test]
     fn partial_session_delivery_binding_preserves_only_recorded_facts() {

@@ -107,13 +107,18 @@ export async function measureTyping(desktop, name) {
   await cdp.send('Input.insertText', { text: '中文' });
   assert.equal(await editor.inputValue(), input + '中文');
   assert.equal(await editor.evaluate(el => el === document.activeElement), true);
+  await page.waitForFunction(() => {
+    const { frames } = window.releaseGateTyping;
+    return frames.length > 200 && frames.every(row => Number.isFinite(row.ms));
+  });
   const { frames, composition } = await page.evaluate(() => window.releaseGateTyping);
-  const values = frames.slice(0, 200).map(row => row.ms).sort((a, b) => a - b);
-  assert.equal(values.length, 200);
-  assert.ok(values.every(Number.isFinite));
+  const samplesMs = frames.slice(0, 200).map(row => row.ms);
+  const imeSamplesMs = frames.slice(200).map(row => row.ms);
+  const values = [...samplesMs, ...imeSamplesMs].sort((a, b) => a - b);
+  assert.equal(samplesMs.length, 200);
   assert.ok(composition.some(([event]) => event === 'compositionstart'));
   assert.ok(composition.some(([event, text]) => event === 'compositionend' && text === '中文'));
-  return { input: input + '中文', samplesMs: frames.slice(0, 200).map(row => row.ms), composition,
+  return { input: input + '中文', samplesMs, imeSamplesMs, composition,
     p95Ms: values[Math.ceil(values.length * 0.95) - 1], maxMs: values.at(-1) };
 }
 

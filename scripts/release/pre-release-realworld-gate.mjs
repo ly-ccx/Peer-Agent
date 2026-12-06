@@ -339,7 +339,7 @@ async function writeReceipts(output, receipt) {
     `- 包版本 ${receipt.artifact?.version ?? '未取得'}，内置 Core SHA-256 \`${receipt.artifact?.peerNativeSha256 ?? '未取得'}\`。`,
     `- Finder Codex ${receipt.probes?.codex?.result.version ?? '未取得'}，握手 ${n(receipt.probes?.codex?.elapsedMs)} ms。`,
     `- 冷启 ${n(receipt.desktop?.coldReadyMs)} ms，Main event-loop P95 ${n(receipt.mainEventLoop?.maxWindowP95Ms)} ms，最大 ${n(receipt.mainEventLoop?.maxMs)} ms。`,
-    `- 200 键输入 P95 ${n(receipt.typing?.p95Ms)} ms，最大 ${n(receipt.typing?.maxMs)} ms。`,
+    `- 200 键与中文输入法合计 P95 ${n(receipt.typing?.p95Ms)} ms，最大 ${n(receipt.typing?.maxMs)} ms。`,
     `- 空闲 ${n(receipt.idle?.intervalSeconds)} s，Core 单核 CPU ${n(receipt.idle?.core.avgSingleCoreCpuPercent)}%，峰值 RSS ${n(receipt.idle?.core.peakRssMiB)} MiB，协调重放 ${n(receipt.idle?.coordinationReplayBytes)} B。`,
     ...Object.entries(receipt.themes).map(([theme, view]) =>
       `- ${theme} 用量行高 ${n(view.usage?.collapsed?.height)} / ${n(view.usage?.expanded?.height)} / ${n(view.usage?.restored?.height)} px。`),
@@ -544,14 +544,16 @@ async function main() {
       await desktop.page.evaluate(() => window.peerAgent.updateSettings({ appearance: { mode: 'dark' } }));
       await desktop.page.reload();
       await capture('dark');
-      if (codexHome && client) {
-        await exerciseLiveCodex({ client, bot, models: receipt.probes.codex.result.capabilities.models, work: project, dataHome,
+      const codexModels = receipt.probes.codex?.result.capabilities?.models ?? [];
+      if (codexHome && client && codexModels.length) {
+        await exerciseLiveCodex({ client, bot, models: codexModels, work: project, dataHome,
           approvalFile: join(project, 'deny-sentinel.txt'), activity, until, check, receipt,
           submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, botName, model, text),
           inspectOwned: async () => descendants(await processes(), receipt.desktop.nativePid),
           inspectProcesses: processes });
       } else {
         await check(5, 'authenticated production Codex turn', async () => {
+          if (codexHome) throw Error('The packaged Core did not have a usable Codex model catalog or connection.');
           throw Error('Codex is not signed in. Use --codex-home or PEER_GATE_CODEX_HOME to supply a signed-in directory.');
         });
         await check(6, 'Core rejects a cross-engine model and live Codex uses its catalog', async () => {
