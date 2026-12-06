@@ -1,7 +1,7 @@
 import { UnifiedUsagePanel } from './UnifiedUsagePanel';
 import type { LlmProviderConfigView } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { clientApi } from '../clientApi';
 import { Overlay } from '../app/components/Overlay';
@@ -74,10 +74,17 @@ const usageFields = [
 ] as const;
 
 function UsageBreakdown({ row, i18n }: { row: UsageStatsGroupRow | UsageDayModelRow; i18n: I18nRuntime }) {
-  const zh = i18n.locale.startsWith('zh');
+  const panelId = useId();
   const [open, setOpen] = useState(false);
   const [pricing, setPricing] = useState<LlmProviderConfigView>();
-  const modelId = 'modelProviderId' in row ? row.modelProviderId : row.model ? row.key : null;
+  const dayModel = 'modelProviderId' in row;
+  const modelId = dayModel ? row.modelProviderId : row.model ? row.key : null;
+  const name = row.label || (dayModel ? row.key : row.model || row.key);
+  const providerName = dayModel || row.model ? row.providerName : null;
+  const average = row.estimatedCostUsd != null && row.totalTokens > 0
+    ? formatUsd(row.estimatedCostUsd * 1_000_000 / row.totalTokens)
+    : null;
+
   useEffect(() => {
     if (!open || !modelId) return;
     let current = true;
@@ -86,13 +93,52 @@ function UsageBreakdown({ row, i18n }: { row: UsageStatsGroupRow | UsageDayModel
     }).catch(() => { if (current) setPricing(undefined); });
     return () => { current = false; };
   }, [modelId, open]);
-  return <details onToggle={e => setOpen(e.currentTarget.open)}><summary><PeerIcon name="chevronRight" size={14} />{zh ? '用量明细' : 'Usage breakdown'}</summary>
-    {open && <dl>{usageFields.map(([label, key, price]) =>
-      <div key={key}><dt>{i18n.t(`settings.usage.col.${label}`)}</dt><dd>{formatCount(row[key])}
-        {pricing?.id === modelId && pricing?.[price] != null && <small> · {zh ? '当前单价' : 'Current rate'} ${pricing[price]} / 1M tokens</small>}
-      </dd></div>)}</dl>}
-    {row.estimatedCostUsd != null && row.totalTokens > 0 && <small>{zh ? '平均每百万 tokens' : 'Average per million tokens'} · {formatUsd(row.estimatedCostUsd * 1_000_000 / row.totalTokens)}</small>}
-  </details>;
+
+  return (
+    <div className="usage-stats-name">
+      <strong title={name}>{name}</strong>
+      <div className="usage-stats-meta-row">
+        {providerName && <span className="usage-stats-sub" title={providerName}>{providerName}</span>}
+        <button
+          type="button"
+          className="usage-breakdown__trigger"
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={() => setOpen(value => !value)}
+        >
+          <PeerIcon name="chevronRight" size={12} className="inline-icon usage-breakdown__chevron" />
+          <span>{i18n.t('settings.usage.breakdown')}</span>
+        </button>
+      </div>
+      <div id={panelId} className="usage-breakdown__panel" hidden={!open}>
+        {open && (
+          <>
+            <dl className="usage-breakdown__grid">
+              {usageFields.map(([label, key, price]) => {
+                const rate = pricing?.id === modelId ? pricing?.[price] : undefined;
+                return (
+                  <div className="usage-breakdown__item" key={key}>
+                    <dt className="usage-breakdown__label">{i18n.t(`settings.usage.col.${label}`)}</dt>
+                    <dd
+                      className="usage-breakdown__value"
+                      title={rate == null ? undefined : i18n.t('settings.usage.breakdown.currentRate', { rate })}
+                    >
+                      {formatCount(row[key])}
+                    </dd>
+                  </div>
+                );
+              })}
+            </dl>
+            {average != null && (
+              <small className="usage-breakdown__rate">
+                {i18n.t('settings.usage.breakdown.averageRate', { rate: average })}
+              </small>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function GroupTable({
@@ -133,12 +179,7 @@ function GroupTable({
             {rows.map((row) => (
               <tr key={row.key}>
                 <td>
-                  <div className="usage-stats-name">
-                    <strong>{row.label || row.model || row.key}</strong><UsageBreakdown row={row} i18n={i18n}/>
-                    {row.providerName && row.model ? (
-                      <span className="usage-stats-sub">{row.providerName}</span>
-                    ) : null}
-                  </div>
+                  <UsageBreakdown row={row} i18n={i18n} />
                 </td>
                 <td>{formatCount('requestCount' in row && typeof row.requestCount === 'number' ? row.requestCount : row.conversationCount)}</td>
                 <td title={formatCount(row.totalTokens)}>{formatTokenCount(row.totalTokens)}</td>
@@ -645,10 +686,7 @@ function DayDetailPanel({
                       {detail.byModel.map((model: UsageDayModelRow) => (
                         <tr key={model.key}>
                           <td>
-                            <div className="usage-day-detail__model">
-                              <span>{model.label}</span><UsageBreakdown row={model} i18n={i18n}/>
-                              {model.providerName ? <small>{model.providerName}</small> : null}
-                            </div>
+                            <UsageBreakdown row={model} i18n={i18n} />
                           </td>
                           <td>{formatCount(model.requestCount)}</td>
 
