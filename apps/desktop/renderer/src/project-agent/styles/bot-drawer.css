@@ -931,6 +931,19 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 .bot-drawer-body .frost-settings-group > .frost-group-heading p { font-size: .75rem; line-height: 1.7; }
 .bot-drawer-body .frost-group-content > .bot-settings-row { padding: 15px; min-height: 64px; }
 .bot-drawer-body .frost-group-content > .bot-settings-row + .bot-settings-row { border-top: 1px solid var(--chrome-hairline); }
+.bot-drawer-body .bot-runtime-binding-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+  row-gap: var(--space-1);
+}
+.bot-runtime-binding-row > strong { font-weight: 580; }
+.bot-runtime-binding-row > p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
 .bot-drawer-body .bot-model-settings-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .bot-drawer-body .bot-model-settings-head {
   display: flex;

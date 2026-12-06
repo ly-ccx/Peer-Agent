@@ -233,9 +233,11 @@ export function ConversationHandoffLink({ origin, destination, zh, onOpen }: {
 }) {
   return origin || destination ? <div className="bot-handoff-origin">
     {origin && <>
-      <strong>{zh ? `承接自「${origin.sourceTitle}」` : `Continued from “${origin.sourceTitle}”`}</strong>
-      <span>{!origin.sourceKind ? (zh ? '历史线程' : 'Legacy chat')
-        : engineName(origin.sourceKind, zh)} · {kilobytes(origin.packBytes)} KB {zh ? '交接简报' : 'context brief'}</span>
+      <div>
+        <strong>{zh ? `承接自「${origin.sourceTitle}」` : `Continued from “${origin.sourceTitle}”`}</strong>
+        <span> · {!origin.sourceKind ? (zh ? '历史线程' : 'Legacy chat')
+          : engineName(origin.sourceKind, zh)} · {kilobytes(origin.packBytes)} KB {zh ? '交接简报' : 'context brief'}</span>
+      </div>
       <button type="button" onClick={() => onOpen(origin.sourceConversationId)}>{zh ? '查看原对话' : 'View original chat'}<PeerIcon name="arrowUpRight" size={12} /></button>
     </>}
     {destination && <button type="button" onClick={() => onOpen(destination)}>{zh ? '打开承接对话' : 'Open the handoff chat'}<PeerIcon name="arrowUpRight" size={12} /></button>}

@@ -9,8 +9,9 @@
 }
 
 .pa-dropdown-menu.bot-locked-runtime {
-  width: min(350px, calc(100vw - 24px));
+  width: min(284px, calc(100vw - 24px));
   padding: 6px;
+  border-radius: var(--ui-radius-inset);
   background: var(--paper-sheet);
 }
 
@@ -42,8 +43,14 @@
   grid-column: 1 / -2;
 }
 
-.bot-handoff-backdrop {
-  background: color-mix(in srgb, var(--graphite-base) 22%, transparent);
+.pa-overlay-backdrop.bot-handoff-backdrop {
+  background: color-mix(in srgb, var(--graphite-base) 24%, transparent);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-theme='dark'] .pa-overlay-backdrop.bot-handoff-backdrop {
+  background: color-mix(in srgb, var(--chrome-canvas) 48%, transparent);
 }
 
 .bot-handoff-backdrop .bot-handoff-modal {

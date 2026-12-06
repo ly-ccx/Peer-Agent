@@ -382,9 +382,10 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
 
   useEffect(() => { if (!isActivityRunning(activity)) setStopping(false); }, [activity]);
 
-  const offered = useMemo(() => !global && familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
+  const handedOff = Boolean(threadRuntime?.lockedRuntime?.handoffOrigin);
+  const offered = useMemo(() => !global && !handedOff && familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
     ? [...decorated, familiarizeMessage(familiarizeOffer, decorated[decorated.length - 1]?.createdAt || '')]
-    : decorated, [global, familiarizeOffer, decorated, pending.length]);
+    : decorated, [global, handedOff, familiarizeOffer, decorated, pending.length]);
   const shown = useMemo(() => hideAcknowledgedQuestions(applyOptimistic(offered, pending)), [offered, pending]);
   const historyRows = useMemo(() => {
     const projected = projectConversationRows(shown, projectionRef.current);

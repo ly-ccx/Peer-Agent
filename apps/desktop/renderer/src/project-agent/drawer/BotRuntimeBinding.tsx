@@ -40,14 +40,14 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
   }
   return <>
     <div className="bot-settings-row bot-runtime-binding-row" aria-busy={saving}>
-      <div>{zh ? '新对话默认引擎' : 'Default engine for new chats'}
-        <p>{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
-          : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p>
-        <p>{row ? `${runtimeDisplayName(row, zh)} · ${engineStatus(row, zh, directory.checking.has(row.instance.instanceId))}`
-          : binding ? runtimeReason('RUNTIME_INSTANCE_NOT_FOUND', zh) : (zh ? '读取全局默认引擎…' : 'Loading global default engine…')}</p></div>
+      <strong>{zh ? '新对话默认引擎' : 'Default engine for new chats'}</strong>
       <RuntimeEnginePicker entries={global ? directory.entries.filter(row => row.manifest.category === 'builtin') : directory.entries} defaultId={defaultId} selected={row} zh={zh}
         pending={disabled} followDefault={{ selected: !binding, select: () => void save(null), builtin: global }}
         onSelect={entry => void save(bindingForRuntime(entry), entry)} />
+      <p>{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
+        : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p>
+      <p>{row ? `${runtimeDisplayName(row, zh)} · ${engineStatus(row, zh, directory.checking.has(row.instance.instanceId))}`
+        : binding ? runtimeReason('RUNTIME_INSTANCE_NOT_FOUND', zh) : (zh ? '读取全局默认引擎…' : 'Loading global default engine…')}</p>
     </div>
     {kind === 'peer' ? children : row && <div className="bot-settings-row bot-model-settings-row">
       <span>{zh ? '模型与强度' : 'Model and effort'}</span>
@@ -55,7 +55,6 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
         capabilities={row.probe?.capabilities} zh={zh} saving={saving}
         disabled={disabled || global || !runtimeSelectable(row) || !binding} onChange={save} />
     </div>}
-    {error && <div className="bot-runtime-rejection" role="alert"><p>{runtimeReason(error, zh)}</p>
-</div>}
+    {error && <div className="bot-runtime-rejection" role="alert"><p>{runtimeReason(error, zh)}</p></div>}
   </>;
 }
