@@ -27,6 +27,7 @@ import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createI18n } from '@peer-agent/i18n';
 import { MatterDetailView } from './renderer/src/project-agent/matter/MatterDetailView.tsx';
+import { MatterReadOnlyRun } from './renderer/src/project-agent/matter/MatterReadOnlyRun.tsx';
 import { TaskWorkspaceView } from './renderer/src/project-agent/task-workspace/TaskWorkspaceView.tsx';
 import { BotList } from './renderer/src/project-agent/BotList.tsx';
 import { readDrawerSession } from './renderer/src/project-agent/state/drawerState.ts';
@@ -53,11 +54,14 @@ const matter = { matterId:'release', number:12, title:'复核桌面端静默启�
   doneMeans:[{id:'unit',text:'桌面单元测试全部通过',status:'met'},{id:'window',text:'本地运行端到端测试时没有可见窗口弹出',status:'open'}],
   deliveryHistory:[], deliverables:[{ deliverableId:'report',kind:'file',label:'静默启动回归报告.md',sourceRef:{evidenceRef:'cmd:desktop-tests'},validity:'available' }],
   needsYouDecision:{requestId:'r',context:'单元测试已通过，窗口关闭仍需复核。',question:'是否继续进行端到端复核？', options:[{id:'review',label:'继续复核',recommended:true}]} };
-const read = { value:{matter,activities:[],runs:[{sessionId:'desktop-tests',followUpEpoch:1,state:'waiting',role:'worker'}],nextRunOffset:null,nextActivitySeq:null},
+const latestRun = {sessionId:'desktop-tests',followUpEpoch:2,state:'waiting',role:'worker'};
+const earlierRun = {...latestRun,followUpEpoch:1,state:'accepted'};
+const read = { value:{matter,activities:[],runs:[latestRun, earlierRun],nextRunOffset:null,nextActivitySeq:null},
   messages:[], reload:noop };
 function Fixture() {
   const [tab,setTab] = useState('coordination'), [expanded,setExpanded] = useState(false);
   const [taskId, setTaskId] = useState(session.sessionId);
+  const [historyRun, setHistoryRun] = useState(null);
   React.useEffect(() => {
     const select = event => setTaskId(event.detail);
     window.addEventListener('fixture-select-task', select);
@@ -75,8 +79,9 @@ function Fixture() {
         session={active} title={session.title} titleId="task-title" taskReport={{detail:active,state:'ready',refresh:noop}} models={[]}
         context={null} inspectorId="scope" inspectorTab={tab} onOpenInspectorTab={setTab} onCloseInspector={()=>setTab(null)} inspectorTriggerRef={{current:null}}
         i18n={i18n} isZh onBackToBot={noop} onTaskConversation={noop} onOpenTask={noop} onCiteToBot={noop} onRefreshSessions={async()=>{}} /> :
-      <MatterDetailView hidden={false} workspaceId="desktop" matterId="release" read={read} workIndex={{byId:new Map([[session.sessionId,{...session,followUpEpoch:1, modelLabel:'桌面端测试', modelEffort:''}]])}}
-        i18n={i18n} isZh onRun={noop} onEvidence={noop} />}</div></div>;
+      historyRun ? <MatterReadOnlyRun workspaceId="desktop" sessionId={historyRun.sessionId} run={historyRun} i18n={i18n} isZh onEvidence={noop} /> :
+      <MatterDetailView hidden={false} workspaceId="desktop" matterId="release" read={read} workIndex={{byId:new Map([[session.sessionId,{...session,followUpEpoch:2, modelLabel:'桌面端测试', modelEffort:''}]])}}
+        i18n={i18n} isZh onRun={setHistoryRun} onEvidence={noop} />}</div></div>;
 }
 createRoot(document.getElementById('root')).render(<Fixture />);
 `;
@@ -87,11 +92,24 @@ test('Wave 1 matter, pinned navigation and task decisions in Electron', { timeou
   page.on('pageerror', e => errors.push(e.message));
   for (const theme of ['light', 'dark']) {
     await open('matter', theme);
-    await page.getByText('第 2 轮续办', { exact: false }).first().waitFor();
-    assert.equal(await page.locator('.matter-technical').getAttribute('open'), null);
+    const ledger = page.locator('.matter-ledger-links');
+    await ledger.getByRole('heading', { name: '关联执行与外链', exact: true }).waitFor();
+    await ledger.locator('[data-matter-run="desktop-tests:2"]').waitFor();
+    const attempts = ledger.locator('.matter-run-attempts');
+    assert.equal(await attempts.getAttribute('open'), null);
+    const earlier = attempts.locator('[data-matter-run="desktop-tests:1"]');
+    assert.equal(await earlier.isVisible(), false);
     assert.ok(!(await page.locator('.matter-detail').innerText()).includes('briefRevision'));
     assert.ok(await page.locator('.matter-detail-body').evaluate(el => el.scrollWidth <= el.clientWidth));
     await capture('matter-detail-' + theme + '.png');
+    await attempts.locator('summary').click();
+    await earlier.click();
+    await page.getByText('第 2 轮续办', { exact: true }).waitFor();
+    await page.getByText('只读历史', { exact: true }).waitFor();
+    const technical = page.locator('.matter-technical');
+    assert.equal(await technical.getAttribute('open'), null);
+    await technical.locator('summary').click();
+    assert.match(await technical.locator('pre').innerText(), /"followUpEpoch": 1/);
   }
   await open('matter', 'light');
   const pin = page.locator('.ws-pin');

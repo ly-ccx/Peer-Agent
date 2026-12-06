@@ -1793,7 +1793,7 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
     assert.equal(binding.profile.runtimeBinding.kind, 'peer');
     const rejected = await appService.updateProfile({ workspaceId, runtimeBinding: { kind: 'codex' } });
     assert.equal(rejected.ok, false);
-    assert.equal(rejected.code, 'runtime_probe_failed');
+    assert.equal(rejected.code, 'runtime_spawn_failed');
     assert.equal(profileStore.read(workspaceId).runtimeBinding.kind, 'peer');
     if (process.platform !== 'win32') {
       const partialCodex = path.join(REPO_ROOT, 'crates/peer-core-rpc/tests/fixtures/runtime-probe-codex.sh');

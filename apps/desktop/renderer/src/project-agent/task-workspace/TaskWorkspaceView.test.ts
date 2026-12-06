@@ -32,6 +32,7 @@ const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
   '../drawer/CoordinationDetails': { CoordinationDetails: nothing },
   '../drawer/EvidencePreview': { EvidencePreview: nothing },
   '../drawer/TaskVerification': { TaskVerification: nothing },
+  '../styles/bot-task-detail.css': {},
   './verdictStrip': { verdictStrip },
   './TaskBranchLineage': lineage,
 });

@@ -73,7 +73,9 @@ test('all product boolean usages follow the 14 Switch and 3 Checkbox semantic ma
   const staticSwitches = sources.filter((_, index) => index !== memoryIndex).join('\n');
   assert.equal((staticSwitches.match(/<Switch\b/g) ?? []).length, 10);
   assert.equal((memory.match(/<Switch\b/g) ?? []).length, 1);
-  assert.match(memory, /POLICY_CONTROLS\.map\(control =>/);
+  assert.match(memory, /POLICY_CONTROLS\.filter\(control => !settingsLayout \|\| control\.key !== 'projectEnabled'\)\.map\(control =>/);
+  assert.match(memory, /const settingsLayout = presentation === 'personalization'/);
+  assert.match(memory, /<Switch checked=\{flag\}/);
   const controls = memory.match(/const POLICY_CONTROLS = \[([\s\S]*?)\] as const/);
   assert.ok(controls, 'memory exposes one Switch per policy control');
   assert.deepEqual([...controls[1].matchAll(/\bkey: '([^']+)'/g)].map(match => match[1]), [

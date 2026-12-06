@@ -42,10 +42,20 @@ test('undeclared Go models omit every global effort', () => {
 
 test('declared Go chat models map only their own values', () => {
   assert.equal(chatBody('deepseek-v4-pro', 'default', legacy).reasoning_effort, 'high');
-  assert.equal(chatBody('qwen3.8-max', 'xhigh', legacy).reasoning_effort, 'xhigh');
-  assert.equal(chatBody('qwen3.8-max', 'high', legacy).reasoning_effort, 'xhigh');
   assert.equal(Object.hasOwn(chatBody('kimi-k3', 'low', legacy), 'reasoning_effort'), false);
   assert.equal(chatBody('kimi-k3', 'max', legacy).reasoning_effort, 'max');
+});
+
+test('Go Qwen maps high and xhigh on the default Messages wire and explicit Chat wire', () => {
+  const model = 'qwen3.8-max';
+  const resolved = resolveChannel({ channelId: 'opencode-go', model, ...legacy });
+  assert.equal(resolved.wire, 'anthropic-messages');
+  for (const effort of ['high', 'xhigh']) {
+    const body = encodeAnthropicMessagesRequest({ ...resolved, model, messages: [], tools: [], effort });
+    assert.deepEqual(body.output_config, { effort: 'xhigh' });
+    assert.equal(Object.hasOwn(body, 'reasoning_effort'), false);
+    assert.equal(chatBody(model, effort, { ...legacy, wireOverride: 'openai-chat' }).reasoning_effort, 'xhigh');
+  }
 });
 
 test('Luna uses its declared Responses effort and ignores stale xhigh-only maps', () => {

@@ -101,6 +101,13 @@ ipcMain.handle('project-agent:list-obligation-grants', async (_event, payload) =
 });
 ipcMain.handle('project-agent:decide-obligation', async (_event, payload) => application.decideObligation(payload));
 ipcMain.handle('project-objectives:list', () => ({ ok: true, items: [] }));
+ipcMain.handle('project-agent:matter', (_event, { method, workspaceId }) => method === 'list' && workspaceId === 'workspace'
+  ? { ok: true, activeCount: 0, cancelledCount: 0, needsYou: [], active: [], delivered: [], cancelled: [],
+    needsYouCursor: null, activeCursor: null, deliveredCursor: null, cancelledCursor: null }
+  : { ok: false, code: 'UNSUPPORTED_FIXTURE_REQUEST' });
+ipcMain.handle('project-agent:persistent-workspace', (_event, { method, params }) =>
+  method === 'page.list' && params.botId === 'workspace'
+    ? { ok: true, items: [], nextCursor: null } : { ok: false, code: 'UNSUPPORTED_FIXTURE_REQUEST' });
 
 globalThis.peerObligationCard = {
   failList(value) { failList = value === true; },
