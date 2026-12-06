@@ -164,6 +164,8 @@ struct PlanSummaryDoc {
 #[serde(default, rename_all = "camelCase")]
 struct MaintenancePlanProjection {
     plan_id: Value,
+    title: Value,
+    conversation_id: Value,
     status: Value,
     created_at: Value,
     updated_at: Value,
@@ -177,7 +179,9 @@ struct MaintenancePlanProjection {
     run_trace: Value,
     verification_report: Value,
     delivery_handoff: Value,
+    delivery_binding: Value,
     worktree_cleanup: Value,
+    worktree_operation: Value,
     session_execution: Value,
 }
 
@@ -1417,21 +1421,8 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        let plan_path = self.plan_file(&summary.plan_id);
-        let settled = summary.status == "accepted"
-            && fs::symlink_metadata(&plan_path).is_ok_and(|meta| meta.len() > LARGE_PLAN_THRESHOLD);
-        let plan = settled
-            .then(|| {
-                crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&plan_path)
-                    .ok()
-            })
-            .flatten()
-            .filter(|plan| {
-                plan.result_acceptance["acceptedAt"]
-                    .as_str()
-                    .is_some_and(|at| !at.trim().is_empty())
-            })
-            .and_then(|plan| serde_json::to_value(plan).ok().map(Arc::new))
+        let plan = self
+            .read_settled_plan_projection(&summary)
             .or_else(|| self.read_projection_plan(&summary.plan_id).ok());
         if let Some(plan) = plan.as_ref() {
             started_at = plan["sessionExecution"]["startedAt"]
@@ -1975,10 +1966,44 @@ impl SessionSupervisor {
         Ok(value)
     }
 
+    fn read_settled_plan_projection(&self, summary: &WorkSessionSummary) -> Option<Arc<Value>> {
+        let path = self.plan_file(&summary.plan_id);
+        if summary.status != "accepted"
+            || fs::symlink_metadata(&path).ok()?.len() <= LARGE_PLAN_THRESHOLD
+        {
+            return None;
+        }
+        let plan =
+            crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&path).ok()?;
+        let accepted = plan.result_acceptance["acceptedAt"].as_str()?.trim();
+        // Manual completion cards still need the full verification source.
+        if accepted.is_empty() || plan.runner["blockedReason"] == "manual_dod_confirmation_required"
+        {
+            return None;
+        }
+        serde_json::to_value(plan).ok().map(Arc::new)
+    }
+
     pub fn list_workspace_plans(&self, workspace_id: &str) -> Vec<Value> {
         self.list_sessions(workspace_id)
             .into_iter()
             .filter_map(|s| self.read_plan(&s.plan_id).ok())
+            .collect()
+    }
+
+    pub(super) fn workspace_plans_matching(
+        &self,
+        workspace_id: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Vec<Value> {
+        self.list_sessions(workspace_id)
+            .into_iter()
+            .filter(|summary| {
+                self.read_settled_plan_projection(summary)
+                    .is_none_or(|plan| matches(&plan))
+            })
+            .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
+            .filter(matches)
             .collect()
     }
 
@@ -2018,14 +2043,16 @@ impl SessionSupervisor {
         &self,
         all: &[WorkSessionSummary],
         workspace_id: Option<&str>,
-    ) -> Vec<(WorkSessionSummary, Arc<Value>)> {
+    ) -> Vec<(WorkSessionSummary, Arc<Value>, bool)> {
         let mut items = Vec::new();
         for summary in all {
             if workspace_id.is_some_and(|ws| summary.workspace_id != ws) {
                 continue;
             }
-            if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
-                items.push((summary.clone(), plan));
+            if let Some(plan) = self.read_settled_plan_projection(summary) {
+                items.push((summary.clone(), plan, true));
+            } else if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
+                items.push((summary.clone(), plan, false));
             }
         }
         items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
@@ -5169,7 +5196,24 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let at = now_iso();
-        let mut plans = self.list_workspace_plans(workspace_id);
+        let summaries = self.list_sessions(workspace_id);
+        let mut plans = Vec::new();
+        let mut settled = HashSet::new();
+        for summary in summaries {
+            if let Some(plan) = self.read_settled_plan_projection(&summary)
+                && plan["status"] == "completed"
+                && plan["delegationOrigin"]["phase"] == "completed"
+                && plan["delegationOrigin"]["terminalEvent"].is_null()
+                && plan["worktreeOperation"].is_null()
+                && plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+                    != "preparation_pending"
+            {
+                settled.insert(summary.plan_id);
+                plans.push((*plan).clone());
+            } else if let Ok(plan) = self.read_plan(&summary.plan_id) {
+                plans.push(plan);
+            }
+        }
         self.recover_workspace_approvals(workspace_id, &mut plans, &at)?;
         let mut recovered = 0usize;
         let successors: HashMap<String, Value> = plans
@@ -5188,6 +5232,16 @@ impl SessionSupervisor {
             {
                 let _transition = self.transition_lock()?;
                 if let Some(plan_id) = plan["planId"].as_str() {
+                    // A completed accepted plan only needs its body if recovery
+                    // will retire it in favor of a previously recorded successor.
+                    if settled.contains(plan_id)
+                        && (plan["delegationOrigin"]["supersededBy"].is_string()
+                            || plan["delegationOrigin"]["sessionId"]
+                                .as_str()
+                                .is_none_or(|id| !successors.contains_key(id)))
+                    {
+                        continue;
+                    }
                     *plan = self.read_plan(plan_id)?;
                 }
                 let event = &plan["delegationOrigin"]["terminalEvent"];

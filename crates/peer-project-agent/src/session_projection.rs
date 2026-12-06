@@ -2157,7 +2157,7 @@ fn matches_history_category(status: &str, reason: &str, category: &str) -> bool 
 pub(crate) fn project_card_sessions(
     supervisor: &SessionSupervisor,
     all: &[WorkSessionSummary],
-    plans: &[(WorkSessionSummary, std::sync::Arc<Value>)],
+    plans: &[(WorkSessionSummary, std::sync::Arc<Value>, bool)],
     buckets: Option<&crate::obligation::CoordinationBuckets>,
 ) -> Vec<Value> {
     let dependencies = SessionDependencies::new(all);
@@ -2165,7 +2165,7 @@ pub(crate) fn project_card_sessions(
     plans
         .iter()
         .take(50)
-        .map(|(summary, plan)| {
+        .map(|(summary, plan, _)| {
             let (lifecycle, gate) = compute_bot_list_session_lifecycle(
                 supervisor,
                 plan,
@@ -2228,7 +2228,7 @@ pub fn list_sessions_with_matter_owners(
     let cursor = query.cursor.map(str::trim).filter(|s| !s.is_empty());
 
     let mut matched = Vec::new();
-    for (summary, plan) in pairs {
+    for (summary, plan, projected) in pairs {
         if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id) {
             continue;
         }
@@ -2288,12 +2288,12 @@ pub fn list_sessions_with_matter_owners(
                 continue;
             }
         }
-        matched.push((summary, plan));
+        matched.push((summary, plan, projected));
     }
 
     if fold && query.session_ids.is_none() && query.work_id.is_none() {
         let mut owners = HashSet::new();
-        matched.retain(|(summary, plan)| {
+        matched.retain(|(summary, plan, _)| {
             let owner = supervisor
                 .project_matter_owner(summary, Some(plan))
                 .map(|owner| owner.matter_id);
@@ -2304,7 +2304,7 @@ pub fn list_sessions_with_matter_owners(
     let start_idx = match cursor {
         Some(c) => matched
             .iter()
-            .position(|(summary, _)| summary.session_id == c)
+            .position(|(summary, _, _)| summary.session_id == c)
             .map(|pos| pos + 1)
             .unwrap_or(total_count),
         None => 0,
@@ -2312,7 +2312,16 @@ pub fn list_sessions_with_matter_owners(
     let slice_end = (start_idx + cap).min(total_count);
     let sessions = matched[start_idx..slice_end]
         .iter()
-        .map(|(summary, plan)| {
+        .filter_map(|(summary, plan, projected)| {
+            // Revisions hash the complete source. Only materialize full legacy
+            // plans on the page that actually needs them.
+            let full;
+            let plan = if *projected {
+                full = supervisor.read_projection_plan(&summary.plan_id).ok()?;
+                &full
+            } else {
+                plan
+            };
             let buckets = coord_cache
                 .entry(summary.workspace_id.clone())
                 .or_insert_with(|| {
@@ -2321,7 +2330,7 @@ pub fn list_sessions_with_matter_owners(
                 .as_ref();
             let child =
                 supervisor.indexed_child_messages(index.as_deref(), &summary.conversation_id);
-            project_session_value(
+            Some(project_session_value(
                 &supervisor,
                 plan,
                 summary,
@@ -2332,7 +2341,7 @@ pub fn list_sessions_with_matter_owners(
                     index: index.as_deref(),
                 },
                 &mut parent_anchors,
-            )
+            ))
         })
         .collect::<Vec<_>>();
     let next_cursor = if slice_end < total_count {

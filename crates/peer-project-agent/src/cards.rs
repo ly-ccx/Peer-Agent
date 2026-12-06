@@ -972,7 +972,7 @@ pub fn project_workspace_cards(
     let summaries = supervisor.projected_delegated_summaries();
     let plans = supervisor.list_delegated_plans(&summaries, Some(workspace_id));
     let mut plan_by_session: HashMap<String, &Value> = HashMap::new();
-    for (summary, plan) in &plans {
+    for (summary, plan, _) in &plans {
         if !summary.session_id.is_empty() {
             plan_by_session.insert(summary.session_id.clone(), plan);
         }
@@ -1160,7 +1160,7 @@ pub fn project_workspace_cards(
         .collect();
     let plans_by_id: HashMap<_, _> = plans
         .iter()
-        .map(|(summary, plan)| (summary.plan_id.as_str(), plan.as_ref()))
+        .map(|(summary, plan, _)| (summary.plan_id.as_str(), plan.as_ref()))
         .collect();
     let mut cards = finish_projected_cards(built, &resolutions);
     for card in &mut cards {
