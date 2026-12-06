@@ -1,4 +1,4 @@
-# Peer Android · RC.54 M4
+# Peer Android Beta
 
 The repository builds the Kotlin 2 / Compose app on Ubuntu in the Peer Android workflow. The workflow builds API 28 Rust libraries with cargo-ndk, generates Kotlin bindings, packages the standalone AAR, then runs the unit tests and eight Paper/Obsidian Roborazzi captures. The Debug APK includes both native ABIs.
 

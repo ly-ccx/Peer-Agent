@@ -1881,7 +1881,7 @@ impl SessionSupervisor {
     /// The projection cache is stamped by the catalog and plan directory.
     /// Canonical writes publish both by replacement. Direct command lookups
     /// continue through the supervisor's existing fresh reads.
-    pub(crate) fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+    pub fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
             Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,

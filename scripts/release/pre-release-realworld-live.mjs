@@ -39,9 +39,8 @@ const absent = async path => {
   await assert.rejects(access(path), { code: 'ENOENT' });
 };
 
-export async function exerciseLiveCodex({ client, bot, models, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
+export async function exerciseLiveCodex({ client, bot, conversationId, models, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
   const workspaceId = bot.workspaceId;
-  let conversationId;
   const recent = async () => (await client.request('classic.conversations.get', { id: conversationId, limit: 12 }))?.window ?? [];
   const model = models.find(name => name === 'gpt-6.2-sol') ?? models[0];
   const submit = async (text, chosenModel) => {
@@ -56,7 +55,8 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
   await check(5, 'authenticated production Codex turn', async () => {
     const proof = 'PEER_REALWORLD_CODEX_OK';
     const text = 'Reply with exactly this text and no tools: ' + proof;
-    conversationId = await submitFromComposer(model, text);
+    assert.ok(conversationId, 'The live Codex chat has not been created');
+    await submitFromComposer(model, text);
     const message = await until(async () => (await recent()).find(row => row.role === 'user' && row.content === text),
       'UI input committed to real conversation');
     const result = await finish(message.id);

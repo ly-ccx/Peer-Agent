@@ -551,9 +551,10 @@ async function main() {
       await capture('dark');
       const codexModels = receipt.probes.codex?.result.capabilities?.models ?? [];
       if (codexHome && client && codexModels.length) {
-        await exerciseLiveCodex({ client, bot, models: codexModels, work: project, dataHome,
+        await exerciseLiveCodex({ client, bot, conversationId: receipt.themes.dark.composer.conversationId,
+          models: codexModels, work: project, dataHome,
           approvalFile: join(project, 'deny-sentinel.txt'), activity, until, check, receipt,
-          submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, botName, bot.workspaceId, model, text),
+          submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, model, text),
           inspectOwned: async () => descendants(await processes(), receipt.desktop.nativePid),
           inspectProcesses: processes });
       } else {
@@ -596,7 +597,8 @@ async function main() {
         assert.ok(samples.length > 0 && receipt.mainEventLoop.maxWindowP95Ms < 16, JSON.stringify(receipt.mainEventLoop));
         assert.equal(receipt.mainEventLoop.windowsOver100Ms, 0);
         assert.deepEqual(receipt.mainStalls, []);
-        assert.deepEqual(desktop.errors, []);
+        receipt.desktop.consoleAndPageErrors = [...desktop.errors];
+        assert.deepEqual(receipt.desktop.consoleAndPageErrors, []);
       });
       const rows = await processes();
       exiting = [...descendants(rows, desktop.info.pid), ...rows.filter(row =>
