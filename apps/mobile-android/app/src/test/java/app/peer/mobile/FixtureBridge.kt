@@ -7,9 +7,9 @@ import kotlinx.coroutines.flow.update
 internal val mac = "mac-studio"
 internal val cloud = "cloud-a2"
 internal val bot = HostedId(mac, "peer-dev")
-internal val codex = Engine(HostedId(mac, "codex"), "Codex CLI", "v0.174.0 · 1 空闲", listOf("gpt-6.2-sol", "gpt-6.2-astra"))
-internal val peer = Engine(HostedId(mac, "peer"), "Peer 内置引擎", "v0.1.0-rc.54", listOf("Peer"))
-internal val open = Engine(HostedId(mac, "opencode"), "OpenCode (ACP)", "v2.4.5", listOf("claude-sonnet"))
+internal val codex = Engine(HostedId(mac, "codex"), "Codex CLI", "v0.174.0 · 1 空闲", listOf("gpt-6.2-sol", "gpt-6.2-astra"), available = true)
+internal val peer = Engine(HostedId(mac, "peer"), "Peer 内置引擎", "v0.1.0-rc.54", listOf("Peer"), available = true)
+internal val open = Engine(HostedId(mac, "opencode"), "OpenCode (ACP)", "v2.4.5", listOf("claude-sonnet"), available = true)
 internal val examplePatch = """
     diff --git a/remote_access_rpc/relay.rs b/remote_access_rpc/relay.rs
     --- a/remote_access_rpc/relay.rs

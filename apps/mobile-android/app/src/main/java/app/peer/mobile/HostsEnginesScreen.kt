@@ -87,13 +87,15 @@ fun HostsEnginesScreen(
             items(snapshot.hosts, key = { it.id }) { host ->
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     HostSummary(host, host.id in snapshot.authenticatedHosts)
-                    snapshot.engines.filter { it.id.hostId == host.id }.forEach { engine ->
-                        ValueRow(engine.label, engine.status, status = true)
+                    Column {
+                        snapshot.engines.filter { it.id.hostId == host.id }.forEach { engine ->
+                            ValueRow(engine.label, engine.status, available = engine.available)
+                        }
+                        Ledger("今日 API 实耗（分币种）", snapshot.ledgers[host.id].orEmpty())
                     }
-                    Ledger("今日 API 实耗（分币种）", snapshot.ledgers[host.id].orEmpty())
                     Keycap(
                         "释放空闲 CLI 进程（保留运行中回合）", Modifier.fillMaxWidth(),
-                        enabled = host.id in snapshot.authenticatedHosts && busyHost == null,
+                        enabled = busyHost == null && (host.deviceId != null || host.id in snapshot.authenticatedHosts),
                     ) { hostAction(host) { bridge.releaseIdle(host.id) } }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (host.id !in snapshot.authenticatedHosts) {
@@ -201,13 +203,13 @@ fun Ledger(label: String, lines: List<LedgerLine>) {
 }
 
 @Composable
-private fun ValueRow(label: String, value: String, strong: Boolean = false, status: Boolean = false) {
+private fun ValueRow(label: String, value: String, strong: Boolean = false, available: Boolean? = null) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Ink(label, 12, frost.soft, modifier = Modifier.weight(1f))
-        if (status) Dot(frost.ok)
+        if (available != null) Dot(if (available) frost.ok else frost.muted)
         Ink(value, 12, weight = if (strong) FontWeight.SemiBold else FontWeight.Normal)
     }
     Hair()

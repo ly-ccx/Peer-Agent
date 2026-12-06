@@ -131,7 +131,7 @@ private fun ApprovalCard(ticket: Ticket, reachable: Boolean, bridge: PeerCoreBri
             )
             Ink(if (high) "须指纹验签" else ticket.engine, 11, if (high) frost.danger else frost.soft)
         }
-        Ink(if (high) "高危操作待设备验签" else ticket.title, 13, weight = FontWeight.SemiBold)
+        Ink(ticket.title, 13, weight = FontWeight.SemiBold)
         if (high) {
             Chip(if (expanded) "收起风险详情" else "展开风险详情", icon = Glyph.Down) { expanded = !expanded }
             if (expanded) {

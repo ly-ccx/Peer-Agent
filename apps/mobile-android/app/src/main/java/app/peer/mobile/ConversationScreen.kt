@@ -15,6 +15,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -356,7 +357,7 @@ private fun DiffPreview(artifact: DiffArtifact, open: () -> Unit) {
     val add = parsed.count { it.kind == DiffKind.Added }
     val remove = parsed.count { it.kind == DiffKind.Removed }
     Column(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(frost.sunken, RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = open),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp)).background(frost.sunken).clickable(role = Role.Button, onClick = open),
     ) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 34.dp).padding(horizontal = 10.dp, vertical = 6.dp),

@@ -19,7 +19,10 @@ data class Host(
     val fingerprint: String? = null, val deviceId: String? = null, val cpu: String? = null,
     val rss: String? = null, val managed: Int? = null, val syncedAt: Long? = null,
 )
-data class Engine(val id: HostedId, val label: String, val status: String, val models: List<String> = emptyList())
+data class Engine(
+    val id: HostedId, val label: String, val status: String, val models: List<String> = emptyList(),
+    val available: Boolean? = null,
+)
 data class Message(val id: String, val author: String, val body: String, val fromUser: Boolean, val streaming: Boolean = false)
 data class DiffArtifact(val id: String, val title: String, val patch: String)
 data class Question(val id: HostedId, val title: String, val detail: String)

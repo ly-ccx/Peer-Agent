@@ -2,7 +2,6 @@ package app.peer.mobile
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.os.SystemClock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
@@ -56,7 +55,7 @@ internal class UniFfiPeerCoreBridge(
 
     private data class Pairing(
         val challenge: PairingChallenge, val exchange: PairingExchange, val socket: ULong, val hostId: String,
-        val endpoint: Endpoint, val latency: Long, val expiresAt: Long,
+        val endpoint: Endpoint, val expiresAt: Long,
     ) {
         fun close(wire: AndroidTransport) {
             wire.close(socket)
@@ -116,7 +115,6 @@ internal class UniFfiPeerCoreBridge(
             val native = handle()
             var failure: Exception = MobileException.Offline()
             for (endpoint in offer.candidateEndpoints().sortedBy { it.priority() }) {
-                val started = SystemClock.elapsedRealtime()
                 val relay = if (endpoint is Endpoint.Relay) offer.relayAccess() else null
                 var socket: ULong? = null
                 var exchange: PairingExchange? = null
@@ -133,7 +131,7 @@ internal class UniFfiPeerCoreBridge(
                     }
                     check(fingerprint.matches(Regex("[0-9]{6}")))
                     val challenge = PairingChallenge(UUID.randomUUID().toString(), offer.hostDisplayName(), fingerprint)
-                    val pending = Pairing(challenge, candidate, connection, hostId, endpoint, SystemClock.elapsedRealtime() - started, offer.expiresAtMs().toLong())
+                    val pending = Pairing(challenge, candidate, connection, hostId, endpoint, offer.expiresAtMs().toLong())
                     pairing.getAndSet(pending)?.close(wire)
                     retained = true
                     scope.launch {
@@ -180,7 +178,7 @@ internal class UniFfiPeerCoreBridge(
                             markDisconnected(hostId)
                         }
                         native.registerGrant(grant)
-                        val host = Host(hostId, challenge.host, pending.endpoint.channel(), pending.latency, challenge.fingerprint, grant.deviceId())
+                        val host = Host(hostId, challenge.host, pending.endpoint.channel(), null, challenge.fingerprint, grant.deviceId())
                         projection.update { it.copy(hosts = it.hosts.filterNot { row -> row.id == host.id } + host) }
                         observeHost(hostId)
                         host
@@ -210,13 +208,12 @@ internal class UniFfiPeerCoreBridge(
 
     override suspend fun reconnect(hostId: String): Reply<Unit> = operation {
         refresh.getOrPut(hostId) { Mutex() }.withLock {
-            val started = SystemClock.elapsedRealtime()
             try {
                 if (!networkAvailable()) throw MobileException.Offline()
                 val endpoint = handle().refreshConnection(hostId, wire)
                 projection.update { state ->
                     state.copy(
-                        hosts = state.hosts.map { if (it.id == hostId) it.copy(channel = endpoint.channel(), latencyMs = SystemClock.elapsedRealtime() - started) else it },
+                        hosts = state.hosts.map { if (it.id == hostId) it.copy(channel = endpoint.channel()) else it },
                         authenticatedHosts = state.authenticatedHosts + hostId,
                     )
                 }

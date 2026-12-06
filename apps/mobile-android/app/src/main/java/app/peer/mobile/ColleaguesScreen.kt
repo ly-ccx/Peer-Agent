@@ -81,7 +81,12 @@ fun ColleaguesScreen(
                         .padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Dot(if (colleague.needsAttention) frost.warning else frost.ok)
+                    val status = when {
+                        colleague.needsAttention -> frost.warning
+                        colleague.id.hostId in snapshot.authenticatedHosts -> frost.ok
+                        else -> frost.muted
+                    }
+                    Dot(status)
                     if (colleague.cats.size > 1) CatStack(colleague.cats)
                     Column(Modifier.weight(1f)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
