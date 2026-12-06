@@ -4,10 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-// On Windows, a same-directory temporary file inherits the data directory's
-// DACL. Reject shared directories and existing files with a broader DACL
-// before opening or publishing remote credentials there.
-pub(super) fn ensure_private(path: &Path) -> io::Result<()> {
+fn powershell_for_acl(path: &Path) -> io::Result<Command> {
     let system_root = std::env::var_os("SystemRoot")
         .ok_or_else(|| io::Error::other("Windows system directory unavailable"))?;
     let powershell = Path::new(&system_root)
@@ -15,11 +12,20 @@ pub(super) fn ensure_private(path: &Path) -> io::Result<()> {
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
-    let status = Command::new(powershell)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
+    let mut command = Command::new(powershell);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .env("PEER_REMOTE_ACCESS_ACL_PATH", path)
+        .stdin(Stdio::null());
+    Ok(command)
+}
+
+// On Windows, a same-directory temporary file inherits the data directory's
+// DACL. Reject shared directories and existing files with a broader DACL
+// before opening or publishing remote credentials there.
+pub(super) fn ensure_private(path: &Path) -> io::Result<()> {
+    let status = powershell_for_acl(path)?
+        .arg(
             r#"
 $ErrorActionPreference = 'Stop'
 $current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -35,9 +41,7 @@ foreach ($rule in $rules) {
     }
 }
 "#,
-        ])
-        .env("PEER_REMOTE_ACCESS_ACL_PATH", path)
-        .stdin(Stdio::null())
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
@@ -48,5 +52,33 @@ foreach ($rule in $rules) {
             io::ErrorKind::PermissionDenied,
             "remote access requires a private Windows data directory",
         ))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn make_test_directory_private(path: &Path) -> io::Result<()> {
+    let output = powershell_for_acl(path)?
+        .arg(
+            r#"
+$ErrorActionPreference = 'Stop'
+$path = $env:PEER_REMOTE_ACCESS_ACL_PATH
+$current = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = Get-Acl -LiteralPath $path
+$acl.SetAccessRuleProtection($true, $false)
+$rule = [Security.AccessControl.FileSystemAccessRule]::new(
+    $current, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'
+)
+$acl.SetAccessRule($rule)
+Set-Acl -LiteralPath $path -AclObject $acl
+"#,
+        )
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "could not set the private fixture ACL: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
     }
 }

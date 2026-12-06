@@ -230,6 +230,14 @@ test('Windows runs the original debug gates and Release gates via distinct cache
     'adr143_coordination_rpc_paginates_and_commits_the_user_receipt', '--test memory_markdown', '--test memory_wire',
     '--test adr140_policy adr140_g02',
   ]) assert.ok(tests.includes(gate), gate);
+  const newCrates = ['peer-client-core', 'peer-computer-use', 'peer-mobile-ffi', 'peer-relay', 'peer-sandbox'];
+  const windowsCargoTests = tests.split('\n').filter(line => line.trimStart().startsWith('run: cargo test '));
+  for (const selector of ['--all-targets', '--doc']) {
+    const windowsPackages = windowsCargoTests
+      .filter(line => line.split(' ').includes(selector))
+      .flatMap(line => packages({ args: line.trim().split(' ') }));
+    for (const crate of newCrates) assert.equal(windowsPackages.filter(name => name === crate).length, 1, `${crate} ${selector}`);
+  }
   for (const gate of [
     'cargo build --locked --release', 'adr140-rc46-fixture.mjs', 'peer-native.exe --version',
     'peer-native.exe --help', 'peer-credential-helper.exe ping', './.github/actions/ci-node', 'daemon stderr|daemon upgrade|connects to real peer core --stdio',

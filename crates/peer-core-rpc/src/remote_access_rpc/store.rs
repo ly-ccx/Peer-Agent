@@ -21,6 +21,16 @@ const IDENTITY_FILE: &str = "remote-access.identity";
 const STATE_LIMIT: u64 = 2 * 1024 * 1024;
 const DEVICE_LIMIT: usize = 256;
 
+#[cfg(test)]
+pub(super) fn private_test_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    // Runner temp directories can inherit shared permissions. New fixture
+    // files must inherit a private ACL, just as production storage requires.
+    #[cfg(windows)]
+    windows_permissions::make_test_directory_private(home.path()).unwrap();
+    home
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct State {
