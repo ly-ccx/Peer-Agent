@@ -19,6 +19,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mobileVersionFields } from './mobile-version.mjs';
 import { shellHelpVersions } from './native-cli/shell-help-versions.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -162,7 +163,22 @@ for (const [, file] of cargoPackages) {
   }
 }
 
-// 6) Native CLI help fixtures — change only the generated version markers.
+// 6) Mobile manifests use the platform's existing version fields.
+for (const { file, key, pattern, expected } of mobileVersionFields(version)) {
+  if (!expected) continue;
+  const abs = join(root, file);
+  const content = readFileSync(abs, 'utf8');
+  if ([...content.matchAll(pattern)].length !== 1) {
+    throw new Error(`${file}: expected exactly one valid ${key}`);
+  }
+  const next = content.replace(pattern, (_, prefix, _value, suffix) => prefix + expected + suffix);
+  if (next !== content) {
+    writeFileSync(abs, next);
+    if (!changed.includes(file)) changed.push(file);
+  }
+}
+
+// 7) Native CLI help fixtures — change only the generated version markers.
 for (const { file, key, header } of shellHelpVersions) {
   const abs = join(root, file);
   const fixture = readFileSync(abs, 'utf8');

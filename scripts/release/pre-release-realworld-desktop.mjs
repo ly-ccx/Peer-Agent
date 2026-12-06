@@ -236,6 +236,9 @@ async function usageModal(page, capture, record) {
     contentWidth: el.querySelector('.usage-quota-content').getBoundingClientRect().width,
   }));
   assert.ok(record.modalGeometry.overflow.every(px => px <= 0), JSON.stringify(record.modalGeometry));
+  record.modalContrast = await modal.locator('.usage-quota-chart-headline strong, [role=tooltip] strong')
+    .evaluateAll(readContrast);
+  validateContrast(record.modalContrast);
   await capture('usage-dialog-expanded');
   await page.keyboard.press('Escape');
   await modal.waitFor({ state: 'hidden' });
@@ -359,6 +362,14 @@ async function runtimeSettings(page, capture, record, codexVersion) {
   assert.match(record.openCode.probes[0].version, /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
   await capture('settings-runtime-finder-path');
 
+  const connect = engines.getByRole('button', { name: '接入', exact: true });
+  if (await connect.isVisible()) {
+    await connect.click();
+    await page.getByRole('button', { name: '保存并检测', exact: true }).click();
+    await engines.getByRole('button', { name: '编辑', exact: true }).waitFor();
+    await codex.locator('.llm-runtime-status[data-state="ready"]').waitFor();
+  }
+
   const receipt = await page.evaluate(async () => {
     const api = window.peerAgent;
     const snapshot = await api.runtimeInstancesList();
@@ -381,28 +392,41 @@ async function runtimeSettings(page, capture, record, codexVersion) {
     deleted: receipt.deletion.ok, pool: receipt.release };
 }
 
-async function selectCodex(page) {
-  const trigger = page.locator('.bot-composer-runtime-picker button').first();
-  await trigger.click();
-  const menu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
-  await menu.getByRole('option', { name: /^Codex CLI/ }).click();
-  await trigger.getByText('Codex CLI', { exact: true }).waitFor();
+async function openCodexConversation(page, workspaceId) {
+  const projectThreads = () => page.evaluate(async workspace => {
+    const rows = await window.peerAgent.conversationsList({ roles: ['project_agent'], includeMessageCount: false });
+    return rows.filter(row => row.workspaceId === workspace).map(row => row.id);
+  }, workspaceId);
+  const existing = new Set(await projectThreads());
+  await page.locator('.bot-locked-runtime .pa-dropdown-trigger').click();
+  await page.getByRole('option', { name: /^使用其他引擎新开空白对话/ }).click();
+  const dialog = page.getByRole('dialog', { name: '新开空白对话' });
+  await dialog.getByRole('button', { name: '目标执行引擎' }).click();
+  await page.getByRole('option', { name: /^Codex CLI/ }).click();
+  await dialog.getByRole('button', { name: '创建空白对话' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  await page.locator('.bot-composer-runtime-picker .pa-dropdown-trigger').getByText('Codex CLI', { exact: true }).waitFor();
+  const created = (await projectThreads()).filter(id => !existing.has(id));
+  assert.equal(created.length, 1, JSON.stringify(created));
+  return created[0];
 }
 
-export async function submitCodexFromComposer(page, name, model, text) {
-  await chooseBot(page, name);
-  await selectCodex(page);
+export async function submitCodexFromComposer(page, model, text) {
   await page.getByRole('button', { name: /^引擎模型:/ }).click();
   await page.locator('.model-selection-popover').getByRole('option', { name: model, exact: true }).click();
   const editor = page.locator(composer);
   await editor.fill(text);
   await editor.press('Enter');
+  await page.locator('.bot-locked-runtime').getByRole('button', { name: /^Codex CLI.*已锁定/ }).waitFor();
 }
 
-async function composerSurface(page, name, input, capture, record) {
-  await chooseBot(page, name);
+async function composerSurface(page, name, workspaceId, input, capture, record) {
+  await chooseBot(page, name, { verifyHistory: true });
+  assert.equal(await page.locator(composer).inputValue(), input);
+  record.conversationId = await openCodexConversation(page, workspaceId);
   const editor = page.locator(composer);
-  if ((await editor.inputValue()) !== input) await editor.fill(input);
+  assert.equal(await editor.inputValue(), '');
+  await editor.fill(input);
   const picker = page.locator('.bot-composer-runtime-picker button').first();
   await picker.click();
   const menu = page.locator('.bot-composer-runtime-picker .pa-dropdown-list:visible, .bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
@@ -432,17 +456,35 @@ async function composerSurface(page, name, input, capture, record) {
   await page.keyboard.press('Escape');
   await picker.click();
   await menu.waitFor();
+  record.contrast = await menu.locator('[role=option]:not([aria-disabled=true])').evaluateAll(readContrast);
+  validateContrast(record.contrast);
   await capture('chat-composer-runtime');
   await page.keyboard.press('Escape');
   await picker.click();
   await menu.getByRole('option', { name: /^Peer 内置引擎/ }).click();
+  await picker.getByText('Peer 内置引擎', { exact: true }).waitFor();
   assert.equal(await page.locator('.bot-composer-runtime-clear').count(), 0);
   assert.equal(await editor.inputValue(), input);
+  await picker.click();
+  await codex.click();
+  await picker.getByText('Codex CLI', { exact: true }).waitFor();
 }
 
-export async function captureDesktopTheme({ desktop, theme, name, input, codexVersion, screenshot, record, check }) {
+export async function captureDesktopTheme({ desktop, theme, name, workspaceId, input, codexVersion, screenshot, record, check }) {
   const { app, page, cdp } = desktop;
   await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+  const focus = await page.evaluate(() => {
+    const styles = getComputedStyle(document.documentElement);
+    return ['--ui-focus-color', '--ui-focus-glow', '--ui-focus-ring']
+      .map(token => [token, styles.getPropertyValue(token).trim()]);
+  });
+  record.focus = Object.fromEntries(focus);
+  await check(3, theme + ' neutral focus', async () => {
+    for (const [token, value] of focus) {
+      const channels = /^rgba\((\d+),\s*(\d+),\s*(\d+),/.exec(value)?.slice(1).map(Number);
+      assert.ok(channels && Math.max(...channels) - Math.min(...channels) <= 7, token + ' ' + value);
+    }
+  });
   const capture = async name => {
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()
       .some(win => win.isVisible() || win.isFocused())), false);
@@ -470,9 +512,7 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
     await usageBreakdown(page, record.usage);
   });
   await check(3, theme, () => runtimeSettings(page, capture, record.runtime, codexVersion));
-  await check(6, theme, () => composerSurface(page, name, input, capture, record.composer));
   await check(3, theme, async () => {
-    await page.locator('.bot-settings-button').click();
     await page.locator('.settings-nav-item').getByText('使用统计', { exact: true }).click();
     const viewport = await page.evaluate(() => ({
       width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, mobile: false,
@@ -482,8 +522,8 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
       await usageBreakdown(page, record.usage, { narrow: true });
     } finally {
       await cdp.send('Emulation.clearDeviceMetricsOverride');
-      await page.reload();
       await page.waitForFunction(width => innerWidth === width, viewport.width);
     }
   });
+  await check(6, theme, () => composerSurface(page, name, workspaceId, input, capture, record.composer));
 }

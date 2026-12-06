@@ -34,12 +34,9 @@ measure Secure Enclave, camera, APNs and actual remote Stop latency.
 | Hosts and engines | Pairing grant, host projection and ledger | Compare the six-digit fingerprint with the host before recording its grant. Present per-currency totals and subscription reference separately. |
 | Push | Per-host notification key and authenticated Rust payload | The extension handles bounded ciphertext only and delivers a generic fallback on any error. The high-risk Rust variant contains no command body. |
 
-The current #565 daemon accepts the Noise pairing handshake and then answers
-every mobile request with `Denied`. It does not publish the synchronized facts
-needed to render current runs, conversation engine bindings, approval command
-details, questions, group membership or host process telemetry. The current
-mobile FFI also has no Scheme B handoff RPC, remote device management, idle-process
-release, or runtime/model fields on dispatch. The app leaves absent facts empty
-and reports unavailable operations. Live end-to-end acceptance depends on the
-corresponding host and FFI wiring. The standalone interaction tests use typed
-fixture facts to exercise the screens and fail-closed paths.
+The native bridge uses the daemon’s encrypted mobile operations for structured
+sync, message dispatch, approval decisions, Stop, chat handoff, device management
+and idle engine process release. It reports unavailable facts and operations
+explicitly. Full per-thread offline sending and production APNs delivery remain
+pending. Standalone interaction tests use typed fixtures for the screens and
+fail-closed paths.

@@ -2,21 +2,27 @@
 
 All notable changes to Peer Agent are tracked here.
 
-## 0.1.0-rc.54 - 2026-12-06
+## 0.1.0-rc.54 - 2026-12-07
 
 ### 新增、改进与修复
 
-- #542、#545、#547、#549、#551、#552。11 个执行引擎定义、独立管理中心、实例克隆与并发版本校验、受管进程复用及空闲释放。内置 Peer、Codex、Claude Code 与 ACP 在项目 Bot 和单轮切换器共用权限映射。本机 OpenCode 支持模型发现和会话恢复，Claude Code 支持原生流式直聊与本机审批。无沙箱原生 Bash 和 PowerShell 暂停开放，待操作系统级沙箱就绪。
-- #541、#543、#548、#550、#553。桌面退役经典外壳并保留旧配置读取。设置精简为四组十二项，模型提供商与执行引擎分开，长期授权与全局偏好各有入口。顶栏集中为能力、工作现场和工作区。编号任务书集中呈现完成标准、证据、决定和进展，全宽与分栏切换保留草稿。机器人设置保留四个页签，回复详情移除重复调用记录。
-- #542、#544、#546。恢复 OpenCode Go 三窗口额度查询，引入请求合并、60 秒缓存及脱敏快照，弹窗立即显示历史用量并分渠道更新。修复配置锁遗留、重复重试和续接计数归零，保留停止后的重试入口。修复 Windows 主题写入冲突并优化跨 Bot 广播查询。
-- 同步双语 README、官网指南和站点更新日志。
+- 统一管理 11 种执行引擎定义与账号实例，支持克隆、并发编辑校验、空闲释放及共享权限规则。合并同实例的 Codex 并发探针并保留失败阶段。项目对话首次发送锁定引擎，可审阅最多 8 KB 上下文后交接到新对话。全局 Peer 使用内置引擎。
+- 支持异构子 Worker。受管引擎经本机回环网关使用获准渠道，无需在子进程中传递明文服务商密钥。受控 MCP 接入实际运行，实际费用按请求记入 USD 或 CNY。
+- 工作现场在任务书中呈现等待原因和外部链接，支持后续运行接棒、结案检查及保留阻塞记录的强制结案。桌面设置分离模型、引擎和长期授权，拆分视图保留草稿。
+- 托管工作区拦截裸 Shell，执行默认禁止出站，并可使用经验证的域名出口。五阶段策略检查失败即阻止操作。macOS 仅有受限的 Seatbelt 单进程基线，Claude Code 原生 Shell 默认禁用。
+- 电脑操控加入单窗口白名单、敏感应用保护、浏览器优先路由和全局急停（`⌘⇧.` / `Ctrl+Shift+.`）。默认关闭，执行助手待实机验收。
+- 原生 iOS 与 Android Beta 通过共享 Rust 内核同步对话、审批及运行状态。桌面远程访问默认关闭，启用后支持扫码配对、端到端加密直连或可选中继，以及设备吊销。配对目标为 3 秒。真机硬件、完整线程级离线发送和正式 APNs/FCM 投递待后续验证或交付。
+- 恢复 OpenCode Go 三个额度窗口，改进配置锁恢复与重试，修复 Windows 主题保存冲突。同步双语 README、官网指南和站点更新日志。
 
 ### Highlights (English)
 
-- #542, #545, #547, #549, #551, #552. Add eleven execution-engine definitions, centralized settings, revision-checked account instances, managed session reuse and idle process release. Peer, Codex, Claude Code and ACP share permission mapping in Project Bots and per-turn selection. Local OpenCode discovers models and resumes sessions. Claude Code streams directly with Peer approvals. Unsandboxed native Bash and PowerShell remain disabled pending OS-level sandboxing.
-- #541, #543, #548, #550, #553. Retire the Desktop Classic Shell and keep older configuration readable. Settings has four groups and twelve pages, with separate entry points for execution engines, model providers, standing approvals and global preferences. The conversation header offers Capabilities, Work Panel and Workspace. Numbered Matters show completion criteria, evidence, decisions and progress and preserve drafts across layouts. Bot Settings has four tabs, and Reply Details drops the duplicate call record.
-- #542, #544, #546. Restore three OpenCode Go quota windows with coalesced requests, a 60-second cache, redacted snapshots and immediate cached data with per-channel updates. Fix orphaned configuration locks, repeated retries and reset counters on continuation. Preserve Retry after Stop, fix Windows theme replacement and improve cross-Bot broadcast queries.
-- Sync the bilingual README, website guide and website changelog.
+- Manage 11 engine definitions and separate account instances, with cloning, revision checks, idle release and shared permission rules. Coalesce Codex probes and preserve failure stages. A project chat locks its engine on first send and can hand off up to 8 KB of reviewed context to a new chat. Global Peer uses the built-in engine.
+- Delegate to Workers using other engines. Managed engines use approved channels through a local loopback gateway without plaintext provider keys in subprocesses. Peer authorizes MCP access and records actual charges per request in USD or CNY.
+- The Work Panel shows why a Matter is waiting, links to external references and supports engine handoff, closure checks and force close with a blocker snapshot. Desktop separates model, engine and standing approval settings and preserves drafts when switching layouts.
+- Block unsandboxed shell commands in managed workspaces, deny outbound access by default and allow verified domain egress where available. Five lifecycle checks block operations on failure. macOS has a limited single-process Seatbelt baseline, and native Claude Code shell commands stay disabled by default.
+- Computer Use adds a single-window allowlist, sensitive-app protection, browser-first routing and a global emergency stop (`⌘⇧.` / `Ctrl+Shift+.`). It is off by default while the helper awaits physical-machine acceptance.
+- Native iOS and Android betas use a shared Rust core for conversations, approvals and run state. Desktop Remote Access is off by default. Once enabled it supports QR pairing, end-to-end encrypted direct or optional relayed connections, and device revocation. Pairing targets three seconds. Hardware acceptance, full per-thread offline sending and production APNs/FCM delivery are pending.
+- Restore three OpenCode Go quota windows, improve configuration-lock recovery and retry, and fix Windows theme saves. Update the bilingual README, website guide and website changelog.
 
 ## 0.1.0-rc.53 - 2026-12-06
 
