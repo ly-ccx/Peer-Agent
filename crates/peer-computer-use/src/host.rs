@@ -156,13 +156,20 @@ impl EmergencyKillSwitch {
     }
 
     fn trip(&self) -> u64 {
-        let previous = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                Some(STOP_BIT | ((value & !STOP_BIT) + 1).min(STOP_BIT - 1))
-            })
-            .expect("stop update always succeeds");
-        ((previous & !STOP_BIT) + 1).min(STOP_BIT - 1)
+        // Publish the stop bit and new generation atomically on the workspace MSRV.
+        let mut previous = self.0.load(Ordering::Acquire);
+        loop {
+            let epoch = ((previous & !STOP_BIT) + 1).min(STOP_BIT - 1);
+            match self.0.compare_exchange_weak(
+                previous,
+                STOP_BIT | epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return epoch,
+                Err(current) => previous = current,
+            }
+        }
     }
 
     fn rearm(&self, stopped_epoch: u64) -> bool {
