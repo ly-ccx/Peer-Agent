@@ -81,15 +81,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
       - name: Build the Android native libraries and Kotlin bindings
         shell: bash
         run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ||
+                ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ||
+                ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          fi
           cargo install --locked --version 4.1.2 cargo-ndk
           cargo build --locked -p peer-mobile-ffi --features bindgen
           project="$RUNNER_TEMP/peer-mobile-aar"
