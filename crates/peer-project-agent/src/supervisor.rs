@@ -2003,7 +2003,7 @@ impl SessionSupervisor {
                     .is_none_or(|plan| matches(&plan))
             })
             .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
-            .filter(matches)
+            .filter(&matches)
             .collect()
     }
 
