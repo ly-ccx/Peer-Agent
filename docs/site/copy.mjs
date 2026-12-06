@@ -92,7 +92,7 @@ export const copy = {
   'bento.wt.body': ["Delegated Git writes use a separate worktree by default, protecting uncommitted changes in your main folder. For multi-repository work, choose which repositories may change. Review the recorded base commit and evidence before integrating the result.", "委派的 Git 写入默认使用独立 worktree，保护主目录中尚未提交的改动。涉及多个仓库时，可选择允许改动的仓库。合回前可查看已记录的基线提交和证据。"],
   'bento.engines.kicker': ["Execution engines", "执行引擎"],
   'bento.engines.title': ["Use Peer, Codex, Claude Code or ACP.", "使用 Peer、Codex、Claude Code 或 ACP。"],
-  'bento.engines.body': ["Choose an engine for each Bot and switch available engines for just one turn. Local Claude Code tool actions can use Peer’s approval interface.", "为每个 Bot 选择执行引擎，也可仅为下一轮切换可用引擎。本机 Claude Code 的工具操作可在 Peer 中审批。"],
+  'bento.engines.body': ["Choose an engine for each Bot and switch available engines for just one turn. Review Codex and Claude Code tool actions that require approval in Peer.", "为每个 Bot 选择执行引擎，也可仅为下一轮切换可用引擎。Codex 与 Claude Code 需要批准的工具操作可在 Peer 中审批。"],
   'bento.engines.link': ["Configure execution engines", "配置执行引擎"],
   'bento.usage.kicker': ["Usage and budgets", "用量与预算"],
   'bento.usage.title': ["See usage and quotas in the sidebar.", "从侧栏查看额度与用量。"],

@@ -1,12 +1,16 @@
 //! Canonical journal authority, distinct from the rebuildable coordination SQL
 //! cache. No event is skipped because its Runtime reducer is unavailable.
+use crate::files::FileIdentity;
 use crate::{
     FenceError, LeaseToken, StoreError,
     coordination_fence::{self, storage::Storage},
 };
 use peer_protocol::CoordinationReducer;
 use serde_json::{Value, json};
-use std::{fmt, sync::atomic::AtomicBool};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
 mod erasure;
 mod initialize;
 mod read_model;
@@ -69,7 +73,7 @@ impl From<FenceError> for CoordinationError {
         Self::Fence(e)
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CoordinationSnapshot {
     pub state: Value,
     pub source_revision: String,
@@ -83,7 +87,90 @@ pub struct CoordinationSnapshot {
 /// dropping it never releases a lease or manufactures an execution stop.
 pub struct CoordinationStore {
     lease: LeaseToken,
+    replay_cache: Option<Mutex<ReplayCache>>,
 }
+
+#[derive(Default)]
+struct ReplayCache {
+    checkpoint: Option<ReplayCheckpoint>,
+    append: Option<TailAppend>,
+    #[cfg(test)]
+    replayed_bytes: u64,
+}
+
+struct ReplayCheckpoint {
+    metadata: Vec<String>,
+    sources: Vec<String>,
+    versions: Vec<String>,
+    blobs: Vec<(String, String)>,
+    state: Value,
+    snapshot: Arc<CoordinationSnapshot>,
+    total: u64,
+    records: usize,
+    minimum_format: u64,
+    tail_terminated: bool,
+    #[cfg(windows)]
+    physical_keys: Vec<Option<(u64, u64)>>,
+}
+
+struct TailAppend {
+    path: String,
+    before: FileIdentity,
+    after: FileIdentity,
+}
+
+const METADATA_PATHS: [&str; 6] = [
+    CoordinationStore::ERASURE_INTENT,
+    "coordination-v2/manifest.json",
+    "coordination-v2/head.json",
+    "coordination-v2/legacy-seal.json",
+    "coordination-fence.json",
+    "coordination-recovery.json",
+];
+
+fn tokens<'a>(
+    storage: &Storage<'_>,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, CoordinationError> {
+    paths
+        .into_iter()
+        .map(|path| Ok(storage.token(path)?))
+        .collect()
+}
+
+fn blobs_unchanged(
+    storage: &Storage<'_>,
+    blobs: &[(String, String)],
+) -> Result<bool, CoordinationError> {
+    for (path, token) in blobs {
+        if storage.token(path)? != *token {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+#[cfg(windows)]
+fn physical_keys(
+    storage: &Storage<'_>,
+    sources: &[String],
+    blobs: &[(String, String)],
+) -> Result<Vec<Option<(u64, u64)>>, CoordinationError> {
+    METADATA_PATHS
+        .into_iter()
+        .chain(std::iter::once("coordination-v2/baseline.jsonl"))
+        .chain(sources.iter().map(String::as_str))
+        .chain(blobs.iter().map(|(path, _)| path.as_str()))
+        .map(|path| {
+            if !storage.exists(path)? {
+                return Ok(None);
+            }
+            crate::platform::path_dev_ino(&storage.path(path)?)
+                .map(Some)
+                .map_err(|_| CoordinationError::Changed)
+        })
+        .collect()
+}
+
 fn file_token(v: &crate::files::FileIdentity) -> String {
     format!(
         "{}:{}:{}:{}:{}",
@@ -131,7 +218,19 @@ fn segments(storage: &Storage<'_>) -> Result<Vec<String>, CoordinationError> {
 }
 impl CoordinationStore {
     pub fn new(lease: LeaseToken) -> Self {
-        Self { lease }
+        Self {
+            lease,
+            replay_cache: None,
+        }
+    }
+
+    /// For a Host that uses one deterministic reducer for this entire lease.
+    /// Canonical writes still validate against the same sources and durable head.
+    pub fn with_replay_cache(lease: LeaseToken) -> Self {
+        Self {
+            lease,
+            replay_cache: Some(Mutex::default()),
+        }
     }
     pub fn lease(&self) -> &LeaseToken {
         &self.lease
@@ -147,6 +246,14 @@ impl CoordinationStore {
         reducer: &impl CoordinationReducer,
         cancel: Option<&AtomicBool>,
     ) -> Result<CoordinationSnapshot, CoordinationError> {
+        self.read_shared(reducer, cancel).map(Arc::unwrap_or_clone)
+    }
+
+    pub fn read_shared(
+        &self,
+        reducer: &impl CoordinationReducer,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Arc<CoordinationSnapshot>, CoordinationError> {
         self.read_inner(reducer, cancel, false, true)
     }
 
@@ -156,24 +263,74 @@ impl CoordinationStore {
         cancel: Option<&AtomicBool>,
         erasure_recovery: bool,
         project: bool,
-    ) -> Result<CoordinationSnapshot, CoordinationError> {
+    ) -> Result<Arc<CoordinationSnapshot>, CoordinationError> {
         let storage = Storage::new(&self.lease, cancel)?;
         storage.guard()?;
         if !erasure_recovery && storage.exists(Self::ERASURE_INTENT)? {
             return Err(CoordinationError::HeadPending);
         }
-        let metadata_paths = [
-            Self::ERASURE_INTENT,
-            "coordination-v2/manifest.json",
-            "coordination-v2/head.json",
-            "coordination-v2/legacy-seal.json",
-            "coordination-fence.json",
-            "coordination-recovery.json",
-        ];
-        let metadata_before: Vec<_> = metadata_paths
-            .iter()
-            .map(|p| storage.token(p))
-            .collect::<Result<_, _>>()?;
+        let metadata_before = tokens(&storage, METADATA_PATHS)?;
+        let mut cache = (project && !erasure_recovery)
+            .then(|| self.replay_cache.as_ref()?.lock().ok())
+            .flatten();
+        // The physical writer barrier is part of the authority, even on a cache hit.
+        let mut resume = None;
+        if let Some(cache) = cache.as_mut()
+            && let Some(old) = cache.checkpoint.as_ref()
+            && old.snapshot.physically_fenced
+            && storage.is_directory("coordination.jsonl")?
+        {
+            let sources = segments(&storage)?;
+            let versions = tokens(
+                &storage,
+                std::iter::once("coordination-v2/baseline.jsonl")
+                    .chain(sources.iter().map(String::as_str)),
+            )?;
+            if sources == old.sources && blobs_unchanged(&storage, &old.blobs)? {
+                #[cfg(windows)]
+                let keys = physical_keys(&storage, &sources, &old.blobs)?;
+                #[cfg(windows)]
+                let same_physical_sources = keys == old.physical_keys;
+                #[cfg(not(windows))]
+                let same_physical_sources = true;
+                #[cfg(windows)]
+                let same_physical_prefix =
+                    keys[..2] == old.physical_keys[..2] && keys[3..] == old.physical_keys[3..];
+                #[cfg(not(windows))]
+                let same_physical_prefix = true;
+                if same_physical_sources
+                    && metadata_before == old.metadata
+                    && versions == old.versions
+                    && tokens(&storage, METADATA_PATHS)? == metadata_before
+                {
+                    storage.guard()?;
+                    let snapshot = Arc::clone(&old.snapshot);
+                    #[cfg(test)]
+                    {
+                        cache.replayed_bytes = 0;
+                    }
+                    return Ok(snapshot);
+                }
+                // Only this lease's verified append can attest that the old prefix was untouched.
+                // Any unattributed change (including truncate + regrow) must replay from disk.
+                if let Some(append) = cache.append.as_ref()
+                    && same_physical_prefix
+                    && old.tail_terminated
+                    && sources.last() == Some(&append.path)
+                    && metadata_before[..2] == old.metadata[..2]
+                    && metadata_before[3..] == old.metadata[3..]
+                    && versions[..versions.len() - 1] == old.versions[..old.versions.len() - 1]
+                    && old.versions.last() == Some(&file_token(&append.before))
+                    && versions.last() == Some(&file_token(&append.after))
+                {
+                    resume = Some((append.before.size, file_token(&append.after)));
+                }
+            }
+        }
+        let cached = cache.as_mut().and_then(|cache| {
+            cache.append = None;
+            cache.checkpoint.take()
+        });
         let manifest = storage
             .json("coordination-v2/manifest.json")?
             .ok_or(CoordinationError::Missing)?;
@@ -240,10 +397,17 @@ impl CoordinationStore {
         ];
         let sources = segments(&storage)?;
         paths.extend(sources.iter().cloned());
-        let before: Vec<_> = paths
-            .iter()
-            .map(|p| storage.token(p))
-            .collect::<Result<_, _>>()?;
+        let before = tokens(&storage, paths.iter().map(String::as_str))?;
+        // Recheck the exact tail used to authorize resume after reading the head.
+        let resume = resume.zip(cached).filter(|((_, tail), old)| {
+            head_revision >= old.snapshot.durable_head_revision
+                && old.snapshot.generation == manifest["generation"]
+                && tokens(&storage, METADATA_PATHS).as_ref() == Ok(&metadata_before)
+                && before.len() == old.versions.len() + 5
+                && before[5..before.len() - 1] == old.versions[..old.versions.len() - 1]
+                && before.last() == Some(tail)
+                && sources == old.sources
+        });
         let mut replay = replay::Replay {
             state: json!({"revision":0,"events":{},"works":{},"deliveries":{}}),
             hash: String::new(),
@@ -256,17 +420,33 @@ impl CoordinationStore {
             records: 0,
             minimum_format: 2,
         };
-        let (bytes, sha256) = replay.source(&storage, legacy, false)?;
-        if let Some(seal) = seal {
-            coordination_fence::check_seal(&storage, &manifest, None)?;
-            if seal["bytes"].as_u64() != Some(bytes) || seal["sha256"] != sha256 {
-                return Err(CoordinationError::Hash);
+        let mut tail_terminated = true;
+        #[cfg(test)]
+        let old_total = resume.as_ref().map_or(0, |(_, old)| old.total);
+        if let Some(((offset, _), old)) = resume {
+            replay.state = old.state;
+            replay.hash = old.snapshot.hash.clone();
+            replay.head_seen = replay.state["revision"].as_u64() == Some(head_revision)
+                && replay.hash == head_hash;
+            replay.total = old.total;
+            replay.blobs = old.blobs;
+            replay.records = old.records;
+            replay.minimum_format = old.minimum_format;
+            let tail = sources.last().ok_or(CoordinationError::Changed)?;
+            (_, _, tail_terminated) = replay.source_from(&storage, tail, true, offset)?;
+        } else {
+            let (bytes, sha256) = replay.source(&storage, legacy, false)?;
+            if let Some(seal) = seal {
+                coordination_fence::check_seal(&storage, &manifest, None)?;
+                if seal["bytes"].as_u64() != Some(bytes) || seal["sha256"] != sha256 {
+                    return Err(CoordinationError::Hash);
+                }
+            } else if storage.token(legacy)? != legacy_version {
+                return Err(CoordinationError::Changed);
             }
-        } else if storage.token(legacy)? != legacy_version {
-            return Err(CoordinationError::Changed);
-        }
-        for source in &sources {
-            replay.source(&storage, source, true)?;
+            for source in &sources {
+                (_, _, tail_terminated) = replay.source_from(&storage, source, true, 0)?;
+            }
         }
         reducer
             .validate_state(&replay.state)
@@ -285,24 +465,10 @@ impl CoordinationStore {
         if segments(&storage)? != sources {
             return Err(CoordinationError::Changed);
         }
-        for (path, token) in &replay.blobs {
-            if storage.token(path)? != *token {
-                return Err(CoordinationError::Changed);
-            }
-        }
-        if metadata_paths
-            .iter()
-            .map(|p| storage.token(p))
-            .collect::<Result<Vec<_>, _>>()?
-            != metadata_before
+        if !blobs_unchanged(&storage, &replay.blobs)?
+            || tokens(&storage, METADATA_PATHS)? != metadata_before
+            || tokens(&storage, paths.iter().map(String::as_str))? != before
         {
-            return Err(CoordinationError::Changed);
-        }
-        let after: Vec<_> = paths
-            .iter()
-            .map(|p| storage.token(p))
-            .collect::<Result<_, _>>()?;
-        if before != after {
             return Err(CoordinationError::Changed);
         }
         if !erasure_recovery && storage.exists(Self::ERASURE_INTENT)? {
@@ -311,11 +477,11 @@ impl CoordinationStore {
         storage.guard()?;
         let source_revision = peer_protocol::javascript_json_digest(&json!(before))
             .map_err(|_| CoordinationError::Limit)?;
-        Ok(CoordinationSnapshot {
+        let snapshot = Arc::new(CoordinationSnapshot {
             state: if project {
                 read_model::project(&replay.state)?
             } else {
-                replay.state
+                std::mem::take(&mut replay.state)
             },
             source_revision,
             generation: manifest["generation"].as_str().unwrap().to_owned(),
@@ -323,6 +489,178 @@ impl CoordinationStore {
             durable_head_revision: head_revision,
             minimum_writer_version: floor,
             physically_fenced: fenced,
-        })
+        });
+        if let Some(cache) = cache.as_mut()
+            && fenced
+        {
+            #[cfg(test)]
+            {
+                cache.replayed_bytes = replay.total - old_total;
+            }
+            cache.checkpoint = Some(ReplayCheckpoint {
+                metadata: metadata_before,
+                #[cfg(windows)]
+                physical_keys: physical_keys(&storage, &sources, &replay.blobs)?,
+                sources,
+                versions: before[5..].to_vec(),
+                blobs: replay.blobs,
+                state: replay.state,
+                snapshot: Arc::clone(&snapshot),
+                total: replay.total,
+                records: replay.records,
+                minimum_format: replay.minimum_format,
+                tail_terminated,
+            });
+        }
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AcquireLease, HostIdentity, HostLeaseStore, HostSurface};
+    use peer_protocol::javascript_json_digest;
+    use std::{
+        fs,
+        io::{BufWriter, Write},
+        time::{Duration, Instant},
+    };
+
+    struct RevisionReducer;
+
+    impl CoordinationReducer for RevisionReducer {
+        fn reduce(&self, state: &Value, row: &Value) -> Result<Value, &'static str> {
+            let mut result = state.clone();
+            result["revision"] = row["revision"].clone();
+            Ok(result)
+        }
+    }
+
+    #[test]
+    fn large_journal_reuses_idle_watermark_and_replays_only_a_verified_append() {
+        let root = tempfile::tempdir().unwrap();
+        let owner =
+            HostIdentity::new("test", HostSurface::Tui, std::process::id(), "watermark").unwrap();
+        let AcquireLease::Acquired { token, .. } = HostLeaseStore::new(root.path())
+            .acquire("ws", &owner, 1000)
+            .unwrap()
+        else {
+            panic!("test lease");
+        };
+        let project = token.workspace_dir().unwrap().to_owned();
+        let legacy = project.join("coordination.jsonl");
+        let payload = "x".repeat(16 * 1024);
+        let mut baseline = BufWriter::new(fs::File::create(&legacy).unwrap());
+        for revision in 1..=60 {
+            writeln!(
+                baseline,
+                "{}",
+                json!({"schemaVersion":1, "kind":"test", "revision":revision, "payload":payload})
+            )
+            .unwrap();
+        }
+        baseline.into_inner().unwrap().sync_all().unwrap();
+        let baseline_len = fs::metadata(&legacy).unwrap().len();
+        let mut store = CoordinationStore::with_replay_cache(token);
+        store.initialize(&RevisionReducer, None).unwrap();
+        let v2 = project.join("coordination-v2");
+        let tail = v2.join("segments/000000000001.jsonl");
+        let mut journal = BufWriter::new(fs::File::create(&tail).unwrap());
+        let mut previous_hash = String::new();
+        for revision in 61..=572 {
+            let mut row = json!({"schemaVersion":1, "storageVersion":2, "kind":"test", "revision":revision, "previousHash":previous_hash, "payload":payload});
+            previous_hash = javascript_json_digest(&row).unwrap();
+            row["hash"] = json!(previous_hash);
+            writeln!(journal, "{row}").unwrap();
+        }
+        journal.into_inner().unwrap().sync_all().unwrap();
+        let tail_len = fs::metadata(&tail).unwrap().len();
+        assert!(tail_len >= 8 * 1024 * 1024);
+        let head = v2.join("head.json");
+        let now = Instant::now();
+        let recovered = store.read(&RevisionReducer, None).unwrap();
+        let baseline_time = now.elapsed();
+        let checkpoint = store
+            .checkpoint_head(&recovered, &RevisionReducer, None)
+            .unwrap();
+        let saved_head = fs::read(&head).unwrap();
+        let mut hot_time = Duration::ZERO;
+        let warm = store.read_shared(&RevisionReducer, None).unwrap();
+        for offset in 1..=5 {
+            store.heartbeat(1000 + 5000 * offset).unwrap();
+            let start = Instant::now();
+            let current = store.read_shared(&RevisionReducer, None).unwrap();
+            hot_time += start.elapsed();
+            assert!(Arc::ptr_eq(&warm, &current));
+            assert_eq!(
+                store
+                    .replay_cache
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .replayed_bytes,
+                0
+            );
+        }
+        let appended = store
+            .append(
+                &checkpoint,
+                &json!({"kind":"test"}),
+                27_000,
+                &RevisionReducer,
+                None,
+            )
+            .unwrap();
+        let appended_bytes = fs::metadata(&tail).unwrap().len() - tail_len;
+        assert_eq!(appended.state["revision"], 573);
+        assert_eq!(
+            store
+                .replay_cache
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .replayed_bytes,
+            appended_bytes
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tail)
+            .unwrap()
+            .set_len(tail_len)
+            .unwrap();
+        assert!(matches!(
+            store.read(&RevisionReducer, None),
+            Err(CoordinationError::Hash)
+        ));
+        fs::write(&head, saved_head).unwrap();
+        let rebuilt = store.read(&RevisionReducer, None).unwrap();
+        assert_eq!(rebuilt.state, checkpoint.state);
+        assert_eq!(
+            store
+                .replay_cache
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .replayed_bytes,
+            baseline_len + tail_len
+        );
+        let appended_again = store
+            .append(
+                &rebuilt,
+                &json!({"kind":"test"}),
+                28_000,
+                &RevisionReducer,
+                None,
+            )
+            .unwrap();
+        assert_eq!(appended_again.state["revision"], 573);
+        eprintln!(
+            "coordination baseline: {} bytes {baseline_time:?}; hot 5 reads: 0 bytes {hot_time:?}; append: {appended_bytes} bytes",
+            baseline_len + tail_len
+        );
     }
 }

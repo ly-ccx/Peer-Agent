@@ -8,6 +8,7 @@
 //! `agent_turn` / `agent_unavailable` records, and logs canonical usage to
 //! `usage/requests.jsonl`.
 
+mod codex;
 mod direct_projection;
 mod direct_recovery;
 mod global_tools;
@@ -2758,6 +2759,27 @@ impl ProjectAgentRunner {
                 opts.conversation_id.to_owned(),
                 Box::pin(self.run_thread_turn(opts, model, verifier_model, admission, cancel)),
             )
+            .await
+    }
+
+    pub(crate) async fn run_foreground_user_turn(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        model: Option<&NativeModel>,
+        verifier: Option<&NativeModel>,
+        admission: TurnAdmission<'_>,
+        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        if let Some(binding) = binding
+            .filter(|binding| binding.kind == peer_protocol::runtime_harness::RuntimeKind::Codex)
+        {
+            return self
+                .run_codex_turn(opts, binding, admission.retry_turn, cancel)
+                .await;
+        }
+        let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
+        self.run_turn_with_verifier(opts, model, verifier, admission, cancel)
             .await
     }
 

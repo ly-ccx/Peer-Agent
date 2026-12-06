@@ -1,14 +1,51 @@
-use super::process::ManagedCli;
+use super::{cli_resolve::ResolvedLaunch, process::ManagedCli};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str> {
-    let mut driver = CodexAppServerHarness::connect(exe, dir, dir).await?;
+#[derive(Debug, Default)]
+pub(super) struct CodexModels {
+    pub models: Vec<String>,
+    pub shared_efforts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelPage {
+    data: Vec<CatalogModel>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogModel {
+    model: String,
+    hidden: bool,
+    supported_reasoning_efforts: Vec<EffortOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EffortOption {
+    reasoning_effort: String,
+}
+
+pub(super) async fn handshake(
+    launch: &ResolvedLaunch,
+    dir: &Path,
+) -> Result<CodexModels, &'static str> {
+    let mut driver = CodexAppServerHarness::connect(launch, dir, dir).await?;
+    let models = tokio::time::timeout(Duration::from_millis(200), driver.models())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     driver
         .cli
         .stop()
         .await
-        .map_err(|_| "runtime_stop_unconfirmed")
+        .map_err(|_| "runtime_stop_unconfirmed")?;
+    Ok(models)
 }
 
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
@@ -32,26 +69,21 @@ async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
 }
 
 pub(super) async fn schema(
-    exe: &Path,
+    launch: &ResolvedLaunch,
     dir: &Path,
 ) -> Result<peer_protocol::runtime_harness::RuntimeCapabilities, &'static str> {
     use peer_protocol::runtime_harness::{ApprovalBridge, QuotaSource, RuntimeCapabilities};
     let output = dir.join("schema");
     std::fs::create_dir(&output).map_err(|_| "runtime_probe_directory")?;
-    let mut cli = ManagedCli::spawn(
-        exe,
+    ManagedCli::collect(
+        launch,
         &["app-server", "generate-json-schema", "--out", "schema"],
         dir,
-        dir,
+        std::time::Duration::from_millis(3_000),
+        1024,
+        "runtime_schema_unavailable",
     )
-    .await
-    .map_err(|_| "runtime_schema_unavailable")?;
-    let generated =
-        tokio::time::timeout(std::time::Duration::from_millis(3_000), cli.wait_silent()).await;
-    cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
-    generated
-        .map_err(|_| "runtime_probe_timeout")?
-        .map_err(|_| "runtime_schema_unavailable")?;
+    .await?;
     let verified = |filename: &str, required: &[&str]| {
         let path = if filename.contains("RequestApprovalParams") {
             output.join(filename)
@@ -76,7 +108,13 @@ pub(super) async fn schema(
     };
     if !verified(
         "ThreadStartParams.json",
-        &["model", "sandbox", "approvalPolicy"],
+        &[
+            "cwd",
+            "model",
+            "sandbox",
+            "approvalPolicy",
+            "approvalsReviewer",
+        ],
     ) || !verified(
         "TurnStartParams.json",
         &["threadId", "input", "model", "effort"],
@@ -85,8 +123,26 @@ pub(super) async fn schema(
     }
     Ok(RuntimeCapabilities {
         supports_direct_chat: true,
-        supports_persistent_thread: verified("ThreadResumeParams.json", &["threadId"]),
-        supports_resume: verified("ThreadResumeParams.json", &["threadId"]),
+        supports_persistent_thread: verified(
+            "ThreadResumeParams.json",
+            &[
+                "threadId",
+                "cwd",
+                "sandbox",
+                "approvalPolicy",
+                "approvalsReviewer",
+            ],
+        ),
+        supports_resume: verified(
+            "ThreadResumeParams.json",
+            &[
+                "threadId",
+                "cwd",
+                "sandbox",
+                "approvalPolicy",
+                "approvalsReviewer",
+            ],
+        ),
         supports_mid_turn_steer: verified("TurnSteerParams.json", &["expectedTurnId", "input"]),
         supports_approval_bridge: if verified(
             "CommandExecutionRequestApprovalParams.json",
@@ -103,7 +159,11 @@ pub(super) async fn schema(
         supports_mcp_passthrough: false,
         supports_browser_native: false,
         supports_pre_dispatch_round_limit: false,
-        supports_process_tree_containment: cfg!(windows),
+        supports_process_tree_containment: cfg!(any(
+            windows,
+            target_os = "macos",
+            target_os = "linux"
+        )),
         quota_source: QuotaSource::Combined,
         models: vec![],
         efforts: vec![],
@@ -111,7 +171,9 @@ pub(super) async fn schema(
 }
 
 use super::HarnessRuntime;
-use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
+use peer_protocol::{
+    LocalAccessLevel, RuntimeTurnUsage, UsageAmounts, runtime_harness::RuntimeFrozenIdentity,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -147,9 +209,20 @@ pub enum CodexObservation {
         id: String,
         model: String,
         effort: Option<String>,
+        replaced_thread: Option<String>,
     },
     Turn(String),
     Delta(String),
+    ReasoningSummaryDelta {
+        item_id: String,
+        summary_index: u64,
+        delta: String,
+    },
+    WorkOutputDelta {
+        item_id: String,
+        kind: CodexWorkKind,
+        delta: String,
+    },
     Item {
         completed: bool,
         item: Value,
@@ -165,8 +238,47 @@ pub enum CodexObservation {
     Completed {
         attempt: String,
         status: String,
+        failure: Option<CodexTurnFailure>,
     },
     Ack,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CodexWorkKind {
+    Command,
+    FileChange,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CodexTurnFailure {
+    Unauthorized,
+    UsageLimit,
+    RateLimit,
+    Other,
+}
+
+impl CodexTurnFailure {
+    fn from_wire(error: &Value) -> Self {
+        let info = &error["codexErrorInfo"];
+        match info.as_str() {
+            Some("unauthorized") => Self::Unauthorized,
+            Some(
+                "usageLimitExceeded"
+                | "sessionBudgetExceeded"
+                | "apiKeySpendLimitExceeded"
+                | "projectSpendLimitExceeded"
+                | "organizationSpendLimitExceeded",
+            ) => Self::UsageLimit,
+            Some("rateLimitExceeded") => Self::RateLimit,
+            _ if info["httpConnectionFailed"]["httpStatusCode"].as_u64() == Some(401) => {
+                Self::Unauthorized
+            }
+            _ if info["httpConnectionFailed"]["httpStatusCode"].as_u64() == Some(429) => {
+                Self::RateLimit
+            }
+            _ => Self::Other,
+        }
+    }
 }
 
 struct PendingApproval {
@@ -190,7 +302,82 @@ pub struct CodexAppServerHarness {
     poisoned: bool,
     progress: crate::progress::StallDetector,
     approved_items: BTreeMap<String, Value>,
+    production: Option<Production>,
+    sandbox: Sandbox,
+    model: Option<String>,
+    usage: Option<CodexUsage>,
 }
+
+struct Production {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Sandbox {
+    #[default]
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl Sandbox {
+    fn request(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+
+    fn verifies(self, value: &Value) -> bool {
+        let expected = match self {
+            Self::ReadOnly => "readOnly",
+            Self::WorkspaceWrite => "workspaceWrite",
+        };
+        value["type"] == expected
+            && (value["networkAccess"].is_null() || value["networkAccess"] == false)
+            && (value["writableRoots"].is_null() || value["writableRoots"] == json!([]))
+    }
+}
+
+struct CodexUsage {
+    before: UsageAmounts,
+    observed: UsageAmounts,
+}
+
+fn usage_amounts(value: &Value) -> Option<UsageAmounts> {
+    let cached = value["cachedInputTokens"].as_u64()?;
+    let written = value["cacheWriteInputTokens"].as_u64().unwrap_or(0);
+    let input = value["inputTokens"]
+        .as_u64()?
+        .checked_sub(cached)?
+        .checked_sub(written)?;
+    let output = value["outputTokens"].as_u64()?;
+    Some(UsageAmounts {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cached,
+        cache_write_tokens: written,
+        total_tokens: input
+            .checked_add(output)?
+            .checked_add(cached)?
+            .checked_add(written)?,
+    })
+}
+
+fn usage_delta(total: &UsageAmounts, before: &UsageAmounts) -> Option<UsageAmounts> {
+    Some(UsageAmounts {
+        input_tokens: total.input_tokens.checked_sub(before.input_tokens)?,
+        output_tokens: total.output_tokens.checked_sub(before.output_tokens)?,
+        cache_read_tokens: total
+            .cache_read_tokens
+            .checked_sub(before.cache_read_tokens)?,
+        cache_write_tokens: total
+            .cache_write_tokens
+            .checked_sub(before.cache_write_tokens)?,
+        total_tokens: total.total_tokens.checked_sub(before.total_tokens)?,
+    })
+}
+
 fn wire_id(v: &Value) -> Result<String, &'static str> {
     v.as_str()
         .filter(|s| !s.is_empty() && s.len() <= 256)
@@ -198,15 +385,53 @@ fn wire_id(v: &Value) -> Result<String, &'static str> {
         .ok_or("runtime_invalid_identity")
 }
 impl CodexAppServerHarness {
-    pub(super) async fn connect(exe: &Path, cwd: &Path, home: &Path) -> Result<Self, &'static str> {
-        let mut cli = ManagedCli::spawn(exe, &["app-server", "--stdio"], cwd, home)
+    pub(super) async fn connect(
+        launch: &ResolvedLaunch,
+        cwd: &Path,
+        home: &Path,
+    ) -> Result<Self, &'static str> {
+        let mut cli = ManagedCli::spawn(launch, &["app-server", "--stdio"], cwd, home)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
-        if let Err(err) = initialize(&mut cli).await {
+        Self::initialize(&mut cli).await?;
+        Ok(Self::connected(cli, cwd))
+    }
+
+    pub async fn connect_production(
+        cwd: &Path,
+        access: LocalAccessLevel,
+        binding: &peer_protocol::runtime_harness::RuntimeBinding,
+    ) -> Result<Self, &'static str> {
+        use super::cli_resolve::{self, EngineCli};
+        let launch = cli_resolve::resolve(EngineCli::Codex).await?;
+        let mut cli = ManagedCli::spawn_production(&launch, &["app-server", "--stdio"], cwd)
+            .await
+            .map_err(|_| "runtime_spawn_failed")?;
+        Self::initialize(&mut cli).await?;
+        let mut harness = Self::connected(cli, cwd);
+        harness.production = Some(Production {
+            model: binding.model.clone(),
+            effort: binding.effort.clone(),
+        });
+        harness.sandbox = match access {
+            LocalAccessLevel::RestrictedLocal | LocalAccessLevel::AskBeforeLocal => {
+                Sandbox::ReadOnly
+            }
+            LocalAccessLevel::SessionLocal | LocalAccessLevel::FullLocal => Sandbox::WorkspaceWrite,
+        };
+        Ok(harness)
+    }
+
+    async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
+        if let Err(err) = initialize(cli).await {
             cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
             return Err(err);
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    fn connected(cli: ManagedCli, cwd: &Path) -> Self {
+        Self {
             cli,
             cwd: cwd.to_owned(),
             sequence: 1,
@@ -221,7 +446,11 @@ impl CodexAppServerHarness {
             poisoned: false,
             progress: Default::default(),
             approved_items: BTreeMap::new(),
-        })
+            production: None,
+            sandbox: Sandbox::ReadOnly,
+            model: None,
+            usage: None,
+        }
     }
     pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
         self.attempt.as_ref()
@@ -249,15 +478,228 @@ impl CodexAppServerHarness {
             if frame.get("method").is_some() && self.frames.len() < 32 {
                 self.frames.push_back(frame);
             } else if frame["id"] == id && frame.get("method").is_none() {
-                return frame
-                    .get("result")
-                    .cloned()
-                    .ok_or("runtime_request_rejected");
+                if let Some(error) = frame.get("error") {
+                    return Err(
+                        if method == "thread/resume"
+                            && error["code"].as_i64() == Some(-32600)
+                            && params["threadId"].as_str().is_some_and(|thread| {
+                                error["message"].as_str().is_some_and(|message| {
+                                    message.strip_prefix("no rollout found for thread id ")
+                                        == Some(thread)
+                                })
+                            })
+                        {
+                            "runtime_thread_missing"
+                        } else {
+                            "runtime_request_rejected"
+                        },
+                    );
+                }
+                return frame.get("result").cloned().ok_or("runtime_invalid_frame");
             } else {
                 return Err("runtime_unexpected_response");
             }
         }
         Err("runtime_message_limit")
+    }
+
+    async fn models(&mut self) -> Result<CodexModels, &'static str> {
+        let mut cursor = None;
+        let mut seen_cursors = BTreeSet::new();
+        let mut models = BTreeSet::new();
+        let mut shared_efforts: Option<BTreeSet<String>> = None;
+        for _ in 0..4 {
+            let reply = self
+                .request(
+                    "model/list",
+                    json!({"cursor":cursor,"limit":50,"includeHidden":false}),
+                )
+                .await?;
+            let page: ModelPage =
+                serde_json::from_value(reply).map_err(|_| "runtime_invalid_frame")?;
+            for row in page.data.into_iter().filter(|row| !row.hidden) {
+                if row.model.is_empty() || row.model.len() > 256 {
+                    return Err("runtime_invalid_frame");
+                }
+                models.insert(row.model);
+                let supported: BTreeSet<_> = row
+                    .supported_reasoning_efforts
+                    .into_iter()
+                    .map(|option| option.reasoning_effort)
+                    .collect();
+                match &mut shared_efforts {
+                    Some(shared) => shared.retain(|effort| supported.contains(effort)),
+                    None => shared_efforts = Some(supported),
+                }
+            }
+            match page.next_cursor {
+                None => {
+                    return Ok(CodexModels {
+                        models: models.into_iter().collect(),
+                        shared_efforts: shared_efforts.unwrap_or_default().into_iter().collect(),
+                    });
+                }
+                Some(next)
+                    if !next.is_empty()
+                        && next.len() <= 256
+                        && seen_cursors.insert(next.clone()) =>
+                {
+                    cursor = Some(next)
+                }
+                Some(_) => return Err("runtime_invalid_frame"),
+            }
+        }
+        Err("runtime_message_limit")
+    }
+
+    async fn open(
+        &mut self,
+        model: Option<String>,
+        resume: Option<String>,
+    ) -> Result<CodexObservation, &'static str> {
+        let mut start = json!({"cwd":self.cwd,"sandbox":self.sandbox.request(),"approvalPolicy":"on-request","approvalsReviewer":"user"});
+        if let Some(model) = model {
+            start["model"] = json!(model);
+        }
+        let (reply, resumed, replaced_thread) = if let Some(thread) = resume {
+            let mut params = start.clone();
+            params["threadId"] = json!(thread);
+            params["excludeTurns"] = json!(true);
+            match self.request("thread/resume", params).await {
+                Ok(reply) => (reply, Some(thread), None),
+                Err("runtime_thread_missing") => (
+                    self.request("thread/start", start).await?,
+                    None,
+                    Some(thread),
+                ),
+                Err(error) => return Err(error),
+            }
+        } else {
+            (self.request("thread/start", start).await?, None, None)
+        };
+        let id = wire_id(&reply["thread"]["id"])?;
+        if resumed.is_some_and(|thread| thread != id)
+            || !self.sandbox.verifies(&reply["sandbox"])
+            || reply["approvalPolicy"] != "on-request"
+            || reply["approvalsReviewer"] != "user"
+            || reply["cwd"] != json!(self.cwd)
+        {
+            return Err("runtime_scope_mismatch");
+        }
+        let model = wire_id(&reply["model"])?;
+        self.model = Some(model.clone());
+        self.thread = Some(id.clone());
+        Ok(CodexObservation::Thread {
+            id,
+            model,
+            effort: reply["reasoningEffort"].as_str().map(str::to_owned),
+            replaced_thread,
+        })
+    }
+
+    pub async fn cancel_turn(&mut self) -> Result<(), &'static str> {
+        if self.turn.is_some() && !self.poisoned {
+            let _ = tokio::time::timeout(Duration::from_millis(190), async {
+                self.operate(CodexOperation::Interrupt).await?;
+                loop {
+                    match self.next().await? {
+                        CodexObservation::Completed { .. } => return Ok::<(), &'static str>(()),
+                        CodexObservation::Approval { ticket, .. } => {
+                            self.operate(CodexOperation::Decide {
+                                ticket,
+                                approval: None,
+                                checkout: None,
+                            })
+                            .await?;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+        }
+        self.poisoned = true;
+        self.cli
+            .stop()
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")
+    }
+
+    pub(super) fn direct_scope_covers(&self, item: &Value) -> bool {
+        match item["type"].as_str() {
+            Some("commandExecution") => {
+                super::codex_approval::command_cwd(&self.cwd, item).is_some()
+                    && item["command"].as_str().is_some_and(|command| {
+                        crate::input_diagnostic::shell::validate_command(command).is_ok()
+                    })
+            }
+            Some("fileChange") => {
+                matches!(self.sandbox, Sandbox::WorkspaceWrite)
+                    && super::codex_approval::file_scopes(&self.cwd, item).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn direct_approval_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|pending| pending.deadline)
+    }
+
+    pub(super) async fn wait_during_direct_approval(&mut self) -> &'static str {
+        loop {
+            let frame = match self.frame().await {
+                Ok(frame) => frame,
+                Err(error) => return error,
+            };
+            if frame["method"] == "turn/completed" {
+                self.frames.push_back(frame);
+                return "runtime_approval_ended";
+            }
+            if frame.get("id").is_some() || self.frames.len() >= 32 {
+                self.frames.push_back(frame);
+                return "runtime_approval_interleaved";
+            }
+            self.frames.push_back(frame);
+        }
+    }
+
+    pub(super) async fn resolve_direct_ticket(
+        &mut self,
+        ticket: uuid::Uuid,
+        allowed: bool,
+    ) -> Result<(), &'static str> {
+        let pending = self.pending.take().ok_or("runtime_approval_missing")?;
+        let granted = allowed
+            && pending.ticket == ticket
+            && pending.deadline > Instant::now()
+            && self.production.is_some()
+            && self.direct_scope_covers(&pending.proposed)
+            && self.approved_items.len() < 32;
+        self.decision(&pending.rpc_id, granted).await?;
+        if granted {
+            self.approved_items
+                .insert(wire_id(&pending.proposed["id"])?, pending.proposed);
+        } else if allowed {
+            return Err("runtime_approval_expired");
+        }
+        Ok(())
+    }
+
+    fn observe_usage(&mut self, usage: &Value) {
+        let Some((total, last)) = usage_amounts(&usage["total"]).zip(usage_amounts(&usage["last"]))
+        else {
+            return;
+        };
+        match &mut self.usage {
+            Some(current) => current.observed = total,
+            None => {
+                let before = usage_delta(&total, &last).unwrap_or_default();
+                self.usage = Some(CodexUsage {
+                    before,
+                    observed: total,
+                });
+            }
+        }
     }
     async fn decision(&mut self, id: &Value, allow: bool) -> Result<(), &'static str> {
         self.cli.send(&json!({"jsonrpc":"2.0","id":id,"result":{"decision":if allow{"accept"}else{"decline"}}})).await.map_err(|_|"runtime_disconnected")
@@ -346,7 +788,11 @@ impl CodexAppServerHarness {
                             && p["command"].is_string()
                             && item["command"] == p["command"]
                             && item["cwd"] == p["cwd"]
-                            && p["cwd"] == json!(self.cwd)
+                            && (self.production.is_some() || p["cwd"] == json!(self.cwd))
+                            && (p["availableDecisions"].is_null()
+                                || p["availableDecisions"].as_array().is_some_and(|decisions| {
+                                    decisions.iter().any(|decision| decision == "accept")
+                                }))
                     }
                     _ => {
                         item["type"] == "fileChange"
@@ -360,7 +806,9 @@ impl CodexAppServerHarness {
                     || !p["grantRoot"].is_null()
                     || !p["additionalPermissions"].is_null()
                     || !p["networkApprovalContext"].is_null()
-                    || !p["proposedExecpolicyAmendment"].is_null()
+                    // A production callback can suggest an exec-policy rule. Our reply
+                    // is limited to plain accept or decline for the current command.
+                    || (self.production.is_none() && !p["proposedExecpolicyAmendment"].is_null())
                     || !p["proposedNetworkPolicyAmendments"].is_null()
                 {
                     self.decision(id, false).await?;
@@ -370,7 +818,8 @@ impl CodexAppServerHarness {
                 self.pending = Some(PendingApproval {
                     ticket,
                     rpc_id: id.clone(),
-                    deadline: Instant::now() + Duration::from_secs(10),
+                    deadline: Instant::now()
+                        + Duration::from_secs(if self.production.is_some() { 300 } else { 10 }),
                     proposed: item.clone().ok_or("runtime_approval_missing")?,
                 });
                 return Ok(CodexObservation::Approval {
@@ -389,14 +838,23 @@ impl CodexAppServerHarness {
                 if !matches!(status.as_str(), "completed" | "failed" | "interrupted") {
                     return Err("runtime_invalid_frame");
                 }
-                self.transcript
-                    .as_ref()
-                    .ok_or("runtime_receipt_required")?
-                    .finish(
-                        self.attempt.as_ref().ok_or("runtime_invalid_identity")?,
-                        &status,
-                        self.thread.as_deref().ok_or("runtime_invalid_identity")?,
-                    )?;
+                let transcript = self.transcript.as_ref().ok_or("runtime_receipt_required")?;
+                let identity = self.attempt.as_ref().ok_or("runtime_invalid_identity")?;
+                let thread = self.thread.as_deref().ok_or("runtime_invalid_identity")?;
+                if let Some(usage) = self.usage.take()
+                    && let Some(amounts) = usage_delta(&usage.observed, &usage.before)
+                    && amounts.total_tokens > 0
+                {
+                    let billed = RuntimeTurnUsage {
+                        provider_request_count: 1,
+                        amounts,
+                        request_breakdown: Vec::new(),
+                    };
+                    let mut actual = identity.clone();
+                    actual.model.clone_from(&self.model);
+                    transcript.settle_usage(&actual, thread, self.turn.as_deref(), &billed)?;
+                }
+                transcript.finish(identity, &status, thread)?;
                 self.transcript = None;
                 self.turn = None;
                 self.items.clear();
@@ -408,6 +866,8 @@ impl CodexAppServerHarness {
                         .take()
                         .ok_or("runtime_invalid_identity")?
                         .attempt_id,
+                    failure: (status == "failed")
+                        .then(|| CodexTurnFailure::from_wire(&p["turn"]["error"])),
                     status,
                 });
             }
@@ -437,8 +897,32 @@ impl CodexAppServerHarness {
                         p["delta"].as_str().ok_or("runtime_invalid_frame")?.into(),
                     ));
                 }
+                "item/reasoning/summaryTextDelta" => {
+                    return Ok(CodexObservation::ReasoningSummaryDelta {
+                        item_id: wire_id(&p["itemId"])?,
+                        summary_index: p["summaryIndex"].as_u64().ok_or("runtime_invalid_frame")?,
+                        delta: p["delta"].as_str().ok_or("runtime_invalid_frame")?.into(),
+                    });
+                }
+                "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                    return Ok(CodexObservation::WorkOutputDelta {
+                        item_id: wire_id(&p["itemId"])?,
+                        kind: if method == "item/commandExecution/outputDelta" {
+                            CodexWorkKind::Command
+                        } else {
+                            CodexWorkKind::FileChange
+                        },
+                        delta: p["delta"].as_str().ok_or("runtime_invalid_frame")?.into(),
+                    });
+                }
                 "thread/tokenUsage/updated" => {
+                    if self.production.is_some() {
+                        self.observe_usage(&p["tokenUsage"]);
+                    }
                     return Ok(CodexObservation::Usage(p["tokenUsage"].clone()));
+                }
+                "model/rerouted" => {
+                    self.model = Some(wire_id(&p["toModel"])?);
                 }
                 _ => (),
             }
@@ -449,27 +933,7 @@ impl CodexAppServerHarness {
     async fn operate(&mut self, op: CodexOperation<'_>) -> Result<CodexObservation, &'static str> {
         match op {
             CodexOperation::Open { model, resume } if self.thread.is_none() => {
-                let mut params = json!({"cwd":self.cwd,"sandbox":"read-only","approvalPolicy":"on-request","model":model});
-                let method = if let Some(id) = &resume {
-                    params["threadId"] = json!(id);
-                    "thread/resume"
-                } else {
-                    "thread/start"
-                };
-                let reply = self.request(method, params).await?;
-                let id = wire_id(&reply["thread"]["id"])?;
-                if resume.as_ref().is_some_and(|prev| prev != &id)
-                    || reply["sandbox"]["type"] != "readOnly"
-                    || reply["cwd"] != json!(self.cwd)
-                {
-                    return Err("runtime_scope_mismatch");
-                }
-                self.thread = Some(id.clone());
-                Ok(CodexObservation::Thread {
-                    id,
-                    model: wire_id(&reply["model"])?,
-                    effort: reply["reasoningEffort"].as_str().map(str::to_owned),
-                })
+                self.open(model, resume).await
             }
             CodexOperation::Start {
                 identity,
@@ -485,7 +949,18 @@ impl CodexAppServerHarness {
                 } else {
                     input
                 };
-                let params = json!({"threadId":self.thread,"input":[{"type":"text","text":input}],"model":identity.model,"effort":identity.effort});
+                let mut params =
+                    json!({"threadId":self.thread,"input":[{"type":"text","text":input}]});
+                let (model, effort) = match &self.production {
+                    Some(selection) => (&selection.model, &selection.effort),
+                    None => (&identity.model, &identity.effort),
+                };
+                if let Some(model) = model {
+                    params["model"] = json!(model);
+                }
+                if let Some(effort) = effort {
+                    params["effort"] = json!(effort);
+                }
                 transcript.begin(
                     &identity,
                     self.thread.as_deref().ok_or("runtime_invalid_identity")?,

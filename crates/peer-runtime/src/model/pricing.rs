@@ -3,7 +3,7 @@ use super::wire::Wire;
 use peer_protocol::{
     UsageAmounts, Usd,
     model_pricing::{
-        PricingContext, PricingDimensions, Quote, canonicalize_model_id, catalog_quote,
+        CostBasis, PricingContext, PricingDimensions, Quote, canonicalize_model_id, catalog_quote,
         catalog_version,
     },
 };
@@ -151,6 +151,17 @@ impl RequestPricing {
             Some("generativelanguage.googleapis.com") => Some("google"),
             Some("api.x.ai") => Some("xai"),
             Some("openrouter.ai") => Some("openrouter"),
+            Some("opencode.ai")
+                if ["/zen/go", "/inference/go"].iter().any(|prefix| {
+                    model
+                        .endpoint
+                        .path()
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                }) =>
+            {
+                Some("opencode-go")
+            }
             Some("api.deepseek.com") => Some("deepseek"),
             Some("open.bigmodel.cn") => Some("zhipuai"),
             Some("api.z.ai") => Some("zai"),
@@ -159,6 +170,21 @@ impl RequestPricing {
             Some("dashscope.aliyuncs.com") => Some("alibaba-cn"),
             Some("dashscope-intl.aliyuncs.com") => Some("alibaba"),
             _ => None,
+        }
+    }
+
+    pub(super) fn cost_basis(model: &super::NativeModel, quote: Option<&Quote>) -> CostBasis {
+        let actual = quote.is_some_and(|price| price.source == "provider_actual");
+        let subscription = Self::platform(model) == Some("opencode-go")
+            || model
+                .generation
+                .auth_method
+                .as_deref()
+                .is_some_and(|method| method != "api_key");
+        if subscription && !actual {
+            CostBasis::SubscriptionEquivalent
+        } else {
+            CostBasis::ApiActual
         }
     }
 
@@ -555,5 +581,61 @@ mod tests {
             .quote(&model, Some(&usage), &SpendFacts::default(), at)
             .unwrap();
         assert_eq!(fallback.source, "models.dev-reference");
+    }
+
+    #[test]
+    fn opencode_go_endpoint_prices_minimax_as_subscription_reference() {
+        let amounts = UsageAmounts {
+            input_tokens: 10_000,
+            cache_read_tokens: 10_000,
+            output_tokens: 1_000,
+            total_tokens: 21_000,
+            ..UsageAmounts::default()
+        };
+        let model = |endpoint: &str| {
+            NativeModel::new(
+                ModelConfig {
+                    endpoint: endpoint.into(),
+                    model: "Minimax/MiniMax_M4".into(),
+                    provider: "Custom display name".into(),
+                    wire: Wire::Anthropic,
+                    generation: GenerationOptions::default(),
+                },
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+        };
+        let at = "2026-12-06T00:00:00Z";
+        for endpoint in [
+            "https://opencode.ai/zen/go/v1/messages",
+            "https://opencode.ai/inference/go/v1/messages",
+        ] {
+            let model = model(endpoint);
+            let price = RequestPricing::default()
+                .quote(&model, Some(&amounts), &SpendFacts::default(), at)
+                .unwrap();
+            assert_eq!(price.currency, "USD");
+            assert_eq!(
+                RequestPricing::cost_basis(&model, Some(&price)),
+                CostBasis::SubscriptionEquivalent
+            );
+        }
+        for endpoint in [
+            "https://opencode.ai/zen/v1/messages",
+            "https://opencode.ai/zen/go-preview/v1/messages",
+            "https://example.com/zen/go/v1/messages",
+        ] {
+            let model = model(endpoint);
+            assert!(
+                RequestPricing::default()
+                    .quote(&model, Some(&amounts), &SpendFacts::default(), at)
+                    .is_none()
+            );
+            assert_eq!(
+                RequestPricing::cost_basis(&model, None),
+                CostBasis::ApiActual
+            );
+        }
     }
 }

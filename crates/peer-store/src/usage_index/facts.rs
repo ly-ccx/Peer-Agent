@@ -11,6 +11,7 @@ use serde_json::Value;
 pub(super) struct Fact {
     pub event_id: Option<String>,
     pub upstream_key: Option<String>,
+    pub upstream_session_id: Option<String>,
     pub conversation_id: Option<String>,
     pub at: String,
     pub runtime_kind: Option<String>,
@@ -33,6 +34,8 @@ pub(super) struct Fact {
     pub estimated_cost: Option<DecimalAmount>,
     pub currency: Option<String>,
     pub model: Option<String>,
+    pub model_provider_id: Option<String>,
+    pub role: Option<String>,
     pub cost_basis: Option<CostBasis>,
     pub pricing_source: Option<String>,
     pub catalog_version: Option<String>,
@@ -81,7 +84,7 @@ pub(super) fn codex_context(v: &Value, model: &mut Option<String>, session: &mut
     let payload = &v["payload"];
     match v["type"].as_str() {
         Some("session_meta") => {
-            if let Some(value) = id(&payload["id"]) {
+            if let Some(value) = id(&payload["id"]).or_else(|| id(&payload["session_id"])) {
                 if session.as_ref().is_some_and(|previous| *previous != value) {
                     *model = None;
                 }
@@ -103,6 +106,73 @@ pub(super) fn codex_context(v: &Value, model: &mut Option<String>, session: &mut
         }
         _ => {}
     }
+}
+
+/// Classify a bounded prefix of an oversized Codex record. The writer emits
+/// the envelope and event discriminants before large message payloads. An
+/// unrecognized or incomplete prefix remains potentially relevant to usage.
+pub(super) fn codex_non_usage_prefix(prefix: &[u8]) -> bool {
+    use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
+
+    struct Discriminator<'a> {
+        ignored: &'a mut bool,
+        envelope: bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Discriminator<'_> {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+            input.deserialize_map(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Discriminator<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a Codex log record header")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut event = false;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "type" => {
+                        let kind = map.next_value::<String>()?;
+                        if self.envelope && kind == "event_msg" {
+                            event = true;
+                            continue;
+                        }
+                        *self.ignored = if self.envelope {
+                            matches!(kind.as_str(), "response_item" | "compacted")
+                        } else {
+                            kind != "token_count"
+                        };
+                        return Err(M::Error::custom("Codex record header classified"));
+                    }
+                    "payload" if event => {
+                        return map.next_value_seed(Discriminator {
+                            ignored: self.ignored,
+                            envelope: false,
+                        });
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut ignored = false;
+    let _ = Discriminator {
+        ignored: &mut ignored,
+        envelope: true,
+    }
+    .deserialize(&mut serde_json::Deserializer::from_slice(prefix));
+    ignored
 }
 
 impl Fact {
@@ -211,6 +281,7 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.account_scope = id(&v["accountScope"]);
             f.account_usage_revision = id(&v["accountUsageRevision"]);
             f.run_id = id(&v["runId"]);
+            f.upstream_session_id = id(&v["upstreamSessionId"]);
             f.attempt_id = id(&v["attemptId"]);
             f.turns = is_turn.then_some(1);
             let count = if request && v["providerRequestCount"].is_null() {
@@ -237,7 +308,14 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.output_tokens = n(&v["outputTokens"])?;
             f.cache_read_tokens = optional(&v["cacheReadTokens"])?;
             f.cache_write_tokens = optional(&v["cacheWriteTokens"])?;
-            f.model = id(&v["model"]);
+            f.model_provider_id = id(&v["modelProviderId"]);
+            f.model = id(&v["model"]).or_else(|| {
+                f.model_provider_id
+                    .as_deref()?
+                    .split_once("::")
+                    .map(|(_, model)| model.to_owned())
+            });
+            f.role = id(&v["role"]);
             f.pricing_source = id(&v["pricingSource"]);
             f.catalog_version = id(&v["catalogVersion"]);
             let fallback_basis = CostBasis::ApiActual;
@@ -316,6 +394,7 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
                 .checked_sub(f.cache_read_tokens)
                 .ok_or(())?;
             f.output_tokens = n(&u["output_tokens"])?;
+            f.cache_write_tokens = optional(&u["cache_write_input_tokens"])?;
             // The scanner subtracts a prior confirmed observation on this file generation.
         }
     }

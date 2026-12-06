@@ -211,10 +211,13 @@ impl PreparedEffect for Batch {
         _call: ProviderCall,
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
-        let port = self
+        let mut port = self
             .port
             .take()
             .ok_or(HostError("execution_admission_closed"))?;
+        // Each lane admits its canonical root through the Host. Keep the
+        // existing no-follow traversal for all descendants between checks.
+        port.confined_reads = true;
         Ok(Box::pin(async move {
             let local = cancel.child_token();
             let scans = Arc::new(Scans::default());
@@ -262,8 +265,8 @@ impl PreparedEffect for Batch {
                                 })?;
                                 let scan = scans.lock().map_err(|_| HostError("batch_worker_failed"))?
                                     .entry(path.clone()).or_default().clone();
-                                scan::search_with_files(&path, &workspace, &lane.args, &run, || {
-                                    scan.get_or_init(|| scan::files(&path, &run)).as_deref().map_err(|error| *error)
+                                scan::search_with_files(&path, &workspace, &lane.args, &run, true, || {
+                                    scan.get_or_init(|| scan::files(&path, &run, true)).as_deref().map_err(|error| *error)
                                 })
                             })();
                             match result {

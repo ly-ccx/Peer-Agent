@@ -114,9 +114,12 @@
     outline: none;
   }
   .workbench-resizer:hover::after,
-  .workbench-resizer:focus-visible::after,
   .workbench-resizer[data-active='true']::after {
     background: var(--azure-seal);
+  }
+  .workbench-resizer:focus-visible::after {
+    width: var(--ui-focus-width);
+    background: var(--ui-focus-color);
   }
   /* TabRail：内容区顶部的横向纯图标 tab。文字由原生 title tooltip 提供。
      高度与 .chat-header 同为 40px（border-box），底部分隔线必须画在同一条 Y 上。
@@ -160,7 +163,7 @@
   }
 
   .workbench-maximize-button:focus-visible {
-    outline: 2px solid var(--azure-seal);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: 1px;
   }
 
@@ -336,7 +339,7 @@
     font-size: var(--ui-font-caption, 11px);
     color: var(--graphite-fade);
     background: var(--control-fill);
-    border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
+    border: 1px solid transparent;
     border-radius: var(--ui-radius-control);
     white-space: nowrap;
   }
@@ -675,8 +678,8 @@
     box-shadow: none;
   }
   .workbench-diff-segment:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
 
   /* 源码视图：带行号槽的只读等宽代码视图（复用 diff 的排版语汇） */
@@ -955,8 +958,8 @@
     color: var(--graphite-base);
   }
   .workbench-toggle:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
 
   /* SidebarToggle：与右侧 WorkbenchToggle 对称、同规格，挂在 ChatHeader 左侧最前。 */
@@ -984,8 +987,8 @@
     color: var(--graphite-base);
   }
   .sidebar-toggle:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
 }
 
@@ -1098,7 +1101,8 @@
     text-align: left;
   }
   .resource-tab-select:focus-visible {
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: calc(-1 * var(--ui-focus-width));
   }
   .resource-tab-icon {
     flex: 0 0 auto;
@@ -1153,8 +1157,8 @@
   }
   .resource-tab-close:focus-visible,
   .resource-tab-action:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
   .resource-tab-close svg {
     width: 13px;
@@ -1235,8 +1239,8 @@
     cursor: default;
   }
   .browser-nav-btn:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
 
   /* 溢出菜单：对照 Codex 结构，P0 可点项 + 后续项 disabled */
@@ -1641,7 +1645,7 @@
     color: var(--graphite-mute);
   }
   .browser-address-input:focus {
-    border-color: var(--ui-focus-glow);
+    border-color: var(--ui-focus-color);
     box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
   }
   .browser-go-btn {
@@ -1840,8 +1844,8 @@
     color: var(--graphite-base);
   }
   .workbench-files-toolbar-btn:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
   .workbench-files-toolbar-btn:disabled {
     cursor: not-allowed;
@@ -1921,8 +1925,8 @@
   }
   .workbench-tree-draft-input:focus {
     outline: none;
-    border-color: var(--azure-seal);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--azure-seal) 25%, transparent);
+    border-color: var(--ui-focus-color);
+    box-shadow: 0 0 0 2px var(--ui-focus-glow);
   }
   .workbench-tree-draft-error {
     flex: 0 1 auto;
@@ -1965,7 +1969,7 @@
   .workbench-tree-row:focus-visible {
     outline: none;
     background: var(--ui-surface-hover, var(--chrome-hover));
-    border-color: var(--ui-selected-border, var(--azure-seal));
+    border-color: var(--ui-focus-color);
     box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
   }
   .workbench-tree-row[data-selected='true'] {
@@ -2053,7 +2057,7 @@
   .background-runtime-panel button { min-height: 32px; border: 0; border-radius: var(--ui-radius-control); background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 5px 8px; }
   .background-runtime-panel button:hover { background: var(--ui-surface-hover); }
   .background-runtime-panel button:disabled { opacity: .5; cursor: default; }
-  .background-runtime-panel button:focus-visible, .background-runtime-trigger:focus-visible, .background-runtime-panel summary:focus-visible { outline: 2px solid var(--ui-focus-ring); outline-offset: 2px; }
+  .background-runtime-panel button:focus-visible, .background-runtime-trigger:focus-visible, .background-runtime-panel summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
   .background-runtime-list { display: flex; flex-direction: column; gap: 4px; }
   .background-runtime-list .background-run-row { width: 100%; min-height: 52px; padding: 8px; text-align: left; border-radius: var(--ui-radius-row); }
   .background-run-row-heading { display: flex; align-items: baseline; gap: 12px; }
@@ -2086,7 +2090,7 @@
   .background-run-detail .background-run-destructive { color: var(--state-danger); }
   .background-run-detail .background-run-confirm { border: 0; margin: 0; padding: 0; }
   .background-run-confirm > button + button { margin-left: 8px; }
-  .background-run-detail summary:focus-visible, .background-run-detail button:focus-visible { outline: 2px solid var(--azure-seal); outline-offset: 2px; }
+  .background-run-detail summary:focus-visible, .background-run-detail button:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
   .background-run-detail dd { margin: 4px 0 12px; }
   .background-run-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--ui-font-meta); }
   .background-run-output { max-height: 180px; overflow: auto; }
@@ -2307,8 +2311,8 @@
     color: var(--graphite-base);
   }
   .task-monitor-close:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 2px var(--ui-focus-glow);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
 
   .task-monitor-scroll {
@@ -2367,7 +2371,7 @@
     background: color-mix(in srgb, var(--chrome-hairline) 32%, transparent);
   }
   .task-monitor-row--action:focus-visible {
-    outline: 2px solid var(--ui-focus-glow);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: 1px;
   }
 

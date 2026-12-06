@@ -54,30 +54,45 @@ export function createDesktopInputPrediction({ getSettings, listModels, conversa
     return conversationStore.listConversations({ roles: ['default', 'project_agent', 'work_session'], includeMessageCount: false })
       .find(row => row.id === conversationId) ?? null;
   }
-  function readSnapshot(request) {
+  async function readSnapshot(request) {
     const settings = getSettings();
     const meta = readConversationMeta(request.conversationId);
     if (!meta || meta.status === 'archived' || meta.role === 'work_session') return null;
-    const bot = getProjectAgent()?.projectAccess?.directory?.get(request.workspaceId);
+    const agent = getProjectAgent();
+    const directory = agent?.projectAccess?.directory;
+    const bot = directory?.readIdentity
+      ? directory.readIdentity(request.workspaceId)
+      : directory?.get(request.workspaceId);
     let workspacePath, policy;
     if (request.surface === 'desktop_bot') {
       if (!bot?.ok || bot.profile.agentConversationId !== request.conversationId) return null;
       workspacePath = bot.path; policy = bot.profile.modelPolicy;
-      const activity = getProjectAgent()?.host?.runnerFor?.(request.workspaceId)?.activity?.();
-      if (bot.item?.state?.needsYou > 0 || activity && !['done', 'error', 'stopped', 'disposed'].includes(activity.phase)) return { blocked: true, reason: 'decision_or_reply' };
+      const activity = agent?.host?.runnerFor?.(request.workspaceId)?.activity?.();
+      if (activity && !['done', 'error', 'stopped', 'disposed'].includes(activity.phase)) {
+        return { blocked: true, reason: 'decision_or_reply' };
+      }
     } else {
       if (meta.role && meta.role !== 'default') return null;
       const workspace = settings.workspaces?.find(row => row.id === request.workspaceId && row.path === meta.workspacePath);
       if (!workspace) return null;
       workspacePath = workspace.path;
       policy = bot?.ok ? bot.profile.modelPolicy : undefined;
-      if (bot?.ok && bot.item?.state?.needsYou > 0) return { blocked: true, reason: 'decision' };
     }
     if (!workspacePath || isBusy(request.conversationId)) return { blocked: true, reason: 'replying' };
-    const history = readHistory(request.conversationId);
-    if (!history?.messages?.length || history.messages.at(-1)?.incomplete) return null;
     const explicit = policy?.overrides?.input_predictor ?? settings.modelRouting?.roles?.input_predictor;
     if (!explicit) return { blocked: true, reason: 'model_unconfigured' };
+    if (bot?.ok) {
+      const current = bot.item ? bot : await (directory.getAsync
+        ? directory.getAsync(request.workspaceId)
+        : directory.get(request.workspaceId));
+      if (!current?.ok) return null;
+      if (current.item?.state?.needsYou > 0) {
+        return { blocked: true, reason: request.surface === 'desktop_bot' ? 'decision_or_reply' : 'decision' };
+      }
+      if (isBusy(request.conversationId)) return { blocked: true, reason: 'replying' };
+    }
+    const history = readHistory(request.conversationId);
+    if (!history?.messages?.length || history.messages.at(-1)?.incomplete) return null;
     const routing = settings.modelRouting ?? {};
     const resolved = resolveRoleRoute({ role: 'input_predictor', providers: listModels(), routing,
       projectPolicy: policy, requiredContextTokens: 4096 });

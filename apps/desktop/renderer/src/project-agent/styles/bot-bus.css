@@ -19,7 +19,7 @@
   padding: 0 var(--space-2);
   min-width: 0;
   max-width: 100%;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--paper-sheet);
   color: var(--graphite-base);

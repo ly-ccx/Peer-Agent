@@ -983,13 +983,11 @@ impl SessionSupervisor {
         hub: &CoordinationHub,
     ) -> Result<(), ProjectError> {
         let ledger = hub.read_state(workspace)?;
-        for mut plan in self.list_workspace_plans(workspace) {
-            if plan["runner"]["blockedReason"] != "waiting_parent_agent"
-                || plan["delegationOrigin"]["coordinationRequestId"].is_string()
-                || stopped(&plan)
-            {
-                continue;
-            }
+        for mut plan in self.workspace_plans_matching(workspace, |plan| {
+            plan["runner"]["blockedReason"] == "waiting_parent_agent"
+                && !plan["delegationOrigin"]["coordinationRequestId"].is_string()
+                && !stopped(plan)
+        }) {
             let origin = &plan["delegationOrigin"];
             let (Some(id), Some(question)) = (
                 origin["agentWaitMessageId"].as_str(),
@@ -1104,7 +1102,9 @@ impl SessionSupervisor {
     pub(crate) fn recover_parent_coordination(&self, workspace: &str) -> Result<(), ProjectError> {
         let _transition = self.transition_lock()?;
         let hub = self.coordination_hub()?;
-        for mut plan in self.list_workspace_plans(workspace) {
+        for mut plan in self.workspace_plans_matching(workspace, |plan| {
+            plan["delegationOrigin"]["phase"] == "coordination_dispatch_pending"
+        }) {
             self.finish_parent_dispatch(&mut plan)?;
         }
         self.adopt_legacy_parent_questions_locked(workspace, hub)?;
@@ -1164,7 +1164,8 @@ impl SessionSupervisor {
         if !hub.has_parent_protocol(workspace) || !hub.holds(workspace) {
             return Ok(vec![]);
         }
-        let state = hub.read_state(workspace)?;
+        let snapshot = hub.read_shared_snapshot(workspace)?;
+        let state = &snapshot.state;
         let mut ready = Vec::new();
         for wake in state["parentCoordination"]["wakes"]
             .as_object()

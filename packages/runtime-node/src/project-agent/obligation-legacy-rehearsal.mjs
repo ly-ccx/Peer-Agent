@@ -6,7 +6,7 @@ import { createExecutionScheduler } from './execution-scheduler.mjs';
 import { createExecutionObligationService } from './execution-obligation.mjs';
 import { createDelegationProvider } from './delegation-provider.mjs';
 import { validateDelegationInput } from './tool-specs.mjs';
-import { obligationLogPath } from './obligation-log.mjs';
+import { flushObligationLog, obligationLogPath } from './obligation-log.mjs';
 
 const epoch = 'syn-host-now:2026-11-07T09:40:00.000Z';
 const oldEpoch = 'syn-host-old:2026-11-07T08:00:00.000Z';
@@ -133,5 +133,6 @@ export async function rehearseLegacyObligations({ rootDir, bridgeSupervisor = nu
   } finally {
     scheduler.close();
     store.close();
+    await flushObligationLog();
   }
 }

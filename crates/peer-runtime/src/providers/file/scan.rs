@@ -2,10 +2,45 @@
 //! ordering; directory presentation uses the process locale.
 use super::*;
 use locale::FileLocale;
+use std::time::{Duration, Instant};
 pub(super) const ITEMS: usize = 16384;
 pub(super) const PATH_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const RESULT_BYTES: usize = 256 * 1024;
 pub(super) const SEARCH_BYTES: usize = 1_000_000;
+const ADMISSION_BATCH_ITEMS: usize = 64;
+const ADMISSION_BATCH_TIME: Duration = Duration::from_millis(20);
+
+struct AdmissionChecks<'a> {
+    run: &'a RunGuard,
+    remaining: usize,
+    deadline: Instant,
+    batched: bool,
+}
+
+impl<'a> AdmissionChecks<'a> {
+    fn new(run: &'a RunGuard, batched: bool) -> Self {
+        Self {
+            run,
+            remaining: 0,
+            deadline: Instant::now(),
+            batched,
+        }
+    }
+
+    fn before_item(&mut self) -> Result<bool, HostError> {
+        // Stop is checked on every item. Each batch boundary rechecks the
+        // current Host grant, including any change to policy or source.
+        self.run.cancel()?;
+        let recheck = !self.batched || self.remaining == 0 || Instant::now() >= self.deadline;
+        if recheck {
+            self.run.check()?;
+            self.remaining = ADMISSION_BATCH_ITEMS;
+            self.deadline = Instant::now() + ADMISSION_BATCH_TIME;
+        }
+        self.remaining -= 1;
+        Ok(recheck)
+    }
+}
 
 #[cfg(test)]
 pub(crate) static SCANNED_DIRECTORIES: std::sync::Mutex<Option<(PathBuf, Vec<PathBuf>)>> =
@@ -194,7 +229,7 @@ pub(super) fn skip_directory(name: &std::ffi::OsStr) -> bool {
     .any(|excluded| name == *excluded)
 }
 
-pub(super) fn files(path: &Path, run: &RunGuard) -> Result<Vec<PathBuf>, HostError> {
+pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<PathBuf>, HostError> {
     run.check()?;
     let meta = std::fs::metadata(path).map_err(|_| HostError("file_unavailable"))?;
     if meta.is_file() {
@@ -206,8 +241,9 @@ pub(super) fn files(path: &Path, run: &RunGuard) -> Result<Vec<PathBuf>, HostErr
     let mut budget = Budget::default();
     let mut pending = vec![path.to_owned()];
     let mut files = Vec::new();
+    let mut checks = AdmissionChecks::new(run, batched);
     while let Some(dir) = pending.pop() {
-        run.check()?;
+        checks.before_item()?;
         #[cfg(test)]
         if let Some((root, dirs)) = SCANNED_DIRECTORIES.lock().unwrap().as_mut()
             && dir.starts_with(root)
@@ -248,7 +284,9 @@ pub(super) fn search(
     args: &Value,
     run: &RunGuard,
 ) -> Result<Value, HostError> {
-    search_with_files(path, workspace, args, run, || files(path, run))
+    search_with_files(path, workspace, args, run, false, || {
+        files(path, run, false)
+    })
 }
 
 pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
@@ -256,6 +294,7 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
     workspace: &Path,
     args: &Value,
     run: &RunGuard,
+    batched: bool,
     files: impl FnOnce() -> Result<F, HostError>,
 ) -> Result<Value, HostError> {
     let query = string(args, "query")?;
@@ -276,17 +315,32 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
     };
     let mut matches = Vec::new();
     let mut bytes = 0usize;
-    for file in files()?.as_ref() {
-        run.check()?;
+    let mut checks = AdmissionChecks::new(run, batched);
+    #[cfg(unix)]
+    let mut parent_handle = None;
+    let files = files()?;
+    for file in files.as_ref() {
+        let _rechecked = checks.before_item()?;
         if matches.len() >= maximum {
             break;
         }
         // Per-file read errors are skipped by the original search algorithm.
         // Cancellation and the overall result budget stay outside this branch.
-        let Ok(raw) = run
-            .open_read(file)
-            .and_then(|mut file| read_handle_bytes(&mut file, SEARCH_BYTES))
-        else {
+        #[cfg(unix)]
+        let handle = if batched && run.port.confined_reads {
+            // The directory descriptor pins the already opened parent. An
+            // ancestor replaced by a link cannot redirect subsequent opens.
+            // Walk the current path again after every grant checkpoint.
+            if _rechecked {
+                parent_handle = None;
+            }
+            open_batched(file, &mut parent_handle)
+        } else {
+            run.open_read(file)
+        };
+        #[cfg(windows)]
+        let handle = run.open_read(file);
+        let Ok(raw) = handle.and_then(|mut file| read_handle_bytes(&mut file, SEARCH_BYTES)) else {
             continue;
         };
         let content = String::from_utf8_lossy(&raw);
@@ -324,4 +378,21 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
     let result = json!({"query":query,"path":display(workspace,path),"matchCount":matches.len(),"truncated":matches.len()>=maximum,"matches":matches});
     bounded(&result)?;
     Ok(result)
+}
+
+#[cfg(unix)]
+fn open_batched<'a>(
+    file: &'a Path,
+    opened_parent: &mut Option<(&'a Path, std::fs::File)>,
+) -> Result<std::fs::File, HostError> {
+    let parent = file.parent().ok_or(HostError("invalid_path"))?;
+    if let Some((path, directory)) = opened_parent
+        && *path == parent
+    {
+        return open_child(directory, file);
+    }
+    let directory = target::directory(parent)?;
+    let handle = open_child(&directory, file);
+    *opened_parent = Some((parent, directory));
+    handle
 }

@@ -1390,7 +1390,7 @@ impl ProjectHostRuntime {
             ) => result,
         };
         let bot_model = match model_result {
-            Ok(Ok((model, _))) => {
+            Ok(Ok(model)) => {
                 self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Model]);
                 model
             }
@@ -1437,27 +1437,31 @@ impl ProjectHostRuntime {
             }
         };
 
-        let (worker_sel, verifier_model) = tokio::select! {
-            biased;
-            _ = turn_cancel.cancelled() => return,
-            result = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT, async {
-                let worker = self.worker_selection_json(workspace_id, &turn_cancel).await;
-                let profile = self.host.profiles().read(workspace_id);
-                let verifier = if has_role_model_config(
-                    &self.data_home, "verifier", profile.as_ref().and_then(|p| p.model_policy.as_ref()),
-                ) {
-                    self.load_model_for_role(workspace_id, "verifier", &turn_cancel).await.ok().map(|(model, _)| model)
-                } else { None };
-                (worker, verifier)
-            }) => match result {
-                Ok((worker, verifier)) => (worker, verifier.unwrap_or_else(|| bot_model.clone())),
-                Err(_) => {
-                    turn_cancel.cancel();
-                    self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
-                    self.pause_after_failure(workspace_id);
-                    return;
-                }
-            },
+        let (worker_sel, verifier_model) = if let Some(bot_model) = bot_model.as_ref() {
+            tokio::select! {
+                biased;
+                _ = turn_cancel.cancelled() => return,
+                result = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT, async {
+                    let worker = self.worker_selection_json(workspace_id, &turn_cancel).await;
+                    let profile = self.host.profiles().read(workspace_id);
+                    let verifier = if has_role_model_config(
+                        &self.data_home, "verifier", profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                    ) {
+                        self.load_model_for_role(workspace_id, "verifier", &turn_cancel).await.ok().map(|(model, _)| model)
+                    } else { None };
+                    (worker, verifier)
+                }) => match result {
+                    Ok((worker, verifier)) => (worker, Some(verifier.unwrap_or_else(|| bot_model.clone()))),
+                    Err(_) => {
+                        turn_cancel.cancel();
+                        self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
+                        self.pause_after_failure(workspace_id);
+                        return;
+                    }
+                },
+            }
+        } else {
+            (Value::Null, None)
         };
         // The serialized workspace pump owns one stop token for the whole chain.
         // External wakes cannot replace it or run a concurrent slice.
@@ -1469,7 +1473,7 @@ impl ProjectHostRuntime {
                     Arc::clone(&slice),
                     Box::pin(self.host.tick_foreground_after_delivery(
                         workspace_id,
-                        (&bot_model, Some(&verifier_model)),
+                        (bot_model.as_ref(), verifier_model.as_ref()),
                         worker_sel.clone(),
                         &turn_cancel,
                         prepared.take(),
@@ -1901,16 +1905,30 @@ impl ProjectHostRuntime {
         conversation: Option<&str>,
         prepared: Option<&peer_project_agent::host::PreparedInputDelivery>,
         cancel: &CancellationToken,
-    ) -> Result<(NativeModel, Option<String>), RoleLoadFailure> {
+    ) -> Result<Option<NativeModel>, RoleLoadFailure> {
+        use peer_protocol::runtime_harness::RuntimeKind;
+        let profile = self
+            .host
+            .profiles()
+            .read_strict(workspace)
+            .map_err(|e| e.code.to_owned())?;
+        let requested = prepared
+            .and_then(|p| p.first_runtime_override())
+            .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
         if let (Some(delivery), Some(cid)) = (prepared, conversation)
             && let Some(frozen) = delivery
                 .frozen_input_runtime(self.host.conversations(), cid)
                 .map_err(|e| e.code.to_owned())?
-            && let Some(id) = frozen.model_provider_id
         {
-            if frozen.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
+            if frozen.run_runtime_kind == RuntimeKind::Codex {
+                return Ok(None);
+            }
+            if frozen.run_runtime_kind != RuntimeKind::Peer {
                 return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
             }
+            let id = frozen
+                .model_provider_id
+                .ok_or_else(|| RoleLoadFailure::Model("frozen_model_unavailable".into()))?;
             let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
             let model = if let Some(loader) = &self.model_loader {
                 loader(
@@ -1928,7 +1946,10 @@ impl ProjectHostRuntime {
                     .await
                     .map_err(|e| e.code.to_owned())?
             };
-            return Ok((model, Some(id)));
+            return Ok(Some(model));
+        }
+        if requested.is_some_and(|binding| binding.kind == RuntimeKind::Codex) {
+            return Ok(None);
         }
         self.prepare_role_model(
             workspace,
@@ -1938,6 +1959,7 @@ impl ProjectHostRuntime {
             cancel,
         )
         .await
+        .map(|(model, _)| Some(model))
     }
 
     async fn load_worker_model(

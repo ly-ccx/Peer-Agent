@@ -84,7 +84,7 @@
   z-index: 1;
   max-width: calc(100% - 28px);
   padding: var(--space-2);
-  border: 1px solid var(--ui-border-subtle);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control-compact);
   background: var(--ui-surface-elevated);
   font-size: var(--ui-font-meta);
@@ -195,7 +195,7 @@
 }
 .resource-document-path-card, .resource-delivery-tools {
   padding: 9px 11px;
-  border: 1px solid var(--ui-border-subtle);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control-compact);
   background: var(--control-fill);
   color: var(--graphite-soft);

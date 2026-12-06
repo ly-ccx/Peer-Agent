@@ -1,6 +1,6 @@
 {
   "name": "peer-agent",
-  "version": "0.1.0-rc.52",
+  "version": "0.1.0-rc.53",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.22.0",
@@ -8,7 +8,7 @@
     "dev": "pnpm --filter @peer-agent/desktop dev",
     "obligation:rehearse": "node scripts/obligation-legacy-rehearsal.mjs",
     "build": "pnpm -r --workspace-concurrency=1 build",
-    "ui:check": "node scripts/check-ui-conventions.mjs && node --test apps/desktop/renderer/src/styles/css-variables.test.ts apps/desktop/renderer/src/styles/visual-contract.test.ts apps/desktop/renderer/src/automations/automationI18n.test.ts",
+    "ui:check": "node scripts/check-ui-conventions.mjs && node --test scripts/check-ui-conventions.test.mjs apps/desktop/renderer/src/styles/frostTokenContract.test.ts apps/desktop/renderer/src/styles/css-variables.test.ts apps/desktop/renderer/src/styles/visual-contract.test.ts apps/desktop/renderer/src/automations/automationI18n.test.ts",
     "ui:test": "node --test scripts/check-ui-conventions.test.mjs apps/desktop/scripts/shared-ui-convention-checks.test.mjs",
     "test": "pnpm ui:test && pnpm -r --if-present test && pnpm marketplace:test && pnpm changelog:test && pnpm upgrade:test",
     "upgrade:test": "node --test scripts/rc-upgrade-matrix.test.mjs",
@@ -40,6 +40,8 @@
     "dist:linux": "pnpm build && pnpm --filter @peer-agent/desktop dist:linux",
     "check": "pnpm architecture:check && pnpm typecheck && pnpm build:core",
     "dev:lab": "pnpm --filter @peer-agent/desktop run dev:lab",
+    "release:precheck:realworld": "node scripts/release/pre-release-realworld-gate.mjs",
+    "qa:release:realworld": "node scripts/release/pre-release-realworld-gate.mjs",
     "qa:product:capture": "node scripts/product-regression.mjs --capture",
     "qa:product:verify": "node scripts/product-regression.mjs --verify",
     "qa:product:test": "node --test scripts/product-regression.test.mjs scripts/rc-stream-command.test.mjs"

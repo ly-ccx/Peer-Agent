@@ -192,13 +192,13 @@ impl PageBuilder {
         if reversed.is_empty() {
             return Ok(());
         }
-        self.records += 1;
-        self.oldest = Some(start);
         reversed.reverse();
         let text = std::str::from_utf8(reversed).map(javascript_trim);
         if text.as_ref().is_ok_and(|s| s.is_empty()) {
             return Ok(());
         }
+        self.records += 1;
+        self.oldest = Some(start);
         let raw = match text {
             Ok(text) => match decode_json_bounded(text.as_bytes(), self.remaining) {
                 Ok(decoded) => {

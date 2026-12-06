@@ -3,8 +3,8 @@ import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
 import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageDailyBucket, UsageDailySourceBucket } from '@peer-agent/protocol';
 import {
-  activeDays, activityTotals, balanceTotals, formatMoney, hasQuotaAlert, localLogOff,
-  quotaItems, quotaTone, type ChannelUsage,
+  activeDays, activityTotals, balanceTotals, currencyAmounts, formatMoney, hasQuotaAlert, localLogOff,
+  needsBudgetSetup, quotaItems, quotaTone, type ChannelUsage,
 } from './usageQuotaModel.ts';
 
 const emptyLayer = { status: 'unavailable', freshness: 'unavailable' } as const;
@@ -89,4 +89,59 @@ test('cost activity keeps currency and settlement basis independent', () => {
   const total = activityTotals([day]);
   assert.deepEqual(total.apiActual, { USD: 2, CNY: 12 });
   assert.deepEqual(total.subscriptionEquivalent, { USD: 7 });
+  assert.deepEqual(currencyAmounts({ CNY: 12, USD: 2 }, 'en-US'), ['$2.00', '¥12.00']);
+  assert.deepEqual(currencyAmounts({ CNY: 12 }, 'en-US'), ['¥12.00']);
+});
+
+test('cache gauge uses the selected days and the ratio of summed input counts', () => {
+  const day = (inputTokens: number, cacheReadTokens: number, codex = false): UsageDailyBucket => ({
+    ...days[0],
+    bySource: {
+      peer: { ...usage(10, 0), inputTokens, cacheReadTokens, cacheWriteTokens: 100 },
+      ...(codex ? { codex: { ...usage(45, null), inputTokens: 45, cacheReadTokens: 0 } } : {}),
+    },
+  });
+  const buckets = [day(12, 0), day(7, 36, true)];
+  assert.equal(activityTotals(buckets, 'peer').cacheHitRate, 100 * 36 / 55);
+  assert.equal(activityTotals(buckets).cacheHitRate, 36);
+  assert.equal(activityTotals(activeDays(buckets, 'daily'), 'peer').cacheHitRate, 100 * 36 / 43);
+  assert.equal(activityTotals([day(0, 0)], 'peer').cacheHitRate, undefined);
+  assert.equal(activityTotals([day(12, 0)], 'peer').cacheHitRate, 0);
+});
+
+test('budget setup follows the known channel limits without guessing balances or missing data', () => {
+  const account = (limit: string | null, percentUsed: number | null) => quotaItems([channel({
+    ...empty,
+    l4: { status: 'observed', budget: { localBudget: {
+      estimatedSpendUsd: '14.82', effectiveLimitUsd: limit, percentUsed, coverage: 'complete',
+    } } } as UnifiedUsageSnapshot['l4'],
+  })]);
+  assert.equal(needsBudgetSetup([], true, false), false);
+  assert.equal(needsBudgetSetup([], false, true), false);
+  assert.equal(needsBudgetSetup([], false, false), true);
+  assert.equal(needsBudgetSetup(account(null, null), false, false), true);
+  assert.equal(needsBudgetSetup(account('50', null), false, false), false);
+  assert.equal(account('50', null)[0]?.remaining, undefined);
+  const budget = account('50', 29.64)[0];
+  assert.equal(Math.round(budget!.remaining!), 70);
+  assert.equal(budget?.currency, 'USD');
+  const unreadable = channel(empty);
+  const pending = quotaItems([{ ...unreadable, provider: { ...unreadable.provider, spendBudget: { enabled: true } } }]);
+  assert.equal(needsBudgetSetup(pending, false, false), false);
+  assert.equal(pending[0]?.remaining, undefined);
+  assert.equal(pending[0]?.unavailable, true);
+});
+
+test('expired official windows have no remaining percentage or burn-rate warning', () => {
+  const sampleEnd = Date.parse('2026-12-06T10:00:00Z') / 1000;
+  const windows = [{
+    window: { window: '5h', remainingPercent: 82, resetsAt: sampleEnd + 3600 },
+    burnRate: { kind: 'prediction', sampleEnd, estimatedLimitAt: sampleEnd + 1800 },
+  }];
+  const channels = [channel({ ...empty, l3: { status: 'observed', windows } }, 'codex')];
+  assert.equal(quotaItems(channels, (sampleEnd + 500) * 1000)[0]?.fast, true);
+  assert.equal(quotaItems(channels, (sampleEnd + 1300) * 1000)[0]?.fast, false);
+  const expired = quotaItems(channels, (sampleEnd + 3600) * 1000)[0];
+  assert.equal(expired?.remaining, undefined);
+  assert.equal(expired?.fast, false);
 });

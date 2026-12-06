@@ -9,14 +9,15 @@
 
 use crate::matter::ConversationThreadTarget;
 use crate::{ProjectError, atomic_write, is_valid_input_id, is_valid_workspace_id, now_iso};
-use peer_store::{ConversationStore, DirectoryLock};
+use peer_store::{ConversationStore, DirectoryLock, SourceRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -234,6 +235,7 @@ impl PendingProbe {
 
 pub struct InputQueue {
     runtime_root: PathBuf,
+    idle_sources: Mutex<HashMap<String, (SourceRevision, SourceRevision)>>,
 }
 
 fn has_user_content(text: &str, attachments: Option<&[Value]>) -> bool {
@@ -255,14 +257,13 @@ fn optional_history_token(value: Option<&str>) -> Option<String> {
 
 impl InputQueue {
     pub fn new(data_home: impl AsRef<Path>) -> Self {
-        Self {
-            runtime_root: data_home.as_ref().join("project-runtime"),
-        }
+        Self::from_runtime_root(data_home.as_ref().join("project-runtime"))
     }
 
     pub fn from_runtime_root(runtime_root: impl AsRef<Path>) -> Self {
         Self {
             runtime_root: runtime_root.as_ref().to_path_buf(),
+            idle_sources: Mutex::default(),
         }
     }
 
@@ -627,7 +628,50 @@ impl InputQueue {
         Ok((delivered, executed))
     }
 
+    fn probe_sources(&self, workspace_id: &str) -> Option<(SourceRevision, SourceRevision)> {
+        // A remembered empty result is a scheduling hint only. Delivery and
+        // mutation still check the live queue under their existing ownership rules.
+        let queue = self.queue_file(workspace_id).ok()?;
+        let cursor = self.cursor_file(workspace_id).ok()?;
+        Some((
+            SourceRevision::read(&queue).ok()?,
+            SourceRevision::read(&cursor).ok()?,
+        ))
+    }
+
+    fn is_known_empty(
+        &self,
+        workspace_id: &str,
+        sources: Option<&(SourceRevision, SourceRevision)>,
+    ) -> bool {
+        sources.is_some_and(|sources| {
+            self.idle_sources
+                .lock()
+                .is_ok_and(|cache| cache.get(workspace_id) == Some(sources))
+        })
+    }
+
+    fn remember_empty(
+        &self,
+        workspace_id: &str,
+        sources: Option<(SourceRevision, SourceRevision)>,
+    ) {
+        if let Some(sources) = sources
+            && self.probe_sources(workspace_id).as_ref() == Some(&sources)
+            && let Ok(mut cache) = self.idle_sources.lock()
+        {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(workspace_id.to_owned(), sources);
+        }
+    }
+
     pub fn pending_probe(&self, workspace_id: &str) -> PendingProbe {
+        let sources = self.probe_sources(workspace_id);
+        if self.is_known_empty(workspace_id, sources.as_ref()) {
+            return PendingProbe::Empty;
+        }
         match self.delivery_snapshot(workspace_id) {
             Ok((inputs, cursor, delivered, executed)) => {
                 let unread = inputs.len() - delivered;
@@ -637,6 +681,7 @@ impl InputQueue {
                         .filter(|item| !cursor.completed_input_ids.contains(&item.input_id))
                         .count();
                 if count == 0 {
+                    self.remember_empty(workspace_id, sources);
                     PendingProbe::Empty
                 } else {
                     PendingProbe::Pending { count, unread }
@@ -663,11 +708,27 @@ impl InputQueue {
         workspace_id: &str,
         mut can_execute: impl FnMut(&ProjectInput) -> bool,
     ) -> Result<bool, ProjectError> {
+        let sources = self.probe_sources(workspace_id);
+        if self.is_known_empty(workspace_id, sources.as_ref()) {
+            return Ok(false);
+        }
         let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
-        Ok(inputs.len() > delivered
-            || inputs[executed..delivered].iter().any(|input| {
-                !cursor.completed_input_ids.contains(&input.input_id) && can_execute(input)
-            }))
+        if inputs.len() > delivered {
+            return Ok(true);
+        }
+        let mut any_pending = false;
+        for input in &inputs[executed..delivered] {
+            if !cursor.completed_input_ids.contains(&input.input_id) {
+                any_pending = true;
+                if can_execute(input) {
+                    return Ok(true);
+                }
+            }
+        }
+        if !any_pending {
+            self.remember_empty(workspace_id, sources);
+        }
+        Ok(false)
     }
 
     /// Keep input submission and delivery on one side of a context boundary.

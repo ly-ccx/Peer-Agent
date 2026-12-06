@@ -201,7 +201,7 @@
   gap: 5px;
   min-height: 30px;
   padding: 4px 10px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--control-fill);
   color: var(--graphite-soft);
@@ -223,7 +223,6 @@
 
 .personalization-preset-chip[aria-pressed='true'] {
   background: var(--chrome-keycap-bg);
-  border-color: var(--chrome-keycap-border);
   color: var(--chrome-keycap-fg);
 }
 

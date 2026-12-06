@@ -1,5 +1,6 @@
 import { setBotTheme } from './bot-theme-settings.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
+import { checkBotSidebarGeometry } from './bot-sidebar-geometry-checks.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 
@@ -11,6 +12,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
   const nativeGlass = await page.evaluate(() => document.documentElement.dataset.vibrancy === 'true');
   const cases = [];
   const settingsCases = [];
+  const sidebarCases = [];
   const openAppearance = async () => {
     await page.locator('.bot-settings-button').click();
     await page.getByRole('button', { name: '外观', exact: true }).click();
@@ -83,11 +85,12 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
           shell.append(probe); const expected = getComputedStyle(probe).backgroundColor; probe.remove();
           const canvas = shell.closest('.bot-resource-layout') ?? shell;
           const column = shell.querySelector('.bot-column'), main = shell.querySelector('.bot-main');
-          const c = column.getBoundingClientRect(), m = main.getBoundingClientRect(), s = shell.getBoundingClientRect();
+          const toolbar = column.querySelector('.bot-sidebar-utilbar').getBoundingClientRect();
+          const m = main.getBoundingClientRect(), s = shell.getBoundingClientRect();
           return { background: getComputedStyle(canvas).backgroundColor, expected, transparencyReduced,
             resourceHost: canvas !== shell, innerBackground: getComputedStyle(shell).backgroundColor,
             sidebar: getComputedStyle(column).backgroundColor, divider: getComputedStyle(column).borderRightWidth, radius: parseFloat(getComputedStyle(main).borderRadius),
-            gap: m.left - c.right, top: m.top - s.top, shellWidth: shell.clientWidth, scrollWidth: shell.scrollWidth,
+            gap: m.left - toolbar.right, top: m.top - s.top, shellWidth: shell.clientWidth, scrollWidth: shell.scrollWidth,
             fits: shell.scrollWidth <= shell.clientWidth };
         }, material);
         assert.ok(actual.fits, JSON.stringify({ width, theme, material, ...actual }));
@@ -100,6 +103,9 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
         }
         cases.push({ width, theme, material, nativeGlass, ...actual });
         await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `window-material-${material}-${width}-${theme}.png`) });
+        if (nativeGlass && material === 'glass') {
+          sidebarCases.push({ theme, width, ...await checkBotSidebarGeometry(page) });
+        }
         if (width === 1280 && theme === 'dark' && material === 'glass') {
           await page.getByRole('button', { name: '机器人设置', exact: true }).click();
           const dock = page.locator(BOT_DETAIL_SURFACE); await dock.waitFor();
@@ -135,7 +141,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
       await closeAppearance();
       await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'window-material-reduced-760-light.png') });
     } finally { await cdp.send('Emulation.setEmulatedMedia', { features: [] }); await cdp.detach(); }
-    report.windowMaterial = { passed: true, cases, settingsCases, settingsKeyboard: nativeGlass, settingsPersisted: nativeGlass,
+    report.windowMaterial = { passed: true, cases, settingsCases, sidebarCases, settingsKeyboard: nativeGlass, settingsPersisted: nativeGlass,
       reducedTransparency: true, nativeGlass, scope: 'Production appearance IPC and renderer over an isolated home; native desktop blur compositing needs visual review' };
   } finally {
     if (await page.locator('.app-settings-page').count()) await closeAppearance();

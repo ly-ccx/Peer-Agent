@@ -1,6 +1,6 @@
 {
   "name": "@peer-agent/gateway",
-  "version": "0.0.12",
+  "version": "0.1.0-rc.53",
   "private": true,
   "type": "module",
   "description": "Authenticated device and project relay; execution and authorization remain on the device.",

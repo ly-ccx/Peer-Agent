@@ -119,6 +119,7 @@ impl SessionSupervisor {
     pub(crate) fn recover_orphan_verifications(
         &self,
         workspace_id: &str,
+        candidates: &[Value],
         holds_lease: impl Fn() -> bool,
     ) -> Result<usize, ProjectError> {
         // A poisoned transition lock still serializes the narrow reread-and-repair path.
@@ -130,8 +131,17 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let mut count = 0;
-        for mut plan in self.list_workspace_plans(workspace_id) {
-            if self.recover_verification(&mut plan)? {
+        for candidate in candidates {
+            if candidate["delegationOrigin"]["phase"] != "verifying" {
+                continue;
+            }
+            let Some(id) = candidate["planId"].as_str() else {
+                continue;
+            };
+            if let Ok(mut plan) = self.read_plan(id)
+                && plan["delegationOrigin"]["workspaceId"] == workspace_id
+                && self.recover_verification(&mut plan)?
+            {
                 count += 1;
             }
         }

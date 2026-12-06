@@ -9,7 +9,7 @@ Connect a model and start chatting with **Peer**, the built-in global Bot pinned
 
 Give a repository or working folder its own **Project Bot** to carry its rules, decisions and history forward. Ask the Bot to work within your permissions using files, the shell, the web or connected Skills and MCP tools. It can act directly or delegate to a background worker.
 
-> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.52`** release candidate. Stable `0.0.18` uses the classic interface. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
+> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.53`** release candidate. Stable `0.0.18` uses the classic interface. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
@@ -124,9 +124,9 @@ Desktop and the native CLI/TUI share the same local Rust Core. The core builds f
 
 Files, project memory, credentials and permission records are managed on your machine. A cloud model receives the context Peer admits to its request. Shell input diagnostics identify rejected input so a worker can correct it, and recovery retains the record of interrupted work. Review the tool receipt when any outcome is uncertain.
 
-Choose the built-in Peer engine, local Codex App-Server, local Claude Code or a configured ACP agent for a Bot. The Desktop composer can switch available engines for the next turn, and Claude Code tool actions can be approved in Peer. [Execution engines guide](docs/docs.html#execution-engines)
+Choose the built-in Peer engine, local Codex App-Server, local Claude Code or a configured ACP agent for a Bot. The Desktop composer can switch available engines for the next turn, and eligible Codex and Claude Code tool actions can be approved in Peer. [Execution engines guide](docs/docs.html#execution-engines)
 
-Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. See quota windows, reset times, activity and channel budgets. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
+Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. See quota windows, reset times, daily activity and channel budgets. Open **Settings → Usage** for trends, a heatmap and attribution breakdowns. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
 
 ## Develop and extend
 

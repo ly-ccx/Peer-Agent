@@ -101,7 +101,7 @@
 }
 
 .bot-util-btn:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 
@@ -139,8 +139,8 @@
   place-items: center;
   padding: 0;
   color: var(--graphite-soft);
-  background: var(--chrome-canvas);
-  border: 1px solid var(--chrome-hairline);
+  background: transparent;
+  border: 0;
   border-radius: var(--ui-radius-circle);
   appearance: none;
   cursor: pointer;
@@ -408,6 +408,15 @@
   background: var(--chrome-glass-hover);
 }
 
+.bot-list:focus-visible:has(.bot-row.is-highlighted) {
+  outline: none;
+}
+
+.bot-list:focus-visible .bot-row.is-highlighted {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
+}
+
 /* A × G 黄金分层：多行 Bot 选中态使用 A 液态受光玻璃（久看不刺眼） */
 .bot-row.is-open {
   background: var(--chrome-glass-row-active);
@@ -501,7 +510,7 @@
 }
 
 .bot-badge:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 
@@ -746,10 +755,10 @@
   gap: 5px;
   height: 30px;
   padding: 0 10px;
-  border: 1px solid color-mix(in srgb, var(--state-confirm) 34%, var(--chrome-hairline));
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
-  background: var(--state-warn-soft);
-  color: var(--state-confirm, var(--graphite-base));
+  background: var(--control-fill);
+  color: var(--graphite-base);
   font: inherit;
   font-size: 11.5px;
   font-weight: 600;
@@ -759,13 +768,13 @@
 }
 
 .bot-sidebar-attention:hover {
-  background: color-mix(in srgb, var(--state-confirm) 18%, var(--chrome-canvas));
+  background: var(--control-fill-hover);
 }
 
 .bot-settings-button:focus-visible,
 .bot-usage-button:focus-visible,
 .bot-sidebar-attention:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 
@@ -815,16 +824,19 @@
 }
 
 .bot-column-resizer:hover::after,
-.bot-column-resizer:focus-visible::after,
 .bot-column-resizer[data-active='true']::after {
   background: var(--azure-seal);
+}
+.bot-column-resizer:focus-visible::after {
+  width: var(--ui-focus-width);
+  background: var(--ui-focus-color);
 }
 
 .bot-column-resizer:focus-visible,
 .bot-row:focus-visible,
 .bot-new:focus-visible,
 .bot-upgrade:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 
@@ -1140,7 +1152,7 @@
 }
 
 .bot-profile:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 
@@ -1336,8 +1348,7 @@
   transform: translateY(-1px);
   border-color: color-mix(in srgb, var(--graphite-base) 18%, transparent);
   box-shadow:
-    0 2px 4px rgba(15, 23, 42, 0.05),
-    0 12px 28px rgba(15, 23, 42, 0.07);
+    var(--shadow-soft);
 }
 
 [data-theme="dark"] .bot-main-pick:hover,
@@ -1760,9 +1771,9 @@ html[data-vibrancy='true'] .bot-column:not(.is-collapsed) {
   border-right: 0;
 }
 
-/* 主面板：悬浮黑牌。实色纸面沿用 .bot-main 的 --paper-sheet。 */
-html[data-vibrancy='true'] .bot-main {
-  margin: 0 0 0 var(--bot-float-gap);
+/* 展开时左栏的右内边距就是玻璃缝。 */
+html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .bot-main {
+  margin: 0;
 }
 
 /* Conversation and resource views are peers in the same floating shell. */
@@ -1774,9 +1785,7 @@ html[data-vibrancy='true'] :is(.bot-main, .resource-workspace) {
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
 }
 
-/* 毛玻璃下可见分界线改由 .bot-main 的 1px 描边表达（在玻璃缝右侧），
- * .bot-column 的 border-right 被置 0。命中区要落在缝里并居中：
- * 缝 = [column 右缘, column 右缘 + gap)，6px 居中 → 右缘需再外扩 (gap+6)/2。 */
-html[data-vibrancy='true'] .bot-column-resizer {
-  right: calc(-1 * (var(--bot-float-gap) + 6px) / 2);
+/* 6px 命中区居中放在侧栏的右内边距内。 */
+html[data-vibrancy='true'] .bot-column:not(.is-collapsed) > .bot-column-resizer {
+  right: calc((var(--bot-column-gutter) - 6px) / 2);
 }

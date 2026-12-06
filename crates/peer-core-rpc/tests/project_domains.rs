@@ -1225,6 +1225,51 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
 }
 
 #[tokio::test]
+async fn project_bot_unscoped_history_excludes_owned_threads() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let conversations = home.join("conversations");
+    fs::create_dir_all(&conversations).unwrap();
+    // Exercise historical index rows, including ones that retain only one ownership marker.
+    let rows = [
+        json!({"id": "classic", "title": "Unscoped chat", "updatedAt": "2026-12-06T01:00:00Z"}),
+        json!({"id": "parent-only", "parentConversationId": "bot-root"}),
+        json!({"id": "role-only", "role": "matter_thread"}),
+        json!({"id": "attribution-only", "runtimeExecution": {"attribution": {"role": "matter_thread"}}}),
+        json!({"id": "matter", "parentConversationId": "bot-root", "runtimeExecution": {"attribution": {"role": "matter_thread"}}}),
+    ];
+    let index = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(conversations.join("index.jsonl"), index).unwrap();
+
+    let (mut client, server_handle) = spawn_server(home).await;
+    let response = client
+        .call("project.bot.listHistory", json!({ "unscoped": true }))
+        .await;
+    assert_eq!(
+        response["result"],
+        json!({
+            "ok": true,
+            "history": [{
+                "id": "classic",
+                "title": "Unscoped chat",
+                "workspacePath": null,
+                "updatedAt": "2026-12-06T01:00:00Z",
+                "status": "active",
+            }],
+            "goals": [],
+        })
+    );
+    let _ = client.call("core.shutdown", json!({})).await;
+    drop(client);
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");

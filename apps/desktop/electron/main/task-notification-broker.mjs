@@ -28,6 +28,7 @@ import { createTaskNotificationReceiptStore } from './task-notification-receipt-
  * @typedef {object} TaskNotificationBrokerDeps
  * @property {() => object|null} getPlan  // (planId) => plan
  * @property {() => Array<object>} [listPlans]
+ * @property {() => Array<object>} [listBaselinePlans]
  * @property {() => object} [getSettings] // settingsStore.getAll
  * @property {() => string} [getLocale]
  * @property {() => boolean} isAppForeground
@@ -98,6 +99,18 @@ export function createTaskNotificationBroker(deps) {
   function bootstrapExisting() {
     if (bootstrapped) return;
     bootstrapped = true;
+    if (typeof deps.listBaselinePlans === 'function') {
+      // Index summaries are sufficient to suppress a historic status at launch.
+      // Only live canonical Plan reads create receipts. A legacy summary may
+      // omit its delegation origin or the host's current completion overlay.
+      for (const meta of deps.listBaselinePlans()) {
+        const task = snapshotFromPlan(meta);
+        if (!task || !isNotifiableStatus(task.status)) continue;
+        const receipt = receiptStore.get(task.taskId);
+        remember(task.taskId, task.status, receipt?.attentionVersion || 1);
+      }
+      return;
+    }
     const plans = typeof deps.listPlans === 'function' ? deps.listPlans() || [] : [];
     const seeds = [];
     for (const plan of plans) {

@@ -98,9 +98,12 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 }
 
 .bot-drawer-resizer:hover::after,
-.bot-drawer-resizer:focus-visible::after,
 .bot-drawer-resizer[data-active='true']::after {
   background: var(--azure-seal);
+}
+.bot-drawer-resizer:focus-visible::after {
+  width: var(--ui-focus-width);
+  background: var(--ui-focus-color);
 }
 
 .bot-drawer-dock .bot-drawer-body {
@@ -266,7 +269,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-drawer-tab button:focus-visible,
 .bot-drawer-tab input:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 
@@ -397,7 +400,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   place-items: center;
   width: 38px;
   height: 38px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control);
   background: var(--paper-sheet);
   color: var(--graphite-soft);
@@ -517,7 +520,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-tasks-list {
   overflow: hidden;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-panel);
   background: var(--chrome-canvas);
 }
@@ -679,7 +682,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-memory-settings-card {
   overflow: hidden;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-panel);
   background: var(--chrome-canvas);
 }
@@ -934,7 +937,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 }
 .bot-settings-disclosure > summary::-webkit-details-marker { display: none; }
 .bot-settings-disclosure > summary:hover { color: var(--graphite-base); }
-.bot-settings-disclosure > summary:focus-visible { outline: 2px solid var(--azure-seal); outline-offset: 2px; border-radius: var(--ui-radius-chip); }
+.bot-settings-disclosure > summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; border-radius: var(--ui-radius-chip); }
 .bot-settings-disclosure[open] > summary .peer-icon { transform: rotate(180deg); }
 .bot-settings-disclosure-body { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; }
 .bot-runtime-settings { padding-bottom: 20px; border-bottom: 1px solid var(--chrome-hairline); }

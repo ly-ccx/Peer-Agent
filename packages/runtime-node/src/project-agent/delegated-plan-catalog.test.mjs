@@ -187,3 +187,56 @@ test('scoped catalog reads hydrate only matching workspace or session and skip w
   assert.deepEqual(catalog.read({ workspaceId: 'ws-a' }).map(p => p.planId).sort(), ['del-a', 'del-c']);
   assert.deepEqual(hydrated.sort(), ['del-a', 'del-c']);
 });
+
+test('large-history inventory yields and filters oversized plans before hydration', { timeout: 180_000 }, async t => {
+  const f = incrementalFixture(t);
+  const rows = [];
+  for (let index = 0; index < 1806; index++) {
+    const id = 'history-' + index;
+    rows.push(JSON.stringify({ planId: id }));
+    f.plan(id, false);
+  }
+  const giant = 'x'.repeat(21 * 1024 * 1024);
+  const outlier = (id, before, after) => {
+    rows.push(JSON.stringify({ planId: id }));
+    writeFileSync(path.join(f.directory, id + '.json'), before + giant + after);
+  };
+  outlier('outlier-a', '{"planId":"outlier-a","trace":"',
+    '","delegationOrigin":{"workspaceId":"unrelated","sessionId":"z"},"runner":{"trace":4}}');
+  outlier('outlier-b', '{"planId":"outlier-b","runner":{"delegationOrigin":{"workspaceId":"target","sessionId":"nested"}},"trace":"', '"}');
+  writeFileSync(f.index, rows.join('\n') + '\n');
+  writeFileSync(path.join(f.directory, 'history-0.json'), JSON.stringify({ delegationOrigin: { workspaceId: 'target', sessionId: 'selected' } }));
+
+  const hydrated = [];
+  const original = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    assert.ok(!String(file).includes('outlier'), 'large bodies must never use whole-file reads during discovery');
+    return original(file, ...args);
+  });
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const catalog = createDelegatedPlanCatalog({ directory: () => f.directory, incremental: true, readPlan: id => {
+    hydrated.push(id);
+    return JSON.parse(original(path.join(f.directory, id + '.json'), 'utf8'));
+  } });
+  let running = true, ticks = 0, longest = 0, previous = performance.now();
+  const tick = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - previous);
+    previous = now;
+    ticks++;
+    if (running) setImmediate(tick);
+  };
+  setImmediate(tick);
+  const started = performance.now();
+  const cold = await catalog.readAsync({ workspaceId: 'target' }).finally(() => { running = false; });
+  const coldMs = performance.now() - started;
+  assert.deepEqual(cold.map(plan => plan.delegationOrigin.sessionId), ['selected']);
+  assert.deepEqual(hydrated, ['history-0']);
+  assert.ok(ticks >= 2, 'cold discovery must let other main-loop turns run');
+  const warmStart = performance.now();
+  assert.equal(catalog.read({ workspaceId: 'target' }).length, 1);
+  const warmMs = performance.now() - warmStart;
+  assert.deepEqual(hydrated, ['history-0', 'history-0']);
+  assert.equal(catalog.read({ workspaceId: 'unrelated' })[0].delegationOrigin.sessionId, 'z');
+  t.diagnostic('1808 plans, 42 MiB outliers, cold ' + coldMs.toFixed(2) + ' ms, warm ' + warmMs.toFixed(2) + ' ms, longest yield interval ' + longest.toFixed(2) + ' ms');
+});

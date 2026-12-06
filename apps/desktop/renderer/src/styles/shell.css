@@ -144,7 +144,7 @@
   .timeline-iteration,
   .timeline-tool,
   .za-card {
-    border: 1px solid var(--chrome-hairline);
+    border: 1px solid transparent;
     border-radius: var(--ui-radius-panel);
     background: var(--paper-raised);
   }
@@ -155,9 +155,12 @@
     letter-spacing: 0;
   }
 
-  .empty-actions span,
   .running-note {
     border-color: var(--chrome-hairline);
+  }
+
+  .empty-actions span,
+  .running-note {
     color: var(--state-warn);
     background: var(--state-warn-soft);
   }
@@ -322,7 +325,7 @@
   .timeline-tool div span,
   .message-meta span {
     @apply inline-flex min-h-6 items-center px-2 text-[11px] leading-none;
-    border: 1px solid var(--chrome-hairline);
+    border: 1px solid transparent;
     border-radius: var(--ui-radius-row);
     color: var(--graphite-fade);
     background: var(--control-fill);

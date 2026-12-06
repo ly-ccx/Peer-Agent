@@ -1,6 +1,8 @@
 //! Rebuildable accounting projection. Only bounded, normalized usage facts and
 //! hashed source identities enter SQLite. A scan owns the cursor transaction.
+mod activity;
 mod facts;
+pub use activity::{Activity, ActivityInterval};
 mod source;
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, TimeZone, Utc};
@@ -20,9 +22,10 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BATCH: u64 = 4 * 1024 * 1024;
 const LINE: usize = 256 * 1024;
-const PROJECTION_VERSION: u32 = 2;
+const PROJECTION_VERSION: u32 = 3;
+const SCAN_BYTES: u64 = 128 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Peer,
@@ -52,6 +55,7 @@ pub struct Coverage {
     pub files: usize,
     pub scanned_bytes: u64,
     pub damaged_lines: u64,
+    pub oversized_non_usage_lines: u64,
     pub gaps: u64,
     pub partial: bool,
 }
@@ -83,12 +87,16 @@ struct Cursor {
     prefix: String,
     boundary: String,
     #[serde(default)]
-    codex_totals: Option<[u64; 3]>,
+    codex_totals: Option<[u64; 4]>,
     #[serde(default)]
     codex_model: Option<String>,
     #[serde(default)]
     codex_session: Option<String>,
     damaged: u64,
+    #[serde(default)]
+    oversized_non_usage_lines: u64,
+    #[serde(default)]
+    skipping_non_usage: bool,
     gaps: u64,
 }
 const MATCHED: &str = "WITH ranked AS (
@@ -100,7 +108,7 @@ const MATCHED: &str = "WITH ranked AS (
               SELECT 1 FROM observations native WHERE native.source='peer' AND
               json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
             matched AS (SELECT * FROM ranked WHERE ordinal=1
-            AND (?2 IS NULL OR fact->>'runtimeKind'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
+            AND (?2 IS NULL OR coalesce(fact->>'runtimeKind', 'peer')=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
             AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
             AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
             AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
@@ -286,6 +294,22 @@ impl UsageIndex {
     /// Base is the local data home for Peer, or the OS user's home for an
     /// explicitly requested CLI. Subdirectories and log formats are fixed.
     pub fn refresh(&mut self, base: &Path, kind: Source) -> Result<Coverage> {
+        self.refresh_for_query(base, kind, &Filter::default())
+    }
+
+    pub fn refresh_for_query(
+        &mut self,
+        base: &Path,
+        kind: Source,
+        query: &Filter,
+    ) -> Result<Coverage> {
+        let cutoff = if kind == Source::Peer {
+            None
+        } else {
+            parse_date(&query.from)?
+                .and_then(|from| from.checked_sub_signed(TimeDelta::days(1)))
+                .map(std::time::SystemTime::from)
+        };
         let base = base.canonicalize()?;
         let mut root = base.clone();
         let mut relative_root = std::path::PathBuf::new();
@@ -297,13 +321,22 @@ impl UsageIndex {
         let files = source::discover(&root, kind)?;
         let mut seen = std::collections::HashSet::new();
         let mut coverage = Coverage::default();
-        let mut remaining = 128 * 1024 * 1024;
-        for rel in files {
+        let mut remaining = SCAN_BYTES;
+        for (rel, modified) in files {
             let stream = format!(
                 "{:x}",
                 Sha256::digest(root.join(&rel).as_os_str().as_encoded_bytes())
             );
             seen.insert(stream.clone());
+            // Track the entire inventory separately from the selected scan
+            // window. Old files remain available to later, wider queries.
+            if matches!((cutoff, modified), (Some(cutoff), Some(modified)) if modified < cutoff) {
+                continue;
+            }
+            if remaining == 0 {
+                coverage.partial = true;
+                continue;
+            }
             let (mut file, identity) = match source::open(&base, &relative_root.join(&rel)) {
                 Ok(v) => v,
                 Err(_) => {
@@ -319,13 +352,14 @@ impl UsageIndex {
                     coverage.partial = true;
                     break;
                 }
-                let (bytes, done, trailing, damaged, gaps) =
+                let (bytes, done, trailing, damaged, skipped, gaps) =
                     self.scan(&mut file, identity, &stream, kind, budget)?;
                 remaining -= bytes;
                 coverage.scanned_bytes += bytes;
                 if done || bytes == 0 {
                     coverage.partial |= trailing || damaged > 0 || gaps > 0;
                     coverage.damaged_lines += damaged;
+                    coverage.oversized_non_usage_lines += skipped;
                     coverage.gaps += gaps;
                     break;
                 }
@@ -350,7 +384,7 @@ impl UsageIndex {
         stream: &str,
         kind: Source,
         budget: u64,
-    ) -> Result<(u64, bool, bool, u64, u64)> {
+    ) -> Result<(u64, bool, bool, u64, u64, u64)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -399,6 +433,10 @@ impl UsageIndex {
             let take = nl.unwrap_or(buf.len());
             if !skipping {
                 if line.len() + take > LINE {
+                    let prefix_tail = LINE - line.len();
+                    line.extend_from_slice(&buf[..prefix_tail]);
+                    c.skipping_non_usage =
+                        kind == Source::Codex && facts::codex_non_usage_prefix(&line);
                     skipping = true;
                     line.clear();
                 } else {
@@ -412,7 +450,11 @@ impl UsageIndex {
                 continue;
             }
             if skipping {
-                c.damaged += 1;
+                if c.skipping_non_usage {
+                    c.oversized_non_usage_lines += 1;
+                } else {
+                    c.damaged += 1;
+                }
             } else if !line.is_empty() {
                 match serde_json::from_slice(&line).map_err(|_| ()).and_then(|v| {
                     if kind == Source::Codex {
@@ -422,7 +464,12 @@ impl UsageIndex {
                 }) {
                     Ok(Some(mut f)) => {
                         let key = if kind == Source::Codex {
-                            let totals = [f.input_tokens, f.cache_read_tokens, f.output_tokens];
+                            let totals = [
+                                f.input_tokens,
+                                f.cache_read_tokens,
+                                f.output_tokens,
+                                f.cache_write_tokens,
+                            ];
                             match c.codex_totals.replace(totals) {
                                 Some(previous)
                                     if previous.iter().zip(totals).all(|(a, b)| *a <= b) =>
@@ -430,6 +477,7 @@ impl UsageIndex {
                                     f.input_tokens -= previous[0];
                                     f.cache_read_tokens -= previous[1];
                                     f.output_tokens -= previous[2];
+                                    f.cache_write_tokens -= previous[3];
                                     f.model.clone_from(&c.codex_model);
                                     f.conversation_id.clone_from(&c.codex_session);
                                     if let (Some(session), Some(event)) =
@@ -470,6 +518,7 @@ impl UsageIndex {
             }
             c.offset = position;
             c.skip_to = 0;
+            c.skipping_non_usage = false;
             skipping = false;
             line.clear();
         }
@@ -488,6 +537,7 @@ impl UsageIndex {
             position == size,
             c.offset < size,
             c.damaged,
+            c.oversized_non_usage_lines,
             c.gaps,
         ))
     }
@@ -770,6 +820,150 @@ mod tests {
             json!([])
         );
     }
+    #[test]
+    fn codex_scans_recent_sessions_before_the_history_byte_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&dir).unwrap();
+        let old = File::create(dir.join("rollout-a-history.jsonl")).unwrap();
+        old.set_len(128 * 1024 * 1024 + 1).unwrap();
+        let now = std::time::SystemTime::now();
+        let recent = File::create(dir.join("rollout-z-recent.jsonl")).unwrap();
+        old.set_modified(now - Duration::from_secs(48 * 3600))
+            .unwrap();
+        let mut recent = recent;
+        for input in [20, 25] {
+            writeln!(
+                recent,
+                "{}",
+                json!({"timestamp":format_date(Utc::now()),"type":"event_msg",
+                "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":1}}}})
+            )
+            .unwrap();
+        }
+
+        let mut query = Filter::default();
+        resolve_window(&mut query, Some("5h"), None).unwrap();
+        // Wire dates use millisecond resolution and an exclusive upper bound.
+        query.until = Some(format_date(Utc::now() + TimeDelta::seconds(1)));
+        let mut index = UsageIndex::open(root).unwrap();
+        let coverage = index
+            .refresh_for_query(root, Source::Codex, &query)
+            .unwrap();
+        assert_eq!(coverage.scanned_bytes, recent.metadata().unwrap().len());
+        assert_eq!(coverage.files, 1);
+        let page = index.page(Source::Codex, &query).unwrap();
+        assert_eq!(page["totals"]["observations"], 1);
+        assert_eq!(page["totals"]["inputTokens"], 5);
+
+        // Start with a new index to verify order even when the cutoff is absent.
+        let all_home = tempfile::tempdir().unwrap();
+        let mut all = UsageIndex::open(all_home.path()).unwrap();
+        let coverage = all.refresh(root, Source::Codex).unwrap();
+        assert!(coverage.partial);
+        assert_eq!(coverage.scanned_bytes, SCAN_BYTES);
+        assert_eq!(
+            all.page(Source::Codex, &query).unwrap()["totals"]["observations"],
+            1
+        );
+        // Pruning an existing cursor from the scan is not a missing-file gap.
+        assert_eq!(
+            all.refresh_for_query(root, Source::Codex, &query)
+                .unwrap()
+                .gaps,
+            1
+        );
+        assert_eq!(
+            all.refresh_for_query(root, Source::Codex, &query)
+                .unwrap()
+                .scanned_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn codex_ignores_large_non_usage_records_and_waits_for_the_tail() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-events.jsonl");
+        let ordinary =
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"example"}}"#;
+        let large = "z".repeat(BATCH as usize + LINE);
+        let record = format!(r#"{{"type":"compacted","payload":{{"message":"{large}"}}}}"#);
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{ordinary}\n{record}").unwrap();
+        write!(file, "{{\"type\":").unwrap();
+
+        let mut index = UsageIndex::open(root).unwrap();
+        let first = index.refresh(root, Source::Codex).unwrap();
+        assert_eq!(first.damaged_lines, 0);
+        assert_eq!(first.oversized_non_usage_lines, 1);
+        assert!(first.partial); // The tail has not finished.
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "\"response_item\",\"payload\":{{}}}}").unwrap();
+        let complete = index.refresh(root, Source::Codex).unwrap();
+        assert_eq!(complete.damaged_lines, 0);
+        assert!(!complete.partial);
+        writeln!(file, "{{not-json}}").unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","info":"{large}"}}}}"#
+        )
+        .unwrap();
+        let damaged = index.refresh(root, Source::Codex).unwrap();
+        assert_eq!(damaged.damaged_lines, 2);
+        assert_eq!(damaged.oversized_non_usage_lines, 1);
+    }
+
+    #[test]
+    fn activity_keeps_unverified_overlapping_cli_deltas_separate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-overlap.jsonl");
+        let session = json!({"type":"session_meta","payload":{"id":"same-session"}});
+        let sample = |input| {
+            json!({"timestamp":"2026-12-05T02:00:00Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input,"output_tokens":0}}}})
+        };
+        fs::write(path, format!("{session}\n{}\n{}\n", sample(20), sample(30))).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let fact = json!({"schemaVersion":2,"runtimeKind":"codex","source":"runtime_protocol",
+            "runId":"run","attemptId":"attempt","botId":"bot","runtimeInstanceId":"local:codex",
+            "upstreamEventId":"verified","upstreamSessionId":"same-session","id":"peer-billing","conversationId":"peer-chat",
+            "at":"2026-12-05T02:00:00Z","usageScope":"runtime_turn","providerRequestCount":2,"inputTokens":10,"outputTokens":0});
+        fs::write(root.join("usage/requests.jsonl"), format!("{fact}\n")).unwrap();
+        index.refresh(root, Source::Peer).unwrap();
+        index.refresh(root, Source::Codex).unwrap();
+        let read = |q: &Filter| {
+            serde_json::to_value(
+                index
+                    .activity(
+                        &[Source::Peer, Source::Codex],
+                        q,
+                        "UTC",
+                        ActivityInterval::Day,
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let both = read(&Filter::default());
+        assert_eq!(both["totals"]["totalTokens"], 10);
+        assert_eq!(both["trend"][0]["totalTokens"], 10);
+        assert_eq!(both["unverifiedLocal"]["codex"]["totalTokens"], 10);
+        let bot = read(&Filter {
+            bot_id: Some("bot".into()),
+            ..Filter::default()
+        });
+        assert_eq!(bot["totals"]["totalTokens"], 10);
+        assert_eq!(bot["unverifiedLocal"], json!({}));
+    }
+
     #[test]
     fn codex_counts_confirmed_deltas_after_restart_and_resets() {
         let root = tempfile::tempdir().unwrap();

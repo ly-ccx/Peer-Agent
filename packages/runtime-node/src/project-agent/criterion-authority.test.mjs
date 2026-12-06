@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { admitDelegationCriteria } from './criterion-authority.mjs';
 import { criterionSourceRevision, currentModelReview, semanticGateCanRun } from './criterion-review.mjs';
 
@@ -25,4 +26,16 @@ test('semantic review is bound to material source and can run before pending hum
   assert.equal(currentModelReview({ ...plan, tasks: [{ ...plan.tasks[0], result: 'changed' }] }, 'c'), null);
   assert.equal(semanticGateCanRun({ unmet: [{ kind: 'model_review' }, { kind: 'manual', reason: 'manual_confirmation_required' }] }), true);
   assert.equal(semanticGateCanRun({ unmet: [{ kind: 'task', reason: 'missing_evidence' }] }), false);
+});
+
+test('large legacy goals retain the canonical verification revision', () => {
+  const plain = '验证😀'.repeat(90_000);
+  for (const goal of [plain, plain + '"\\\n\ud800']) {
+    const plan = { planId: 'legacy', goal, delegationOrigin: { takeover: {
+      repair: true, binding: { executionEpoch: 3 },
+    } } };
+    const original = JSON.stringify(['legacy', goal, null, [], null, null, 3]);
+    const expected = createHash('sha256').update(original).digest('hex');
+    assert.equal(criterionSourceRevision(plan), expected);
+  }
 });

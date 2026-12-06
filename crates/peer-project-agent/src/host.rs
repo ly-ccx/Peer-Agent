@@ -981,7 +981,7 @@ impl NativeProjectHost {
     async fn run_user_input_phase(
         &self,
         workspace_id: &str,
-        model: &NativeModel,
+        model: Option<&NativeModel>,
         verifier_model: Option<&NativeModel>,
         worker_model_selection: &Value,
         cancel: &CancellationToken,
@@ -1033,6 +1033,20 @@ impl NativeProjectHost {
             }
             self.prepare_input_delivery(workspace_id)?
         };
+        let frozen = delivery.frozen_input_runtime(&self.conversations, &conv_id)?;
+        let recovered_binding = frozen
+            .filter(|runtime| {
+                runtime.run_runtime_kind == peer_protocol::runtime_harness::RuntimeKind::Codex
+            })
+            .map(|_| peer_protocol::runtime_harness::RuntimeBinding {
+                kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
+                ..Default::default()
+            });
+        let recovering_input = delivery
+            .inputs
+            .pending_execution
+            .first()
+            .map(|input| input.input_id.clone());
         let PreparedInputDelivery {
             epoch,
             inputs: consumed,
@@ -1146,7 +1160,21 @@ impl NativeProjectHost {
                 continue;
             };
             let timed_trial = self.begin_timed_failure_trial(&hold_key);
-            let outcome = Box::pin(self.runner.run_turn_with_verifier(
+            let runtime_binding = recovered_binding
+                .as_ref()
+                .filter(|_| recovering_input.as_deref() == Some(input.input_id.as_str()))
+                .or(input.runtime_override.as_ref())
+                .or(profile.runtime_binding.as_ref());
+            if model.is_none()
+                && !runtime_binding.is_some_and(|binding| {
+                    binding.kind == peer_protocol::runtime_harness::RuntimeKind::Codex
+                })
+                && report.bot_turns_run > 0
+            {
+                report.continue_user_inputs = true;
+                break;
+            }
+            let outcome = Box::pin(self.runner.run_foreground_user_turn(
                 &RunTurnOptions {
                     workspace_id,
                     workspace_path: &ws_path,
@@ -1169,6 +1197,7 @@ impl NativeProjectHost {
                     deferred_user_inputs: &deferred,
                     ..Default::default()
                 },
+                runtime_binding,
                 cancel,
             ))
             .await?;
@@ -1707,7 +1736,7 @@ impl NativeProjectHost {
         pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
         let matter_targets: HashMap<_, String> = self
             .supervisor
-            .list_workspace_plans(workspace_id)
+            .workspace_matter_plans(workspace_id)
             .into_iter()
             .filter_map(|plan| {
                 let origin = &plan["delegationOrigin"];
@@ -2136,7 +2165,7 @@ impl NativeProjectHost {
     ) -> Result<ForegroundTickReport, ProjectError> {
         self.tick_foreground_after_delivery(
             workspace_id,
-            (model, verifier_model),
+            (Some(model), verifier_model),
             worker_model_selection,
             cancel,
             None,
@@ -2147,7 +2176,7 @@ impl NativeProjectHost {
     pub async fn tick_foreground_after_delivery(
         &self,
         workspace_id: &str,
-        (model, verifier_model): (&NativeModel, Option<&NativeModel>),
+        (model, verifier_model): (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
         prepared: Option<PreparedInputDelivery>,
@@ -2182,16 +2211,17 @@ impl NativeProjectHost {
         let promoted = self.supervisor.promote_queued(workspace_id, true)?;
         report.promoted_session_ids = promoted.start;
 
-        if let Some(outcome) = self
-            .maybe_run_wake_turn(
-                workspace_id,
-                &ws_path,
-                &conv_id,
-                (model, verifier_model),
-                worker_model_selection,
-                cancel,
-            )
-            .await?
+        if let Some(model) = model
+            && let Some(outcome) = self
+                .maybe_run_wake_turn(
+                    workspace_id,
+                    &ws_path,
+                    &conv_id,
+                    (model, verifier_model),
+                    worker_model_selection,
+                    cancel,
+                )
+                .await?
         {
             report.wake_turns_run += 1;
             report.last_turn = Some(outcome);
@@ -2305,7 +2335,7 @@ impl NativeProjectHost {
         let Some((conv_id, ws_path, fg, stopped)) = self
             .run_user_input_phase(
                 workspace_id,
-                model,
+                Some(model),
                 None,
                 &worker_model_selection,
                 cancel,
@@ -2926,9 +2956,7 @@ impl NativeProjectHost {
                                         .recover_workspace(workspace_id, cancel, true),
                                 )
                                 .await?;
-                                let plans = self.supervisor.list_workspace_plans(workspace_id);
-                                let _ =
-                                    self.obligation_service().suspend_live(workspace_id, &plans);
+                                let _ = self.obligation_service().suspend_live(workspace_id);
                                 if let Some(ref conv_id) = conv_id_opt {
                                     self.pump_matter(workspace_id, conv_id);
                                     self.reconcile_deliveries(
@@ -2946,7 +2974,8 @@ impl NativeProjectHost {
                                 }
                             }
                             "watch" => {
-                                let plans = self.supervisor.list_workspace_plans(workspace_id);
+                                let plans =
+                                    self.supervisor.workspace_maintenance_plans(workspace_id);
                                 let wd = self.filter_duplicate_watchdog_events(
                                     workspace_id,
                                     self.watch_publisher.publish(
@@ -3261,11 +3290,15 @@ impl NativeProjectHost {
         let epoch = self
             .lease_epoch(workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
-        report.recovered_verifications = self
-            .supervisor
-            .recover_orphan_verifications(workspace_id, || {
-                self.holds_lease_generation(workspace_id, &epoch)
-            })?;
+        let mut plans = self.supervisor.workspace_maintenance_plans(workspace_id);
+        report.recovered_verifications =
+            self.supervisor
+                .recover_orphan_verifications(workspace_id, &plans, || {
+                    self.holds_lease_generation(workspace_id, &epoch)
+                })?;
+        if report.recovered_verifications > 0 {
+            plans = self.supervisor.workspace_maintenance_plans(workspace_id);
+        }
 
         if let Some(conversation_id) = &profile.agent_conversation_id {
             self.pump_matter(workspace_id, conversation_id);
@@ -3281,7 +3314,6 @@ impl NativeProjectHost {
         }
 
         // 1. Watchdog & delegation facts -> inbox (deduped against supervisor terminal events)
-        let plans = self.supervisor.list_workspace_plans(workspace_id);
         let wd_events = self.filter_duplicate_watchdog_events(
             workspace_id,
             self.watch_publisher
@@ -5091,6 +5123,8 @@ mod tests {
             priority: "normal".to_owned(),
             updated_at: "2026-11-24T12:13:16.000Z".to_owned(),
             accepted: false,
+            result_accepted_at: None,
+            matter_id: None,
             accepted_by: None,
             worktree_path: None,
             approval_id: None,

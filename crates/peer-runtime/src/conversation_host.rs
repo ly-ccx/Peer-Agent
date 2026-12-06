@@ -2786,10 +2786,10 @@ impl Host<'_> {
         self.skills
             .check_current()
             .map_err(|_| HostError("native_skill_source_changed"))?;
-        let run = self
+        let (run, meta) = self
             .store
-            .read_conversation_execution(&self.identity.conversation_id)?
-            .ok_or(HostError("conversation_execution_changed"))?;
+            .read_conversation_execution_and_metadata(&self.identity.conversation_id)?;
+        let run = run.ok_or(HostError("conversation_execution_changed"))?;
         if run.identity != self.identity
             || run.owner != *self.run.owner()
             || run.phase != ConversationExecutionPhase::Active
@@ -2803,11 +2803,6 @@ impl Host<'_> {
         {
             return Err(HostError("native_execution_owner_unknown"));
         }
-        let meta = self
-            .store
-            .read_metadata(&self.identity.conversation_id)?
-            .metadata
-            .ok_or(HostError("conversation_unavailable"))?;
         if binding(&meta)? != self.binding {
             return Err(HostError("conversation_scope_changed"));
         }
@@ -2828,10 +2823,9 @@ impl Host<'_> {
     }
     fn source_matches(&self, expected: &HistorySnapshot) -> Result<(), HostError> {
         self.authority()?;
-        let fresh = self
-            .store
-            .read_execution_history(&self.identity.conversation_id)?;
-        if !fresh.same_execution_source(expected) {
+        if expected.history.conversation_id != self.identity.conversation_id
+            || !self.store.execution_source_matches(expected)?
+        {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         Ok(())

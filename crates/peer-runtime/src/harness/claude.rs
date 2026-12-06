@@ -1,12 +1,12 @@
-use super::process::ManagedCli;
+use super::{cli_resolve::ResolvedLaunch, process::ManagedCli};
 use std::path::Path;
 
 /// The control request initializes the streaming client without submitting a
 /// user message. A version string alone cannot prove a permission callback.
 #[cfg(not(unix))]
-pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str> {
+pub(super) async fn handshake(launch: &ResolvedLaunch, dir: &Path) -> Result<(), &'static str> {
     let mut cli = ManagedCli::spawn(
-        exe,
+        launch,
         &[
             "-p",
             "--verbose",
@@ -30,10 +30,10 @@ pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str
     result
 }
 #[cfg(unix)]
-pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str> {
+pub(super) async fn handshake(launch: &ResolvedLaunch, dir: &Path) -> Result<(), &'static str> {
     let helper = std::env::current_exe().map_err(|_| "runtime_private_hook_unavailable")?;
     let mut session =
-        ClaudeCodeHarness::connect(exe, &helper, dir, dir, "probe", None, None).await?;
+        ClaudeCodeHarness::connect(launch, &helper, dir, dir, "probe", None, None).await?;
     session.stop().await
 }
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
@@ -62,7 +62,7 @@ async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
 
 #[cfg(unix)]
 mod session {
-    use super::ManagedCli;
+    use super::{ManagedCli, ResolvedLaunch};
     use crate::{
         CancellationToken,
         harness::{HarnessRuntime, private_hook::Bridge},
@@ -102,7 +102,7 @@ mod session {
     }
     impl ClaudeCodeHarness {
         pub(in crate::harness) async fn connect(
-            exe: &Path,
+            launch: &ResolvedLaunch,
             helper: &Path,
             home: &Path,
             scope: &Path,
@@ -151,7 +151,7 @@ mod session {
                 },
                 &session,
             ]);
-            let mut cli = ManagedCli::spawn(exe, &args, &scope, home)
+            let mut cli = ManagedCli::spawn(launch, &args, &scope, home)
                 .await
                 .map_err(|_| "runtime_spawn_failed")?;
             if let Err(code) = super::initialize(&mut cli).await {

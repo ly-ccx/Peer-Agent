@@ -574,8 +574,8 @@
   cursor: default;
 }
 .goal-plan-head-toggle:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
   border-radius: var(--ui-radius-chip);
 }
 
@@ -1132,7 +1132,7 @@
 
 .goal-plan-card:focus-visible,
 .goal-task:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 
@@ -1202,8 +1202,8 @@
   background: var(--ui-surface-hover, var(--paper-hover));
 }
 .goal-plan-progress:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 /* track 强制独占一行（flex-basis 100%），承载进度条本体。 */
@@ -1302,8 +1302,8 @@
   cursor: default;
 }
 .goal-task-head:focus-visible {
-  outline: none;
-  box-shadow: inset 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
 }
 
 .goal-task-status {

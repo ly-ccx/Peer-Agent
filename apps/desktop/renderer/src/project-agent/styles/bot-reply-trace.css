@@ -23,9 +23,9 @@
 .bot-trace-header .bot-trace-expand { border-color: var(--chrome-hairline); font-size: 11px; }
 .bot-trace-panel button:hover, .bot-trace-header button:hover { background: var(--paper-hover); color: var(--graphite-base); }
 .bot-trace-panel :is(button, input, summary, pre):focus-visible, .bot-trace-header button:focus-visible {
-  outline: 2px solid var(--azure-seal); outline-offset: -2px;
+  outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: -2px;
 }
-.bot-trace-inline:focus-visible { outline: 2px solid var(--azure-seal); outline-offset: 0; }
+.bot-trace-inline:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 0; }
 .bot-trace-body { min-width: 0; }
 .bot-trace-facts {
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 8px 14px;

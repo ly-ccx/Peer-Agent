@@ -187,11 +187,19 @@ impl ConversationStore {
         &self,
         id: &str,
     ) -> Result<Option<ConversationExecution>, StoreError> {
+        Ok(self.read_conversation_execution_and_metadata(id)?.0)
+    }
+
+    /// Read the execution and its conversation binding from the same index row.
+    pub fn read_conversation_execution_and_metadata(
+        &self,
+        id: &str,
+    ) -> Result<(Option<ConversationExecution>, Value), StoreError> {
         let meta = self
             .read_metadata(id)?
             .metadata
             .ok_or(StoreError::NotFound)?;
-        decode(&meta, id)
+        Ok((decode(&meta, id)?, meta))
     }
     pub fn claim_conversation_execution(
         &self,

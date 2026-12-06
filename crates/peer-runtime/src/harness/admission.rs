@@ -58,6 +58,9 @@ impl RuntimeCatalog {
         if binding.kind == RuntimeKind::Peer {
             return Self::validate_binding(binding).map_err(denied);
         }
+        if binding.profile_override.is_some() {
+            return Err(denied("runtime_profile_unavailable"));
+        }
         let mut probe = probe
             .cloned()
             .ok_or_else(|| denied("runtime_probe_failed"))?;
@@ -85,6 +88,23 @@ impl RuntimeCatalog {
                     "direct_chat",
                     "Direct input requires a supported chat session.",
                 );
+                if binding.kind == RuntimeKind::Codex && caps.supports_direct_chat {
+                    require(
+                        caps.supports_persistent_thread && caps.supports_resume,
+                        "persistent_thread",
+                        "The application server must support thread resume.",
+                    );
+                    require(
+                        caps.supports_approval_bridge == ApprovalBridge::Callback,
+                        "approval_bridge",
+                        "The application server must support host approval callbacks.",
+                    );
+                    require(
+                        !caps.models.is_empty(),
+                        "model_catalog",
+                        "The application server did not return a usable model catalog.",
+                    );
+                }
             }
             require(
                 caps.supports_process_tree_containment,
@@ -111,6 +131,16 @@ impl RuntimeCatalog {
                 );
             }
         }
+        if binding.kind == RuntimeKind::Codex
+            && matches!(role, HarnessRole::Direct)
+            && probe.diagnostic.is_none()
+            && probe.protocol.as_deref() == Some("codex_app_server")
+            && probe.version.is_some()
+            && probe.capabilities.is_some()
+            && probe.admission_blockers.is_empty()
+        {
+            return Ok(());
+        }
         let code = match probe.diagnostic.as_deref() {
             Some("runtime_not_installed") => "runtime_not_installed",
             Some("runtime_kind_reserved") => "runtime_kind_reserved",
@@ -131,6 +161,36 @@ impl RuntimeCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_direct_requires_containment_even_with_a_verified_protocol() {
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let mut probe = super::super::PeerBuiltinHarness::probe();
+        probe.kind = RuntimeKind::Codex;
+        probe.instance_id = "local:codex".into();
+        probe.protocol = Some("codex_app_server".into());
+        let caps = probe.capabilities.as_mut().unwrap();
+        caps.supports_approval_bridge = ApprovalBridge::Callback;
+        caps.models = vec!["fixture-model".into()];
+        RuntimeCatalog::admit_observed(&binding, HarnessRole::Direct, Some(&probe)).unwrap();
+
+        probe
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .supports_process_tree_containment = false;
+        let denied = RuntimeCatalog::admit_observed(&binding, HarnessRole::Direct, Some(&probe))
+            .unwrap_err();
+        assert_eq!(denied.code, "runtime_capability_mismatch");
+        assert_eq!(denied.blockers.len(), 1);
+        assert_eq!(
+            denied.blockers[0].code,
+            "runtime_process_tree_containment_unavailable"
+        );
+    }
 
     #[test]
     fn adr152_g04_round_probe_is_advisory_and_real_constraints_remain() {

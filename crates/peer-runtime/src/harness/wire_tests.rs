@@ -1,6 +1,6 @@
 use super::{
     ClaudeCodeHarness, ClaudeTurn, CodexAppServerHarness, CodexObservation as Event,
-    CodexOperation as Op, HarnessRuntime,
+    CodexOperation as Op, CodexTurnFailure, CodexWorkKind, HarnessRuntime,
 };
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use serde_json::json;
@@ -80,9 +80,13 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
                 super::HarnessRole::Direct,
             )
         };
-        let mut h = CodexAppServerHarness::connect(&exe, &scope, &scope)
-            .await
-            .unwrap();
+        let mut h = CodexAppServerHarness::connect(
+            &super::cli_resolve::fixture_launch(&exe),
+            &scope,
+            &scope,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             h.drive(Op::Open {
                 model: Some("fixture".into()),
@@ -120,7 +124,21 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
             h.drive(Op::Next).await,
             Ok(Event::Delta("candidate".into()))
         );
-        assert!(matches!(h.drive(Op::Next).await, Ok(Event::Usage(_))));
+        assert_eq!(
+            h.drive(Op::Next).await,
+            Ok(Event::ReasoningSummaryDelta {
+                item_id: "reason".into(),
+                summary_index: 2,
+                delta: "summary".into(),
+            })
+        );
+        let Event::Usage(usage) = h.drive(Op::Next).await.unwrap() else {
+            panic!("missing usage observation")
+        };
+        assert_eq!(usage["last"]["inputTokens"], 3);
+        assert_eq!(usage["last"]["cachedInputTokens"], 2);
+        assert_eq!(usage["last"]["outputTokens"], 1);
+        assert_eq!(usage["total"]["totalTokens"], 34);
         assert!(matches!(h.drive(Op::Next).await, Ok(Event::RateLimits(_))));
         assert!(matches!(
             h.drive(Op::Next).await,
@@ -141,6 +159,14 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
             .await,
             Ok(Event::Ack)
         );
+        assert_eq!(
+            h.drive(Op::Next).await,
+            Ok(Event::WorkOutputDelta {
+                item_id: "i".into(),
+                kind: CodexWorkKind::Command,
+                delta: "work".into(),
+            })
+        );
         assert!(matches!(
             h.drive(Op::Next).await,
             Ok(Event::Item {
@@ -153,10 +179,105 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
             h.drive(Op::Next).await,
             Ok(Event::Completed {
                 attempt: "attempt".into(),
-                status: "interrupted".into()
+                status: "interrupted".into(),
+                failure: None,
             })
         );
         assert_eq!(h.drive(Op::Close).await, Ok(Event::Ack));
+    }
+}
+
+#[tokio::test]
+async fn codex_isolated_model_list_keeps_only_visible_models_and_shared_efforts() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = dir.path().canonicalize().unwrap();
+    let exe = install(
+        &scope,
+        "codex",
+        include_str!("../../tests/fixtures/harness-codex.py"),
+    );
+    let catalog = super::codex::handshake(&super::cli_resolve::fixture_launch(&exe), &scope)
+        .await
+        .unwrap();
+    assert_eq!(catalog.models, ["codex-a", "codex-b"]);
+    assert_eq!(catalog.shared_efforts, ["medium"]);
+}
+
+#[tokio::test]
+async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = dir.path().canonicalize().unwrap();
+    let exe = install(
+        &scope,
+        "codex",
+        include_str!("../../tests/fixtures/harness-codex.py"),
+    );
+    let launch = super::cli_resolve::fixture_launch(&exe);
+    for (old_thread, expected) in [
+        ("t", Ok(None)),
+        ("gone", Ok(Some("gone".into()))),
+        ("error", Err("runtime_request_rejected")),
+        ("wrong-reviewer", Err("runtime_scope_mismatch")),
+    ] {
+        let mut driver = CodexAppServerHarness::connect(&launch, &scope, &scope)
+            .await
+            .unwrap();
+        let result = driver
+            .drive(Op::Open {
+                model: None,
+                resume: Some(old_thread.into()),
+            })
+            .await
+            .map(|event| match event {
+                Event::Thread {
+                    id,
+                    replaced_thread,
+                    ..
+                } => {
+                    assert_eq!(id, "t");
+                    replaced_thread
+                }
+                unexpected => panic!("unexpected observation {unexpected:?}"),
+            });
+        assert_eq!(result, expected);
+        assert!(driver.unresolved_attempt().is_none());
+        if expected.is_ok() {
+            let cid = conversation(&scope);
+            let transcript = || {
+                super::HarnessTranscript::new(&scope, &cid, "bot", None, super::HarnessRole::Direct)
+            };
+            let mut runtime = identity(RuntimeKind::Codex);
+            runtime.model = None;
+            assert_eq!(
+                driver
+                    .drive(Op::Start {
+                        identity: Box::new(runtime.clone()),
+                        transcript: Box::new(transcript()),
+                        input: if old_thread == "gone" {
+                            "unauthorized-http"
+                        } else {
+                            "unauthorized"
+                        }
+                        .into(),
+                    })
+                    .await,
+                Ok(Event::Turn("u".into()))
+            );
+            assert_eq!(
+                driver.drive(Op::Next).await,
+                Ok(Event::Completed {
+                    attempt: runtime.attempt_id.clone(),
+                    status: "failed".into(),
+                    failure: Some(CodexTurnFailure::Unauthorized),
+                })
+            );
+            assert!(driver.unresolved_attempt().is_none());
+            assert_eq!(
+                transcript().receipt(&runtime).unwrap().unwrap(),
+                json!({"phase":"terminal","status":"failed","sessionId":"t"})
+            );
+        }
+        assert_eq!(driver.drive(Op::Close).await, Ok(Event::Ack));
     }
 }
 
@@ -183,7 +304,7 @@ async fn claude_stream_through_real_private_helper() {
         "disconnect",
     ] {
         let mut h = ClaudeCodeHarness::connect(
-            &exe,
+            &super::cli_resolve::fixture_launch(&exe),
             &helper,
             &scope,
             &scope,
@@ -346,9 +467,10 @@ async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
             super::WorkerCheckout::bind(&home, &main, &main, &frozen, claim.clone(), "lease")
                 .is_err()
         );
-        let mut driver = CodexAppServerHarness::connect(&exe, &tree, &home)
-            .await
-            .unwrap();
+        let mut driver =
+            CodexAppServerHarness::connect(&super::cli_resolve::fixture_launch(&exe), &tree, &home)
+                .await
+                .unwrap();
         driver
             .drive(Op::Open {
                 model: Some("fixture".into()),
@@ -435,11 +557,12 @@ if [ "$2" = "--stdio" ]; then
     read -r message
 else
     mkdir -p schema/v2
-    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{}}}' > schema/v2/ThreadStartParams.json
+    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{},"approvalsReviewer":{},"cwd":{}}}' > schema/v2/ThreadStartParams.json
     printf '%s\n' '{"properties":{"threadId":{},"input":{},"model":{},"effort":{}}}' > schema/v2/TurnStartParams.json
 fi
 "#,
     );
+    let slow = super::cli_resolve::fixture_launch(&slow);
     let (handshake, schema) = tokio::join!(
         super::codex::handshake(&slow, &home),
         super::codex::schema(&slow, &home)
@@ -450,6 +573,7 @@ fi
     let stalled_home = home.join("stalled");
     fs::create_dir(&stalled_home).unwrap();
     let stalled = install(&home, "codex-stalled", "#!/bin/sh\nexec sleep 30\n");
+    let stalled = super::cli_resolve::fixture_launch(&stalled);
     let (handshake, schema) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
             super::codex::handshake(&stalled, &stalled_home),

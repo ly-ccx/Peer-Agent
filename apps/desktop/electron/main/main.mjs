@@ -23,6 +23,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import os from 'node:os';
 const execFileAsync = promisify(execFile);
@@ -254,6 +255,7 @@ import { createBrowserSessionImportApplicationService } from './browser-session-
 import { createChatStreamApplicationService } from './chat-stream-application-service.mjs';
 import { createConversationApplicationService } from './conversation-application-service.mjs';
 import {
+  createConversationNotificationReader,
   createConversationReadProjection,
   projectConversationWindowPage,
 } from './conversation-read-projection.mjs';
@@ -421,6 +423,7 @@ const waitForMcpOAuthCallback = mcpOAuthCallback.wait;
 
 const llmConfigStore = createLlmConfigStore();
 const conversationStore = createConversationStore();
+const readNotificationMessages = createConversationNotificationReader(conversationStore);
 const classicAdapter = createClassicJsonlAdapter(conversationStore);
 const classicSessions = createSessionService(classicAdapter);
 // taskOverview:changed 节流调度器：合并 conversations/automations/goalPlans 三类变更的
@@ -487,15 +490,13 @@ function notifyProjectBotConversationChanged({ workspaceId, conversationId } = {
       : '')
     || '';
   if (!cid) return;
-  const history = conversationStore.getPersistedConversationHistory(cid);
-  const messages = Array.isArray(history?.messages) ? history.messages : [];
-  for (const message of messages.slice(-3)) {
+  let messages;
+  try { messages = readNotificationMessages(cid); }
+  catch (error) { console.warn('[project-agent-notifier] committed tail unavailable:', error); return; }
+  for (const message of messages || []) {
     if (!message?.meta?.surfacingFacts && !message?.meta?.surfacing) continue;
-    try {
-      notifier.handleAppended({ conversationId: cid, message });
-    } catch (error) {
-      console.warn('[project-agent-notifier] rust push hook failed:', error);
-    }
+    try { notifier.handleAppended({ conversationId: cid, message }); }
+    catch (error) { console.warn('[project-agent-notifier] rust push hook failed:', error); }
   }
 }
 const classicCoreBridge = createClassicCoreBridge({
@@ -505,6 +506,10 @@ const classicCoreBridge = createClassicCoreBridge({
   onGoalPlanChanged: (payload) => handleGoalPlanChanged(payload),
   onProjectBotConversationChanged: (payload) => notifyProjectBotConversationChanged(payload),
   onProjectBotHostStateChanged: ({ active, reason }) => {
+    if (active) {
+      broadcastToAllWindows('project-agent:obligation-grants', {});
+      trayController?.refreshBadge();
+    }
     if (!active && reason === 'unexpected_exit' && !peerCoreDisposing) {
       peerCoreStartupPending = false;
       hostLeases.pulse();
@@ -751,13 +756,7 @@ function broadcastToAllWindows(channel, payload) {
   for (const win of wins) {
     if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
   }
-  if (channel === 'project-agent:changed') {
-    try {
-      trayController?.refreshBadge?.();
-    } catch (error) {
-      console.warn('[tray] badge refresh failed:', error);
-    }
-  }
+  if (channel === 'project-agent:changed') trayController?.refreshBadge();
 }
 
 function getPeerAgentMainWindow() {
@@ -955,12 +954,9 @@ function createAppTrayController() {
       },
     },
     isProjectAgentEnabled: () => true,
-    shellMode: () => (settingsStore.getAll()?.projectAgent?.shell === 'classic' ? 'classic' : 'bots'),
-    listNeedsYouBots: () => (projectAgentDirectory.listItems?.() || []).filter((item) => Number(item?.state?.needsYou) > 0),
-    getNeedsYouCount: () => {
-      const items = projectAgentDirectory.listItems?.() || [];
-      return items.reduce((sum, item) => sum + (Number(item?.state?.needsYou) || 0), 0);
-    },
+    shellMode: () => settingsStore.getRuntimePolicy()?.projectAgent?.shell,
+    listNeedsYouBots: () => projectAgentDirectory.listNeedsYouBots?.(),
+    getNeedsYouCount: () => projectAgentDirectory.readNeedsYouCount?.() ?? 0,
   });
 }
 
@@ -2775,7 +2771,7 @@ function registerDesktopIpcHost() {
       getSettings: () => settingsStore.getAll(), readRuntimePolicy: () => settingsStore.getRuntimePolicy(), mergeSettings: (patch) => settingsStore.merge(patch),
       dialog, BrowserWindow, shell, listModels: () => llmConfigStore.listProviders(),
       readUiDelivery: (plan) => desktopPreviewProvider?.authority.read(plan.planId, plan),
-      onReady: (api) => { projectAgentDirectory = api; },
+      onReady: (api) => { projectAgentDirectory = api; trayController?.refreshBadge(); },
       onViewing: (workspaceId) => {
         if (workspaceId !== viewingBotWorkspaceId) embeddedBrowserHost.invalidatePicks();
         viewingBotWorkspaceId = typeof workspaceId === 'string' && workspaceId ? workspaceId : null;
@@ -3897,6 +3893,9 @@ async function startRecoveryAndAppearance() {
     canRecover: row => !row.sessionId && !goalPlanStore.getPlan(row.planId)?.delegationOrigin,
   });
   setDockIcon();
+  // Dock image installation performs synchronous AppKit work. Give Main a
+  // turn before starting the local runtime in the next composition phase.
+  await wait(0);
   const onNativeThemeUpdated = () => {
     const appearance = settingsStore.getAll().appearance;
     if (appearance?.mode !== 'system') return;
@@ -4015,7 +4014,10 @@ function startLocalRuntime() {
   };
 }
 
-function startDesktopAffordances() {
+async function startDesktopAffordances() {
+  // BrowserWindow creation and tray installation both enter AppKit. Allow
+  // pending timers and IPC to run between these startup phases.
+  await wait(0);
   const owner = {
     name: 'desktop-affordances',
     dispose: () => {
@@ -4052,7 +4054,7 @@ function startDesktopAffordances() {
   try {
     taskNotificationBroker = createTaskNotificationBroker({
       getPlan: (planId) => goalPlanStore.getPlan(planId),
-      listPlans: () => goalPlanStore.listPlanDetails(),
+      listBaselinePlans: () => goalPlanStore.listPlanMetadata(),
       getSettings: () => settingsStore.getAll(),
       getLocale: () => sessionStore.getSession().locale,
       isAppForeground: () => isMainAppForegroundForNotifications(),
@@ -4131,7 +4133,8 @@ function startDesktopAffordances() {
   }
 }
 
-function startBackgroundWork() {
+async function startBackgroundWork() {
+  await wait(0);
   // 首窗和 IPC ready 后再启动非关键后台工作；失败只降级，不影响 Desktop 可用性。
   void providerConfigurationApplicationService.scheduleMissingPricingBackfill('startup');
   void createShellEnvSnapshot().catch((err) => {
@@ -4140,8 +4143,8 @@ function startBackgroundWork() {
   // ADR 68 交付对账：Goal 完成瞬间质检未回填导致 handoff 停在 stopped(quality_review_pending)、
   // 工作树随后又被清理的计划，启动时按 git 事实补记 delivered（逻辑在 handoff 模块内，失败只降级）。
   if (typeof goalDeliveryHandoff?.reconcileStoppedHandoffs === 'function') {
-    void goalDeliveryHandoff
-      .reconcileStoppedHandoffs(goalPlanStore.listPlanDetails())
+    void goalPlanStore.listStoppedHandoffPlans()
+      .then(plans => goalDeliveryHandoff.reconcileStoppedHandoffs(plans))
       .then((results) => {
         const delivered = results.filter((item) => item?.delivered);
         if (delivered.length > 0) {
@@ -4271,7 +4274,8 @@ const desktopCompositionRoot = hasSingleInstanceLock ? createDesktopCompositionR
     { name: 'desktop-ipc', start: () => registerDesktopIpcHost() },
     {
       name: 'first-main-window',
-      start: () => {
+      start: async () => {
+        await wait(0);
         const mainWindow = createWindow();
         return {
           name: 'first-main-window',

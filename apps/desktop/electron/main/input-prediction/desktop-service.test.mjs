@@ -7,7 +7,7 @@ import os from 'node:os';
 import { createDesktopInputPrediction } from './desktop-service.mjs';
 import { createUsageRequestLog } from '../usage-request-log.mjs';
 
-function fixture(t) {
+function fixture(t, decorateDirectory = directory => directory) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'peer-prediction-host-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const sender = new EventEmitter(); sender.id = 1;
@@ -25,7 +25,7 @@ function fixture(t) {
       enabled: true, apiKeyConfigured: true, supportsTools: false, contextWindow: 8192 }],
     conversationStore: { listConversations: () => [meta], getPersistedConversationHistory: () => history,
       subscribeChanges(listener) { onChange = listener; return () => {}; } },
-    getProjectAgent: () => ({ projectAccess: { directory: { get: () => bot } } }),
+    getProjectAgent: () => ({ projectAccess: { directory: decorateDirectory({ get: () => bot }) } }),
     llmConfigStore: { getDecryptedApiKey: () => 'fixture-key' },
     trustedWindows: { getRole: value => value === sender ? 'main' : null },
     usageLog: createUsageRequestLog({ logFile: path.join(directory, 'usage.jsonl') }),
@@ -72,6 +72,28 @@ test('explicit role selection is required; current Bot decisions suspend the rea
   f.bot.item.state.needsYou = 1;
   assert.equal((await f.service.request({ ...f.request, surface: 'desktop_bot' }, f.sender)).reason, 'decision_or_reply');
   assert.equal(f.bodies.length, 0);
+});
+
+test('an unconfigured predictor does not request the Bot attention projection', async t => {
+  let projected = 0;
+  const f = fixture(t, ({ get }) => ({
+    readIdentity: () => {
+      const { ok, path, profile } = get();
+      return { ok, path, profile };
+    },
+    getAsync: async () => {
+      projected++;
+      return get();
+    },
+  }));
+  const route = f.settings.modelRouting.roles.input_predictor;
+  delete f.settings.modelRouting.roles.input_predictor;
+  const request = { ...f.request, surface: 'desktop_bot' };
+  assert.equal((await f.service.request(request, f.sender)).reason, 'model_unconfigured');
+  assert.equal(projected, 0);
+  f.settings.modelRouting.roles.input_predictor = route;
+  assert.equal((await f.service.request(request, f.sender)).kind, 'candidate');
+  assert.ok(projected > 0);
 });
 
 test('policy and source revisions invalidate accepted references, even without a new message id', async t => {

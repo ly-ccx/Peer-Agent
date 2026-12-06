@@ -193,7 +193,7 @@ impl MatterService {
     ) -> Result<bool> {
         let conversations = ConversationStore::new(&self.home);
         let mut changed = false;
-        for plan in supervisor.list_workspace_plans(scope) {
+        for plan in supervisor.workspace_matter_plans(scope) {
             let summary = supervisor.summarize(&plan);
             let Some(matter) = plan["delegationOrigin"]["matterId"].as_str() else {
                 continue;
@@ -254,7 +254,7 @@ impl MatterService {
         let Some(operation) = intent.payload["operationId"].as_str() else {
             return Ok(None);
         };
-        for plan in supervisor.list_workspace_plans(scope) {
+        for plan in supervisor.workspace_matter_plans(scope) {
             let origin = &plan["delegationOrigin"];
             if origin["matterId"] == intent.matter_id
                 && origin["matterDispatchOperation"] == operation
@@ -361,7 +361,7 @@ impl MatterService {
 
     fn reconcile_runs(&self, supervisor: &SessionSupervisor, scope: &str) -> Result<Vec<Value>> {
         let mut changes = Vec::new();
-        for plan in supervisor.list_workspace_plans(scope) {
+        for plan in supervisor.workspace_matter_plans(scope) {
             let origin = &plan["delegationOrigin"];
             let Some(id) = origin["matterId"].as_str() else {
                 continue;

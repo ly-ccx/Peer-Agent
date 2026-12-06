@@ -64,7 +64,7 @@
 
 .bot-message-actions > button:active { transform: scale(0.95); }
 .bot-message-actions > button:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: -2px;
 }
 
@@ -94,7 +94,7 @@
   overflow: clip;
 }
 
-.bot-message-action-icon::after {
+.bot-message-action-icon[data-tip]:not([data-tip=""])::after {
   content: attr(data-tip);
   position: absolute;
   left: 50%;
@@ -113,22 +113,22 @@
   transition: opacity 120ms ease, transform 120ms ease;
 }
 
-.bot-message-action-icon:is(:hover, :focus-visible, [data-failed="true"])::after {
+.bot-message-action-icon[data-tip]:not([data-tip=""]):is(:hover, :focus-visible, [data-failed="true"])::after {
   opacity: 1;
   transform: translate(-50%, 0);
 }
 
-.bot-user .bot-message-action-icon:last-of-type::after {
+.bot-user .bot-message-action-icon[data-tip]:not([data-tip=""]):last-of-type::after {
   left: auto;
   right: 0;
   transform: translateY(-2px);
 }
 
-.bot-user .bot-message-action-icon:last-of-type:is(:hover, :focus-visible, [data-failed="true"])::after {
+.bot-user .bot-message-action-icon[data-tip]:not([data-tip=""]):last-of-type:is(:hover, :focus-visible, [data-failed="true"])::after {
   transform: none;
 }
 
-.bot-message-action-icon[data-copied="true"]::after { content: none; }
+.bot-message-action-icon[data-tip]:not([data-tip=""])[data-copied="true"]::after { content: none; }
 
 .bot-message-action-separator {
   flex: none;

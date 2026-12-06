@@ -1,4 +1,4 @@
-import { engineLabel, probeRuntime, runtimeReason, useRuntimeObservations } from '../../settings/runtimeCatalog';
+import { engineLabel, engineState, engineStatus, engineSummary, probeRuntime, useRuntimeObservations } from '../../settings/runtimeCatalog';
 import { Dropdown } from '../../app/components/Dropdown';
 import { PeerIcon } from '../../ui/icons';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
@@ -15,6 +15,7 @@ import type { BotModelsControlState } from '../state/useBotModels';
 import { useInputRecoveryState } from '../state/useInputRecovery';
 import type { SidebarTaskEntry } from '../state/botNavigationState';
 import { BotAccessControl } from '../BotAccessControl';
+import { RuntimeModelPicker } from '../RuntimeModelPicker';
 import { BotModelControls } from '../BotModelControls';
 import { BotComposer } from './BotComposer';
 import { BotBranchPill } from './BotBranchPill';
@@ -45,7 +46,7 @@ const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session,
   const label = i18n.t('projectAgent.composer.runtimeOverride.label');
   const clearLabel = i18n.t('projectAgent.composer.runtimeOverride.clear');
   const kinds = shown?.kind === 'acp' ? [...COMPOSER_RUNTIME_KINDS, 'acp' as const] : COMPOSER_RUNTIME_KINDS;
-  const admitted = (kind: RuntimeKind) => !observations[kind]?.busy && observations[kind]?.result?.admitted === true;
+  const admitted = (kind: RuntimeKind) => engineState(observations[kind]) === 'ready';
   const probe = (refresh = false) => {
     for (const kind of kinds) {
       if (refresh || !observations[kind]) void probeRuntime(kind);
@@ -53,20 +54,14 @@ const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session,
   };
   const options = kinds.map(kind => {
     const observation = observations[kind];
-    const result = observation?.result;
-    const code = observation?.error || result?.diagnostic || result?.admissionCode;
-    const description = observation?.busy || !observation
-      ? i18n.t('projectAgent.composer.runtimeOverride.checking')
-      : result?.admissionBlockers?.length
-        ? result.admissionBlockers.map(blocker => blocker.reason).join(' ')
-        : code ? runtimeReason(code, zh) : !admitted(kind)
-          ? i18n.t('projectAgent.composer.runtimeOverride.unavailable') : undefined;
+    const name = engineLabel(kind, zh);
+    const ready = admitted(kind);
     return {
       value: kind,
-      label: [engineLabel(kind, zh), result?.version].filter(Boolean).join(' · '),
+      label: ready ? `${name} · ${engineStatus(observation, zh)}` : name,
       icon: <ExecutorIcon kind={executorKindFromRuntime(kind)} size={14} />,
-      description,
-      disabled: !admitted(kind),
+      description: ready ? undefined : engineSummary(observation, zh),
+      disabled: !ready,
     };
   });
   const name = shown ? engineLabel(shown.kind, zh) : '';
@@ -258,6 +253,15 @@ export function BotConversationComposer({
   readonly onJump: (messageId: string) => void;
 }) {
   const session = conversation.recovery.session;
+  const readOverride = useCallback(() => session.getSnapshot().draft.runtimeOverride, [session]);
+  const activeRuntime = useSyncExternalStore(session.subscribe, readOverride);
+  const chosenRuntime = activeRuntime ?? profile.runtimeBinding;
+  const runtimeKind = chosenRuntime?.kind ?? 'peer';
+  const observations = useRuntimeObservations();
+  const codexReady = runtimeKind === 'codex' && observations.codex?.result?.admitted === true;
+  useEffect(() => {
+    if (runtimeKind === 'codex' && !observations.codex) void probeRuntime('codex');
+  }, [observations.codex, runtimeKind]);
   const statusState = useInputRecoveryState(session, composerStatusKeys);
   const [trayMode, setTrayMode] = useState<TouchBarTrayMode>(null);
   const activeTriggerRef = useRef<HTMLButtonElement>(null);
@@ -324,7 +328,13 @@ export function BotConversationComposer({
   const modelControlsNode = useMemo(() => (
     <div className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
       <ComposerRuntimeOverride session={session} binding={profile.runtimeBinding} i18n={i18n} />
-      <BotModelControls
+      {chosenRuntime && chosenRuntime.kind !== 'peer' ? <RuntimeModelPicker
+        binding={chosenRuntime}
+        compact
+        zh={i18n.locale.startsWith('zh')}
+        disabled={conversation.generating}
+        onChange={runtimeOverride => session.edit({ runtimeOverride })}
+      /> : <BotModelControls
         role="project_agent"
         compact
         policy={profile.modelPolicy}
@@ -336,13 +346,14 @@ export function BotConversationComposer({
         feedback={modelControls}
         i18n={i18n}
         onChange={policy => modelControls.save(policy)}
-      />
+      />}
     </div>
   ), [
     session,
     modelControls,
     profile.modelPolicy,
     profile.runtimeBinding,
+    chosenRuntime,
     conversation.activeModelSelection,
     conversation.generating,
     i18n,
@@ -403,13 +414,13 @@ export function BotConversationComposer({
       conversation={conversation}
       agentConversationId={profile.agentConversationId}
       predictionVersion={predictionVersion}
-      predictionEligible={predictionEligible}
+      predictionEligible={predictionEligible && runtimeKind === 'peer'}
       ready={statusState.ready}
       gitEnabled={!isGlobalBotProfile(profile)}
-      waitingForModel={waitingForModel}
+      waitingForModel={runtimeKind === 'peer' ? waitingForModel : !codexReady}
       label={label}
       i18n={i18n}
-      modelUpdating={modelControls.busy}
+      modelUpdating={runtimeKind === 'peer' && modelControls.busy}
       taskRequest={taskRequest}
       onDraftPrepared={handleDraftPrepared}
       permissionControls={permissionControls}

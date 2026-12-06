@@ -1,0 +1,933 @@
+//! Resolve the two supported local engines and the PATH their wrappers inherit.
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+#[cfg(unix)]
+use std::{ffi::OsStr, fs};
+
+#[derive(Clone, Copy)]
+pub(super) enum EngineCli {
+    Codex,
+    Claude,
+}
+
+impl EngineCli {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    #[cfg(windows)]
+    fn npm_entry(self) -> &'static str {
+        match self {
+            Self::Codex => "node_modules/@openai/codex/bin/codex.js",
+            Self::Claude => "node_modules/@anthropic-ai/claude-code/cli.js",
+        }
+    }
+}
+
+/// Absolute paths only. A Windows npm shim is resolved to its known JS entry;
+/// the batch file never runs or supplies arguments.
+#[derive(Debug)]
+pub(super) struct ResolvedLaunch {
+    pub(super) program: PathBuf,
+    pub(super) effective_path: OsString,
+    #[cfg(windows)]
+    pub(super) script: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ResolveContext {
+    inherited_path: OsString,
+    home: Option<PathBuf>,
+    #[cfg(unix)]
+    shell: Option<PathBuf>,
+    #[cfg(windows)]
+    app_data: Option<PathBuf>,
+    #[cfg(windows)]
+    local_app_data: Option<PathBuf>,
+    #[cfg(windows)]
+    program_files: Option<PathBuf>,
+    #[cfg(windows)]
+    program_files_x86: Option<PathBuf>,
+    #[cfg(windows)]
+    system_root: Option<PathBuf>,
+}
+
+impl ResolveContext {
+    fn from_host() -> Self {
+        Self {
+            inherited_path: env::var_os("PATH").unwrap_or_default(),
+            #[cfg(unix)]
+            home: absolute_env("HOME").or_else(|| env::home_dir().filter(|dir| dir.is_absolute())),
+            #[cfg(unix)]
+            shell: absolute_env("SHELL"),
+            #[cfg(windows)]
+            home: absolute_env("USERPROFILE"),
+            #[cfg(windows)]
+            app_data: absolute_env("APPDATA"),
+            #[cfg(windows)]
+            local_app_data: absolute_env("LOCALAPPDATA"),
+            #[cfg(windows)]
+            program_files: absolute_env("ProgramFiles"),
+            #[cfg(windows)]
+            program_files_x86: absolute_env("ProgramFiles(x86)"),
+            #[cfg(windows)]
+            system_root: absolute_env("SystemRoot"),
+        }
+    }
+
+    fn fast_path(&self) -> SearchPath {
+        let mut path = SearchPath::default();
+        path.extend(env::split_paths(&self.inherited_path));
+        #[cfg(unix)]
+        {
+            path.extend(self.home_paths(&[".local/bin", "bin"]));
+            path.extend(
+                ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"].map(PathBuf::from),
+            );
+            path.extend(self.home_paths(&[".volta/bin", ".bun/bin"]));
+            #[cfg(target_os = "macos")]
+            path.extend(self.home_paths(&["Library/pnpm"]));
+            #[cfg(not(target_os = "macos"))]
+            path.extend(self.home_paths(&[".local/share/pnpm"]));
+            path.extend(self.home_paths(&[
+                ".npm-global/bin",
+                ".cargo/bin",
+                ".asdf/shims",
+                ".local/share/mise/shims",
+                ".claude/local",
+                ".opencode/bin",
+                ".fnm/aliases/default/bin",
+                ".local/share/fnm/aliases/default/bin",
+            ]));
+            path.extend(self.nvm_alias_bin());
+            path.extend(["/usr/bin", "/bin"].map(PathBuf::from));
+        }
+        #[cfg(windows)]
+        {
+            path.extend(self.app_data.iter().map(|dir| dir.join("npm")));
+            path.extend(self.local_app_data.iter().flat_map(|dir| {
+                [
+                    "Programs",
+                    "Programs/nodejs",
+                    "Programs/Claude",
+                    "Volta/bin",
+                    "pnpm",
+                ]
+                .map(|part| dir.join(part))
+            }));
+            path.extend(self.home_paths(&[".volta/bin", ".bun/bin", ".cargo/bin", ".local/bin"]));
+            path.extend(
+                self.program_files
+                    .iter()
+                    .chain(&self.program_files_x86)
+                    .map(|dir| dir.join("nodejs")),
+            );
+            path.extend(self.system_root.iter().map(|dir| dir.join("System32")));
+        }
+        path
+    }
+
+    fn home_paths<'a>(&'a self, parts: &'a [&str]) -> impl Iterator<Item = PathBuf> + 'a {
+        self.home
+            .iter()
+            .flat_map(|dir| parts.iter().map(|part| dir.join(part)))
+    }
+
+    #[cfg(unix)]
+    fn nvm_root(&self) -> Option<PathBuf> {
+        Some(self.home.as_ref()?.join(".nvm"))
+    }
+
+    #[cfg(unix)]
+    fn nvm_alias_bin(&self) -> Option<PathBuf> {
+        use std::io::Read;
+        let root = self.nvm_root()?;
+        let mut alias = String::from("default");
+        for _ in 0..8 {
+            let file = root.join("alias").join(&alias);
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            alias.clear();
+            fs::File::open(file)
+                .ok()?
+                .take(129)
+                .read_to_string(&mut alias)
+                .ok()?;
+            let target = alias.trim();
+            if let Some(version) = node_version(target)
+                && version.len() == 3
+                && let Some(bin) = nvm_bin(&root, target.trim_start_matches('v'))
+            {
+                return Some(bin);
+            }
+            if let Some(prefix) = node_version(target) {
+                return nvm_bins(&root)
+                    .into_iter()
+                    .find(|(version, _)| version.starts_with(&prefix))
+                    .map(|(_, bin)| bin);
+            }
+            // Alias names may refer to nvm's own lts/<codename> files.
+            let name = target.strip_prefix("lts/").unwrap_or(target);
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'*')
+            {
+                return None;
+            }
+            alias = target.to_owned();
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn add_nvm_fallback(&self, engine: EngineCli, path: &mut SearchPath, needs_cli: bool) {
+        let Some(root) = self.nvm_root() else { return };
+        let bins = nvm_bins(&root);
+        let bin = if needs_cli {
+            bins.iter()
+                .find(|(_, bin)| executable(&bin.join(engine.name())).is_some())
+        } else {
+            None
+        };
+        path.extend(bin.or(bins.first()).map(|(_, bin)| bin.clone()));
+    }
+}
+
+fn absolute_env(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
+#[derive(Default)]
+struct SearchPath {
+    dirs: Vec<PathBuf>,
+    seen: HashSet<OsString>,
+}
+
+impl SearchPath {
+    fn extend(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
+        for dir in dirs {
+            if !dir.is_absolute() || env::join_paths([&dir]).is_err() {
+                continue;
+            }
+            #[cfg(unix)]
+            let key = dir.components().collect::<PathBuf>().into_os_string();
+            #[cfg(windows)]
+            let key = OsString::from(
+                dir.components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            );
+            if self.seen.insert(key) {
+                self.dirs.push(dir);
+            }
+        }
+    }
+
+    fn joined(&self) -> OsString {
+        env::join_paths(&self.dirs).expect("validated PATH components")
+    }
+
+    #[cfg(unix)]
+    fn has_node(&self) -> bool {
+        self.dirs
+            .iter()
+            .any(|dir| executable(&dir.join("node")).is_some())
+    }
+
+    #[cfg(unix)]
+    fn locate(&self, engine: EngineCli) -> Result<PathBuf, &'static str> {
+        let mut inaccessible = false;
+        for dir in &self.dirs {
+            match checked_executable(&dir.join(engine.name())) {
+                Ok(path) => return Ok(path),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    inaccessible = true;
+                }
+                Err(_) => {}
+            }
+        }
+        Err(if inaccessible {
+            "runtime_spawn_failed"
+        } else {
+            "runtime_not_installed"
+        })
+    }
+
+    #[cfg(unix)]
+    fn resolved(mut self, program: PathBuf) -> ResolvedLaunch {
+        self.extend(program.parent().map(Path::to_owned));
+        ResolvedLaunch {
+            program,
+            effective_path: self.joined(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn resolve(mut self, engine: EngineCli) -> Result<ResolvedLaunch, &'static str> {
+        let exe = format!("{}.exe", engine.name());
+        let cmd = format!("{}.cmd", engine.name());
+        let mut missing_node = false;
+        for dir in &self.dirs {
+            if let Some(program) = executable(&dir.join(&exe)) {
+                self.extend(program.parent().map(Path::to_owned));
+                return Ok(ResolvedLaunch {
+                    program,
+                    effective_path: self.joined(),
+                    script: None,
+                });
+            }
+            if !dir.join(&cmd).is_file() {
+                continue;
+            }
+            let Some(script) = dir
+                .join(engine.npm_entry())
+                .canonicalize()
+                .ok()
+                .filter(|entry| entry.is_file())
+            else {
+                continue;
+            };
+            let node = std::iter::once(dir)
+                .chain(&self.dirs)
+                .find_map(|bin| executable(&bin.join("node.exe")));
+            if let Some(program) = node {
+                self.extend(
+                    [script.parent(), program.parent()]
+                        .into_iter()
+                        .flatten()
+                        .map(Path::to_owned),
+                );
+                return Ok(ResolvedLaunch {
+                    program,
+                    effective_path: self.joined(),
+                    script: Some(script),
+                });
+            }
+            missing_node = true;
+        }
+        Err(if missing_node {
+            "runtime_spawn_failed"
+        } else {
+            "runtime_not_installed"
+        })
+    }
+}
+
+fn executable(path: &Path) -> Option<PathBuf> {
+    checked_executable(path).ok()
+}
+
+fn checked_executable(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let canonical = path.canonicalize().map_err(|_| ErrorKind::NotFound)?;
+    let metadata = canonical.metadata().map_err(|_| ErrorKind::NotFound)?;
+    if !metadata.is_file() {
+        return Err(Error::from(ErrorKind::NotFound));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(Error::from(ErrorKind::PermissionDenied));
+        }
+    }
+    // Command's Windows batch handling is never allowed, including an exe
+    // symlink whose target is a cmd or bat file.
+    #[cfg(windows)]
+    if !canonical
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(Error::from(ErrorKind::NotFound));
+    }
+    Ok(canonical)
+}
+
+#[cfg(unix)]
+fn node_version(name: &str) -> Option<Vec<u64>> {
+    let version: Vec<_> = name
+        .strip_prefix('v')
+        .unwrap_or(name)
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (version.len() <= 3).then_some(version)
+}
+
+#[cfg(unix)]
+fn nvm_bin(root: &Path, version: &str) -> Option<PathBuf> {
+    let bin = root
+        .join("versions/node")
+        .join(format!("v{version}"))
+        .join("bin");
+    executable(&bin.join("node")).map(|_| bin)
+}
+
+#[cfg(unix)]
+fn nvm_bins(root: &Path) -> Vec<(Vec<u64>, PathBuf)> {
+    let Ok(entries) = fs::read_dir(root.join("versions/node")) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?.strip_prefix('v')?;
+            let version = node_version(name).filter(|v| v.len() == 3)?;
+            Some((version, nvm_bin(root, name)?))
+        })
+        .collect();
+    bins.sort_unstable_by(|(a, ad), (b, bd)| b.cmp(a).then_with(|| ad.cmp(bd)));
+    bins
+}
+
+#[cfg(unix)]
+fn uses_node(program: &Path) -> bool {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let Ok(fd) = open(
+        program,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    let mut file = fs::File::from(fd);
+    let mut magic = [0; 2];
+    if file.read_exact(&mut magic).is_err() || &magic != b"#!" {
+        return false;
+    }
+    if file.take(4096).read_to_end(&mut header).is_err() {
+        return false;
+    }
+    // Includes env-node shebangs and npm/pnpm POSIX wrappers that invoke Node.
+    header
+        .split(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-'))
+        .any(|word| word == b"node")
+}
+
+pub(super) async fn resolve(engine: EngineCli) -> Result<ResolvedLaunch, &'static str> {
+    resolve_in(engine, ResolveContext::from_host()).await
+}
+
+async fn resolve_in(
+    engine: EngineCli,
+    context: ResolveContext,
+) -> Result<ResolvedLaunch, &'static str> {
+    #[cfg(windows)]
+    return tokio::task::spawn_blocking(move || context.fast_path().resolve(engine))
+        .await
+        .map_err(|_| "runtime_probe_unavailable")?;
+    #[cfg(unix)]
+    {
+        // PATH and HOME can reside on slow mounts. Do not hold up the local
+        // daemon's async loop while it serves unrelated connections.
+        let (context, path, ready) = tokio::task::spawn_blocking(move || {
+            let path = context.fast_path();
+            let ready = path
+                .locate(engine)
+                .ok()
+                .filter(|program| !uses_node(program) || path.has_node());
+            (context, path, ready)
+        })
+        .await
+        .map_err(|_| "runtime_probe_unavailable")?;
+        if let Some(program) = ready {
+            return Ok(path.resolved(program));
+        }
+        let shell_dirs = shell::cached_path(context.clone(), path.joined()).await;
+        tokio::task::spawn_blocking(move || {
+            let mut path = path;
+            path.extend(shell_dirs);
+            let installed = path.locate(engine);
+            if installed.is_err() || !path.has_node() {
+                context.add_nvm_fallback(engine, &mut path, installed.is_err());
+            }
+            let program = installed.or_else(|_| path.locate(engine))?;
+            Ok(path.resolved(program))
+        })
+        .await
+        .map_err(|_| "runtime_probe_unavailable")?
+    }
+}
+
+/// Binding validation runs under the profile's write lock. It can check disk
+/// and reuse observed shell directories but must never start a login shell.
+pub(super) fn check_installed(engine: EngineCli) -> Result<(), &'static str> {
+    let context = ResolveContext::from_host();
+    #[cfg(windows)]
+    return context.fast_path().resolve(engine).map(|_| ());
+    #[cfg(unix)]
+    {
+        let mut path = context.fast_path();
+        if path.locate(engine).is_ok() {
+            return Ok(());
+        }
+        path.extend(shell::observed_path(&context));
+        if path.locate(engine).is_ok() {
+            return Ok(());
+        }
+        context.add_nvm_fallback(engine, &mut path, true);
+        path.locate(engine).map(|_| ())
+    }
+}
+
+pub(super) fn refresh_shell_path() {
+    #[cfg(unix)]
+    shell::refresh();
+}
+
+#[cfg(unix)]
+mod shell {
+    use super::*;
+    use std::{os::unix::ffi::OsStringExt, process::Stdio, time::Duration};
+    use tokio::{io::AsyncReadExt, process::Command, sync::Mutex, time::Instant};
+
+    const BEGIN: &[u8] = b"__PEER_PATH_BEGIN__";
+    const END: &[u8] = b"__PEER_PATH_END__";
+    const PRINT: &str =
+        "command printf '\\n__PEER_PATH_BEGIN__\\n%s\\n__PEER_PATH_END__\\n' \"$PATH\"";
+    const LIMIT: u64 = 16 * 1024;
+    const TTL: Duration = Duration::from_secs(60);
+    const TIMEOUT: Duration = Duration::from_millis(400);
+
+    struct Observation {
+        completed: Instant,
+        dirs: Vec<PathBuf>,
+    }
+
+    static CACHE: std::sync::LazyLock<
+        Mutex<std::collections::HashMap<ResolveContext, Observation>>,
+    > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+    pub(super) fn refresh() {
+        // An in-flight lookup already rereads startup files for this request.
+        if let Ok(mut entries) = CACHE.try_lock() {
+            entries.remove(&ResolveContext::from_host());
+        }
+    }
+
+    pub(super) fn observed_path(context: &ResolveContext) -> Vec<PathBuf> {
+        CACHE
+            .try_lock()
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .get(context)
+                    .filter(|entry| entry.completed.elapsed() < TTL)
+                    .map(|entry| entry.dirs.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn cached_path(context: ResolveContext, path: OsString) -> Vec<PathBuf> {
+        // Finish cleanup and publish one observation even if the requesting RPC disconnects.
+        tokio::spawn(async move {
+            let mut entries = CACHE.lock().await;
+            entries.retain(|_, entry| entry.completed.elapsed() < TTL);
+            if let Some(entry) = entries.get(&context) {
+                return entry.dirs.clone();
+            }
+            let dirs = login_path(&context, &path).await.unwrap_or_default();
+            entries.insert(
+                context,
+                Observation {
+                    completed: Instant::now(),
+                    dirs: dirs.clone(),
+                },
+            );
+            dirs
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(super) async fn login_path(context: &ResolveContext, path: &OsStr) -> Option<Vec<PathBuf>> {
+        let home = context.home.as_ref()?.canonicalize().ok()?;
+        let configured = context.shell.as_deref().unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                Path::new("/bin/zsh")
+            } else {
+                Path::new("/bin/bash")
+            }
+        });
+        let shell = executable(configured)?;
+        if !matches!(shell.file_name()?.to_str()?, "zsh" | "bash" | "sh" | "dash") {
+            return None;
+        }
+        let mut child = Command::new(&shell)
+            .args(["-lic", PRINT])
+            .current_dir("/")
+            .env_clear()
+            .env("HOME", &home)
+            .env("SHELL", &shell)
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let pid = child.id()?;
+        let stdout = child.stdout.take()?;
+        let mut output = Vec::new();
+        let read =
+            tokio::time::timeout(TIMEOUT, stdout.take(LIMIT + 1).read_to_end(&mut output)).await;
+        // Signal the process group before reaping its leader.
+        if !crate::recorder::stop_owned_group(&mut child, pid, Duration::from_millis(25)).await {
+            return None;
+        }
+        read.ok()?.ok()?;
+        if output.len() as u64 > LIMIT {
+            return None;
+        }
+        let mut lines = output.split(|&b| b == b'\n');
+        lines.find(|line| *line == BEGIN)?;
+        let value = lines.next()?;
+        (lines.next() == Some(END) && !lines.any(|line| line == BEGIN))
+            .then(|| env::split_paths(&OsString::from_vec(value.to_vec())).collect())
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn fixture_launch(program: &Path) -> ResolvedLaunch {
+    ResolveContext::from_host()
+        .fast_path()
+        .resolved(executable(program).unwrap())
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use crate::harness::{VERSION_PROBE_BUDGET, codex, process::ManagedCli};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        time::{Duration, Instant},
+    };
+
+    const FINDER_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    fn context(home: &Path) -> ResolveContext {
+        ResolveContext {
+            home: Some(home.to_owned()),
+            inherited_path: FINDER_PATH.into(),
+            shell: None,
+        }
+    }
+
+    fn write(path: PathBuf, contents: &str, mode: u32) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn finder_path_skips_non_executables_directories_and_broken_links() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let mut context = context(&home);
+        let dirs = ["directory", "non-executable", "dangling"].map(|dir| home.join(dir));
+        fs::create_dir_all(dirs[0].join("codex")).unwrap();
+        write(dirs[1].join("codex"), "#!/bin/sh", 0o600);
+        fs::create_dir(&dirs[2]).unwrap();
+        symlink(home.join("missing"), dirs[2].join("codex")).unwrap();
+        let inherited = [
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("bin"),
+            dirs[0].clone(),
+            dirs[1].clone(),
+            dirs[2].clone(),
+            dirs[1].join("."),
+        ];
+        let finder = env::split_paths(OsStr::new(FINDER_PATH));
+        context.inherited_path = env::join_paths(inherited.into_iter().chain(finder)).unwrap();
+        let target = write(home.join("package/codex"), "#!/bin/sh", 0o700);
+        let local = home.join(".local/bin");
+        fs::create_dir_all(&local).unwrap();
+        symlink(&target, local.join("codex")).unwrap();
+        let launch = resolve_in(EngineCli::Codex, context.clone()).await.unwrap();
+        assert_eq!(launch.program, target);
+        let effective: Vec<_> = env::split_paths(&launch.effective_path).collect();
+        assert_eq!(&effective[..3], &dirs);
+        assert!(effective.iter().all(|path| path.is_absolute()));
+        assert_eq!(effective.iter().filter(|path| **path == dirs[1]).count(), 1);
+        assert!(effective.contains(&local));
+        assert!(effective.contains(&target.parent().unwrap().to_owned()));
+
+        let first = write(dirs[1].join("codex"), "#!/bin/sh", 0o700);
+        assert_eq!(
+            resolve_in(EngineCli::Codex, context).await.unwrap().program,
+            first
+        );
+    }
+
+    #[tokio::test]
+    async fn finder_node_shebang_uses_one_launch_for_version_handshake_and_schema() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let node = home.join(".nvm/versions/node/v20.7.0/bin");
+        write(node.join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"", 0o700);
+        write(
+            home.join(".nvm/versions/node/v22.0.0/bin/node"),
+            "#!/bin/sh\nexit 99",
+            0o700,
+        );
+        write(home.join(".nvm/alias/default"), "lts/test\n", 0o600);
+        write(home.join(".nvm/alias/lts/test"), "v20.7.0\n", 0o600);
+        let program = write(
+            home.join(".local/bin/codex"),
+            r#"#!/usr/bin/env node
+':' //; exec /bin/sh "${0%/*}/fixture" "$@"
+const result = require('node:child_process').spawnSync('/bin/sh',
+  [require('node:path').join(__dirname, 'fixture'), ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exitCode = result.status ?? 1;
+"#,
+            0o700,
+        );
+        write(
+            program.with_file_name("fixture"),
+            r#"set -eu
+test "${PEER_MODEL_API_KEY-unset}" = unset
+test "${OPENAI_API_KEY-unset}" = unset
+test "$(cd "$HOME"; pwd -P)" = "$(pwd -P)"
+case "$1:${2-}" in
+  --version:) /bin/sleep 0.65; printf '%s\n' 'codex-cli 0.174.0' ;;
+  app-server:--stdio)
+    read -r init
+    printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
+    read -r ready
+    ;;
+  app-server:generate-json-schema)
+    mkdir "$4/v2"
+    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{},"approvalsReviewer":{},"cwd":{}}}' > "$4/v2/ThreadStartParams.json"
+    printf '%s\n' '{"properties":{"threadId":{},"input":{},"model":{},"effort":{}}}' > "$4/v2/TurnStartParams.json"
+    ;;
+  *) exit 99 ;;
+esac
+"#,
+            0o600,
+        );
+        let launch = resolve_in(EngineCli::Codex, context(&home)).await.unwrap();
+        let dirs: Vec<_> = env::split_paths(&launch.effective_path).collect();
+        assert!(dirs.contains(&node));
+        assert!(!dirs.contains(&home.join(".nvm/versions/node/v22.0.0/bin")));
+        let sandbox = tempfile::tempdir().unwrap();
+        let version = ManagedCli::collect(
+            &launch,
+            &["--version"],
+            sandbox.path(),
+            VERSION_PROBE_BUDGET,
+            256,
+            "runtime_invalid_version",
+        )
+        .await
+        .unwrap();
+        assert_eq!(version, b"codex-cli 0.174.0\n");
+        let (handshake, caps) = tokio::join!(
+            codex::handshake(&launch, sandbox.path()),
+            codex::schema(&launch, sandbox.path())
+        );
+        handshake.unwrap();
+        assert!(caps.unwrap().supports_direct_chat);
+    }
+
+    #[tokio::test]
+    async fn guardian_distinguishes_nonzero_exit_missing_interpreter_and_timeout() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        for (code, script) in [
+            (
+                "runtime_spawn_failed",
+                "#!/bin/sh\nprintf 'codex-cli 0.174.0\\n'; exit 7",
+            ),
+            (
+                "runtime_spawn_failed",
+                "#!/usr/bin/env peer-188-missing-interpreter\n",
+            ),
+            (
+                "runtime_probe_timeout",
+                "#!/bin/sh\nprintf 'codex-cli 0.174.0\\n'; exec /bin/sleep 5",
+            ),
+        ] {
+            let program = write(dir.join("codex"), script, 0o700);
+            let launch = fixture_launch(&program);
+            assert_eq!(
+                ManagedCli::collect(
+                    &launch,
+                    &["--version"],
+                    dir,
+                    Duration::from_millis(100),
+                    256,
+                    "runtime_invalid_version"
+                )
+                .await,
+                Err(code)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_shell_is_reaped_and_nvm_fallback_is_deterministic() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let mut context = context(&home);
+        context.shell = Some(write(
+            home.join("bash"),
+            r#"#!/bin/sh
+test "$PWD" = / || exit 1
+/bin/sleep 10 &
+printf '%s %s\n' "$$" "$!" > "$HOME/shell-pids"
+wait
+"#,
+            0o700,
+        ));
+        let versions = ["v20.9.0", "v20.10.0"];
+        let mut programs = Vec::new();
+        for version in versions {
+            let bin = home.join(".nvm/versions/node").join(version).join("bin");
+            write(bin.join("node"), "#!/bin/sh", 0o700);
+            programs.push(write(bin.join("claude"), "#!/bin/sh", 0o700));
+        }
+        let started = Instant::now();
+        let launch = resolve_in(EngineCli::Claude, context.clone())
+            .await
+            .unwrap();
+        assert_eq!(launch.program, programs[1]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(390) && elapsed < Duration::from_millis(650),
+            "{elapsed:?}"
+        );
+        for raw in fs::read_to_string(home.join("shell-pids"))
+            .unwrap()
+            .split_ascii_whitespace()
+        {
+            let pid = rustix::process::Pid::from_raw(raw.parse().unwrap()).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            tokio::time::timeout_at(deadline, async {
+                while rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            resolve_in(EngineCli::Claude, context)
+                .await
+                .unwrap()
+                .program,
+            launch.program
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_banner_is_ignored_and_concurrent_requests_share_one_lookup() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let context = ResolveContext {
+            shell: Some(write(
+                home.join("bash"),
+                r#"#!/bin/sh
+printf 'call\n' >> "$HOME/shell-calls"
+printf 'ignored banner\n__PEER_PATH_BEGIN__\n%s/project-bin:.\n__PEER_PATH_END__\nignored footer\n' "$HOME"
+"#,
+                0o700,
+            )),
+            ..context(&home)
+        };
+        let program = write(home.join("project-bin/codex"), "#!/bin/sh", 0o700);
+        let (first, second) = tokio::join!(
+            resolve_in(EngineCli::Codex, context.clone()),
+            resolve_in(EngineCli::Codex, context.clone())
+        );
+        for result in [first, second] {
+            let launch = result.unwrap();
+            assert_eq!(launch.program, program);
+            assert!(env::split_paths(&launch.effective_path).all(|dir| dir.is_absolute()));
+        }
+        assert_eq!(
+            fs::read_to_string(home.join("shell-calls")).unwrap(),
+            "call\n"
+        );
+
+        write(
+            home.join("bash"),
+            "#!/bin/sh\nwhile :; do printf 'noisy startup\\n'; done",
+            0o700,
+        );
+        assert!(
+            shell::login_path(&context, OsStr::new(FINDER_PATH))
+                .await
+                .is_none()
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn windows_path_prefers_exe_and_resolves_known_npm_entries_without_cmd() {
+        let fixture = tempfile::tempdir().unwrap();
+        let npm = fixture.path().join("npm");
+        let node = fixture.path().join("node");
+        fs::create_dir_all(&npm).unwrap();
+        fs::create_dir_all(&node).unwrap();
+        let mut path = SearchPath::default();
+        path.extend([
+            PathBuf::from("."),
+            npm.clone(),
+            fixture.path().join("NPM"),
+            node.clone(),
+        ]);
+        assert_eq!(path.dirs, [npm.clone(), node.clone()]);
+        let script = npm.join(EngineCli::Codex.npm_entry());
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        fs::write(npm.join("codex.cmd"), "This text must never be run").unwrap();
+        assert_eq!(
+            path.resolve(EngineCli::Codex).unwrap_err(),
+            "runtime_spawn_failed"
+        );
+
+        let dirs = [npm.clone(), node.clone()];
+        let mut path = SearchPath::default();
+        path.extend(dirs.clone());
+        fs::write(node.join("node.exe"), "").unwrap();
+        let launch = path.resolve(EngineCli::Codex).unwrap();
+        assert_eq!(
+            launch.program,
+            node.join("node.exe").canonicalize().unwrap()
+        );
+        assert_eq!(launch.script, Some(script.canonicalize().unwrap()));
+
+        let mut path = SearchPath::default();
+        path.extend(dirs);
+        let exe = npm.join("codex.exe");
+        fs::write(&exe, "").unwrap();
+        let launch = path.resolve(EngineCli::Codex).unwrap();
+        assert_eq!(launch.program, exe.canonicalize().unwrap());
+        assert_eq!(launch.script, None);
+    }
+}

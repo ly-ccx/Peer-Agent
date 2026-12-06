@@ -157,7 +157,7 @@
   flex: none;
   width: 30px;
   height: 30px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control-compact);
   background: var(--paper-raised);
   color: var(--graphite-base);
@@ -274,7 +274,7 @@
   max-width: 100%;
   min-height: 30px;
   padding: 0 4px 0 10px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control-compact);
   background: var(--paper-raised);
   color: var(--graphite-base);
@@ -372,7 +372,7 @@
   gap: 6px;
   max-width: min(100%, 460px);
   padding: 3px 10px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--paper-sheet);
   color: var(--graphite-soft);
@@ -393,7 +393,6 @@
 }
 
 .model-routing-resolved-pill.is-warn {
-  border-color: color-mix(in srgb, var(--state-danger) 36%, var(--chrome-hairline));
   background: color-mix(in srgb, var(--state-danger) 8%, var(--paper-sheet));
   color: var(--state-danger);
 }

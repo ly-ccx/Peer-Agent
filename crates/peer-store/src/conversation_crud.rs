@@ -268,7 +268,7 @@ pub(crate) fn normalize_meta(mut row: Value) -> Value {
 
     if !matches!(
         obj.get("role").and_then(Value::as_str),
-        Some("project_agent" | "work_session")
+        Some("project_agent" | "work_session" | "matter_thread")
     ) {
         obj.remove("role");
     }
@@ -487,6 +487,18 @@ fn encode_jsonl_messages(rows: &[Value]) -> Result<Vec<u8>, StoreError> {
 
 fn extract_newest_lines(buffer: &[u8], base: u64, limit: usize) -> Vec<(u64, &[u8])> {
     let mut lines = Vec::new();
+    let line_at = |start: usize, end: usize| {
+        let bytes = &buffer[start..end];
+        let first = bytes
+            .iter()
+            .find(|&&byte| !matches!(byte, b'\t'..=b'\r' | b' '));
+        let nonblank = first.is_some_and(|byte| {
+            byte.is_ascii()
+                || !std::str::from_utf8(bytes)
+                    .is_ok_and(|text| peer_protocol::javascript_trim(text).is_empty())
+        });
+        nonblank.then_some((base + start as u64, bytes))
+    };
     let mut end = buffer.len();
     let at_file_start = base == 0;
     while lines.len() < limit && end > 0 {
@@ -494,14 +506,14 @@ fn extract_newest_lines(buffer: &[u8], base: u64, limit: usize) -> Vec<(u64, &[u
         match newline {
             None => {
                 if at_file_start {
-                    lines.push((base, &buffer[..end]));
+                    lines.extend(line_at(0, end));
                 }
                 break;
             }
             Some(pos) => {
                 let line_start = pos + 1;
                 if end > line_start {
-                    lines.push((base + line_start as u64, &buffer[line_start..end]));
+                    lines.extend(line_at(line_start, end));
                 }
                 end = pos;
             }
@@ -595,9 +607,6 @@ fn read_jsonl_byte_window(
     for (byte_start, slice) in lines {
         if oldest_byte_start.is_none() {
             oldest_byte_start = Some(byte_start);
-        }
-        if slice.iter().all(u8::is_ascii_whitespace) {
-            continue;
         }
         if let Ok(decoded) = decode_json_bounded(
             slice,
@@ -1607,6 +1616,24 @@ impl ConversationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_window_counts_corrupt_records_but_skips_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("conversation.jsonl");
+        let prefix = "{\"id\":\"a\"}\n\t\u{feff}\u{3000}\r\n";
+        std::fs::write(&file, format!("{prefix}{{bad}}\n  \n{{\"id\":\"b\"}}\n")).unwrap();
+
+        let (messages, cursor, more) = read_jsonl_byte_window(&file, 2, None).unwrap();
+        assert_eq!(messages, vec![json!({"id":"b"})]);
+        assert_eq!(cursor, Some(prefix.len().to_string()));
+        assert!(more);
+        let (messages, cursor, more) =
+            read_jsonl_byte_window(&file, 2, Some(prefix.len() as u64)).unwrap();
+        assert_eq!(messages, vec![json!({"id":"a"})]);
+        assert!(cursor.is_none());
+        assert!(!more);
+    }
 
     #[test]
     fn crud_list_search_window_and_lifecycle() {

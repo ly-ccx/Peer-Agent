@@ -944,7 +944,7 @@ test('listPlanDetails / listPlanDetailsByWorkspace 在 hydrate 前按索引截�
   assert.deepEqual(workspaceLimited.map((plan) => plan.planId), [newer.planId]);
 });
 
-test('listPlanDetailsByWorkspace 首次读取补齐旧索引的工作区字段', () => {
+test('listPlanDetailsByWorkspaceAsync 首次读取补齐旧索引的工作区字段', async () => {
   const alpha = store.createPlan({
     ...draftWithTasks(),
     originWorkspacePath: '/tmp/workspaces/legacy-alpha',
@@ -966,13 +966,40 @@ test('listPlanDetailsByWorkspace 首次读取补齐旧索引的工作区字段',
     .join('\n');
   writeFileSync(indexPath, `${legacyIndex}\n`, 'utf8');
 
-  const details = store.listPlanDetailsByWorkspace('/tmp/workspaces/legacy-alpha');
+  const details = await store.listPlanDetailsByWorkspaceAsync('/tmp/workspaces/legacy-alpha');
   assert.deepEqual(details.map((plan) => plan.planId), [alpha.planId]);
+  assert.deepEqual(details, store.listPlanDetailsByWorkspace('/tmp/workspaces/legacy-alpha'));
   const upgradedIndex = readFileSync(indexPath, 'utf8')
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
   assert.ok(upgradedIndex.every((meta) => Object.hasOwn(meta, 'originWorkspacePath')));
+});
+
+test('large legacy workspace lookup skips unrelated goals and honors escaped binding keys', async () => {
+  const related = store.createPlan({ ...draftWithTasks(), originWorkspacePath: '/tmp/alpha' });
+  const unrelated = store.createPlan({ ...draftWithTasks(), title: '历史计划' });
+  const file = id => path.join(store.getStoreDir(), id + '.json');
+  for (const { planId } of [related, unrelated]) {
+    const plan = JSON.parse(readFileSync(file(planId), 'utf8'));
+    plan.goal = '归档 '.repeat(70_000);
+    if (planId === unrelated.planId) {
+      delete plan.originWorkspacePath;
+      delete plan.targetWorkspacePath;
+    }
+    writeFileSync(file(planId), JSON.stringify(plan).replace('"originWorkspacePath"', '"\\u006friginWorkspacePath"'));
+  }
+  const indexPath = path.join(store.getStoreDir(), 'index.jsonl');
+  const legacy = readFileSync(indexPath, 'utf8').trim().split('\n').map(line => {
+    const { originWorkspacePath, targetWorkspacePath, ...meta } = JSON.parse(line);
+    return JSON.stringify(meta);
+  }).join('\n');
+  writeFileSync(indexPath, legacy + '\n');
+  const rows = await store.listPlanDetailsByWorkspaceAsync('/tmp/alpha');
+  assert.deepEqual(rows.map(plan => plan.planId), [related.planId]);
+  const recovered = readFileSync(indexPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(recovered.find(row => row.planId === related.planId).originWorkspacePath, '/tmp/alpha');
+  assert.equal(Object.hasOwn(recovered.find(row => row.planId === unrelated.planId), 'originWorkspacePath'), false);
 });
 
 test('recordTaskEvidence: completed 必须带 evidenceRefs，否则抛错', () => {

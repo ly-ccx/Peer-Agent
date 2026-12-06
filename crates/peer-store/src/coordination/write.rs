@@ -361,6 +361,8 @@ impl CoordinationStore {
         storage.mkdir("coordination-v2/segments")?;
         let target = target
             .unwrap_or_else(|| format!("coordination-v2/segments/{:012}.jsonl", sources.len() + 1));
+        let path = storage.path(&target)?;
+        let before = files::identity(&path)?;
         if let Some((mut file, identity)) = storage.file(&target, 32 * 1024 * 1024)?
             && identity.size > 0
         {
@@ -372,8 +374,25 @@ impl CoordinationStore {
             }
         }
         storage.guard()?;
-        log::append_to_limit(&storage.path(&target)?, &bytes, 32 * 1024 * 1024, cancel)
+        if files::identity(&path)? != before {
+            return Err(Error::Changed);
+        }
+        log::append_to_limit(&path, &bytes, 32 * 1024 * 1024, cancel)
             .map_err(|_| Error::CommitUncertain)?;
+        if let Some(cache) = &self.replay_cache
+            && let Ok(mut cache) = cache.lock()
+            && let Some(before) = before
+            && let Ok(Some(after)) = files::identity(&path)
+            && before.dev == after.dev
+            && before.ino == after.ino
+            && before.size.checked_add(bytes.len() as u64) == Some(after.size)
+        {
+            cache.append = Some(super::TailAppend {
+                path: target,
+                before,
+                after,
+            });
+        }
         after_body().map_err(|_| Error::CommitUncertain)?;
         storage.guard().map_err(|_| Error::CommitUncertain)?;
         let old = head(&storage)?;

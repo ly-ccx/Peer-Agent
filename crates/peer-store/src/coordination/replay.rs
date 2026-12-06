@@ -2,7 +2,7 @@ use super::{CoordinationError as Error, Storage};
 use peer_protocol::{CoordinationReducer, JsonLimits, decode_json_bounded, javascript_json_digest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 pub(super) struct Replay<'a, R> {
     pub state: Value,
@@ -23,16 +23,35 @@ impl<R: CoordinationReducer> Replay<'_, R> {
         relative: &str,
         v2: bool,
     ) -> Result<(u64, String), Error> {
+        self.source_from(storage, relative, v2, 0)
+            .map(|(bytes, hash, _)| (bytes, hash))
+    }
+
+    pub fn source_from(
+        &mut self,
+        storage: &Storage<'_>,
+        relative: &str,
+        v2: bool,
+        offset: u64,
+    ) -> Result<(u64, String, bool), Error> {
         storage.guard()?;
-        let Some((file, before)) = storage.file(relative, 64 * 1024 * 1024)? else {
-            return Ok((0, format!("{:x}", Sha256::digest([]))));
+        let Some((mut file, before)) = storage.file(relative, 64 * 1024 * 1024)? else {
+            return if offset == 0 {
+                Ok((0, format!("{:x}", Sha256::digest([])), true))
+            } else {
+                Err(Error::Changed)
+            };
         };
+        let remaining = before.size.checked_sub(offset).ok_or(Error::Changed)?;
+        record_release_replay(remaining);
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| Error::Read)?;
         self.total = self
             .total
-            .checked_add(before.size)
+            .checked_add(remaining)
             .filter(|v| *v <= 64 * 1024 * 1024)
             .ok_or(Error::Limit)?;
-        let mut reader = BufReader::with_capacity(16 * 1024, file);
+        let mut reader = BufReader::with_capacity(16 * 1024, file.take(remaining));
         let mut line = Vec::new();
         let mut bytes = 0;
         let mut hasher = Sha256::new();
@@ -61,14 +80,15 @@ impl<R: CoordinationReducer> Replay<'_, R> {
                 line.clear();
             }
         }
-        if !line.is_empty() {
+        let terminated = line.is_empty();
+        if !terminated {
             self.line(storage, &line, v2, false)?;
         }
-        if storage.token(relative)? != super::file_token(&before) || bytes != before.size {
+        if storage.token(relative)? != super::file_token(&before) || bytes != remaining {
             return Err(Error::Changed);
         }
         storage.guard()?;
-        Ok((bytes, format!("{:x}", hasher.finalize())))
+        Ok((bytes, format!("{:x}", hasher.finalize()), terminated))
     }
     fn line(
         &mut self,
@@ -197,5 +217,19 @@ impl<R: CoordinationReducer> Replay<'_, R> {
             self.head_seen = true;
         }
         Ok(())
+    }
+}
+
+// Opt-in byte evidence for the packaged release runner. The runner creates the
+// log in its isolated data root. Missing or unwritable diagnostics never alter
+// the coordination result.
+fn record_release_replay(bytes: u64) {
+    use std::io::Write as _;
+
+    if bytes > 0
+        && let Some(path) = std::env::var_os("PEER_RELEASE_REALWORLD_COORDINATION_LOG")
+        && let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(path)
+    {
+        let _ = writeln!(log, "{bytes}");
     }
 }

@@ -484,7 +484,10 @@ impl CoordinationHub {
         let rec = token.record();
         let epoch = format!("{}:{}:{}", rec.host_id, rec.pid, rec.acquired_at);
         if let Ok(mut guard) = self.stores.lock() {
-            guard.insert(workspace_id.to_owned(), CoordinationStore::new(token));
+            guard.insert(
+                workspace_id.to_owned(),
+                CoordinationStore::with_replay_cache(token),
+            );
             if let Ok(mut owned) = self.owned.lock() {
                 owned.insert(workspace_id.to_owned());
             }
@@ -774,8 +777,30 @@ impl CoordinationHub {
             .is_ok_and(|active| active.contains(workspace))
     }
 
+    pub(crate) fn read_shared_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<std::sync::Arc<CoordinationSnapshot>, ProjectError> {
+        let mut guard = self
+            .stores
+            .lock()
+            .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+        let store = guard
+            .get_mut(workspace_id)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        if let Ok(snapshot) = store.read_shared(&NativeCoordinationReducer, None)
+            && snapshot.physically_fenced
+            && snapshot.state["revision"].as_u64() == Some(snapshot.durable_head_revision)
+        {
+            sync_read_model_index(store, &snapshot)?;
+            return Ok(snapshot);
+        }
+        Self::ensure_prepared_locked(store).map(std::sync::Arc::new)
+    }
+
     pub fn read_state(&self, workspace_id: &str) -> Result<Value, ProjectError> {
-        Ok(self.ensure_snapshot(workspace_id)?.state)
+        self.read_shared_snapshot(workspace_id)
+            .map(|snapshot| std::sync::Arc::unwrap_or_clone(snapshot).state)
     }
 
     pub fn read_work(

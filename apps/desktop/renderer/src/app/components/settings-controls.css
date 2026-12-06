@@ -76,6 +76,10 @@
   margin: 0;
 }
 
+.settings-status.settings-status--error {
+  color: color-mix(in srgb, var(--state-danger) 80%, var(--graphite-base));
+}
+
 .settings-warning {
   color: var(--state-warn);
 }

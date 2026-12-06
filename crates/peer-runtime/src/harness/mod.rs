@@ -13,18 +13,25 @@ mod private_hook;
 pub use private_hook::run_helper;
 mod checkout;
 pub use checkout::WorkerCheckout;
+mod cli_resolve;
 mod codex;
+mod codex_approval;
+pub use codex_approval::CodexApprovalBridge;
 mod driver;
 mod process;
 mod transcript;
-pub use codex::{CodexAppServerHarness, CodexObservation, CodexOperation};
+use cli_resolve::EngineCli;
+pub use codex::{
+    CodexAppServerHarness, CodexObservation, CodexOperation, CodexTurnFailure, CodexWorkKind,
+};
 pub use driver::HarnessRuntime;
 use peer_protocol::runtime_harness::*;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{sync::LazyLock, time::Duration};
 pub use transcript::HarnessTranscript;
+
+// The first process also pays for its interpreter or native CLI cold start.
+// Handshake, schema, and login-shell discovery each have their own deadline.
+const VERSION_PROBE_BUDGET: Duration = Duration::from_secs(2);
 
 pub struct RuntimeCatalog;
 
@@ -52,20 +59,11 @@ impl RuntimeCatalog {
             RuntimeKind::Peer if binding.profile_override.is_none() => Ok(()),
             RuntimeKind::Peer => Err("runtime_profile_unavailable"),
             RuntimeKind::Acp => Err("runtime_kind_reserved"),
-            RuntimeKind::Codex | RuntimeKind::ClaudeCode => {
-                let name = if binding.kind == RuntimeKind::Codex {
-                    "codex"
-                } else {
-                    "claude"
-                };
-                if lookup(name).is_none() {
-                    Err("runtime_not_installed")
-                } else {
-                    match binding.kind {
-                        RuntimeKind::Codex => Err("runtime_tree_containment_unverified"),
-                        _ => Err("runtime_private_approval_unverified"),
-                    }
-                }
+            RuntimeKind::Codex if binding.profile_override.is_none() => Ok(()),
+            RuntimeKind::Codex => Err("runtime_profile_unavailable"),
+            RuntimeKind::ClaudeCode => {
+                cli_resolve::check_installed(EngineCli::Claude)?;
+                Err("runtime_private_approval_unverified")
             }
         }
     }
@@ -76,12 +74,18 @@ impl RuntimeCatalog {
             RuntimeKind::ClaudeCode,
         ]
     }
+    /// An explicit runtime.probe can pick up changes to shell startup files.
+    /// The installation itself is always resolved afresh.
+    pub fn refresh_discovery() {
+        cli_resolve::refresh_shell_path();
+    }
+
     pub async fn probe(kind: RuntimeKind) -> RuntimeProbeResult {
-        let (program, protocol) = match kind {
+        let (engine, program, protocol) = match kind {
             RuntimeKind::Peer => return PeerBuiltinHarness::probe(),
-            RuntimeKind::Codex => ("codex", "codex_app_server"),
-            RuntimeKind::ClaudeCode => ("claude", "claude_stream_json"),
-            RuntimeKind::Acp => ("acp", "acp"),
+            RuntimeKind::Codex => (Some(EngineCli::Codex), "codex", "codex_app_server"),
+            RuntimeKind::ClaudeCode => (Some(EngineCli::Claude), "claude", "claude_stream_json"),
+            RuntimeKind::Acp => (None, "acp", "acp"),
         };
         let mut result = RuntimeProbeResult {
             kind,
@@ -93,44 +97,41 @@ impl RuntimeCatalog {
             admission_blockers: vec![],
         };
         let probe = async {
-            if kind == RuntimeKind::Acp {
-                return Err("runtime_kind_reserved");
-            }
-            let exe = lookup(program).ok_or("runtime_not_installed")?;
+            let launch = cli_resolve::resolve(engine.ok_or("runtime_kind_reserved")?).await?;
             let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
             if kind == RuntimeKind::Codex {
                 std::fs::create_dir(dir.path().join(".codex"))
                     .map_err(|_| "runtime_probe_directory")?;
             }
-            let mut cli = process::ManagedCli::spawn(&exe, &["--version"], dir.path(), dir.path())
-                .await
-                .map_err(|_| "runtime_spawn_failed")?;
-            let version = tokio::time::timeout(Duration::from_millis(300), cli.line(256)).await;
-            cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
-            let bytes = version
-                .map_err(|_| "runtime_probe_timeout")?
-                .map_err(|_| "runtime_invalid_version")?;
+            let bytes = process::ManagedCli::collect(
+                &launch,
+                &["--version"],
+                dir.path(),
+                VERSION_PROBE_BUDGET,
+                256,
+                "runtime_invalid_version",
+            ).await?;
             let line = std::str::from_utf8(&bytes).map_err(|_| "runtime_invalid_version")?;
             let version = line
                 .split_ascii_whitespace()
-                .find(|part| {
-                    part.split('.').count() >= 3
-                        && part.len() <= 48
-                        && part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                })
+                .find(|part| is_semver(part))
                 .ok_or("runtime_invalid_version")?;
             result.version = Some(version.to_owned());
             match kind {
                 RuntimeKind::Codex => {
-                    let (_, caps) = tokio::try_join!(
-                        codex::handshake(&exe, dir.path()),
-                        codex::schema(&exe, dir.path())
-                    )?;
-                    result.capabilities = Some(caps);
-                    result.admission_blockers = codex_blockers(version);
+                    let (handshake, schema) = tokio::join!(
+                        codex::handshake(&launch, dir.path()),
+                        codex::schema(&launch, dir.path())
+                    );
+                    let catalog = handshake?;
+                    result.protocol = Some(protocol.into());
+                    let mut capabilities = schema?;
+                    capabilities.models = catalog.models;
+                    capabilities.efforts = catalog.shared_efforts;
+                    result.capabilities = Some(capabilities);
                 }
                 RuntimeKind::ClaudeCode => {
-                    claude::handshake(&exe, dir.path()).await?;
+                    claude::handshake(&launch, dir.path()).await?;
                     result.capabilities = Some(RuntimeCapabilities {
                         supports_direct_chat: true, supports_persistent_thread: true,
                         supports_mid_turn_steer: false, supports_approval_bridge: ApprovalBridge::ReadOnly,
@@ -156,27 +157,22 @@ impl RuntimeCatalog {
         result
     }
 }
-fn codex_blockers(version: &str) -> Vec<RuntimeAdmissionDiagnostic> {
-    let known = version == "0.174.0";
-    let mut reasons = Vec::new();
-    if cfg!(unix) {
-        reasons.push(RuntimeAdmissionDiagnostic {
-            code: "runtime_tree_containment_unverified".into(),
-            missing_capability: "process_tree_containment".into(),
-            reason: if known { "Codex shell tools can create a separate Unix session outside the managed process group." }
-                else { "Containment of descendants that start a new session is unverified for this version." }.into(),
-        });
-    }
-    reasons
-}
-fn lookup(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&path)
-        .filter(|p| p.is_absolute())
-        .map(|dir| dir.join(&file))
-        .filter_map(|p| p.canonicalize().ok())
-        .find(|p| Path::is_file(p))
+fn is_semver(token: &str) -> bool {
+    static SEMVER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+        ).expect("valid SemVer pattern")
+    });
+    token.len() <= 48
+        && SEMVER.captures(token).is_some_and(|parts| {
+            parts.get(4).is_none_or(|prerelease| {
+                prerelease.as_str().split('.').all(|part| {
+                    part.len() == 1
+                        || !part.starts_with('0')
+                        || !part.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+        })
 }
 
 pub struct PeerBuiltinHarness {
@@ -213,8 +209,24 @@ impl PeerBuiltinHarness {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
     use tokio::time::{sleep, timeout};
+    #[test]
+    fn probe_version_requires_a_semver_token() {
+        for valid in ["0.174.0", "2.1.0-rc.4", "1.0.0-alpha.1+abc"] {
+            assert!(is_semver(valid), "{valid}");
+        }
+        for invalid in [
+            "1.2", "1.2.3.4", "1..2", "01.2.3", "1.2.3-02", "1.2.3+", "...",
+        ] {
+            assert!(!is_semver(invalid), "{invalid}");
+        }
+    }
+
     fn fixture(dir: &Path) -> PathBuf {
         let script = dir.join("fake-codex");
         fs::write(
@@ -230,6 +242,8 @@ app-server)
   read -r init
   printf '%s\n' '{"id":1,"result":{"userAgent":"offline-codex/1.0"}}'
   read -r ready
+  read -r models
+  printf '%s\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'
   ;;
 hold)
   /bin/sleep 60 &
@@ -247,11 +261,11 @@ esac
     async fn isolated_handshake_and_group_teardown() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
-        let exe = fixture(&path);
-        codex::handshake(&exe, &path).await.unwrap();
+        let launch = cli_resolve::fixture_launch(&fixture(&path));
+        codex::handshake(&launch, &path).await.unwrap();
         let mut timings = Vec::new();
         for _ in 0..20 {
-            let mut cli = process::ManagedCli::spawn(&exe, &["hold"], &path, &path)
+            let mut cli = process::ManagedCli::spawn(&launch, &["hold"], &path, &path)
                 .await
                 .unwrap();
             let raw = timeout(Duration::from_secs(2), cli.line(30))
@@ -282,9 +296,14 @@ esac
             return;
         };
         let path = Path::new(&dir);
-        let mut cli = process::ManagedCli::spawn(&path.join("fake-codex"), &["hold"], path, path)
-            .await
-            .unwrap();
+        let mut cli = process::ManagedCli::spawn(
+            &cli_resolve::fixture_launch(&path.join("fake-codex")),
+            &["hold"],
+            path,
+            path,
+        )
+        .await
+        .unwrap();
         let pid = cli.line(30).await.unwrap();
         fs::write(path.join("descendant"), pid).unwrap();
         // The OS closes the private lifetime channel. Destructors do not run.
@@ -323,6 +342,111 @@ esac
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn containment_detached_fixture() {
+        if std::env::var_os("PEER_RUNTIME_CONTAINMENT_ID").is_none() {
+            return;
+        }
+        rustix::process::setsid().unwrap();
+        println!("detached:{}", std::process::id());
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn stop_reaps_group_and_marked_detached_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("containment-fixture");
+        let executable = std::env::current_exe().unwrap();
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+printf 'main:%s\n' "$$"
+/bin/sleep 60 &
+printf 'child:%s\n' "$!"
+(/bin/sh -c '"$1" --exact harness::tests::containment_detached_fixture --nocapture & exit' sh "$1") &
+wait
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cli = process::ManagedCli::spawn(
+            &cli_resolve::fixture_launch(&script),
+            &[executable.to_str().unwrap()],
+            dir.path(),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let mut pids = std::collections::BTreeMap::new();
+        timeout(Duration::from_secs(2), async {
+            while pids.len() != 3 {
+                let bytes = cli.line(4096).await.unwrap();
+                let line = std::str::from_utf8(&bytes).unwrap();
+                if let Some((role, pid)) = line.split_once(':')
+                    && matches!(role, "main" | "child" | "detached")
+                {
+                    let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+                    assert!(rustix::process::test_kill_process(pid).is_ok());
+                    pids.insert(role.to_owned(), pid);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let detached = pids["detached"];
+        assert_eq!(rustix::process::getpgid(Some(detached)).unwrap(), detached);
+        // The intermediate shell exits before Stop. Only the inherited marker
+        // can associate this detached process with the managed CLI.
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let output = tokio::process::Command::new("/bin/ps")
+                    .args(["-o", "ppid=", "-p", &detached.as_raw_pid().to_string()])
+                    .output()
+                    .await
+                    .unwrap();
+                let parent = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap();
+                if parent != pids["main"].as_raw_pid()
+                    && rustix::process::getpgid(rustix::process::Pid::from_raw(parent))
+                        .is_ok_and(|group| group.as_raw_pid() != cli.group() as i32)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        cli.stop().await.unwrap();
+        for (role, pid) in pids {
+            #[cfg(target_os = "linux")]
+            let stopped = || {
+                fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid())).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with("Z "))
+                })
+            };
+            #[cfg(target_os = "macos")]
+            let stopped = || false;
+            assert!(
+                rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                    || stopped(),
+                "{role} is alive"
+            );
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "containment_stop_ms={} live_processes=0",
+            elapsed.as_millis()
+        );
+        assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
     }
     #[tokio::test]
     #[ignore = "installed CLI handshake in isolated homes; zero model requests"]

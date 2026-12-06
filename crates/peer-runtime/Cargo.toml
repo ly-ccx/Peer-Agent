@@ -1,6 +1,6 @@
 [package]
 name = "peer-runtime"
-version = "0.1.0-rc.52"
+version = "0.1.0-rc.53"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -59,6 +59,7 @@ libc = "0.2.186"
 nix = { version = "=0.29.0", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
+peer-store = { path = "../peer-store", features = ["test-fixtures"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 futures-util = "0.3"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }

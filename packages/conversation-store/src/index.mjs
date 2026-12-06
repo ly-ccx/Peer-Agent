@@ -1191,6 +1191,8 @@ export function createConversationStore(options = {}) {
           ...description,
           tailLimit,
           headLimit,
+          maxTailScanBytes: options.maxTailScanBytes,
+          minimumTailMessages: options.minimumTailMessages,
         })
         : description => historySources(description, { immutableInput: options.immutableInput === true,
           isCurrent: () => describe(description.conversationId)?.version === description.version }),

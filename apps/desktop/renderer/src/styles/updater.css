@@ -42,7 +42,7 @@
     align-items: center;
     height: 15px;
     padding: 0 4px;
-    border: 1px solid color-mix(in srgb, var(--azure-seal) 28%, transparent);
+    border: 1px solid transparent;
     border-radius: var(--ui-radius-pill);
     background: color-mix(in srgb, var(--azure-seal) 9%, transparent);
     color: var(--azure-seal);

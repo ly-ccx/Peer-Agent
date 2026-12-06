@@ -25,13 +25,19 @@ export function UsageDeadline({ value, zh, label }: { value: unknown; zh: boolea
   return <small>{label} · {observationTime(value, zh)}
     {upcoming && <> · {minutes} {zh ? '分钟后' : 'min remaining'}</>}</small>;
 }
+export function usageWindowLabel(value: string | undefined, zh: boolean) {
+  if (value === '5h' || value === 'primary_window') return zh ? '5h 窗口' : '5h window';
+  if (value === 'weekly' || value === 'secondary_window') return zh ? '周窗口' : 'Weekly window';
+  if (value === 'session') return zh ? '会话窗口' : 'Session window';
+  return value ?? (zh ? '订阅窗口' : 'Subscription window');
+}
 export function OfficialWindows({ layer, zh }: { layer: UnifiedUsageSnapshot['l3']; zh: boolean }) {
   if (layer.status !== 'observed') return <p>{usageReason(layer.missingReason, zh)}</p>;
   const vendor = fields(fields(layer).vendor);
   const windows = [...(layer.windows ?? []), ...(Array.isArray(vendor.windows) ? vendor.windows.map(fields) : [])];
   return <>{windows.map((item, index) => {
     const window = item.window && typeof item.window === 'object' ? fields(item.window) : item;
-    const name = String(window.id ?? window.window ?? (zh ? '订阅窗口' : 'Subscription window'));
+    const name = usageWindowLabel(typeof (window.id ?? window.window) === 'string' ? String(window.id ?? window.window) : undefined, zh);
     const remaining = window.remainingPercent;
     const prediction = fields(item.burnRate);
     const estimated = observationTime(prediction.estimatedLimitAt, zh);

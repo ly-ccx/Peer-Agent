@@ -146,6 +146,11 @@ impl HarnessTranscript {
         event: Option<&str>,
         usage: &peer_protocol::RuntimeTurnUsage,
     ) -> Result<(), &'static str> {
+        use peer_protocol::{
+            RequestSpend,
+            model_pricing::{CostBasis, PricingContext, catalog_quote},
+            runtime_harness::RuntimeKind,
+        };
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",
             super::HarnessRole::Worker => "work_session",
@@ -157,8 +162,40 @@ impl HarnessTranscript {
             attrs["upstreamSessionId"] = json!(session);
             attrs["upstreamEventId"] = json!(event);
         }
+        let mut priced = usage.clone();
+        if f.run_runtime_kind == RuntimeKind::Codex
+            && let Some((event, model)) = event.zip(f.model.as_deref())
+        {
+            let at = time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| "runtime_clock_unavailable")?;
+            attrs["at"] = json!(at);
+            if let Some(quote) = catalog_quote(
+                Some("openai"),
+                model,
+                &at,
+                &usage.amounts,
+                &PricingContext::default(),
+            ) {
+                priced.request_breakdown.push(RequestSpend {
+                    id: event.into(),
+                    at,
+                    group_id: f.runtime_instance_id.clone(),
+                    model: model.into(),
+                    model_version: None,
+                    raw_prompt_tokens: None,
+                    usage: Some(usage.amounts.clone()),
+                    estimated_cost_usd: (quote.currency == "USD").then_some(quote.amount),
+                    estimated_cost: Some(quote.amount),
+                    pricing_source: Some(quote.source.into()),
+                    catalog_version: quote.catalog_version.map(str::to_owned),
+                    currency: Some(quote.currency),
+                    cost_basis: Some(CostBasis::SubscriptionEquivalent),
+                });
+            }
+        }
         self.store
-            .record_runtime_turn_usage(&self.conversation, usage, &attrs, None)
+            .record_runtime_turn_usage(&self.conversation, &priced, &attrs, None)
             .map_err(|_| "runtime_usage_unsettled")?
             .ok_or("runtime_usage_unsettled")
             .map(|_| ())
