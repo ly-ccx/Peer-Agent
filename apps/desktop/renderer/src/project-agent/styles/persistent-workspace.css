@@ -4,6 +4,12 @@
   overflow: auto;
   scrollbar-width: thin;
 }
+
+/* 经典滚动条会占用右侧空间。玻璃侧栏保留滚动，列表宽度不随系统滚动条偏好变化。 */
+html[data-vibrancy='true'] .bot-column .ws-roster {
+  scrollbar-width: none;
+}
+
 .ws-pins {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
