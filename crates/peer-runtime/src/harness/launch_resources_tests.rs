@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    control_mcp::ControlTool,
     gateway_bridge::{UpstreamKeyVault, VaultUnavailable},
     harness::{AdmittedCodexLaunch, CodexAppServerHarness, cli_resolve::ResolvedLaunch},
     manifest::RuntimeInstanceStore,
@@ -15,6 +14,39 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CANARY: &str = "sk-test-canary-only-in-vault-never-in-worker";
+
+#[test]
+fn open_code_policy_only_admits_the_scoped_forwarding_tools() {
+    let mut config = json!({"policies":[
+        {"action":"tool.use","resource":"*","effect":"deny"},
+        {"action":"mcp.use","resource":"*","effect":"deny"},
+    ]});
+    let original = config["policies"].as_array().unwrap().clone();
+    configure_open_code_control(
+        &mut config,
+        "peer_control_fixture",
+        &[ControlTool::WorkspaceRead].into(),
+    )
+    .unwrap();
+    assert_eq!(
+        config["permission"],
+        json!({"execute":"deny","peer_control_fixture_workspace_read":"allow"})
+    );
+    let policies = config["policies"].as_array().unwrap();
+    assert_eq!(&policies[..original.len()], original.as_slice());
+    assert_eq!(
+        &policies[original.len()..],
+        json!([
+            {"action":"mcp.use","resource":"peer_control_fixture","effect":"allow"},
+            {"action":"tool.use","resource":"peer_control_fixture_workspace_read:*","effect":"allow"},
+            {"action":"experimental.tool.auto","resource":"peer_control_fixture_workspace_read:*","effect":"allow"},
+        ]).as_array().unwrap().as_slice(),
+    );
+    assert!(
+        configure_open_code_control(&mut json!({}), "peer_control_fixture", &BTreeSet::new())
+            .is_err()
+    );
+}
 
 struct Vault;
 #[async_trait::async_trait]
@@ -139,12 +171,12 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
     let mut resources = ExternalLaunchResources {
         lifetime,
         control: None,
+        open_code: false,
         gateway: Some(GatewayMount {
             _bridge: gateway,
             grant,
             observer: observer.clone(),
             config_home: gateway_config_home(&root, "workspace", "codex-default").unwrap(),
-            open_code: false,
         }),
     };
     resources
@@ -165,7 +197,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
         )
         .await
         .unwrap();
-    let control_addr = resources.control.as_ref().unwrap().0.local_addr();
+    let control_addr = resources.control.as_ref().unwrap().http.local_addr();
     let env = root.join("fixture-environment");
     let cli = root.join("codex-fixture");
     std::fs::write(

@@ -2,7 +2,9 @@
 //! and its transcript. Disposable probes and BYOS sessions never receive it.
 use crate::{
     CancellationToken,
-    control_mcp::{ControlBroker, ControlHttpMount, McpScopeSpec, PeerControlMcpServer},
+    control_mcp::{
+        ControlBroker, ControlHttpMount, ControlTool, McpScopeSpec, PeerControlMcpServer,
+    },
     conversation_host::DirectTurnToolExecutor,
     credentials::HelperClient,
     gateway_bridge::{
@@ -22,6 +24,7 @@ use peer_protocol::{
 use peer_store::ConversationStore;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -31,7 +34,15 @@ use std::{
 pub struct ExternalLaunchResources {
     lifetime: CancellationToken,
     gateway: Option<GatewayMount>,
-    control: Option<(ControlHttpMount, Arc<ControlBroker>, String)>,
+    control: Option<ControlMount>,
+    open_code: bool,
+}
+
+struct ControlMount {
+    http: ControlHttpMount,
+    broker: Arc<ControlBroker>,
+    id: String,
+    tools: BTreeSet<ControlTool>,
 }
 
 struct GatewayMount {
@@ -39,7 +50,6 @@ struct GatewayMount {
     grant: SessionLaunchGrant,
     observer: Arc<LedgerObserver>,
     config_home: PathBuf,
-    open_code: bool,
 }
 
 tokio::task_local! {
@@ -63,12 +73,14 @@ impl ExternalLaunchResources {
         cancel: &CancellationToken,
     ) -> Result<Self, &'static str> {
         let lifetime = cancel.child_token();
+        let open_code = request.instance.manifest().id == "opencode";
         let settings = &request.instance.instance.settings;
         if settings.auth_mode != RuntimeAuthMode::PeerGateway {
             return Ok(Self {
                 lifetime,
                 gateway: None,
                 control: None,
+                open_code,
             });
         }
         let denied = "runtime_gateway_provider_unavailable";
@@ -165,12 +177,12 @@ impl ExternalLaunchResources {
         Ok(Self {
             lifetime,
             control: None,
+            open_code,
             gateway: Some(GatewayMount {
                 _bridge: bridge,
                 grant,
                 observer,
                 config_home,
-                open_code: request.instance.manifest().id == "opencode",
             }),
         })
     }
@@ -188,11 +200,17 @@ impl ExternalLaunchResources {
             &self.lifetime,
         )
         .map_err(|_| "runtime_control_mcp_unavailable")?;
+        let tools = server.visible_tools().collect();
         let mount = server
             .bind_http_scoped(&self.lifetime)
             .await
             .map_err(|_| "runtime_control_mcp_unavailable")?;
-        self.control = Some((mount, broker, uuid::Uuid::new_v4().to_string()));
+        self.control = Some(ControlMount {
+            http: mount,
+            broker,
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            tools,
+        });
         Ok(())
     }
 
@@ -252,12 +270,7 @@ pub fn drive_managed_engine<'a, 'host: 'a, T: 'a>(
     let engine = Box::pin(engine);
     Box::pin(async move {
         let broker = LAUNCH_RESOURCES
-            .try_with(|resources| {
-                resources
-                    .control
-                    .as_ref()
-                    .map(|(_, broker, _)| broker.clone())
-            })
+            .try_with(|resources| resources.control.as_ref().map(|mount| mount.broker.clone()))
             .ok()
             .flatten();
         match broker {
@@ -275,7 +288,7 @@ pub(super) fn control_endpoint() -> Option<String> {
             resources
                 .control
                 .as_ref()
-                .map(|(mount, _, _)| mount.endpoint())
+                .map(|mount| mount.http.endpoint())
         })
         .ok()
         .flatten()
@@ -287,7 +300,7 @@ pub(super) fn control_bearer() -> Option<String> {
             resources
                 .control
                 .as_ref()
-                .map(|(mount, _, _)| mount.bearer_token().to_owned())
+                .map(|mount| mount.http.bearer_token().to_owned())
         })
         .ok()
         .flatten()
@@ -296,7 +309,7 @@ pub(super) fn control_bearer() -> Option<String> {
 pub(super) fn managed_launch_id() -> Option<String> {
     gateway_launch_id().or_else(|| {
         LAUNCH_RESOURCES
-            .try_with(|resources| resources.control.as_ref().map(|(_, _, id)| id.clone()))
+            .try_with(|resources| resources.control.as_ref().map(|mount| mount.id.clone()))
             .ok()
             .flatten()
     })
@@ -345,40 +358,83 @@ pub(super) fn gateway_environment() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Preserve the verified ACP policies. Additional configuration only names
-/// the Core-owned service and a model already admitted by the gateway.
-pub(super) fn open_code_gateway_configuration(
-    policy: &str,
-) -> Option<Result<String, &'static str>> {
+pub(super) fn acp_control_name() -> String {
     LAUNCH_RESOURCES
         .try_with(|resources| {
             resources
-                .gateway
+                .control
                 .as_ref()
-                .filter(|gateway| gateway.open_code)
-                .map(|gateway| {
-                    let env = gateway.grant.build_child_env();
-                    let base = env
-                        .iter()
-                        .find(|(key, _)| key == "OPENAI_BASE_URL")
-                        .map(|(_, url)| url)
-                        .ok_or("runtime_gateway_provider_unavailable")?;
+                .filter(|_| resources.open_code)
+                .map(|mount| format!("peer_control_{}", mount.id))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "peer_control".to_owned())
+}
+
+pub(super) fn open_code_configuration(policy: &str) -> Option<Result<String, &'static str>> {
+    LAUNCH_RESOURCES
+        .try_with(|resources| {
+            (resources.open_code && (resources.gateway.is_some() || resources.control.is_some()))
+                .then(|| {
                     let mut config: Value = serde_json::from_str(policy)
                         .map_err(|_| "runtime_acp_policy_unverified")?;
-                    let model = gateway.observer.model.as_str();
-                    config["model"] = format!("peer-gateway/{model}").into();
-                    config["enabled_providers"] = json!(["peer-gateway"]);
-                    config["provider"] = json!({"peer-gateway": {
-                        "npm":"@ai-sdk/openai-compatible",
-                        "name":"Peer gateway",
-                        "options":{"baseURL":base,"apiKey":"{env:OPENAI_API_KEY}"},
-                        "models":{model:{"name":model}},
-                    }});
+                    if let Some(mount) = &resources.control {
+                        configure_open_code_control(
+                            &mut config,
+                            &acp_control_name(),
+                            &mount.tools,
+                        )?;
+                    }
+                    if let Some(gateway) = &resources.gateway {
+                        let env = gateway.grant.build_child_env();
+                        let base = env
+                            .iter()
+                            .find(|(key, _)| key == "OPENAI_BASE_URL")
+                            .map(|(_, url)| url)
+                            .ok_or("runtime_gateway_provider_unavailable")?;
+                        let model = gateway.observer.model.as_str();
+                        config["model"] = format!("peer-gateway/{model}").into();
+                        config["enabled_providers"] = json!(["peer-gateway"]);
+                        config["provider"] = json!({"peer-gateway": {
+                            "npm":"@ai-sdk/openai-compatible",
+                            "name":"Peer gateway",
+                            "options":{"baseURL":base,"apiKey":"{env:OPENAI_API_KEY}"},
+                            "models":{model:{"name":model}},
+                        }});
+                    }
                     Ok(config.to_string())
                 })
         })
         .ok()
         .flatten()
+}
+
+fn configure_open_code_control(
+    config: &mut Value,
+    server: &str,
+    tools: &BTreeSet<ControlTool>,
+) -> Result<(), &'static str> {
+    // OpenCode otherwise puts MCP tools inside its general execute tool.
+    // Offer each forwarding tool directly. Its own MCP server and Core
+    // remain responsible for argument, scope and permission checks.
+    let mut permission = json!({"execute":"deny"});
+    let policies = config["policies"]
+        .as_array_mut()
+        .ok_or("runtime_acp_policy_unverified")?;
+    policies.push(json!({"action":"mcp.use","resource":server,"effect":"allow"}));
+    for tool in tools {
+        let tool = serde_json::to_value(tool).map_err(|_| "runtime_acp_policy_unverified")?;
+        let tool = tool.as_str().ok_or("runtime_acp_policy_unverified")?;
+        let name = format!("{server}_{tool}");
+        permission[&name] = "allow".into();
+        let resource = format!("{name}:*");
+        for action in ["tool.use", "experimental.tool.auto"] {
+            policies.push(json!({"action":action,"resource":resource,"effect":"allow"}));
+        }
+    }
+    config["permission"] = permission;
+    Ok(())
 }
 
 // Drivers report lifetime or rollup counters without an upstream request ID.

@@ -219,7 +219,8 @@ impl GenericAcpClientDriver {
             && let Some((url, token)) = super::launch_resources::control_endpoint()
                 .zip(super::launch_resources::control_bearer())
         {
-            return json!([{"type":"http","name":"peer_control","url":url,
+            let name = super::launch_resources::acp_control_name();
+            return json!([{"type":"http","name":name,"url":url,
                 "headers":[{"name":"Authorization","value":format!("Bearer {token}")}]}]);
         }
         json!([])

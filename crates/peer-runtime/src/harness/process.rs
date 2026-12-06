@@ -181,9 +181,9 @@ impl ManagedCli {
         let program = Path::new("/bin/sh");
         #[cfg(windows)]
         let program = &launch.program;
-        let acp_gateway = match (environment, probe_home) {
+        let acp_config = match (environment, probe_home) {
             (CliEnvironment::Acp(Some(policy)), None) => {
-                super::launch_resources::open_code_gateway_configuration(
+                super::launch_resources::open_code_configuration(
                     policy
                         .environment
                         .get("OPENCODE_CONFIG_CONTENT")
@@ -194,12 +194,9 @@ impl ManagedCli {
             }
             _ => None,
         };
-        let acp_home = acp_gateway
+        let acp_home = acp_config
             .as_ref()
             .and_then(|_| super::launch_resources::gateway_config_dir());
-        let acp_env = acp_gateway
-            .as_ref()
-            .map(|_| super::launch_resources::gateway_environment());
         let marker = uuid::Uuid::new_v4().to_string();
         let mut cmd = CommandWrap::with_new(program, |c| {
             c.current_dir(cwd)
@@ -279,18 +276,15 @@ impl ManagedCli {
             {
                 c.env("CODEX_HOME", home);
             }
-            if let Some((config, home, env)) = acp_gateway
-                .as_ref()
-                .zip(acp_home.as_deref())
-                .zip(acp_env.as_ref())
-                .map(|((config, home), env)| (config, home, env))
-            {
+            if let Some(config) = acp_config.as_ref() {
+                c.env("OPENCODE_CONFIG_CONTENT", config);
+            }
+            if let Some(home) = acp_home.as_deref() {
                 c.env("HOME", home)
                     .env("USERPROFILE", home)
                     .env("OPENCODE_CONFIG_DIR", home)
                     .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
-                    .env("OPENCODE_CONFIG_CONTENT", config)
-                    .envs(env.iter().map(|(key, value)| (key, value)));
+                    .envs(super::launch_resources::gateway_environment());
                 for (name, dir) in [
                     ("XDG_CONFIG_HOME", "config"),
                     ("XDG_DATA_HOME", "data"),

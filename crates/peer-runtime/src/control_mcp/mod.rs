@@ -226,9 +226,17 @@ impl PeerControlMcpServer {
             && (tool != ControlTool::InterBotMail || scope.mail.is_some())
     }
 
-    fn list(&self) -> Value {
-        json!({"tools": self.scope.spec.allowed_tools.iter().copied()
+    pub(crate) fn visible_tools(&self) -> impl Iterator<Item = ControlTool> + '_ {
+        self.scope
+            .spec
+            .allowed_tools
+            .iter()
+            .copied()
             .filter(|tool| self.visible(*tool))
+    }
+
+    fn list(&self) -> Value {
+        json!({"tools": self.visible_tools()
             .map(|tool| tool.definition(&self.scope.spec)).collect::<Vec<_>>()})
     }
 
