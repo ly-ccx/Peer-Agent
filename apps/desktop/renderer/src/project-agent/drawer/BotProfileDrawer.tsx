@@ -282,7 +282,7 @@ export function BotProfileDrawer({
   if (!embedded && !independent && (layout === 'cover' ? !memory.open : dockPhase === 'off')) return null;
 
   const utilityTitle = memory.tab === 'watch' ? i18n.t('projectAgent.drawer.watchDetail')
-    : memory.tab === 'timeline' ? (isZh ? '跨 Bot 租约时间线' : 'Cross-Bot lease timeline') : null;
+    : memory.tab === 'timeline' ? i18n.t('projectAgent.drawer.leaseTimeline') : null;
   const settingsTab = utilityTitle ? undefined : TABS.find(tab => tab === memory.tab) ?? 'general';
   const selectTab = (tab: DrawerSettingsTab) => {
     if (tab !== memory.tab && bodyRef.current) bodyRef.current.scrollTop = 0;

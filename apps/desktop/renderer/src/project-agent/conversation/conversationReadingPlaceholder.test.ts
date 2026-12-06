@@ -54,13 +54,16 @@ test('the reading label uses typography tokens and a visible theme-aware sweep',
   assert.match(css, /@media \(forced-colors: active\) \{\s*\.bot-reading-shimmer \{\s*background:\s*none;\s*-webkit-text-fill-color:\s*CanvasText;\s*color:\s*CanvasText;\s*animation:\s*none;\s*\}/);
 });
 
-test('compact reading notes share the sweep without the hero scale', () => {
+test('work-panel reads keep compact status text and drafts use the sweep without the hero scale', () => {
   const work = read('./BotWorkPanel.tsx');
+  const archive = read('../matter/MatterWorkList.tsx');
   const draft = read('./InputRecoveryNotice.tsx');
   const reply = read('./ReplyContext.tsx');
   const css = read('../styles/bot-conversation.css');
   const panel = read('../styles/bot-work-panel.css');
-  assert.match(work, /className="bot-work-panel-note bot-reading-shimmer"/);
+  for (const [source, loading] of [[work, 'waiting'], [archive, 'loading']]) {
+    assert.match(source, new RegExp(`\\{${loading} && <p className="bot-work-panel-note" role="status">\\{i18n\\.t\\('resources\\.loading'\\)\\}</p>`));
+  }
   assert.match(draft, /className="bot-draft-status" role="status"><span className="bot-reading-shimmer">/);
   assert.match(reply, /<TracePulse active=\{busy\}/);
   assert.doesNotMatch(reply, /bot-reading-shimmer/);

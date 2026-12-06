@@ -822,6 +822,7 @@ export type TranslationKey =
   | 'projectAgent.drawer.tab.brain'
   | 'projectAgent.drawer.tab.permissions'
   | 'projectAgent.drawer.watchDetail'
+  | 'projectAgent.drawer.leaseTimeline'
   | 'projectAgent.access.default'
   | 'projectAgent.drawer.settings.proactivityHint'
   | 'projectAgent.drawer.settings.planApprovalHint'
@@ -3077,6 +3078,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.tab.brain': "大脑与能力",
     'projectAgent.drawer.tab.permissions': "权限与授权",
     'projectAgent.drawer.watchDetail': "计划与守望详情",
+    'projectAgent.drawer.leaseTimeline': '跨 Bot 租约时间线',
     'projectAgent.access.default': "默认执行权限（与聊天底栏同步）",
     'projectAgent.drawer.settings.proactivityHint': '调整进展与风险的提醒频率。',
     'projectAgent.drawer.settings.planApprovalHint': '设置开工前需要确认的任务范围。',
@@ -5025,6 +5027,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.tab.brain': "Brain & Tools",
     'projectAgent.drawer.tab.permissions': "Permissions",
     'projectAgent.drawer.watchDetail': "Plan and watch details",
+    'projectAgent.drawer.leaseTimeline': 'Cross-Bot lease timeline',
     'projectAgent.access.default': "Default access (synced with chat)",
     'projectAgent.drawer.settings.proactivityHint': 'Adjust how often the bot surfaces progress and risks.',
     'projectAgent.drawer.settings.planApprovalHint': 'Choose which tasks need plan approval before work begins.',
