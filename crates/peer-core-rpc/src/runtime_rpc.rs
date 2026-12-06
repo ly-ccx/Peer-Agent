@@ -16,6 +16,9 @@ pub(super) async fn probe(
 ) -> Result<Value, RpcError> {
     let query: Probe = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("invalid runtime probe"))?;
+    if matches!(query.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode) {
+        RuntimeCatalog::refresh_discovery();
+    }
     let (mut probe, admission) =
         RuntimeCatalog::probe_admission(query.kind, HarnessRole::Direct).await;
     if query.kind == RuntimeKind::Peer

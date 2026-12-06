@@ -80,9 +80,13 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
                 super::HarnessRole::Direct,
             )
         };
-        let mut h = CodexAppServerHarness::connect(&exe, &scope, &scope)
-            .await
-            .unwrap();
+        let mut h = CodexAppServerHarness::connect(
+            &super::cli_resolve::fixture_launch(&exe),
+            &scope,
+            &scope,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             h.drive(Op::Open {
                 model: Some("fixture".into()),
@@ -183,7 +187,7 @@ async fn claude_stream_through_real_private_helper() {
         "disconnect",
     ] {
         let mut h = ClaudeCodeHarness::connect(
-            &exe,
+            &super::cli_resolve::fixture_launch(&exe),
             &helper,
             &scope,
             &scope,
@@ -346,9 +350,10 @@ async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
             super::WorkerCheckout::bind(&home, &main, &main, &frozen, claim.clone(), "lease")
                 .is_err()
         );
-        let mut driver = CodexAppServerHarness::connect(&exe, &tree, &home)
-            .await
-            .unwrap();
+        let mut driver =
+            CodexAppServerHarness::connect(&super::cli_resolve::fixture_launch(&exe), &tree, &home)
+                .await
+                .unwrap();
         driver
             .drive(Op::Open {
                 model: Some("fixture".into()),
@@ -440,6 +445,7 @@ else
 fi
 "#,
     );
+    let slow = super::cli_resolve::fixture_launch(&slow);
     let (handshake, schema) = tokio::join!(
         super::codex::handshake(&slow, &home),
         super::codex::schema(&slow, &home)
@@ -450,6 +456,7 @@ fi
     let stalled_home = home.join("stalled");
     fs::create_dir(&stalled_home).unwrap();
     let stalled = install(&home, "codex-stalled", "#!/bin/sh\nexec sleep 30\n");
+    let stalled = super::cli_resolve::fixture_launch(&stalled);
     let (handshake, schema) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
             super::codex::handshake(&stalled, &stalled_home),
