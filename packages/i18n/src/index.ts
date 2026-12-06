@@ -1341,6 +1341,9 @@ export type TranslationKey =
   | 'settings.usage.byModel'
   | 'settings.usage.byRole'
   | 'settings.usage.showByRole'
+  | 'settings.usage.breakdown'
+  | 'settings.usage.breakdown.currentRate'
+  | 'settings.usage.breakdown.averageRate'
   | 'settings.usage.col.role'
   | 'modelRouting.nav'
   | 'modelRouting.title'
@@ -2156,6 +2159,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.usage.byModel': '按模型',
     'settings.usage.byRole': '按角色',
     'settings.usage.showByRole': '按角色查看',
+    'settings.usage.breakdown': '用量明细',
+    'settings.usage.breakdown.currentRate': '当前单价 ${rate} / 1M tokens',
+    'settings.usage.breakdown.averageRate': '平均每百万 tokens · {rate}',
     'settings.usage.col.role': '角色',
     'modelRouting.nav': '模型分工',
     'modelRouting.title': '模型分工',
@@ -4063,6 +4069,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.usage.byModel': 'By model',
     'settings.usage.byRole': 'By role',
     'settings.usage.showByRole': 'View by role',
+    'settings.usage.breakdown': 'Usage breakdown',
+    'settings.usage.breakdown.currentRate': 'Current rate ${rate} / 1M tokens',
+    'settings.usage.breakdown.averageRate': 'Average per million tokens · {rate}',
     'settings.usage.col.role': 'Role',
     'modelRouting.nav': 'Model routing',
     'modelRouting.title': 'Model routing',
