@@ -90,6 +90,7 @@ function AccountGauge({ item, t, locale, name, now }: {
 
   if (item.kind === 'budget') {
     const title = `${item.channel} · ${t('projectAgent.usageQuota.budget')}`;
+    if (item.unavailable) return <Gauge title={title} detail={t('projectAgent.usageQuota.quotaPending')} />;
     const status = t(item.partial ? 'projectAgent.usageQuota.partial' : 'projectAgent.usageQuota.budgetEstimate');
     const detail = item.limit != null && item.amount != null && item.remaining !== undefined
       ? t('projectAgent.usageQuota.budgetRemaining', { amount: money(item.limit - item.amount), limit: money(item.limit) })

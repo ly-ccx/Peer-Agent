@@ -125,6 +125,11 @@ test('budget setup follows the known channel limits without guessing balances or
   const budget = account('50', 29.64)[0];
   assert.equal(Math.round(budget!.remaining!), 70);
   assert.equal(budget?.currency, 'USD');
+  const unreadable = channel(empty);
+  const pending = quotaItems([{ ...unreadable, provider: { ...unreadable.provider, spendBudget: { enabled: true } } }]);
+  assert.equal(needsBudgetSetup(pending, false, false), false);
+  assert.equal(pending[0]?.remaining, undefined);
+  assert.equal(pending[0]?.unavailable, true);
 });
 
 test('expired official windows have no remaining percentage or burn-rate warning', () => {

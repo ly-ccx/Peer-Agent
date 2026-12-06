@@ -36,7 +36,7 @@ function installUsageFixture() {
   });
   const providers = [
     provider('Codex', 'codex', 'oauth_chatgpt'), provider('Claude Code', 'claude-code', 'api_key'),
-    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: true } },
+    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: !noBudget } },
     provider('DeepSeek', 'deepseek', 'api_key'),
     provider('Test channel', 'empty', 'api_key'),
     { ...provider('DeepSeek', 'deepseek', 'api_key'), id: 'deepseek::second-model' },
@@ -268,15 +268,20 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   );
   await page.setViewportSize({ width: 1280, height: 800 });
   const output = process.env.PEER_CRAFT_SCREENSHOTS;
-  if (output) {
+  const cdp = output ? await page.context().newCDPSession(page) : undefined;
+  if (output && cdp) {
     await mkdir(output, { recursive: true });
-    const cdp = await page.context().newCDPSession(page);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
   }
   const capture = async name => {
-    if (!output) return;
-    const png = await page.screenshot({ path: path.join(output, name), animations: 'disabled', scale: 'device' });
+    if (!output || !cdp) return;
+    const { data } = await cdp.send('Page.captureScreenshot', {
+      format: 'png', fromSurface: true, captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 1280, height: 800, scale: 1 },
+    });
+    const png = Buffer.from(data, 'base64');
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2560, 1600]);
+    await writeFile(path.join(output, name), png);
   };
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const metrics = {};

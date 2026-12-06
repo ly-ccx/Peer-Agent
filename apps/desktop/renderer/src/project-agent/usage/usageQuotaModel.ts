@@ -27,6 +27,7 @@ export type QuotaItem = {
   readonly metadata?: string;
   readonly observedAt?: string | number;
   readonly partial?: boolean;
+  readonly unavailable?: boolean;
 };
 
 export function quotaTone(remaining: number | undefined): QuotaTone {
@@ -92,15 +93,17 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       if (l3.vendor) appendWindows(l3.vendor.windows, l3.vendor.observedAt);
     }
     const budget = l4.budget?.localBudget;
-    if (budget) {
-      const amount = numeric(budget.estimatedSpendUsd);
-      const limit = numeric(budget.effectiveLimitUsd);
-      const remaining = limit !== undefined && limit > 0 && budget.percentUsed != null
+    const budgetUnavailable = provider.spendBudget?.enabled === true && !l4.budget;
+    if (budget || budgetUnavailable) {
+      const amount = numeric(budget?.estimatedSpendUsd);
+      const limit = numeric(budget?.effectiveLimitUsd);
+      const remaining = limit !== undefined && limit > 0 && budget?.percentUsed != null
         ? percent(100 - budget.percentUsed) : undefined;
       result.push({
         id: JSON.stringify([groupId, 'budget']), scope: 'peer', channel, kind: 'budget',
         currency: 'USD', amount, limit, remaining,
-        reset: budget.nextResetAtUtc, partial: budget.coverage !== 'complete',
+        reset: budget?.nextResetAtUtc, partial: Boolean(budget && budget.coverage !== 'complete'),
+        unavailable: budgetUnavailable,
       });
     }
     if (l4.vendor?.status === 'observed') {
@@ -148,7 +151,7 @@ export function activeDays(daily: readonly UsageDailyBucket[] | undefined, perio
 }
 
 export function needsBudgetSetup(items: readonly QuotaItem[], loading: boolean, partial: boolean): boolean {
-  return !loading && !partial && !items.some(item => item.kind === 'budget' && (item.limit ?? 0) > 0);
+  return !loading && !partial && !items.some(item => item.kind === 'budget' && (item.unavailable || (item.limit ?? 0) > 0));
 }
 
 export type ActivityTotals = {
