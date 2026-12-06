@@ -253,17 +253,18 @@ export function createBotDirectory({
     return typeof entry?.path === 'string' ? entry.path : '';
   }
 
-  function get(workspaceId) {
+  function readIdentity(workspaceId) {
     if (!isBotWorkspaceId(workspaceId)) return fail('INVALID_WORKSPACE');
     const profile = profiles.read(workspaceId);
     if (!profile) return fail('NOT_FOUND');
     if (profile.status === 'archived') return fail('ARCHIVED');
-    return {
-      ok: true,
-      item: projectRow(profile).item,
-      path: workspacePath(workspaceId),
-      profile,
-    };
+    return { ok: true, path: workspacePath(workspaceId), profile };
+  }
+
+  function get(workspaceId) {
+    const identity = readIdentity(workspaceId);
+    if (!identity.ok) return identity;
+    return { ...identity, item: projectRow(identity.profile).item };
   }
 
   function readConversation(workspaceId, { limit = 50, before = null, kinds = null, latest = false, presentationOnly = false, processFor = null, view = null } = {}, selectedMessages = null) {
@@ -431,6 +432,7 @@ export function createBotDirectory({
         ? projectReplyQuestions(summaryMessagesOf(profile), Date.parse(stamp())).get(messageId)?.state : undefined;
     },
     get,
+    readIdentity,
     readConversation,
     async readProcess(workspaceId, params = {}) {
       const profile = profiles.read(workspaceId);

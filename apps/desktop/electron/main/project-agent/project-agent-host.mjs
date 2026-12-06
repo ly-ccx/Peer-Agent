@@ -870,6 +870,10 @@ export function registerDesktopProjectAgent({
     }
     const remoteDirectory = {
       get: (ws) => directory.get(ws),
+      readIdentity: (ws) => directory.readIdentity(ws),
+      getAsync: (ws) => classicCoreBridge?.isAvailable?.()
+        ? classicCoreBridge.projectBotGet({ workspaceId: ws })
+        : directory.get(ws),
       workspaceIds: () => directory.workspaceIds(),
       workspacePaths: () => directory.workspacePaths(),
       conversationId: (ws) => directory.conversationId(ws),

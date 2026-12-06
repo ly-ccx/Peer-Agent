@@ -469,12 +469,9 @@ impl ProjectHostRuntime {
                 .iter()
                 .filter(|session| session.accepted && session.status == "accepted")
                 .filter_map(|session| {
-                    let plan = self
-                        .host
-                        .supervisor()
-                        .find_plan_by_session(&workspace, &session.session_id)?;
-                    let at = plan["resultAcceptance"]["acceptedAt"]
-                        .as_str()
+                    let at = session
+                        .result_accepted_at
+                        .as_deref()
                         .and_then(parse_iso_ms)?;
                     Some((
                         format!(

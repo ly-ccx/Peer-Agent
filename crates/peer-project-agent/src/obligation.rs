@@ -1750,22 +1750,32 @@ impl<'a> ExecutionObligationService<'a> {
         }))
     }
 
-    pub fn suspend_live(&self, workspace_id: &str, plans: &[Value]) -> Result<usize, ProjectError> {
+    pub fn suspend_live(&self, workspace_id: &str) -> Result<usize, ProjectError> {
         let state = self.coordination.read_state(workspace_id)?;
+        let Some(heads) = state["obligationHeads"]
+            .as_object()
+            .filter(|heads| !heads.is_empty())
+        else {
+            return Ok(0);
+        };
         let mut suspended = 0usize;
-        for plan in plans {
-            if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
-                continue;
-            }
-            let sid = plan["delegationOrigin"]["sessionId"].as_str().unwrap_or("");
-            let Some(obl_id) = state["obligationHeads"][sid].as_str() else {
+        for session in self.supervisor.list_sessions(workspace_id) {
+            let Some(obl_id) = heads.get(&session.session_id).and_then(Value::as_str) else {
                 continue;
             };
             let current = &state["obligationDispositions"][obl_id];
             if current["phase"].as_str() != Some("indexed") {
                 continue;
             }
-            if derive_ownership(plan) != "live" {
+            let Ok(plan) = self.supervisor.read_plan(&session.plan_id) else {
+                continue;
+            };
+            if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
+                continue;
+            }
+            if plan["delegationOrigin"]["sessionId"] != session.session_id
+                || derive_ownership(&plan) != "live"
+            {
                 continue;
             }
             let mut next_row = current.clone();

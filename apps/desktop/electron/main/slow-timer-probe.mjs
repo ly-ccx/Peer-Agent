@@ -353,13 +353,23 @@ export function flushDiagnosticPhases(log, at = diagnosticStamp()) {
   phaseBuckets.clear();
 }
 
-export function watchEventLoop(log) {
+export function watchEventLoop(log, releaseLog = null) {
   return import('node:perf_hooks').then(({ monitorEventLoopDelay }) => {
-    const histogram = monitorEventLoopDelay({ resolution: 20 });
+    const resolution = releaseLog ? 5 : 20;
+    const histogram = monitorEventLoopDelay({ resolution });
     histogram.enable();
     const timer = setInterval(() => {
       try {
-        const sample = { maxMs: histogram.max / 1e6, meanMs: histogram.mean / 1e6 };
+        const rawMaxMs = histogram.max / 1e6;
+        const rawP95Ms = histogram.percentile(95) / 1e6;
+        // The histogram measures the interval between ticks. The release
+        // budget applies to delay beyond the scheduled sampling interval.
+        const elapsed = releaseLog ? resolution : 0;
+        const sample = { maxMs: Math.max(0, rawMaxMs - elapsed), meanMs: Math.max(0, histogram.mean / 1e6 - elapsed) };
+        if (releaseLog && histogram.count > 0) {
+          releaseLog(JSON.stringify({ at: Date.now(), count: histogram.count, rawMaxMs, rawP95Ms, maxMs: sample.maxMs,
+            p95Ms: Math.max(0, rawP95Ms - elapsed) }));
+        }
         histogram.reset();
         flushMainSegments();
         flushDiagnosticPhases(log);
@@ -387,7 +397,11 @@ function installForElectron() {
   installSlowTimerProbe({ log });
   setMainSegmentSink(log);
   installConsoleSlowProbe({ log });
-  watchEventLoop(log);
+  const releaseLog = process.env.PEER_RELEASE_REALWORLD_MAIN_LOG;
+  const appendRelease = releaseLog
+    ? createRotatingLineLog({ file: releaseLog, maxBytes: MAX_LOG_BYTES })
+    : null;
+  watchEventLoop(log, appendRelease);
   import('electron').then(({ app }) => hookRendererLongTaskConsole(app, write)).catch(() => {});
   // 计划写盘和诊断相位都走 runtime-node 的 dist 子路径。打包后的 asar 只保留这份 dist，
   // 而且和主进程实际执行的是同一个模块实例。导入失败不能阻止主进程启动。

@@ -1170,6 +1170,23 @@ export function createTaskOverviewAggregator({
    * @returns {Array<import('@peer-agent/protocol').TaskOverviewItem>}
    */
   function listTaskOverview(query = {}) {
+    return projectTaskOverview(query, false).next().value;
+  }
+
+  async function listTaskOverviewAsync(query = {}) {
+    const projection = projectTaskOverview(query, true);
+    const plans = projection.next();
+    if (plans.done) return plans.value;
+    let loaded;
+    try {
+      loaded = await plans.value;
+    } catch (error) {
+      return projection.throw(error).value;
+    }
+    return projection.next(loaded).value;
+  }
+
+  function* projectTaskOverview(query, cooperative) {
     const workspacePath =
       typeof query?.workspacePath === 'string' && query.workspacePath.trim() !== ''
         ? query.workspacePath
@@ -1246,10 +1263,14 @@ export function createTaskOverviewAggregator({
         workspacePath &&
         typeof goalPlanStore.listPlanDetailsByWorkspace === 'function'
       ) {
-        plans = goalPlanStore.listPlanDetailsByWorkspace(workspacePath, hydrateOptions) ?? [];
+        plans = (cooperative && goalPlanStore.listPlanDetailsByWorkspaceAsync
+          ? yield goalPlanStore.listPlanDetailsByWorkspaceAsync(workspacePath, hydrateOptions)
+          : goalPlanStore.listPlanDetailsByWorkspace(workspacePath, hydrateOptions)) ?? [];
       } else {
         // 总工作台也必须先用 index meta 筛候选，禁止为历史 completed 全量 hydrate。
-        plans = goalPlanStore.listPlanDetails(hydrateOptions) ?? [];
+        plans = (cooperative && goalPlanStore.listPlanDetailsAsync
+          ? yield goalPlanStore.listPlanDetailsAsync(hydrateOptions)
+          : goalPlanStore.listPlanDetails(hydrateOptions)) ?? [];
       }
     } catch {
       plans = [];
@@ -1483,7 +1504,7 @@ export function createTaskOverviewAggregator({
     return { markedCount: conversationIds.length };
   }
 
-  return Object.freeze({ listTaskOverview, markTasksRead });
+  return Object.freeze({ listTaskOverview, listTaskOverviewAsync, markTasksRead });
 }
 
 /**

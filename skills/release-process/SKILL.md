@@ -2,7 +2,7 @@
 name: release-process
 description: Peer Agent RC 集成分支合批与发版流程（版本戳、release notes、CHANGELOG、根 README 漂移检查、CLI 平台矩阵核对、GitHub Pages 文档站、打 tag 触发 CI）。
 whenToUse: 用户要求按 RC 列车开发或合批验证、发版、打 beta/RC/正式 tag、写 release notes、更新 CHANGELOG、检查/更新根 README、同步 docs 站点/Pages，或询问如何发布 Desktop/CLI。
-version: 0.1.9
+version: 0.1.10
 ---
 
 # Peer Agent 发布流程 Skill
@@ -252,6 +252,17 @@ release: prepare v<version>
 
 RC 的发版准备 PR 先合入当前列车。终审人确认唯一汇总 PR 的三端 L2 通过后，以 merge commit 合入 `PeerAgent/dev/0.1.0`，保留逐单 squash 历史并清理临时列车。终审人核实开发分支上待发布的精确提交与已验证候选的文件树一致，再创建附注 `v0.1.0-rc.<N>` tag。正式版从 `main` 上通过最终 L2 的精确提交创建附注 tag。
 
+
+最终候选合流前必须通过 ADR 154 D6 的 [五道零泄漏真包门禁](../../AGENTS.md#pre-tag-real-world-release-gate)。在版本已对齐的最终候选上执行：
+
+```bash
+pnpm release:precheck:realworld --output "/tmp/peer-release-realworld-$(git rev-parse --short HEAD)"
+```
+
+- 五道门禁检查真实 macOS 包及内置 Core、Finder 最小 PATH 与真实外部 CLI、重度历史与 60 秒热空闲、双主题非空多币种明细和执行引擎交互，以及 10 项机审汇总。真实 Codex 对话、审批拒绝与 Stop 从 `--codex-home`、`PEER_GATE_CODEX_HOME` 或本机 Codex 登录状态读取一次性登录副本。副本仅用于隔离验收并在退出时删除。
+- 出现 FAIL、缺少截图或回执、使用缩减规模，或候选源码发生变化时，阻断候选合流和 Tag。故障修复后在同一候选树上重跑完整门禁。
+- 主理人核对回执的提交、版本和包摘要，确认 10/10 PASS，并按原生像素复核 Paper 与 Obsidian 共六张截图后签收。保存 JSON 和 Markdown 回执、截图和 SHA-256。严禁仅凭 mock 测试或空数据目录截图放行发版。
+
 ```bash
 # 合流后，在隔离工作区查看终审确认的目标分支提交
 version=0.1.0-rc.47
@@ -364,7 +375,7 @@ version=0.1.0-rc.47
 release_target=PeerAgent/dev/0.1.0
 git fetch origin "$release_target" --tags
 git switch --detach "origin/$release_target"
-# 核对 HEAD 和终审回执
+# 核对 HEAD、真包 10/10 回执与双主题像素签收
 RELEASE_TAG="v$version" RELEASE_COMMIT=HEAD pnpm release:source-check
 git tag -a "v$version" -m "$version"
 git push origin "refs/tags/v$version"

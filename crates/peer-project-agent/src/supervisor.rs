@@ -101,6 +101,7 @@ struct PhaseSummary {
 struct DelegationOriginSummary {
     workspace_id: Option<String>,
     session_id: Option<String>,
+    matter_id: Option<String>,
     worker_conversation_id: Option<String>,
     phase: Option<String>,
     read_only: Option<bool>,
@@ -155,6 +156,33 @@ struct PlanSummaryDoc {
     result_acceptance: Option<AcceptanceSummary>,
     delivery_binding: Option<DeliveryBindingSummary>,
     delivery_handoff: Option<DeliveryHandoffSummary>,
+}
+
+/// The desktop host's recovery/watch sweeps need lifecycle facts but do not
+/// need the Plan's goal, rendered report, prompt, or evidence bodies.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MaintenancePlanProjection {
+    plan_id: Value,
+    title: Value,
+    conversation_id: Value,
+    status: Value,
+    created_at: Value,
+    updated_at: Value,
+    delegation_origin: Value,
+    result_acceptance: Value,
+    tasks: Value,
+    runner: Value,
+    timing: Value,
+    progress_emitted_at: Value,
+    failure_log: Value,
+    run_trace: Value,
+    verification_report: Value,
+    delivery_handoff: Value,
+    delivery_binding: Value,
+    worktree_cleanup: Value,
+    worktree_operation: Value,
+    session_execution: Value,
 }
 
 #[derive(Debug, Default)]
@@ -398,6 +426,8 @@ fn summarize_doc(doc: &PlanSummaryDoc) -> Option<WorkSessionSummary> {
             .unwrap_or_else(|| "normal".to_owned()),
         updated_at: doc.updated_at.clone().unwrap_or_default(),
         accepted: acceptance.and_then(|a| a.accepted_at.as_deref()).is_some(),
+        result_accepted_at: acceptance.and_then(|a| a.accepted_at.clone()),
+        matter_id: origin.matter_id.clone(),
         accepted_by: acceptance.and_then(|a| a.accepted_by.clone()),
         worktree_path: doc
             .delivery_binding
@@ -545,6 +575,10 @@ pub struct WorkSessionSummary {
     pub priority: String,
     pub updated_at: String,
     pub accepted: bool,
+    #[serde(skip)]
+    pub result_accepted_at: Option<String>,
+    #[serde(skip)]
+    pub matter_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1387,7 +1421,9 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        let plan = self.read_projection_plan(&summary.plan_id).ok();
+        let plan = self
+            .read_settled_plan_projection(&summary)
+            .or_else(|| self.read_projection_plan(&summary.plan_id).ok());
         if let Some(plan) = plan.as_ref() {
             started_at = plan["sessionExecution"]["startedAt"]
                 .as_str()
@@ -1886,41 +1922,61 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
-        type PlanEntry = (PathBuf, String, u64, Arc<Value>);
+        self.read_cached_plan(plan_id, false)
+    }
+
+    fn read_cached_plan(
+        &self,
+        plan_id: &str,
+        lifecycle_only: bool,
+    ) -> Result<Arc<Value>, ProjectError> {
+        type PlanEntry = (PathBuf, String, bool, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);
         let path = self.plan_file(plan_id);
         let meta = fs::symlink_metadata(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
-        let prepare = || self.read_plan(plan_id).map(Arc::new);
-        if !meta.is_file() || meta.len() > LARGE_PLAN_THRESHOLD {
-            return prepare();
+        if !lifecycle_only && (!meta.is_file() || meta.len() > LARGE_PLAN_THRESHOLD) {
+            return self.read_plan(plan_id).map(Arc::new);
         }
         let stamp = peer_store::file_stat_token(&meta);
         {
             let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(index) = entries
-                .iter()
-                .position(|(p, v, _, _)| p == &path && v == &stamp)
-            {
+            if let Some(index) = entries.iter().position(|(p, v, lifecycle, _, _)| {
+                p == &path && v == &stamp && *lifecycle == lifecycle_only
+            }) {
                 let entry = entries.remove(index).expect("cached plan position");
-                let value = Arc::clone(&entry.3);
+                let value = Arc::clone(&entry.4);
                 entries.push_front(entry);
                 return Ok(value);
             }
         }
-        let value = prepare()?;
-        if fs::symlink_metadata(&path)
-            .ok()
-            .is_some_and(|after| peer_store::file_stat_token(&after) == stamp)
+        let value = if lifecycle_only {
+            let plan = crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&path)
+                .map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
+            serde_json::to_value(plan).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?
+        } else {
+            self.read_plan(plan_id)?
+        };
+        let cache_bytes = if lifecycle_only {
+            // A legacy plan can also have large tasks or runner fields.
+            serde_json::to_vec(&value).map_or(u64::MAX, |bytes| bytes.len() as u64)
+        } else {
+            meta.len()
+        };
+        let value = Arc::new(value);
+        if cache_bytes <= LARGE_PLAN_THRESHOLD
+            && fs::symlink_metadata(&path)
+                .ok()
+                .is_some_and(|after| peer_store::file_stat_token(&after) == stamp)
         {
             let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|(p, _, _, _)| p != &path);
-            entries.push_front((path, stamp, meta.len(), Arc::clone(&value)));
+            entries.retain(|(p, _, lifecycle, _, _)| p != &path || *lifecycle != lifecycle_only);
+            entries.push_front((path, stamp, lifecycle_only, cache_bytes, Arc::clone(&value)));
             let mut bytes = 0u64;
             let keep = entries
                 .iter()
                 .take(2048)
-                .take_while(|(_, _, size, _)| {
+                .take_while(|(_, _, _, size, _)| {
                     bytes += size;
                     bytes <= 12 * 1024 * 1024
                 })
@@ -1930,6 +1986,24 @@ impl SessionSupervisor {
         Ok(value)
     }
 
+    fn read_settled_plan_projection(&self, summary: &WorkSessionSummary) -> Option<Arc<Value>> {
+        let path = self.plan_file(&summary.plan_id);
+        if summary.status != "accepted"
+            || fs::symlink_metadata(&path).ok()?.len() <= LARGE_PLAN_THRESHOLD
+        {
+            return None;
+        }
+        let plan = self.read_cached_plan(&summary.plan_id, true).ok()?;
+        let accepted = plan["resultAcceptance"]["acceptedAt"].as_str()?.trim();
+        // Manual completion cards still need the full verification source.
+        if accepted.is_empty()
+            || plan["runner"]["blockedReason"] == "manual_dod_confirmation_required"
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
     pub fn list_workspace_plans(&self, workspace_id: &str) -> Vec<Value> {
         self.list_sessions(workspace_id)
             .into_iter()
@@ -1937,18 +2011,64 @@ impl SessionSupervisor {
             .collect()
     }
 
+    pub(super) fn workspace_plans_matching(
+        &self,
+        workspace_id: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Vec<Value> {
+        self.list_sessions(workspace_id)
+            .into_iter()
+            .filter(|summary| {
+                self.read_settled_plan_projection(summary)
+                    .is_none_or(|plan| matches(&plan))
+            })
+            .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
+            .filter(&matches)
+            .collect()
+    }
+
+    pub(crate) fn workspace_matter_plans(&self, workspace_id: &str) -> Vec<Value> {
+        self.projected_delegated_summaries()
+            .iter()
+            .filter(|summary| summary.workspace_id == workspace_id && summary.matter_id.is_some())
+            .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
+            .filter(|plan| {
+                plan["delegationOrigin"]["workspaceId"] == workspace_id
+                    && plan["delegationOrigin"]["matterId"].is_string()
+            })
+            .collect()
+    }
+
+    pub(crate) fn workspace_maintenance_plans(&self, workspace_id: &str) -> Vec<Value> {
+        self.list_sessions(workspace_id)
+            .into_iter()
+            .filter_map(|summary| {
+                let large = fs::symlink_metadata(self.plan_file(&summary.plan_id))
+                    .ok()?
+                    .len()
+                    > LARGE_PLAN_THRESHOLD;
+                self.read_cached_plan(&summary.plan_id, large)
+                    .ok()
+                    .map(|plan| (*plan).clone())
+            })
+            .filter(|plan| plan["delegationOrigin"]["workspaceId"] == workspace_id)
+            .collect()
+    }
+
     pub(crate) fn list_delegated_plans(
         &self,
         all: &[WorkSessionSummary],
         workspace_id: Option<&str>,
-    ) -> Vec<(WorkSessionSummary, Arc<Value>)> {
+    ) -> Vec<(WorkSessionSummary, Arc<Value>, bool)> {
         let mut items = Vec::new();
         for summary in all {
             if workspace_id.is_some_and(|ws| summary.workspace_id != ws) {
                 continue;
             }
-            if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
-                items.push((summary.clone(), plan));
+            if let Some(plan) = self.read_settled_plan_projection(summary) {
+                items.push((summary.clone(), plan, true));
+            } else if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
+                items.push((summary.clone(), plan, false));
             }
         }
         items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
@@ -1993,12 +2113,12 @@ impl SessionSupervisor {
     }
 
     pub fn list_all_bot_sessions(&self) -> HashMap<String, Vec<BotListSession>> {
-        let summaries = self.all_delegated_summaries();
+        let summaries = self.projected_delegated_summaries();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
         let dependencies = SessionDependencies::new(&summaries);
         let mut grouped: HashMap<String, Vec<BotListSession>> = HashMap::new();
-        for s in &summaries {
+        for s in summaries.iter() {
             if s.workspace_id.is_empty() {
                 continue;
             }
@@ -2063,6 +2183,10 @@ impl SessionSupervisor {
             priority: origin["priority"].as_str().unwrap_or("normal").to_owned(),
             updated_at: plan["updatedAt"].as_str().unwrap_or("").to_owned(),
             accepted: plan["resultAcceptance"]["acceptedAt"].as_str().is_some(),
+            result_accepted_at: plan["resultAcceptance"]["acceptedAt"]
+                .as_str()
+                .map(str::to_owned),
+            matter_id: origin["matterId"].as_str().map(str::to_owned),
             accepted_by: plan["resultAcceptance"]["acceptedBy"]
                 .as_str()
                 .map(str::to_owned),
@@ -2088,15 +2212,22 @@ impl SessionSupervisor {
         items
     }
 
+    // Delivery eligibility is read from the same canonical Plan as the
+    // summary, so startup does not rescan every Plan for each candidate.
     pub(crate) fn pending_result_sessions(
         &self,
         workspace_id: &str,
         conversation_id: &str,
     ) -> Vec<WorkSessionSummary> {
-        self.list_workspace_plans(workspace_id)
+        self.projected_delegated_summaries()
             .iter()
+            .filter(|summary| {
+                summary.workspace_id == workspace_id && summary.status == "result_ready"
+            })
+            .filter_map(|summary| self.read_projection_plan(&summary.plan_id).ok())
             .filter(|plan| {
                 plan["status"] == "completed"
+                    && plan["delegationOrigin"]["matterId"].is_null()
                     && plan["delegationOrigin"]["cancellation"]["disposition"] != "user_withdrawn"
                     && !plan["delegationOrigin"]["supersededBy"].is_string()
                     && plan["delegationOrigin"]["parentConversationId"] == conversation_id
@@ -2105,7 +2236,7 @@ impl SessionSupervisor {
                         .as_str()
                         .is_some_and(|revision| !revision.is_empty())
             })
-            .map(|plan| self.summarize(plan))
+            .map(|plan| self.summarize(&plan))
             .collect()
     }
 
@@ -2127,8 +2258,9 @@ impl SessionSupervisor {
     }
 
     pub fn find_plan_by_session(&self, workspace_id: &str, session_id: &str) -> Option<Value> {
-        self.list_workspace_plans(workspace_id)
+        self.list_sessions(workspace_id)
             .into_iter()
+            .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
             .find(|plan| {
                 Self::matches_session(
                     session_id,
@@ -2750,6 +2882,15 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        if !self.list_sessions(workspace_id).iter().any(|session| {
+            matches!(session.phase.as_str(), "queued" | "running")
+                && !matches!(
+                    session.status.as_str(),
+                    "accepted" | "failed" | "cancelled" | "result_ready"
+                )
+        }) {
+            return self.scheduler.select(workspace_id, &[]);
+        }
         let matter = crate::matter::MatterService::new(&self.data_home);
         let mut all_plans = self.list_workspace_plans(workspace_id);
         for plan in &mut all_plans {
@@ -5071,7 +5212,24 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let at = now_iso();
-        let mut plans = self.list_workspace_plans(workspace_id);
+        let summaries = self.list_sessions(workspace_id);
+        let mut plans = Vec::new();
+        let mut settled = HashSet::new();
+        for summary in summaries {
+            if let Some(plan) = self.read_settled_plan_projection(&summary)
+                && plan["status"] == "completed"
+                && plan["delegationOrigin"]["phase"] == "completed"
+                && plan["delegationOrigin"]["terminalEvent"].is_null()
+                && plan["worktreeOperation"].is_null()
+                && plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+                    != "preparation_pending"
+            {
+                settled.insert(summary.plan_id);
+                plans.push((*plan).clone());
+            } else if let Ok(plan) = self.read_plan(&summary.plan_id) {
+                plans.push(plan);
+            }
+        }
         self.recover_workspace_approvals(workspace_id, &mut plans, &at)?;
         let mut recovered = 0usize;
         let successors: HashMap<String, Value> = plans
@@ -5090,6 +5248,16 @@ impl SessionSupervisor {
             {
                 let _transition = self.transition_lock()?;
                 if let Some(plan_id) = plan["planId"].as_str() {
+                    // A completed accepted plan only needs its body if recovery
+                    // will retire it in favor of a previously recorded successor.
+                    if settled.contains(plan_id)
+                        && (plan["delegationOrigin"]["supersededBy"].is_string()
+                            || plan["delegationOrigin"]["sessionId"]
+                                .as_str()
+                                .is_none_or(|id| !successors.contains_key(id)))
+                    {
+                        continue;
+                    }
                     *plan = self.read_plan(plan_id)?;
                 }
                 let event = &plan["delegationOrigin"]["terminalEvent"];
@@ -5151,6 +5319,46 @@ mod tests {
     use super::*;
     use crate::CreateBotProfile;
     use tempfile::tempdir;
+
+    #[test]
+    fn maintenance_projection_keeps_large_plan_watch_facts_without_loading_goal() {
+        let directory = tempdir().unwrap();
+        let supervisor = SessionSupervisor::new(directory.path(), None);
+        let path = supervisor.plan_file("plan-large");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut plan = json!({
+            "planId": "plan-large", "status": "completed", "updatedAt": "2026-12-06T00:01:00Z",
+            "goal": "x".repeat(LARGE_PLAN_THRESHOLD as usize + 1),
+            "delegationOrigin": { "workspaceId": "w", "sessionId": "s", "phase": "completed",
+                "independentVerifier": "failed" },
+            "tasks": [{ "taskId": "task", "status": "completed", "updatedAt": "2026-12-06T00:00:00Z" }],
+            "runner": { "verifierRuns": [{ "status": "failed", "completedAt": "2026-12-06T00:01:00Z" }] },
+            "verificationReport": { "passed": false, "evidenceRefs": ["evidence-ref"] },
+        });
+        fs::write(&path, plan.to_string()).unwrap();
+        let projected = supervisor.read_cached_plan("plan-large", true).unwrap();
+        assert!(projected.get("goal").is_none());
+        assert_eq!(
+            crate::watchdog::watch_facts_from_plan(&projected),
+            crate::watchdog::watch_facts_from_plan(&plan)
+        );
+        assert!(Arc::ptr_eq(
+            &projected,
+            &supervisor.read_cached_plan("plan-large", true).unwrap()
+        ));
+        assert_eq!(
+            supervisor.read_projection_plan("plan-large").unwrap()["goal"],
+            plan["goal"]
+        );
+        let replacement = path.with_extension("tmp");
+        plan["runner"]["status"] = json!("stopped");
+        fs::write(&replacement, plan.to_string()).unwrap();
+        fs::rename(replacement, path).unwrap();
+        assert_eq!(
+            supervisor.read_cached_plan("plan-large", true).unwrap()["runner"]["status"],
+            "stopped"
+        );
+    }
 
     #[test]
     fn shadow_session_dependencies_batch() {

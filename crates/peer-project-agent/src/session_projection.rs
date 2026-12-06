@@ -18,6 +18,7 @@ use peer_protocol::javascript_json_string;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -930,26 +931,30 @@ pub fn build_session_report(
 /// Mirror `packages/runtime-node/src/project-agent/verification-completion.mjs#verificationContentHash`.
 pub fn verification_content_hash(plan: &Value, report: &Value) -> String {
     let mut parts = vec![
-        plan.get("planId").cloned().unwrap_or(Value::Null),
-        plan.get("goal").cloned().unwrap_or(Value::Null),
-        plan.get("tasks").cloned().unwrap_or(Value::Null),
-        plan.get("successCriteria").cloned().unwrap_or(Value::Null),
-        plan.get("criterionResults").cloned().unwrap_or(Value::Null),
-        plan.get("manualConfirmations")
-            .cloned()
-            .unwrap_or(Value::Null),
-        plan.get("deliveryBinding").cloned().unwrap_or(Value::Null),
-        report.clone(),
+        &plan["planId"],
+        &plan["goal"],
+        &plan["tasks"],
+        &plan["successCriteria"],
+        &plan["criterionResults"],
+        &plan["manualConfirmations"],
+        &plan["deliveryBinding"],
+        report,
     ];
     if plan["delegationOrigin"]["takeover"]["repair"].as_bool() == Some(true) {
-        parts.push(
-            plan["delegationOrigin"]["takeover"]["binding"]
-                .get("executionEpoch")
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
+        parts.push(&plan["delegationOrigin"]["takeover"]["binding"]["executionEpoch"]);
     }
-    sha256_json(&Value::Array(parts))
+    // A goal at the JS encoder's size limit already forces the existing
+    // serde fallback. Feed those same bytes directly into the digest.
+    if plan["goal"]
+        .as_str()
+        .is_some_and(|goal| goal.len() >= 1024 * 1024)
+    {
+        let mut hasher = Sha256::new();
+        if serde_json::to_writer(&mut hasher, &parts).is_ok() {
+            return format!("{:x}", hasher.finalize());
+        }
+    }
+    sha256_json(&Value::Array(parts.into_iter().cloned().collect()))
 }
 
 /// Mirror `packages/runtime-node/src/project-agent/session-observation-revision.mjs`.
@@ -1878,12 +1883,11 @@ fn project_session_value(
         obl_disp.as_deref(),
     );
 
-    let report = build_session_report(plan, session_id, &lc.status, child_messages);
-    let mut report_without_status = report.clone();
-    if let Some(obj) = report_without_status.as_object_mut() {
+    let mut report = build_session_report(plan, session_id, &lc.status, child_messages);
+    if let Some(obj) = report.as_object_mut() {
         obj.remove("status");
     }
-    let source_rev = verification_content_hash(plan, &report_without_status);
+    let source_rev = verification_content_hash(plan, &report);
     let obs_rev = session_observation_revision(plan, &source_rev);
 
     let spawn_conv_id = opt_str(&plan["conversationId"]).unwrap_or(&summary.conversation_id);
@@ -2090,11 +2094,10 @@ pub(crate) fn compute_bot_list_session_lifecycle(
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
         && !matches!(opt_str(&plan["status"]), Some("failed" | "cancelled"))
         && opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_none();
-    let human_gate = if verification_active {
-        false
-    } else {
-        supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors)
-    };
+    let accepted = opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_some();
+    let human_gate = !verification_active
+        && !accepted
+        && supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors);
     let coord_facts = buckets.and_then(|b| coordination_facts_for_session(b, session_id));
     let coord_phase = coord_facts.as_ref().and_then(|cf| opt_str(&cf["phase"]));
     let obl_disp = buckets.and_then(|b| obligation_disposition_for_session(b, session_id));
@@ -2154,7 +2157,7 @@ fn matches_history_category(status: &str, reason: &str, category: &str) -> bool 
 pub(crate) fn project_card_sessions(
     supervisor: &SessionSupervisor,
     all: &[WorkSessionSummary],
-    plans: &[(WorkSessionSummary, std::sync::Arc<Value>)],
+    plans: &[(WorkSessionSummary, std::sync::Arc<Value>, bool)],
     buckets: Option<&crate::obligation::CoordinationBuckets>,
 ) -> Vec<Value> {
     let dependencies = SessionDependencies::new(all);
@@ -2162,7 +2165,7 @@ pub(crate) fn project_card_sessions(
     plans
         .iter()
         .take(50)
-        .map(|(summary, plan)| {
+        .map(|(summary, plan, _)| {
             let (lifecycle, gate) = compute_bot_list_session_lifecycle(
                 supervisor,
                 plan,
@@ -2225,7 +2228,7 @@ pub fn list_sessions_with_matter_owners(
     let cursor = query.cursor.map(str::trim).filter(|s| !s.is_empty());
 
     let mut matched = Vec::new();
-    for (summary, plan) in pairs {
+    for (summary, plan, projected) in pairs {
         if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id) {
             continue;
         }
@@ -2285,12 +2288,12 @@ pub fn list_sessions_with_matter_owners(
                 continue;
             }
         }
-        matched.push((summary, plan));
+        matched.push((summary, plan, projected));
     }
 
     if fold && query.session_ids.is_none() && query.work_id.is_none() {
         let mut owners = HashSet::new();
-        matched.retain(|(summary, plan)| {
+        matched.retain(|(summary, plan, _)| {
             let owner = supervisor
                 .project_matter_owner(summary, Some(plan))
                 .map(|owner| owner.matter_id);
@@ -2301,7 +2304,7 @@ pub fn list_sessions_with_matter_owners(
     let start_idx = match cursor {
         Some(c) => matched
             .iter()
-            .position(|(summary, _)| summary.session_id == c)
+            .position(|(summary, _, _)| summary.session_id == c)
             .map(|pos| pos + 1)
             .unwrap_or(total_count),
         None => 0,
@@ -2309,7 +2312,16 @@ pub fn list_sessions_with_matter_owners(
     let slice_end = (start_idx + cap).min(total_count);
     let sessions = matched[start_idx..slice_end]
         .iter()
-        .map(|(summary, plan)| {
+        .filter_map(|(summary, plan, projected)| {
+            // Revisions hash the complete source. Only materialize full legacy
+            // plans on the page that actually needs them.
+            let full;
+            let plan = if *projected {
+                full = supervisor.read_projection_plan(&summary.plan_id).ok()?;
+                &full
+            } else {
+                plan
+            };
             let buckets = coord_cache
                 .entry(summary.workspace_id.clone())
                 .or_insert_with(|| {
@@ -2318,7 +2330,7 @@ pub fn list_sessions_with_matter_owners(
                 .as_ref();
             let child =
                 supervisor.indexed_child_messages(index.as_deref(), &summary.conversation_id);
-            project_session_value(
+            Some(project_session_value(
                 &supervisor,
                 plan,
                 summary,
@@ -2329,7 +2341,7 @@ pub fn list_sessions_with_matter_owners(
                     index: index.as_deref(),
                 },
                 &mut parent_anchors,
-            )
+            ))
         })
         .collect::<Vec<_>>();
     let next_cursor = if slice_end < total_count {
@@ -2585,6 +2597,30 @@ mod tests {
     use rusqlite::Connection;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn large_goal_hash_matches_the_existing_serialized_revision() {
+        let plan = json!({
+            "planId": "plan-large",
+            "goal": "历史".repeat(180_000),
+            "delegationOrigin": {"takeover": {"repair": true, "binding": {"executionEpoch": "qa"}}},
+        });
+        let report = json!({"summary": "已复核", "taskBrief": &plan["goal"]});
+        assert_eq!(
+            verification_content_hash(&plan, &report),
+            sha256_json(&json!([
+                plan["planId"],
+                plan["goal"],
+                null,
+                null,
+                null,
+                null,
+                null,
+                report,
+                "qa",
+            ]))
+        );
+    }
 
     #[test]
     fn partial_session_delivery_binding_preserves_only_recorded_facts() {

@@ -24,7 +24,7 @@
 .bot-model-toolbar .bot-model-picker > .model-selection-trigger:hover:not([aria-disabled=true]) { background: var(--composer-addon-hover-bg); color: var(--graphite-base); }
 .bot-model-toolbar .bot-model-control-row { gap: 3px; }
 .bot-model-error { margin: 4px 0; color: var(--graphite-soft); font-size: var(--ui-font-control); }
-.bot-composer-actions .bot-model-toolbar { flex: 0 1 auto; min-width: 0; }
+.bot-composer-actions .bot-model-toolbar { flex: 0 0 auto; flex-wrap: wrap; }
 .bot-composer-actions .bot-model-control { min-width: 0; max-width: 100%; }
 .bot-composer-bar .bot-model-control-row { gap: 2px; }
 .bot-composer-leading > p { display: none; }

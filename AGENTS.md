@@ -184,6 +184,12 @@ The 2026-12-02 RC integration branch workflow (Option 1) is the default for dail
 - **Merge and tag.** After checks pass, merge the aggregate PR with a merge commit to preserve the per-change squash commits and clean up the temporary train. Record the merged PRs, deferrals, exact development-branch commit and matching L2 evidence. The post-merge push CI is separate from the pre-merge gate. Tag the verified development-branch commit as `v0.1.0-rc.<N>` following [the release process](skills/release-process/SKILL.md).
 - **Independent urgent hotfix.** A small urgent fix outside the active train, such as a production fix after release, may target `PeerAgent/dev/0.1.0` directly. Run normal single-PR CI and require macOS, Ubuntu, and Windows MSVC to pass before merging. When scoped CI omits a platform, run full L2 for the up-to-date PR candidate and attach the evidence.
 
+## Pre-tag Real-world Release Gate
+
+Before merging the aggregate RC or stable release candidate, run `pnpm release:precheck:realworld --output <new-directory-outside-the-repo>` on macOS from the exact final, version-stamped tree. This is a blocking local gate in addition to the applicable release CI and product regression. Any failure, missing evidence, or later candidate tree change blocks the merge and tag until the exact candidate passes again.
+
+The command builds the shipping Desktop bundle and its embedded Core, starts Electron with hidden, unfocused windows, and uses fresh isolated data and a Finder-minimal PATH. The five gates cover the real bundle without mocks, external CLI discovery, heavy legacy data and 60 seconds of hot idle, the open multicurrency breakdown and runtime surfaces in Paper and Obsidian, and the ten-item machine receipt. The release owner must confirm 10/10 and review all six screenshots at native scale before tagging. Preserve the JSON and Markdown receipts, measured source and binary identities, and screenshot SHA-256 values. Mock tests and screenshots from empty data directories must never authorize a release.
+
 ## Validation Scope
 
 The 2026-11-30 Plan A adds tiered validation and feature integration branches. Every change still needs evidence proportionate to the behavior and boundaries it touches.

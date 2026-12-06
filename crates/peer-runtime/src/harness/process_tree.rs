@@ -132,32 +132,34 @@ async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
 
     let uid = getuid().as_raw();
     let user = uid.to_string();
-    let marker_query = ["-wwE", "-U", &user, "-o", "pid=,uid=,command="];
-    let (processes, marked) = tokio::try_join!(
-        ps(&["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="]),
-        ps(&marker_query),
-    )?;
-    let processes = String::from_utf8_lossy(&processes)
+    // Collect ancestry and environment markers in the same process snapshot.
+    // The previous two ps launches also raced PID exit/reuse while containing a turn.
+    let output = ps(&[
+        "-wwE",
+        "-U",
+        &user,
+        "-o",
+        "pid=,ppid=,pgid=,uid=,stat=,lstart=,command=",
+    ])
+    .await?;
+    let mut marked = HashSet::new();
+    let processes = String::from_utf8_lossy(&output)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_ascii_whitespace();
-            Some(Process {
+            let process = Process {
                 pid: fields.next()?.parse().ok()?,
                 parent: fields.next()?.parse().ok()?,
                 group: fields.next()?.parse().ok()?,
                 uid: fields.next()?.parse().ok()?,
                 live: !fields.next()?.starts_with('Z'),
-                start: fields.collect::<Vec<_>>().join(" "),
-            })
-        })
-        .collect();
-    let marked = String::from_utf8_lossy(&marked)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let pid = fields.next()?.parse().ok()?;
-            let owner = fields.next()?.parse::<u32>().ok()?;
-            (owner == uid && fields.any(|field| field == marker)).then_some(pid)
+                // lstart under LC_ALL=C is weekday, month, day, time, year.
+                start: fields.by_ref().take(5).collect::<Vec<_>>().join(" "),
+            };
+            if process.uid == uid && fields.any(|field| field == marker) {
+                marked.insert(process.pid);
+            }
+            Some(process)
         })
         .collect();
     Ok(Snapshot { processes, marked })

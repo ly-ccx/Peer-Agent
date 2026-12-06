@@ -469,7 +469,7 @@
   border: 0;
   border-radius: var(--ui-radius-detail);
   background: transparent;
-  color: var(--azure-seal);
+  color: var(--graphite-soft);
   cursor: pointer;
   font: inherit;
   white-space: nowrap;
