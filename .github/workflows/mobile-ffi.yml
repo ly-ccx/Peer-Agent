@@ -99,7 +99,7 @@ jobs:
           cargo build --locked -p peer-mobile-ffi --features bindgen
           project="$RUNNER_TEMP/peer-mobile-aar"
           mkdir -p "$project/src/main/kotlin" "$project/src/main/jniLibs"
-          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output "$project/src/main/jniLibs" \
+          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output-dir "$project/src/main/jniLibs" \
             build --locked --release -p peer-mobile-ffi
           target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.so \
             --language kotlin --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$project/src/main/kotlin"
