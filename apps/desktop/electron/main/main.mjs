@@ -23,6 +23,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import os from 'node:os';
 const execFileAsync = promisify(execFile);
@@ -3892,6 +3893,9 @@ async function startRecoveryAndAppearance() {
     canRecover: row => !row.sessionId && !goalPlanStore.getPlan(row.planId)?.delegationOrigin,
   });
   setDockIcon();
+  // Dock image installation performs synchronous AppKit work. Give Main a
+  // turn before starting the local runtime in the next composition phase.
+  await yieldToEventLoop();
   const onNativeThemeUpdated = () => {
     const appearance = settingsStore.getAll().appearance;
     if (appearance?.mode !== 'system') return;
@@ -4010,7 +4014,10 @@ function startLocalRuntime() {
   };
 }
 
-function startDesktopAffordances() {
+async function startDesktopAffordances() {
+  // BrowserWindow creation and tray installation both enter AppKit. Allow
+  // pending timers and IPC to run between these startup phases.
+  await yieldToEventLoop();
   const owner = {
     name: 'desktop-affordances',
     dispose: () => {
@@ -4126,7 +4133,8 @@ function startDesktopAffordances() {
   }
 }
 
-function startBackgroundWork() {
+async function startBackgroundWork() {
+  await yieldToEventLoop();
   // 首窗和 IPC ready 后再启动非关键后台工作；失败只降级，不影响 Desktop 可用性。
   void providerConfigurationApplicationService.scheduleMissingPricingBackfill('startup');
   void createShellEnvSnapshot().catch((err) => {
