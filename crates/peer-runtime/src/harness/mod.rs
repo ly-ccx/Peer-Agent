@@ -13,17 +13,16 @@ mod private_hook;
 pub use private_hook::run_helper;
 mod checkout;
 pub use checkout::WorkerCheckout;
+mod cli_resolve;
 mod codex;
 mod driver;
 mod process;
 mod transcript;
+use cli_resolve::EngineCli;
 pub use codex::{CodexAppServerHarness, CodexObservation, CodexOperation};
 pub use driver::HarnessRuntime;
 use peer_protocol::runtime_harness::*;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{sync::LazyLock, time::Duration};
 pub use transcript::HarnessTranscript;
 
 pub struct RuntimeCatalog;
@@ -53,19 +52,12 @@ impl RuntimeCatalog {
             RuntimeKind::Peer => Err("runtime_profile_unavailable"),
             RuntimeKind::Acp => Err("runtime_kind_reserved"),
             RuntimeKind::Codex | RuntimeKind::ClaudeCode => {
-                let name = if binding.kind == RuntimeKind::Codex {
-                    "codex"
-                } else {
-                    "claude"
+                let (engine, blocker) = match binding.kind {
+                    RuntimeKind::Codex => (EngineCli::Codex, "runtime_tree_containment_unverified"),
+                    _ => (EngineCli::Claude, "runtime_private_approval_unverified"),
                 };
-                if lookup(name).is_none() {
-                    Err("runtime_not_installed")
-                } else {
-                    match binding.kind {
-                        RuntimeKind::Codex => Err("runtime_tree_containment_unverified"),
-                        _ => Err("runtime_private_approval_unverified"),
-                    }
-                }
+                cli_resolve::check_installed(engine)?;
+                Err(blocker)
             }
         }
     }
@@ -76,12 +68,18 @@ impl RuntimeCatalog {
             RuntimeKind::ClaudeCode,
         ]
     }
+    /// An explicit runtime.probe can pick up changes to shell startup files.
+    /// The installation itself is always resolved afresh.
+    pub fn refresh_discovery() {
+        cli_resolve::refresh_shell_path();
+    }
+
     pub async fn probe(kind: RuntimeKind) -> RuntimeProbeResult {
-        let (program, protocol) = match kind {
+        let (engine, program, protocol) = match kind {
             RuntimeKind::Peer => return PeerBuiltinHarness::probe(),
-            RuntimeKind::Codex => ("codex", "codex_app_server"),
-            RuntimeKind::ClaudeCode => ("claude", "claude_stream_json"),
-            RuntimeKind::Acp => ("acp", "acp"),
+            RuntimeKind::Codex => (Some(EngineCli::Codex), "codex", "codex_app_server"),
+            RuntimeKind::ClaudeCode => (Some(EngineCli::Claude), "claude", "claude_stream_json"),
+            RuntimeKind::Acp => (None, "acp", "acp"),
         };
         let mut result = RuntimeProbeResult {
             kind,
@@ -93,44 +91,39 @@ impl RuntimeCatalog {
             admission_blockers: vec![],
         };
         let probe = async {
-            if kind == RuntimeKind::Acp {
-                return Err("runtime_kind_reserved");
-            }
-            let exe = lookup(program).ok_or("runtime_not_installed")?;
+            let launch = cli_resolve::resolve(engine.ok_or("runtime_kind_reserved")?).await?;
             let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
             if kind == RuntimeKind::Codex {
                 std::fs::create_dir(dir.path().join(".codex"))
                     .map_err(|_| "runtime_probe_directory")?;
             }
-            let mut cli = process::ManagedCli::spawn(&exe, &["--version"], dir.path(), dir.path())
-                .await
-                .map_err(|_| "runtime_spawn_failed")?;
-            let version = tokio::time::timeout(Duration::from_millis(300), cli.line(256)).await;
-            cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
-            let bytes = version
-                .map_err(|_| "runtime_probe_timeout")?
-                .map_err(|_| "runtime_invalid_version")?;
+            let bytes = process::ManagedCli::collect(
+                &launch,
+                &["--version"],
+                dir.path(),
+                Duration::from_millis(300),
+                256,
+                "runtime_invalid_version",
+            ).await?;
             let line = std::str::from_utf8(&bytes).map_err(|_| "runtime_invalid_version")?;
             let version = line
                 .split_ascii_whitespace()
-                .find(|part| {
-                    part.split('.').count() >= 3
-                        && part.len() <= 48
-                        && part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                })
+                .find(|part| is_semver(part))
                 .ok_or("runtime_invalid_version")?;
             result.version = Some(version.to_owned());
             match kind {
                 RuntimeKind::Codex => {
-                    let (_, caps) = tokio::try_join!(
-                        codex::handshake(&exe, dir.path()),
-                        codex::schema(&exe, dir.path())
-                    )?;
-                    result.capabilities = Some(caps);
+                    let (handshake, schema) = tokio::join!(
+                        codex::handshake(&launch, dir.path()),
+                        codex::schema(&launch, dir.path())
+                    );
+                    handshake?;
+                    result.protocol = Some(protocol.into());
+                    result.capabilities = Some(schema?);
                     result.admission_blockers = codex_blockers(version);
                 }
                 RuntimeKind::ClaudeCode => {
-                    claude::handshake(&exe, dir.path()).await?;
+                    claude::handshake(&launch, dir.path()).await?;
                     result.capabilities = Some(RuntimeCapabilities {
                         supports_direct_chat: true, supports_persistent_thread: true,
                         supports_mid_turn_steer: false, supports_approval_bridge: ApprovalBridge::ReadOnly,
@@ -169,14 +162,22 @@ fn codex_blockers(version: &str) -> Vec<RuntimeAdmissionDiagnostic> {
     }
     reasons
 }
-fn lookup(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&path)
-        .filter(|p| p.is_absolute())
-        .map(|dir| dir.join(&file))
-        .filter_map(|p| p.canonicalize().ok())
-        .find(|p| Path::is_file(p))
+fn is_semver(token: &str) -> bool {
+    static SEMVER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+        ).expect("valid SemVer pattern")
+    });
+    token.len() <= 48
+        && SEMVER.captures(token).is_some_and(|parts| {
+            parts.get(4).is_none_or(|prerelease| {
+                prerelease.as_str().split('.').all(|part| {
+                    part.len() == 1
+                        || !part.starts_with('0')
+                        || !part.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+        })
 }
 
 pub struct PeerBuiltinHarness {
@@ -213,8 +214,24 @@ impl PeerBuiltinHarness {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
     use tokio::time::{sleep, timeout};
+    #[test]
+    fn probe_version_requires_a_semver_token() {
+        for valid in ["0.174.0", "2.1.0-rc.4", "1.0.0-alpha.1+abc"] {
+            assert!(is_semver(valid), "{valid}");
+        }
+        for invalid in [
+            "1.2", "1.2.3.4", "1..2", "01.2.3", "1.2.3-02", "1.2.3+", "...",
+        ] {
+            assert!(!is_semver(invalid), "{invalid}");
+        }
+    }
+
     fn fixture(dir: &Path) -> PathBuf {
         let script = dir.join("fake-codex");
         fs::write(
@@ -247,11 +264,11 @@ esac
     async fn isolated_handshake_and_group_teardown() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
-        let exe = fixture(&path);
-        codex::handshake(&exe, &path).await.unwrap();
+        let launch = cli_resolve::fixture_launch(&fixture(&path));
+        codex::handshake(&launch, &path).await.unwrap();
         let mut timings = Vec::new();
         for _ in 0..20 {
-            let mut cli = process::ManagedCli::spawn(&exe, &["hold"], &path, &path)
+            let mut cli = process::ManagedCli::spawn(&launch, &["hold"], &path, &path)
                 .await
                 .unwrap();
             let raw = timeout(Duration::from_secs(2), cli.line(30))
@@ -282,9 +299,14 @@ esac
             return;
         };
         let path = Path::new(&dir);
-        let mut cli = process::ManagedCli::spawn(&path.join("fake-codex"), &["hold"], path, path)
-            .await
-            .unwrap();
+        let mut cli = process::ManagedCli::spawn(
+            &cli_resolve::fixture_launch(&path.join("fake-codex")),
+            &["hold"],
+            path,
+            path,
+        )
+        .await
+        .unwrap();
         let pid = cli.line(30).await.unwrap();
         fs::write(path.join("descendant"), pid).unwrap();
         // The OS closes the private lifetime channel. Destructors do not run.

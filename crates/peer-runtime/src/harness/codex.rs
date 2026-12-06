@@ -1,9 +1,9 @@
-use super::process::ManagedCli;
+use super::{cli_resolve::ResolvedLaunch, process::ManagedCli};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str> {
-    let mut driver = CodexAppServerHarness::connect(exe, dir, dir).await?;
+pub(super) async fn handshake(launch: &ResolvedLaunch, dir: &Path) -> Result<(), &'static str> {
+    let mut driver = CodexAppServerHarness::connect(launch, dir, dir).await?;
     driver
         .cli
         .stop()
@@ -32,26 +32,21 @@ async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
 }
 
 pub(super) async fn schema(
-    exe: &Path,
+    launch: &ResolvedLaunch,
     dir: &Path,
 ) -> Result<peer_protocol::runtime_harness::RuntimeCapabilities, &'static str> {
     use peer_protocol::runtime_harness::{ApprovalBridge, QuotaSource, RuntimeCapabilities};
     let output = dir.join("schema");
     std::fs::create_dir(&output).map_err(|_| "runtime_probe_directory")?;
-    let mut cli = ManagedCli::spawn(
-        exe,
+    ManagedCli::collect(
+        launch,
         &["app-server", "generate-json-schema", "--out", "schema"],
         dir,
-        dir,
+        std::time::Duration::from_millis(3_000),
+        1024,
+        "runtime_schema_unavailable",
     )
-    .await
-    .map_err(|_| "runtime_schema_unavailable")?;
-    let generated =
-        tokio::time::timeout(std::time::Duration::from_millis(3_000), cli.wait_silent()).await;
-    cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
-    generated
-        .map_err(|_| "runtime_probe_timeout")?
-        .map_err(|_| "runtime_schema_unavailable")?;
+    .await?;
     let verified = |filename: &str, required: &[&str]| {
         let path = if filename.contains("RequestApprovalParams") {
             output.join(filename)
@@ -198,8 +193,12 @@ fn wire_id(v: &Value) -> Result<String, &'static str> {
         .ok_or("runtime_invalid_identity")
 }
 impl CodexAppServerHarness {
-    pub(super) async fn connect(exe: &Path, cwd: &Path, home: &Path) -> Result<Self, &'static str> {
-        let mut cli = ManagedCli::spawn(exe, &["app-server", "--stdio"], cwd, home)
+    pub(super) async fn connect(
+        launch: &ResolvedLaunch,
+        cwd: &Path,
+        home: &Path,
+    ) -> Result<Self, &'static str> {
+        let mut cli = ManagedCli::spawn(launch, &["app-server", "--stdio"], cwd, home)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         if let Err(err) = initialize(&mut cli).await {

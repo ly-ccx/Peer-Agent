@@ -397,3 +397,89 @@ async fn daemon_recovers_from_stale_descriptor() {
         .expect("task")
         .expect("serve ok");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_reprobe_discovers_cli_installed_after_shared_daemon_initializes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let mut daemon = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "runtime_reprobe_daemon_child"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("SHELL", "/bin/sh")
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("PEER_REPROBE_TEST_DATA_HOME", data.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let desc = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Some(desc)) = peer_core_rpc::read_daemon_descriptor(data.path()) {
+                break desc;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut client = DaemonClient::connect_descriptor(&desc, "peer-desktop", "0.1.0-test", vec![])
+        .await
+        .unwrap();
+    let initial = client
+        .request("runtime.probe", json!({"kind":"codex"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial["diagnostic"], "runtime_not_installed");
+    assert_eq!(initial["admitted"], false);
+
+    let bin = home.path().join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, include_bytes!("fixtures/runtime-probe-codex.sh")).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let recovered = client
+        .request("runtime.probe", json!({"kind":"codex"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered["version"], "0.174.0", "{recovered}");
+    assert_eq!(recovered["protocol"], "codex_app_server", "{recovered}");
+    assert_eq!(recovered["diagnostic"], Value::Null);
+    assert_eq!(recovered["admitted"], false);
+    assert_eq!(
+        recovered["admissionBlockers"][0]["code"],
+        "runtime_tree_containment_unverified"
+    );
+    assert_eq!(desc.pid, daemon.id().unwrap());
+    assert!(daemon.try_wait().unwrap().is_none());
+
+    client.shutdown_daemon().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_reprobe_daemon_child() {
+    let Some(data) = std::env::var_os("PEER_REPROBE_TEST_DATA_HOME") else {
+        return;
+    };
+    serve_daemon(
+        CoreServerConfig::new("0.1.0-test", data.into()),
+        DaemonOptions::default(),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+}

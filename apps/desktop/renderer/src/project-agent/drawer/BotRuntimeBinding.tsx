@@ -5,7 +5,8 @@ import { Dropdown } from '../../app/components/Dropdown';
 import { ModelPicker } from '../../ui/model-picker/ModelPicker';
 import { selectionGroupsFromItems } from '../../ui/model-picker/modelSelection';
 import { isEffortLevel } from '../../chat/state/preferences';
-import { engineLabel, engineStatus, runtimeReason, useRuntimeObservations } from '../../settings/runtimeCatalog';
+import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
+import { engineLabel, engineState, engineSummary, probeRuntime, runtimeReason, useRuntimeObservations } from '../../settings/runtimeCatalog';
 
 export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
   profile: BotProfile; zh: boolean; busy: boolean; onProfile: (value: BotProfile) => void; children: ReactNode;
@@ -36,10 +37,21 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
   return <>
     <div className="bot-settings-row bot-runtime-binding-row" aria-busy={saving}>
       <div>{zh ? '执行引擎' : 'Execution engine'}<p>{kind === 'peer' ? (zh ? '使用 Peer 内置渠道与完整治理能力' : 'Uses Peer built-in channels and full governance')
-        : (zh ? `使用本机 ${engineLabel(kind, zh)} 订阅或 CLI 凭据` : `Uses your local ${engineLabel(kind, zh)} subscription or CLI credentials`)}</p></div>
-      <Dropdown value={kind} disabled={disabled} ariaLabel={zh ? '执行引擎' : 'Execution engine'}
-        options={kinds.map(k => ({ value: k, label: k === 'peer' ? (zh ? 'Peer 内置引擎（默认）' : 'Peer Built-in (Default)')
-          : [engineLabel(k, zh), observations[k] && engineStatus(k, observations[k], zh)].filter(Boolean).join(' · ') }))}
+        : engineSummary(observations[kind], zh)}</p></div>
+      <Dropdown className="bot-composer-runtime-picker" value={kind} disabled={disabled} ariaLabel={zh ? '执行引擎' : 'Execution engine'}
+        options={kinds.map(k => ({
+          value: k,
+          label: k === 'peer' ? (zh ? 'Peer 内置引擎（默认）' : 'Peer Built-in (Default)')
+            : engineLabel(k, zh),
+          icon: <ExecutorIcon kind={executorKindFromRuntime(k)} size={14} />,
+          description: k === 'peer' ? undefined : engineSummary(observations[k], zh),
+          disabled: k !== 'peer' && engineState(observations[k]) !== 'ready',
+        }))}
+        footerAction={{
+          label: zh ? '重新检测引擎' : 'Probe engines again',
+          disabled: kinds.some(k => observations[k]?.busy),
+          onSelect: () => { for (const k of kinds) void probeRuntime(k); },
+        }}
         onChange={k => { const next = kinds.find(item => item === k); if (next) void save(next === 'peer' ? null : { kind: next }); }} />
     </div>
     {kind === 'peer' ? children : <div className="bot-settings-row bot-model-settings-row">

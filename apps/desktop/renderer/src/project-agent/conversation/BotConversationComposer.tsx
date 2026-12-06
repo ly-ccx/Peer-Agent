@@ -1,4 +1,4 @@
-import { engineLabel, probeRuntime, runtimeReason, useRuntimeObservations } from '../../settings/runtimeCatalog';
+import { engineLabel, engineState, engineStatus, engineSummary, probeRuntime, useRuntimeObservations } from '../../settings/runtimeCatalog';
 import { Dropdown } from '../../app/components/Dropdown';
 import { PeerIcon } from '../../ui/icons';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
@@ -45,7 +45,7 @@ const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session,
   const label = i18n.t('projectAgent.composer.runtimeOverride.label');
   const clearLabel = i18n.t('projectAgent.composer.runtimeOverride.clear');
   const kinds = shown?.kind === 'acp' ? [...COMPOSER_RUNTIME_KINDS, 'acp' as const] : COMPOSER_RUNTIME_KINDS;
-  const admitted = (kind: RuntimeKind) => !observations[kind]?.busy && observations[kind]?.result?.admitted === true;
+  const admitted = (kind: RuntimeKind) => engineState(observations[kind]) === 'ready';
   const probe = (refresh = false) => {
     for (const kind of kinds) {
       if (refresh || !observations[kind]) void probeRuntime(kind);
@@ -53,20 +53,14 @@ const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session,
   };
   const options = kinds.map(kind => {
     const observation = observations[kind];
-    const result = observation?.result;
-    const code = observation?.error || result?.diagnostic || result?.admissionCode;
-    const description = observation?.busy || !observation
-      ? i18n.t('projectAgent.composer.runtimeOverride.checking')
-      : result?.admissionBlockers?.length
-        ? result.admissionBlockers.map(blocker => blocker.reason).join(' ')
-        : code ? runtimeReason(code, zh) : !admitted(kind)
-          ? i18n.t('projectAgent.composer.runtimeOverride.unavailable') : undefined;
+    const name = engineLabel(kind, zh);
+    const ready = admitted(kind);
     return {
       value: kind,
-      label: [engineLabel(kind, zh), result?.version].filter(Boolean).join(' · '),
+      label: ready ? `${name} · ${engineStatus(observation, zh)}` : name,
       icon: <ExecutorIcon kind={executorKindFromRuntime(kind)} size={14} />,
-      description,
-      disabled: !admitted(kind),
+      description: ready ? undefined : engineSummary(observation, zh),
+      disabled: !ready,
     };
   });
   const name = shown ? engineLabel(shown.kind, zh) : '';
