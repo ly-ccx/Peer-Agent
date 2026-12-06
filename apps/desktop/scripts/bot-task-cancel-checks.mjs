@@ -1,4 +1,4 @@
-import { closeCompactWorkPanel, workPanelSessionEntry, openWorkPanel, taskEntry } from './bot-work-panel-checks.mjs';
+import { closeCompactWorkPanel, workPanelSessionEntry, openWorkPanel, openWorkHistory, taskEntry } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -81,15 +81,19 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await until(() => historical.getAttribute('data-status'), value => value === 'cancelled');
   assert.match(await historical.innerText(), /已取消/);
   assert.doesNotMatch(await historical.innerText(), /等待你的选择|等待跟进|主对话中跟进/);
-  await until(() => firstRow.getAttribute('aria-label'), text => text.includes('已取消'));
-  assert.match(await otherRow.textContent(), /另一件正在进行的工作/);
-  assert.equal(await firstRow.evaluate(row => row.closest('[data-group]').dataset.group), 'closed');
   assert.equal(await historical.locator('.bot-task-cancel button').count(), 0);
   const receipts = JSON.parse(readFileSync(commandFile, 'utf8')).cancelCalls;
   assert.equal(receipts.length, 2, 'failed attempt and one successful retry, no duplicate cancellation');
   assert.ok(receipts.every(call => call.sessionId === first.sessionId && call.workspaceId === initial.workspaceId));
   await page.screenshot({ path: path.join(captureDirectory, 'task-cancelled-dark.png'), animations: 'disabled' });
   await closeReplyDetails(page);
+  const archive = await openWorkHistory(page);
+  const cancelledRow = await workPanelSessionEntry(page, first, { source: 'history' });
+  await until(() => cancelledRow.getAttribute('aria-label'), text => text.includes('已取消'));
+  assert.match(await otherRow.textContent(), /另一件正在进行的工作/);
+  assert.equal(await otherRow.evaluate(row => row.closest('[data-group]').dataset.group), 'doing');
+  assert.equal(await firstRow.count(), 0);
+  await archive.locator(':scope > summary').click();
   // A successful stop receipt may precede the final host fact/React commit.
   // Keep the production button mounted in stopping state across several frames.
   update({ sessions: [first, other], cancelMode: 'deferred-status' });
@@ -129,22 +133,23 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   update({ ...initial, cancelMode: undefined, cancelCalls: undefined, cancelHandshake: undefined, cancelRelease: undefined, cancelFinalize: undefined });
   await until(() => otherRow.count(), count => count === 0);
 
-  // A v1 Matter is cancelled from its own agreement. The real Core receipt
-  // moves it to Closed while the unrelated session stays in place.
+  // The real Core receipt moves the Matter from the active list to the archive.
   const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({ method: 'create', workspaceId,
     operationId: crypto.randomUUID(), brief: { title: '核对任务书取消分组', goal: '单独取消这一项', doneMeans: '收到真实取消回执' } }), initial.workspaceId);
   assert.equal(created.ok, true, JSON.stringify(created));
   await openWorkPanel(page);
   const matterRow = page.locator(`[data-matter-row=${JSON.stringify(created.matterId)}]`);
   await matterRow.click();
-  const agreement = page.locator('.matter-detail:not([hidden]) .matter-section').first();
-  await agreement.getByRole('button', { name: '取消', exact: true }).click();
-  await agreement.getByRole('textbox', { name: '原因', exact: true }).fill('验证用户主动取消');
-  await agreement.getByRole('button', { name: /确认\s*取消/ }).click();
-  await agreement.locator('.matter-badge[data-status="cancelled"]').waitFor();
+  const detail = page.locator('.matter-detail:not([hidden])');
+  await detail.getByRole('button', { name: '取消任务书', exact: true }).click();
+  await detail.getByRole('textbox', { name: '原因', exact: true }).fill('验证用户主动取消');
+  await detail.getByRole('button', { name: /^确认\s+取消任务书$/ }).click();
+  await detail.locator('.matter-ledger-status[data-status="cancelled"]').waitFor();
+  await detail.locator('.matter-ledger-feed').getByText('验证用户主动取消', { exact: true }).waitFor();
   await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
-  await openWorkPanel(page);
-  await until(() => matterRow.evaluate(node => node.closest('[data-group]').dataset.group), group => group === 'closed');
+  const matterArchive = await openWorkHistory(page);
+  await matterArchive.locator(matterRow).and(page.locator('[data-status="cancelled"]')).waitFor();
+  assert.equal(await page.locator('[data-work-matters]').locator(matterRow).count(), 0);
   assert.equal(await firstRow.count(), 1);
   await closeCompactWorkPanel(page);
   report.taskCancellation = { panelTaskAction: true, keyboard: true, detailAction: true, sharedPending: true,

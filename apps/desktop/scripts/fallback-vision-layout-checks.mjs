@@ -102,10 +102,11 @@ export async function checkFallbackVisionLayout({ page, until, report, captureDi
   await page.getByRole('dialog', { name: '编辑连接', exact: true }).waitFor();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog', { name: '编辑连接', exact: true }).waitFor({ state: 'hidden' });
-  await page.locator('.llm-add-channel-btn').click();
-  await page.getByRole('dialog', { name: '添加服务', exact: true }).waitFor();
-  await page.locator('.llm-catalog-back-btn').click();
-  await page.getByRole('dialog', { name: '添加服务', exact: true }).waitFor({ state: 'hidden' });
+  await page.locator('.llm-page-heading').getByRole('button', { name: '添加服务', exact: true }).click();
+  const catalog = page.getByRole('dialog', { name: '添加服务', exact: true });
+  await catalog.waitFor();
+  await catalog.getByRole('button', { name: '返回', exact: true }).click();
+  await catalog.waitFor({ state: 'hidden' });
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   await page.locator('.settings-nav').getByRole('button', { name: '通用', exact: true }).click();

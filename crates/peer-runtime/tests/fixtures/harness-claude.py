@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
 """Claude wire fixture using the real peer-native hook from --settings."""
-import http.client
 import json
 import os
-from pathlib import Path
-import stat
-import subprocess
 import sys
-import time
-import uuid
-
-if sys.argv[1:] == ["--version"]:
-    print("2.1.335 (Claude Code)")
-    sys.exit(0)
 
 
 def arg(key):
@@ -39,6 +29,15 @@ send("control_response", response={"subtype": "success", "request_id": init["req
 line = sys.stdin.readline()
 if not line:
     sys.exit(0)
+
+# Only a real fixture turn needs the hook and process helpers.
+import http.client
+from pathlib import Path
+import stat
+import subprocess
+import time
+import uuid
+
 message = json.loads(line)
 assert message["type"] == "user" and message["session_id"] == session
 scenario = message["message"]["content"]

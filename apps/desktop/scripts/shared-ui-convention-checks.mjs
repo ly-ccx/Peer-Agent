@@ -168,7 +168,7 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   await page.locator('.ws-pins [data-entry^="bot:"]').first().click();
   const workToggle = page.locator('.bot-work-panel-toggle');
   if (await workToggle.getAttribute('aria-expanded') === 'false') await workToggle.click();
-  await page.getByRole('button', { name: '自动任务与事件提醒', exact: true }).click();
+  await page.locator('.bot-work-panel').getByRole('button', { name: '自动化与守望', exact: true }).click();
   await page.getByRole('button', { name: '管理计划', exact: true }).click();
   await page.locator('.automation-list-row').filter({ hasText: 'UI 规范回归' }).waitFor();
   await layouts('automation-list');

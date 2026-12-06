@@ -84,6 +84,9 @@ const chatDetailsOnly = replyDetailsOnly || args.includes('--chat-details-only')
 const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
 const hiddenWorkPanelAudit = workPanelAudit;
 const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
+const assertHidden = process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
+const inspectNativeWindow = assertHidden || hiddenReplyDetailsAudit || hiddenWorkPanelAudit;
+const checkConsole = assertHidden || workPanelAudit || l1Smoke || replyDetailsAudit;
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
@@ -600,7 +603,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   validationMode: mode.kind, catalogPerfEnforced,
   ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
-if (workPanelAudit || l1Smoke || replyDetailsAudit) report.consoleErrors = [];
+if (checkConsole) report.consoleErrors = [];
 if (args.includes('--streaming')) {
   // Move these assertions back into this gate once native Bot checkpoint recovery
   // is available. The old TS test remains the specification and never supplies
@@ -1054,7 +1057,7 @@ try {
   app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
-  if (workPanelAudit || l1Smoke || replyDetailsAudit) {
+  if (checkConsole) {
     const observeConsole = window => window.on('console', message => {
       if (message.type() === 'error') report.consoleErrors.push(message.text());
     });
@@ -1070,7 +1073,7 @@ try {
   report.oversizedCiWindow = oversizedCiWindow;
   report.windowReadyMs = Date.now() - Date.parse(report.startedAt);
   page.setDefaultTimeout(15000);
-  if (l1Smoke || replyDetailsAudit) {
+  if (assertHidden || l1Smoke || replyDetailsAudit) {
     const observeErrors = window => window.on('pageerror', error => report.pageErrors.push(error.message));
     for (const window of app.windows()) observeErrors(window);
     app.on('window', observeErrors);
@@ -1087,7 +1090,7 @@ try {
   assert.match(hostStartup, /botHost=active\(owned=[1-9]/, 'the isolated Electron must start the real owning Rust Bot Host');
   report.nativeHost = hostStartup;
   report.shellReadyMs = Date.now() - Date.parse(report.startedAt);
-  if (!stopResumeOnly && !hiddenReplyDetailsAudit && !hiddenWorkPanelAudit && !accessibilityOnly && !focusedWorkSurfaces) await page.bringToFront();
+  if (!stopResumeOnly && !inspectNativeWindow && !accessibilityOnly && !focusedWorkSurfaces) await page.bringToFront();
   else if (stopResumeOnly && process.env.CI !== 'true') {
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win => win.isVisible() || win.isFocused())), false,
       'Stop evidence uses a hidden, unfocused Electron window');
@@ -1097,7 +1100,7 @@ try {
   report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
     visible: window.isVisible(), focused: window.isFocused(),
   }));
-  if (hiddenReplyDetailsAudit || hiddenWorkPanelAudit) assert.deepEqual(report.initialNativeWindowState, { visible: false, focused: false });
+  if (inspectNativeWindow) assert.deepEqual(report.initialNativeWindowState, { visible: false, focused: false });
   if (!adr152RendererAudit) {
     await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
   }
@@ -1315,7 +1318,7 @@ try {
     if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
     if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
-  if (hiddenReplyDetailsAudit || hiddenWorkPanelAudit) {
+  if (inspectNativeWindow) {
     report.finalNativeWindowState = await nativeWindow.evaluate(window => ({
       visible: window.isVisible(), focused: window.isFocused(),
     }));
@@ -1323,7 +1326,7 @@ try {
   }
   }
   assert.deepEqual(report.pageErrors, []);
-  if (l1Smoke || replyDetailsAudit || workPanelAudit) assert.deepEqual(report.consoleErrors, []);
+  if (checkConsole) assert.deepEqual(report.consoleErrors, []);
   assert.equal(logs.some(line => line.includes('ERR_PEER_DESKTOP_IPC_UNAUTHORIZED')), false, 'no window role may call a forbidden channel');
   assert.deepEqual(model.errors, [], 'controlled model service must complete without fixture errors');
   report.ok = true;

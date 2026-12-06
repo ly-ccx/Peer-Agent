@@ -28,11 +28,15 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
       const nav = shell.querySelector('.settings-nav'), content = shell.querySelector('.settings-content');
       const n = nav.getBoundingClientRect(), c = content.getBoundingClientRect(), s = shell.getBoundingClientRect();
       const probe = document.createElement('span'); probe.style.background = 'var(--window-chrome-fill)';
-      shell.append(probe); const expected = getComputedStyle(probe).backgroundColor; probe.remove();
+      shell.append(probe); const expected = getComputedStyle(probe).backgroundColor;
+      probe.style.background = 'var(--paper-sheet)';
+      const expectedPaper = getComputedStyle(probe).backgroundColor;
+      probe.remove();
       return { viewportAligned: s.left === 0 && s.top === 0 && s.right === innerWidth && s.bottom === innerHeight && scrollX === 0,
         navVisible: n.left >= 0 && n.right <= innerWidth,
         background: getComputedStyle(shell).backgroundColor, expected,
         sidebar: getComputedStyle(nav).backgroundColor, divider: getComputedStyle(nav).borderRightWidth,
+        paper: getComputedStyle(content).backgroundColor, expectedPaper,
         radius: parseFloat(getComputedStyle(content).borderRadius), gap: c.left - n.right,
         top: c.top - s.top, right: s.right - c.right, bottom: s.bottom - c.bottom,
         fits: shell.scrollWidth <= shell.clientWidth && content.scrollWidth <= content.clientWidth };
@@ -43,8 +47,10 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
       assert.equal(actual.background, actual.expected, 'settings and chat use the same window material decision');
       assert.equal(actual.sidebar, 'rgba(0, 0, 0, 0)', 'settings navigation does not tint the window a second time');
       assert.equal(actual.divider, '0px', 'settings navigation has no old vertical seam');
-      assert.ok(actual.gap >= 9 && actual.top >= 9 && actual.right >= 9 && actual.bottom >= 9 && actual.radius > 0,
-        'settings content is a separate floating panel in every material');
+      assert.equal(actual.gap, 0, 'the full-height settings navigation meets the left edge of the paper');
+      assert.equal(actual.paper, actual.expectedPaper);
+      assert.ok(actual.top >= 9 && actual.right >= 9 && actual.bottom >= 9 && actual.radius > 0,
+        `settings paper retains its rounded edge and outer gutters: ${JSON.stringify(actual)}`);
     }
     settingsCases.push({ width: page.viewportSize().width, theme, material, reduced, nativeGlass, ...actual });
     const suffix = reduced ? 'reduced-760-light' : `${material}-${page.viewportSize().width}-${theme}`;

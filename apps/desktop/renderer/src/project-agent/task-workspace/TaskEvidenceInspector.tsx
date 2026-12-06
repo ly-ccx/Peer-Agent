@@ -12,6 +12,7 @@ import { TaskVerification } from '../drawer/TaskVerification';
 import { CoordinationDetails } from '../drawer/CoordinationDetails';
 import { EvidencePreview } from '../drawer/EvidencePreview';
 import { TaskBranchLineageDetails } from './TaskBranchLineage';
+import '../styles/bot-task-detail.css';
 
 export type InspectorTab = 'brief' | 'verdict' | 'coordination';
 
