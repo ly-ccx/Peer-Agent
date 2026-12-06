@@ -68,6 +68,7 @@ import { createProjectMemoryService } from './project-memory-service.mjs';
 import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { installDelegation } from './delegation-port.mjs';
 import { readPersistedObligationGrants } from '@peer-agent/runtime-node/execution-obligation';
+import { flushObligationLog } from '@peer-agent/runtime-node/obligation-log';
 import { workBudgetBinding } from '@peer-agent/runtime-node/work-budget';
 import { createDesktopProjectFacts } from './project-facts.mjs';
 import { createProjectLifecycleEffects } from './project-lifecycle-effects.mjs';
@@ -979,7 +980,21 @@ export function registerDesktopProjectAgent({
       objectiveWatches,
       interactive,
       readInputDraft: projectAgent.readInputDraft,
-      dispose: () => { for (const watcher of policyWatchers) watcher.close(); uninstallInteractive(); interactive.close(); accessAuthority.close(); projectAgent.dispose(); uninstallYield?.(); host.dispose();void objectiveWatches.dispose(); uninstallDelegation(); uninstallVerification(); uninstallDelivery(); uninstallProactivity(); },
+      dispose: () => {
+        for (const watcher of policyWatchers) watcher.close();
+        uninstallInteractive();
+        interactive.close();
+        accessAuthority.close();
+        projectAgent.dispose();
+        uninstallYield?.();
+        host.dispose();
+        void objectiveWatches.dispose();
+        uninstallDelegation();
+        uninstallVerification();
+        uninstallDelivery();
+        uninstallProactivity();
+        return flushObligationLog();
+      },
     });
   }
   const memory = createProjectMemoryService({

@@ -50,14 +50,20 @@ export function createRotatingLineLog({ file, maxBytes = MAX_BYTES, keep = KEEP,
       draining = null;
     }
   }
-  return function write(line) {
+  function write(line) {
     const safe = String(line).replace(/[\r\n]/g, ' ').slice(0, maxLineLength) + '\n';
     if (queue.length < 256 && (!deduplicate || queue.at(-1) !== safe)) queue.push(safe);
     return draining ??= drain();
-  };
+  }
+  write.flush = () => draining;
+  return write;
 }
 
 const obligationWriters = new Map();
+
+export function flushObligationLog(env = process.env) {
+  return obligationWriters.get(obligationLogPath(env))?.flush();
+}
 
 function compact(value) {
   if (typeof value === 'string') return value.slice(0, 200);
