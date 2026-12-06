@@ -174,10 +174,10 @@ test('direct approval and settled tool steps stay in their reply through work pr
   const work = [session('independent'), { ...session('child'), matterId: 'brief' }];
   const active = list({ active: [matter('brief', 'in_progress')] });
   const states = [
-    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:independent'] },
+    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:child', 'session:independent'] },
     { matterList: null, index: indexBotWork(work, true), expected: ['session:child', 'session:independent'] },
     { matterList: null, index: indexBotWork(work, false), expected: ['session:child'] },
-    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:independent'] },
+    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:child', 'session:independent'] },
   ];
   for (const { matterList, index, expected } of states) {
     for (const direct of [directCard, { ...directCard, resolvedState: 'resolved' },
@@ -188,6 +188,7 @@ test('direct approval and settled tool steps stay in their reply through work pr
       assert.deepEqual(cards.map(card => card.id), ['worker']);
       const grouped = workPanelGroups(matterList, index, cards);
       assert.deepEqual(Object.values(grouped).flat().map(row => row.id).sort(), expected);
+      assert.ok(grouped.needsYou.every(row => row.target.kind === 'card' && row.target.card.id === 'worker'));
     }
   }
   assert.deepEqual(workPanelGroups(null, indexBotWork([], true), workPanelCards([reply([directCard])])),
