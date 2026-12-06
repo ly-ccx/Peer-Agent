@@ -48,8 +48,8 @@ async fn local(client: &mut DaemonClient, method: &str, params: Value) -> Value 
     client
         .request_with_timeout(method, params, DEADLINE)
         .await
-        .unwrap()
-        .unwrap()
+        .unwrap_or_else(|error| panic!("{method} transport failed: {error:?}"))
+        .unwrap_or_else(|error| panic!("{method} failed: {error:?}"))
 }
 
 async fn pair(

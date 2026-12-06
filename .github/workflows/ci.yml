@@ -175,6 +175,7 @@ jobs:
         run: node scripts/native-cli/check-boundaries.mjs
 
       - name: Check workspace compilation on Windows MSVC
+        id: windows-workspace
         run: cargo check --locked --workspace
 
       - name: Measure Windows Published memory and verify archive replacement
@@ -232,11 +233,13 @@ jobs:
         run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib -- --skip memory::eval_harness --test-threads=2
 
       - name: Test mobile, relay, Computer Use, and sandbox crates on Windows MSVC
+        if: ${{ !cancelled() && steps.windows-workspace.conclusion == 'success' }}
         env:
           NO_PROXY: '*'
         run: cargo test --locked --no-fail-fast -p peer-client-core -p peer-computer-use -p peer-mobile-ffi -p peer-relay -p peer-sandbox --all-targets
 
       - name: Run mobile, relay, Computer Use, and sandbox doctests on Windows MSVC
+        if: ${{ !cancelled() && steps.windows-workspace.conclusion == 'success' }}
         run: cargo test --locked --no-fail-fast -p peer-client-core -p peer-computer-use -p peer-mobile-ffi -p peer-relay -p peer-sandbox --doc
 
       - name: Run Windows cross-platform integration tests
