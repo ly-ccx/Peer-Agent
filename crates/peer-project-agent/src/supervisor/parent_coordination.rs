@@ -1164,7 +1164,8 @@ impl SessionSupervisor {
         if !hub.has_parent_protocol(workspace) || !hub.holds(workspace) {
             return Ok(vec![]);
         }
-        let state = hub.read_state(workspace)?;
+        let snapshot = hub.read_shared_snapshot(workspace)?;
+        let state = &snapshot.state;
         let mut ready = Vec::new();
         for wake in state["parentCoordination"]["wakes"]
             .as_object()

@@ -15,6 +15,8 @@ export function readJsonlByteWindow(filePath, {
   limit = 80,
   beforeByte = null,
   chunkBytes = DEFAULT_CHUNK_BYTES,
+  maxScanBytes = Infinity,
+  strict = false,
 } = {}) {
   const empty = { messages: [], cursor: null, hasMore: false };
   if (!existsSync(filePath) || !Number.isInteger(limit) || limit <= 0) return empty;
@@ -34,12 +36,13 @@ export function readJsonlByteWindow(filePath, {
     }
     if (end <= 0) return empty;
 
+    const scanStart = Math.max(0, end - maxScanBytes);
     const pieces = [];
     let position = end;
     let newlines = 0;
     const readOlder = () => {
-      if (position <= 0) return false;
-      const readSize = Math.min(chunkBytes, position);
+      if (position <= scanStart) return false;
+      const readSize = Math.min(chunkBytes, position - scanStart);
       const start = position - readSize;
       const buf = Buffer.allocUnsafe(readSize);
       const read = readSync(fd, buf, 0, readSize, start);
@@ -56,11 +59,11 @@ export function readJsonlByteWindow(filePath, {
       return true;
     };
 
-    while (position > 0 && newlines < limit) readOlder();
+    while (position > scanStart && newlines < limit) readOlder();
     let lines = extractNewestLines(joinPieces(pieces), position, limit);
-    while (lines.length < limit && position > 0) {
+    while (lines.length < limit && position > scanStart) {
       const beforeNewlines = newlines;
-      while (position > 0 && newlines === beforeNewlines) {
+      while (position > scanStart && newlines === beforeNewlines) {
         if (!readOlder()) break;
       }
       lines = extractNewestLines(joinPieces(pieces), position, limit);
@@ -72,16 +75,19 @@ export function readJsonlByteWindow(filePath, {
       const text = row.bytes.toString('utf8').trim();
       if (!text) continue;
       try {
-        messages.push(JSON.parse(text));
-      } catch {
+        const message = JSON.parse(text);
+        if (strict && (!message || typeof message !== 'object' || Array.isArray(message))) throw new Error('Invalid message');
+        messages.push(message);
+      } catch (error) {
+        if (strict) throw Object.assign(new Error('BACKGROUND_HISTORY_CORRUPT', { cause: error }), { code: 'BACKGROUND_HISTORY_CORRUPT' });
         // Skip a corrupt line. The cursor still moves past it.
       }
     }
     const oldest = chronological[0];
-    const hasMore = Boolean(oldest && oldest.byteStart > 0);
+    const hasMore = position > 0 || Boolean(oldest && oldest.byteStart > 0);
     return {
       messages,
-      cursor: hasMore ? String(oldest.byteStart) : null,
+      cursor: hasMore && oldest ? String(oldest.byteStart) : null,
       hasMore,
     };
   } finally {
@@ -117,19 +123,22 @@ function extractNewestLines(buffer, base, limit) {
       }
     }
     if (newline === -1) {
-      if (atFileStart) {
-        lines.push({ byteStart: base, bytes: Buffer.from(buffer.subarray(0, end)) });
-      }
+      if (atFileStart) pushLine(lines, buffer.subarray(0, end), base);
       break;
     }
     const lineStart = newline + 1;
-    if (end > lineStart) {
-      lines.push({
-        byteStart: base + lineStart,
-        bytes: Buffer.from(buffer.subarray(lineStart, end)),
-      });
-    }
+    if (end > lineStart) pushLine(lines, buffer.subarray(lineStart, end), base + lineStart);
     end = newline;
   }
   return lines;
+}
+
+function pushLine(lines, bytes, byteStart) {
+  // ASCII whitespace is the common empty record. Check Unicode whitespace
+  // only when the line starts with a non-ASCII character after leading spaces.
+  for (const byte of bytes) {
+    if (byte === 32 || (byte >= 9 && byte <= 13)) continue;
+    if (byte < 128 || bytes.toString('utf8').trim()) lines.push({ byteStart, bytes });
+    return;
+  }
 }

@@ -12,10 +12,12 @@ use crate::{
     },
 };
 use peer_store::SourceRevision;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -23,38 +25,211 @@ use std::{
 type PlanRows = Vec<(String, Value)>;
 
 fn goal_plan_index(directory: &Path) -> io::Result<PlanRows> {
-    let raw = fs::read_to_string(directory.join("index.jsonl"))?;
+    let reader = BufReader::new(fs::File::open(directory.join("index.jsonl"))?);
     let mut seen = HashSet::new();
-    Ok(raw
-        .lines()
-        .filter_map(|line| {
-            let row: Value = serde_json::from_str(line.trim()).ok()?;
-            let id = row["planId"].as_str().filter(|s| !s.is_empty())?.to_owned();
-            seen.insert(id.clone()).then_some((id, row))
-        })
-        .collect())
+    let mut rows = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(id) = row["planId"].as_str().filter(|id| valid_plan_id(id)) else {
+            continue;
+        };
+        if seen.insert(id.to_owned()) {
+            rows.push((id.to_owned(), row));
+        }
+    }
+    Ok(rows)
 }
 
-fn hydrate_plan(path: &Path) -> io::Result<Option<Value>> {
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str::<Value>(&raw)
-        .ok()
-        .filter(Value::is_object))
+fn valid_plan_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && id != "."
+        && id != ".."
 }
 
-/// Load goal plans in index order, with their index rows as a recovery fallback.
-pub fn read_all_goal_plans(data_home: &Path) -> Vec<Value> {
-    let dir = data_home.join("goal-plans");
-    goal_plan_index(&dir)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, row)| {
-            hydrate_plan(&dir.join(format!("{id}.json")))
-                .ok()
-                .flatten()
-                .unwrap_or(row)
+// Legacy files can contain tens of megabytes of traces. Stream the top-level
+// projection and let serde skip fields outside the requested view.
+#[cfg(test)]
+thread_local! {
+    static PLAN_SCAN_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+const MAX_PLAN_SCAN_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) fn read_plan_projection<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let initial = fs::symlink_metadata(path)?;
+    if !initial.is_file() || initial.len() > MAX_PLAN_SCAN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "goal plan exceeds the read budget or is not a regular file",
+        ));
+    }
+    let stamp = peer_store::file_stat_token(&initial);
+    let file = fs::File::open(path)?;
+    if peer_store::file_stat_token(&file.metadata()?) != stamp {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "goal plan replaced during read",
+        ));
+    }
+    let mut reader = BufReader::new(file.take(MAX_PLAN_SCAN_BYTES + 1));
+    let plan = serde_json::from_reader(&mut reader)?;
+    #[cfg(test)]
+    PLAN_SCAN_BYTES
+        .with(|bytes| bytes.set(bytes.get() + MAX_PLAN_SCAN_BYTES + 1 - reader.get_ref().limit()));
+    if reader.get_ref().limit() != MAX_PLAN_SCAN_BYTES + 1 - initial.len()
+        || peer_store::file_stat_token(&fs::symlink_metadata(path)?) != stamp
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "goal plan changed during read",
+        ));
+    }
+    Ok(plan)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanOrigin {
+    workspace_id: Option<String>,
+    session_id: Option<String>,
+    parent_conversation_id: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanSummary {
+    plan_id: Option<String>,
+    conversation_id: Option<String>,
+    status: Option<String>,
+    updated_at: Option<String>,
+    title: Option<String>,
+    origin_workspace_path: Option<String>,
+    target_workspace_path: Option<String>,
+    workspace_path: Option<String>,
+    delegation_origin: Option<PlanOrigin>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanHistory {
+    plan_id: Option<String>,
+    conversation_id: Option<String>,
+    status: Option<String>,
+    updated_at: Option<String>,
+    title: Option<String>,
+    origin_workspace_path: Option<String>,
+    target_workspace_path: Option<String>,
+    workspace_path: Option<String>,
+    delegation_origin: Option<PlanOrigin>,
+    goal: Option<String>,
+    runner: Option<PlanRunner>,
+    #[serde(default)]
+    tasks: Vec<PlanTask>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PlanRunner {
+    status: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PlanTask {
+    status: Option<String>,
+    #[serde(default)]
+    subtasks: Vec<PlanTask>,
+}
+
+/// Index metadata narrows body reads. Old index rows without the selection
+/// field still get a streamed body lookup. The body confirms current scope.
+pub struct GoalPlanIndex {
+    directory: PathBuf,
+    rows: PlanRows,
+}
+
+impl GoalPlanIndex {
+    pub fn read(data_home: &Path) -> io::Result<Self> {
+        let directory = data_home.join("goal-plans");
+        let rows = match goal_plan_index(&directory) {
+            Ok(rows) => rows,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self { directory, rows })
+    }
+
+    pub fn latest_active(&self, conversation: &str, active: &[&str]) -> io::Result<Option<Value>> {
+        let mut newest: Option<Value> = None;
+        for (id, row) in &self.rows {
+            if row.get("conversationId").is_some()
+                && row["conversationId"].as_str() != Some(conversation)
+            {
+                continue;
+            }
+            let plan = match read_plan_projection::<PlanSummary>(
+                &self.directory.join(format!("{id}.json")),
+            ) {
+                Ok(plan) => serde_json::to_value(plan)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => row.clone(),
+                Err(error) if row["conversationId"].as_str() == Some(conversation) => {
+                    return Err(error);
+                }
+                Err(_) => continue,
+            };
+            if plan["conversationId"].as_str() != Some(conversation)
+                || !plan["status"]
+                    .as_str()
+                    .is_some_and(|status| active.contains(&status))
+            {
+                continue;
+            }
+            if newest.as_ref().is_none_or(|previous| {
+                plan["updatedAt"].as_str().unwrap_or("")
+                    >= previous["updatedAt"].as_str().unwrap_or("")
+            }) {
+                newest = Some(plan);
+            }
+        }
+        Ok(newest)
+    }
+
+    pub fn workspace_plans<'a>(
+        &'a self,
+        folder: &'a str,
+        history_ids: &'a HashSet<String>,
+    ) -> impl Iterator<Item = Value> + 'a {
+        self.rows.iter().filter_map(move |(id, row)| {
+            let has_paths = row.get("targetWorkspacePath").is_some()
+                && row.get("originWorkspacePath").is_some();
+            let row_path = row["targetWorkspacePath"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .or_else(|| {
+                    row["originWorkspacePath"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                })
+                .or_else(|| row["workspacePath"].as_str());
+            if has_paths
+                && row.get("conversationId").is_some()
+                && row_path.unwrap_or("") != folder
+                && !row["conversationId"]
+                    .as_str()
+                    .is_some_and(|id| history_ids.contains(id))
+            {
+                return None;
+            }
+            match read_plan_projection::<PlanHistory>(&self.directory.join(format!("{id}.json"))) {
+                Ok(plan) => serde_json::to_value(plan).ok(),
+                Err(_) => Some(row.clone()),
+            }
         })
-        .collect()
+    }
 }
 
 struct GoalSearch {
@@ -108,12 +283,12 @@ impl GoalSearch {
                 .as_ref()
                 .and_then(|stamp| self.plans.get(id, stamp, |_| true))
                 .unwrap_or_else(|| {
-                    let plan = hydrate_plan(&path);
+                    let plan = read_plan_projection::<PlanSummary>(&path);
                     let complete = plan.is_ok()
                         || observed
                             .as_ref()
                             .is_some_and(|(stamp, _)| stamp.is_missing());
-                    let plan = plan.ok().flatten();
+                    let plan = plan.ok().and_then(|plan| serde_json::to_value(plan).ok());
                     let partition = task_partition(plan.as_ref().unwrap_or(row));
                     if let Some(stamp) = observed
                         && complete
@@ -249,6 +424,88 @@ mod tests {
             "id": id, "role": "assistant", "kind": "agent_reply",
             "content": content, "createdAt": AT,
         })
+    }
+
+    #[test]
+    fn conversation_plan_lookup_skips_unrelated_large_bodies_and_reads_legacy_matches() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("goal-plans");
+        fs::create_dir(&directory).unwrap();
+        let mut index = fs::File::create(directory.join("index.jsonl")).unwrap();
+        let block = vec![b'x'; 1024 * 1024];
+        for index_no in 0..1808 {
+            let id = format!("plan-{index_no}");
+            let mut body = fs::File::create(directory.join(format!("{id}.json"))).unwrap();
+            if index_no < 2 {
+                write!(
+                    body,
+                    r#"{{"planId":"{id}","conversationId":"unrelated","trace":""#
+                )
+                .unwrap();
+                for _ in 0..21 {
+                    body.write_all(&block).unwrap();
+                }
+                body.write_all(&[b'"', b'}', 10]).unwrap();
+                writeln!(
+                    index,
+                    "{}",
+                    json!({"planId":id,"conversationId":"unrelated"})
+                )
+                .unwrap();
+            } else if index_no == 2 {
+                let matched = json!({"planId":id,"conversationId":"target","status":"executing","updatedAt":AT,
+                    "delegationOrigin":{"workspaceId":WS,"sessionId":"session","parentConversationId":"parent"}});
+                write!(body, "{matched}").unwrap();
+                // Legacy index rows have no conversation identity.
+                writeln!(index, "{}", json!({"planId":id})).unwrap();
+            } else {
+                write!(body, "{{}}").unwrap();
+                writeln!(
+                    index,
+                    "{}",
+                    json!({"planId":id,"conversationId":"unrelated"})
+                )
+                .unwrap();
+            }
+        }
+        let started = std::time::Instant::now();
+        PLAN_SCAN_BYTES.with(|bytes| bytes.set(0));
+        let plans = GoalPlanIndex::read(home.path()).unwrap();
+        let first = plans
+            .latest_active("target", &["executing"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["delegationOrigin"]["parentConversationId"], "parent");
+        assert_eq!(first["delegationOrigin"]["workspaceId"], WS);
+        assert!(
+            plans
+                .latest_active("absent", &["executing"])
+                .unwrap()
+                .is_none()
+        );
+        let read = PLAN_SCAN_BYTES.with(|bytes| bytes.get());
+        assert_eq!(
+            read,
+            2 * fs::metadata(directory.join("plan-2.json")).unwrap().len()
+        );
+        eprintln!(
+            "goal index: 1808 plans, 42 MiB of unrelated bodies, scanned {read} body bytes in {:?}",
+            started.elapsed()
+        );
+        fs::write(directory.join("plan-2.json"), b"partial").unwrap();
+        writeln!(
+            index,
+            "{}",
+            json!({"planId":"corrupt", "conversationId":"target"})
+        )
+        .unwrap();
+        fs::write(directory.join("corrupt.json"), b"partial").unwrap();
+        assert!(
+            GoalPlanIndex::read(home.path())
+                .unwrap()
+                .latest_active("target", &["executing"])
+                .is_err()
+        );
     }
 
     #[test]

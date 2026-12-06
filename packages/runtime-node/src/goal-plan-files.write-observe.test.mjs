@@ -35,3 +35,29 @@ test('each plan write reports the serialized byte count, including a multi-megab
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('plan body cache evicts by entry count and encoded size, and skips an oversized body', async t => {
+  const { goalPlanBodyCacheUsage, readJson } = await import('./goal-plan-files.mjs');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'peer-plan-cache-lru-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (let index = 0; index < 40; index++) {
+    const file = path.join(dir, 'small-' + index);
+    writeFileSync(file, JSON.stringify({ index }));
+    assert.equal(readJson(file).index, index);
+  }
+  assert.equal(goalPlanBodyCacheUsage().entries, 32);
+  const raw = JSON.stringify({ trace: 'x'.repeat(21 * 1024 * 1024) });
+  for (const name of ['a', 'b']) {
+    const file = path.join(dir, name);
+    writeFileSync(file, raw);
+    assert.ok(readJson(file).trace.length > 20 * 1024 * 1024);
+    assert.ok(goalPlanBodyCacheUsage().bytes <= 32 * 1024 * 1024);
+  }
+  const oversized = path.join(dir, 'oversized');
+  writeFileSync(oversized, JSON.stringify({ trace: 'x'.repeat(33 * 1024 * 1024) }));
+  const before = goalPlanBodyCacheUsage();
+  assert.ok(readJson(oversized).trace.length > 32 * 1024 * 1024);
+  assert.deepEqual(goalPlanBodyCacheUsage(), before);
+  t.diagnostic('cache bounded at 32 entries and 32 MiB encoded bodies');
+});

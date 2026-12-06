@@ -19,6 +19,7 @@ import { normalizeInteractiveUserArtifact, parseInteractiveArtifactRef, normaliz
   isInteractiveInspectionEvidenceRef, interactiveInspectionEvidenceRef } from '@peer-agent/protocol';
 import path from "node:path";
 import { syncDirectory } from './fsync-path.mjs';
+import { noteDiagnosticPhase } from './diagnostic-phase.mjs';
 
 export function readJsonl(filePath) {
   if (!existsSync(filePath)) return [];
@@ -74,6 +75,90 @@ export function readJsonlCached(filePath) {
     records,
   });
   return records.slice();
+}
+
+const SCAN_CHUNK_BYTES = 64 * 1024;
+const MAX_KEY_BYTES = 4096;
+
+/** Read selected strings from a root object without materializing a large legacy plan. */
+export function* readGoalPlanObjectFields(file, size, section, fields) {
+  if (size <= 256 * 1024) {
+    const raw = readFileSync(file, 'utf8');
+    if (!raw.includes(JSON.stringify(section)) && !raw.includes('\\u')) return null;
+    const value = JSON.parse(raw)?.[section];
+    return value && typeof value === 'object'
+      ? Object.fromEntries(fields.map(key => [key, value[key]])) : null;
+  }
+  const fd = openSync(file, 'r');
+  const buffer = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
+  const decoder = new TextDecoder();
+  const values = {};
+  let depth = 0, sectionDepth = -1, field = null, lastString = null;
+  let inString = false, literal = null, escaped = false;
+  const token = /["\\{}\[\]:,]/g;
+  try {
+    let offset = 0;
+    while (offset < size) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+      if (!count) break;
+      offset += count;
+      const chunk = decoder.decode(buffer.subarray(0, count), { stream: offset < size });
+      token.lastIndex = 0;
+      let start = 0;
+      for (let match; (match = token.exec(chunk));) {
+        const index = match.index;
+        const char = match[0];
+        if (inString) {
+          if (escaped && index === start) {
+            escaped = false;
+            start = index + 1;
+            continue;
+          }
+          escaped = char === '\\';
+          start = index + 1;
+          if (char !== '"') continue;
+          inString = false;
+          if (literal && literal.length + index - literal.start <= MAX_KEY_BYTES) {
+            const value = JSON.parse(`"${literal.value}${chunk.slice(literal.start, index)}"`);
+            if (depth === sectionDepth && fields.includes(field)) values[field] = value;
+            lastString = value;
+          } else lastString = null;
+          literal = null;
+          continue;
+        }
+        if (char === '"') {
+          inString = true;
+          start = index + 1;
+          if (depth === 1 || depth === sectionDepth) literal = { value: '', length: 0, start };
+        } else if (char === ':') {
+          field = lastString;
+        } else if (char === '{' || char === '[') {
+          if (char === '{' && depth === 1 && field === section) sectionDepth = depth + 1;
+          depth += 1;
+          field = null;
+        } else if (char === '}' || char === ']') {
+          if (depth === sectionDepth) return values;
+          depth -= 1;
+          field = null;
+        } else if (char === ',') {
+          field = null;
+        }
+      }
+      if (literal) {
+        literal.length += chunk.length - literal.start;
+        if (literal.length > MAX_KEY_BYTES) literal = null;
+        else {
+          literal.value += chunk.slice(literal.start);
+          literal.start = 0;
+        }
+      }
+      if (start !== chunk.length) escaped = false;
+      yield;
+    }
+    return null;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 const EVIDENCE_TAIL_SCAN_BYTES = 16 * 1024 * 1024;
@@ -203,30 +288,56 @@ export function writeJsonAtomic(filePath, obj) {
   writeFileSync(tmp, text, 'utf8');
   renameSync(tmp, filePath);
   const writeMs = performance.now() - writeStarted;
-  jsonReadCache.delete(filePath);
+  evictJson(filePath);
   notifyJsonWrite('stringify', stringifyMs, text);
   notifyJsonWrite('write', writeMs, text);
 }
 
 /** 单文件 JSON 读缓存（plan 详情热路径，避免 overview 反复 readFile+JSON.parse）。 */
 const jsonReadCache = new Map();
+const JSON_CACHE_ENTRIES = 32;
+const JSON_CACHE_BYTES = 32 * 1024 * 1024;
+let jsonCacheBytes = 0;
+
+function evictJson(filePath) {
+  const old = jsonReadCache.get(filePath);
+  if (!old) return;
+  jsonCacheBytes -= old.bytes;
+  jsonReadCache.delete(filePath);
+}
+
+export function goalPlanBodyCacheUsage() {
+  return { entries: jsonReadCache.size, bytes: jsonCacheBytes };
+}
 
 // Native Core may atomically replace a plan without going through writeJsonAtomic.
 export function readJson(filePath) {
+  const started = performance.now();
   const version = goalFileVersion(filePath);
-  if (!version) {
-    jsonReadCache.delete(filePath);
-    return null;
-  }
   const cached = jsonReadCache.get(filePath);
-  if (cached?.version === version) return cached.value;
+  if (version && cached?.version === version) {
+    jsonReadCache.delete(filePath);
+    jsonReadCache.set(filePath, cached);
+    noteDiagnosticPhase('plan.read', { hit: 1, ms: performance.now() - started });
+    return cached.value;
+  }
+  evictJson(filePath);
+  if (!version) return null;
   try {
-    const value = JSON.parse(readFileSync(filePath, 'utf8'));
-    jsonReadCache.set(filePath, { version, value });
+    const body = readFileSync(filePath);
+    const value = JSON.parse(body.toString('utf8'));
+    if (body.length <= JSON_CACHE_BYTES && goalFileVersion(filePath) === version) {
+      while (jsonReadCache.size >= JSON_CACHE_ENTRIES || jsonCacheBytes + body.length > JSON_CACHE_BYTES) {
+        evictJson(jsonReadCache.keys().next().value);
+      }
+      jsonReadCache.set(filePath, { version, value, bytes: body.length });
+      jsonCacheBytes += body.length;
+    }
     return value;
   } catch {
-    jsonReadCache.delete(filePath);
     return null;
+  } finally {
+    noteDiagnosticPhase('plan.read', { hit: 0, ms: performance.now() - started });
   }
 }
 

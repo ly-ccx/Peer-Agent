@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { setImmediate } from 'node:timers/promises';
 
 import {
   TRAY_MENU_INPUT_CACHE_TTL_MS,
@@ -43,14 +44,18 @@ describe('tray badge subscription', () => {
   it('coalesces event storms without a synchronous roster read or starvation', async t => {
     const { controller, state } = liveTrayHarness(t);
     await controller.refresh({ force: true }); state.reads = 0; state.titles = [];
+    const start = performance.now();
     for (let i = 0; i < 200; i++) controller.refreshBadge();
+    const elapsed = performance.now() - start;
+    t.diagnostic('200 badge invalidations: ' + elapsed.toFixed(3) + ' ms');
+    assert.ok(elapsed < 5);
     assert.equal(state.reads, 0, 'broadcast must not synchronously scan Bot facts');
     t.mock.timers.tick(60); state.count = 3;
     for (let i = 0; i < 200; i++) controller.refreshBadge();
     t.mock.timers.tick(39); assert.equal(state.reads, 0);
-    t.mock.timers.tick(1); assert.equal(state.reads, 1);
+    t.mock.timers.tick(1); await setImmediate(); assert.equal(state.reads, 1);
     assert.deepEqual(state.titles, ['3'], 'bounded callback reads latest count');
-    state.count = 4; controller.refreshBadge(); t.mock.timers.tick(100);
+    state.count = 4; controller.refreshBadge(); t.mock.timers.tick(100); await setImmediate();
     assert.equal(state.reads, 2); assert.deepEqual(state.titles, ['3', '4']);
   });
 
@@ -67,15 +72,15 @@ describe('tray badge subscription', () => {
     assert.equal(state.reads, 1, 'disposed tray may not read project facts');
   });
 
-  it('uses current shell and clears stale titles after failed counts', async t => {
+  it('uses current shell and retains the last valid count after a failed read', async t => {
     const { controller, state } = liveTrayHarness(t);
     await controller.refresh({ force: true }); state.reads = 0;
-    controller.refreshBadge(); state.shell = 'classic'; t.mock.timers.tick(100);
+    controller.refreshBadge(); state.shell = 'classic'; t.mock.timers.tick(100); await setImmediate();
     assert.equal(state.reads, 0); assert.equal(state.titles.at(-1), '');
-    state.shell = 'bots'; controller.refreshBadge(); t.mock.timers.tick(100);
+    state.shell = 'bots'; controller.refreshBadge(); t.mock.timers.tick(100); await setImmediate();
     assert.equal(state.titles.at(-1), '1');
-    controller.refreshBadge(); state.fail = true; t.mock.timers.tick(100);
-    assert.equal(state.reads, 2); assert.equal(state.titles.at(-1), '');
+    controller.refreshBadge(); state.fail = true; t.mock.timers.tick(100); await setImmediate();
+    assert.equal(state.reads, 2); assert.equal(state.titles.at(-1), '1');
   });
 });
 

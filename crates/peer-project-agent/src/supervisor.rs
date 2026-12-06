@@ -1798,6 +1798,13 @@ impl SessionSupervisor {
                 cache.entries.insert(pid.to_owned(), (stamp, Some(summary)));
                 continue;
             }
+            if stamp.0 > LARGE_PLAN_THRESHOLD {
+                let summary = crate::bot_search::read_plan_projection::<PlanSummaryDoc>(&path)
+                    .ok()
+                    .and_then(|doc| summarize_doc(&doc));
+                cache.entries.insert(pid.to_owned(), (stamp, summary));
+                continue;
+            }
             if file.seek(SeekFrom::Start(0)).is_err() {
                 continue;
             }

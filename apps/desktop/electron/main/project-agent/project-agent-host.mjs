@@ -68,6 +68,7 @@ import { createProjectMemoryService } from './project-memory-service.mjs';
 import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { installDelegation } from './delegation-port.mjs';
 import { readPersistedObligationGrants } from '@peer-agent/runtime-node/execution-obligation';
+import { flushObligationLog } from '@peer-agent/runtime-node/obligation-log';
 import { workBudgetBinding } from '@peer-agent/runtime-node/work-budget';
 import { createDesktopProjectFacts } from './project-facts.mjs';
 import { createProjectLifecycleEffects } from './project-lifecycle-effects.mjs';
@@ -856,6 +857,17 @@ export function registerDesktopProjectAgent({
       const profile = profileStore.read(owner.workspaceId);
       return profile?.status === 'active' && profile.agentConversationId === owner.conversationId;
     } });
+    let needsYouRead = null;
+    function listNeedsYouBots() {
+      return needsYouRead ??= (async () => {
+        if (classicCoreBridge?.isAvailable?.()) {
+          const result = await classicCoreBridge.projectBotList({ needsYouOnly: true });
+          if (!result?.ok || !Array.isArray(result.items)) throw new Error(result?.code || 'bot_attention_unavailable');
+          return result.items;
+        }
+        return directory.listNeedsYou(ids => supervisor.listAttentionSessions(ids));
+      })().finally(() => { needsYouRead = null; });
+    }
     const remoteDirectory = {
       get: (ws) => directory.get(ws),
       workspaceIds: () => directory.workspaceIds(),
@@ -935,6 +947,8 @@ export function registerDesktopProjectAgent({
         },
       },
       listItems: () => directory.list(),
+      listNeedsYouBots,
+      readNeedsYouCount: async () => (await listNeedsYouBots()).reduce((count, bot) => count + (Number(bot.state?.needsYou) || 0), 0),
       submitInput: (input) => {
         try {
           const saved = inputQueue.submitInput(input);
@@ -966,7 +980,21 @@ export function registerDesktopProjectAgent({
       objectiveWatches,
       interactive,
       readInputDraft: projectAgent.readInputDraft,
-      dispose: () => { for (const watcher of policyWatchers) watcher.close(); uninstallInteractive(); interactive.close(); accessAuthority.close(); projectAgent.dispose(); uninstallYield?.(); host.dispose();void objectiveWatches.dispose(); uninstallDelegation(); uninstallVerification(); uninstallDelivery(); uninstallProactivity(); },
+      dispose: () => {
+        for (const watcher of policyWatchers) watcher.close();
+        uninstallInteractive();
+        interactive.close();
+        accessAuthority.close();
+        projectAgent.dispose();
+        uninstallYield?.();
+        host.dispose();
+        void objectiveWatches.dispose();
+        uninstallDelegation();
+        uninstallVerification();
+        uninstallDelivery();
+        uninstallProactivity();
+        return flushObligationLog();
+      },
     });
   }
   const memory = createProjectMemoryService({

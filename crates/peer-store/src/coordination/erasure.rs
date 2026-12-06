@@ -40,7 +40,10 @@ impl CoordinationStore {
         if sessions.is_empty() || self.pending_erasure()?.is_some() {
             return Err(Error::Invalid);
         }
-        let raw = self.read_inner(reducer, None, false, false)?;
+        if let Some(cache) = self.replay_cache.as_mut() {
+            *cache.get_mut().unwrap_or_else(|error| error.into_inner()) = Default::default();
+        }
+        let raw = std::sync::Arc::unwrap_or_clone(self.read_inner(reducer, None, false, false)?);
         if !raw.physically_fenced
             || raw.state["revision"].as_u64() != Some(raw.durable_head_revision)
         {
@@ -135,7 +138,7 @@ impl CoordinationStore {
             return Err(Error::Changed);
         }
         remove_tree(&storage, RETIRED)?;
-        Ok(snapshot)
+        Ok(std::sync::Arc::unwrap_or_clone(snapshot))
     }
 
     /// The owning host calls this only after its derivatives are clean and published.

@@ -1,21 +1,22 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import type { ObligationGrantView, ObligationWriterState } from '../conversation/ObligationGrantCard';
 import { conversationValuesEqual } from './conversationValueEquality';
 
-const POLL_MS = 15_000;
-
-/** Pending grants for this bot. A main-process event refreshes immediately; the timer only covers a missed event. */
+/** Pending grants come from the host. Visibility recovery covers events missed while hidden. */
 export function useObligationGrants(workspaceId: string, parentConversationId: string | undefined, onRefreshWork?: () => Promise<void>) {
   const [grants, setGrants] = useState<readonly ObligationGrantView[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [writer, setWriter] = useState<ObligationWriterState | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const request = useRef(0);
   const load = useCallback(async () => {
+    const revision = ++request.current;
     const list = clientApi.projectAgentListObligationGrants;
     if (typeof list !== 'function') return;
     try {
       const result = await list({ workspaceId, ...(parentConversationId ? { parentConversationId } : {}) });
+      if (revision !== request.current) return;
       if (!result?.ok) {
         setError(result?.code || 'UNAVAILABLE');
         return;
@@ -31,17 +32,23 @@ export function useObligationGrants(workspaceId: string, parentConversationId: s
       }));
       setGrants(previous => conversationValuesEqual(previous, nextGrants) ? previous : nextGrants);
     } catch {
-      setError('UNAVAILABLE');
+      if (revision === request.current) setError('UNAVAILABLE');
     }
   }, [workspaceId, parentConversationId]);
   useEffect(() => {
-    void load();
-    const off = typeof clientApi.onProjectAgentObligationGrants === 'function'
-      ? clientApi.onProjectAgentObligationGrants(event => {
-        if (!event?.workspaceId || event.workspaceId === workspaceId) void load();
-      }) : undefined;
-    const timer = window.setInterval(() => { void load(); }, POLL_MS);
-    return () => { off?.(); window.clearInterval(timer); };
+    const refreshVisible = () => { if (!document.hidden) void load(); };
+    const off = clientApi.onProjectAgentObligationGrants?.(event => {
+      if (!event?.workspaceId || event.workspaceId === workspaceId) refreshVisible();
+    });
+    document.addEventListener('visibilitychange', refreshVisible);
+    window.addEventListener('online', refreshVisible);
+    refreshVisible();
+    return () => {
+      ++request.current;
+      off?.();
+      document.removeEventListener('visibilitychange', refreshVisible);
+      window.removeEventListener('online', refreshVisible);
+    };
   }, [load, workspaceId]);
   const decide = useCallback(async (grantId: string, decision: 'confirm' | 'revoke') => {
     setSubmittingId(grantId);
