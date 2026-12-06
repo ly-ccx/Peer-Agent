@@ -8,10 +8,11 @@ import {
   workPanelActivity,
   workPanelCards,
   workPanelGroups,
+  workHistoryChains,
+  canResumeArchivedSession,
   workPanelMaterialSections,
   workPanelMaterials,
   workPanelNeedsUser,
-  workPanelPreviewLimit,
 } from './botWorkPanelState.ts';
 
 const session = (sessionId: string, parentSessionId?: string, status = 'running') => readDrawerSession({
@@ -60,8 +61,6 @@ test('deduplication and authoritative timestamps apply before preview and counts
   assert.deepEqual(groups.needsYou.map(row => [row.id, row.status]), [['matter:brief', 'attention']]);
   assert.deepEqual(groups.doing, []);
   assert.deepEqual(groups.closed.map(row => row.status), ['delivered', 'failed', 'delivered', 'cancelled']);
-  assert.equal(groups.closed.length - workPanelPreviewLimit('closed'), 1);
-  assert.equal(workPanelPreviewLimit('doing'), 5);
 });
 
 test('pending questions and approvals link back to their source; resolved cards disappear', () => {
@@ -86,8 +85,8 @@ test('a linked decision stays reachable when its Matter page is unavailable', ()
   const card = { id: 'approval', messageId: 'message', cardId: 'approval', content: 'Approve?', timestamp: '', sessionId: child.sessionId };
   assert.deepEqual(workPanelGroups(null, index, [card]).needsYou.map(row => [row.id, row.target.kind]), [['session:child', 'card']]);
   const ready = workPanelGroups(list({ active: [matter('brief', 'in_progress')] }), index, [card]);
-  assert.deepEqual(ready.needsYou.map(row => [row.id, row.target.kind]), [['matter:brief', 'card']]);
-  assert.equal(ready.doing.length, 0);
+  assert.deepEqual(ready.needsYou.map(row => [row.id, row.target.kind]), [['session:child', 'card']]);
+  assert.deepEqual(ready.doing.map(row => [row.id, row.target.kind]), [['matter:brief', 'matter']]);
 });
 
 test('only the host follow-up owner can turn a technical result into a human request', () => {
@@ -175,10 +174,10 @@ test('direct approval and settled tool steps stay in their reply through work pr
   const work = [session('independent'), { ...session('child'), matterId: 'brief' }];
   const active = list({ active: [matter('brief', 'in_progress')] });
   const states = [
-    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:independent'] },
+    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:child', 'session:independent'] },
     { matterList: null, index: indexBotWork(work, true), expected: ['session:child', 'session:independent'] },
     { matterList: null, index: indexBotWork(work, false), expected: ['session:child'] },
-    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:independent'] },
+    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:child', 'session:independent'] },
   ];
   for (const { matterList, index, expected } of states) {
     for (const direct of [directCard, { ...directCard, resolvedState: 'resolved' },
@@ -189,9 +188,29 @@ test('direct approval and settled tool steps stay in their reply through work pr
       assert.deepEqual(cards.map(card => card.id), ['worker']);
       const grouped = workPanelGroups(matterList, index, cards);
       assert.deepEqual(Object.values(grouped).flat().map(row => row.id).sort(), expected);
+      assert.ok(grouped.needsYou.every(row => row.target.kind === 'card' && row.target.card.id === 'worker'));
     }
   }
   assert.deepEqual(workPanelGroups(null, indexBotWork([], true), workPanelCards([reply([directCard])])),
     { needsYou: [], doing: [], closed: [] });
   assert.equal(normalizeBotMessage({ id: 'text', kind: 'agent_reply', turnId: 'pure', content: 'Hello.' })?.directSteps, undefined);
+});
+
+test('unrelated same-title failures stay separate while host replacements collapse across loaded pages', () => {
+  const rows = [
+    readDrawerSession({ sessionId: 'first', title: 'same title', status: 'failed', supersededBy: 'second' })!,
+    readDrawerSession({ sessionId: 'second', title: 'same title', status: 'failed', supersededBy: 'third' })!,
+    readDrawerSession({ sessionId: 'third', title: 'same title', status: 'failed' })!,
+    readDrawerSession({ sessionId: 'independent', title: 'same title', status: 'failed' })!,
+  ];
+  const archive = (sessions: typeof rows) => workHistoryChains(workPanelGroups(null, indexBotWork(sessions, true)).closed);
+  assert.equal(archive([rows[0]!, rows[3]!]).length, 2, 'missing successor stays readable');
+  const full = archive(rows);
+  assert.equal(full.length, 2);
+  const chain = full.find(group => group.row.sessionId === 'third');
+  assert.deepEqual(chain?.attempts.map(row => row.sessionId), ['first', 'second', 'third']);
+  assert.equal(chain?.row.status, 'failed');
+  assert.equal(canResumeArchivedSession(rows[1]!), false);
+  assert.equal(canResumeArchivedSession({ status: 'paused' }), true);
+  assert.equal(canResumeArchivedSession({ status: 'paused', supersededBy: 'third' }), false);
 });

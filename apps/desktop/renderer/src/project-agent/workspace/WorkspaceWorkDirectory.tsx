@@ -9,12 +9,13 @@ import { WorkspaceRoutines } from './WorkspaceRoutines';
 export type WorkDirectory = 'pages' | 'routines';
 
 export function WorkspaceWorkDirectory({
-  view, automationId, workspaceId, i18n, onBack, onMatter, onWatch, targetName, renderSchedules,
+  view, automationId, workspaceId, i18n, onProjectMaterialsTarget, onBack, onMatter, onWatch, targetName, renderSchedules,
 }: {
   view: WorkDirectory;
   automationId?: string;
   workspaceId?: string;
   i18n: I18nRuntime;
+  onProjectMaterialsTarget?: (node: HTMLDivElement | null) => void;
   onBack: () => void;
   onWatch: (botId: string, objectiveId: string) => void;
   onMatter: (ref: PageMatterRef) => void;
@@ -52,6 +53,7 @@ export function WorkspaceWorkDirectory({
           </button>
         </div>}
       </header>
+      {view === 'pages' && botId && !runPage && <div ref={onProjectMaterialsTarget} />}
       {managing ? <div className="bot-main-page">{renderSchedules(botId, scheduleTarget)}</div> : view === 'pages' || runPage ? <WorkspacePages key={botId ?? 'all'} initialPage={runPage} zh={zh} botId={runPage ? undefined : botId} onMatter={onMatter} />
         : <WorkspaceRoutines key={botId ?? 'all'} zh={zh} botId={botId} targetName={targetName} onPage={setRunPage} onWatch={onWatch} onManageSchedules={id => { setScheduleTarget(id); setManaging(true); }} />}
     </section>

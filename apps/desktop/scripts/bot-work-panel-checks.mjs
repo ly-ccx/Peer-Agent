@@ -28,12 +28,10 @@ export async function closeCompactWorkPanel(page) {
 export async function taskEntry(page, session, { source = 'active' } = {}) {
   await closeCompactWorkPanel(page);
   if (source === 'history') {
-    const row = await workPanelSessionEntry(page, session);
-    // A paused session remains in the work panel. Terminal sessions also
-    // appear in its searchable history, which opens the original workspace.
-    if (await row.evaluate(node => node.closest('[data-group]').dataset.group) !== 'closed') return row;
-    await page.locator('.bot-work-panel-history').click();
-    return page.locator(`.bot-work-history [data-session-id=${JSON.stringify(session.sessionId)}]`);
+    await openWorkPanel(page);
+    const row = page.locator(`.bot-work-panel [data-session-id=${JSON.stringify(session.sessionId)}]`);
+    if (await row.count() === 0) await page.locator('.bot-work-panel-history').click();
+    return row;
   }
   const trigger = page.locator('.bot-touchbar-summary .bot-tb-status');
   if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
@@ -44,7 +42,7 @@ export async function workPanelSessionEntry(page, session) {
   await openWorkPanel(page);
   const row = page.locator(`.bot-work-panel button.bot-work-panel-row[data-session-id=${JSON.stringify(session.sessionId)}]`);
   if (!await row.count()) {
-    const more = page.locator('.bot-work-panel-more[aria-expanded="false"]');
+    const more = page.locator('.bot-work-panel-more:visible');
     for (const button of await more.all()) {
       if (!await row.count()) await button.click();
     }

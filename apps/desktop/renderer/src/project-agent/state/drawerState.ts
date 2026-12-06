@@ -26,7 +26,7 @@ export function clampDrawerWidth(width: number): number {
 }
 
 export type DrawerSettingsTab = 'general' | 'brain' | 'memory' | 'permissions';
-export type DrawerTab = DrawerSettingsTab | 'tasks' | 'watch';
+export type DrawerTab = DrawerSettingsTab | 'watch' | 'timeline';
 export type DrawerRoute = DrawerTab | 'overview' | 'settings' | 'objectives' | 'capabilities' | 'tools';
 export type DrawerLayout = 'push' | 'cover';
 export type TaskGroup = 'needsYou' | 'running' | 'queued' | 'paused' | 'done';
@@ -91,6 +91,8 @@ export interface DrawerSession {
   readonly queuedBehind?: readonly { readonly sessionId: string; readonly title: string }[];
   readonly queueReason?: string;
   readonly supersededBy?: string;
+  readonly supersedes?: string;
+  readonly workId?: string;
 }
 
 export interface DrawerMemoryItem {
@@ -124,7 +126,7 @@ export interface MemoryFilter {
 function normalizeDrawerTab(tab: unknown): DrawerTab {
   switch (tab) {
     case 'brain': case 'capabilities': case 'tools': return 'brain';
-    case 'memory': case 'permissions': case 'tasks': case 'watch': return tab;
+    case 'memory': case 'permissions': case 'watch': case 'timeline': return tab;
     default: return 'general';
   }
 }
@@ -178,18 +180,12 @@ export function resizeDrawer(memory: DrawerMemory, width: number): DrawerMemory 
   return { ...memory, width: clampDrawerWidth(width) };
 }
 
-/** 点「来源」时打开档案，停在任务页并选中这条任务。 */
-export function locateDrawerSession(memory: DrawerMemory, sessionId: string): DrawerMemory {
-  const id = sessionId.trim();
-  return { open: true, tab: 'tasks', sessionId: id || null };
-}
-
 export function readDrawerMemory(workspaceId: string, store: DrawerStore): DrawerMemory {
   const raw = store.get(drawerStorageKey(workspaceId));
   if (!raw) return closedDrawer();
   try {
     const parsed = JSON.parse(raw) as Partial<DrawerMemory>;
-    const tab = normalizeDrawerTab(parsed.tab);
+    const tab = normalizeDrawerTab(parsed.tab === 'watch' || parsed.tab === 'timeline' ? 'general' : parsed.tab);
     const rawWidth = (parsed as { width?: unknown }).width;
     const width = typeof rawWidth === 'number' && Number.isFinite(rawWidth)
       ? clampDrawerWidth(rawWidth)
@@ -208,7 +204,7 @@ export function readDrawerMemory(workspaceId: string, store: DrawerStore): Drawe
 export function writeDrawerMemory(workspaceId: string, memory: DrawerMemory, store: DrawerStore): void {
   // Opening and task/objective navigation belong to the current interaction.
   store.set(drawerStorageKey(workspaceId), JSON.stringify({
-    tab: memory.tab === 'watch' ? 'general' : memory.tab,
+    tab: memory.tab === 'watch' || memory.tab === 'timeline' ? 'general' : memory.tab,
     ...(memory.width === undefined ? {} : { width: memory.width }),
   }));
 }
@@ -416,6 +412,8 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ...(readClaimClosure(record.executionClaimClosure) ? { executionClaimClosure: readClaimClosure(record.executionClaimClosure) } : {}),
     ...(readRetainedUnknownCalls(record.retainedUnknowns).length ? { retainedUnknownCalls: readRetainedUnknownCalls(record.retainedUnknowns) } : {}),
     supersededBy: readString(record.supersededBy),
+    supersedes: readString(record.supersedes) || readString(origin.supersedes),
+    workId: readString(origin.workId),
     queuedBehind: Array.isArray(record.queuedBehind) ? record.queuedBehind.flatMap(item => {
       if (!item || typeof item !== 'object') return [];
       const row = item as Record<string, unknown>;

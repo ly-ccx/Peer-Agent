@@ -42,11 +42,14 @@ test('机器人列表文案在中英文里都有', () => {
   assert.equal(zh.t('projectAgent.list.nameInvalid'), '这个名字不能用');
 });
 
-test('主聊天顶栏依次渲染能力、工作现场、历史任务和工作区', () => {
+test('主聊天顶栏依次渲染能力、工作现场和工作区', () => {
   const shell = readFileSync(shellUrl, 'utf8');
   const headerStart = shell.indexOf('<header className={`bot-main-head');
   const header = shell.slice(headerStart, shell.indexOf('</header>', headerStart));
-  assert.match(header, /<BotCapabilitiesButton\s+mode="bot"[\s\S]*ref=\{setWorkPanelTarget\}[\s\S]*data-profile-drawer="b2-16"[\s\S]*<BotResourceButton/);
+  assert.match(header, /<BotCapabilitiesButton\s+mode="bot"[\s\S]*ref=\{setWorkPanelTarget\}[\s\S]*<BotResourceButton/);
+  assert.doesNotMatch(header, /data-profile-drawer|toggleTaskDrawer/);
+  assert.match(shell, /case 'toggleDrawer':[\s\S]*querySelector<HTMLButtonElement>\('\.bot-work-panel-toggle'\)[\s\S]*toggle.click\(\)/);
+  assert.match(shell, /focusDecision: target\.focusDecision/);
   assert.equal(header.match(/ref=\{setWorkPanelTarget\}/g)?.length, 1, 'task and main headers retain the same portal slot');
 });
 

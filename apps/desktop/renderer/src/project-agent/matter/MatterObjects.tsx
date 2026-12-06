@@ -6,7 +6,7 @@ import { Overlay } from '../../app/components/Overlay';
 import { formatBytes } from '../../chat/state/format';
 import { PeerIcon, resolveCraftedObjectKind } from '../../ui/icons';
 import { useResourceRead } from '../../ui/resources/useResourceState';
-import { MatterObjectCard } from './MatterEvidence';
+import { MatterObjectCard, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
 import { MatterGallery } from './MatterGallery';
 import { useMatterPictures } from './matterPictures';
 import { MatterRunDock } from './MatterRunDock';
@@ -18,7 +18,7 @@ function evidenceRef(item: MatterDeliverable) { return stringValue(item.sourceRe
 
 export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onEvidence, activityRefs, loadMore, i18n }: {
   activityRefs: readonly string[]; matter: Matter; workspaceId: string; runs: readonly MatterRun[]; workIndex: BotWorkIndex;
-  onRun: (run: MatterRun) => void; onEvidence: (ref: string) => void; loadMore?: () => void; i18n: I18nRuntime;
+  onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence; loadMore?: () => void; i18n: I18nRuntime;
 }) {
   const zh = i18n.locale.startsWith('zh');
   const { matterId } = matter;
@@ -43,7 +43,8 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
   const listed = cards.filter(item => !shots.some(shot => shot.id === item.deliverableId));
   const uncited = artifacts.filter(item => !refs.has(item.ref ?? '') && !items.some(delivery =>
     (!!item.ref && delivery.sourceRef.artifactRef === item.ref) || delivery.label === (item.title || item.label || item.path)));
-  const count = listed.length + legacy.length + uncited.length;
+  const unavailable = [...indexed.values()].filter(item => item.validity !== 'available');
+  const count = listed.length + legacy.length + uncited.length + unavailable.length;
   const [selected, select] = useState<string | null>(null);
   const item = selected ? indexed.get(selected) : undefined;
   const target = item?.validity === 'available' ? item : undefined;
@@ -54,8 +55,13 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
     if (!result.ok) throw Error(result.code);
     return result;
   }, !!target);
+  function openEvidence(ref: string, sourceRun?: MatterDeliverable['runRef']) {
+    const run = sourceRun ? runs.find(row => row.sessionId === sourceRun.sessionId && row.followUpEpoch === sourceRun.followUpEpoch)
+      : runs.find(row => row.evidenceRefs?.includes(ref));
+    onEvidence(ref, undefined, matterEvidenceTask(run));
+  }
   function open(item: MatterDeliverable) {
-    if (item.kind === 'evidence' && evidenceRef(item)) onEvidence(evidenceRef(item));
+    if (item.kind === 'evidence' && evidenceRef(item)) openEvidence(evidenceRef(item), item.runRef);
     else select(item.deliverableId);
   }
   function metadata(item: MatterDeliverable) {
@@ -67,20 +73,27 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
       stringValue(source.observedState), stringValue(source.commit).slice(0, 8), (run && runSession(run, workIndex)?.title) || matter.title].filter(Boolean).join(' · ');
   }
   return <>
-    <MatterRunDock runs={runs} workIndex={workIndex} prs={items.filter(item => item.kind === 'pr')} onPr={open} onRun={onRun} loadMore={loadMore} i18n={i18n} />
+    <MatterRunDock runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
     {count > 0 && <section className="matter-object-section">
-      <h3>{zh ? `关键交付与证据 · ${count} 项` : `Deliverables and evidence · ${count}`}</h3>
       <div className="matter-object-grid">
-        {listed.map(item => <MatterObjectCard key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}
+        {listed.map(item => <MatterObjectCard iconSize={18} key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}
           title={item.label} meta={metadata(item)} onOpen={() => open(item)} />)}
+        {unavailable.map(item => {
+          const reclaimed = item.kind === 'worktree' && runs.some(run => run.sessionId === item.runRef?.sessionId
+            && run.followUpEpoch === item.runRef?.followUpEpoch && run.deliveryBinding?.worktreeCleanup?.status === 'cleaned');
+          const status = reclaimed ? (zh ? '已回收' : 'Reclaimed')
+            : item.validity === 'changed' ? (zh ? '来源已变更' : 'Source changed')
+            : item.validity === 'pending' ? (zh ? '等待核验' : 'Awaiting verification') : (zh ? '来源不可用' : 'Source unavailable');
+          return <MatterObjectCard iconSize={18} key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)} title={item.label} meta={status} />;
+        })}
         {legacy.map(ref => {
           const artifact = artifacts.find(item => item.ref === ref);
           const title = artifact?.title || artifact?.label || artifact?.path || ref;
-          return <MatterObjectCard key={ref} kind={resolveCraftedObjectKind(title, artifact?.kind)} title={title} meta={matter.title} onOpen={() => onEvidence(ref)} />;
+          return <MatterObjectCard iconSize={18} key={ref} kind={resolveCraftedObjectKind(title, artifact?.kind)} title={title} meta={matter.title} onOpen={() => openEvidence(ref)} />;
         })}
         {uncited.map((artifact, index) => {
           const title = artifact.title || artifact.label || artifact.path || artifact.ref || (zh ? '交付物' : 'Deliverable');
-          return <MatterObjectCard key={index} kind={resolveCraftedObjectKind(title, artifact.kind)} title={title} meta={matter.title} />;
+          return <MatterObjectCard iconSize={18} key={index} kind={resolveCraftedObjectKind(title, artifact.kind)} title={title} meta={matter.title} />;
         })}
       </div>
     </section>}
@@ -93,7 +106,7 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
           : <>{preview.value.url && <a href={preview.value.url} target="_blank" rel="noreferrer">{preview.value.url}</a>}
             {preview.value.dataUrl && <img src={preview.value.dataUrl} alt={target.label} />}
             <pre>{preview.value.text ?? preview.value.path ?? metadata(target)}</pre></>}
-        {evidenceRef(target) && <button type="button" onClick={() => { select(null); onEvidence(evidenceRef(target)); }}>{zh ? '查看来源证据' : 'View source evidence'}</button>}
+        {evidenceRef(target) && <button type="button" onClick={() => { select(null); openEvidence(evidenceRef(target), target.runRef); }}>{zh ? '查看来源证据' : 'View source evidence'}</button>}
       </>}
     </Overlay>}
   </>;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { groupDrawerSessions, taskGroup, readDrawerSession } from './drawerState.ts';
+import { canResumeArchivedSession } from './botWorkPanelState.ts';
 import type { DrawerSession } from './drawerState.ts';
 import type { FollowUpProjection } from '@peer-agent/protocol';
 
@@ -60,4 +61,13 @@ test('旧记录缺 followUp 时维持既有分组，不新造终态', () => {
   assert.equal(taskGroup('result_ready'), 'needsYou');
   assert.equal(taskGroup('superseded'), 'paused');
   assert.equal(taskGroup('accepted'), 'done');
+});
+
+test('a host replacement or unresolved stop does not grant a resume action', () => {
+  const paused: FollowUpProjection = { owner: 'none', inCurrentList: false, reason: 'paused' };
+  assert.equal(canResumeArchivedSession(session('real', 'paused', paused)), true);
+  assert.equal(canResumeArchivedSession({ ...session('old', 'failed', paused), supersededBy: 'retry' }), false);
+  assert.equal(canResumeArchivedSession(session('unknown', 'paused', {
+    owner: 'bot', inCurrentList: true, reason: 'stop_unconfirmed',
+  })), false);
 });

@@ -74,15 +74,17 @@ test('档案抽屉与页签共用单行关闭栏，顶栏按钮跨页签直接�
   assert.match(drawer, /!embedded && inspect \? <header className="bot-drawer-head">/);
   assert.match(drawer, /<div className="bot-drawer-bar">[\s\S]*<BotDrawerSegments[\s\S]*className="ui-button bot-drawer-close"/);
   const shell = source('project-agent/BotListShell.tsx');
-  assert.match(shell, /aria-expanded=\{currentDrawerMemory\.open && !inspect\}/);
-  assert.match(shell, /current\.open && !inspect && detailsVisible\s*\?\s*closeDrawer\(current\) : openDrawer\(current, 'tasks'\)/);
+  assert.match(shell, /aria-expanded=\{settingsOpen\}/);
+  assert.match(shell, /settingsOpen && detailsVisible\s*\?\s*closeDrawer\(current\) : openDrawer\(current, 'general'\)/);
   assert.equal(/current\.tab === 'settings'/.test(shell), false);
 });
 
 test('settings segments expose four destinations while history and watches keep their detail entry points', () => {
   const drawer = source('project-agent/drawer/BotProfileDrawer.tsx');
   assert.match(drawer, /const TABS = \['general', 'brain', 'memory', 'permissions'\]/);
-  assert.match(drawer, /memory\.tab === 'tasks' && sessionsAvailable/);
+  assert.doesNotMatch(drawer, /TasksTab|memory\.tab === 'tasks'/);
+  assert.match(drawer, /selected=\{settingsTab\}/);
+  assert.match(drawer, /memory\.tab === 'timeline'[\s\S]*<InterBotTimeline/);
   assert.match(drawer, /memory\.tab === 'watch' \? \([\s\S]*<ObjectivesTab/);
   assert.match(drawer, /memory\.tab === 'memory' && visible \? \([\s\S]*<MemoryTab/);
   assert.match(drawer, /status: 'conflicted'/);

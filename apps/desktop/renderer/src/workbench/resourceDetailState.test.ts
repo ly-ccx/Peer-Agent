@@ -14,13 +14,11 @@ test('detail identity is scoped by Bot and domain ID, independently of labels an
     { workspaceId: 'A', kind: 'evidence', evidenceRef: 'e', replyId: 'two' }), false);
 });
 
-test('the existing domain state selects Bot information, task, reply, evidence and process without executing anything', () => {
-  const memory = { open: true, tab: 'general' as const, sessionId: null };
-  assert.equal(botDetailReference('A', memory, null).kind, 'bot');
-  assert.deepEqual(botDetailReference('A', { ...memory, tab: 'tasks', sessionId: 'work' }, null), { workspaceId: 'A', kind: 'task', sessionId: 'work' });
-  assert.equal(botDetailReference('A', memory, { replyId: 'reply', evidence: null, rounds: null }).kind, 'reply');
-  assert.equal(botDetailReference('A', memory, { evidence: null, rounds: [] }).kind, 'process');
+test('the existing domain state selects Bot information, reply, evidence and process without executing anything', () => {
+  assert.equal(botDetailReference('A', null).kind, 'bot');
+  assert.equal(botDetailReference('A', { replyId: 'reply', evidence: null, rounds: null }).kind, 'reply');
+  assert.equal(botDetailReference('A', { evidence: null, rounds: [] }).kind, 'process');
   const evidence: any = { evidenceRef: 'record-1', ok: true };
-  assert.deepEqual(botDetailReference('A', memory, { replyId: 'reply', evidence, rounds: null }),
+  assert.deepEqual(botDetailReference('A', { replyId: 'reply', evidence, rounds: null }),
     { workspaceId: 'A', kind: 'evidence', evidenceRef: 'record-1', replyId: 'reply' });
 });

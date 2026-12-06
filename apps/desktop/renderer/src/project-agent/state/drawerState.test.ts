@@ -6,6 +6,7 @@ import {
   briefFromMemories,
   clampDrawerWidth,
   closeDrawer,
+  closedDrawer,
   conversationModelLabel,
   drawerLayout,
   drawerStorageKey,
@@ -15,7 +16,6 @@ import {
   formatDrawerStamp,
   formatDrawerSessionStatus,
   groupDrawerSessions,
-  locateDrawerSession,
   openDrawer,
   readDrawerMemory,
   readDrawerSession,
@@ -109,26 +109,21 @@ test('缺失前置任务没有 blocker 行时仍显示需要重新安排的原�
     queuedBehind: [{ sessionId: 'dep', title: '修改' }] }), i18n), '等待 修改');
 });
 
-test('打开与任务定位只作用于当前界面，重新进入机器人只恢复页签', () => {
-  const closed: DrawerMemory = { open: false, tab: 'general', sessionId: null };
-  const opened = openDrawer(closed, 'memory');
-  assert.deepEqual(opened, { open: true, tab: 'memory', sessionId: null });
-  const located = locateDrawerSession(opened, 'sess-1');
-  assert.deepEqual(located, { open: true, tab: 'tasks', sessionId: 'sess-1' });
+test('设置页签持久化，时间线与守望只属于当次交互', () => {
   const store = memoryStore();
-  writeDrawerMemory('ws-1', located, store);
-  assert.deepEqual(readDrawerMemory('ws-1', store), { open: false, tab: 'tasks', sessionId: null });
-  assert.deepEqual(JSON.parse(store.get(drawerStorageKey('ws-1'))!), { tab: 'tasks' });
-  assert.deepEqual(readDrawerMemory('ws-2', store), closed);
-  writeDrawerMemory('ws-1', closeDrawer(located), store);
-  assert.equal(readDrawerMemory('ws-1', store).open, false);
-  assert.equal(readDrawerMemory('ws-1', store).sessionId, null);
+  const opened = openDrawer(closedDrawer(), 'memory');
+  writeDrawerMemory('ws-1', opened, store);
+  assert.deepEqual(readDrawerMemory('ws-1', store), { open: false, tab: 'memory', sessionId: null });
+  writeDrawerMemory('ws-1', openDrawer(opened, 'timeline'), store);
+  assert.deepEqual(readDrawerMemory('ws-1', store), closedDrawer());
+  writeDrawerMemory('ws-1', closeDrawer(openDrawer(opened, 'watch')), store);
+  assert.deepEqual(readDrawerMemory('ws-1', store), closedDrawer());
 });
 
 test('旧版展开与定位记录不会自动打开设置，页签和宽度仍保留', () => {
   const store = memoryStore();
   store.set(drawerStorageKey('ws-legacy'), JSON.stringify({
-    open: true, tab: 'settings', width: 460, sessionId: 'old-session', objectiveId: 'old-objective',
+    open: true, tab: 'tasks', width: 460, sessionId: 'old-session', objectiveId: 'old-objective',
   }));
   const restored = readDrawerMemory('ws-legacy', store);
   assert.deepEqual(restored, { open: false, tab: 'general', sessionId: null, width: 460 });

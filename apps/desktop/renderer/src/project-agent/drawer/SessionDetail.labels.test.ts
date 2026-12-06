@@ -142,15 +142,19 @@ test('direct conversation entry preserves fallback provenance and never dispatch
 
 test('the task list opens its child conversation without selecting task details first', () => {
   const listExports: Record<string, any> = {};
-  runInNewContext(ts.transpileModule(readFileSync(new URL('./TasksTab.tsx', import.meta.url), 'utf8'), {
+  runInNewContext(ts.transpileModule(readFileSync(new URL('../conversation/ArchivedWorkActions.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText, { exports: listExports, require(id: string) { if (id in modules) return modules[id]; throw new Error(id); } });
+  }).outputText, { exports: listExports, require(id: string) { if (id === 'react') return { useRef: () => ({ current: null }), useState: (value: unknown) => [value, () => {}] };
+    if (id === '../drawer/TaskConversationButton') return modules['./TaskConversationButton'];
+    if (id === '../state/botWorkPanelState') return { canResumeArchivedSession: (modules['../state/botWorkPanelState'] as { canResumeArchivedSession: unknown }).canResumeArchivedSession };
+    if (id in modules) return modules[id];
+    return {};
+  } });
   const session = readDrawerSession({ sessionId: 's', conversationId: 'child', planId: 'plan', title: 'Preserved work', status: 'running' });
   const opened: any[] = [];
-  const tree = listExports.TasksTab({ workspaceId: 'w', workspacePath: '/synthetic', sessions: [session], selectedId: null,
-    i18n: createI18n('zh-CN'), onSelect() { assert.fail('conversation entry cannot select details'); },
-    onOpenSession: (target: any) => opened.push(target), onOpenBot() {} });
-  const entry = find(tree, 'ui-button bot-task-list-conversation');
+  const tree = listExports.ArchivedWorkActions({ workspaceId: 'w', workspacePath: '/synthetic', session,
+    i18n: createI18n('zh-CN'), onOpenRecord: () => opened.push(session), onOpenBot() {} });
+  const entry = (find(tree, 'bot-work-history-actions').props.children as any[])[0];
   assert.ok(entry);
   buttonExports.TaskConversationButton(entry.props).props.onClick();
   assert.equal(opened[0].sessionId, 's');

@@ -99,6 +99,7 @@ export type Matter = MatterBrief & Omit<MatterSummary, 'waitReason'> & {
 export type MatterRun = {
   readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
   sessionId: string;
+  planId?: string;
   followUpEpoch: number;
   role: string;
   state: string;
