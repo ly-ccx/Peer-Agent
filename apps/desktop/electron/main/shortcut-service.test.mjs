@@ -18,7 +18,7 @@ function fixture(t, initial = {}, isMac = true) {
 
 test('default shortcuts are window-local and retire Classic newTask, Quick Chat and Appshots', t => {
   const source = readFileSync(new URL('./main.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /\bglobalShortcut\b|shortcutService\.register\(/);
+  assert.doesNotMatch(source, /globalShortcut\.register|shortcutService\.register\(/);
   for (const accelerator of ['CommandOrControl+Shift+N', 'Control+Shift+N']) {
     const shortcuts = { quickChat: accelerator, newTask: 'CommandOrControl+T', appshot: 'CommandOrControl+Shift+A' };
     const { service, read } = fixture(t, { shortcuts });
@@ -39,7 +39,7 @@ test('shortcuts persist, reject normalized conflicts and reserve fixed or system
   assert.equal(service.update('globalSearch', 'Shift + Cmd + J').success, true);
   assert.equal(service.update('filterBots', 'CmdOrCtrl+Shift+j').error, 'conflict');
   assert.equal(service.update('filterBots', 'Command+N').error, 'conflict');
-  for (const chord of ['Command+Space', 'Command+Q', 'Command+,', 'Command+.', 'Command+1', 'Command+Enter']) {
+  for (const chord of ['Command+Space', 'Command+Q', 'Command+,', 'Command+.', 'Command+Shift+.', 'Command+1', 'Command+Enter']) {
     assert.equal(service.update('newConversation', chord).error, 'system-reserved', chord);
   }
   assert.equal(service.update('newConversation', 'Shift').error, 'invalid');

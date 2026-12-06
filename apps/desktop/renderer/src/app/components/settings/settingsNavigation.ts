@@ -14,8 +14,8 @@ const SETTINGS_GROUPS = [
     { id: 'usage', label: 'settings.usage', keywords: '模型用量 调用次数 总用量 缓存读写 估算费用 每日趋势 热力图 usage cost cache tokens' },
   ] },
   { label: 'settings.group.security', items: [
-    { id: 'rules', label: 'settings.permissions', keywords: '权限 安全 审批规则 长期授权 已撤销 permissions approvals revoke' },
-    { id: 'remote', label: 'settings.remote', keywords: '网关 远程访问 配对 设备 授权 连接状态 gateway device pairing remote access' },
+    { id: 'rules', label: 'settings.permissions', keywords: '权限 安全 审批规则 长期授权 电脑操控 急停 沙箱 permissions approvals computer use emergency stop sandbox' },
+    { id: 'remote', label: 'settings.remote', keywords: '网关 远程访问 手机 局域网 中继 配对 设备 授权 连接状态 gateway device pairing remote access LAN relay' },
   ] },
   { label: 'settings.group.app', items: [
     { id: 'updates', label: 'settings.updates', keywords: '当前版本 渠道 检查更新 反馈 发布说明 预览版 诊断 导出 updates release notes version channel diagnostics export' },

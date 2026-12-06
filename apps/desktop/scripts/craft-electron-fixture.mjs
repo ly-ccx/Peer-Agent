@@ -54,5 +54,5 @@ export async function openCraftFixture(t, fixture, installFixtureApi, { width = 
     await page.screenshot({ path: path.join(shots, name), animations: 'disabled' });
   }
 
-  return { page, open, capture };
+  return { app, page, open, capture };
 }
