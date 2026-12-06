@@ -77,7 +77,7 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-linux-android,x86_64-linux-android
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -88,6 +88,7 @@ jobs:
         shell: bash
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ||
                 ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ||
                 ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
@@ -98,7 +99,7 @@ jobs:
           cargo build --locked -p peer-mobile-ffi --features bindgen
           project="$RUNNER_TEMP/peer-mobile-aar"
           mkdir -p "$project/src/main/kotlin" "$project/src/main/jniLibs"
-          cargo ndk -t arm64-v8a -t x86_64 -p 28 -o "$project/src/main/jniLibs" \
+          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output "$project/src/main/jniLibs" \
             build --locked --release -p peer-mobile-ffi
           target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.so \
             --language kotlin --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$project/src/main/kotlin"
