@@ -1,5 +1,6 @@
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
+import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
 import { createDesktopInputPrediction } from './input-prediction/desktop-service.mjs';
 import { createInputPredictionIpcRegistrations } from './ipc/register-input-prediction-ipc.mjs';
 import { createResourceEditApplicationService } from './resource-edit-application-service.mjs';
@@ -14,7 +15,7 @@ import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
 import { silentElectronTest, hideElectronTestDock, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { installPageCanvasHost } from './page-canvas-host.mjs';
-import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
+import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
@@ -492,8 +493,10 @@ function notifyProjectBotConversationChanged({ workspaceId, conversationId } = {
     catch (error) { console.warn('[project-agent-notifier] rust push hook failed:', error); }
   }
 }
+const computerUseHotkey = createComputerUseHotkey({ shortcuts: globalShortcut, stop: () => classicCoreBridge.computerUseEmergencyStop() });
 const classicCoreBridge = createClassicCoreBridge({
   getClient: () => peerCoreClient,
+  computerUseHotkeyStatus: computerUseHotkey.status,
   getLocalToolHost: () => localToolHost,
   broadcast: broadcastToAllWindows,
   onGoalPlanChanged: (payload) => handleGoalPlanChanged(payload),
@@ -4225,6 +4228,7 @@ const desktopCompositionRoot = hasSingleInstanceLock ? createDesktopCompositionR
         console.warn('[peer-core] startup failed:', error?.message || error);
       },
     },
+    ...(!isManagedPreview ? [{ name: 'computer-use-hotkey', start: computerUseHotkey.start }] : []),
     { name: 'desktop-ipc', start: () => registerDesktopIpcHost() },
     {
       name: 'first-main-window',

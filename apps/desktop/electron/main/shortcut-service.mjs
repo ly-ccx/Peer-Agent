@@ -1,5 +1,7 @@
 import { FIXED_SHORTCUTS, WINDOW_SHORTCUTS, normalizeAccelerator } from '../shared/desktop-shortcuts.mjs';
 
+import { COMPUTER_USE_STOP_ACCELERATOR } from './computer-use-hotkey.mjs';
+
 const primary = 'CommandOrControl+';
 const nativeKeys = [
   ...['A', 'C', 'H', 'M', 'Q', 'R', 'V', 'W', 'X', 'Z', 'Shift+H', 'Shift+V', 'Shift+Z',
@@ -9,7 +11,7 @@ const nativeKeys = [
 const reservedKeys = [
   ...nativeKeys, FIXED_SHORTCUTS.back, FIXED_SHORTCUTS.forward, FIXED_SHORTCUTS.settings,
   FIXED_SHORTCUTS.stop, ...FIXED_SHORTCUTS.switchBot,
-  primary + 'Enter',
+  primary + 'Enter', COMPUTER_USE_STOP_ACCELERATOR,
 ];
 
 /** Owns only desktop shortcut preferences. Unknown and retired settings are retained on disk. */

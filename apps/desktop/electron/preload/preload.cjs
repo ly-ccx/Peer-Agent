@@ -294,6 +294,9 @@ contextBridge.exposeInMainWorld('peerAgent', {
   installQoderSkill: (identity) => ipcRenderer.invoke('skills:qoder:install', identity || {}),
   listQoderTaxonomies: () => ipcRenderer.invoke('skills:qoder:list-taxonomies'),
   workspaceList: () => ipcRenderer.invoke('workspace:list'),
+  computerUseHotkeyStatus: () => ipcRenderer.invoke('computer-use:hotkey:status'),
+  sandboxStatus: () => ipcRenderer.invoke('sandbox:status'),
+  sandboxHooksList: () => ipcRenderer.invoke('sandbox:hooks:list'),
   computerUse: {
     policy: {
       get: () => ipcRenderer.invoke('computer-use:policy:get'),

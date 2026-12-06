@@ -126,6 +126,9 @@ const unavailableApi: ClientApi = {
   mcpReadResource: unavailableMethod('mcpReadResource'),
   mcpGetPrompt: unavailableMethod('mcpGetPrompt'),
   mcpConnectAndRegister: unavailableMethod('mcpConnectAndRegister'),
+  computerUseHotkeyStatus: unavailableMethod('computerUseHotkeyStatus'),
+  sandboxStatus: unavailableMethod('sandboxStatus'),
+  sandboxHooksList: unavailableMethod('sandboxHooksList'),
   computerUse: {
     policy: {
       get: unavailableMethod('computerUse.policy.get'),

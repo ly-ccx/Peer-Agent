@@ -16,7 +16,9 @@ const LlmSettingsPanel = deferPanel(() => import('./LlmSettingsPanel').then(modu
 const SystemInstructionsPanel = deferPanel(() => import('./SystemInstructionsPanel').then(module => ({ default: module.SystemInstructionsPanel })));
 const ShortcutsPanel = deferPanel(() => import('./ShortcutsPanel').then(module => ({ default: module.ShortcutsPanel })));
 const UpdatesPanel = deferPanel(() => import('./UpdatesPanel').then(module => ({ default: module.UpdatesPanel })));
-const RemoteAccessPanel = deferPanel(() => import('./RemoteAccessPanel').then(module => ({ default: module.RemoteAccessPanel })));
+const SecuritySettings = deferPanel(() => import('./settings/SecuritySettings').then(module => ({ default: module.SecuritySettings })));
+const MobileRemoteAccess = deferPanel(() => import('./settings/MobileRemoteAccess').then(module => ({ default: module.MobileRemoteAccess })));
+const LegacyRemoteAccessPanel = deferPanel(() => import('./RemoteAccessPanel').then(module => ({ default: module.RemoteAccessPanel })));
 const UsageStatsPanel = deferPanel(() => import('../../settings/UsageStatsPanel').then(module => ({ default: module.UsageStatsPanel })));
 const ModelRoutingPanel = deferPanel(() => import('./settings/ModelRoutingPanel').then(module => ({ default: module.ModelRoutingPanel })));
 
@@ -169,9 +171,13 @@ function SettingsPageContent({
         ) : section === 'usage' ? (
           <UsageStatsPanel i18n={i18n} />
         ) : section === 'rules' ? (
-          <WorkspaceVault onOpenPersonalization={() => selectSection('instructions', true)} i18n={i18n} ruleId={ruleId} />
+          <SecuritySettings i18n={i18n}>
+            <WorkspaceVault onOpenPersonalization={() => selectSection('instructions', true)} i18n={i18n} ruleId={ruleId} />
+          </SecuritySettings>
         ) : section === 'remote' ? (
-          <RemoteAccessPanel i18n={i18n} />
+          <MobileRemoteAccess i18n={i18n}>
+            <LegacyRemoteAccessPanel i18n={i18n} />
+          </MobileRemoteAccess>
         ) : (
           <AppearancePanel i18n={i18n} />
         )}

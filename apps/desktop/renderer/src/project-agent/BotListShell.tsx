@@ -1,3 +1,4 @@
+import { ComputerUseEmergencyStop } from '../components/computer-use/ComputerUseEmergencyStop';
 import { HostLeasePill } from './bot-bus/HostLeasePill';
 import { getAutomationCopy } from '../automations/automationI18n';
 import { useWorkspaceDirectory } from './workspace/workspaceDirectory';
@@ -974,6 +975,8 @@ export function BotListShell({
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
               {!matterTarget && !activeTaskSessionId && <BotResourceButton isZh={isZh} />}
             </header>
+            {!matterTarget && !activeTaskSessionId && <ComputerUseEmergencyStop i18n={i18n}
+              conversationId={opened.profile.agentConversationId ?? null} />}
             <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
               <div className="bot-main-stage-convo">
                 <BotConversation
