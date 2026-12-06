@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 const stylesDir = dirname(fileURLToPath(import.meta.url));
 const workbenchCss = readFileSync(join(stylesDir, 'workbench.css'), 'utf8');
-const shellCss = readFileSync(join(stylesDir, 'shell.css'), 'utf8');
+const botCss = readFileSync(join(stylesDir, '../project-agent/styles/bot-list.css'), 'utf8');
+const resourceCss = readFileSync(join(stylesDir, '../workbench/resource-workspace.css'), 'utf8');
 const tokensCss = readFileSync(join(stylesDir, 'tokens.css'), 'utf8');
 
 // 只认「独立成条」的规则（选择器整体出现在行首或逗号后），避免匹配到
@@ -19,33 +20,21 @@ function ruleBody(css: string, selector: string) {
   return match[1];
 }
 
-test('workbench and chat columns paint the same opaque canvas token', () => {
-  const panel = ruleBody(workbenchCss, '.workbench-panel');
-  const thread = ruleBody(shellCss, '.thread');
-
-  // 真源：两列都用 --chrome-canvas，右列不再让 .app-layout 的玻璃底透出。
-  const sharedSurface = /background:\s*var\(--chrome-canvas\);/;
-  assert.match(panel, sharedSurface);
-  assert.match(thread, sharedSurface);
-  assert.doesNotMatch(panel, /background:\s*transparent;/);
+test('the Bot conversation and resource Workbench use the same opaque paper token', () => {
+  const paper = /background:\s*var\(--paper-sheet\);/;
+  assert.match(ruleBody(botCss, '.bot-main'), paper);
+  assert.match(ruleBody(resourceCss, '.resource-workspace'), paper);
+  const standalone = ruleBody(workbenchCss, '.workbench-panel');
+  assert.match(standalone, /background:\s*var\(--chrome-canvas\);/);
+  assert.doesNotMatch(standalone, /background:\s*transparent;/);
 });
 
-test('opening the workbench squares off only the chat column right corners', () => {
-  const seam = ruleBody(workbenchCss, ":root[data-workbench-open='true'] .thread");
-
-  assert.match(seam, /border-top-right-radius:\s*0;/);
-  assert.match(seam, /border-bottom-right-radius:\s*0;/);
-  // 左侧仍保留悬浮纸面圆角：只收右侧两个角。
-  assert.doesNotMatch(seam, /border-top-left-radius/);
-  assert.doesNotMatch(seam, /border-bottom-left-radius/);
-  assert.doesNotMatch(seam, /border-radius:\s*0;/);
-});
-
-test('the seam rule only fires for the root layout, not inside drawers', () => {
-  // 抽屉内 Workbench 用 layoutHost='local'，根节点不会写 data-workbench-open，
-  // 因此这条规则只作用于根三栏布局。
-  const scoped = workbenchCss.match(/:root\[data-workbench-open='true'\]\s+\.thread/g) ?? [];
-  assert.equal(scoped.length, 1, 'expected exactly one root-scoped seam rule');
+test('the resource maximization seam preserves the separate conversation paper', () => {
+  const main = ruleBody(botCss, '.bot-main');
+  assert.match(main, /border-radius:\s*var\(--ui-radius-panel\);/);
+  const layout = ".bot-resource-layout[data-resource-maximized='true']:not([data-resource-compact='true']) > .bot-resource-primary";
+  assert.match(ruleBody(resourceCss, layout), /visibility:\s*hidden;/);
+  assert.match(ruleBody(resourceCss, ".bot-resource-layout[data-resource-maximized='true'] > .bot-resource-pane"), /width:\s*100%;/);
 });
 
 test('every palette defines the shared canvas token so both columns stay matched', () => {

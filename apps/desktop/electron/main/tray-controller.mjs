@@ -46,33 +46,17 @@ export function truncateTrayTitle(title, maxChars = TRAY_TITLE_MAX_CHARS) {
   return `${text.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
-export function workspaceShortName(workspacePath) {
-  if (typeof workspacePath !== 'string' || !workspacePath.trim()) return '';
-  const base = path.basename(workspacePath.trim());
-  return base || workspacePath.trim();
-}
-
 /** 托盘菜单内容指纹：未变时跳过 Menu.buildFromTemplate / setContextMenu。 */
 export function buildTrayMenuFingerprint({
-  recent = [],
   recentAutomationRuns = [],
   automationRuntime = null,
-  mode = 'classic',
   needsYou = [],
 } = {}) {
   return JSON.stringify({
-    mode: mode === 'bots' ? 'bots' : 'classic',
     needsYou: (Array.isArray(needsYou) ? needsYou : []).map((item) => ({
       id: item?.workspaceId ?? item?.id ?? null,
       needsYou: item?.state?.needsYou ?? null,
       title: item?.profile?.displayName ?? item?.title ?? null,
-    })),
-    recent: (Array.isArray(recent) ? recent : []).map((item) => ({
-      id: item?.id ?? null,
-      title: item?.title ?? null,
-      updatedAt: item?.updatedAt ?? null,
-      workspacePath: item?.workspacePath ?? null,
-      status: item?.status ?? null,
     })),
     recentAutomationRuns: (Array.isArray(recentAutomationRuns) ? recentAutomationRuns : []).map((item) => ({
       automationId: item?.automationId ?? null,
@@ -96,35 +80,17 @@ export function buildTrayMenuFingerprint({
  * Labels intentionally bilingual-capable; default Chinese product copy for MVP.
  */
 export function buildTrayMenuTemplate({
-  recent = [],
   labels = {},
   handlers = {},
   collapsedLimit = TRAY_RECENT_LIMIT,
   expandedLimit = TRAY_RECENT_EXPANDED_LIMIT,
   automationRuntime = null,
   recentAutomationRuns = [],
-  mode = 'classic',
   needsYou = [],
 } = {}) {
-  const botMode = mode === 'bots';
-  const menuRecent = botMode
-    ? (Array.isArray(needsYou) ? needsYou : [])
-      .filter((bot) => bot && typeof bot.workspaceId === 'string' && Number(bot?.state?.needsYou) > 0)
-      .map((bot) => ({
-        id: bot.workspaceId,
-        title: bot.profile?.displayName || bot.workspaceId,
-        subtitle: `${Number(bot.state.needsYou)}`,
-      }))
-    : recent;
-  const menuHandlers = botMode
-    ? {
-      ...handlers,
-      onOpenConversation: (payload) => handlers.onOpenBot?.({ workspaceId: payload?.conversationId }),
-    }
-    : handlers;
   const L = {
-    recent: botMode ? (labels.needsYou ?? '需要你') : (labels.recent ?? '最近任务'),
-    empty: botMode ? (labels.needsYouEmpty ?? '没有需要你的机器人') : (labels.empty ?? '暂无任务'),
+    recent: labels.needsYou ?? '需要你',
+    empty: labels.needsYouEmpty ?? '没有需要你的机器人',
     more: labels.more ?? '更多',
     newChat: labels.newChat ?? '新任务',
     open: labels.open ?? '打开 Peer Agent',
@@ -134,52 +100,36 @@ export function buildTrayMenuTemplate({
   const items = [];
   items.push({ label: L.recent, enabled: false });
 
-  const all = Array.isArray(menuRecent)
-    ? menuRecent.filter((c) => typeof c?.id === 'string' && c.id)
-    : [];
+  const all = (Array.isArray(needsYou) ? needsYou : [])
+    .filter(bot => typeof bot?.workspaceId === 'string' && bot.workspaceId && Number(bot.state?.needsYou) > 0);
   const primaryLimit = Math.max(1, Number(collapsedLimit) || TRAY_RECENT_LIMIT);
   const totalLimit = Math.max(primaryLimit, Number(expandedLimit) || TRAY_RECENT_EXPANDED_LIMIT);
   const capped = all.slice(0, totalLimit);
   const primary = capped.slice(0, primaryLimit);
   const overflow = capped.slice(primaryLimit);
 
-  const toRecentItem = (conversation) => {
-    const id = conversation.id;
-    const title = truncateTrayTitle(conversation.title);
-    // macOS native menus ignore "\n" in label; use Electron MenuItem.sublabel
-    // (darwin >= 14.4) so workspace appears as a second line like Codex.
-    const subtitle = conversation.subtitle || workspaceShortName(conversation.workspacePath);
-    return {
-      label: title,
-      ...(subtitle ? { sublabel: subtitle } : {}),
-      id: `tray-recent:${id}`,
-      click: () => {
-        menuHandlers.onOpenConversation?.({
-          conversationId: id,
-          workspacePath: typeof conversation.workspacePath === 'string'
-            ? conversation.workspacePath
-            : '',
-          source: 'tray-recent',
-        });
-      },
-    };
-  };
+  const toBotItem = bot => ({
+    label: truncateTrayTitle(bot.profile?.displayName || bot.workspaceId),
+    sublabel: String(Number(bot.state.needsYou)),
+    id: `tray-recent:${bot.workspaceId}`,
+    click: () => handlers.onOpenBot?.({ workspaceId: bot.workspaceId }),
+  });
 
   if (primary.length === 0) {
     items.push({ label: L.empty, enabled: false });
   } else {
-    for (const conversation of primary) {
-      items.push(toRecentItem(conversation));
+    for (const bot of primary) {
+      items.push(toBotItem(bot));
     }
   }
 
-  // 溢出会话放进「更多」二级菜单，避免一级菜单被拉长。
+  // 溢出机器人放进「更多」二级菜单，避免一级菜单被拉长。
   if (overflow.length > 0) {
     items.push({ type: 'separator' });
     items.push({
       label: L.more,
       id: 'tray-more',
-      submenu: overflow.map((conversation) => toRecentItem(conversation)),
+      submenu: overflow.map(toBotItem),
     });
   }
 
@@ -281,14 +231,12 @@ export function createTrayController({
   isPackaged,
   workspaceRoot,
   resourcesRoot,
-  listRecentConversations,
   listRecentAutomationRuns = null,
   getAutomationRuntime = null,
   handlers = {},
   platform = process.platform,
   isProjectAgentEnabled = () => false,
   getNeedsYouCount = () => 0,
-  shellMode = () => 'classic',
   listNeedsYouBots = async () => [],
 } = {}) {
   if (typeof Tray !== 'function' || typeof Menu?.buildFromTemplate !== 'function') {
@@ -319,7 +267,6 @@ export function createTrayController({
   let badgeRefreshTimer = null;
 
   const boundHandlers = {
-    onOpenConversation: (payload) => handlers.onOpenConversation?.(payload),
     onNewChat: () => handlers.onNewChat?.(),
     onOpenApp: () => handlers.onOpenApp?.(),
     onOpenAutomations: () => handlers.onOpenAutomations?.(),
@@ -334,21 +281,13 @@ export function createTrayController({
   let cachedMenuInputsAt = 0;
   let badgeTitle = '';
 
-  function currentShell() {
-    try {
-      return shellMode() === 'bots' ? 'bots' : 'classic';
-    } catch {
-      return 'classic';
-    }
-  }
-
   let badgeRevision = 0;
   let badgeCount = 0;
   let badgeRead = null;
   let badgeReadingRevision = -1;
 
   function badgeEnabled() {
-    try { return currentShell() === 'bots' && isProjectAgentEnabled() !== false; }
+    try { return isProjectAgentEnabled() !== false; }
     catch { return false; }
   }
 
@@ -380,26 +319,13 @@ export function createTrayController({
     ) {
       return cachedMenuInputs;
     }
-    const mode = currentShell();
-    let recent = [];
-    let needsYou = [];
-    if (mode === 'bots') {
-      try {
-        const listed = await listNeedsYouBots?.();
-        needsYou = Array.isArray(listed) ? listed : [];
-      } catch (err) {
-        console.warn('[tray] listNeedsYouBots failed:', err);
-        needsYou = cachedMenuInputs?.needsYou ?? [];
-      }
-    } else {
-      try {
-        // 一次取到 expanded 上限，模板把溢出项放进「更多」二级菜单。
-        const listed = await listRecentConversations?.({ limit: TRAY_RECENT_EXPANDED_LIMIT });
-        recent = Array.isArray(listed) ? listed : [];
-      } catch (err) {
-        console.warn('[tray] listRecentConversations failed:', err);
-        recent = [];
-      }
+    let needsYou;
+    try {
+      const listed = await listNeedsYouBots();
+      needsYou = Array.isArray(listed) ? listed : [];
+    } catch (err) {
+      console.warn('[tray] listNeedsYouBots failed:', err);
+      needsYou = cachedMenuInputs?.needsYou ?? [];
     }
     let recentAutomationRuns = [];
     try {
@@ -411,7 +337,7 @@ export function createTrayController({
     const automationRuntime = typeof getAutomationRuntime === 'function'
       ? await getAutomationRuntime()
       : null;
-    const inputs = { recent, recentAutomationRuns, automationRuntime, mode, needsYou };
+    const inputs = { recentAutomationRuns, automationRuntime, needsYou };
     cachedMenuInputs = inputs;
     cachedMenuInputsAt = now;
     return inputs;
@@ -446,13 +372,11 @@ export function createTrayController({
         return;
       }
       const template = buildTrayMenuTemplate({
-        recent: inputs.recent,
         recentAutomationRuns: inputs.recentAutomationRuns,
         handlers: boundHandlers,
         collapsedLimit: TRAY_RECENT_LIMIT,
         expandedLimit: TRAY_RECENT_EXPANDED_LIMIT,
         automationRuntime: inputs.automationRuntime,
-        mode: inputs.mode,
         needsYou: inputs.needsYou,
       });
       const menu = Menu.buildFromTemplate(template);

@@ -7,19 +7,17 @@ const readRendererSource = (path: string) => readFile(new URL(path, import.meta.
 test('settings overlays the mounted application shell instead of remounting it', async () => {
   const app = await readRendererSource('../App.tsx');
   const shellCss = await readRendererSource('../styles/shell.css');
+  const shell = await readRendererSource('../project-agent/BotListShell.tsx');
 
   assert.match(
     app,
     /className=\{`app-page-layer app-chat-page\$\{activePage !== 'settings' \? ' is-active' : ''\}`\}/,
   );
   assert.match(app, /aria-hidden=\{activePage === 'settings'\}/);
+  assert.match(app, /<BotResourceLayout[\s\S]*?<BotListShell[\s\S]*?<SettingsPage/);
+  assert.match(shell, /activePage === 'automations'[\s\S]*?<AutomationCenter/);
+  assert.match(shell, /<CapabilitiesPanel/);
   assert.match(app, /inert=\{activePage === 'settings'\}/);
-  assert.match(app, /<Sidebar[\s\S]*?<section className="main-panel">[\s\S]*?activePage === 'automations'[\s\S]*?<AutomationCenter/);
-  assert.match(app, /activePage === 'tools'[\s\S]*?<CapabilitiesPanel/);
-  assert.match(
-    app,
-    /onOpenTools=\{\(\) => \{[\s\S]*?setCollectionDrawer\(null\);[\s\S]*?setActivePage\('tools'\);[\s\S]*?\}\}/,
-  );
   assert.doesNotMatch(app, /activePage === 'automations' \? \(\s*<section className="app-page-layer/);
   assert.match(app, /\{activePage === 'settings' \? \([\s\S]*?<SettingsPage/);
   assert.doesNotMatch(app, /session && activePage === 'settings' \? \(/);

@@ -90,16 +90,15 @@ test('every failure path logs stay red-line clean', async () => {
   }
 });
 
-test('delivered message text fields keep full image out of conversation storage', async () => {
+test('Bot input receipt keeps the full image out of the persisted payload', async () => {
   const { service } = fixture();
   const captured = await service.capture();
   assert.equal(captured.ok, true);
   const appended = [];
   deliverAppshot({
     payload: captured.payload,
-    listConversations: () => [{ id: 'c1', updatedAt: '2026-07-30T10:00:00Z' }],
-    createConversation: () => ({ id: 'x' }),
-    appendMessage: (id, message) => appended.push(message),
+    listBots: () => [{ workspaceId: 'bot-1' }],
+    submitInput: input => { appended.push(input); return { ok: true }; },
     options: { thumbnailDataUrl: 'data:image/png;base64,tinythumb' },
   });
   const att = appended[0].attachments[0];

@@ -1,41 +1,4 @@
-/**
- * Appshot destination routing (T6, P0a).
- *
- * Product contract (appshots-window-context-capture.md §6.2, P0a scope):
- * - destination = automatic only: most recently active, non-archived conversation;
- *   if none exists, create a new conversation.
- * - The appshot lands as a USER-side attachment message (thumbnail + metadata).
- * - Never auto-runs the agent (no model invocation from delivery).
- *
- * ADR 59 decision 3: the full PNG stays on disk as an artifact; the message
- * attachment carries artifactRef + a small thumbnail dataUrl only.
- */
-
-/**
- * Pick the delivery target conversation.
- * @param {object} deps
- * @param {() => Array<{id:string, archivedAt?:string|null, updatedAt?:string|number}>} deps.listConversations
- * @param {(input?: object) => {id:string}} deps.createConversation
- * @returns {{ conversationId: string, created: boolean }}
- */
-export function resolveAppshotDestination({ listConversations, createConversation }) {
-  const all = listConversations() ?? [];
-  const candidates = all
-    .filter((c) => c && !c.archivedAt)
-    .sort((a, b) => toTime(b.updatedAt) - toTime(a.updatedAt));
-  if (candidates.length > 0) {
-    return { conversationId: candidates[0].id, created: false };
-  }
-  const created = createConversation({ title: 'Appshot' });
-  return { conversationId: created.id, created: true };
-}
-
-function toTime(value) {
-  if (typeof value === 'number') return value;
-  const t = Date.parse(value ?? '');
-  return Number.isFinite(t) ? t : 0;
-}
-
+/** Appshot attachments keep the full artifact on disk and inline only a thumbnail. */
 /**
  * Build the user-side message carrying the appshot attachment.
  * @param {import('@peer-agent/protocol').AppshotPayload} payload
@@ -105,8 +68,7 @@ export function completeAppshotHotkey(source, result, delivery, notify, log) {
     return { ok: false, code, delivery };
   }
   if (typeof log === 'function') {
-    const target = delivery.conversationId || delivery.workspaceId || '';
-    log(`[appshot] delivered ${target}${delivery.created ? ' (new)' : ''}`.trim());
+    log(`[appshot] delivered ${delivery.workspaceId || ''}`.trim());
   }
   if (typeof notify === 'function') {
     notify(source, { ok: true, appName: result?.payload?.source?.appName, delivery });
@@ -114,45 +76,20 @@ export function completeAppshotHotkey(source, result, delivery, notify, log) {
   return { ...result, delivery };
 }
 
-/**
- * Deliver a successful appshot.
- * Classic shell appends one user message and does not run the agent.
- * Bot shell submits the artifact ref to the most recently active bot.
- * @param {object} deps
- */
-export function deliverAppshot({
-  payload,
-  listConversations,
-  createConversation,
-  appendMessage,
-  options,
-  shell,
-  listBots,
-  submitInput,
-}) {
-  if (shell === 'bots') {
-    const bot = pickAppshotBot(typeof listBots === 'function' ? listBots() : []);
-    if (!bot || typeof submitInput !== 'function') return { ok: false, code: 'NO_BOT' };
-    const submission = buildAppshotSubmission(payload, bot.workspaceId, options);
-    const saved = submitInput(submission);
-    if (saved && saved.ok === false) return { ok: false, code: 'NO_BOT' };
-    return {
-      ok: true,
-      workspaceId: bot.workspaceId,
-      conversationId: null,
-      created: false,
-      messageId: null,
-      inputId: saved?.inputId || submission.inputId,
-      attachmentRefs: submission.attachmentRefs,
-    };
-  }
-  const destination = resolveAppshotDestination({ listConversations, createConversation });
-  const message = buildAppshotMessage(payload, options);
-  appendMessage(destination.conversationId, message);
+/** Submit an appshot artifact to the most recently active bot. */
+export function deliverAppshot({ payload, options, listBots, submitInput }) {
+  const bot = pickAppshotBot(typeof listBots === 'function' ? listBots() : []);
+  if (!bot || typeof submitInput !== 'function') return { ok: false, code: 'NO_BOT' };
+  const submission = buildAppshotSubmission(payload, bot.workspaceId, options);
+  const saved = submitInput(submission);
+  if (saved && saved.ok === false) return { ok: false, code: 'NO_BOT' };
   return {
     ok: true,
-    conversationId: destination.conversationId,
-    created: destination.created,
-    messageId: message.id,
+    workspaceId: bot.workspaceId,
+    conversationId: null,
+    created: false,
+    messageId: null,
+    inputId: saved?.inputId || submission.inputId,
+    attachmentRefs: submission.attachmentRefs,
   };
 }

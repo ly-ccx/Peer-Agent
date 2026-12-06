@@ -45,7 +45,6 @@
 .bot-sidebar-attention,
 .bot-new,
 .bot-upgrade,
-.bot-upgrade-banner,
 .bot-column-resizer {
   -webkit-app-region: no-drag;
 }
@@ -287,76 +286,6 @@
   background: var(--chrome-canvas);
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-panel);
-}
-
-.bot-upgrade-banner {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin: 0 2px 12px;
-  padding: 11px 12px 12px;
-  color: var(--graphite-base);
-  background: var(--chrome-canvas);
-  border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-panel);
-  -webkit-app-region: no-drag;
-}
-
-.bot-upgrade-banner-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-
-.bot-upgrade-banner-head p,
-.bot-upgrade-banner-where,
-.bot-upgrade-banner-path,
-.bot-upgrade-banner-switch,
-.bot-classic-notice {
-  margin: 0;
-}
-
-.bot-upgrade-banner-head p {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  line-height: 1.3;
-}
-
-.bot-upgrade-banner-where,
-.bot-upgrade-banner-switch {
-  color: var(--graphite-soft);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.bot-upgrade-banner-path {
-  color: var(--graphite-base);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.45;
-  white-space: nowrap;
-}
-
-.bot-upgrade-banner button {
-  flex: none;
-  margin: 0;
-  padding: 2px 0 2px 8px;
-  color: var(--graphite-soft);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.3;
-  background: transparent;
-  border: 0;
-  cursor: pointer;
-  transition: color var(--za-motion-fast) var(--za-ease-standard);
-}
-
-.bot-upgrade-banner button:hover {
-  color: var(--graphite-base);
 }
 
 .bot-onboarding-action {

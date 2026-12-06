@@ -23,11 +23,13 @@ test('Automation schedule, dates and run statuses follow the selected locale', (
   assert.match(formatDateTime('2026-01-02T03:04:00.000Z', 'zh'), /2026/);
 });
 
-test('App wires session isZh into Automation Center and visible copy stays centralized', async () => {
+test('Bot Shell wires session isZh into Automation Center and visible copy stays centralized', async () => {
   const app = await readFile(new URL('../App.tsx', import.meta.url), 'utf8');
   const center = await readFile(new URL('./AutomationCenter.tsx', import.meta.url), 'utf8');
 
-  assert.match(app, /<AutomationCenter[\s\S]*?isZh=\{isZh\}/);
+  assert.match(app, /<BotListShell[\s\S]*?isZh=\{isZh\}/);
+  const shell = await readFile(new URL('../project-agent/BotListShell.tsx', import.meta.url), 'utf8');
+  assert.match(shell, /<AutomationCenter[\s\S]*?isZh=\{isZh\}/);
   assert.match(center, /const copy = getAutomationCopy\(isZh\)/);
 
   const forbiddenVisibleEnglish = [

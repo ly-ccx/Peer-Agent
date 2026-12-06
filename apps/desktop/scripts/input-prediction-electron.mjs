@@ -29,10 +29,6 @@ conversations.replaceMessages(other.conversationId, [
   { id: 'other-user', role: 'user', kind: 'user_input', content: '核对另一份文档。', createdAt: new Date().toISOString() },
   { id: 'other-reply', role: 'assistant', kind: 'agent_reply', content: '另一份文档已核对。', createdAt: new Date().toISOString() },
 ]);
-const classic = conversations.createConversation({ title: '输入建议验收', workspacePath: bot.path });
-conversations.appendMessage(classic.id, { id: 'classic-user', role: 'user', content: '修改文章，先不发布。' });
-conversations.appendMessage(classic.id, { id: 'classic-reply', role: 'assistant', content: '文章已修改，技术说明已保留。' });
-
 const serverState = { delay: 0, fail: false, none: false, insertion: null, calls: [] };
 const server = createServer(async (request, response) => {
   if (request.method !== 'POST') { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"data":[]}'); return; }
@@ -113,12 +109,11 @@ try {
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 60000);
   page.on('pageerror', error => report.pageErrors.push(error.message)); page.setDefaultTimeout(15000);
-  await page.locator('.bot-shell').waitFor({ timeout: 60000 }); await page.bringToFront();
+  await page.locator('.bot-shell').waitFor({ timeout: 60000 });
   await page.setViewportSize({ width: 1280, height: 860 });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await page.locator('.bot-row').filter({ hasText: 'project-000' }).first().click();
   const field = page.locator('.bot-composer textarea'); await field.waitFor(); await field.focus();
-  if (!process.argv.includes('--classic-only')) {
   await check('next-turn ghost is separate from real draft and cannot be sent with empty Enter', async () => {
     await suggestion(); assert.equal(await field.inputValue(), '');
     const count = await page.locator('.bot-thread [id^="bot-msg-"]').count();
@@ -265,41 +260,14 @@ try {
     await page.evaluate(() => window.peerAgent.updateSettings({ inputPrediction: { schemaVersion: 1, enabled: true, continuationEnabled: true,
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
   });
-  }
-  await check('classic shell uses the same empty draft, Enter, Tab and undo contract', async () => {
-    await page.locator('.bot-settings-button').click();
-    await page.getByRole('button', { name: '界面', exact: true }).click();
-    await page.getByRole('option', { name: '经典界面', exact: true }).click();
-    await page.locator('.bot-shell').waitFor({ state: 'detached' });
-    await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
-    await page.locator('.sidebar-workspace-node.is-collapsed').filter({ hasText: 'project-000' }).locator('.sidebar-workspace-row').click();
-    await page.locator('.app-sidebar').getByText('输入建议验收', { exact: true }).click();
-    const editor = page.locator('.chat-composer textarea'); await editor.waitFor();
-    await settleRate(); await editor.focus(); await suggestion();
-    assert.equal(await editor.inputValue(), ''); await editor.press('Enter'); assert.equal(await editor.inputValue(), '');
-    await settleRate(); await editor.blur(); await editor.focus(); await suggestion();
-    await capture('classic-next-turn-light'); await editor.press('Tab');
-    await until(() => editor.inputValue(), value => value === '请再检查一下过渡。');
-    await editor.press(process.platform === 'darwin' ? 'Meta+z' : 'Control+z'); assert.equal(await editor.inputValue(), '');
-  });
-  await check('classic continuation preserves slash and mention priority and uses the ordinary draft', async () => {
-    const editor = page.locator('.chat-composer textarea');
-    await settleRate(); await editor.fill('/'); await editor.focus();
-    await page.locator('.slash-command-menu').waitFor(); const calls = serverState.calls.length;
-    await new Promise(resolve => setTimeout(resolve, 800)); assert.equal(serverState.calls.length, calls);
-    await editor.press('Tab'); assert.equal(await editor.inputValue(), '/compact');
-    await settleRate(); await editor.fill('请继续'); await editor.focus(); await suggestion();
-    await editor.press('ArrowRight'); await until(() => editor.inputValue(), value => value === '请继续检查一下过渡。');
-    await capture('classic-accepted-light');
-  });
   await check('reduced motion and large text retain a fully visible actionable suggestion', async () => {
-    const editor = page.locator('.chat-composer textarea');
+    const editor = page.locator('.bot-composer textarea');
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.setViewportSize({ width: 1040, height: 860 });
-    await page.addStyleTag({ content: '.chat-composer textarea {font-size:28px !important;line-height:1.5 !important;}' });
+    await page.addStyleTag({ content: '.bot-composer textarea {font-size:28px !important;line-height:1.5 !important;}' });
     await settleRate(); await editor.fill('再'); await editor.focus(); await suggestion();
     const box = await page.locator('.input-prediction-accept').boundingBox(); assert.ok(box && box.x >= 0 && box.x + box.width <= 1040);
-    await capture('classic-large-text-reduced-motion');
+    await capture('bot-large-text-reduced-motion');
     const client = await page.context().newCDPSession(page);
     await client.send('Accessibility.enable');
     const tree = await client.send('Accessibility.getFullAXTree');
@@ -310,7 +278,7 @@ try {
   });
   await check('unaccepted suggestions stay outside persistent drafts and provider traces', async () => {
     serverState.insertion = '尚未采纳的唯一建议文本';
-    const editor = page.locator('.chat-composer textarea'); await settleRate(); await editor.fill('持久草稿'); await editor.focus(); await suggestion();
+    const editor = page.locator('.bot-composer textarea'); await settleRate(); await editor.fill('持久草稿'); await editor.focus(); await suggestion();
     await new Promise(resolve => setTimeout(resolve, 600));
     function files(directory) { return readdirSync(directory, { withFileTypes: true }).flatMap(row => row.isDirectory() ? files(path.join(directory, row.name)) : row.isFile() ? [path.join(directory, row.name)] : []); }
     for (const file of files(home).filter(file => !file.includes('/isolated-workspace/'))) {
@@ -322,13 +290,6 @@ try {
     serverState.insertion = null;
   });
   await check('accepted draft is submitted exactly once through the original Bot input chain', async () => {
-    if (await page.locator('.app-sidebar').isVisible()) {
-      await page.locator('.app-sidebar').getByRole('button', { name: '设置', exact: true }).click();
-      await page.getByRole('button', { name: '界面', exact: true }).click();
-      await page.getByRole('option', { name: '机器人列表', exact: true }).click();
-      await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
-      await page.locator('.bot-row').filter({ hasText: 'project-000' }).first().click();
-    }
     const editor = await newDraft('提交前缀'); await suggestion(); await editor.press('Tab');
     await until(() => editor.inputValue(), value => value === '提交前缀检查一下过渡。');
     const before = conversations.getPersistedConversationHistory(bot.conversationId).messages.filter(row => row.kind === 'user_input').length;
@@ -346,7 +307,7 @@ try {
   report.error = error.stack || String(error);
   if (page) { await page.screenshot({ path: path.join(root, 'failure.png') }).catch(() => {});
     report.dom = (await page.locator('body').innerText().catch(() => '')).slice(-12000);
-    report.debug = await page.evaluate(() => [...document.querySelectorAll('.input-prediction-mirror, .chat-composer textarea')].map(node => ({
+    report.debug = await page.evaluate(() => [...document.querySelectorAll('.input-prediction-mirror, .bot-composer textarea')].map(node => ({
       className: node.className, text: node.textContent, value: node.value, rect: node.getBoundingClientRect().toJSON(),
       computed: { font: getComputedStyle(node).font, lineHeight: getComputedStyle(node).lineHeight, visibility: getComputedStyle(node).visibility },
       suffix: node.lastElementChild?.getBoundingClientRect().toJSON() }))).catch(() => []); }

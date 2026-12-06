@@ -9,8 +9,6 @@ import { fileURLToPath } from 'node:url';
  *
  * 矩阵（macOS 交通灯预留）：
  *                        darwin常态   darwin全屏   非darwin常态   非darwin全屏
- *  .app-sidebar 顶部      40px         40px          12px           12px
- *  .thread(无header)顶部  52px         52px          24px           24px
  *  折叠 .chat-header 左缘 78px         78px          无             无
  *  Bot 工具条（距窗口左缘）78px         78px          12px           12px
  *
@@ -50,8 +48,6 @@ for (const os of ['darwin', 'win32']) {
     });
   }
 }
-const sidebarCss = readFileSync(join(stylesDir, './sidebar.css'), 'utf8');
-const shellCss = readFileSync(join(stylesDir, './shell.css'), 'utf8');
 const chatSurfaceCss = readFileSync(join(stylesDir, '../chat/styles/chat-surface.css'), 'utf8');
 const resourceCss = readFileSync(join(stylesDir, '../workbench/resource-workspace.css'), 'utf8');
 
@@ -63,57 +59,6 @@ function ruleBody(css: string, selector: string) {
   assert.ok(match, `Expected CSS rule for ${selector}`);
   return match[1];
 }
-
-test('sidebar top reservation: darwin keeps 40px windowed and fullscreen, non-darwin collapses to 12px', () => {
-  // darwin（常态与全屏）：基础规则保留 40px 交通灯预留。
-  assert.match(ruleBody(sidebarCss, '.app-sidebar'), /padding-top:\s*40px/);
-
-  // 非 darwin × 常态：收成 12px。
-  const nonDarwinSidebar = ruleBody(sidebarCss, ":root:not([data-os='darwin']) .app-sidebar");
-  assert.match(nonDarwinSidebar, /padding-top:\s*var\(--space-3,\s*12px\)/);
-
-  // 非 darwin × 全屏：同样收成 12px。
-  assert.match(
-    ruleBody(sidebarCss, ":root:not([data-os='darwin']) .app-shell.is-fullscreen .app-sidebar"),
-    /padding-top:\s*var\(--space-3,\s*12px\)/,
-  );
-
-  // 不允许存在未门控平台的全屏收起规则，否则 darwin 全屏会被压掉交通灯预留。
-  const ungatedFullscreen = sidebarCss.match(
-    /(?:^|[{}])\s*\.app-shell\.is-fullscreen \.app-sidebar\s*\{/,
-  );
-  assert.equal(ungatedFullscreen, null, 'fullscreen sidebar override must be gated to non-darwin');
-});
-
-test('bare thread top reservation: darwin keeps 52px, non-darwin collapses to 24px without touching has-header', () => {
-  // darwin × 常态：基础规则含 52px 预留（@apply 工具类）。
-  assert.match(ruleBody(shellCss, '.thread'), /pt-\[52px\]/);
-
-  // 非 darwin：收成 24px，且必须带 :not(.thread-has-header) 守卫，
-  // 否则会以更高特异性覆盖带页头 thread 的 pt-0。
-  const nonDarwinThread = ruleBody(
-    shellCss,
-    ":root:not([data-os='darwin']) .thread:not(.thread-has-header)",
-  );
-  assert.match(nonDarwinThread, /padding-top:\s*var\(--space-6,\s*24px\)/);
-
-  // 带 header 的 thread 不受平台门控影响（页头是功能内容，非交通灯预留）。
-  assert.match(ruleBody(shellCss, '.thread.thread-has-header'), /pt-0/);
-
-  // 非 darwin × 全屏：无 header 的 thread 收成 pt-6（=24px）；darwin 全屏保留 52px。
-  assert.match(
-    ruleBody(shellCss, ":root:not([data-os='darwin']) .app-shell.is-fullscreen .thread"),
-    /pt-6/,
-  );
-  const ungatedThreadFullscreen = shellCss.match(
-    /(?:^|[{}])\s*\.app-shell\.is-fullscreen \.thread\s*\{/,
-  );
-  assert.equal(
-    ungatedThreadFullscreen,
-    null,
-    'fullscreen bare-thread override must be gated to non-darwin',
-  );
-});
 
 test('the expanded Bot first row clears traffic lights horizontally only on darwin', () => {
   const botCss = readFileSync(join(stylesDir, '../project-agent/styles/bot-list.css'), 'utf8');

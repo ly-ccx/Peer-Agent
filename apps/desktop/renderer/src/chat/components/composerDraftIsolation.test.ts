@@ -105,7 +105,7 @@ test('send path does not seed or estimate context occupancy', async () => {
   assert.doesNotMatch(surface, /contextReady=/);
 });
 
-test('new task starts in main and stays on the first-run chat path', async () => {
+test('new task creation stays on the scoped ChatSurface start path', async () => {
   const [surface, app] = await Promise.all([
     readSource('./ChatSurface.tsx'),
     readSource('../../App.tsx'),
@@ -113,7 +113,6 @@ test('new task starts in main and stays on the first-run chat path', async () =>
 
   assert.match(surface, /await clientApi\.chatStartTask\(\{[\s\S]*text,[\s\S]*attachments: sentAttachments/);
   assert.match(surface, /onTaskStarted\?\.\(started\.conversationId\)/);
-  assert.match(app, /onTaskStarted=\{\(conversationId\) => \{[\s\S]*setActivePage\('chat'\)/);
   assert.match(surface, /chat-empty-primary-btn/);
   assert.match(surface, /连接 AI 服务/);
   assert.doesNotMatch(surface, /FirstRunSetupPanel|first-run-setup/);

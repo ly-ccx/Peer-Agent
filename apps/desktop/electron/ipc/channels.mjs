@@ -493,8 +493,6 @@ const EVENT_CHANNELS = Object.freeze([
   'runtime:event',
   'shortcuts:action',
   'shortcuts:changed',
-  'tray:more',
-  'tray:new-chat',
   'updater:event',
   'window:fullscreen-changed',
   'workspaces:changed',

@@ -19,7 +19,6 @@ test('new tasks require a registered workspace before chatStartTask', async () =
   assert.match(surface, /添加工作区/);
   assert.match(surface, /canStartTask=\{!isDraftConversation \|\| hasRegisteredWorkspace\}/);
   assert.match(composer, /!canStartTask/);
-  assert.match(app, /registeredWorkspacePath/);
   assert.doesNotMatch(app, /workspacePreviewDefault/);
   assert.match(main, /resolveNewTaskWorkspacePath/);
   assert.match(main, /throw new Error\('workspace_required'\)/);

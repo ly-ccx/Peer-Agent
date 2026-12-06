@@ -98,7 +98,7 @@ export const ConversationSceneDrawer = memo(function ConversationSceneDrawer({
     <BotDocumentPreview workspaceId={workspaceId} i18n={i18n} task={task}>{content(onClose)}</BotDocumentPreview>
   </section>;
   return <Drawer onClose={onClose} ariaLabel={i18n.t('projectAgent.drawer.scene')}
-    panelClassName="conversation-result-drawer conversation-chat-drawer conversation-chat-drawer--nested" softBackdrop>
+    panelClassName="conversation-chat-drawer" softBackdrop>
     {({ requestClose }) => content(requestClose)}
   </Drawer>;
 });

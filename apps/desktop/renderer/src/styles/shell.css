@@ -66,68 +66,6 @@
     pointer-events: none;
   }
 
-  .thread {
-    @apply flex min-h-0 flex-col gap-4 overflow-y-auto px-10 pb-6 pt-[52px];
-    /* thread 才是真正的内容纸面：在直角玻璃底 .main-panel 之上负责实色与圆角，
-       并利用自身 overflow 裁切内部 header、消息区和 composer。 */
-    background: var(--chrome-canvas);
-    border-radius: var(--ui-radius-panel);
-    contain: layout;
-  }
-
-  /* 无 header 的 thread 顶部 52px 里含 macOS 交通灯预留。非 darwin 平台
-     hiddenInset 窗口没有系统交通灯，收成普通 24px，避免顶部死空白。 */
-  :root:not([data-os='darwin']) .thread:not(.thread-has-header) {
-    padding-top: var(--space-6, 24px);
-  }
-
-  /* 有顶部 header 的 thread 容器不再额外保留交通灯留白,由 ChatHeader 承担。 */
-  .thread.thread-has-header {
-    @apply px-0 pt-0 pb-0;
-    contain: layout;
-  }
-
-  /* 非 darwin 全屏没有系统交通灯,无 header 的 thread 收成普通 24px。
-     darwin 全屏保留 52px:原生全屏只是默认隐藏交通灯,指针移到左上角会重新浮现。 */
-  :root:not([data-os='darwin']) .app-shell.is-fullscreen .thread {
-    @apply pt-6;
-  }
-
-  .app-shell.is-fullscreen .thread.thread-has-header {
-    @apply pt-0;
-  }
-
-  .cloud-thread-host {
-    @apply gap-0 overflow-hidden p-0;
-  }
-
-  .section-heading {
-    @apply flex items-center justify-between gap-3;
-  }
-
-  /* 章节标题 — Peer Vellum §6.1 白名单 #4：1px 朱砂短横 + 章节号 */
-  .section-heading h2 {
-    @apply relative m-0 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap;
-    font-family: var(--font-serif-zh);
-    font-size: 15px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    color: var(--graphite-base);
-    padding-left: 28px;
-  }
-
-  .section-heading h2::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 50%;
-    width: 18px;
-    height: 1px;
-    background: var(--azure-seal);
-    transform: translateY(-50%);
-  }
-
-  .thread-actions,
   .empty-actions,
   .context-row,
   .row-meta,
