@@ -76,15 +76,6 @@ test('keeps neutral focus and preserves independent status and selection marks',
   assert.deepEqual(checkUiSource('view.css', source), []);
 });
 
-test('pending rc.53 focus rules cannot allow new selectors, values or declarations', () => {
-  const file = 'apps/desktop/renderer/src/styles/settings-page.css';
-  const known = '.settings-btn:focus-visible { outline: 2px solid var(--azure-seal); }';
-  assert.deepEqual(checkUiSource(file, known), []);
-  assert.equal(checkUiSource(file, known + known).length, 1);
-  assert.equal(checkUiSource(file, known.replace('2px', '1px')).length, 1);
-  assert.equal(checkUiSource(file, known.replace('settings-btn', 'new-control')).length, 1);
-});
-
 test('rejects visible borders on menu items, quiet actions and audited badges', () => {
   for (const [selector, declaration] of [
     ['.llm-catalog-item.is-selected', 'border-color: var(--chrome-hairline)'],

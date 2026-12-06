@@ -31,14 +31,6 @@ const borderlessClasses = new Set([
   'za-status-badge', 'sidebar-version-dev-tag', 'workbench-diff-badge', 'resource-source-label', 'resource-native-window-error',
 ]);
 
-// These exact declarations belong to the parallel settings and message-action changes on rc.53.
-const pendingFocus = new Set([
-  'styles/settings-page.css|.usage-breakdown__trigger:focus-visible',
-  'styles/settings-page.css|.usage-heatmap__cell:focus-visible, .usage-heatmap-strip__cell:focus-visible',
-  'styles/settings-page.css|.settings-btn:focus-visible',
-  'project-agent/styles/message-action-bar.css|.bot-message-actions > button:focus-visible',
-]);
-
 function isBlueRgb([r, g, b]) {
   const max = Math.max(r, g, b);
   const spread = max - Math.min(r, g, b);
@@ -95,7 +87,6 @@ function checkCssEdges(file, css, fail) {
     }
   });
   if (isTokenSheet) return;
-  const unusedPendingFocus = new Set(pendingFocus);
   css.walkRules(rule => {
     const selector = rule.selector.replace(/\s+/g, ' ').trim();
     const focused = focusSelector.test(selector);
@@ -108,9 +99,7 @@ function checkCssEdges(file, css, fail) {
     rule.walkDecls(declaration => {
       const { prop, value } = declaration;
       if (declaration.parent !== rule) return;
-      const pending = prop === 'outline' && value === '2px solid var(--azure-seal)'
-        && unusedPendingFocus.delete(`${relative}|${selector}`);
-      if (focused && !pending && focusEdge.test(prop) && (accentToken.test(value) || hasBlueLiteral(value))) {
+      if (focused && focusEdge.test(prop) && (accentToken.test(value) || hasBlueLiteral(value))) {
         fail(declaration.source.start.offset, 'Use neutral --ui-focus-* tokens for focus indicators');
       }
       if (borderless && !forcedColors && borderProperty.test(prop) && !isInvisibleBorder(value)
