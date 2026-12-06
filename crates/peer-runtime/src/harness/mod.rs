@@ -19,7 +19,9 @@ mod driver;
 mod process;
 mod transcript;
 use cli_resolve::EngineCli;
-pub use codex::{CodexAppServerHarness, CodexObservation, CodexOperation};
+pub use codex::{
+    CodexAppServerHarness, CodexObservation, CodexOperation, CodexTurnFailure, CodexWorkKind,
+};
 pub use driver::HarnessRuntime;
 use peer_protocol::runtime_harness::*;
 use std::{sync::LazyLock, time::Duration};
@@ -117,10 +119,13 @@ impl RuntimeCatalog {
                         codex::handshake(&launch, dir.path()),
                         codex::schema(&launch, dir.path())
                     );
-                    handshake?;
+                    let catalog = handshake?;
                     result.protocol = Some(protocol.into());
-                    result.capabilities = Some(schema?);
-                    result.admission_blockers = codex_blockers(version);
+                    let mut capabilities = schema?;
+                    capabilities.models = catalog.models;
+                    capabilities.efforts = catalog.shared_efforts;
+                    result.capabilities = Some(capabilities);
+                    result.admission_blockers = codex_blockers();
                 }
                 RuntimeKind::ClaudeCode => {
                     claude::handshake(&launch, dir.path()).await?;
@@ -149,15 +154,13 @@ impl RuntimeCatalog {
         result
     }
 }
-fn codex_blockers(version: &str) -> Vec<RuntimeAdmissionDiagnostic> {
-    let known = version == "0.174.0";
+fn codex_blockers() -> Vec<RuntimeAdmissionDiagnostic> {
     let mut reasons = Vec::new();
     if cfg!(unix) {
         reasons.push(RuntimeAdmissionDiagnostic {
             code: "runtime_tree_containment_unverified".into(),
             missing_capability: "process_tree_containment".into(),
-            reason: if known { "Codex shell tools can create a separate Unix session outside the managed process group." }
-                else { "Containment of descendants that start a new session is unverified for this version." }.into(),
+            reason: "Unix process groups cannot contain detached Codex descendants. An inherited environment marker can be removed and does not establish containment.".into(),
         });
     }
     reasons
