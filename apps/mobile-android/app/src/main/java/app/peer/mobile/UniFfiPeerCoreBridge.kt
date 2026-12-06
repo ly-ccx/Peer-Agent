@@ -23,8 +23,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import uniffi.peer_mobile_ffi.ApprovalDecision
 import uniffi.peer_mobile_ffi.ApprovalReceipt
-import uniffi.peer_mobile_ffi.ApprovalSubmission
 import uniffi.peer_mobile_ffi.Endpoint
+import uniffi.peer_mobile_ffi.EngineSelection as NativeEngineSelection
+import uniffi.peer_mobile_ffi.HandoffTarget
+import uniffi.peer_mobile_ffi.HostedProjection
 import uniffi.peer_mobile_ffi.MessageInput
 import uniffi.peer_mobile_ffi.MobileCoreHandle
 import uniffi.peer_mobile_ffi.MobileException
@@ -33,6 +35,9 @@ import uniffi.peer_mobile_ffi.MutationStatus
 import uniffi.peer_mobile_ffi.PairingExchange
 import uniffi.peer_mobile_ffi.QueuedMessage
 import uniffi.peer_mobile_ffi.RiskLevel
+import uniffi.peer_mobile_ffi.PushPlatform
+import uniffi.peer_mobile_ffi.RemoteOperationException
+import uniffi.peer_mobile_ffi.StructuredProjection
 import uniffi.peer_mobile_ffi.StopReceipt
 import uniffi.peer_mobile_ffi.parsePairingUri
 
@@ -49,6 +54,7 @@ internal class UniFfiPeerCoreBridge(
     private val refresh = ConcurrentHashMap<String, Mutex>()
     private val observers = ConcurrentHashMap<String, Job>()
     private val pairing = AtomicReference<Pairing?>(null)
+    private val approvalReceipts = ConcurrentHashMap<HostedId, ClosedTicket>()
     @Volatile private var core: MobileCoreHandle? = null
     private val projection = MutableStateFlow(PeerSnapshot())
     override val state = projection.asStateFlow()
@@ -71,7 +77,7 @@ internal class UniFfiPeerCoreBridge(
                 while (isActive) {
                     val update = native.watchSnapshot(null, revision)
                     revision = update.revision
-                    publish(update.snapshot)
+                    publish(update.snapshot, native.structuredSnapshot(null))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -92,7 +98,7 @@ internal class UniFfiPeerCoreBridge(
                     native.registerGrant(grant)
                     restored += Host(
                         grant.hostId(), record.name, channel = null, latencyMs = null,
-                        fingerprint = record.fingerprint, deviceId = grant.deviceId(),
+                        fingerprint = record.fingerprint, deviceId = grant.deviceId(), revoked = record.revoked,
                     )
                 }
             }
@@ -102,7 +108,7 @@ internal class UniFfiPeerCoreBridge(
         }
         core = native
         projection.update { it.copy(hosts = restored, notice = if (stored.unreadable) Failure.Storage.text else null) }
-        restored.forEach { observeHost(it.id) }
+        restored.filterNot { it.revoked }.forEach { observeHost(it.id) }
         native
     }
 
@@ -199,43 +205,57 @@ internal class UniFfiPeerCoreBridge(
         observers.compute(hostId) { _, existing ->
             existing?.takeIf { it.isActive } ?: scope.launch {
                 while (isActive) {
-                    reconnect(hostId)
+                    val result = reconnect(hostId)
+                    if (result is Reply.Failed && result.reason == Failure.DeviceRevoked) break
                     delay(15_000)
                 }
             }
         }
     }
 
-    override suspend fun reconnect(hostId: String): Reply<Unit> = operation {
+    override suspend fun reconnect(hostId: String): Reply<Unit> = operation(hostId) {
         refresh.getOrPut(hostId) { Mutex() }.withLock {
-            try {
-                if (!networkAvailable()) throw MobileException.Offline()
-                val endpoint = handle().refreshConnection(hostId, wire)
-                projection.update { state ->
-                    state.copy(
-                        hosts = state.hosts.map { if (it.id == hostId) it.copy(channel = endpoint.channel()) else it },
-                        authenticatedHosts = state.authenticatedHosts + hostId,
-                    )
+            if (state.value.hosts.any { it.id == hostId && it.revoked }) throw BridgeFailure(Failure.DeviceRevoked)
+            if (!networkAvailable()) throw MobileException.Offline()
+            val native = handle()
+            val endpoint = native.refreshConnection(hostId, wire)
+            projection.update { state ->
+                state.copy(
+                    hosts = state.hosts.map { if (it.id == hostId) it.copy(channel = endpoint.channel()) else it },
+                    authenticatedHosts = state.authenticatedHosts + hostId,
+                )
+            }
+            native.snapshot(hostId).conversation.outbox.forEach { entry ->
+                val status = entry.status as? MutationStatus.DispatchedUnknown ?: return@forEach
+                try {
+                    native.reconcileMessage(hostId, entry.clientMutationId, status.dispatchId)
+                } catch (_: MobileException.Conflict) {
+                    // A legacy dispatch without a host receipt stays visible for reconciliation.
                 }
-            } catch (error: Exception) {
-                markDisconnected(hostId)
-                throw error
             }
         }
     }
 
     override suspend fun enqueue(message: SendMessage): Reply<PendingMessage> {
-        if (message.engine != null || message.model != null) return Reply.Failed(Failure.Unavailable)
-        return operation {
+        val host = message.thread.hostId
+        val result = remote(host) {
             require(message.text.isNotBlank())
-            require(state.value.threads.any { it.id == message.thread })
-            val native = handle()
-            val queued = native.enqueueMessage(message.thread.hostId, message.thread.id, MessageInput.Text(message.text), UUID.randomUUID().toString())
-            if (connected(message.thread.hostId)) {
-                scope.launch { reconnect(message.thread.hostId) }
+            val thread = state.value.threads.firstOrNull { it.id == message.thread }
+                ?: throw BridgeFailure(Failure.Invalid)
+            val workspace = thread.workspaceId ?: throw BridgeFailure(Failure.Invalid)
+            val selection = message.engine?.let { id ->
+                if (id.hostId != host) throw BridgeFailure(Failure.Invalid)
+                val engine = state.value.engines.firstOrNull { it.id == id } ?: thread.lock?.takeIf { it.id == id }
+                val kind = engine?.family?.nativeKind() ?: throw BridgeFailure(Failure.Invalid)
+                NativeEngineSelection(kind, id.id, message.model, null)
             }
-            queued.pending()
+            if (message.model != null && selection == null) throw BridgeFailure(Failure.Invalid)
+            val attempt = handle().sendMessage(host, workspace, thread.id.id, message.clientMutationId, message.text, selection)
+            PendingMessage(HostedId(host, message.clientMutationId), thread.id.id, message.text,
+                withdrawable = false, acknowledgedAttemptId = attempt)
         }
+        if (result is Reply.Failed && result.reason == Failure.ConversationRuntimeLocked) syncAfterReceipt(host)
+        return if (result is Reply.Failed && result.reason == Failure.Offline) Reply.Failed(Failure.DraftOffline) else result
     }
 
     override suspend fun withdraw(message: HostedId): Reply<Unit> = operation {
@@ -243,55 +263,111 @@ internal class UniFfiPeerCoreBridge(
     }
 
     override suspend fun allow(ticket: Ticket, decision: Decision, gesture: ApprovalGesture?): Reply<ApprovalResult> {
-        val blocked = approvalPreflight(ticket, decision, gesture, connected(ticket.id.hostId), hardware.canUseBiometrics(), System.currentTimeMillis())
+        val host = ticket.id.hostId
+        if (state.value.hosts.any { it.id == host && it.revoked }) return Reply.Failed(Failure.DeviceRevoked)
+        val blocked = approvalPreflight(ticket, decision, gesture, connected(host), hardware.canUseBiometrics(), System.currentTimeMillis())
         if (blocked != null) return Reply.Failed(blocked)
-        return operation {
+        val result = remote(host) {
             val native = handle()
-            val current = native.snapshot(ticket.id.hostId).approvals.pending.firstOrNull { it.approvalTicketId == ticket.id.id }
-                ?: throw MobileException.Conflict()
-            if (current.riskLevel.risk() != ticket.risk || current.expiresAtMs.toLong() != ticket.expiresAt) throw MobileException.Conflict()
-            val attestation = if (current.riskLevel == RiskLevel.HIGH && decision == Decision.Once) {
-                hardware.attest { native.attestApproval(ticket.id.hostId, ticket.id.id) }
-            } else null
-            if (!connected(ticket.id.hostId)) throw MobileException.Offline()
-            val submission = ApprovalSubmission(
-                ticket.id.id, current.paramHash, when (decision) {
-                    Decision.Once -> ApprovalDecision.ALLOW_ONCE
-                    Decision.Workspace -> ApprovalDecision.ALLOW_WORKSPACE
-                    Decision.Deny -> ApprovalDecision.DENY
-                }, attestation,
-            )
-            when (val receipt = native.submitApproval(ticket.id.hostId, submission)) {
+            val revision = ticket.approvalRevision ?: throw BridgeFailure(Failure.ApprovalStaleRevision)
+            val current = native.structuredSnapshot(host).firstNotNullOfOrNull {
+                (it.projection as? StructuredProjection.Approval)?.item?.takeIf { row ->
+                    row.ticket.approvalTicketId == ticket.id.id && row.approvalRevision == revision
+                }?.ticket
+            } ?: throw BridgeFailure(Failure.ApprovalStaleRevision)
+            if (current.riskLevel.risk() != ticket.risk || current.expiresAtMs.toLong() != ticket.expiresAt) {
+                throw BridgeFailure(Failure.ApprovalStaleRevision)
+            }
+            val nativeDecision = when (decision) {
+                Decision.Once -> ApprovalDecision.ALLOW_ONCE
+                Decision.Workspace -> ApprovalDecision.ALLOW_WORKSPACE
+                Decision.Deny -> ApprovalDecision.DENY
+            }
+            val needsSignature = current.riskLevel == RiskLevel.HIGH && decision == Decision.Once
+            // Rust signs its bound nonce via the StrongBox/BiometricPrompt callback.
+            val receipt = if (needsSignature) {
+                hardware.attest { native.resolveApproval(host, ticket.id.id, revision, current.paramHash, nativeDecision, true) }
+            } else {
+                native.resolveApproval(host, ticket.id.id, revision, current.paramHash, nativeDecision, false)
+            }
+            val resolved = when (receipt) {
                 is ApprovalReceipt.Resolved -> ApprovalResult(receipt.resolvedBy, false)
                 is ApprovalReceipt.AlreadyResolved -> ApprovalResult(receipt.resolvedBy, true)
             }
-        }
-    }
-
-    override suspend fun stop(thread: HostedId, run: ActiveRun): Reply<StopResult> {
-        if (!connected(thread.hostId)) return Reply.Failed(Failure.Offline)
-        return operation {
-            val native = core ?: throw MobileException.Offline()
-            when (withTimeout(500) { native.requestRemoteStop(thread.hostId, UUID.randomUUID().toString(), run.runId, run.attemptId) }) {
-                is StopReceipt.Requested -> StopResult.Requested
-                is StopReceipt.Stopped -> StopResult.Stopped
-                is StopReceipt.Unknown -> StopResult.Unknown
+            val closed = ClosedTicket(ticket.id, ticket.title, resolved.actor)
+            approvalReceipts[ticket.id] = closed
+            projection.update {
+                it.copy(pending = it.pending.filterNot { row -> row.id == ticket.id },
+                    completed = listOf(closed) + it.completed.filterNot { row -> row.id == ticket.id })
             }
+            resolved
+        }
+        if (result is Reply.Failed && result.reason == Failure.ApprovalStaleRevision) syncAfterReceipt(host)
+        return result
+    }
+
+    override suspend fun stop(thread: HostedId, run: ActiveRun, requestId: String): Reply<StopResult> = remote(thread.hostId) {
+        when (val receipt = handle().stopRemoteRun(thread.hostId, requestId, run.runId, run.attemptId)) {
+            is StopReceipt.Requested -> if (receipt.requestId == requestId) StopResult.Requested else StopResult.Unknown
+            is StopReceipt.Stopped -> if (receipt.requestId == requestId) StopResult.Stopped else StopResult.Unknown
+            is StopReceipt.Unknown -> StopResult.Unknown
         }
     }
 
-    // These are explicit host protocol seams. Current UniFFI has no corresponding RPC.
-    override suspend fun chooseModel(thread: HostedId, engine: HostedId, model: String): Reply<Unit> = unavailable()
-    override suspend fun previewHandoff(thread: HostedId, engine: Engine): Reply<HandoffPack> = unavailable()
-    override suspend fun commitHandoff(pack: HandoffPack): Reply<HostedId> = unavailable()
-    override suspend fun releaseIdle(hostId: String): Reply<Unit> = unavailable()
-    override suspend fun revoke(hostId: String, deviceId: String): Reply<Unit> = unavailable()
-    override suspend fun answer(hostId: String, questionId: String, answer: String): Reply<Unit> = unavailable()
-    override suspend fun subscribePush(subscription: PushSubscription): Reply<PushRoute> = unavailable()
+    // The host's model catalog and interactive questions have no D3 operation.
+    override suspend fun chooseModel(thread: HostedId, engine: HostedId, model: String): Reply<Unit> = Reply.Failed(Failure.Unavailable)
+    override suspend fun answer(hostId: String, questionId: String, answer: String): Reply<Unit> = Reply.Failed(Failure.Unavailable)
 
-    private fun unavailable() = Reply.Failed(Failure.Unavailable)
+    override suspend fun previewHandoff(thread: HostedId, engine: Engine): Reply<HandoffPack> = remote(thread.hostId) {
+        val workspace = state.value.threads.firstOrNull { it.id == thread }?.workspaceId
+            ?: throw BridgeFailure(Failure.Invalid)
+        require(engine.id.hostId == thread.hostId)
+        val target = HandoffTarget(workspace, thread.id, engine.id.id, null, null)
+        handle().handoffPreview(thread.hostId, target).mobilePack(thread, workspace, engine)
+    }
 
-    private fun publish(snapshot: MobileSnapshot) {
+    override suspend fun commitHandoff(pack: HandoffPack): Reply<HostedId> = remote(pack.source.hostId) {
+        val host = pack.source.hostId
+        val sourceRevision = pack.sourceRevision ?: throw BridgeFailure(Failure.Invalid)
+        val targetRevision = pack.targetRevision ?: throw BridgeFailure(Failure.Invalid)
+        val receipt = handle().handoffCommit(host, pack.commitTarget(), sourceRevision, targetRevision, pack.id)
+        val destination = receipt.destination(pack)
+        syncAfterReceipt(host)
+        destination
+    }
+
+    override suspend fun releaseIdle(hostId: String): Reply<Unit> = remote(hostId) {
+        val receipt = handle().releaseRuntimePool(hostId, null).mobileReceipt()
+        projection.update { state ->
+            state.copy(hosts = state.hosts.map { if (it.id == hostId) it.copy(release = receipt) else it })
+        }
+        syncAfterReceipt(hostId)
+    }
+
+    override suspend fun listPairedDevices(hostId: String): Reply<List<PairedDeviceStatus>> = remote(hostId) {
+        handle().listPairedDevices(hostId).map { it.mobileStatus() }
+    }
+
+    override suspend fun revoke(hostId: String, deviceId: String): Reply<Unit> = remote(hostId) {
+        handle().revokePairedDevice(hostId, deviceId).requireDeviceRevoked(deviceId)
+        if (state.value.hosts.any { it.id == hostId && it.deviceId == deviceId }) markRevoked(hostId)
+    }
+
+    override suspend fun subscribePush(subscription: PushSubscription): Reply<PushRoute> = remote(subscription.hostId) {
+        val token = subscription.firebaseToken ?: throw BridgeFailure(Failure.Unavailable)
+        handle().registerPushSubscription(subscription.hostId, PushPlatform.FCM, token)
+        PushRoute(direct = null)
+    }
+
+    override suspend fun unsubscribePush(hostId: String): Reply<Boolean> = remote(hostId) {
+        handle().unregisterPushSubscription(hostId)
+    }
+
+    private suspend fun syncAfterReceipt(hostId: String) {
+        remote(hostId) { handle().syncStructured(hostId) }
+    }
+
+    private fun publish(snapshot: MobileSnapshot, structured: List<HostedProjection>) {
         projection.update { current ->
             val hosts = current.hosts.associateBy { it.id }
             val conversations = snapshot.conversation.conversations.map { row ->
@@ -304,14 +380,15 @@ internal class UniFfiPeerCoreBridge(
             }
             current.copy(
                 hosts = current.hosts.map { host ->
-                    host.copy(syncedAt = snapshot.hostsEngines.hosts.firstOrNull { it.hostId == host.id }?.lastSyncedAtMs?.toLong())
+                    val cursor = snapshot.hostsEngines.hosts.firstOrNull { it.hostId == host.id }
+                    host.copy(syncedAt = cursor?.lastSyncedAtMs?.toLong(), eventSeq = cursor?.lastSeenSeq)
                 },
                 colleagues = snapshot.colleagues.colleagues.map { row ->
                     Colleague(HostedId(row.hostId, row.id), row.title, row.detail, hosts[row.hostId]?.name.orEmpty())
                 },
                 threads = conversations,
                 engines = snapshot.hostsEngines.runtimes.map { Engine(HostedId(it.hostId, it.id), it.title, it.detail) },
-                pending = snapshot.approvals.pending.map { row ->
+                pending = snapshot.approvals.pending.filterNot { HostedId(it.hostId, it.approvalTicketId) in approvalReceipts.keys }.map { row ->
                     val risk = row.riskLevel.risk()
                     Ticket(
                         HostedId(row.hostId, row.approvalTicketId), risk,
@@ -325,9 +402,9 @@ internal class UniFfiPeerCoreBridge(
                         is ApprovalReceipt.AlreadyResolved -> receipt.resolvedBy
                     }
                     ClosedTicket(HostedId(row.hostId, row.approvalTicketId), "审批 · ${row.approvalTicketId}", actor)
-                },
+                }.let { legacy -> (approvalReceipts.values + legacy).distinctBy { it.id } },
                 ledgers = snapshot.hostsEngines.hostLedgers.associate { row ->
-                    row.hostId to row.ledger.today.map { LedgerLine(it.currency, it.amount.toBigDecimal(), it.subscriptionEquivalent) }
+                    row.hostId to row.ledger.lines()
                 },
                 hostWork = (snapshot.colleagues.matters + snapshot.conversation.artifacts).groupBy(
                     { it.hostId }, { WorkItem(it.id, it.title, it.detail) },
@@ -338,7 +415,7 @@ internal class UniFfiPeerCoreBridge(
                 outbox = snapshot.conversation.outbox.filter {
                     it.status is MutationStatus.PendingSend || it.status is MutationStatus.DispatchedUnknown
                 }.map { it.pending() },
-            )
+            ).withStructuredProjection(structured)
         }
     }
 
@@ -353,7 +430,25 @@ internal class UniFfiPeerCoreBridge(
         }
     }
 
-    private suspend fun <T> operation(block: suspend () -> T): Reply<T> = try {
+    private fun markRevoked(hostId: String) {
+        projection.update { state ->
+            state.copy(authenticatedHosts = state.authenticatedHosts - hostId,
+                hosts = state.hosts.map {
+                    if (it.id == hostId) it.copy(channel = null, latencyMs = null, revoked = true) else it
+                },
+                notice = Failure.DeviceRevoked.text)
+        }
+        try { credentials.markRevoked(hostId) }
+        catch (_: Exception) { projection.update { it.copy(notice = Failure.DeviceRevoked.text + " · " + Failure.Storage.text) } }
+    }
+
+    private suspend fun <T> remote(hostId: String, block: suspend () -> T): Reply<T> = operation(hostId) {
+        if (state.value.hosts.any { it.id == hostId && it.revoked }) throw BridgeFailure(Failure.DeviceRevoked)
+        if (!connected(hostId)) throw MobileException.Offline()
+        block()
+    }
+
+    private suspend fun <T> operation(hostId: String? = null, block: suspend () -> T): Reply<T> = try {
         Reply.Ok(withContext(Dispatchers.IO) { block() })
     } catch (_: TimeoutCancellationException) {
         Reply.Failed(Failure.Unknown)
@@ -361,17 +456,26 @@ internal class UniFfiPeerCoreBridge(
         throw cancelled
     } catch (error: Exception) {
         val reason = when (error) {
+            is BridgeFailure -> error.reason
+            is RemoteOperationException -> error.mobileFailure()
             is HardwareUnavailable -> Failure.Hardware
             is BiometricCancelled -> Failure.Cancelled
             is MobileException.Offline -> Failure.Offline
-            is MobileException.Authentication, is MobileException.Revoked -> Failure.Authentication
+            is MobileException.Revoked -> Failure.DeviceRevoked
+            is MobileException.Authentication -> Failure.Authentication
             is MobileException.Conflict -> Failure.Denied
             is MobileException.Invalid, is MobileException.Expired, is MobileException.PairingUnavailable,
             is IllegalArgumentException -> Failure.Invalid
             else -> Failure.Storage
         }
+        if (hostId != null) when (reason) {
+            Failure.Offline -> markDisconnected(hostId)
+            Failure.DeviceRevoked -> markRevoked(hostId)
+            else -> Unit
+        }
         Reply.Failed(reason)
     }
+
 }
 
 private fun Endpoint.priority() = when (this) {
@@ -394,5 +498,5 @@ private fun RiskLevel.risk() = when (this) {
 
 private fun QueuedMessage.pending() = PendingMessage(
     HostedId(hostId, clientMutationId), targetId, (input as? MessageInput.Text)?.text ?: "语音消息",
-    status is MutationStatus.PendingSend,
+    status is MutationStatus.PendingSend, dispatchId = (status as? MutationStatus.DispatchedUnknown)?.dispatchId,
 )

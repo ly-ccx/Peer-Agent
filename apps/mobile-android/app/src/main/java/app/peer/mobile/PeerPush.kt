@@ -69,7 +69,7 @@ internal class AndroidPush(private val context: Context, private val grants: And
     private fun keyFor(host: String): ByteArray? {
         if (!enabled.getBoolean(host, false)) return null
         return try {
-            grants.load(host)?.grant?.use { it.exportPushKey() }
+            grants.load(host)?.let { entry -> entry.grant.use { if (entry.revoked) null else it.exportPushKey() } }
         } catch (_: Exception) { null }
     }
 

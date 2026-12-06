@@ -34,6 +34,7 @@ actor NativeCoreBridge: PeerCoreBridge {
     private struct Credential: Codable {
         let displayName: String
         let grantBytes: Data
+        var revoked: Bool? = nil
     }
     private struct PendingPairing {
         let preview: PairingPreview
@@ -51,6 +52,7 @@ actor NativeCoreBridge: PeerCoreBridge {
     private var pending: PendingPairing?
     private var isPairing = false
     private var refreshing: Set<String> = []
+    private var approvalReceipts: [HostedID: ApprovalResolution] = [:]
 
     static func load() async throws -> NativeCoreBridge {
         let manager = FileManager.default
@@ -91,7 +93,8 @@ actor NativeCoreBridge: PeerCoreBridge {
             guard grant.hostId() == hostID, grant.deviceId() == deviceID else { throw MobileFailure.storage }
             try await core.registerGrant(grant: grant)
             hosts[hostID] = HostStatus(id: hostID, name: credential.displayName, deviceID: grant.deviceId())
-            provisionPushKey(grant)
+            if credential.revoked == true { markRevoked(hostID) }
+            else { provisionPushKey(grant) }
         }
     }
 
@@ -115,7 +118,7 @@ actor NativeCoreBridge: PeerCoreBridge {
     }
 
     private func refresh(_ host: String) async {
-        guard refreshing.insert(host).inserted else { return }
+        guard hosts[host]?.revoked != true, refreshing.insert(host).inserted else { return }
         defer { refreshing.remove(host) }
         do {
             let started = ContinuousClock.now
@@ -128,13 +131,15 @@ actor NativeCoreBridge: PeerCoreBridge {
             let entries = try core.snapshot(hostId: host).conversation.outbox
             for entry in entries {
                 guard case let .dispatchedUnknown(dispatchID) = entry.status else { continue }
-                _ = try await core.reconcileMessage(hostId: host, clientMutationId: entry.clientMutationId,
-                                                    dispatchId: dispatchID)
+                do {
+                    _ = try await core.reconcileMessage(hostId: host, clientMutationId: entry.clientMutationId,
+                                                        dispatchId: dispatchID)
+                } catch MobileError.Conflict {
+                    // Keep uncertain legacy dispatches visible until their original receipt is available.
+                }
             }
         } catch {
-            hosts[host]?.link = nil
-            hosts[host]?.latencyMS = nil
-            hosts[host]?.diagnostic = presentationError(error).localizedDescription
+            _ = recordFailure(error, host: host)
         }
     }
 
@@ -142,78 +147,235 @@ actor NativeCoreBridge: PeerCoreBridge {
 
     func snapshot() async throws -> MobileState {
         var state = try core.snapshot(hostId: nil).mobileState
+        state.applyStructuredProjection(try core.structuredSnapshot(hostId: nil))
         let cursors = state.hosts.hosts
         state.hosts.hosts = hosts.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { host in
             var entry = host
-            entry.lastSync = cursors.first { $0.id == host.id }?.lastSync
+            let cursor = cursors.first { $0.id == host.id }
+            entry.lastSync = cursor?.lastSync
+            entry.eventSeq = cursor?.eventSeq
             return entry
+        }
+        for receipt in approvalReceipts.values where !state.approvals.resolved.contains(where: { $0.id == receipt.id }) {
+            state.approvals.archive(receipt)
         }
         return state
     }
 
     func enqueue(target: HostedID, text: String, mutationID: UUID, engine: EngineOption?, model: String?) async throws {
-        guard engine == nil, model == nil else { throw MobileFailure.featureUnavailable }
-        guard hosts[target.host] != nil else { throw MobileFailure.denied }
-        _ = try core.enqueueMessage(hostId: target.host, targetId: target.value, input: .text(text: text),
-                                    clientMutationId: mutationID.uuidString.lowercased())
-        if hosts[target.host]?.link != nil {
-            // Durable enqueue is the receipt for accepting the local draft.
-            // Rust preserves an uncertain dispatch until reconciliation.
-            do { try await core.flushPendingMessages(hostId: target.host) }
-            catch {
-                hosts[target.host]?.link = nil
-                hosts[target.host]?.diagnostic = presentationError(error).localizedDescription
+        do {
+            try ensureConnected(target.host)
+            let rows = try core.structuredSnapshot(hostId: target.host)
+            let thread = rows.lazy.compactMap { row -> ConversationProjection? in
+                guard case let .conversation(item) = row.projection, item.conversationId == target.value else { return nil }
+                return item
+            }.first
+            let workspace = thread?.workspaceId ?? rows.lazy.compactMap { row -> String? in
+                guard case let .bot(item) = row.projection, item.workspaceId == target.value else { return nil }
+                return item.workspaceId
+            }.first
+            guard let workspace else { throw MobileFailure.stale }
+            let selection: EngineSelection?
+            if let engine, let kind = engine.kind {
+                selection = EngineSelection(kind: kind.ffiKind, instanceId: engine.id, model: model, effort: nil)
+            } else {
+                guard engine == nil, model == nil else { throw MobileFailure.stale }
+                selection = nil
             }
+            _ = try await core.sendMessage(hostId: target.host, workspaceId: workspace,
+                                           conversationId: thread?.conversationId,
+                                           clientMutationId: mutationID.uuidString.lowercased(), text: text, engine: selection)
+        } catch {
+            let failure = recordFailure(error, host: target.host)
+            if failure as? MobileFailure == .offline { throw MobileFailure.draftOffline }
+            throw failure
         }
     }
 
     func withdraw(_ message: HostedID) async throws {
-        try core.withdrawMutation(hostId: message.host, clientMutationId: message.value)
+        do { try core.withdrawMutation(hostId: message.host, clientMutationId: message.value) }
+        catch { throw presentationError(error) }
     }
 
     func reconcile(_ message: HostedID, dispatchID: String) async throws {
-        _ = try await core.reconcileMessage(hostId: message.host, clientMutationId: message.value,
-                                            dispatchId: dispatchID)
+        try await remote(message.host) {
+            do {
+                _ = try await core.reconcileMessage(hostId: message.host, clientMutationId: message.value,
+                                                    dispatchId: dispatchID)
+            } catch MobileError.Conflict { throw MobileFailure.outcomeUnknown }
+        }
     }
 
     func approve(_ ticket: ApprovalTicket, choice: ApprovalChoice,
                  useHardwareAttestation: Bool) async throws -> ApprovalResolution {
-        guard hosts[ticket.id.host]?.link != nil else { throw MobileFailure.offline }
+        try ensureConnected(ticket.id.host)
         guard ticket.expiresAt > Date() else { throw MobileFailure.expired }
+        guard let revision = ticket.approvalRevision else { throw MobileFailure.approvalStaleRevision }
         let needsSignature = ticket.risk == .high && choice == .allowOnce
         guard useHardwareAttestation == needsSignature,
               choice != .allowWorkspace || ticket.allowsStandingGrant else { throw MobileFailure.denied }
-        let signature: BiometricAttestation?
-        if needsSignature {
-            do { signature = try await core.attestApproval(hostId: ticket.id.host, ticketId: ticket.id.value) }
-            catch MobileError.Authentication { throw MobileFailure.biometricUnavailable }
-        } else {
-            signature = nil
-        }
-        try Task.checkCancellation()
-        guard ticket.expiresAt > Date() else { throw MobileFailure.expired }
-        guard hosts[ticket.id.host]?.link != nil else { throw MobileFailure.offline }
         let decision: ApprovalDecision = switch choice {
         case .allowOnce: .allowOnce
         case .allowWorkspace: .allowWorkspace
         case .deny: .deny
         }
         do {
-            let receipt = try await core.submitApproval(hostId: ticket.id.host, submission: ApprovalSubmission(
-                approvalTicketId: ticket.id.value, paramHash: ticket.parameterHash, decision: decision,
-                biometricAttestation: signature))
-            return receipt.resolution(ticket.id)
-        } catch { throw presentationError(error) }
+            try Task.checkCancellation()
+            // Rust binds the one-use nonce to this exact revision and invokes the Secure Enclave callback.
+            let receipt = try await core.resolveApproval(
+                hostId: ticket.id.host, ticketId: ticket.id.value, approvalRevision: revision,
+                paramHash: ticket.parameterHash, decision: decision, authenticateBiometric: needsSignature
+            ).resolution(ticket.id)
+            approvalReceipts[ticket.id] = receipt
+            return receipt
+        } catch {
+            throw recordFailure(error, host: ticket.id.host)
+        }
     }
 
     func stop(_ target: PeerMobileKit.StopTarget, requestID: UUID) async throws -> StopState {
-        let receipt = try await core.requestRemoteStop(hostId: target.host, requestId: requestID.uuidString.lowercased(),
+        try await remote(target.host) {
+            let receipt = try await core.stopRemoteRun(hostId: target.host, requestId: requestID.uuidString.lowercased(),
                                                        runId: target.runID, attemptId: target.attemptID)
-        switch receipt {
-        case let .requested(id) where UUID(uuidString: id) == requestID: return .requested(requestID)
-        case let .stopped(id) where UUID(uuidString: id) == requestID: return .stopped(requestID)
-        default: return .unknown(requestID)
+            switch receipt {
+            case let .requested(id) where UUID(uuidString: id) == requestID: return .requested(requestID)
+            case let .stopped(id) where UUID(uuidString: id) == requestID: return .stopped(requestID)
+            default: return .unknown(requestID)
+            }
         }
+    }
+
+    func handoffPreview(source: HostedID, target: EngineOption) async throws -> ContextHandoffPack {
+        try await remote(source.host) {
+            let rows = try core.structuredSnapshot(hostId: source.host)
+            guard let thread = rows.lazy.compactMap({ row -> ConversationProjection? in
+                guard case let .conversation(item) = row.projection, item.conversationId == source.value else { return nil }
+                return item
+            }).first else { throw MobileFailure.stale }
+            let request = HandoffTarget(workspaceId: thread.workspaceId, sourceConversationId: source.value,
+                                        targetInstanceId: target.id, targetModel: nil, targetEffort: nil)
+            let receipt = try await core.handoffPreview(hostId: source.host, target: request)
+            return try receipt.mobilePack(source: source, workspace: thread.workspaceId, target: target)
+        }
+    }
+
+    func commitHandoff(_ pack: ContextHandoffPack, operationID: UUID) async throws -> HostedID {
+        let host = pack.source.host
+        return try await remote(host) {
+            guard let workspace = pack.workspaceID, let revision = UInt64(pack.targetRevision) else {
+                throw MobileFailure.stale
+            }
+            let request = HandoffTarget(workspaceId: workspace, sourceConversationId: pack.source.value,
+                                        targetInstanceId: pack.target.id, targetModel: nil, targetEffort: nil)
+            let receipt = try await core.handoffCommit(hostId: host, target: request, sourceRevision: pack.sourceRevision,
+                                                      targetRevision: revision, operationId: operationID.uuidString.lowercased())
+            guard !receipt.conversationId.isEmpty, receipt.conversationId != pack.source.value,
+                  receipt.lockedRuntime.instanceId == pack.target.id else { throw MobileFailure.outcomeUnknown }
+            await syncAfterReceipt(host)
+            return HostedID(host, receipt.conversationId)
+        }
+    }
+
+    func releaseIdleProcesses(_ host: String) async throws {
+        try await remote(host) {
+            let receipt = try await core.releaseRuntimePool(hostId: host, instanceId: nil)
+            hosts[host]?.diagnostic = "已释放 \(receipt.releasedCount) 个空闲进程，\(receipt.skippedBusyCount) 个仍在运行。"
+            await syncAfterReceipt(host)
+        }
+    }
+
+    func listPairedDevices(_ host: String) async throws -> [PairedDeviceStatus] {
+        try await remote(host) {
+            try await core.listPairedDevices(hostId: host).map { device in
+                let link: HostLink? = switch device.channel {
+                case .lan: .lan
+                case .direct: .direct
+                case .relay: .relay
+                case nil: nil
+                }
+                return PairedDeviceStatus(id: device.deviceId, name: device.deviceName,
+                                          pairedAt: Date(milliseconds: device.pairedAtMs),
+                                          lastActiveAt: Date(milliseconds: device.lastActiveAtMs),
+                                          link: link, activeConnections: device.activeConnections)
+            }
+        }
+    }
+
+    func revoke(_ host: String) async throws {
+        guard let device = hosts[host]?.deviceID else { throw MobileFailure.stale }
+        try await revokePairedDevice(HostedID(host, device))
+    }
+
+    func revokePairedDevice(_ device: HostedID) async throws {
+        try await remote(device.host) {
+            let receipt = try await core.revokePairedDevice(hostId: device.host, deviceId: device.value)
+            guard receipt.deviceId == device.value else { throw MobileFailure.outcomeUnknown }
+            guard receipt.revoked else { throw MobileFailure.stale }
+            if device.value == hosts[device.host]?.deviceID { markRevoked(device.host) }
+        }
+    }
+
+    @discardableResult func registerPushSubscription(_ host: String, apnsDeviceToken: Data) async throws -> Bool {
+        try await remote(host) {
+            guard !apnsDeviceToken.isEmpty, let pushKeys, try pushKeys.read(host) != nil else {
+                throw MobileFailure.storage
+            }
+            return try await core.registerPushSubscription(hostId: host, platform: .apns,
+                                                           devicePushToken: apnsDeviceToken.map { String(format: "%02x", $0) }.joined())
+        }
+    }
+
+    @discardableResult func unregisterPushSubscription(_ host: String) async throws -> Bool {
+        try await remote(host) { try await core.unregisterPushSubscription(hostId: host) }
+    }
+
+    private func syncAfterReceipt(_ host: String) async {
+        do { _ = try await core.syncStructured(hostId: host) }
+        catch { _ = recordFailure(error, host: host) }
+    }
+
+    private func ensureConnected(_ host: String) throws {
+        if hosts[host]?.revoked == true { throw MobileFailure.deviceRevoked }
+        guard hosts[host]?.link != nil else { throw MobileFailure.offline }
+    }
+
+    private func remote<T>(_ host: String, _ operation: () async throws -> T) async throws -> T {
+        do {
+            try ensureConnected(host)
+            return try await operation()
+        } catch { throw recordFailure(error, host: host) }
+    }
+
+    private func markRevoked(_ host: String) {
+        hosts[host]?.revoked = true
+        hosts[host]?.link = nil
+        hosts[host]?.latencyMS = nil
+        hosts[host]?.diagnostic = MobileFailure.deviceRevoked.localizedDescription
+        do {
+            try pushKeys?.remove(host)
+            if let data = try credentials.read(host) {
+                var credential = try JSONDecoder().decode(Credential.self, from: data)
+                if credential.revoked != true {
+                    credential.revoked = true
+                    try credentials.write(JSONEncoder().encode(credential), account: host)
+                }
+            }
+        } catch {
+            hosts[host]?.diagnostic = MobileFailure.deviceRevoked.localizedDescription + " " + MobileFailure.storage.localizedDescription
+        }
+    }
+
+    private func recordFailure(_ error: Error, host: String) -> Error {
+        let failure = presentationError(error)
+        switch failure as? MobileFailure {
+        case .deviceRevoked: markRevoked(host)
+        case .offline:
+            hosts[host]?.link = nil
+            hosts[host]?.latencyMS = nil
+            hosts[host]?.diagnostic = failure.localizedDescription
+        default: break
+        }
+        return failure
     }
 
     func beginPairing(_ uri: String) async throws -> PairingPreview {
@@ -223,7 +385,7 @@ actor NativeCoreBridge: PeerCoreBridge {
         do {
             let offer = try parsePairingUri(uri: uri)
             let host = offer.hostId()
-            guard hosts[host] == nil else { throw MobileFailure.stale }
+            guard hosts[host] == nil || hosts[host]?.revoked == true else { throw MobileFailure.stale }
             let expires = Date(milliseconds: offer.expiresAtMs())
             for endpoint in offer.candidateEndpoints().sorted(by: { $0.priority < $1.priority }) {
                 try Task.checkCancellation()
@@ -288,6 +450,9 @@ actor NativeCoreBridge: PeerCoreBridge {
             } discard: { _ in }
             let credential = Credential(displayName: attempt.preview.hostName, grantBytes: try grant.exportCredential())
             try credentials.write(JSONEncoder().encode(credential), account: grant.hostId())
+            if hosts[grant.hostId()]?.revoked == true {
+                try await core.forgetGrant(hostId: grant.hostId())
+            }
             try await core.registerGrant(grant: grant)
             hosts[grant.hostId()] = HostStatus(id: grant.hostId(), name: credential.displayName, deviceID: grant.deviceId())
             provisionPushKey(grant)
@@ -330,7 +495,7 @@ private func bounded<Value: Sendable>(seconds: Double, operation: @escaping @Sen
 }
 
 extension Date {
-    fileprivate init(milliseconds: UInt64) {
+    init(milliseconds: UInt64) {
         self.init(timeIntervalSince1970: Double(milliseconds) / 1000)
     }
 }
@@ -353,11 +518,26 @@ private extension Endpoint {
     }
 }
 
-private func presentationError(_ error: Error) -> Error {
-    switch error {
+func presentationError(_ error: Error) -> Error {
+    if let remote = error as? RemoteOperationError {
+        return switch remote {
+        case .ConversationRuntimeLocked: MobileFailure.conversationRuntimeLocked
+        case .ApprovalStaleRevision: MobileFailure.approvalStaleRevision
+        case .BiometricAttestationRequired: MobileFailure.biometricAttestationRequired
+        case .BiometricAttestationReplayed: MobileFailure.biometricAttestationReplayed
+        case .DeviceRevoked: MobileFailure.deviceRevoked
+        case .HostUnreachable: MobileFailure.offline
+        case .Conflict, .NotFound: MobileFailure.stale
+        case .InvalidInput: MobileFailure.invalidInput
+        case .Denied, .CoreRejected: MobileFailure.denied
+        case .OutcomeUnknown: MobileFailure.outcomeUnknown
+        }
+    }
+    return switch error {
     case MobileError.Expired, MobileError.PairingUnavailable: MobileFailure.expired
     case MobileError.Offline, is URLError: MobileFailure.offline
-    case MobileError.Authentication, MobileError.Revoked, MobileError.Conflict: MobileFailure.denied
+    case MobileError.Revoked: MobileFailure.deviceRevoked
+    case MobileError.Authentication, MobileError.Conflict: MobileFailure.denied
     case MobileError.Invalid: MobileFailure.invalidInput
     case MobileError.Storage: MobileFailure.storage
     default: error
@@ -381,14 +561,6 @@ private extension MobileSnapshot {
         func projection(_ value: PeerMobileBindings.Projection) -> PeerMobileKit.Projection {
             .init(id: HostedID(value.hostId, value.id), title: value.title, detail: value.detail)
         }
-        func ledger(_ value: LedgerSnapshot) -> Ledger {
-            Ledger(value.today.compactMap {
-                guard let amount = Decimal(string: $0.amount, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
-                return PeerMobileKit.LedgerEntry(currency: $0.currency, amount: amount,
-                                                isSubscriptionReference: $0.subscriptionEquivalent)
-            })
-        }
-
         state.colleagues.colleagues = colleagues.colleagues.map(projection)
         state.colleagues.matters = colleagues.matters.map(projection)
         state.conversation.threads = conversation.conversations.map(projection)
@@ -425,11 +597,12 @@ private extension MobileSnapshot {
         state.hosts.hosts = hostsEngines.hosts.map {
             var status = HostStatus(id: $0.hostId, name: $0.hostId)
             status.lastSync = $0.lastSyncedAtMs.map(Date.init(milliseconds:))
+            status.eventSeq = $0.lastSeenSeq
             return status
         }
         state.hosts.engines = hostsEngines.runtimes.map(projection)
-        state.hosts.ledger = ledger(hostsEngines.aggregate)
-        state.hosts.hostLedgers = Dictionary(hostsEngines.hostLedgers.map { ($0.hostId, ledger($0.ledger)) },
+        state.hosts.ledger = hostsEngines.aggregate.mobileLedger
+        state.hosts.hostLedgers = Dictionary(hostsEngines.hostLedgers.map { ($0.hostId, $0.ledger.mobileLedger) },
                                               uniquingKeysWith: { current, _ in current })
         return state
     }

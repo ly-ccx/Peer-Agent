@@ -35,8 +35,9 @@ fun PeerApp(
     val current = snapshot.threads.firstOrNull { it.id.hostId == selectedHost && it.id.id == selectedThread }
         ?: snapshot.threads.firstOrNull { selectedThread == null && (hostId == null || it.id.hostId == hostId) }
     fun openConversation(id: HostedId) {
-        selectedHost = id.hostId
-        selectedThread = id.id
+        val target = snapshot.colleagues.firstOrNull { it.id == id }?.conversation ?: id
+        selectedHost = target.hostId
+        selectedThread = target.id
         tab = Tab.Conversation
     }
 

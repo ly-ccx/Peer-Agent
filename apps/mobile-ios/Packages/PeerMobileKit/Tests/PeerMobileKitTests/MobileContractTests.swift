@@ -144,6 +144,57 @@ import Testing
         #expect(model.state.approvals.resolved.first?.alreadyResolved == true)
     }
 
+    @MainActor @Test func unreachableThreadRetryRestoresDraftAndMutationIdentity() async throws {
+        let bridge = ContractBridge()
+        let target = HostedID("studio", "thread")
+        let engine = EngineOption(id: "codex", generation: "g1", label: "Codex", models: [], kind: .codex)
+        var state = MobileState()
+        state.conversation.engineBindings[target] = .empty(nil)
+        state.conversation.eligibleEngines[target] = [engine]
+        await bridge.setSnapshot(state)
+        let suite = "mobile-retry-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = MobileModel(bridge: bridge, defaults: defaults)
+        first.open(target)
+        await first.refresh()
+        first.selectEngine(engine)
+        first.draft = "保留给这个线程"
+        await bridge.setSendFailure(.draftOffline)
+        await first.send()
+        #expect(first.draft == "保留给这个线程")
+        #expect(first.errorMessage == MobileFailure.draftOffline.localizedDescription)
+
+        let restored = MobileModel(bridge: bridge, defaults: defaults)
+        restored.open(target)
+        await restored.refresh()
+        await bridge.setSendFailure(nil)
+        await restored.send()
+        let sends = await bridge.sends
+        #expect(sends.count == 2)
+        #expect(sends.first?.target == target)
+        #expect(sends.first?.mutation == sends.last?.mutation)
+        #expect(sends.first?.engine == engine && sends.last?.engine == engine)
+        #expect(restored.draft.isEmpty)
+    }
+
+    @MainActor @Test func newerApprovalRevisionRejectsTheOldCardWithoutSubmitting() async {
+        let bridge = ContractBridge()
+        var original = ticket(.low, eligible: false)
+        original.approvalRevision = "old"
+        var current = original
+        current.approvalRevision = "new"
+        var snapshot = MobileState()
+        snapshot.approvals.pending = [current]
+        await bridge.setSnapshot(snapshot)
+        let model = MobileModel(bridge: bridge)
+        await model.refresh()
+        await model.approve(original, choice: .allowOnce)
+        #expect(await bridge.decisions.isEmpty)
+        #expect(model.state.approvals.pending.first?.approvalRevision == "new")
+        #expect(model.errorMessage == MobileFailure.approvalStaleRevision.localizedDescription)
+    }
+
     @Test func diffPreservesCodeThatLooksLikeAPathHeaderAndHandlesQuotedPaths() throws {
         let diff = DiffDocument("""
             diff --git "a/long path.swift" "b/long path.swift"
@@ -210,13 +261,20 @@ private actor ContractBridge: PeerCoreBridge {
     private var state = MobileState()
     private var biometricMode = BiometricMode.pass
     private(set) var decisions: [ApprovalChoice] = []
+    private(set) var sends: [(target: HostedID, mutation: UUID, engine: EngineOption?)] = []
+    private var sendFailure: MobileFailure?
+
+    func setSendFailure(_ failure: MobileFailure?) { sendFailure = failure }
 
     func setSnapshot(_ value: MobileState) { state = value }
     func setOnline(_ value: Bool) { online = value }
     func setBiometricMode(_ mode: BiometricMode) { biometricMode = mode }
     func snapshot() async throws -> MobileState { state }
     func isOnline(host: String) async -> Bool { online }
-    func enqueue(target: HostedID, text: String, mutationID: UUID, engine: EngineOption?, model: String?) async throws {}
+    func enqueue(target: HostedID, text: String, mutationID: UUID, engine: EngineOption?, model: String?) async throws {
+        sends.append((target, mutationID, engine))
+        if let sendFailure { throw sendFailure }
+    }
     func withdraw(_ message: HostedID) async throws {}
     func reconcile(_ message: HostedID, dispatchID: String) async throws {}
     func approve(_ ticket: ApprovalTicket, choice: ApprovalChoice, useHardwareAttestation: Bool) async throws -> ApprovalResolution {

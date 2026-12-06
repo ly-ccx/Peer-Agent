@@ -1,5 +1,6 @@
 package app.peer.mobile
 
+import java.util.UUID
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +50,17 @@ private fun ThreadContent(
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var chosenEngine by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenModel by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftMutationId by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftEngineId by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftModel by rememberSaveable { mutableStateOf<String?>(null) }
+    fun updateDraft(next: TextFieldValue) {
+        if (next.text != draft.text) {
+            draftMutationId = null
+            draftEngineId = null
+            draftModel = null
+        }
+        draft = next
+    }
     var destination by remember { mutableStateOf<Engine?>(null) }
     var preview by remember { mutableStateOf<HandoffPack?>(null) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
@@ -60,6 +72,7 @@ private fun ThreadContent(
     var sheetFeedback by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var stopBusy by remember { mutableStateOf(false) }
+    val stopRequestId = rememberSaveable(thread?.run?.runId, thread?.run?.attemptId) { UUID.randomUUID().toString() }
     var stopReceipt by remember(thread?.run) { mutableStateOf<StopResult?>(null) }
     val engines = engineChoices(thread, snapshot.engines)
     val engine = thread?.lock ?: engines.firstOrNull { it.id.id == chosenEngine }
@@ -99,7 +112,7 @@ private fun ThreadContent(
     if (artifact != null) {
         NativeDiffScreen(artifact, { artifactId = null }) { file ->
             val text = (draft.text.takeIf(String::isNotBlank)?.plus("\n") ?: "") + "关于 `$file`："
-            draft = TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length))
+            updateDraft(TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length)))
             artifactId = null
         }
         return
@@ -119,6 +132,16 @@ private fun ThreadContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (thread == null) item { EmptyBody("配对宿主机后，从同事列表打开对话") }
+            thread?.handoffOrigin?.let { origin ->
+                if (snapshot.threads.any { it.id == origin }) item("handoff-origin") {
+                    Chip("查看交接来源", icon = Glyph.Forward) { openThread(origin) }
+                }
+            }
+            thread?.handoffDestination?.let { destination ->
+                if (snapshot.threads.any { it.id == destination }) item("handoff-destination") {
+                    Chip("打开交接后的对话", icon = Glyph.Forward) { openThread(destination) }
+                }
+            }
             items(thread?.messages.orEmpty(), key = { it.id }) { message ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = if (message.fromUser) Alignment.CenterEnd else Alignment.CenterStart) {
                     Ink(
@@ -139,7 +162,7 @@ private fun ThreadContent(
             items(thread?.diffs.orEmpty(), key = { "diff-${it.id}" }) { diff ->
                 DiffPreview(diff) { artifactId = diff.id }
             }
-            items(snapshot.outbox.filter { it.id.hostId == thread?.id?.hostId && it.targetId == thread?.id?.id }, key = { "outbox-${it.id.id}" }) { entry ->
+            items(snapshot.outbox.filter { it.id.hostId == thread?.id?.hostId && (it.targetId == thread?.id?.id || it.targetId == thread?.workspaceId) }, key = { "outbox-${it.id.id}" }) { entry ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Ink("${if (entry.withdrawable) "待发送" else "等待宿主机回执"} · ${entry.text}", modifier = Modifier.weight(1f))
                     if (entry.withdrawable) Chip("撤回") {
@@ -166,11 +189,11 @@ private fun ThreadContent(
                         null -> run.label
                     }, 12, modifier = Modifier.weight(1f),
                 )
-                Keycap("停止", enabled = !stopBusy && stopReceipt == null, background = frost.stop, ink = androidx.compose.ui.graphics.Color.White) {
+                Keycap("停止", enabled = !stopBusy && (stopReceipt == null || stopReceipt == StopResult.Unknown), background = frost.stop, ink = androidx.compose.ui.graphics.Color.White) {
                     stopBusy = true
                     scope.launch {
                         try {
-                            when (val result = bridge.stop(thread.id, run)) {
+                            when (val result = bridge.stop(thread.id, run, stopRequestId)) {
                                 is Reply.Ok -> stopReceipt = result.value
                                 is Reply.Failed -> feedback = result.reason.text
                             }
@@ -187,12 +210,13 @@ private fun ThreadContent(
                     Box(Modifier.weight(1f)) {
                         val label = when {
                             !thread.engineStateKnown -> "等待宿主机提供引擎状态"
+                            thread.readOnly -> "只读 · 交接上下文…"
                             thread.lock != null -> "${thread.lock.label} · 已锁定 · 交接上下文…"
                             else -> engine?.label ?: "选择引擎"
                         }
                         ComposerControl(label, enabled = thread.engineStateKnown) {
                             sheetFeedback = null
-                            sheet = if (thread.lock != null) ConversationSheet.Handoff else ConversationSheet.Engines
+                            sheet = if (thread.lock != null || thread.readOnly) ConversationSheet.Handoff else ConversationSheet.Engines
                         }
                     }
                     if (thread.engineStateKnown) {
@@ -205,7 +229,7 @@ private fun ThreadContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicTextField(
-                    value = draft, onValueChange = { draft = it }, modifier = Modifier.weight(1f),
+                    value = draft, onValueChange = ::updateDraft, modifier = Modifier.weight(1f),
                     enabled = thread != null,
                     textStyle = TextStyle(color = frost.ink, fontSize = 13.sp, lineHeight = 18.sp),
                     cursorBrush = SolidColor(frost.ink), maxLines = 5,
@@ -218,16 +242,26 @@ private fun ThreadContent(
                 )
                 Box(
                     Modifier.size(48.dp).semantics { contentDescription = "发送" }.clickable(
-                        enabled = thread != null && draft.text.isNotBlank() && draft.composition == null && !sending,
+                        enabled = thread != null && !thread.readOnly && draft.text.isNotBlank() && draft.composition == null && !sending,
                         role = Role.Button,
                     ) click@{
                         val source = thread ?: return@click
                         val sent = draft
+                        val mutationId = draftMutationId ?: UUID.randomUUID().toString().also {
+                            draftMutationId = it
+                            draftEngineId = engine?.takeIf { source.lock == null || model != null }?.id?.id
+                            draftModel = model
+                        }
+                        val request = SendMessage(source.id, sent.text, draftEngineId?.let { HostedId(source.id.hostId, it) },
+                            draftModel, mutationId)
                         sending = true
                         scope.launch {
                             try {
-                                when (val result = bridge.enqueue(SendMessage(source.id, sent.text, engine?.id, model))) {
-                                    is Reply.Ok -> if (draft == sent) draft = TextFieldValue()
+                                when (val result = bridge.enqueue(request)) {
+                                    is Reply.Ok -> {
+                                        if (draftMutationId == mutationId) updateDraft(TextFieldValue())
+                                        feedback = null
+                                    }
                                     is Reply.Failed -> feedback = result.reason.text
                                 }
                             } finally { sending = false }

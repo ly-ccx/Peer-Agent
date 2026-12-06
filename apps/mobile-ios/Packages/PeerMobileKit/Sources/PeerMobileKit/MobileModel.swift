@@ -13,7 +13,11 @@ public final class MobileModel {
     public var thread: HostedID?
     public var draft: String {
         get { thread.flatMap { drafts[$0] } ?? "" }
-        set { if let thread { drafts[thread] = newValue } }
+        set {
+            guard let thread, drafts[thread] != newValue else { return }
+            draftAttempts.removeValue(forKey: thread)
+            drafts[thread] = newValue
+        }
     }
     public private(set) var state = MobileState()
     public private(set) var pendingApprovals: Set<HostedID> = []
@@ -28,8 +32,9 @@ public final class MobileModel {
     @ObservationIgnored private let bridge: any PeerCoreBridge
     @ObservationIgnored private let defaults: UserDefaults?
     private var drafts: [HostedID: String] = [:] {
-        didSet { persist(drafts.map { SavedDraft(target: $0.key, text: $0.value) }, key: "mobile.drafts") }
+        didSet { persistDrafts() }
     }
+    @ObservationIgnored private var draftAttempts: [HostedID: DraftAttempt] = [:]
     private var modelSelections: [HostedID: String] = [:]
     private var engineSelections: [HostedID: EngineOption] = [:]
     @ObservationIgnored private var readRevision: UInt64 = 0
@@ -39,6 +44,13 @@ public final class MobileModel {
     private struct SavedDraft: Codable {
         let target: HostedID
         let text: String
+        let attempt: DraftAttempt?
+    }
+
+    private struct DraftAttempt: Codable {
+        let id: UUID
+        let engine: EngineOption?
+        let model: String?
     }
 
     public init(bridge: any PeerCoreBridge, defaults: UserDefaults? = nil) {
@@ -49,7 +61,13 @@ public final class MobileModel {
         }
         if let data = defaults?.data(forKey: "mobile.drafts"), let saved = try? JSONDecoder().decode([SavedDraft].self, from: data) {
             drafts = Dictionary(saved.map { ($0.target, $0.text) }, uniquingKeysWith: { _, last in last })
+            draftAttempts = Dictionary(saved.compactMap { row in row.attempt.map { (row.target, $0) } },
+                                       uniquingKeysWith: { _, last in last })
         }
+    }
+
+    private func persistDrafts() {
+        persist(drafts.map { SavedDraft(target: $0.key, text: $0.value, attempt: draftAttempts[$0.key]) }, key: "mobile.drafts")
     }
 
     private func persist(_ value: some Encodable, key: String) {
@@ -83,7 +101,7 @@ public final class MobileModel {
     }
 
     public func open(_ target: HostedID) {
-        thread = target
+        thread = state.colleagues.colleagues.first { $0.id == target }?.conversation ?? target
         tab = .conversation
     }
 
@@ -106,15 +124,25 @@ public final class MobileModel {
         let input = draft
         let binding = engineBinding
         let selection: EngineOption? = if case let .empty(option) = binding { option } else { nil }
-        let model = selectedModel
+        let engine = selection ?? (selectedModel == nil ? nil : binding.engine)
         defer { sending.remove(target) }
-        if case .readOnly = binding { show(MobileFailure.denied); return }
+        if case .readOnly = binding { show(MobileFailure.conversationRuntimeLocked); return }
+        let attempt = draftAttempts[target] ?? DraftAttempt(id: UUID(), engine: engine, model: selectedModel)
+        draftAttempts[target] = attempt
+        persistDrafts()
         do {
-            try await bridge.enqueue(target: target, text: input, mutationID: UUID(),
-                                     engine: selection, model: model)
-            if drafts[target] == input { drafts.removeValue(forKey: target) }
+            try await bridge.enqueue(target: target, text: input, mutationID: attempt.id,
+                                     engine: attempt.engine, model: attempt.model)
+            if draftAttempts[target]?.id == attempt.id {
+                draftAttempts.removeValue(forKey: target)
+                drafts.removeValue(forKey: target)
+            }
+            errorMessage = nil
             await refresh()
-        } catch { show(error) }
+        } catch {
+            show(error)
+            if (error as? MobileFailure) == .conversationRuntimeLocked { await refresh() }
+        }
     }
 
     public func updateOutbox(_ entry: OutboxEntry) async {
@@ -202,15 +230,20 @@ public final class MobileModel {
     }
 
     public func approve(_ ticket: ApprovalTicket, choice: ApprovalChoice, completedSlide: Bool = false) async {
-        guard state.approvals.pending.contains(where: { $0.id == ticket.id && $0.parameterHash == ticket.parameterHash }),
-              pendingApprovals.insert(ticket.id).inserted else { return }
+        guard state.approvals.pending.contains(where: {
+            $0.id == ticket.id && $0.parameterHash == ticket.parameterHash && $0.approvalRevision == ticket.approvalRevision
+        }) else { show(MobileFailure.approvalStaleRevision); return }
+        guard pendingApprovals.insert(ticket.id).inserted else { return }
         defer { pendingApprovals.remove(ticket.id) }
         do {
             let receipt = try await ApprovalFlow.submit(ticket, choice: choice, completedSlide: completedSlide, through: bridge)
             guard receipt.id == ticket.id else { throw MobileFailure.stale }
             readRevision += 1
             state.approvals.archive(receipt)
-        } catch { show(error) }
+        } catch {
+            show(error)
+            if (error as? MobileFailure) == .approvalStaleRevision { await refresh() }
+        }
     }
 
     public func stop(thread: HostedID, target: StopTarget) async {
@@ -223,7 +256,10 @@ public final class MobileModel {
         }
         stopStates[target] = .sending(request)
         do { stopStates[target] = try await bridge.stop(target, requestID: request) }
-        catch { stopStates[target] = .rejected; show(error) }
+        catch {
+            stopStates[target] = (error as? MobileFailure) == .outcomeUnknown ? .unknown(request) : .rejected
+            show(error)
+        }
     }
 
     public func beginPairing(_ uri: String) async throws -> PairingPreview {

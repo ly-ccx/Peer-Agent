@@ -101,6 +101,13 @@ public struct ConversationTabView: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if let origin = conversations.handoffOrigins[target], conversations.threads.contains(where: { $0.id == origin }) {
+                        Button("查看交接来源") { model.open(origin) }.buttonStyle(FrostButton(role: .chip))
+                    }
+                    if let destination = conversations.handoffDestinations[target],
+                       conversations.threads.contains(where: { $0.id == destination }) {
+                        Button("打开交接后的对话") { model.open(destination) }.buttonStyle(FrostButton(role: .chip))
+                    }
                     ForEach(messages) { message in
                         HStack(spacing: 0) {
                             if message.isUser { Spacer(minLength: 28) }
@@ -128,7 +135,10 @@ public struct ConversationTabView: View {
                         .font(.subheadline)
                     }
                     ForEach(conversations.diffs.filter { $0.id.host == target.host }) { row in diffPreview(row) }
-                    ForEach(conversations.outbox.filter { $0.target == target && $0.status != .withdrawn }) { outbox in
+                    ForEach(conversations.outbox.filter { entry in
+                        entry.status != .withdrawn && (entry.target == target ||
+                            (entry.target.host == target.host && entry.target.value == conversations.workspaces[target]))
+                    }) { outbox in
                         outboxRow(outbox)
                     }
                     Color.clear.frame(height: 1).id("transcript-end").accessibilityHidden(true)

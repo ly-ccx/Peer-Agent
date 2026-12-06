@@ -17,6 +17,10 @@ public protocol PeerCoreBridge: Sendable {
     func cancelPairing(_ pairingID: UUID) async
     func revoke(_ host: String) async throws
     func releaseIdleProcesses(_ host: String) async throws
+    func listPairedDevices(_ host: String) async throws -> [PairedDeviceStatus]
+    func revokePairedDevice(_ device: HostedID) async throws
+    @discardableResult func registerPushSubscription(_ host: String, apnsDeviceToken: Data) async throws -> Bool
+    @discardableResult func unregisterPushSubscription(_ host: String) async throws -> Bool
 }
 
 public extension PeerCoreBridge {
@@ -30,6 +34,14 @@ public extension PeerCoreBridge {
 
     func revoke(_ host: String) async throws { throw MobileFailure.featureUnavailable }
     func releaseIdleProcesses(_ host: String) async throws { throw MobileFailure.featureUnavailable }
+    func listPairedDevices(_ host: String) async throws -> [PairedDeviceStatus] { throw MobileFailure.featureUnavailable }
+    func revokePairedDevice(_ device: HostedID) async throws { throw MobileFailure.featureUnavailable }
+    @discardableResult func registerPushSubscription(_ host: String, apnsDeviceToken: Data) async throws -> Bool {
+        throw MobileFailure.featureUnavailable
+    }
+    @discardableResult func unregisterPushSubscription(_ host: String) async throws -> Bool {
+        throw MobileFailure.featureUnavailable
+    }
 }
 
 public struct ApprovalSlide: Equatable, Sendable {

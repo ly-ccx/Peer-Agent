@@ -86,7 +86,7 @@ internal class FixtureBridge : PeerCoreBridge {
         }
         return Reply.Ok(ApprovalResult("Mac Studio", true))
     }
-    override suspend fun stop(thread: HostedId, run: ActiveRun) = Reply.Ok(StopResult.Requested)
+    override suspend fun stop(thread: HostedId, run: ActiveRun, requestId: String) = Reply.Ok(StopResult.Requested)
     override suspend fun chooseModel(thread: HostedId, engine: HostedId, model: String): Reply<Unit> {
         if (engine != codex.id) return Reply.Failed(Failure.Invalid)
         state.update { it.copy(threads = listOf(base.copy(model = model))) }
