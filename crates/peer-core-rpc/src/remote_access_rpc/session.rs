@@ -178,11 +178,18 @@ impl RemoteAccess {
                 let changed = self.revoke_local(&input)?;
                 let receipt = serde_json::from_value(self.revoke_receipt(&input, changed)?)
                     .map_err(|_| Error::Invalid)?;
-                let _ = timeout(
-                    Duration::from_millis(10),
-                    session.write_final_revocation(wire, receipt),
-                )
+                let _ = timeout(Duration::from_millis(10), async {
+                    session.write_final_revocation(wire, receipt).await?;
+                    if relay_id.is_some() {
+                        // Closing the host link also closes its relay peer.
+                        // Give the already queued receipt a bounded egress
+                        // window while this session's authorization is off.
+                        let _ = wire.receive().await;
+                    }
+                    Ok::<_, Error>(())
+                })
                 .await;
+                self.wake.notify_one();
                 return Err(Error::Revoked);
             }
             tokio::select! {

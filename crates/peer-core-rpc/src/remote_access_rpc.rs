@@ -581,9 +581,7 @@ impl RemoteAccess {
         {
             return Err(Error::Invalid);
         }
-        let changed = self.registry.revoke_device(&input.device_id)?;
-        self.wake.notify_one();
-        Ok(changed)
+        self.registry.revoke_device(&input.device_id)
     }
 
     fn revoke_receipt(&self, input: &RevokeDevice, changed: bool) -> Result<Value> {
@@ -601,6 +599,7 @@ impl RemoteAccess {
     async fn revoke(&self, input: RevokeDevice) -> Result<Value> {
         // Publish the durable device fence before contacting the relay.
         let changed = self.revoke_local(&input)?;
+        self.wake.notify_one();
         self.retire_routes(|route| route_belongs_to(route, &input.device_id))
             .await?;
         self.revoke_receipt(&input, changed)

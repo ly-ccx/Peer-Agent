@@ -176,6 +176,7 @@ impl RemoteAccess {
             RemoteRequest::RevokePairedDevice { device_id } => {
                 let input = RevokeDevice { device_id };
                 let changed = self.revoke_local(&input)?;
+                self.wake.notify_one();
                 let receipt = self.revoke_receipt(&input, changed)?;
                 Ok(RemoteResponse::DeviceRevocation(parse(receipt)?))
             }

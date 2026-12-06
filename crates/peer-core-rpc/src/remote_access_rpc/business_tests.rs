@@ -603,6 +603,17 @@ async fn tls_relay_transports_real_d3_without_exposing_business_frames() {
         RemoteResponse::Dispatch(peer_client_core::DispatchReceipt::Acknowledged { .. })
     ));
     let push_key = grant.push_key();
+    let revoked = remote(
+        &mut channel,
+        &mut wire,
+        RemoteRequest::RevokePairedDevice {
+            device_id: PHONE.into(),
+        },
+    )
+    .await;
+    assert!(matches!(revoked, RemoteResponse::DeviceRevocation(receipt)
+        if receipt.revoked && receipt.device_id == PHONE));
+    assert!(timeout(DEADLINE, wire.receive()).await.unwrap().is_err());
     relay.assert_ciphertext(&[
         message.as_bytes(),
         b"sealed-bot-display-marker",
