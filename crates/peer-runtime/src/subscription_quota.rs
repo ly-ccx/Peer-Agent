@@ -3,14 +3,13 @@
 //! Shares the native `ModelOAuth` credential store and pinned `Network` transport
 //! (system proxy + trusted roots) without spawning any Node/Bun process.
 
-use crate::{CancellationToken, model_config, model_oauth::ModelOAuth, network::Network};
+use crate::{CancellationToken, model_config, model_oauth::ModelOAuth, usage_snapshot::transport};
 use peer_protocol::{JsonLimits, decode_json_bounded};
-use reqwest::{Method, Url};
+use reqwest::Method;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 const MAX_QUOTA_BODY_BYTES: usize = 512 * 1024;
-const QUOTA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +42,7 @@ struct QuotaTarget {
     auth_method: String,
     group_id: String,
     model_entry_id: String,
+    account: Option<String>,
 }
 
 fn find_quota_target(home: &Path, provider_id: &str) -> Option<QuotaTarget> {
@@ -84,6 +84,7 @@ fn find_quota_target(home: &Path, provider_id: &str) -> Option<QuotaTarget> {
         auth_method: auth_method.to_owned(),
         group_id,
         model_entry_id,
+        account: text(channel, "oauthAccountId").map(str::to_owned),
     })
 }
 
@@ -110,20 +111,59 @@ pub async fn fetch_subscription_windows(
     provider_id: &str,
     cancel: &CancellationToken,
 ) -> Option<Vec<SubscriptionQuotaSnapshot>> {
-    let target = find_quota_target(home, provider_id)?;
-    let config = model_config::read(&home.join("llm-providers.json")).ok()?;
+    fetch_windows(home, provider_id, cancel, None).await.ok()
+}
+
+pub(crate) async fn read_usage_windows(
+    home: &Path,
+    provider_id: &str,
+    stamp: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<SubscriptionQuotaSnapshot>, &'static str> {
+    fetch_windows(home, provider_id, cancel, Some(stamp)).await
+}
+
+async fn fetch_windows(
+    home: &Path,
+    provider_id: &str,
+    cancel: &CancellationToken,
+    stamp: Option<&str>,
+) -> Result<Vec<SubscriptionQuotaSnapshot>, &'static str> {
+    let target = find_quota_target(home, provider_id).ok_or("subscription_unavailable")?;
+    let config = model_config::read(&home.join("llm-providers.json"))
+        .map_err(|_| "account_state_unavailable")?;
     let binding = model_config::ModelBinding::new(
         home,
         &config,
         &json!({ "modelProviderId": target.model_entry_id }),
     )
-    .ok()?;
+    .map_err(|_| "account_changed")?;
     let cred_key = format!("model/{}/oauth-tokens", target.group_id);
-    let oauth = ModelOAuth::load(home, &cred_key, &target.auth_method, binding, cancel)
-        .await
-        .ok()?;
-    let access = oauth.access(cancel).await.ok()?;
-    let network = Network::new().ok()?;
+    let access = if let Some(stamp) = stamp {
+        let access = crate::model_oauth::read_usage_access(
+            home,
+            &cred_key,
+            &target.auth_method,
+            &binding,
+            cancel,
+        )
+        .await?;
+        if target
+            .account
+            .as_ref()
+            .is_some_and(|id| access.account.as_ref() != Some(id))
+            || !peer_store::usage_accounts::UsageAccounts::source_revision(home)
+                .is_ok_and(|current| current == stamp)
+        {
+            return Err("account_changed");
+        }
+        access
+    } else {
+        let oauth = ModelOAuth::load(home, &cred_key, &target.auth_method, binding, cancel)
+            .await
+            .map_err(|_| "auth_expired")?;
+        oauth.access(cancel).await.map_err(|_| "auth_expired")?
+    };
 
     match target.auth_method.as_str() {
         "oauth_chatgpt" => {
@@ -139,8 +179,7 @@ pub async fn fetch_subscription_windows(
                 headers.push(("ChatGPT-Account-ID".to_owned(), account_id.to_owned()));
                 headers.push(("chatgpt-account-id".to_owned(), account_id.to_owned()));
             }
-            let bytes = request_bytes(
-                &network,
+            let bytes = transport::request(
                 Method::GET,
                 "https://chatgpt.com/backend-api/wham/usage",
                 &headers,
@@ -148,8 +187,11 @@ pub async fn fetch_subscription_windows(
                 cancel,
             )
             .await?;
-            let val = decode_bounded_json(&bytes)?;
-            let limits = val.get("rate_limit").or_else(|| val.get("rateLimit"))?;
+            let val = decode_bounded_json(&bytes).ok_or("invalid_vendor_response")?;
+            let limits = val
+                .get("rate_limit")
+                .or_else(|| val.get("rateLimit"))
+                .ok_or("invalid_vendor_response")?;
             let mut windows = Vec::new();
             for (snake, camel) in [
                 ("primary_window", "primaryWindow"),
@@ -163,7 +205,9 @@ pub async fn fetch_subscription_windows(
                     }
                 }
             }
-            (!windows.is_empty()).then_some(windows)
+            (!windows.is_empty())
+                .then_some(windows)
+                .ok_or("invalid_vendor_response")
         }
         "oauth_grok" => {
             let headers = vec![
@@ -185,8 +229,7 @@ pub async fn fetch_subscription_windows(
                 ),
                 ("User-Agent".to_owned(), "PeerAgent/1.0".to_owned()),
             ];
-            let bytes = request_bytes(
-                &network,
+            let bytes = transport::request(
                 Method::POST,
                 "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig",
                 &headers,
@@ -194,58 +237,12 @@ pub async fn fetch_subscription_windows(
                 cancel,
             )
             .await?;
-            parse_grok_grpc_web(provider_id, &bytes).map(|w| vec![w])
+            parse_grok_grpc_web(provider_id, &bytes)
+                .map(|w| vec![w])
+                .ok_or("invalid_vendor_response")
         }
-        _ => None,
+        _ => Err("subscription_unavailable"),
     }
-}
-
-pub(crate) async fn request_bytes(
-    network: &Network,
-    method: Method,
-    raw_url: &str,
-    headers: &[(String, String)],
-    body: Option<Vec<u8>>,
-    cancel: &CancellationToken,
-) -> Option<Vec<u8>> {
-    let url = Url::parse(raw_url).ok()?;
-    let client = network
-        .prepare(&url, cancel)
-        .await
-        .ok()?
-        .builder
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(QUOTA_REQUEST_TIMEOUT)
-        .build()
-        .ok()?;
-    let mut req = client.request(method, url).header("connection", "close");
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(payload) = body {
-        req = req.body(payload);
-    }
-    let mut resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return None,
-        res = tokio::time::timeout(QUOTA_REQUEST_TIMEOUT, req.send()) => res.ok()?.ok()?,
-    };
-    if !resp.status().is_success() {
-        return None;
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return None,
-        res = resp.chunk() => res.ok()?,
-    } {
-        if out.len().saturating_add(chunk.len()) > MAX_QUOTA_BODY_BYTES {
-            return None;
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Some(out)
 }
 
 pub(crate) fn decode_bounded_json(bytes: &[u8]) -> Option<Value> {
@@ -260,6 +257,20 @@ pub(crate) fn decode_bounded_json(bytes: &[u8]) -> Option<Value> {
     )
     .ok()
     .map(|d| d.value)
+}
+
+pub(crate) fn normalized_reset(value: &str) -> Option<String> {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let date = OffsetDateTime::parse(value, &Rfc3339).ok().or_else(|| {
+        let seconds = value.parse::<i64>().ok()?;
+        let seconds = if seconds >= 100_000_000_000 {
+            seconds / 1000
+        } else {
+            seconds
+        };
+        OffsetDateTime::from_unix_timestamp(seconds).ok()
+    })?;
+    date.format(&Rfc3339).ok()
 }
 
 fn extract_reset(v: &Value) -> Option<String> {

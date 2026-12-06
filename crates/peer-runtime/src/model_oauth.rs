@@ -98,6 +98,39 @@ pub(crate) struct Access {
     pub account: Option<String>,
     pub account_header: Option<String>,
 }
+/// Usage observations may read an already usable token. Account refresh and
+/// its credential CAS remain owned by the model/provider authorization flow.
+pub(crate) async fn read_usage_access(
+    home: &Path,
+    key: &str,
+    auth: &str,
+    binding: &ModelBinding,
+    cancel: &CancellationToken,
+) -> Result<Access, &'static str> {
+    binding.validate().map_err(|_| "account_changed")?;
+    let helper = HelperClient::for_home(home).map_err(|_| "account_state_unavailable")?;
+    let secret = helper
+        .get(key, cancel)
+        .await
+        .map_err(crate::usage_snapshot::credential_failure)?
+        .ok_or("auth_expired")?;
+    binding.validate().map_err(|_| "account_changed")?;
+    let token = Token::parse(secret.expose()).map_err(|_| "auth_expired")?;
+    token.validate_provider(auth).map_err(|_| "auth_expired")?;
+    token.ensure_ready().map_err(|_| "lock_busy")?;
+    if !token
+        .expires()
+        .is_some_and(|at| now_ms().is_ok_and(|now| now < at))
+    {
+        return Err("auth_expired");
+    }
+    Ok(Access {
+        secret: token.access().map_err(|_| "auth_expired")?,
+        account: token.account(),
+        account_header: None,
+    })
+}
+
 pub(crate) struct ModelOAuth {
     helper: HelperClient,
     key: String,

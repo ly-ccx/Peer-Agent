@@ -14,6 +14,13 @@ pub struct AccountGeneration {
     pub account_usage_revision: String,
 }
 
+pub struct OfficialSnapshotKey<'a> {
+    pub channel: &'a str,
+    pub mode: &'a str,
+    pub scope: &'a str,
+    pub revision: &'a str,
+}
+
 pub struct UsageAccounts {
     db: Connection,
 }
@@ -33,7 +40,10 @@ impl UsageAccounts {
           CREATE TABLE IF NOT EXISTS samples(instance TEXT,channel TEXT,scope TEXT,revision TEXT,window TEXT,unit TEXT,reset TEXT,
             observed INTEGER,used INTEGER,PRIMARY KEY(instance,channel,scope,revision,window,unit,reset));
           CREATE TABLE IF NOT EXISTS interruptions(instance TEXT,channel TEXT,scope TEXT,revision TEXT,
-            attempt TEXT,observed INTEGER,receipt TEXT,PRIMARY KEY(instance,channel,scope,revision,attempt));")?;
+            attempt TEXT,observed INTEGER,receipt TEXT,PRIMARY KEY(instance,channel,scope,revision,attempt));
+          CREATE TABLE IF NOT EXISTS official_usage_snapshots(
+            channel TEXT, mode TEXT, scope TEXT NOT NULL, revision TEXT NOT NULL,
+            observed INTEGER NOT NULL, observation TEXT NOT NULL, PRIMARY KEY(channel,mode));")?;
         Ok(Self { db })
     }
     pub fn source_revision(home: &Path) -> Result<String> {
@@ -63,6 +73,95 @@ impl UsageAccounts {
         guard.finish()?;
         Ok(generation)
     }
+    /// Cache entries are disposable projections. Scope/revision are opaque local
+    /// identity, never a credential or a claimed upstream account ID.
+    pub fn official_snapshot(
+        &self,
+        key: OfficialSnapshotKey<'_>,
+    ) -> Result<Option<(i64, serde_json::Value)>> {
+        let row: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT observed,observation FROM official_usage_snapshots
+             WHERE channel=?1 AND mode=?2 AND scope=?3 AND revision=?4",
+                params![key.channel, key.mode, key.scope, key.revision],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(at, value)| serde_json::from_str(&value).ok().map(|value| (at, value))))
+    }
+
+    pub fn save_official_snapshot(
+        &mut self,
+        home: &Path,
+        stamp: &str,
+        key: OfficialSnapshotKey<'_>,
+        observed: i64,
+        observation: &serde_json::Value,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::source_revision(home)? != stamp {
+            return Err(crate::StoreError::VersionChanged.into());
+        }
+        tx.execute(
+            "INSERT INTO official_usage_snapshots VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(channel,mode) DO UPDATE SET scope=excluded.scope,
+             revision=excluded.revision, observed=excluded.observed, observation=excluded.observation
+             WHERE official_usage_snapshots.revision != excluded.revision
+                OR official_usage_snapshots.observed <= excluded.observed",
+            params![key.channel, key.mode, key.scope, key.revision, observed, serde_json::to_string(observation)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The directory read is bounded and version checked. It never waits for a
+    /// writer's lock. The caller fences publication against both source files.
+    pub fn snapshot_channel(
+        &mut self,
+        home: &Path,
+        channel: &str,
+        stamp: &str,
+    ) -> Result<(Option<AccountGeneration>, bool)> {
+        let config = ModelConfigStore::new(home).read()?.value;
+        let row = config["channels"].as_array().and_then(|list| {
+            list.iter()
+                .find(|v| v["id"] == channel || v["groupId"] == channel)
+        });
+        let account = row
+            .and_then(|v| v["oauthAccountId"].as_str())
+            .filter(|id| !id.is_empty() && id.len() <= 256);
+        let api_binding = row
+            .is_some_and(|v| v["authMethod"] == "api_key" && v["apiKeyConfigured"] == true)
+            && std::fs::symlink_metadata(home.join("credentials.vault.json"))
+                .is_ok_and(|meta| meta.is_file());
+        let generation = match account {
+            // Keep the guarded generation writer used by run admission; known
+            // current generations need only a SQLite read.
+            Some(_) => match self.db.query_row(
+                "SELECT scope,revision FROM generations WHERE instance='local:peer' AND channel=?1 AND stamp=?2",
+                params![channel, stamp],
+                |r| Ok(AccountGeneration { account_scope: r.get(0)?, account_usage_revision: r.get(1)? }),
+            ).optional()? {
+                Some(generation) => Some(generation),
+                None => self.peer_channel(home, channel)?,
+            },
+            None => {
+                let has_generation: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM generations WHERE instance='local:peer' AND channel=?1)",
+                    [channel], |r| r.get(0),
+                )?;
+                if has_generation { self.peer_channel(home, channel)? } else { None }
+            }
+        };
+        if Self::source_revision(home)? != stamp {
+            return Err(crate::StoreError::VersionChanged.into());
+        }
+        Ok((generation, api_binding))
+    }
+
     fn observe(
         &mut self,
         instance: &str,
@@ -218,6 +317,54 @@ impl UsageAccounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn official_cache_survives_reopen_only_for_the_same_binding_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("llm-providers.json"), serde_json::json!({
+            "version":2,"models":[],"channels":[{"id":"go","authMethod":"api_key","apiKeyConfigured":true}]
+        }).to_string()).unwrap();
+        let vault = root.join("credentials.vault.json");
+        std::fs::write(&vault, "synthetic first vault revision").unwrap();
+        let first = UsageAccounts::source_revision(root).unwrap();
+        let key = |revision| OfficialSnapshotKey {
+            channel: "go",
+            mode: "both",
+            scope: "binding",
+            revision,
+        };
+        let observation = serde_json::json!({"windows":[{"id":"weekly","remainingPercent":37}]});
+        {
+            let mut db = UsageAccounts::open(root).unwrap();
+            assert_eq!(
+                db.snapshot_channel(root, "go", &first).unwrap(),
+                (None, true)
+            );
+            db.save_official_snapshot(root, &first, key(&first), 100, &observation)
+                .unwrap();
+        }
+        let mut db = UsageAccounts::open(root).unwrap();
+        assert_eq!(
+            db.official_snapshot(key(&first)).unwrap(),
+            Some((100, observation.clone()))
+        );
+        std::fs::write(vault, "synthetic changed vault revision").unwrap();
+        let next = UsageAccounts::source_revision(root).unwrap();
+        assert_ne!(first, next);
+        assert!(db.official_snapshot(key(&next)).unwrap().is_none());
+        db.save_official_snapshot(root, &next, key(&next), 101, &observation)
+            .unwrap();
+        assert!(
+            db.save_official_snapshot(root, &first, key(&first), 102, &observation)
+                .is_err()
+        );
+        assert_eq!(
+            db.official_snapshot(key(&next)).unwrap(),
+            Some((101, observation))
+        );
+        assert!(db.official_snapshot(key(&first)).unwrap().is_none());
+    }
+
     #[test]
     fn changed_account_or_revision_discards_late_samples_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
