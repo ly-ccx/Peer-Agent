@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mobileVersionFields } from './mobile-version.mjs';
 import { shellHelpVersions } from './native-cli/shell-help-versions.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -87,6 +88,16 @@ for (const [packageName, manifestPath] of cargoPackages) {
   }
   if (!new RegExp(`name = "${packageName}"\\nversion = "${expected}"`, 'm').test(cargoLock)) {
     errors.push(`Cargo.lock: expected ${packageName} ${expected}`);
+  }
+}
+
+for (const { file, key, pattern, expected: value, max } of mobileVersionFields(expected)) {
+  const content = readFileSync(join(root, file), 'utf8');
+  const matches = [...content.matchAll(pattern)];
+  if (matches.length !== 1) {
+    errors.push(`${file}: expected exactly one valid ${key}`);
+  } else if ((value && matches[0][2] !== value) || (max && Number(matches[0][2]) > max)) {
+    errors.push(`${file}: expected ${key} ${value ?? `at most ${max}`}, got ${matches[0][2]}`);
   }
 }
 

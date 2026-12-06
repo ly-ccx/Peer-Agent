@@ -124,7 +124,11 @@ peer skills save-from-prompt --help
 
 文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
-连接模型即可使用 Peer 内置引擎。在「设置 → AI → 执行引擎」检测 Codex CLI、Claude Code、OpenCode 等本机引擎，配置 ACP 并管理独立账号实例。可为项目 Bot 选择可用引擎，或在桌面输入区仅为下一轮切换。Codex 与 Claude Code 需要批准的工具操作可在 Peer 中审批。[执行引擎指南](docs/docs.html#execution-engines)
+连接模型即可使用 Peer 内置引擎。在 **设置 → AI → 执行引擎** 管理独立的 Codex CLI、Claude Code 和 OpenCode 等 ACP 实例。项目 Bot 的新对话首次发送时锁定所选引擎。切换时可审阅最多 8 KB 的上下文并交接到新对话，也可开空白对话。全局 Peer 使用内置引擎。[执行引擎指南](docs/docs.html#execution-engines)
+
+项目 Bot 可将工作委派给使用其他引擎的子 Worker。**工作现场**在任务书中汇集阻塞、外部链接、执行接棒和结案决定。托管工作区执行安全检查。电脑操控默认关闭，待执行助手完成实机验收。[工作现场指南](docs/docs.html#working) · [桌面安全指南](docs/docs.html#desktop-security)
+
+原生 **iOS 和 Android Beta** 通过桌面端的 **远程访问** 连接宿主。在桌面开启接入后用手机扫码，再核对两端安全码。真机硬件与正式推送仍待验收或交付。[远程访问指南](docs/docs.html#remote-access)
 
 点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」，查看配额窗口、重置时间、每日活动与渠道预算。在「设置 → 使用统计」可进一步查看趋势、热力图和归因明细。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](docs/docs.html#usage-quotas)
 

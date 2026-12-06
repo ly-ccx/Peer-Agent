@@ -4,13 +4,12 @@ The repository builds the Kotlin 2 / Compose app on Ubuntu in the Peer Android w
 
 The device uses its Android Keystore StrongBox identity for pairing. QR and pasted invitations pass into the same Noise exchange and display the six-digit transcript fingerprint. Confirm on both the phone and host. The app persists the grant under an Android Keystore wrapping key. A user can cancel the exchange, and an expired invitation requires a new code on the host. A StrongBox-capable Android 9+ device is required for a real pairing.
 
-## Runtime boundary in this wave
+## Connected beta
 
-- The transport and pairing path use the actual UniFFI/AAR with Android NSD, WebSocket, and the existing binary relay protocol.
-- The daemon in #565 denies post-pairing business requests. The client displays the paired host and handles offline or denied operations without creating execution or approval receipts.
-- The current FFI supplies read-only snapshots, a durable outbox, approval attestation/submission, Stop, and local push decryption. It does not supply typed engine/model state, thread handoff, process release, device revocation, question responses, or push subscription. The bridge exposes explicit unavailable results for these seams until the host supports them. Devices can still be revoked from the existing daemon CLI.
-- Firebase needs deployment-specific Android resources. The direct service accepts an explicitly enabled host-provisioned route. Push delivery needs the upstream subscription and provisioned endpoints.
-- Fixture data is limited to JVM tests. Mock approvals and handoff receipts exercise the rendering and interaction states.
+- The native bridge uses UniFFI for encrypted pairing, direct or relayed connections, and structured host sync.
+- The daemon handles message dispatch, approval decisions, Stop, chat handoff, paired-device operations and idle engine process release. The client reports unavailable operations explicitly, including answering a remote question.
+- Firebase needs deployment-specific configuration. Full per-thread offline sending and production FCM delivery remain pending.
+- JVM fixtures exercise rendering and interaction states, including rejected approvals and handoffs.
 
 ## Verification
 

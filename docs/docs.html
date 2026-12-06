@@ -30,6 +30,8 @@
 <a data-i18n="docs.memory" href="#memory">Project memory</a>
 <a data-i18n="docs.evidence" href="#evidence">Delivery and evidence</a>
 <a data-i18n="docs.permissions" href="#permissions">Local permissions</a>
+<a data-i18n="docs.security" href="#desktop-security">Desktop execution security</a>
+<a data-i18n="docs.remote" href="#remote-access">Remote Access and mobile beta</a>
 <p data-i18n="docs.nav.extend">Reference</p>
 <a data-i18n="docs.model" href="#model">Models, engines and usage</a>
 <a data-i18n="docs.cli" href="#cli">Terminal and CLI</a>
@@ -77,6 +79,7 @@ peer</code></pre>
 <article class="doc-page" id="working">
 <h2 data-i18n="docs.working">Work with a Matter</h2>
 <p data-i18n="docs.working.body">Delegated work with a verifiable outcome normally starts a numbered Matter. Review its completion criteria, evidence, pending decisions and key progress in one place. Follow source links for execution details. Switch between full-width and split views with your draft intact.</p>
+<p data-i18n="docs.working.handoff">A main Bot can delegate to workers using a different engine. In the Matter, open blockers and external links, review an engine handoff for the next run, or resolve the closure checks. Force close requires confirmation and saves the blockers as they stood at closure.</p>
 <table><thead><tr><th data-i18n="docs.matter.section">Section</th><th data-i18n="docs.matter.content">What you can read</th></tr></thead><tbody><tr><td data-i18n="docs.matter.agreement">Agreement and deliverables</td><td data-i18n="docs.matter.agreement.body">Review the goal, completion criteria and expected outputs. For Git work, check the recorded repository, base branch and commit, and execution branch.</td></tr><tr><td data-i18n="docs.matter.execution">Execution and evidence</td><td data-i18n="docs.matter.execution.body">Runs, their statuses and available evidence. Open a Run to see its execution details and Coordination Log.</td></tr><tr><td data-i18n="docs.matter.discussion">Discussion and decisions</td><td data-i18n="docs.matter.discussion.body">A thread scoped to the Matter. Use it to comment, provide missing context or reply to a decision.</td></tr></tbody></table>
 <h3 data-i18n="docs.working.lanes">Read the Work Panel</h3>
 <ul>
@@ -133,6 +136,16 @@ peer</code></pre>
 <p data-i18n="docs.permission.model" class="callout">Peer manages project files, memory, credentials and permission records on your machine. A selected cloud provider receives the context admitted to its request, including any file excerpts you allow.</p>
 <p data-i18n="docs.permission.control">Check the action and target on the Desktop approval card. Deny the request, allow it once, or save a standing rule when eligible. Review or revoke standing rules under Settings → Permissions &amp; Approvals or in Bot Settings. If an action fails, open its tool result before resuming.</p>
 </article>
+<article class="doc-page" id="desktop-security">
+<h2 data-i18n="docs.security">Desktop execution security</h2>
+<p data-i18n="docs.security.sandbox">Desktop security settings show the isolation detected on your device. Managed workspaces block unsandboxed shell commands. Outbound access starts disabled and requires verified domain egress. Checks before dispatch, before and after tool use, before commit and before handoff block the action if verification fails. macOS has a limited single-process Seatbelt baseline. Native Claude Code shell stays off by default.</p>
+<p data-i18n="docs.security.computer">Computer Use is off by default while the executable helper awaits physical-machine validation. Its controls include a single-window allowlist and system permission checks. Password managers and other sensitive windows stay blocked. Browser tasks prefer the direct browser connection. On eligible hosts the status bar and ⌘⇧. on macOS or Ctrl+Shift+. on Windows/Linux stop Computer Use.</p>
+</article>
+<article class="doc-page" id="remote-access">
+<h2 data-i18n="docs.remote">Remote Access and mobile beta</h2>
+<p data-i18n="docs.remote.pair">Enable Remote Access on Desktop and generate a pairing QR code. Scan it with the native Peer app for iOS or Android and confirm that the six-digit security code matches on both devices. Use an encrypted direct connection on your local network, or configure an optional ciphertext-only relay. Revoke devices from Desktop. Remote Access starts off, with no external listener or local network advertisement.</p>
+<p data-i18n="docs.remote.beta">The SwiftUI and Jetpack Compose betas use the same Rust client core. Sync conversations and run status, handle supported approvals and stop remote work. The three-second pairing target still needs physical-device validation. Full per-thread offline sending and production APNs/FCM delivery are pending.</p>
+</article>
 <article class="doc-page" id="model">
 <h2 data-i18n="docs.model">Models, engines and usage</h2>
 <h3 data-i18n="docs.model.desktop" id="model-desktop">Add a Desktop provider</h3>
@@ -143,7 +156,8 @@ peer</code></pre>
 </ol>
 <h3 data-i18n="docs.model.engines" id="execution-engines">Choose an execution engine</h3>
 <p data-i18n="docs.model.engines.body">Connect a model to use the built-in Peer engine. Open Settings → AI → Execution Engines to detect local Codex CLI, Claude Code and ACP agents such as OpenCode, manage account instances and release idle processes. Instance details show models, permissions, directories and protocol diagnostics.</p>
-<p data-i18n="docs.model.engines.turn">Set an available engine in Project Bot Settings or use the composer picker to switch for the next turn. A restarted turn keeps its original engine. Review eligible Codex and Claude Code tool requests in Peer. Unsandboxed native Bash and PowerShell in Claude Code remain disabled pending OS-level sandboxing.</p>
+<p data-i18n="docs.model.engines.turn">Set a default in Project Bot Settings or choose an engine in a new chat. The first send locks that chat to its engine instance, and the model picker shows that engine’s models. To change engines, choose Hand off context to another engine, review up to 8 KB and confirm the new chat. You can also start an empty chat. Global Peer uses its built-in engine.</p>
+<p data-i18n="docs.model.engines.usage">Review eligible Codex and Claude Code tool requests in Peer. Some managed engines can also use approved model channels and MCP operations through Peer. Provider keys stay on the host, and actual charges are tracked per request in USD or CNY.</p>
 <h3 data-i18n="docs.model.usage" id="usage-quotas">Review Usage &amp; Quotas</h3>
 <p data-i18n="docs.model.usage.body">Click the activity icon next to Settings in the Desktop sidebar. Filter by period and engine to see quotas, resets and usage. Switch daily activity between costs and tokens, and hover over a day for details. Open Settings → Usage for the overview, trends, heatmap, attribution and data sources.</p>
 <p data-i18n="docs.model.usage.sources">Peer combines its own usage ledger with official subscription quotas, channel budgets and provider balances when available. OpenCode Go reports three live quota windows. Opt in from the dialog or Settings to let Peer read local Codex and Claude Code logs.</p>

@@ -124,7 +124,11 @@ Desktop and the native CLI/TUI share the same local Rust Core. The core builds f
 
 Files, project memory, credentials and permission records are managed on your machine. A cloud model receives the context Peer admits to its request. Shell input diagnostics identify rejected input so a worker can correct it, and recovery retains the record of interrupted work. Review the tool receipt when any outcome is uncertain.
 
-Connect a model to use the built-in Peer engine. In **Settings → AI → Execution Engines**, detect external engines such as Codex CLI, Claude Code and OpenCode, configure ACP and manage separate account instances. Choose an available engine for a Project Bot or switch it for the next turn from the composer. Review eligible Codex and Claude Code tool requests in Peer. [Execution engines guide](docs/docs.html#execution-engines)
+Connect a model to use the built-in Peer engine. **Settings → AI → Execution Engines** manages separate Codex CLI, Claude Code and ACP instances such as OpenCode. A Project Bot’s new chat locks its chosen engine on first send. To change engines, review and hand off up to 8 KB of context to a new chat, or open an empty chat. Global Peer uses the built-in engine. [Execution engines guide](docs/docs.html#execution-engines)
+
+A Project Bot can delegate to Workers using other engines. The **Work Panel** collects blockers, links, handoffs and closure decisions in the Matter. Managed workspaces apply execution checks. Computer Use is off by default while its helper awaits physical-machine acceptance. [Work Panel guide](docs/docs.html#working) · [Desktop security guide](docs/docs.html#desktop-security)
+
+The native **iOS and Android betas** connect to a desktop host through **Remote Access**. Enable access on Desktop, scan the pairing code and confirm the security code on both devices. Physical-device acceptance and production push delivery are pending. [Remote Access guide](docs/docs.html#remote-access)
 
 Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. See quota windows, reset times, daily activity and channel budgets. Open **Settings → Usage** for trends, a heatmap and attribution breakdowns. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
 
