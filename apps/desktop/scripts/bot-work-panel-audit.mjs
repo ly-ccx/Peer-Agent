@@ -46,10 +46,11 @@ function seedLedgerLinks(home, workspaceId, matterId, activeId) {
   // fixture. The production Rust host reads the same tables used by a real Bot.
   const db = new DatabaseSync(path.join(home, 'project-runtime', 'matters.sqlite'));
   try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    db.exec('BEGIN IMMEDIATE');
     const row = db.prepare('SELECT document FROM matters WHERE scope = ? AND matter_id = ?').get(workspaceId, matterId);
     const document = JSON.parse(row.document);
     const at = document.createdAt;
-    db.exec('BEGIN IMMEDIATE');
     const live = { sessionId: 'audit-active-run', followUpEpoch: 0, role: 'worker', state: 'running',
       executionMode: 'read_only_review', hostStatus: 'running', startedAt: at };
     db.prepare('INSERT INTO matter_session_owners (scope, session_id, matter_id) VALUES (?, ?, ?)').run(workspaceId, live.sessionId, activeId);
