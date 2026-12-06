@@ -268,7 +268,7 @@ pub(crate) fn normalize_meta(mut row: Value) -> Value {
 
     if !matches!(
         obj.get("role").and_then(Value::as_str),
-        Some("project_agent" | "work_session")
+        Some("project_agent" | "work_session" | "matter_thread")
     ) {
         obj.remove("role");
     }
