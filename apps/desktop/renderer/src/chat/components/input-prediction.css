@@ -36,7 +36,7 @@
   font-size: var(--ui-font-meta);
   cursor: pointer;
 }
-.input-prediction-accept:focus-visible { outline: 2px solid var(--azure-seal); outline-offset: 2px; }
+.input-prediction-accept:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
 .input-prediction-accept kbd { font: inherit; }
 .input-prediction-status {
   position: absolute;

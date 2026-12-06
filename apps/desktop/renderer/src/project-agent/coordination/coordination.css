@@ -109,7 +109,7 @@
 .bot-coordination-badge,
 .bot-coordination-disposition {
   padding-inline: var(--space-2);
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--paper-base);
   color: var(--graphite-soft);
@@ -261,7 +261,7 @@
 }
 
 .bot-coordination-reply textarea:focus-visible {
-  outline: 2px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: -2px;
 }
 

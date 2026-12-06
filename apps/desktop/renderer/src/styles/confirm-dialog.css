@@ -50,7 +50,7 @@
   }
 
   .pa-confirm-input:focus {
-    border-color: var(--ui-focus-glow);
+    border-color: var(--ui-focus-color);
   }
 
   .pa-confirm-input::placeholder {
@@ -158,7 +158,7 @@
   }
 
   .pa-confirm-btn:focus-visible {
-    outline: 2px solid var(--ui-focus-glow);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: 2px;
   }
 }

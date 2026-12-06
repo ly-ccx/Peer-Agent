@@ -20,7 +20,7 @@
 @media (prefers-reduced-motion: reduce) { .bot-reply-context > button { transition: none; } }
 .bot-work-row > summary > svg:last-child { transition: transform 160ms ease; }
 .bot-work-row[open] > summary > svg:last-child { transform: rotate(180deg); }
-.bot-reply-context > button:focus-visible, .bot-work-row summary:focus-visible, .bot-work-detail button:focus-visible, .bot-background-work > summary:focus-visible { outline: 1px solid var(--azure-seal); outline-offset: -1px; border-radius: var(--ui-radius-control); }
+.bot-reply-context > button:focus-visible, .bot-work-row summary:focus-visible, .bot-work-detail button:focus-visible, .bot-background-work > summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: -1px; border-radius: var(--ui-radius-control); }
 .bot-reply-details-slot { min-width: 0; }
 .bot-reply-details { padding: 2px 0 8px; min-width: 0; font-size: 12px; line-height: 1.45; }
 .bot-reply-details-note { margin: 0 0 16px; color: var(--graphite-mute); font-size: 11px; }

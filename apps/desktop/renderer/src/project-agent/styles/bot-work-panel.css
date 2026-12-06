@@ -120,7 +120,7 @@
 .bot-work-panel-count {
   min-width: 0;
   padding: 1px 8px;
-  border: 1px solid var(--ui-border-subtle);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--paper-hover);
   color: var(--graphite-soft);

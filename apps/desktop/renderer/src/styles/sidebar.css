@@ -122,9 +122,12 @@
   outline: none;
 }
 .sidebar-resizer:hover::after,
-.sidebar-resizer:focus-visible::after,
 .sidebar-resizer[data-active='true']::after {
   background: var(--azure-seal);
+}
+.sidebar-resizer:focus-visible::after {
+  width: var(--ui-focus-width);
+  background: var(--ui-focus-color);
 }
 /* 阻尼区视觉提示：宽度已拖到最小展开宽度以下、即将触发收起。 */
 .sidebar-resizer[data-damping='true']::after {
@@ -199,7 +202,7 @@
   color: var(--graphite-base);
 }
 .sidebar-search-icon-btn:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--azure-seal) 55%, transparent);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 1px;
 }
 .brand-wordmark {

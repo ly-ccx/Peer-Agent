@@ -34,7 +34,7 @@
 }
 
 .selection-action-toolbar button:focus-visible {
-  outline: 2px solid var(--ui-accent);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: -2px;
 }
 

@@ -169,7 +169,7 @@
   outline: none;
 }
 .pa-dropdown-search input:focus {
-  border-color: var(--azure-seal);
+  border-color: var(--ui-focus-color);
 }
 .pa-dropdown-tabs {
   display: grid;
@@ -180,7 +180,7 @@
   padding: 3px;
   border-radius: var(--ui-radius-control);
   background: var(--chrome-sunken);
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
 }
 .pa-dropdown-tab {
   min-height: 24px;

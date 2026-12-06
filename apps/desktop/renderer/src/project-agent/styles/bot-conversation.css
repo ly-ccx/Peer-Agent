@@ -612,7 +612,7 @@
 }
 
 .bot-inline-worker-row:focus-visible {
-  outline: 1.5px solid var(--azure-seal);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: -1px;
 }
 
@@ -1049,7 +1049,7 @@
 .bot-agent-open { flex-shrink: 0; opacity: 0; transition: opacity 140ms var(--za-ease-out); }
 .bot-agent-activity:hover { background: var(--control-fill-hover); }
 .bot-agent-activity:hover .bot-agent-open, .bot-agent-activity:focus-visible .bot-agent-open { opacity: 1; }
-.bot-agent-activity:focus-visible { outline: 2px solid var(--ui-focus-glow); outline-offset: 2px; }
+.bot-agent-activity:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
 
 .bot-question {
   box-sizing: border-box;
@@ -1138,7 +1138,7 @@
 }
 
 .bot-composer:focus-within {
-  border-color: var(--composer-focus-edge);
+  border-color: var(--ui-focus-color);
 }
 
 .bot-quote-chip {
@@ -1502,7 +1502,7 @@
 .bot-attachment-text-preview header { display: flex; align-items: start; justify-content: space-between; gap: var(--space-3); }
 .bot-attachment-text-preview h2 { overflow-wrap: anywhere; }
 .bot-attachment-text-preview pre { max-height: 65dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.bot-attachment-preview:focus-visible, .bot-attachment-image:focus-visible { outline: 2px solid var(--ui-focus-ring); outline-offset: 2px; }
+.bot-attachment-preview:focus-visible, .bot-attachment-image:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
 
 .bot-evidence-preview { width: min(640px, 95vw); overflow: auto; padding: var(--space-4); }
 .bot-resource-feedback-cards { display: flex; flex-direction: column; gap: var(--space-2); max-height: calc(var(--ui-control-height) * 6); overflow: auto; }

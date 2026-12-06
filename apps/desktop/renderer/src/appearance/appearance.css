@@ -178,7 +178,7 @@
   .palette-select-trigger:focus-visible,
   .palette-select-trigger[aria-expanded='true'] {
     outline: none;
-    border-color: var(--azure-seal);
+    border-color: var(--ui-focus-color);
   }
 
   .palette-select-value {
@@ -341,7 +341,7 @@
 
   .appearance-color-hex:focus {
     outline: none;
-    border-color: var(--azure-seal);
+    border-color: var(--ui-focus-color);
   }
 
   /* 统一 settings list 卡 */

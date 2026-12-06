@@ -257,7 +257,7 @@
   align-items: center;
   padding: 1px 6px;
   border-radius: var(--ui-radius-pill);
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   background: var(--paper-sheet);
   color: var(--graphite-soft);
   font-size: 10px;
@@ -267,7 +267,6 @@
 }
 
 .bot-cap-tag.is-accent {
-  border-color: var(--azure-seal);
   color: var(--azure-seal);
 }
 
@@ -394,7 +393,7 @@
   display: inline-flex;
   align-items: center;
   padding: 3px 9px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--paper-sheet);
   color: var(--graphite-soft);

@@ -271,6 +271,38 @@ test('tokens.css maintains A×G dual-tier activation tokens and monotonic concen
   }
 });
 
+test('Paper and Obsidian focus tokens stay neutral and visible on their adjacent surfaces', () => {
+  const tokensCss = stripComments(readFileSync(new URL('./tokens.css', import.meta.url), 'utf8'));
+  const palettes = [
+    { selector: ':root {', surfaces: ['#FAFAFB', '#FFFFFF', '#EFEFF1'], minimum: 3.5 },
+    { selector: '[data-theme="dark"] {', surfaces: ['#19191C', '#212125', '#151518'], minimum: 4.5 },
+  ];
+  for (const { selector, surfaces, minimum } of palettes) {
+    const block = extractCssBlock(tokensCss, selector);
+    assert.equal(readTokenValue(block, '--za-focus'), 'var(--ui-focus-glow)', selector);
+    assert.equal(readTokenValue(block, '--ui-selected-border'),
+      'color-mix(in srgb, var(--graphite-base) 30%, transparent)', selector);
+    for (const token of ['--ui-focus-color', '--ui-focus-glow', '--ui-focus-ring']) {
+      const value = readTokenValue(block, token) ?? '';
+      const channels = value.match(/^rgba\((\d+),\s*(\d+),\s*(\d+),\s*(0?\.\d+)\)$/);
+      assert.ok(channels, `${selector} ${token} must define a neutral RGBA color directly`);
+      const [r, g, b, alpha] = channels.slice(1).map(Number) as [number, number, number, number];
+      assert.ok(Math.max(r, g, b) <= 255 && Math.max(r, g, b) - Math.min(r, g, b) <= 7,
+        `${selector} ${token} has a visible hue`);
+      if (token !== '--ui-focus-color') continue;
+      for (const surface of surfaces) {
+        const blended = parseHexRgb(surface).map((background, i) =>
+          Math.round(background + ([r, g, b][i]! - background) * alpha).toString(16).padStart(2, '0'));
+        const contrast = contrastRatio(surface, `#${blended.join('')}`);
+        assert.ok(contrast >= minimum, `${selector} on ${surface}: ${contrast.toFixed(2)}:1`);
+      }
+    }
+  }
+  const globalFocus = extractCssBlock(tokensCss, ':where(button, [role="button"], a, select, summary, input, textarea, [contenteditable], [tabindex]):focus-visible');
+  assert.match(globalFocus, /outline:\s*var\(--ui-focus-width\) solid var\(--ui-focus-color\)/);
+  assert.equal(readTokenValue(extractCssBlock(tokensCss, '@media (forced-colors: active)'), '--ui-focus-color'), 'Highlight');
+});
+
 // ─── Full-Repo CSS Ratchet Gate ────────────────────────────────────────────────
 
 test('desktop renderer CSS obeys Peer Frost v2 token protocol without expanding legacy debt', (t) => {

@@ -234,7 +234,7 @@
   --shadow-panel: 0 2px 12px rgba(26, 29, 33, 0.06);
   --shadow-xs: none;
   --shadow-drag: 0 4px 16px rgba(26, 29, 33, 0.10);
-  --ui-focus-glow: rgba(59, 127, 171, 0.25);
+  --ui-focus-glow: rgba(26, 27, 30, 0.14);
   /* 弹窗专用磨砂：浅色主题不能整块发白，面板采样顶部浮条的 blur，但用更薄的冷灰玻璃和明确边界。 */
   --glass-modal-scrim: color-mix(in srgb, var(--chrome-sunken) 30%, transparent);
   --glass-modal-background:
@@ -375,8 +375,8 @@
   --ui-control-height-compact: 2rem;
   --ui-target-min: 1.5rem;
   --ui-focus-width: 2px;
-  --ui-focus-offset: 3px;
-  --ui-focus-color: var(--azure-seal);
+  --ui-focus-offset: 2px;
+  --ui-focus-color: rgba(26, 27, 30, 0.56);
 
   --ui-font-dense-label: 10px;
   --ui-font-caption-small: 0.65625rem;
@@ -406,7 +406,6 @@
   --composer-corner: var(--control-corner);
   --composer-surface: color-mix(in srgb, var(--paper-sheet) 72%, var(--control-fill) 28%);
   --composer-edge: color-mix(in srgb, var(--graphite-base) 7%, transparent);
-  --composer-focus-edge: color-mix(in srgb, var(--graphite-base) 18%, transparent);
 
   /* 统一同心圆角阶梯（严格满足 R_outer = R_inner + padding）：
    *   4 细节/微标，8 紧凑控件，10 普通控件与列表行，12 内嵌预览块，
@@ -434,9 +433,9 @@
   --ui-accent-hover: color-mix(in srgb, var(--ui-accent) 86%, var(--za-text));
   --ui-accent-soft: color-mix(in srgb, var(--ui-accent) 14%, transparent);
   --ui-accent-muted: color-mix(in srgb, var(--ui-accent) 28%, var(--za-text-faint));
-  --ui-focus-ring: color-mix(in srgb, var(--ui-accent) 34%, transparent);
+  --ui-focus-ring: rgba(26, 27, 30, 0.18);
   --ui-selected-bg: color-mix(in srgb, var(--ui-accent) 16%, transparent);
-  --ui-selected-border: color-mix(in srgb, var(--ui-accent) 72%, var(--za-line));
+  --ui-selected-border: color-mix(in srgb, var(--graphite-base) 30%, transparent);
   --ui-border-subtle: color-mix(in srgb, var(--za-line) 78%, transparent);
   --ui-border-default: color-mix(in srgb, var(--chrome-hairline-strong) 65%, transparent);
   --ui-border-strong: var(--za-line-strong);
@@ -597,7 +596,10 @@
   --bot-keycap-azure: #1D6B96;
   --bot-keycap-danger: #8C334C;
   --paper-thread-glow: rgba(93, 156, 191, 0.04);
-  --ui-focus-glow: rgba(93, 156, 191, 0.30);
+  --ui-focus-color: rgba(242, 243, 245, 0.60);
+  --ui-focus-glow: rgba(242, 243, 245, 0.16);
+  --ui-focus-ring: rgba(242, 243, 245, 0.22);
+  --ui-selected-border: color-mix(in srgb, var(--graphite-base) 30%, transparent);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.30), 0 12px 30px rgba(0, 0, 0, 0.34);
   --shadow-card-hover: 0 2px 5px rgba(0, 0, 0, 0.34), 0 18px 42px rgba(0, 0, 0, 0.44);
   --shadow-card-active: 0 1px 3px rgba(0, 0, 0, 0.34), 0 9px 24px rgba(0, 0, 0, 0.38);
@@ -756,7 +758,6 @@
   --state-danger-soft: rgba(210, 15, 57, 0.12);
   --state-denied: #6C6F85;
   --state-info: #1E66F5;      /* blue */
-  --ui-focus-glow: rgba(30, 102, 245, 0.30);
   --paper-thread-glow: rgba(30, 102, 245, 0.03);
 
   /* --za-* 别名层（组件实际消费） */
@@ -792,7 +793,7 @@
   --za-sidebar-thread-active-bg: var(--glass-chrome-hover);
   --za-sidebar-active-border: #BCC0CC;
   --za-inset-highlight: #FFFFFF;
-  --za-focus: rgba(30, 102, 245, 0.30);
+  --za-focus: var(--ui-focus-glow);
   --za-scrollbar-thumb: rgba(156, 160, 176, 0.45);
   --za-popover-bg: #EFF1F5;
   --za-header-bg: #E6E9EF;
@@ -864,7 +865,6 @@
   --state-danger-soft: rgba(243, 139, 168, 0.14);
   --state-denied: #6C7086;
   --state-info: #89B4FA;      /* blue */
-  --ui-focus-glow: rgba(137, 180, 250, 0.30);
   --paper-thread-glow: rgba(137, 180, 250, 0.05);
 
   /* --za-* 别名层（组件实际消费） */
@@ -900,7 +900,7 @@
   --za-sidebar-thread-active-bg: var(--glass-chrome-hover);
   --za-sidebar-active-border: #585B70;
   --za-inset-highlight: #181825;
-  --za-focus: rgba(137, 180, 250, 0.30);
+  --za-focus: var(--ui-focus-glow);
   --za-scrollbar-thumb: rgba(108, 112, 134, 0.40);
   --za-popover-bg: #181825;
   --za-header-bg: #181825;
@@ -937,26 +937,19 @@ html[data-font-scale="large"] {
   font-size: 112.5%;
 }
 
-/* ─────────────────────────────────────────────────────────────
- *  焦点环（红线 6：键盘可达性）
- *  纪律：
- *    - 小尺寸交互原子（button / select / link）— azure outline
- *    - 大尺寸输入容器（composer / contenteditable）— 用 :focus-within
- *      让父容器的 hairline 升级到 graphite-base，避免大块 azure 硬直角破坏冷面
- * ───────────────────────────────────────────────────────────── */
-button:focus-visible,
-[role="button"]:focus-visible,
-a:focus-visible,
-select:focus-visible,
-[tabindex]:focus-visible:not(input):not(select):not(textarea):not([contenteditable]) {
-  outline: 2px solid var(--azure-seal);
-  outline-offset: 2px;
+/* Composite inputs use their own :focus-within indicator when they suppress the native outline. */
+@layer base {
+  :where(button, [role="button"], a, select, summary, input, textarea, [contenteditable], [tabindex]):focus-visible {
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
+  }
 }
 
-/* textarea / contenteditable：azure 硬框在大区块上视觉过重，交给父容器示意 */
-textarea:focus-visible,
-[contenteditable]:focus-visible {
-  outline: none;
+@media (forced-colors: active) {
+  :root,
+  [data-theme="dark"] {
+    --ui-focus-color: Highlight;
+  }
 }
 
 ::selection {
