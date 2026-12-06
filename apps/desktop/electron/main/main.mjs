@@ -23,7 +23,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import os from 'node:os';
 const execFileAsync = promisify(execFile);
@@ -3895,7 +3895,7 @@ async function startRecoveryAndAppearance() {
   setDockIcon();
   // Dock image installation performs synchronous AppKit work. Give Main a
   // turn before starting the local runtime in the next composition phase.
-  await yieldToEventLoop();
+  await wait(0);
   const onNativeThemeUpdated = () => {
     const appearance = settingsStore.getAll().appearance;
     if (appearance?.mode !== 'system') return;
@@ -4017,7 +4017,7 @@ function startLocalRuntime() {
 async function startDesktopAffordances() {
   // BrowserWindow creation and tray installation both enter AppKit. Allow
   // pending timers and IPC to run between these startup phases.
-  await yieldToEventLoop();
+  await wait(0);
   const owner = {
     name: 'desktop-affordances',
     dispose: () => {
@@ -4134,7 +4134,7 @@ async function startDesktopAffordances() {
 }
 
 async function startBackgroundWork() {
-  await yieldToEventLoop();
+  await wait(0);
   // 首窗和 IPC ready 后再启动非关键后台工作；失败只降级，不影响 Desktop 可用性。
   void providerConfigurationApplicationService.scheduleMissingPricingBackfill('startup');
   void createShellEnvSnapshot().catch((err) => {
@@ -4274,7 +4274,8 @@ const desktopCompositionRoot = hasSingleInstanceLock ? createDesktopCompositionR
     { name: 'desktop-ipc', start: () => registerDesktopIpcHost() },
     {
       name: 'first-main-window',
-      start: () => {
+      start: async () => {
+        await wait(0);
         const mainWindow = createWindow();
         return {
           name: 'first-main-window',
