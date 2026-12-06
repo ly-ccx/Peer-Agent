@@ -39,6 +39,39 @@ async function selectAppearance(page, appearance) {
   await botThemeOption(page, appearance).click();
   await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, appearance);
   await page.locator('.settings-nav-header button').click();
+  await page.locator('.settings-nav-header').waitFor({ state: 'hidden' });
+}
+
+async function waitForCapturePaint(page, theme) {
+  await page.waitForFunction(expected => document.documentElement.dataset.theme === expected, theme);
+  await page.evaluate(async () => {
+    // A committed theme attribute can precede paint in the hidden window.
+    void getComputedStyle(document.body).backgroundColor;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+}
+
+function sampleCapturePixels(app, png) {
+  return app.evaluate(({ nativeImage }, encoded) => {
+    const image = nativeImage.createFromBuffer(Buffer.from(encoded, 'base64'));
+    const { width, height } = image.getSize();
+    const pixels = image.toBitmap();
+    let samples = 0, opaqueSamples = 0, brightSamples = 0;
+    let minBrightness = 255, maxBrightness = 0;
+    for (let y = 16; y < height; y += 32) {
+      for (let x = 16; x < width; x += 32) {
+        samples++;
+        const offset = (width * y + x) * 4;
+        if (pixels[offset + 3] !== 255) continue;
+        opaqueSamples++;
+        const brightness = Math.min(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
+        minBrightness = Math.min(minBrightness, brightness);
+        maxBrightness = Math.max(maxBrightness, brightness);
+        if (brightness >= 180) brightSamples++;
+      }
+    }
+    return { samples, opaqueSamples, brightSamples, minBrightness, maxBrightness };
+  }, png.toString('base64'));
 }
 
 function seedLedgerLinks(home, workspaceId, matterId, activeId) {
@@ -116,11 +149,25 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
   await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 900);
   const audit = report.workPanelAudit = { captures: [], measurements: {} };
-  const capture = async name => {
-    await assertHidden();
-    const png = await page.screenshot({ path: path.join(directory, name), scale: 'device', animations: 'disabled' });
-    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2880, 1800]);
-    audit.captures.push({ name, width: 2880, height: 1800, sha256: createHash('sha256').update(png).digest('hex') });
+  const capture = async (name, theme = 'dark') => {
+    const rejectedFrames = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assertHidden();
+      await waitForCapturePaint(page, theme);
+      const png = await page.screenshot({ scale: 'device', animations: 'disabled' });
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2880, 1800]);
+      const pixels = await sampleCapturePixels(app, png);
+      const visible = pixels.opaqueSamples > pixels.samples / 2 && pixels.maxBrightness - pixels.minBrightness >= 20;
+      const lightSurface = theme !== 'light' || pixels.brightSamples > pixels.samples / 3;
+      if (visible && lightSurface) {
+        writeFileSync(path.join(directory, name), png);
+        audit.captures.push({ name, theme, width: 2880, height: 1800, pixels, rejectedFrames,
+          sha256: createHash('sha256').update(png).digest('hex') });
+        return;
+      }
+      rejectedFrames.push(pixels);
+    }
+    assert.fail(`${name}: no usable ${theme} frame after retry (${JSON.stringify(rejectedFrames)})`);
   };
   await selectAppearance(page, 'dark');
   await checkWorkPanelShortcut({ page });
@@ -238,7 +285,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   await detail.locator('.matter-detail-scroll').evaluate(node => { node.scrollTop = 0; });
   await selectAppearance(page, 'light');
   audit.measurements.paperDossierContrast = await dossierContrast();
-  await capture('paper-matter-dossier-thin.png');
+  await capture('paper-matter-dossier-thin.png', 'light');
   await selectAppearance(page, 'dark');
   await detail.getByRole('button', { name: '静默备注', exact: true }).click();
   await composer.fill('只记录此条备注。');
