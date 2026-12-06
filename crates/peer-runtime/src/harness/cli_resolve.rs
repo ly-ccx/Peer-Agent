@@ -514,10 +514,6 @@ fn check_discovery(discovery: &RuntimeDiscoverySpec) -> Result<(), &'static str>
     }
 }
 
-pub(super) fn check_installed(engine: EngineCli) -> Result<(), &'static str> {
-    check_discovery(engine.discovery())
-}
-
 pub(super) fn refresh_shell_path() {
     #[cfg(unix)]
     shell::refresh();

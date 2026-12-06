@@ -6,14 +6,14 @@ use peer_runtime::harness::{
     HarnessRole, HarnessRuntime, HarnessTranscript,
 };
 
-const MAX_REPLY_BYTES: usize = 256 * 1024;
+pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
-struct TurnContent {
-    reply: String,
-    streamed: String,
-    steps: Vec<Value>,
-    visible_count: usize,
+pub(super) struct TurnContent {
+    pub(super) reply: String,
+    pub(super) streamed: String,
+    pub(super) steps: Vec<Value>,
+    pub(super) visible_count: usize,
 }
 
 fn same_instance(
@@ -162,7 +162,7 @@ impl ProjectAgentRunner {
                     }
                     return Err(ProjectError::code("runtime_attempt_effect_unknown"));
             }
-            if !is_codex_text_input(input) {
+            if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
             if previous.as_ref().is_some_and(|identity| !same_instance(
@@ -271,7 +271,7 @@ impl ProjectAgentRunner {
             run
         }.await;
 
-        let end = self.settle_codex_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn);
+        let end = self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn);
         if end.is_err() {
             self.set_activity_phase(opts.workspace_id, "error", None, true);
         }
@@ -299,7 +299,7 @@ impl ProjectAgentRunner {
             } => {
                 let id = format!("codex-summary-{item_id}-{summary_index}");
                 self.update_activity(workspace, |activity| {
-                    append_codex_summary(&mut activity.segments, &id, &delta);
+                    append_external_summary(&mut activity.segments, &id, &delta);
                 });
             }
             CodexObservation::WorkOutputDelta { item_id, delta, .. } => {
@@ -360,7 +360,7 @@ impl ProjectAgentRunner {
         }
     }
 
-    fn settle_codex_turn(
+    pub(super) fn settle_external_turn(
         &self,
         opts: &RunTurnOptions<'_>,
         frozen: &RuntimeFrozenIdentity,
@@ -370,6 +370,10 @@ impl ProjectAgentRunner {
         result: Result<(), ProjectError>,
     ) -> Result<AgentTurnOutcome, ProjectError> {
         let store = ConversationStore::new(&self.data_home);
+        let engine = match frozen.run_runtime_kind {
+            RuntimeKind::ClaudeCode => "Claude Code",
+            _ => "Codex CLI",
+        };
         let turn = &frozen.turn_id;
         let at = now_iso();
         let reply = if content.reply.trim().is_empty() {
@@ -418,10 +422,10 @@ impl ProjectAgentRunner {
                     )
                 };
                 let message = if stopped {
-                    "已停止 Codex CLI 回合。 / Codex CLI turn stopped.".to_owned()
+                    format!("已停止 {engine} 回合。 / {engine} turn stopped.")
                 } else if error.detail == error.code {
                     format!(
-                        "Codex CLI 暂时不可用。 / Codex CLI is unavailable ({})",
+                        "{engine} 暂时不可用。 / {engine} is unavailable ({})",
                         error.code
                     )
                 } else {
@@ -469,11 +473,11 @@ impl ProjectAgentRunner {
     }
 }
 
-fn is_codex_text_input(input: &ProjectInput) -> bool {
+pub(super) fn is_external_text_input(input: &ProjectInput) -> bool {
     input.attachments.as_ref().is_none_or(Vec::is_empty) && input.attachment_refs.is_empty()
 }
 
-fn append_codex_summary(segments: &mut Vec<Value>, id: &str, delta: &str) {
+pub(super) fn append_external_summary(segments: &mut Vec<Value>, id: &str, delta: &str) {
     if let Some(segment) = segments.iter_mut().find(|row| row["id"] == id) {
         let mut text = segment["text"].as_str().unwrap_or("").to_owned();
         text.push_str(clip_utf8_bytes(

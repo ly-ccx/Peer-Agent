@@ -88,7 +88,9 @@ impl RuntimeCatalog {
                     "direct_chat",
                     "Direct input requires a supported chat session.",
                 );
-                if binding.kind == RuntimeKind::Codex && caps.supports_direct_chat {
+                if matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode)
+                    && caps.supports_direct_chat
+                {
                     require(
                         caps.supports_persistent_thread && caps.supports_resume,
                         "persistent_thread",
@@ -100,7 +102,7 @@ impl RuntimeCatalog {
                         "The application server must support host approval callbacks.",
                     );
                     require(
-                        !caps.models.is_empty(),
+                        binding.kind != RuntimeKind::Codex || !caps.models.is_empty(),
                         "model_catalog",
                         "The application server did not return a usable model catalog.",
                     );
@@ -131,10 +133,15 @@ impl RuntimeCatalog {
                 );
             }
         }
-        if binding.kind == RuntimeKind::Codex
+        let expected_protocol = match binding.kind {
+            RuntimeKind::Codex => Some("codex_app_server"),
+            RuntimeKind::ClaudeCode => Some("claude_stream_json"),
+            _ => None,
+        };
+        if expected_protocol.is_some()
             && matches!(role, HarnessRole::Direct)
             && probe.diagnostic.is_none()
-            && probe.protocol.as_deref() == Some("codex_app_server")
+            && probe.protocol.as_deref() == expected_protocol
             && probe.version.is_some()
             && probe.capabilities.is_some()
             && probe.admission_blockers.is_empty()

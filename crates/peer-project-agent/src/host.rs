@@ -1211,7 +1211,11 @@ impl NativeProjectHost {
                 &next_selection
             };
             if model.is_none()
-                && selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Codex
+                && !matches!(
+                    selection.binding.kind,
+                    peer_protocol::runtime_harness::RuntimeKind::Codex
+                        | peer_protocol::runtime_harness::RuntimeKind::ClaudeCode
+                )
                 && report.bot_turns_run > 0
             {
                 report.continue_user_inputs = true;

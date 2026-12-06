@@ -8,6 +8,7 @@
 //! `agent_turn` / `agent_unavailable` records, and logs canonical usage to
 //! `usage/requests.jsonl`.
 
+mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
@@ -2776,6 +2777,11 @@ impl ProjectAgentRunner {
             RuntimeKind::Codex => {
                 return self
                     .run_codex_turn(opts, selection, admission.retry_turn, cancel)
+                    .await;
+            }
+            RuntimeKind::ClaudeCode => {
+                return self
+                    .run_claude_turn(opts, selection, admission.retry_turn, cancel)
                     .await;
             }
             RuntimeKind::Peer => {}

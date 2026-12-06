@@ -10,6 +10,8 @@ use tokio::process::ChildStdout;
 #[path = "process_tree.rs"]
 mod tree;
 
+pub(super) const PROBE_CLEANUP_BUDGET: Duration = Duration::from_millis(750);
+
 const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
 
 pub(super) struct ManagedCli {
@@ -52,7 +54,7 @@ impl ManagedCli {
         cwd: &Path,
         home: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, Some(home), false).await
+        Self::start(launch, args, cwd, Some(home), false, &[]).await
     }
 
     pub(super) async fn spawn_production(
@@ -60,7 +62,17 @@ impl ManagedCli {
         args: &[&str],
         cwd: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, None, false).await
+        Self::start(launch, args, cwd, None, false, &[]).await
+    }
+
+    pub(super) async fn spawn_with_environment(
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+        home: Option<&Path>,
+        environment: &[(&str, &str)],
+    ) -> io::Result<Self> {
+        Self::start(launch, args, cwd, home, false, environment).await
     }
 
     async fn start(
@@ -69,6 +81,7 @@ impl ManagedCli {
         cwd: &Path,
         probe_home: Option<&Path>,
         #[cfg_attr(windows, allow(unused_variables))] capture_exit: bool,
+        environment: &[(&str, &str)],
     ) -> io::Result<Self> {
         #[cfg(unix)]
         let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
@@ -140,6 +153,7 @@ impl ManagedCli {
                 }
                 c.stderr(Stdio::null());
             }
+            c.envs(environment.iter().copied());
             c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
         });
         cmd.wrap(KillOnDrop);
@@ -189,7 +203,7 @@ impl ManagedCli {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(super) fn group(&self) -> u32 {
         self.pid
     }
@@ -227,7 +241,7 @@ impl ManagedCli {
         limit: usize,
         output_error: &'static str,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut cli = Self::start(launch, args, dir, Some(dir), true)
+        let mut cli = Self::start(launch, args, dir, Some(dir), true, &[])
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         let outcome = tokio::time::timeout(budget, async {
@@ -263,16 +277,26 @@ impl ManagedCli {
             }
         })
         .await;
-        cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
+        cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")?;
         outcome.map_err(|_| "runtime_probe_timeout")?
     }
 
     pub(super) async fn stop(&mut self) -> io::Result<()> {
+        let budget = if cfg!(any(target_os = "macos", target_os = "linux")) {
+            275
+        } else {
+            375
+        };
+        self.stop_with_budget(Duration::from_millis(budget)).await
+    }
+
+    pub(super) async fn stop_with_budget(&mut self, budget: Duration) -> io::Result<()> {
         if self.stopped {
             return Ok(());
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(275);
+        let deadline = tokio::time::Instant::now() + budget;
         // Capture descendants still attached to the leader before the
         // guardian exits and the kernel reparents them.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -304,7 +328,7 @@ impl ManagedCli {
             {
                 let _ = self.child.start_kill();
             }
-            tokio::time::timeout(Duration::from_millis(300), async {
+            tokio::time::timeout_at(deadline, async {
                 self.child.wait().await?;
                 #[cfg(unix)]
                 while !crate::recorder::group_absent(self.pid) {

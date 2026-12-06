@@ -27,7 +27,7 @@ impl DirectRuntimeSelection {
             kind: identity.run_runtime_kind,
             instance_id: (!matches!(
                 identity.runtime_instance_id.as_str(),
-                "local:codex" | "local:peer"
+                "local:codex" | "local:claude" | "local:peer"
             ))
             .then(|| identity.runtime_instance_id.clone()),
             model: identity.model.clone(),

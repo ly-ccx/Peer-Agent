@@ -5,12 +5,10 @@ pub use approval::HarnessApproval;
 mod admission;
 pub use admission::{HarnessRole, RuntimeDenied};
 mod claude;
-#[cfg(unix)]
-pub use claude::{ClaudeCodeHarness, ClaudeTurn};
-#[cfg(unix)]
-mod private_hook;
-#[cfg(unix)]
-pub use private_hook::run_helper;
+pub use claude::{
+    AdmittedClaudeLaunch, ClaudeApprovalBridge, ClaudeObservation, ClaudeStreamJsonDriver,
+    run_claude_hook,
+};
 mod checkout;
 pub use checkout::WorkerCheckout;
 mod cli_resolve;
@@ -20,8 +18,13 @@ pub use codex_approval::CodexApprovalBridge;
 mod driver;
 mod instance;
 pub use instance::{
-    AdmittedCodexLaunch, admit_codex_instance, discovered_instances, probe_instance,
-    validate_binary_override,
+    AdmittedCodexLaunch, admit_claude_instance, admit_codex_instance, discovered_instances,
+    probe_instance, validate_binary_override,
+};
+mod permissions;
+pub use permissions::{
+    AcpPermissions, ClaudePermissions, CodexPermissions, RuntimePermissionDecision,
+    RuntimePermissionTranslator, RuntimeToolAccess, runtime_file_target,
 };
 mod process;
 mod transcript;
@@ -66,10 +69,8 @@ impl RuntimeCatalog {
             RuntimeKind::Acp => Err("runtime_kind_reserved"),
             RuntimeKind::Codex if binding.profile_override.is_none() => Ok(()),
             RuntimeKind::Codex => Err("runtime_profile_unavailable"),
-            RuntimeKind::ClaudeCode => {
-                cli_resolve::check_installed(EngineCli::Claude)?;
-                Err("runtime_private_approval_unverified")
-            }
+            RuntimeKind::ClaudeCode if binding.profile_override.is_none() => Ok(()),
+            RuntimeKind::ClaudeCode => Err("runtime_profile_unavailable"),
         }
     }
     pub fn list() -> [RuntimeKind; 3] {
@@ -115,7 +116,8 @@ impl RuntimeCatalog {
                 VERSION_PROBE_BUDGET,
                 256,
                 "runtime_invalid_version",
-            ).await?;
+            )
+            .await?;
             let line = std::str::from_utf8(&bytes).map_err(|_| "runtime_invalid_version")?;
             let version = line
                 .split_ascii_whitespace()
@@ -136,22 +138,10 @@ impl RuntimeCatalog {
                     result.capabilities = Some(capabilities);
                 }
                 RuntimeKind::ClaudeCode => {
+                    claude::verify_version(version)?;
                     claude::handshake(&launch, dir.path()).await?;
-                    result.capabilities = Some(RuntimeCapabilities {
-                        supports_direct_chat: true, supports_persistent_thread: true,
-                        supports_mid_turn_steer: false, supports_approval_bridge: ApprovalBridge::ReadOnly,
-                        supports_mcp_passthrough: false, supports_browser_native:false,
-                        supports_resume: true, supports_cancel:true,
-                        supports_pre_dispatch_round_limit: false, supports_process_tree_containment: false,
-                        quota_source: QuotaSource::Log, models: vec![], efforts:vec![],
-                    });
-                    result.admission_blockers = [
-                        ("runtime_private_approval_unverified","fail_closed_hook","The installed CLI has not demonstrated a blocking command hook on all tool paths."),
-                        ("runtime_tree_containment_unverified","process_tree_containment","Containment of all descendant processes has not been verified for this installation."),
-                    ].into_iter().map(|(code,capability,reason)| RuntimeAdmissionDiagnostic {
-                        code:code.into(),missing_capability:capability.into(),reason:reason.into(),
-                    }).collect();
-                },
+                    result.capabilities = Some(claude::capabilities());
+                }
                 _ => unreachable!(),
             }
             result.protocol = Some(protocol.into());
