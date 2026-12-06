@@ -1,0 +1,120 @@
+name: PeerMobile
+options:
+  minimumXcodeGenVersion: 2.42.0
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "54"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated/Headers"
+packages:
+  PeerMobileKit:
+    path: Packages/PeerMobileKit
+targets:
+  PeerMobileBindings:
+    type: framework.static
+    platform: iOS
+    sources:
+      - Generated/Swift/peer_mobile_ffi.swift
+    settings:
+      base:
+        # UniFFI 0.31 generated foreign futures predate Swift 6.4's stricter transfer checks.
+        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.peeragent.mobile.bindings
+        GENERATE_INFOPLIST_FILE: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+  PeerMobileApp:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Native
+    info:
+      path: Generated/App-Info.plist
+      properties:
+        CFBundleDisplayName: Peer
+        UILaunchScreen: {}
+        NSCameraUsageDescription: 扫描宿主机出示的一次性 Peer 配对二维码。
+        NSFaceIDUsageDescription: 为本次高危审批进行硬件验签。
+        NSLocalNetworkUsageDescription: 在局域网发现并连接你已配对的 Peer 宿主机。
+        NSBonjourServices:
+          - _peer-daemon._tcp
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        PeerNotificationKeychainGroup: "$(AppIdentifierPrefix)com.peeragent.mobile.push"
+    entitlements:
+      path: Generated/App.entitlements
+      properties:
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)com.peeragent.mobile"
+          - "$(AppIdentifierPrefix)com.peeragent.mobile.push"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.peeragent.mobile
+    dependencies:
+      - package: PeerMobileKit
+      - target: PeerMobileBindings
+        embed: false
+      - framework: Generated/PeerMobileFFI.xcframework
+        embed: false
+      - target: PeerNotificationServiceExtension
+        embed: true
+  PeerNotificationServiceExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - NotificationService
+    info:
+      path: Generated/Notification-Info.plist
+      properties:
+        PeerNotificationKeychainGroup: "$(AppIdentifierPrefix)com.peeragent.mobile.push"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationServiceExtension"
+    entitlements:
+      path: Generated/Notification.entitlements
+      properties:
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)com.peeragent.mobile.notification"
+          - "$(AppIdentifierPrefix)com.peeragent.mobile.push"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.peeragent.mobile.notification
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: PeerMobileKit
+      - target: PeerMobileBindings
+        embed: false
+      - framework: Generated/PeerMobileFFI.xcframework
+        embed: false
+  PeerMobileAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.peeragent.mobile.tests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: PeerMobileApp
+      - package: PeerMobileKit
+      - target: PeerMobileBindings
+        embed: false
+      - framework: Generated/PeerMobileFFI.xcframework
+        embed: false
+schemes:
+  PeerMobile:
+    build:
+      targets:
+        PeerMobileApp: all
+        PeerNotificationServiceExtension: all
+    test:
+      targets:
+        - name: PeerMobileAppTests
+          parallelizable: false
+          randomExecutionOrder: false
