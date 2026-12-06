@@ -1,6 +1,6 @@
 {
   "name": "@peer-agent/system-context",
-  "version": "0.1.0-rc.53",
+  "version": "0.1.0-rc.54",
   "description": "Canonical Node System Context assembler and Prompt Sources shared by Peer Agent hosts.",
   "private": true,
   "type": "module",
