@@ -597,12 +597,13 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
     assert_eq!(totals["outputTokens"], 30);
     assert_eq!(totals["unknownRequestCounts"], 0);
     assert!(snapshot.get("daily").is_none());
+    assert!(snapshot.get("activity").is_none());
     let projection = client
         .call(
             "usage.snapshot",
             json!({
-                "includeDaily":true, "timezone":"UTC",
-                "filters":{"from":"2026-11-21T00:00:00Z","until":"2026-11-22T00:00:00Z"}
+                "includeDaily":true, "includeActivity":true, "timezone":"UTC",
+                "filters":{"runtimeKind":"peer","from":"2026-11-21T00:00:00Z","until":"2026-11-22T00:00:00Z","limit":1}
             }),
         )
         .await;
@@ -611,6 +612,24 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
     assert_eq!(buckets[0]["date"], "2026-11-21");
     assert_eq!(buckets[0]["bySource"]["peer"]["inputTokens"], 150);
     assert_eq!(buckets[0]["bySource"]["peer"]["observations"], 2);
+    let result = &projection["result"];
+    assert_eq!(result["l1"]["page"]["rows"].as_array().unwrap().len(), 1);
+    let activity = &result["activity"];
+    assert_eq!(activity["totals"]["observations"], 2);
+    assert_eq!(activity["totals"]["inputTokens"], 150);
+    assert_eq!(
+        activity["trend"][0]["inputTokens"],
+        activity["totals"]["inputTokens"]
+    );
+    assert_eq!(activity["byRuntime"][0]["key"], "peer");
+    assert_eq!(
+        activity["byRuntime"][0]["inputTokens"],
+        activity["totals"]["inputTokens"]
+    );
+    assert_eq!(
+        activity["byModel"][0]["inputTokens"],
+        activity["totals"]["inputTokens"]
+    );
     let catalog = client.call("runtime.list", json!({})).await;
     assert_eq!(
         catalog["result"]["kinds"],

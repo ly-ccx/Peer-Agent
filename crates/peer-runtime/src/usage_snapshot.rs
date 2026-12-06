@@ -6,7 +6,7 @@ use crate::{CancellationToken, subscription_quota};
 pub use classic::ClassicProjection;
 use peer_store::{
     usage_accounts::{AccountGeneration, UsageAccounts},
-    usage_index::{DailyBucket, Filter, Source, UsageIndex},
+    usage_index::{Activity, ActivityInterval, DailyBucket, Filter, Source, UsageIndex},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +25,8 @@ pub struct Query {
     pub refresh_vendor: bool,
     #[serde(default)]
     pub include_daily: bool,
+    pub include_activity: bool,
+    pub activity_interval: Option<ActivityInterval>,
     pub window: Option<String>,
     pub timezone: Option<String>,
 }
@@ -43,6 +45,8 @@ pub struct UnifiedUsageSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily: Option<Vec<DailyBucket>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub classic: Option<Value>,
 }
 fn unavailable(reason: &str) -> Value {
@@ -54,7 +58,7 @@ fn now() -> String {
         .expect("utc time")
 }
 fn layer(index: &mut UsageIndex, root: &Path, kind: Source, q: &Filter) -> Value {
-    match index.refresh(root, kind) {
+    match index.refresh_for_query(root, kind, q) {
         Ok(coverage) => match index.page(kind, q) {
             Ok(page) => {
                 json!({"source":kind,"status":if coverage.partial {"partial"} else {"observed"},
@@ -115,7 +119,7 @@ pub async fn snapshot(
                 && query.filters.account_usage_revision.is_none()
     });
     let current_budget = current_budget.map(str::to_owned);
-    let (l1,l2,mut l4,classic,daily) = tokio::task::spawn_blocking(move || {
+    let (l1,l2,mut l4,classic,daily,activity) = tokio::task::spawn_blocking(move || {
         let mut index = UsageIndex::open(&home_local).ok();
         let l1 = match &mut index {
             Some(index) => layer(index, &home_local, Source::Peer, &query.filters),
@@ -130,11 +134,24 @@ pub async fn snapshot(
             };
             l2.push(json!({"source":kind,"observation":observation}));
         }
+        let sources: Vec<_> = std::iter::once((Source::Peer, &l1))
+            .chain(query.local_logs.into_iter().zip(l2.iter().map(|item| &item["observation"])))
+            .filter_map(|(source, layer)| layer.get("page").map(|_| source))
+            .collect();
+        let zone = query.timezone.as_deref().unwrap_or("UTC");
         let daily = match index.as_ref().filter(|_| query.include_daily) {
+            Some(index) => Some(index.daily(&sources, &query.filters, zone)
+                .map_err(|_| "usage_daily_query_failed")?),
+            None => None,
+        };
+        let activity = match index.as_ref().filter(|_| query.include_activity && !sources.is_empty()) {
             Some(index) => {
-                let sources: Vec<_> = std::iter::once(Source::Peer).chain(query.local_logs).collect();
-                Some(index.daily(&sources, &query.filters, query.timezone.as_deref().unwrap_or("UTC"))
-                    .map_err(|_| "usage_daily_query_failed")?)
+                let interval = query.activity_interval.unwrap_or(match query.window.as_deref() {
+                    Some("5h" | "daily") => ActivityInterval::Hour,
+                    _ => ActivityInterval::Day,
+                });
+                Some(index.activity(&sources, &query.filters, zone, interval)
+                    .map_err(|_| "usage_activity_query_failed")?)
             }
             None => None,
         };
@@ -147,7 +164,7 @@ pub async fn snapshot(
             None => unavailable("channel_required"),
         };
         let classic = query.classic.map(|view|view.collect(&home_local));
-        Ok::<_, &'static str>((l1,l2,l4,classic,daily))
+        Ok::<_, &'static str>((l1,l2,l4,classic,daily,activity))
     }).await.map_err(|_|"usage_index_unavailable")??;
     let mut l3 = unavailable(if query.refresh_subscription {
         "account_unverified"
@@ -238,6 +255,7 @@ pub async fn snapshot(
         l4,
         interruptions,
         daily,
+        activity,
         classic,
     })
 }

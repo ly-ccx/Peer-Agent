@@ -1,1044 +1,267 @@
-import { UnifiedUsagePanel } from './UnifiedUsagePanel';
-import type { LlmProviderConfigView } from '@peer-agent/protocol';
+import './usage-settings.css';
+import { useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
-import type { CSSProperties } from 'react';
-import { clientApi } from '../clientApi';
+import type { LlmProviderConfigView, RuntimeKind, UnifiedUsageQuery, UnifiedUsageSnapshot, UsageActivityMetrics } from '@peer-agent/protocol';
 import { Overlay } from '../app/components/Overlay';
+import { Dropdown } from '../app/components/Dropdown';
+import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
+import { budgetSummary } from '../app/components/accountUsagePresentation';
+import { formatCurrencyTotals, formatTokens, quotaItems } from '../project-agent/usage/usageQuotaModel';
+import { Switch } from '../ui/boolean-controls/Switch';
 import { PeerIcon } from '../ui/icons';
-import type {
-  UsageDailyDay,
-  UsageDailyRange,
-  UsageDailySnapshot,
-  UsageDayModelRow,
-  UsageDaySnapshot,
-  UsageStatsGroupRow,
-  UsageStatsSnapshot,
-} from '../preload/contracts/bootstrapPreloadApi';
-import { formatTokenCount, formatTokenYiApprox } from '../chat/state/format';
-import { roleTranslationKey } from '../app/components/settings/modelRoutingPanelState';
+import { engineLabel } from './runtimeCatalog';
+import { UsageAttribution, UsageGroupTable, UsageMeter, usageEngines, type AttributionTab } from './UsageAttribution';
+import { UsageDeadline, UsageReadStatus, usageWindowLabel } from './UsageAccountLayers';
+import { LOCAL_USAGE_LOGS, readLocalUsageLogsOptIn, usageReason, useLocalUsageLogsOptIn, useUnifiedUsage, writeLocalUsageLogsOptIn, type LocalUsageLog } from './unifiedUsage';
+import { usageChannelRuntime, useUsageSettingsData } from './useUsageSettingsData';
+import { UsageTrend } from './UsageTrend';
 
-/** 设置分区：使用统计（跨会话汇总 + 请求日志热力图/趋势）。 */
+const periods = ['5h', 'daily', 'weekly', 'monthly', undefined] as const;
 
-const RANGE_OPTIONS: readonly UsageDailyRange[] = ['1y', '6m', '3m', '1m', '7d'];
-const WEEKDAY_LABELS = ['一', '三', '五'] as const;
-
-function formatUsd(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return '—';
-  if (Math.abs(value) >= 100) return `$${value.toFixed(2)}`;
-  if (Math.abs(value) >= 1) return `$${value.toFixed(3)}`;
-  if (Math.abs(value) >= 0.01) return `$${value.toFixed(4)}`;
-  if (value === 0) return '$0';
-  return `$${value.toFixed(6)}`;
+function SummaryCell({ title, children }: { title: string; children: ReactNode }) {
+  return <div className="usage-summary-cell"><h2>{title}</h2>{children}</div>;
 }
 
-function formatCount(value: number | null | undefined): string {
-  const n = Number(value || 0);
-  if (!Number.isFinite(n)) return '0';
-  return n.toLocaleString();
+function Overview({ totals, zh, meters }: { totals?: UsageActivityMetrics; zh: boolean; meters: ReactNode }) {
+  const locale = zh ? 'zh-CN' : 'en-US';
+  const money = formatCurrencyTotals(totals?.apiActualByCurrency, locale).split(' · ').filter(Boolean);
+  const equivalent = formatCurrencyTotals(totals?.subscriptionEquivalentByCurrency, locale);
+  const tokens = (count: number) => formatTokens(count, 'en-US');
+  const known = totals && totals.observations > 0;
+  const prompt = totals ? totals.inputTokens + totals.cacheReadTokens + totals.cacheWriteTokens : 0;
+  return <section className="usage-summary" aria-label={zh ? '用量总览' : 'Usage overview'}>
+    <SummaryCell title={zh ? 'API 实付花销' : 'API spend'}>
+      <div className="usage-summary-value" data-usage-spend>{money.length ? money.map((amount, index) =>
+        <span key={amount}>{index ? '+ ' : ''}{amount}</span>) : '—'}</div>
+      {equivalent && <small>{zh ? '订阅折算参考' : 'Subscription reference'} <strong>≈ {equivalent}</strong></small>}
+    </SummaryCell>
+    <SummaryCell title={zh ? '总 Token 与缓存' : 'Total tokens & cache'}>
+      <div className="usage-summary-value" data-usage-tokens>{known ? tokens(totals.totalTokens) : '—'}
+        {known && prompt > 0 && <span className="usage-cache-hit">{zh ? '命中' : 'Hit'} {Math.round(totals.cacheReadTokens / prompt * 100)}%</span>}</div>
+      {known && <small>{zh ? '输入' : 'Input'} {tokens(totals.inputTokens)} · {zh ? '输出' : 'Output'} {tokens(totals.outputTokens)}</small>}
+    </SummaryCell>
+    <SummaryCell title={zh ? '回合与会话' : 'Turns & sessions'}>
+      <div className="usage-summary-value usage-turn-value">{known ? `${totals.turns.toLocaleString(locale)} ${zh ? '回合' : 'turns'}` : '—'}</div>
+      {known && <small>{totals.sessions.toLocaleString(locale)} {zh ? '个会话' : 'sessions'} · {totals.providerRequestCount.toLocaleString(locale)}
+        {totals.unknownRequestCounts > 0 && '+'} {zh ? '次请求' : 'requests'}</small>}
+    </SummaryCell>
+    <SummaryCell title={zh ? '配额与预算水位' : 'Quota & budget levels'}>{meters}</SummaryCell>
+  </section>;
 }
 
-function rangeLabel(range: UsageDailyRange, i18n: I18nRuntime): string {
-  switch (range) {
-    case '7d':
-      return i18n.t('settings.usage.range.7d');
-    case '1m':
-      return i18n.t('settings.usage.range.1m');
-    case '3m':
-      return i18n.t('settings.usage.range.3m');
-    case '6m':
-      return i18n.t('settings.usage.range.6m');
-    case '1y':
-    default:
-      return i18n.t('settings.usage.range.1y');
-  }
-}
-
-function parseLocalDate(dateKey: string): Date {
-  const [y, m, d] = dateKey.split('-').map((part) => Number(part));
-  return new Date(y, (m || 1) - 1, d || 1);
-}
-
-function intensityLevel(tokens: number, maxTokens: number): 0 | 1 | 2 | 3 | 4 {
-  if (tokens <= 0 || maxTokens <= 0) return 0;
-  const ratio = tokens / maxTokens;
-  if (ratio <= 0.2) return 1;
-  if (ratio <= 0.4) return 2;
-  if (ratio <= 0.7) return 3;
-  return 4;
-}
-
-const usageFields = [
-  ['input', 'inputTokens', 'inputPrice'], ['output', 'outputTokens', 'outputPrice'],
-  ['cacheRead', 'cacheReadTokens', 'cacheReadPrice'], ['cacheWrite', 'cacheWriteTokens', 'cacheWritePrice'],
-] as const;
-
-function UsageBreakdown({ row, i18n }: { row: UsageStatsGroupRow | UsageDayModelRow; i18n: I18nRuntime }) {
-  const panelId = useId();
+function Diagnostics({ snapshot, logs, zh, official }: {
+  snapshot: UnifiedUsageSnapshot; logs: readonly LocalUsageLog[]; zh: boolean; official: ReturnType<typeof useUsageSettingsData>['official'];
+}) {
   const [open, setOpen] = useState(false);
-  const [pricing, setPricing] = useState<LlmProviderConfigView>();
-  const dayModel = 'modelProviderId' in row;
-  const modelId = dayModel ? row.modelProviderId : row.model ? row.key : null;
-  const name = row.label || (dayModel ? row.key : row.model || row.key);
-  const providerName = dayModel || row.model ? row.providerName : null;
-  const average = row.estimatedCostUsd != null && row.totalTokens > 0
-    ? formatUsd(row.estimatedCostUsd * 1_000_000 / row.totalTokens)
-    : null;
-
-  useEffect(() => {
-    if (!open || !modelId) return;
-    let current = true;
-    void clientApi.llmListProviders().then(models => {
-      if (current) setPricing(models.find(model => model.id === modelId));
-    }).catch(() => { if (current) setPricing(undefined); });
-    return () => { current = false; };
-  }, [modelId, open]);
-
-  return (
-    <div className="usage-stats-name">
-      <strong title={name}>{name}</strong>
-      <div className="usage-stats-meta-row">
-        {providerName && <span className="usage-stats-sub" title={providerName}>{providerName}</span>}
-        <button
-          type="button"
-          className="usage-breakdown__trigger"
-          aria-expanded={open}
-          aria-controls={panelId}
-          onClick={() => setOpen(value => !value)}
-        >
-          <PeerIcon name="chevronRight" size={12} className="inline-icon usage-breakdown__chevron" />
-          <span>{i18n.t('settings.usage.breakdown')}</span>
-        </button>
-      </div>
-      <div id={panelId} className="usage-breakdown__panel" hidden={!open}>
-        {open && (
-          <>
-            <dl className="usage-breakdown__grid">
-              {usageFields.map(([label, key, price]) => {
-                const rate = pricing?.id === modelId ? pricing?.[price] : undefined;
-                return (
-                  <div className="usage-breakdown__item" key={key}>
-                    <dt className="usage-breakdown__label">{i18n.t(`settings.usage.col.${label}`)}</dt>
-                    <dd
-                      className="usage-breakdown__value"
-                      title={rate == null ? undefined : i18n.t('settings.usage.breakdown.currentRate', { rate })}
-                    >
-                      {formatCount(row[key])}
-                    </dd>
-                  </div>
-                );
-              })}
-            </dl>
-            {average != null && (
-              <small className="usage-breakdown__rate">
-                {i18n.t('settings.usage.breakdown.averageRate', { rate: average })}
-              </small>
-            )}
-          </>
-        )}
-      </div>
+  const details = useId();
+  const layers = [{ name: 'L1 · Peer', layer: snapshot.l1 },
+    ...snapshot.l2.map(({ source, observation }) => ({ name: `L2 · ${engineLabel(source, zh)}`, layer: observation }))];
+  const logsSummary = LOCAL_USAGE_LOGS.map(source => {
+    const status = snapshot.l2.find(item => item.source === source)?.observation.status;
+    const label = source === 'codex' ? 'Codex' : 'Claude';
+    return `${label} ${!logs.includes(source) ? (zh ? '未开启' : 'off')
+      : status === 'observed' ? (zh ? '已读取' : 'read')
+        : status === 'partial' ? (zh ? '部分读取' : 'partially read')
+          : (zh ? '不可用' : 'unavailable')}`;
+  }).join(' / ');
+  const missing = snapshot.activity?.totals.missingPrices;
+  return <footer className="usage-diagnostics">
+    <div className="usage-diagnostics-line">
+      <span>{snapshot.catalogVersion && <>{zh ? '定价目录' : 'Pricing catalog'} {snapshot.catalogVersion} (models.dev + genai-prices) · </>}
+        {zh ? '本机日志' : 'Local logs'} {logsSummary}{Boolean(missing) && <> · {zh ? '缺价计数' : 'Unpriced count'} {missing}</>}</span>
+      <button className="usage-ghost" type="button" aria-controls={details} aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        {zh ? '技术诊断' : 'Diagnostics'}<PeerIcon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+      </button>
     </div>
-  );
-}
-
-function GroupTable({
-  title,
-  rows,
-  nameHeader,
-  i18n,
-}: {
-  readonly title: string;
-  readonly rows: readonly UsageStatsGroupRow[];
-  readonly nameHeader: string;
-  readonly i18n: I18nRuntime;
-}) {
-  if (rows.length === 0) {
-    return (
-      <section className="settings-card usage-stats-card">
-        <h3>{title}</h3>
-        <p className="settings-status">{i18n.t('settings.usage.emptyGroup')}</p>
-      </section>
-    );
-  }
-
-  return (
-    <section className="settings-card usage-stats-card">
-      <h3>{title}</h3>
-      <div className="usage-stats-table-wrap">
-        <table className="usage-stats-table">
-          <thead>
-            <tr>
-              <th>{nameHeader}</th>
-              <th>{i18n.t(rows.some(row => 'requestCount' in row) ? 'settings.usage.col.requests' : 'settings.usage.col.conversations')}</th>
-
-              <th>{i18n.t('settings.usage.col.total')}</th>
-              <th>{i18n.t('settings.usage.col.cost')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.key}>
-                <td>
-                  <UsageBreakdown row={row} i18n={i18n} />
-                </td>
-                <td>{formatCount('requestCount' in row && typeof row.requestCount === 'number' ? row.requestCount : row.conversationCount)}</td>
-                <td title={formatCount(row.totalTokens)}>{formatTokenCount(row.totalTokens)}</td>
-                <td>{formatUsd(row.estimatedCostUsd)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  );
-}
-
-function TokenHeatmap({
-  days,
-  maxTokens,
-  selectedDate,
-  onSelectDay,
-  i18n,
-}: {
-  readonly days: readonly UsageDailyDay[];
-  readonly maxTokens: number;
-  readonly selectedDate: string | null;
-  readonly onSelectDay: (date: string) => void;
-  readonly i18n: I18nRuntime;
-}) {
-  const weeks = useMemo(() => {
-    if (days.length === 0) return [] as Array<Array<UsageDailyDay | null>>;
-    const first = parseLocalDate(days[0].date);
-    // JS: 0=Sun ... 6=Sat → Monday-first offset
-    const mondayOffset = (first.getDay() + 6) % 7;
-    const cells: Array<UsageDailyDay | null> = Array.from({ length: mondayOffset }, () => null);
-    for (const day of days) cells.push(day);
-    while (cells.length % 7 !== 0) cells.push(null);
-
-    const result: Array<Array<UsageDailyDay | null>> = [];
-    for (let i = 0; i < cells.length; i += 7) {
-      result.push(cells.slice(i, i + 7));
-    }
-    return result;
-  }, [days]);
-
-  const monthLabels = useMemo(() => {
-    const labels: Array<{ weekIndex: number; label: string }> = [];
-    let lastMonth = -1;
-    weeks.forEach((week, weekIndex) => {
-      const firstDay = week.find((d) => d != null);
-      if (!firstDay) return;
-      const month = parseLocalDate(firstDay.date).getMonth();
-      if (month === lastMonth) return;
-      lastMonth = month;
-      labels.push({
-        weekIndex,
-        label: i18n.locale.startsWith('zh')
-          ? `${month + 1}月`
-          : parseLocalDate(firstDay.date).toLocaleString(i18n.locale, { month: 'short' }),
-      });
-    });
-    return labels;
-  }, [weeks, i18n.locale]);
-
-  const density = days.length <= 31 ? 'short' : days.length <= 93 ? 'medium' : 'long';
-  const cellSize = density === 'medium' ? 14 : 12;
-  const columnTemplate = `repeat(${weeks.length}, var(--usage-heatmap-cell-size))`;
-
-  // 短周期（7 天 / 1 个月）：单行日条，与下方趋势图左右边界对齐；
-  // 日历矩阵只在长周期（3 个月及以上）保留。
-  if (density === 'short') {
-    return (
-      <HeatmapDayStrip
-        days={days}
-        maxTokens={maxTokens}
-        selectedDate={selectedDate}
-        onSelectDay={onSelectDay}
-        i18n={i18n}
-      />
-    );
-  }
-
-  return (
-    <div className="usage-heatmap-viewport">
-      <div
-        className={`usage-heatmap usage-heatmap--${density}`}
-        style={{ '--usage-heatmap-cell-size': `${cellSize}px` } as CSSProperties}
-      >
-      <div className="usage-heatmap__content">
-        <div className="usage-heatmap__months" style={{ gridTemplateColumns: `28px ${columnTemplate}` }}>
-          <span />
-          {weeks.map((_, weekIndex) => {
-            const label = monthLabels.find((item) => item.weekIndex === weekIndex)?.label || '';
-            return (
-              <span key={`m-${weekIndex}`} className="usage-heatmap__month">
-                {label}
-              </span>
-            );
-          })}
-        </div>
-        <div className="usage-heatmap__body">
-          <div className="usage-heatmap__weekdays">
-            <span>{WEEKDAY_LABELS[0]}</span>
-            <span />
-            <span>{WEEKDAY_LABELS[1]}</span>
-            <span />
-            <span>{WEEKDAY_LABELS[2]}</span>
-            <span />
-            <span />
-          </div>
-          <div className="usage-heatmap__grid" style={{ gridTemplateColumns: columnTemplate }}>
-            {weeks.map((week, weekIndex) =>
-              week.map((day, dayIndex) => {
-                if (!day) {
-                  return <span key={`e-${weekIndex}-${dayIndex}`} className="usage-heatmap__cell usage-heatmap__cell--empty" />;
-                }
-                const level = intensityLevel(day.totalTokens, maxTokens);
-                const selected = selectedDate === day.date;
-                return (
-                  <button
-                    type="button"
-                    key={day.date}
-                    className={`usage-heatmap__cell usage-heatmap__cell--l${level}${selected ? ' usage-heatmap__cell--selected' : ''}`}
-                    title={`${day.date}: ${formatTokenCount(day.totalTokens)} tokens · ${formatCount(day.requestCount)} req`}
-                    onClick={() => onSelectDay(day.date)}
-                  />
-                );
-              }),
-            )}
-          </div>
-        </div>
-      </div>
-      <div className="usage-heatmap__legend">
-        <span>{i18n.t('settings.usage.heatmap.less')}</span>
-        <span className="usage-heatmap__cell usage-heatmap__cell--l0" />
-        <span className="usage-heatmap__cell usage-heatmap__cell--l1" />
-        <span className="usage-heatmap__cell usage-heatmap__cell--l2" />
-        <span className="usage-heatmap__cell usage-heatmap__cell--l3" />
-        <span className="usage-heatmap__cell usage-heatmap__cell--l4" />
-        <span>{i18n.t('settings.usage.heatmap.more')}</span>
-      </div>
-      </div>
+    <div className="usage-diagnostics-grid" id={details} hidden={!open}>
+      {open && <>
+        {layers.map(({ name, layer }) => <div key={name}>
+          <strong>{name} · {layer.status}</strong>
+          {layer.missingReason && <p>{usageReason(layer.missingReason, zh)}</p>}
+          {layer.coverage && <p>{layer.coverage.files} {zh ? '个文件' : 'files'} · {layer.coverage.scannedBytes} B · {zh ? '损坏行' : 'Damaged lines'} {layer.coverage.damagedLines} · {zh ? '跳过超长非用量行' : 'Oversized non-usage lines skipped'} {layer.coverage.oversizedNonUsageLines ?? 0} · {zh ? '缺口' : 'Gaps'} {layer.coverage.gaps}</p>}
+          {layer.page && <p>{zh ? '去重后记录' : 'Deduplicated observations'} {layer.page.totals.observations ?? '—'} · {costInfo(layer.page.totals, zh)}</p>}
+        </div>)}
+        <div><strong>L3 · {zh ? '官方订阅窗口' : 'Official subscription'}</strong>
+          <p>{official.map(item => `${item.provider.name} · ${item.snapshot.l3.status} · ${item.snapshot.l3.source ?? item.snapshot.l3.missingReason ?? '—'}`).join(' / ') || usageReason(snapshot.l3.missingReason, zh)}</p></div>
+        <div><strong>L4 · {zh ? '渠道余额与预算' : 'Balances and budgets'}</strong>
+          <p>{official.map(item => `${item.provider.name} · ${item.snapshot.l4.vendor?.status ?? item.snapshot.l4.status} · ${item.snapshot.l4.vendor?.missingReason ?? item.snapshot.l4.warning ?? '—'}`).join(' / ') || '—'}</p></div>
+        <p>{zh ? 'API 花销包含按费率记录的估算。无法核实是否重叠的本机记录单列于引擎页。' : 'API spend includes recorded rate-based estimates. Local records with unverified overlap appear separately under Engines.'}</p>
+      </>}
     </div>
-  );
+  </footer>;
 }
 
-/**
- * 短周期（7 天 / 1 个月）热力图：一行等分日条，铺满整行，
- * 与下方趋势图左右边界对齐；跨月处标注月份刻度；hover 复用趋势图 tooltip 风格。
- */
-function HeatmapDayStrip({
-  days,
-  maxTokens,
-  selectedDate,
-  onSelectDay,
-  i18n,
-}: {
-  readonly days: readonly UsageDailyDay[];
-  readonly maxTokens: number;
-  readonly selectedDate: string | null;
-  readonly onSelectDay: (date: string) => void;
-  readonly i18n: I18nRuntime;
-}) {
-  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
-  const count = days.length;
-  const active = hoverIndex != null ? days[hoverIndex] : null;
-
-  // 跨月刻度：找到每个月 1 号所在的格子索引，在其上方放一个小标记。
-  const monthTicks = useMemo(() => {
-    const ticks: Array<{ index: number; label: string }> = [];
-    days.forEach((day, index) => {
-      const d = parseLocalDate(day.date);
-      if (d.getDate() !== 1) return;
-      ticks.push({
-        index,
-        label: i18n.locale.startsWith('zh')
-          ? `${d.getMonth() + 1}月`
-          : d.toLocaleString(i18n.locale, { month: 'short' }),
-      });
-    });
-    return ticks;
-  }, [days, i18n.locale]);
-
-  if (count === 0) return null;
-
-  return (
-    <div className="usage-heatmap-strip" onMouseLeave={() => setHoverIndex(null)}>
-      <div className="usage-heatmap-strip__row">
-        {days.map((day, index) => {
-          const level = intensityLevel(day.totalTokens, maxTokens);
-          const selected = selectedDate === day.date;
-          return (
-            <button
-              type="button"
-              key={day.date}
-              className={`usage-heatmap-strip__cell usage-heatmap__cell--l${level}${selected ? ' usage-heatmap-strip__cell--selected' : ''}`}
-              onMouseEnter={() => setHoverIndex(index)}
-              onClick={() => onSelectDay(day.date)}
-            />
-          );
-        })}
-        {active && hoverIndex != null ? (
-          <div
-            className="usage-heatmap-strip__tooltip usage-trend__tooltip"
-            style={{
-              // 与趋势图一致：tooltip 水平居中于格子，并夹在 8%–92% 防止贴边溢出。
-              left: `${Math.min(92, Math.max(8, ((hoverIndex + 0.5) / count) * 100))}%`,
-            }}
-          >
-            <div className="usage-trend__tooltip-date">{active.date}</div>
-            <div className="usage-trend__tooltip-row">
-              <span>{formatTokenCount(active.totalTokens)}</span>
-              <span>tokens</span>
-            </div>
-            <div className="usage-trend__tooltip-row">
-              <span>{formatCount(active.requestCount)}</span>
-              <span>req</span>
-            </div>
-          </div>
-        ) : null}
-      </div>
-      {monthTicks.length > 0 ? (
-        <div className="usage-heatmap-strip__ticks">
-          {monthTicks.map((tick) => (
-            <span
-              key={`${tick.index}-${tick.label}`}
-              className="usage-heatmap-strip__tick"
-              style={{ left: `${(tick.index / count) * 100}%` }}
-            >
-              {tick.label}
-            </span>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/** Catmull-Rom → cubic Bezier smooth path through all points (natural rounded corners). */
-function buildSmoothLinePath(points: readonly { x: number; y: number }[]): string {
-  if (points.length === 0) return '';
-  if (points.length === 1) {
-    return `M${points[0].x.toFixed(2)},${points[0].y.toFixed(2)}`;
-  }
-  if (points.length === 2) {
-    return `M${points[0].x.toFixed(2)},${points[0].y.toFixed(2)} L${points[1].x.toFixed(2)},${points[1].y.toFixed(2)}`;
-  }
-
-  let d = `M${points[0].x.toFixed(2)},${points[0].y.toFixed(2)}`;
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const p0 = points[i === 0 ? 0 : i - 1];
-    const p1 = points[i];
-    const p2 = points[i + 1];
-    const p3 = points[i + 2] ?? p2;
-
-    const cp1x = p1.x + (p2.x - p0.x) / 6;
-    const cp1y = p1.y + (p2.y - p0.y) / 6;
-    const cp2x = p2.x - (p3.x - p1.x) / 6;
-    const cp2y = p2.y - (p3.y - p1.y) / 6;
-
-    d += ` C${cp1x.toFixed(2)},${cp1y.toFixed(2)} ${cp2x.toFixed(2)},${cp2y.toFixed(2)} ${p2.x.toFixed(2)},${p2.y.toFixed(2)}`;
-  }
-  return d;
-}
-
-function TokenTrendChart({
-  days,
-  maxTokens,
-  onSelectDay,
-  i18n,
-}: {
-  readonly days: readonly UsageDailyDay[];
-  readonly maxTokens: number;
-  readonly onSelectDay: (date: string) => void;
-  readonly i18n: I18nRuntime;
-}) {
-  const width = 720;
-  const height = 180;
-  const padX = 12;
-  const padY = 16;
-  const chartW = width - padX * 2;
-  const chartH = height - padY * 2;
-  const safeMax = Math.max(maxTokens, 1);
-  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
-
-  const points = useMemo(
-    () =>
-      days.map((day, index) => {
-        const x = padX + (days.length <= 1 ? chartW / 2 : (index / (days.length - 1)) * chartW);
-        const y = padY + chartH - (day.totalTokens / safeMax) * chartH;
-        return { x, y, day };
-      }),
-    [chartH, chartW, days, padX, padY, safeMax],
-  );
-
-  const linePath = buildSmoothLinePath(points);
-  const areaPath =
-    points.length === 0
-      ? ''
-      : `${linePath} L${points[points.length - 1].x.toFixed(2)},${(padY + chartH).toFixed(2)} L${points[0].x.toFixed(2)},${(padY + chartH).toFixed(2)} Z`;
-
-  const firstLabel = days[0]?.date?.slice(5) || '';
-  const midLabel = days[Math.floor(days.length / 2)]?.date?.slice(5) || '';
-  const lastLabel = days[days.length - 1]?.date?.slice(5) || '';
-  const active = hoverIndex != null ? points[hoverIndex] : null;
-
-  const resolveHoverIndex = useCallback(
-    (clientX: number, target: SVGSVGElement) => {
-      if (points.length === 0) {
-        setHoverIndex(null);
-        return;
-      }
-      const rect = target.getBoundingClientRect();
-      if (rect.width <= 0) {
-        setHoverIndex(null);
-        return;
-      }
-      const svgX = ((clientX - rect.left) / rect.width) * width;
-      let nearest = 0;
-      let bestDist = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < points.length; i += 1) {
-        const dist = Math.abs(points[i].x - svgX);
-        if (dist < bestDist) {
-          bestDist = dist;
-          nearest = i;
-        }
-      }
-      setHoverIndex(nearest);
-    },
-    [points, width],
-  );
-
-  return (
-    <div className="usage-trend">
-      <div className="usage-trend__chart">
-        <svg
-          className="usage-trend__svg"
-          viewBox={`0 0 ${width} ${height}`}
-          /* Stretch to container: default meet letterboxes and breaks hover/tooltip x mapping. */
-          preserveAspectRatio="none"
-          role="img"
-          aria-label={i18n.t('settings.usage.trend')}
-          onMouseMove={(event) => resolveHoverIndex(event.clientX, event.currentTarget)}
-          onMouseLeave={() => setHoverIndex(null)}
-          onClick={() => {
-            if (hoverIndex != null && days[hoverIndex]) onSelectDay(days[hoverIndex].date);
-          }}
-        >
-          <defs>
-            <linearGradient id="usageTrendFill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--pa-accent, #3b82f6)" stopOpacity="0.35" />
-              <stop offset="100%" stopColor="var(--pa-accent, #3b82f6)" stopOpacity="0.02" />
-            </linearGradient>
-          </defs>
-          <line
-            x1={padX}
-            y1={padY + chartH}
-            x2={padX + chartW}
-            y2={padY + chartH}
-            className="usage-trend__axis"
-          />
-          {areaPath ? <path d={areaPath} fill="url(#usageTrendFill)" /> : null}
-          {linePath ? <path d={linePath} className="usage-trend__line" fill="none" /> : null}
-          {active ? (
-            <>
-              <line
-                x1={active.x}
-                y1={padY}
-                x2={active.x}
-                y2={padY + chartH}
-                className="usage-trend__guide"
-              />
-              <circle
-                cx={active.x}
-                cy={active.y}
-                r={4.5}
-                className="usage-trend__dot"
-              />
-            </>
-          ) : null}
-          {/* 透明命中层：扩大可 hover 区域，避免必须精确点到折线 */}
-          <rect
-            x={padX}
-            y={padY}
-            width={chartW}
-            height={chartH}
-            className="usage-trend__hit"
-          />
-        </svg>
-        {active ? (
-          <div
-            className="usage-trend__tooltip"
-            style={{
-              /* Clamp so edge points don't push the tooltip past the chart bounds. */
-              left: `${Math.min(92, Math.max(8, (active.x / width) * 100))}%`,
-              top: `${Math.max(8, (active.y / height) * 100 - 8)}%`,
-            }}
-          >
-            <div className="usage-trend__tooltip-date">{active.day.date}</div>
-            <div className="usage-trend__tooltip-row">
-              <span>{formatTokenCount(active.day.totalTokens)}</span>
-              <span>tokens</span>
-            </div>
-            <div className="usage-trend__tooltip-row">
-              <span>{formatCount(active.day.requestCount)}</span>
-              <span>req</span>
-            </div>
-          </div>
-        ) : null}
-      </div>
-      <div className="usage-trend__xlabels">
-        <span>{firstLabel}</span>
-        <span>{midLabel}</span>
-        <span>{lastLabel}</span>
-      </div>
-    </div>
-  );
-}
-
-/**
- * 某一天的详情面板：汇总指标 + 按模型拆分表 + 24 小时分布。
- * 数据来自 main `usage:day`（usage-day.mjs）。
- */
-function DayDetailPanel({
-  detail,
-  loading,
-  error,
-  onClose,
-  i18n,
-}: {
-  readonly detail: UsageDaySnapshot | null;
-  readonly loading: boolean;
-  readonly error: string | null;
-  readonly onClose: () => void;
-  readonly i18n: I18nRuntime;
-}) {
-  const [hoverHour, setHoverHour] = useState<number | null>(null);
-  const totals = detail?.totals;
-  const maxHourTokens = totals?.maxHourTokens || 1;
-  const hoveredHour = hoverHour != null && detail ? detail.hours[hoverHour] : null;
-
-  return (
-    <div className="usage-day-detail">
-      <div className="usage-day-detail__header">
-        <div>
-          <h3>{i18n.t('settings.usage.dayDetail')}</h3>
-          {detail?.date ? <p className="usage-stats-note">{detail.date}</p> : null}
-        </div>
-        <button
-          type="button"
-          className="usage-day-detail__close"
-          onClick={onClose}
-          aria-label={i18n.t('settings.usage.dayDetail.close')}
-        >
-          <PeerIcon name="close" size={14} />
-        </button>
-      </div>
-
-      {loading && !detail ? (
-        <p className="settings-status">{i18n.t('settings.usage.loading')}</p>
-      ) : error ? (
-        <p className="settings-status settings-status--error">{error}</p>
-      ) : detail && totals ? (
-        detail.notes.emptyDay ? (
-          <p className="usage-stats-note">{i18n.t('settings.usage.dayDetail.empty')}</p>
-        ) : (
-          <>
-            <div className="usage-stats-summary-grid">
-              <article className="settings-card usage-stats-metric">
-                <span className="usage-stats-metric__label">{i18n.t('settings.usage.totalTokens')}</span>
-                <strong className="usage-stats-metric__value">{formatTokenCount(totals.totalTokens)}</strong>
-                {formatTokenYiApprox(totals.totalTokens) ? (
-                  <span className="usage-stats-metric__yi">{formatTokenYiApprox(totals.totalTokens)}</span>
-                ) : null}
-              </article>
-              <article className="settings-card usage-stats-metric">
-                <span className="usage-stats-metric__label">{i18n.t('settings.usage.estimatedCost')}</span>
-                <strong className="usage-stats-metric__value">{formatUsd(totals.estimatedCostUsd)}</strong>
-              </article>
-              <article className="settings-card usage-stats-metric">
-                <span className="usage-stats-metric__label">{i18n.t('settings.usage.col.requests')}</span>
-                <strong className="usage-stats-metric__value">{formatCount(totals.requestCount)}</strong>
-              </article>
-              <article className="settings-card usage-stats-metric">
-                <span className="usage-stats-metric__label">{i18n.t('settings.usage.byModel')}</span>
-                <strong className="usage-stats-metric__value">{formatCount(totals.modelCount)}</strong>
-              </article>
-            </div>
-
-            <div className="usage-day-detail__section">
-              <h4>{i18n.t('settings.usage.dayDetail.models')}</h4>
-              {detail.byModel.length === 0 ? (
-                <p className="usage-stats-note">{i18n.t('settings.usage.emptyGroup')}</p>
-              ) : (
-                <div className="usage-stats-table-wrap">
-                  <table className="usage-stats-table">
-                    <thead>
-                      <tr>
-                        <th>{i18n.t('settings.usage.col.model')}</th>
-                        <th>{i18n.t('settings.usage.col.requests')}</th>
-
-                        <th>{i18n.t('settings.usage.col.total')}</th>
-                        <th>{i18n.t('settings.usage.col.cost')}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {detail.byModel.map((model: UsageDayModelRow) => (
-                        <tr key={model.key}>
-                          <td>
-                            <UsageBreakdown row={model} i18n={i18n} />
-                          </td>
-                          <td>{formatCount(model.requestCount)}</td>
-
-                          <td>{formatTokenCount(model.totalTokens)}</td>
-                          <td>{formatUsd(model.estimatedCostUsd)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            <div className="usage-day-detail__section">
-              <h4>{i18n.t('settings.usage.dayDetail.hours')}</h4>
-              <div className="usage-hours">
-                {hoveredHour ? (
-                  <div className="usage-hours__tooltip">
-                    {hoveredHour.hour}
-                    {i18n.t('settings.usage.dayDetail.hour')} · {formatTokenCount(hoveredHour.totalTokens)} tokens ·{' '}
-                    {formatCount(hoveredHour.requestCount)} req
-                  </div>
-                ) : null}
-                <div className="usage-hours__bars" onMouseLeave={() => setHoverHour(null)}>
-                  {detail.hours.map((hour) => {
-                    const ratio = hour.totalTokens > 0 ? Math.max(0.04, hour.totalTokens / maxHourTokens) : 0;
-                    return (
-                      <button
-                        type="button"
-                        key={hour.hour}
-                        className={`usage-hours__bar${hour.totalTokens === 0 ? ' usage-hours__bar--empty' : ''}${
-                          hoverHour === hour.hour ? ' usage-hours__bar--active' : ''
-                        }`}
-                        style={{ height: `${ratio * 100}%` } as CSSProperties}
-                        onMouseEnter={() => setHoverHour(hour.hour)}
-                        title={`${hour.hour}:00 · ${formatTokenCount(hour.totalTokens)} tokens · ${formatCount(hour.requestCount)} req`}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="usage-hours__labels">
-                  {[0, 6, 12, 18, 23].map((h) => (
-                    <span key={h}>
-                      {h}
-                      {i18n.t('settings.usage.dayDetail.hour')}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </>
-        )
-      ) : null}
-    </div>
-  );
+function costInfo(totals: NonNullable<UnifiedUsageSnapshot['l1']['page']>['totals'], zh: boolean) {
+  const locale = zh ? 'zh-CN' : 'en-US';
+  return [formatCurrencyTotals(totals.apiActualByCurrency, locale),
+    formatCurrencyTotals(totals.subscriptionEquivalentByCurrency, locale),
+    `${zh ? '缺价' : 'Unpriced'} ${totals.missingPrices ?? 0}`].filter(Boolean).join(' · ');
 }
 
 export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
-  const [snapshot, setSnapshot] = useState<UsageStatsSnapshot | null>(null);
-  const [daily, setDaily] = useState<UsageDailySnapshot | null>(null);
-  const [range, setRange] = useState<UsageDailyRange>('1m');
-  const [loading, setLoading] = useState(true);
-  const [dailyLoading, setDailyLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [dailyError, setDailyError] = useState<string | null>(null);
-  const [selectedDay, setSelectedDay] = useState<string | null>(null);
-  const [dayDetail, setDayDetail] = useState<UsageDaySnapshot | null>(null);
-  const [dayLoading, setDayLoading] = useState(false);
-  const [dayError, setDayError] = useState<string | null>(null);
-  const [refreshSequence, setRefreshSequence] = useState(0);
-  const [showByRole, setShowByRole] = useState(false);
+  const zh = i18n.locale.startsWith('zh');
+  const [period, setPeriod] = useState<UnifiedUsageQuery['window']>('weekly');
+  const [runtime, setRuntime] = useState<RuntimeKind | ''>('');
+  const [bot, setBot] = useState('');
+  const [group, setGroup] = useState('');
+  const [tab, setTab] = useState<AttributionTab>('model');
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [selectedDay, setSelectedDay] = useState<string>();
+  const dayTrigger = useRef<HTMLButtonElement>(null);
+  const [logSaveFailed, setLogSaveFailed] = useState(false);
+  const sourceTrigger = useRef<HTMLButtonElement>(null);
+  const sourcePanel = useRef<HTMLDivElement>(null);
+  const popoverId = useId();
+  const logs = useLocalUsageLogsOptIn();
+  useInteractionLayer(sourcesOpen, { roots: [sourcePanel], trigger: sourceTrigger, outside: true, dismissOnTab: true,
+    onClose: () => setSourcesOpen(false), onEnter: () => sourcePanel.current?.querySelector('button')?.focus({ preventScroll: true }) });
+  const data = useUsageSettingsData(period, runtime, bot, group, tab === 'channel');
+  const { read } = data;
+  const snapshot = read.snapshot;
+  const activity = snapshot?.activity;
+  const channels = data.channels.filter(provider => provider.apiKeyConfigured || provider.oauthStatus?.status === 'connected'
+    || provider.connectionState === 'available' || provider.connectionState === 'partial' || provider.spendBudget);
+  const ids = new Set(channels.map(provider => provider.groupId || provider.id));
+  const visibleChannels = channels.filter(provider => {
+    const id = provider.groupId || provider.id;
+    if (group) return group === id;
+    if (!bot && (!runtime || usageChannelRuntime(provider) === runtime)) return true;
+    return activity?.byChannel.some(row => row.key === id);
+  });
+  const visibleIds = new Set(visibleChannels.map(provider => provider.groupId || provider.id));
+  const official = data.official.filter(account => visibleIds.has(account.groupId));
+  const windows = quotaItems(official).filter(item => item.kind === 'window' && item.remaining !== undefined);
+  const monthBudget = visibleChannels.flatMap(channel => {
+    const id = channel.groupId || channel.id;
+    const budget = (data.budgets[id] ?? official.find(account => account.groupId === id)?.snapshot.l4.budget)?.localBudget;
+    return budget?.percentUsed == null ? [] : [{ channel, budget }];
+  })[0];
+  const updateLog = (source: LocalUsageLog, checked: boolean) => {
+    const saved = readLocalUsageLogsOptIn();
+    setLogSaveFailed(!writeLocalUsageLogsOptIn(checked ? [...saved, source] : saved.filter(log => log !== source)));
+  };
+  const periodLabels = zh ? ['5h', '今日', '本周', '本月', '全部'] : ['5h', 'Today', 'This week', 'This month', 'All'];
+  const groupName = (id: string) => data.channels.find(provider => (provider.groupId || provider.id) === id)?.name ?? id;
+  const botName = (id: string) => data.bots.find(candidate => candidate.value === id)?.label ?? id;
+  const interruptions = new Map(official.flatMap(account => account.snapshot.interruptions)
+    .map(item => [item.runtimeIdentity.attemptId, item]));
+  const partial = snapshot && [snapshot.l1, ...snapshot.l2.map(item => item.observation)].some(layer => layer.status !== 'observed');
+  const all = (cn: string, en: string) => ({ value: '', label: zh ? cn : en });
 
-  const loadStats = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await clientApi.usageGetStats();
-      setSnapshot(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  return <article className="usage-settings" aria-busy={Boolean(read.loading)}>
+    <header className="usage-page-heading">
+      <div><h1>{i18n.t('settings.usage')}</h1>
+        <p>{zh ? '同一套筛选驱动全页用量，API 实付按原币种统计，订阅制外部引擎单独标注参考值。'
+          : 'One set of filters for usage. API spend stays in its original currency, with separate estimates for subscriptions.'}</p></div>
+      <div className="usage-heading-actions">
+        <button ref={sourceTrigger} type="button" className="usage-ghost" aria-expanded={sourcesOpen} aria-controls={popoverId}
+          onClick={() => setSourcesOpen(value => !value)}>
+          {logs.length > 0 && <i className="usage-enabled-dot" />}{zh ? '数据源' : 'Data sources'}<PeerIcon name="chevronDown" size={12} />
+        </button>
+        <button type="button" className="usage-ghost" onClick={data.refresh} disabled={read.loading}>
+          <PeerIcon name="refresh" size={13} />{zh ? '刷新' : 'Refresh'}
+        </button>
+        {sourcesOpen && <div className="usage-sources-popover" id={popoverId} ref={sourcePanel} role="group" aria-label={zh ? '本机日志与官方配额' : 'Local logs and official quotas'}>
+          <strong>{zh ? '本机外部 CLI 日志与配额' : 'Local CLI logs and quotas'}</strong>
+          {LOCAL_USAGE_LOGS.map(source => {
+            const title = (source === 'codex' ? 'Codex' : 'Claude') + (zh ? ' 本机日志' : ' local logs');
+            return <div className="usage-source-row" key={source}>
+              <div><strong>{title}</strong><small>{zh ? '从最近的会话开始，只读增量扫描' : 'Read-only incremental scan, newest sessions first'}</small></div>
+              <Switch aria-label={title} checked={logs.includes(source)} onCheckedChange={checked => updateLog(source, checked)} />
+            </div>;
+          })}
+          <div className="usage-source-row"><span>{zh ? '官方配额与余额' : 'Official quotas and balances'}</span>
+            <button type="button" className="usage-inline-action" disabled={data.officialPending || !ids.size}
+              onClick={() => void data.refreshOfficial([...ids])}>{data.officialPending ? (zh ? '正在刷新' : 'Refreshing') : (zh ? '立即刷新' : 'Refresh now')}</button></div>
+          {logSaveFailed && <small role="status">{zh ? '无法保存本机日志设置' : 'Could not save local log settings'}</small>}
+        </div>}
+      </div>
+    </header>
 
-  const loadDaily = useCallback(async (nextRange: UsageDailyRange) => {
-    setDailyLoading(true);
-    setDailyError(null);
-    try {
-      const next = await clientApi.usageGetDaily({ range: nextRange });
-      setDaily(next);
-    } catch (err) {
-      setDailyError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDailyLoading(false);
-    }
-  }, []);
-
-  const loadDay = useCallback(async (date: string) => {
-    setDayLoading(true);
-    setDayError(null);
-    try {
-      const next = await clientApi.usageGetDay({ date });
-      setDayDetail(next);
-    } catch (err) {
-      setDayDetail(null);
-      setDayError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDayLoading(false);
-    }
-  }, []);
-
-  const handleSelectDay = useCallback((date: string) => {
-    setSelectedDay(date);
-    void loadDay(date);
-  }, [loadDay]);
-
-  const handleCloseDay = useCallback(() => {
-    setSelectedDay(null);
-    setDayDetail(null);
-    setDayError(null);
-  }, []);
-
-  useEffect(() => {
-    void loadStats();
-  }, [loadStats]);
-
-  useEffect(() => {
-    void loadDaily(range);
-  }, [loadDaily, range]);
-
-  const totals = snapshot?.totals;
-  const dailyTotals = daily?.totals;
-
-  return (
-    <div className="settings-panel usage-stats-panel">
-      <header className="settings-panel__header">
-        <div>
-          <h2>{i18n.t('settings.usage')}</h2>
-          <p>{i18n.t('settings.usage.description')}</p>
-        </div>
-        <div className="settings-actions">
-          <button
-            type="button"
-            className="settings-btn"
-            aria-pressed={showByRole}
-            onClick={() => setShowByRole((value) => !value)}
-          >
-            {i18n.t('settings.usage.showByRole')}
-          </button>
-          <button
-            type="button"
-            className="settings-btn"
-            onClick={() => {
-              setRefreshSequence(value => value + 1);
-              void loadStats();
-              void loadDaily(range);
-            }}
-            disabled={loading || dailyLoading}
-          >
-            {i18n.t('settings.usage.refresh')}
-          </button>
-        </div>
-      </header>
-      <UnifiedUsagePanel refreshSequence={refreshSequence} zh={i18n.locale.startsWith('zh')} />
-
-      {error ? <p className="settings-status settings-status--error">{error || i18n.t('settings.usage.loadFailed')}</p> : null}
-
-      {loading && !snapshot ? (
-        <p className="settings-status">{i18n.t('settings.usage.loading')}</p>
-      ) : totals ? (
-        <>
-          <section className="usage-stats-summary-grid">
-            <article className="settings-card usage-stats-metric">
-              <span className="usage-stats-metric__label">{i18n.t('settings.usage.totalTokens')}</span>
-              <strong className="usage-stats-metric__value" title={formatCount(totals.totalTokens)}>
-                {formatTokenCount(totals.totalTokens)}
-              </strong>
-              {formatTokenYiApprox(totals.totalTokens) ? (
-                <span className="usage-stats-metric__yi">{formatTokenYiApprox(totals.totalTokens)}</span>
-              ) : null}
-            </article>
-            <article className="settings-card usage-stats-metric">
-              <span className="usage-stats-metric__label">{i18n.t('settings.usage.estimatedCost')}</span>
-              <strong className="usage-stats-metric__value">{formatUsd(totals.estimatedCostUsd)}</strong>
-            </article>
-            <article className="settings-card usage-stats-metric">
-              <span className="usage-stats-metric__label">{i18n.t('settings.usage.conversations')}</span>
-              <strong className="usage-stats-metric__value">{formatCount(totals.conversationCount)}</strong>
-            </article>
-            <article className="settings-card usage-stats-metric">
-              <span className="usage-stats-metric__label">{i18n.t('settings.usage.inputTokens')}</span>
-              <strong className="usage-stats-metric__value" title={formatCount(totals.inputTokens)}>
-                {formatTokenCount(totals.inputTokens)}
-              </strong>
-              {formatTokenYiApprox(totals.inputTokens) ? (
-                <span className="usage-stats-metric__yi">{formatTokenYiApprox(totals.inputTokens)}</span>
-              ) : null}
-            </article>
-            <article className="settings-card usage-stats-metric">
-              <span className="usage-stats-metric__label">{i18n.t('settings.usage.outputTokens')}</span>
-              <strong className="usage-stats-metric__value" title={formatCount(totals.outputTokens)}>
-                {formatTokenCount(totals.outputTokens)}
-              </strong>
-              {formatTokenYiApprox(totals.outputTokens) ? (
-                <span className="usage-stats-metric__yi">{formatTokenYiApprox(totals.outputTokens)}</span>
-              ) : null}
-            </article>
-            <article className="settings-card usage-stats-metric">
-              <span className="usage-stats-metric__label">{i18n.t('settings.usage.cacheTokens')}</span>
-              <strong
-                className="usage-stats-metric__value"
-                title={`${formatCount(totals.cacheReadTokens)} / ${formatCount(totals.cacheWriteTokens)}`}
-              >
-                {formatTokenCount(totals.cacheReadTokens + totals.cacheWriteTokens)}
-              </strong>
-              {formatTokenYiApprox(totals.cacheReadTokens + totals.cacheWriteTokens) ? (
-                <span className="usage-stats-metric__yi">
-                  {formatTokenYiApprox(totals.cacheReadTokens + totals.cacheWriteTokens)}
-                </span>
-              ) : null}
-              <span className="usage-stats-metric__hint">
-                {i18n.t('settings.usage.cacheSplit', {
-                  read: formatTokenCount(totals.cacheReadTokens),
-                  write: totals.cacheWriteTokens > 0 ? formatTokenCount(totals.cacheWriteTokens) : '—',
-                })}
-              </span>
-            </article>
-          </section>
-
-          <p className="usage-stats-note">{i18n.t('settings.usage.note')}</p>
-          {(snapshot?.notes.unpricedConversationCount || 0) > 0 ? (
-            <p className="usage-stats-note usage-stats-note--warn">
-              {i18n.t('settings.usage.unpricedNote', {
-                count: String(snapshot?.notes.unpricedConversationCount || 0),
-              })}
-            </p>
-          ) : null}
-
-          <section className="settings-card usage-stats-card usage-daily-card">
-            <div className="usage-daily-card__header">
-              <div>
-                <h3>{i18n.t('settings.usage.heatmap')}</h3>
-                <p className="usage-stats-note">
-                  {i18n.t('settings.usage.heatmap.note')}
-                  {daily ? ` · ${daily.startDate} → ${daily.endDate}` : ''}
-                </p>
-                <p className="usage-stats-note">{i18n.t('settings.usage.dayDetail.hint')}</p>
-              </div>
-              <div className="usage-range-tabs" role="tablist" aria-label={i18n.t('settings.usage.range')}>
-                {RANGE_OPTIONS.map((option) => (
-                  <button
-                    key={option}
-                    type="button"
-                    role="tab"
-                    aria-selected={range === option}
-                    className={`usage-range-tab${range === option ? ' is-active' : ''}`}
-                    onClick={() => setRange(option)}
-                  >
-                    {rangeLabel(option, i18n)}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {dailyError ? (
-              <p className="settings-status settings-status--error">{dailyError}</p>
-            ) : dailyLoading && !daily ? (
-              <p className="settings-status">{i18n.t('settings.usage.loading')}</p>
-            ) : daily ? (
-              <>
-                <div className="usage-daily-summary">
-                  <span>
-                    {i18n.t('settings.usage.daily.totalTokens')}: {formatTokenCount(dailyTotals?.totalTokens || 0)}
-                  </span>
-                  <span>
-                    {i18n.t('settings.usage.daily.requests')}: {formatCount(dailyTotals?.requestCount || 0)}
-                  </span>
-                  <span>
-                    {i18n.t('settings.usage.daily.activeDays')}: {formatCount(dailyTotals?.activeDayCount || 0)}
-                  </span>
-                </div>
-                {daily.notes.emptyLog ? (
-                  <p className="usage-stats-note usage-stats-note--warn">{i18n.t('settings.usage.heatmap.empty')}</p>
-                ) : null}
-                <TokenHeatmap
-                  days={daily.days}
-                  maxTokens={daily.totals.maxTokens}
-                  selectedDate={selectedDay}
-                  onSelectDay={handleSelectDay}
-                  i18n={i18n}
-                />
-
-                <div className="usage-trend-block">
-                  <div className="usage-trend-block__title">
-                    <h3>{i18n.t('settings.usage.trend')}</h3>
-                    <span className="usage-stats-note">{rangeLabel(range, i18n)}</span>
-                  </div>
-                  <TokenTrendChart
-                    days={daily.days}
-                    maxTokens={daily.totals.maxTokens}
-                    onSelectDay={handleSelectDay}
-                    i18n={i18n}
-                  />
-                </div>
-              </>
-            ) : null}
-          </section>
-
-          {selectedDay ? (
-            <Overlay
-              onClose={handleCloseDay}
-              ariaLabel={i18n.t('settings.usage.dayDetail')}
-              panelClassName="usage-day-modal"
-            >
-              {({ requestClose }) => (
-                <DayDetailPanel
-                  detail={dayDetail}
-                  loading={dayLoading}
-                  error={dayError}
-                  onClose={requestClose}
-                  i18n={i18n}
-                />
-              )}
-            </Overlay>
-          ) : null}
-
-          <GroupTable
-            title={i18n.t('settings.usage.byModel')}
-            rows={snapshot?.byModel || []}
-            nameHeader={i18n.t('settings.usage.col.model')}
-            i18n={i18n}
-          />
-          <GroupTable
-            title={i18n.t('settings.usage.byProvider')}
-            rows={snapshot?.byProvider || []}
-            nameHeader={i18n.t('settings.usage.col.provider')}
-            i18n={i18n}
-          />
-          {showByRole ? (
-            <GroupTable
-              title={i18n.t('settings.usage.byRole')}
-              rows={(snapshot?.byRole || []).map((row) => {
-                const key = roleTranslationKey(row.key);
-                return key ? { ...row, label: i18n.t(key) } : row;
-              })}
-              nameHeader={i18n.t('settings.usage.col.role')}
-              i18n={i18n}
-            />
-          ) : null}
-        </>
-      ) : null}
+    <div className="usage-filter-bar">
+      <div className="usage-segment" role="group" aria-label={zh ? '统计时段' : 'Usage period'}>
+        {periods.map((key, index) => <button type="button" key={key ?? 'all'} aria-pressed={period === key}
+          onClick={() => setPeriod(key)}>{periodLabels[index]}</button>)}
+      </div>
+      <div className="usage-filter-selects">
+        <Dropdown className={runtime ? 'usage-filter-selected' : ''} ariaLabel={zh ? '执行引擎' : 'Engine'} value={runtime}
+          options={[all('全部引擎', 'All engines'), ...usageEngines.map(value => ({ value, label: engineLabel(value, zh) }))]}
+          onChange={value => setRuntime(usageEngines.find(kind => kind === value) ?? '')} />
+        <Dropdown className={bot ? 'usage-filter-selected' : ''} ariaLabel={zh ? '同事' : 'Bot'} value={bot}
+          options={[all('全部同事', 'All bots'), ...data.bots]} onChange={setBot} />
+        <Dropdown className={group ? 'usage-filter-selected' : ''} ariaLabel={zh ? '渠道' : 'Channel'} value={group}
+          options={[all('全部渠道', 'All channels'), ...data.channels.map(channel => ({ value: channel.groupId || channel.id, label: channel.name }))]}
+          onChange={setGroup} />
+      </div>
     </div>
-  );
+    <UsageReadStatus read={read} zh={zh} />
+    {!snapshot && !read.error && <p role="status" className="usage-quiet">{zh ? '正在读取用量…' : 'Reading usage…'}</p>}
+    {data.directoryFailed && <p role="status" className="usage-quiet">{zh ? '部分筛选选项暂不可用，可点击刷新重试。' : 'Some filters are unavailable. Refresh to retry.'}</p>}
+    {partial && <p role="status" className="usage-quiet">{zh ? '部分来源暂不完整，正在显示已读取的用量。' : 'Some sources are incomplete. Showing available usage.'}</p>}
+    {(data.officialPending || data.officialFailed) && <p className="usage-quiet" role="status">{data.officialPending
+      ? (zh ? '正在刷新官方配额与余额…' : 'Refreshing official quotas and balances…')
+      : (zh ? '部分官方数据读取失败，可再次刷新。' : 'Some official data could not be read. Refresh to retry.')}</p>}
+    <Overview zh={zh} totals={activity?.totals} meters={<div className="usage-summary-meters">
+      {windows.slice(0, monthBudget ? 1 : 2).map(item => <UsageMeter key={item.id}
+        label={`${item.scope === 'codex' ? 'Codex' : item.scope === 'claude_code' ? 'Claude' : item.channel} ${usageWindowLabel(item.name, zh)}`}
+        text={`${Math.round(100 - item.remaining!)}%`} percent={100 - item.remaining!} />)}
+      {!windows.length && <button type="button" className="usage-text-action" onClick={() => setTab('engine')}>{zh ? '查看订阅配额' : 'View subscription quotas'}<PeerIcon name="chevronRight" size={11} /></button>}
+      {monthBudget ? <UsageMeter budget label={zh ? '本月渠道预算' : 'Monthly channel budget'} text={budgetSummary(monthBudget.budget, zh)} percent={monthBudget.budget.percentUsed!} />
+        : <button type="button" className="usage-text-action" onClick={() => setTab('channel')}>{zh ? '查看渠道预算' : 'View channel budgets'}<PeerIcon name="chevronRight" size={11} /></button>}
+    </div>} />
+    {activity && Object.keys(activity.unverifiedLocal ?? {}).length > 0 && <p className="usage-quiet">
+      {zh ? '部分本机记录单列于引擎与配额。' : 'Some local usage appears separately under Engines & quotas.'}
+    </p>}
+    {activity && <UsageTrend activity={activity} all={!period} zh={zh} onDayDetails={(day, trigger) => {
+      dayTrigger.current = trigger;
+      setSelectedDay(day);
+    }} />}
+    <UsageAttribution tab={tab} setTab={setTab} i18n={i18n} activity={activity} snapshot={snapshot} runtime={runtime}
+      groupName={groupName} botName={botName} providers={data.providers} logs={logs} openSources={() => { sourceTrigger.current?.scrollIntoView({ block: 'nearest' }); setSourcesOpen(true); }}
+      official={official} channels={visibleChannels} month={data.month} budgets={data.budgets} pending={data.officialPending}
+      reloadBudget={data.reloadBudget} refreshOfficial={data.refreshOfficial} />
+    {interruptions.size > 0 && <section className="usage-interruptions-quiet">
+      <h2>{zh ? '用量中断' : 'Usage interruptions'}</h2>
+      {[...interruptions.values()].map(row => <p key={row.runtimeIdentity.attemptId}>
+        {{ rate_limited: zh ? '请求限流' : 'Rate limited', quota_exhausted: zh ? '额度用尽' : 'Quota exhausted',
+          usage_limit_unknown: zh ? '用量限制未知' : 'Unknown usage limit' }[row.kind]} · {row.conversationId} {row.matterId}
+        {row.retryAfterMs != null && <UsageDeadline label={zh ? '可重试于' : 'Retry at'} value={(Date.parse(row.observedAt) + row.retryAfterMs) / 1000} zh={zh} />}
+      </p>)}
+    </section>}
+    {snapshot && <Diagnostics snapshot={snapshot} logs={logs} zh={zh} official={official} />}
+    {selectedDay && <Overlay ariaLabel={zh ? '当日明细' : 'Day details'} panelClassName="usage-day-dialog"
+      restoreFocusRef={dayTrigger} onClose={() => setSelectedDay(undefined)}>
+      {({ requestClose }) => <>
+        <header><h2>{selectedDay}</h2><button type="button" className="usage-ghost" onClick={requestClose}
+          aria-label={zh ? '关闭' : 'Close'}><PeerIcon name="close" size={16} /></button></header>
+        <DayDetails day={selectedDay} query={data.query} identity={data.identity} i18n={i18n}
+          groupName={groupName} botName={botName} providers={data.providers} />
+      </>}
+    </Overlay>}
+  </article>;
+}
+
+function DayDetails({ day, query, identity, i18n, groupName, botName, providers }: {
+  day: string; query: UnifiedUsageQuery; identity: string; i18n: I18nRuntime;
+  groupName: (id: string) => string; botName: (id: string) => string; providers: readonly LlmProviderConfigView[];
+}) {
+  const zh = i18n.locale.startsWith('zh');
+  const [from, until] = useMemo(() => {
+    const [year, month, date] = day.split('-').map(Number) as [number, number, number];
+    const end = new Date(year, month - 1, date + 1).getTime();
+    return [new Date(year, month - 1, date).toISOString(), new Date(Math.min(Date.now(), end)).toISOString()];
+  }, [day]);
+  const { read, load } = useUnifiedUsage({
+    ...query, window: undefined, activityInterval: 'hour', filters: { ...query.filters, from, until },
+  }, identity);
+  return <div className="usage-day-content">
+    <UsageReadStatus read={read} zh={zh} />
+    {read.error && <button type="button" className="usage-inline-action" onClick={() => void load()}>{zh ? '重试' : 'Retry'}</button>}
+    {!read.snapshot && !read.error && <p role="status" className="usage-quiet">{zh ? '正在读取当日用量…' : 'Reading daily usage…'}</p>}
+    {read.snapshot?.activity && <>
+      <UsageTrend activity={read.snapshot.activity} all={false} zh={zh} />
+      <div className="usage-stats-table-wrap"><UsageGroupTable tab="model" activity={read.snapshot.activity} i18n={i18n}
+        groupName={groupName} botName={botName} providers={providers} /></div>
+    </>}
+  </div>;
 }

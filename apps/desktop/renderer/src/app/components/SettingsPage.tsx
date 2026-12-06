@@ -2,7 +2,7 @@ import './settings-controls.css';
 import '../../styles/settings-page.css';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocaleCode } from '@peer-agent/protocol';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { UnsavedChangesProvider, useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
 import { Overlay } from './Overlay';
 import { deferPanel } from './deferPanel';
@@ -104,6 +104,7 @@ function SettingsPageContent({
   const navigate = useGuardedNavigation();
   const [section, setSection] = useState<SettingsSection>(() => resolveSettingsSection(initialSection));
   const [query, setQuery] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
   const isZh = i18n.locale === 'zh-CN';
   const groups: readonly SettingsGroup[] = [
     {
@@ -175,11 +176,18 @@ function SettingsPageContent({
           <PeerIcon name="search" size={15} />
           <input
             type="search"
+            ref={searchInput}
+            autoComplete="off"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={i18n.t('settings.search')}
             aria-label={i18n.t('settings.search')}
           />
+          {query && <button type="button" className="settings-nav-search-clear"
+            aria-label={i18n.locale.startsWith('zh') ? '清空搜索' : 'Clear search'}
+            onClick={() => { setQuery(''); searchInput.current?.focus(); }}>
+            <PeerIcon name="close" size={12} />
+          </button>}
         </div>
         <nav className="settings-nav-list">
           {visibleGroups.length === 0 ? (

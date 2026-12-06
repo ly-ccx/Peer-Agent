@@ -22,6 +22,7 @@ fn provider_alias(name: &str) -> &str {
         "x-ai" => "xai",
         "glm" | "zhipu" => "zhipuai",
         "moonshot" => "moonshotai",
+        "opencode-go-openai" | "opencode-go-anthropic" => "opencode-go",
         "kimi" => "moonshotai",
         "qwen" | "dashscope" => "alibaba",
         "openai-compatible" | "custom" => "",
@@ -44,6 +45,7 @@ fn split_model<'a>(provider_hint: Option<&str>, raw: &'a str) -> (Option<String>
                     | "google"
                     | "google-vertex"
                     | "openrouter"
+                    | "opencode-go"
                     | "amazon-bedrock"
                     | "xai"
                     | "deepseek"
@@ -59,6 +61,12 @@ fn split_model<'a>(provider_hint: Option<&str>, raw: &'a str) -> (Option<String>
             provider.get_or_insert_with(|| alias.to_owned());
         }
         model = remainder;
+    }
+    if provider.as_deref() == Some("opencode-go")
+        && let Some(minimax) = model.strip_prefix("minimax/")
+        && (minimax.starts_with("minimax-") || minimax.starts_with("minimax_"))
+    {
+        model = minimax;
     }
     (provider, model)
 }
@@ -607,6 +615,37 @@ mod tests {
                 .unwrap()
                 .provider,
             "openrouter"
+        );
+    }
+
+    #[test]
+    fn opencode_go_keeps_multiprovider_minimax_prices_in_its_own_namespace() {
+        let amounts = usage(1_000_000, 0);
+        let price = |provider, model| {
+            catalog_quote(
+                provider,
+                model,
+                "2026-12-06",
+                &amounts,
+                &PricingContext::default(),
+            )
+        };
+        let go = price(Some("opencode-go"), "minimax-m4").unwrap();
+        assert_eq!(
+            price(
+                Some("opencode-go-anthropic"),
+                " OPENCODE-GO/MiniMax/MiniMax_M4 "
+            ),
+            Some(go)
+        );
+        assert!(price(Some("custom"), "minimax-m4").is_none());
+        assert!(price(Some("opencode-go"), "minimax-m9").is_none());
+        assert_eq!(
+            CATALOG
+                .lookup(None, "opencode-go/minimax-m4")
+                .unwrap()
+                .provider,
+            "opencode-go"
         );
     }
 
