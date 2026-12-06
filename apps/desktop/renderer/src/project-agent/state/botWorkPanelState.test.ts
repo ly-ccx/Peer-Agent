@@ -85,8 +85,8 @@ test('a linked decision stays reachable when its Matter page is unavailable', ()
   const card = { id: 'approval', messageId: 'message', cardId: 'approval', content: 'Approve?', timestamp: '', sessionId: child.sessionId };
   assert.deepEqual(workPanelGroups(null, index, [card]).needsYou.map(row => [row.id, row.target.kind]), [['session:child', 'card']]);
   const ready = workPanelGroups(list({ active: [matter('brief', 'in_progress')] }), index, [card]);
-  assert.deepEqual(ready.needsYou.map(row => [row.id, row.target.kind]), [['matter:brief', 'card']]);
-  assert.equal(ready.doing.length, 0);
+  assert.deepEqual(ready.needsYou.map(row => [row.id, row.target.kind]), [['session:child', 'card']]);
+  assert.deepEqual(ready.doing.map(row => [row.id, row.target.kind]), [['matter:brief', 'matter']]);
 });
 
 test('only the host follow-up owner can turn a technical result into a human request', () => {

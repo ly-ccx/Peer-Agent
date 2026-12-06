@@ -943,19 +943,20 @@ export function BotListShell({
               ) : (
                 <>
                   <div className="bot-main-identification">
-                  <button ref={attachDrawerIdentity} type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
-                    title={i18n.t('projectAgent.list.profile')} aria-expanded={settingsOpen}
-                    onClick={event => {
-                      drawerTriggerRef.current = event.currentTarget;
-                      setInspect(null);
-                      setDrawerMemory(current => settingsOpen && detailsVisible
-                        ? closeDrawer(current) : openDrawer(current, 'general'));
-                    }}>
-                    <BotAvatar executorKind={executorKindFromRuntime(opened.profile.runtimeBinding?.kind, opened.profile.runtimeBinding?.acpProductId)} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
-                      animate mood={openedAvatarMood} />
-                    <span className="bot-main-title">{opened.profile.displayName}</span>
-                  </button>
-                  <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
+                    <button ref={attachDrawerIdentity} type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
+                      title={i18n.t('projectAgent.list.profile')} aria-expanded={settingsOpen}
+                      onClick={event => {
+                        drawerTriggerRef.current = event.currentTarget;
+                        setInspect(null);
+                        setDrawerMemory(current => settingsOpen && detailsVisible
+                          ? closeDrawer(current) : openDrawer(current, 'general'));
+                      }}>
+                      <BotAvatar executorKind={executorKindFromRuntime(opened.profile.runtimeBinding?.kind, opened.profile.runtimeBinding?.acpProductId)} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
+                        animate mood={openedAvatarMood} />
+                      <span className="bot-main-title">{opened.profile.displayName}</span>
+                    </button>
+                    <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
+                    {isGlobalBotProfile(opened.profile) ? <span ref={setNewConversationTarget} /> : null}
                   </div>
                   <BotCapabilitiesButton
                     mode="bot"
@@ -968,7 +969,6 @@ export function BotListShell({
                     }}
                     onOpenGlobalPlugins={onOpenCapabilities}
                   />
-                  {isGlobalBotProfile(opened.profile) ? <span ref={setNewConversationTarget} /> : null}
                 </>
               )}
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />

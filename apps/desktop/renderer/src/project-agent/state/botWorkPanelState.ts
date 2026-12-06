@@ -170,7 +170,7 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
   for (const grant of grants) for (const item of grant.items) decisions.set(item.sessionId, { kind: 'grant', id: grant.grantId });
 
   const sessions = index.available ? index.byId : new Map<string, DrawerSession>();
-  const linkedDecisions = new Map<string, { target: WorkPanelTarget; timestamp: string }>();
+  const linkedDecisions = new Map<string, { target: WorkPanelTarget; timestamp: string; session: DrawerSession }>();
   const rows: WorkPanelRow[] = [];
   for (const session of sessions.values()) {
     if (session.followUp?.reason === 'obligation_indexed' && !decisions.has(session.sessionId)
@@ -182,7 +182,7 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     const target = decisions.get(sessionId) ?? ((session.coordinationDecision || (!closed && workPanelNeedsUser(session))) ? { kind: 'blocker', id: sessionId } as const : undefined);
     if (matterId && matters.has(matterId)) {
       const previous = linkedDecisions.get(matterId);
-      if (target && (!previous || time(timestamp) > time(previous.timestamp))) linkedDecisions.set(matterId, { target, timestamp });
+      if (target && (!previous || time(timestamp) > time(previous.timestamp))) linkedDecisions.set(matterId, { target, timestamp, session });
       continue;
     }
     // Keep the existing decision reachable while its parent row is unavailable.
@@ -193,13 +193,18 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
   }
   for (const matter of matters.values()) {
     const decision = linkedDecisions.get(matter.matterId);
-    const needsYou = matter.needsYou || Boolean(decision);
+    const needsYou = matter.needsYou;
     const closed = matter.status === 'delivered' || matter.status === 'cancelled';
     rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, matterNumber: matter.number, title: matter.title,
       timestamp: decision && time(decision.timestamp) > time(matter.lastEffectiveChangeAt) ? decision.timestamp : matter.lastEffectiveChangeAt,
       lane: needsYou ? 'needsYou' : closed ? 'closed' : 'doing',
       status: needsYou ? 'attention' : closed ? matter.status as 'delivered' | 'cancelled' : matter.status === 'in_progress' ? 'running' : 'waiting',
-      target: matter.needsYou || !decision ? { kind: 'matter', matter } : decision.target });
+      target: { kind: 'matter', matter } });
+    if (decision && !needsYou) {
+      const { session, target, timestamp } = decision;
+      rows.push({ id: `session:${session.sessionId}`, sessionId: session.sessionId, session, title: session.title, timestamp,
+        lane: 'needsYou', status: 'attention', target });
+    }
   }
   // Approvals can exist before a session is visible. Their host identity is sufficient to retain the decision.
   for (const card of cards) {

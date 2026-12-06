@@ -71,23 +71,23 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
     <MatterRunDock runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
     {count > 0 && <section className="matter-object-section">
       <div className="matter-object-grid">
-        {listed.map(item => <MatterObjectCard key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}
+        {listed.map(item => <MatterObjectCard iconSize={18} key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}
           title={item.label} meta={metadata(item)} onOpen={() => open(item)} />)}
         {unavailable.map(item => {
           const reclaimed = item.kind === 'worktree' && item.reasonCode === 'WORKTREE_MISSING';
           const status = reclaimed ? (zh ? '已回收' : 'Reclaimed')
             : item.validity === 'changed' ? (zh ? '来源已变更' : 'Source changed')
             : item.validity === 'pending' ? (zh ? '等待核验' : 'Awaiting verification') : (zh ? '来源不可用' : 'Source unavailable');
-          return <MatterObjectCard key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)} title={item.label} meta={status} />;
+          return <MatterObjectCard iconSize={18} key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)} title={item.label} meta={status} />;
         })}
         {legacy.map(ref => {
           const artifact = artifacts.find(item => item.ref === ref);
           const title = artifact?.title || artifact?.label || artifact?.path || ref;
-          return <MatterObjectCard key={ref} kind={resolveCraftedObjectKind(title, artifact?.kind)} title={title} meta={matter.title} onOpen={() => onEvidence(ref)} />;
+          return <MatterObjectCard iconSize={18} key={ref} kind={resolveCraftedObjectKind(title, artifact?.kind)} title={title} meta={matter.title} onOpen={() => onEvidence(ref)} />;
         })}
         {uncited.map((artifact, index) => {
           const title = artifact.title || artifact.label || artifact.path || artifact.ref || (zh ? '交付物' : 'Deliverable');
-          return <MatterObjectCard key={index} kind={resolveCraftedObjectKind(title, artifact.kind)} title={title} meta={matter.title} />;
+          return <MatterObjectCard iconSize={18} key={index} kind={resolveCraftedObjectKind(title, artifact.kind)} title={title} meta={matter.title} />;
         })}
       </div>
     </section>}

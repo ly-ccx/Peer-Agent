@@ -4,10 +4,10 @@ import { CraftedObjectIcon, PeerIcon, resolveCraftedObjectKind, type CraftedObje
 import { evidenceLabel, evidenceTime } from '../drawer/EvidenceView';
 import { useEvidenceSources } from '../conversation/useEvidenceSources';
 
-export function MatterObjectCard({ kind, title, meta, onOpen }: {
-  kind: CraftedObjectKind; title: string; meta: string; onOpen?: () => void;
+export function MatterObjectCard({ kind, title, meta, iconSize, onOpen }: {
+  kind: CraftedObjectKind; title: string; meta: string; iconSize?: number; onOpen?: () => void;
 }) {
-  const body = <><CraftedObjectIcon kind={kind} /><span className="matter-object-copy">
+  const body = <><CraftedObjectIcon kind={kind} size={iconSize} /><span className="matter-object-copy">
     <strong>{title}</strong><small>{meta}</small></span>{onOpen && <PeerIcon name="arrowUpRight" size={14} />}</>;
   return onOpen ? <button type="button" className="matter-evidence" title={title} onClick={onOpen}>{body}</button>
     : <span className="matter-evidence" title={title}>{body}</span>;

@@ -50,8 +50,11 @@ function seedLedgerLinks(home, workspaceId, matterId, activeId) {
     const document = JSON.parse(row.document);
     const at = document.createdAt;
     db.exec('BEGIN IMMEDIATE');
-    db.prepare("UPDATE matters SET document = json_set(document, '$.status', 'in_progress') WHERE scope = ? AND matter_id = ?")
-      .run(workspaceId, activeId);
+    const live = { sessionId: 'audit-active-run', followUpEpoch: 0, role: 'worker', state: 'running',
+      executionMode: 'read_only_review', hostStatus: 'running', startedAt: at };
+    db.prepare('INSERT INTO matter_session_owners (scope, session_id, matter_id) VALUES (?, ?, ?)').run(workspaceId, live.sessionId, activeId);
+    db.prepare('INSERT INTO matter_runs (scope, session_id, matter_id, follow_up_epoch, document) VALUES (?, ?, ?, 0, ?)')
+      .run(workspaceId, live.sessionId, activeId, JSON.stringify(live));
     for (const kind of ['codex', 'opencode']) {
       const sessionId = `audit-ledger-${kind}`;
       const run = { sessionId, followUpEpoch: 0, role: 'worker', state: 'settled', executionMode: 'read_only_review',
@@ -128,6 +131,10 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
     : node.matches('.bot-work-panel-toggle') ? 'workPanel' : 'workspace')), ['capabilities', 'workPanel', 'workspace']);
   assert.equal(await header.locator('[data-profile-drawer]').count(), 0);
   audit.measurements.headerActions = 3;
+  const menu = await app.evaluate(({ Menu }) => Menu.getApplicationMenu()?.items.flatMap(item => item.submenu?.items ?? [])
+    .filter(item => item.label === '工作现场').map(({ label, accelerator }) => ({ label, accelerator })));
+  assert.deepEqual(menu, [{ label: '工作现场', accelerator: 'CommandOrControl+Shift+P' }]);
+  audit.measurements.nativeMenu = menu[0];
   const panel = page.locator('.bot-work-panel');
   const archive = panel.locator('.bot-work-panel-archive');
   await panel.getByText('当前没有活跃任务书', { exact: true }).waitFor();
@@ -178,16 +185,21 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
       patch: { decision: { context: '窗口重新获得焦点时也会触发同一刷新通路。', question: '要同时收拢失焦恢复刷新吗？',
         options: [{ id: 'together', label: '一并收拢失焦恢复刷新', recommended: true, summary: '复用已定位的刷新入口' },
           { id: 'only', label: '先修复分支面板', summary: '把失焦恢复留给下一次修改' }] } } });
-    return { ...receipt, activeId: active.matterId };
+    return { ...receipt, activeId: active.matterId, activeRevision: active.revision };
   }, { workspaceId, ledgerTitle });
   assert.equal(receipt.ok, true, JSON.stringify(receipt));
   seedLedgerLinks(home, workspaceId, receipt.matterId, receipt.activeId);
+  const running = await page.evaluate(({ workspaceId, matterId, revision }) => window.peerAgent.projectMatter({
+    method: 'update', workspaceId, matterId, revision, operationId: 'fixture-active-ledger', patch: { status: 'in_progress' },
+  }), { workspaceId, matterId: receipt.activeId, revision: receipt.activeRevision });
+  assert.equal(running.ok, true, JSON.stringify(running));
   const note = await page.evaluate(({ workspaceId, matterId }) => window.peerAgent.projectMatter({
     method: 'comment', workspaceId, matterId, operationId: 'ledger-proof-milestone',
     body: '已复现下拉展开期间基线被覆盖。独立核查记录已挂到任务书。',
   }), { workspaceId, matterId: receipt.matterId });
   assert.equal(note.ok, true, JSON.stringify(note));
   const active = panel.locator('[data-work-matters] [data-matter-row]');
+  await active.filter({ has: page.locator('.bot-work-status-dot[data-status="running"]') }).waitFor();
   await active.nth(1).waitFor();
   assert.equal(await active.locator('[data-crafted-kind="matter"]').count(), 2);
   await capture('obsidian-workpanel-active-matters.png');
@@ -200,6 +212,11 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   assert.equal(await detail.locator('.matter-ledger-section').count(), 4);
   const dossierContrast = () => checkContrast(page, '.matter-ledger-cover h2');
   audit.measurements.obsidianDossierContrast = await dossierContrast();
+  await detail.locator('.matter-ledger-feed li').first().waitFor();
+  const viewportFit = await detail.locator('.matter-ledger-feed li').first().evaluate(node =>
+    node.getBoundingClientRect().top < node.closest('.matter-detail-scroll').getBoundingClientRect().bottom);
+  assert.equal(viewportFit, true, 'the dossier first view shows its first milestone');
+  audit.measurements.milestoneVisible = viewportFit;
   await detail.locator('.matter-detail-scroll').evaluate(node => { node.scrollTop = 0; });
   await capture('obsidian-matter-dossier-thin.png');
 
@@ -237,10 +254,18 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   await header.getByRole('button', { name: '机器人设置', exact: true }).click();
   const tabs = page.locator('.bot-drawer-tabs');
   await tabs.getByRole('tab', { selected: true, name: '通用', exact: true }).waitFor();
+  await page.locator('.bot-settings-tab').getByText('正在读取设置…', { exact: true }).waitFor({ state: 'hidden' });
   assert.equal(await tabs.getByRole('tab').count(), 4);
   assert.equal(await tabs.getByRole('tab', { selected: true }).count(), 1);
   audit.measurements.settingsTabs = { total: 4, selected: 1 };
   await capture('obsidian-bot-settings-clean.png');
+  await header.getByRole('button', { name: '机器人设置', exact: true }).click();
+  await page.getByRole('option', { name: /Peer，全局助手，已置顶/ }).click();
+  await header.getByRole('button', { name: '新开对话', exact: true }).waitFor();
+  assert.equal(await header.locator('.bot-main-identification').getByRole('button', { name: '新开对话', exact: true }).count(), 1);
+  assert.deepEqual(await actions.evaluateAll(nodes => nodes.map(node => node.matches('.bot-cap-trigger') ? 'capabilities'
+    : node.matches('.bot-work-panel-toggle') ? 'workPanel' : 'workspace')), ['capabilities', 'workPanel', 'workspace']);
+  audit.measurements.globalPeerActions = 3;
   audit.localCapture = { platform: process.platform, window: 'hidden and unfocused', data: 'isolated fixture driven by native Core' };
   assert.ok(readFileSync(path.join(directory, audit.captures[0].name)).length > 0);
 }

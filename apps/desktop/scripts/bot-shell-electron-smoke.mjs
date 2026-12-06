@@ -257,7 +257,7 @@ if (workPanelAudit) {
     '请梳理这次交付的验收记录。',
     '已整理交付清单。每项结果都附有对应的资料和核对记录。',
     '把交付记录与对应证据逐项核对。',
-    '任务书已建立。核对结果会记录在工作现场，验收通过后再确认交付。',
+    '原交付记录已归档。逐项核对的结果和证据会记录在任务书。',
   ];
   for (const [index, content] of exchange.entries()) seededMessages[seededMessages.length - exchange.length + index].content = content;
 }

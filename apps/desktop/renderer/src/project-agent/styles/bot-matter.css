@@ -365,7 +365,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .ws-events [data-crafted-kind="matter"] { vertical-align: middle; margin-inline-end: 6px; }
 
 .matter-detail, .matter-detail .matter-composer { background: var(--paper-sheet); }
-.matter-detail .matter-detail-body { max-width: 760px; padding: 16px 18px 22px; gap: 15px; }
+.matter-detail .matter-detail-body { max-width: 760px; padding: 16px 18px 18px; gap: 12px; }
 .ws-matter[hidden] { display: none; }
 .ws-matter > .matter-ledger-bar { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); padding: 0 10px 0 14px; min-height: 48px; flex: none; }
 .matter-ledger-bar nav { display: flex; align-items: center; flex: 1; min-width: 0; gap: var(--space-1); font-size: 12px; }
@@ -382,7 +382,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-status:is([data-status="decision"], [data-status="review"])::before { background: var(--state-warning); }
 .matter-ledger-status:is([data-status="in_progress"], [data-status="delivered"])::before { background: var(--state-success); }
 .matter-ledger-status[data-status="blocked"]::before { background: var(--state-danger); }
-.matter-ledger-section { display: flex; flex-direction: column; min-width: 0; gap: var(--space-2); padding-block-start: 13px; border-block-start: 1px solid var(--graphite-hairline); overflow-wrap: anywhere; }
+.matter-ledger-section { display: flex; flex-direction: column; min-width: 0; gap: var(--space-2); padding-block-start: 11px; border-block-start: 1px solid var(--graphite-hairline); overflow-wrap: anywhere; }
 .matter-ledger-section:empty { display: none; }
 .matter-ledger-section h3 { margin: 0; font-size: 12px; font-weight: 640; color: var(--graphite-base); }
 .matter-ledger-section p { margin: 0; }
