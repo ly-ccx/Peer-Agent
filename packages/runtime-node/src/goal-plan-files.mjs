@@ -293,45 +293,80 @@ export function writeJsonAtomic(filePath, obj) {
   notifyJsonWrite('write', writeMs, text);
 }
 
-/** 单文件 JSON 读缓存（plan 详情热路径，避免 overview 反复 readFile+JSON.parse）。 */
-const jsonReadCache = new Map();
-const JSON_CACHE_ENTRIES = 32;
 const JSON_CACHE_BYTES = 32 * 1024 * 1024;
-let jsonCacheBytes = 0;
+
+function createJsonBodyCache(maxEntries, maxBytes) {
+  const entries = new Map();
+  let bytes = 0;
+
+  function remove(filePath) {
+    const entry = entries.get(filePath);
+    if (!entry) return;
+    bytes -= entry.bytes;
+    entries.delete(filePath);
+  }
+
+  return {
+    get(filePath, version) {
+      const entry = entries.get(filePath);
+      if (!entry || entry.version !== version) {
+        remove(filePath);
+        return undefined;
+      }
+      entries.delete(filePath);
+      entries.set(filePath, entry);
+      return entry;
+    },
+    set(filePath, entry) {
+      remove(filePath);
+      if (entry.bytes > maxBytes) return;
+      while (entries.size >= maxEntries || bytes + entry.bytes > maxBytes) {
+        remove(entries.keys().next().value);
+      }
+      entries.set(filePath, entry);
+      bytes += entry.bytes;
+    },
+    remove,
+    usage: () => ({ entries: entries.size, bytes }),
+  };
+}
+
+const jsonReadCache = createJsonBodyCache(32, JSON_CACHE_BYTES);
+// Reconciliation and the facts reader share full plan identities. Reserve an
+// independently bounded working set for large delegated plans so sidecar reads
+// and ordinary plan churn cannot evict those identities between sweeps.
+const largeDelegatedPlanCache = createJsonBodyCache(2, 192 * 1024 * 1024);
 
 function evictJson(filePath) {
-  const old = jsonReadCache.get(filePath);
-  if (!old) return;
-  jsonCacheBytes -= old.bytes;
-  jsonReadCache.delete(filePath);
+  jsonReadCache.remove(filePath);
+  largeDelegatedPlanCache.remove(filePath);
 }
 
 export function goalPlanBodyCacheUsage() {
-  return { entries: jsonReadCache.size, bytes: jsonCacheBytes };
+  return { ...jsonReadCache.usage(), largeDelegated: largeDelegatedPlanCache.usage() };
 }
 
 // Native Core may atomically replace a plan without going through writeJsonAtomic.
-export function readJson(filePath) {
+export function readJson(filePath, { retainLargeDelegatedPlan = false } = {}) {
   const started = performance.now();
   const version = goalFileVersion(filePath);
-  const cached = jsonReadCache.get(filePath);
-  if (version && cached?.version === version) {
-    jsonReadCache.delete(filePath);
-    jsonReadCache.set(filePath, cached);
+  const cached = jsonReadCache.get(filePath, version) ?? largeDelegatedPlanCache.get(filePath, version);
+  if (cached) {
     noteDiagnosticPhase('plan.read', { hit: 1, ms: performance.now() - started });
     return cached.value;
   }
-  evictJson(filePath);
   if (!version) return null;
   try {
     const body = readFileSync(filePath);
     const value = JSON.parse(body.toString('utf8'));
-    if (body.length <= JSON_CACHE_BYTES && goalFileVersion(filePath) === version) {
-      while (jsonReadCache.size >= JSON_CACHE_ENTRIES || jsonCacheBytes + body.length > JSON_CACHE_BYTES) {
-        evictJson(jsonReadCache.keys().next().value);
+    if (goalFileVersion(filePath) === version) {
+      const entry = { version, value, bytes: body.length };
+      if (entry.bytes <= JSON_CACHE_BYTES) {
+        jsonReadCache.set(filePath, entry);
+      } else if (retainLargeDelegatedPlan && typeof value?.delegationOrigin?.sessionId === 'string'
+        && value.delegationOrigin.sessionId) {
+        largeDelegatedPlanCache.set(filePath, entry);
       }
-      jsonReadCache.set(filePath, { version, value, bytes: body.length });
-      jsonCacheBytes += body.length;
     }
     return value;
   } catch {

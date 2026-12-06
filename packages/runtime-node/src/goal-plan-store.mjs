@@ -1436,7 +1436,7 @@ export function createGoalPlanStore({
       noteDiagnosticPhase('plan.normalize', { hit: 0, ms: performance.now() - started });
       return value;
     }
-    const raw = readJson(planFile(planId));
+    const raw = readJson(planFile(planId), { retainLargeDelegatedPlan: true });
     if (!raw || typeof raw !== 'object') return null;
     const patch = readRunnerProgressPatch(planId);
     const cached = normalizedPlanReads.get(raw);

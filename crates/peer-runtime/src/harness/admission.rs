@@ -163,6 +163,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_direct_requires_containment_even_with_a_verified_protocol() {
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let mut probe = super::super::PeerBuiltinHarness::probe();
+        probe.kind = RuntimeKind::Codex;
+        probe.instance_id = "local:codex".into();
+        probe.protocol = Some("codex_app_server".into());
+        let caps = probe.capabilities.as_mut().unwrap();
+        caps.supports_approval_bridge = ApprovalBridge::Callback;
+        caps.models = vec!["fixture-model".into()];
+        RuntimeCatalog::admit_observed(&binding, HarnessRole::Direct, Some(&probe)).unwrap();
+
+        probe
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .supports_process_tree_containment = false;
+        let denied = RuntimeCatalog::admit_observed(&binding, HarnessRole::Direct, Some(&probe))
+            .unwrap_err();
+        assert_eq!(denied.code, "runtime_capability_mismatch");
+        assert_eq!(denied.blockers.len(), 1);
+        assert_eq!(
+            denied.blockers[0].code,
+            "runtime_process_tree_containment_unavailable"
+        );
+    }
+
+    #[test]
     fn adr152_g04_round_probe_is_advisory_and_real_constraints_remain() {
         let binding = RuntimeBinding {
             kind: RuntimeKind::Codex,

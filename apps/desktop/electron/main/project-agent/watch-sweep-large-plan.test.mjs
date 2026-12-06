@@ -19,7 +19,7 @@ function modelSelection() {
   return { worker: model, explorer: model, verifier: model, resolvedAt: '2026-11-07T00:00:00.000Z' };
 }
 
-test('one host sweep normalizes both large plans once, then the same instances stay cached', { timeout: 180_000 }, async () => {
+test('one host sweep normalizes both large plans once, then the same instances stay cached', { timeout: 180_000 }, async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'watch-sweep-large-'));
   const workspacePath = path.join(dir, 'workspace');
   mkdirSync(workspacePath);
@@ -114,7 +114,7 @@ test('one host sweep normalizes both large plans once, then the same instances s
       for (const phase of sample.phases) {
         const row = out[phase.name] || { calls: 0, miss: 0, ms: 0, plans: 0 };
         row.calls += 1;
-        if (phase.hit === 0) row.miss += 1;
+        row.miss += phase.misses ?? (phase.hit === 0 ? 1 : 0);
         row.ms += phase.ms || 0;
         if (Number.isFinite(phase.plans)) row.plans = phase.plans;
         out[phase.name] = row;
@@ -128,6 +128,7 @@ test('one host sweep normalizes both large plans once, then the same instances s
     assert.ok(firstTallies['watch.readFacts'].miss >= 1, detail);
     assert.equal(secondTallies['watch.readFacts'].miss, 0, detail);
     assert.ok(firstTallies['plan.normalize'].miss >= 2, detail);
+    assert.equal(secondTallies['plan.read'].miss, 0, detail);
     assert.equal(secondTallies['plan.normalize'].miss, 0, detail);
     assert.ok(firstTallies['plan.reportRevision'].miss >= 2, detail);
     assert.equal(secondTallies['plan.reportRevision']?.miss || 0, 0, detail);
@@ -135,6 +136,7 @@ test('one host sweep normalizes both large plans once, then the same instances s
     assert.equal(secondTallies['plan.catalog']?.miss || 0, 0, detail);
     assert.ok(second.ms * 4 < first.ms, detail);
     assert.ok(second.ms < 1000, detail);
+    t.diagnostic(detail);
   } finally {
     setDiagnosticPhaseObserver(previous);
     restoreBuilt();
