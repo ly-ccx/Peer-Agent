@@ -2,7 +2,7 @@
  * rc.38 的主进程忙态落在 RunTimers 下没有函数名的 JS 里。
  * 未符号化地址不能当成业务根因。这里只在定时器回调同步超过阈值时追加一行。
  *
- * 回调触发时只做两次计时。注册时把调用栈限到 8 帧并立刻收成「函数名@文件名:行号」，
+ * 正常回调只做计时。显式诊断模式才在注册时记录调用点。
  * 不保留 Error 或绝对路径，也不 toString 回调，因此模板字符串和源码首行不会进日志。
  * 回调的 this、参数、返回值和异常照原样传播。探针自己的失败不能盖住回调异常。
  *
@@ -10,11 +10,11 @@
  * 定时器回调之外的阻塞记在事件循环延迟、流式 send 分段、计划正文
  * stringify/write 的字节数，以及慢的 console 调用上。这些行只有时间、
  * 次数和字节数。日志进启动进程的终端，并追加到
- * ~/.peer-agent/diagnostics/slow-timer.log。
+ * 数据根下的 diagnostics/slow-timer.log。
  * 只在 Electron 主进程自动安装。node:timers 的具名导入不经过定时器包装。
  */
 
-import { appendFileSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { createRotatingLineLog } from '@peer-agent/runtime-node/obligation-log';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -25,8 +25,8 @@ const MAX_LOG_BYTES = 256 * 1024;
 const SEGMENT_WINDOW_MS = 1000;
 const SEGMENT_SUMMARY_TOTAL_MS = 50;
 const SEGMENT_SUMMARY_MAX_MS = 30;
-const EVENT_LOOP_MAX_MS = 50;
-const EVENT_LOOP_MEAN_MS = 10;
+const EVENT_LOOP_MAX_MS = 80;
+const EVENT_LOOP_MEAN_MS = 70;
 const PROMISIFY = Symbol.for('nodejs.util.promisify.custom');
 const STREAM_CHANNELS = new Set([
   'chat:stream:delta',
@@ -53,6 +53,7 @@ const PHASE_NAMES = new Set([
   'watch.readFacts',
   'watch.reconcile',
   'plan.normalize',
+  'plan.read',
   'plan.reportRevision',
   'plan.catalog',
 ]);
@@ -71,8 +72,8 @@ export function slowTimerThresholdMs(env = process.env) {
   return Number.isFinite(parsed) ? parsed : DEFAULT_THRESHOLD_MS;
 }
 
-export function diagnosticLogPath(home = os.homedir()) {
-  return path.join(home, '.peer-agent', 'diagnostics', 'slow-timer.log');
+export function diagnosticLogPath(home = os.homedir(), env = process.env) {
+  return path.join(env.PEER_AGENT_HOME?.trim() || path.join(home, '.peer-agent'), 'diagnostics', 'slow-timer.log');
 }
 
 function captureSite() {
@@ -216,36 +217,15 @@ export function installConsoleSlowProbe({
   };
 }
 
-export function createDiagnosticWriter({
-  file = diagnosticLogPath(),
-  maxBytes = MAX_LOG_BYTES,
-  mkdir = mkdirSync,
-  append = appendFileSync,
-  stat = statSync,
-} = {}) {
-  return function write(line) {
-    const safe = String(line).replace(/[\r\n]/g, ' ').slice(0, 500);
-    try {
-      mkdir(path.dirname(file), { recursive: true });
-      let size = 0;
-      try { size = stat(file).size; }
-      catch (error) { if (error?.code !== 'ENOENT') return; }
-      if (size > 0 && size + safe.length + 1 > maxBytes) {
-        try { unlinkSync(`${file}.2`); } catch (error) { if (error?.code !== 'ENOENT') return; }
-        try { renameSync(`${file}.1`, `${file}.2`); } catch (error) { if (error?.code !== 'ENOENT') return; }
-        try { renameSync(file, `${file}.1`); } catch (error) { if (error?.code !== 'ENOENT') return; }
-      }
-      append(file, `${safe}\n`, 'utf8');
-    } catch {
-      // 诊断不能影响定时器回调。
-    }
-  };
+export function createDiagnosticWriter({ file = diagnosticLogPath(), maxBytes = MAX_LOG_BYTES } = {}) {
+  return createRotatingLineLog({ file, maxBytes, keep: 2, maxLineLength: 500, deduplicate: true });
 }
 
 export function installSlowTimerProbe({
   thresholdMs = slowTimerThresholdMs(),
   log = (line) => console.info(line),
   timers = globalThis,
+  captureRegistration = process.env.PEER_AGENT_SLOW_TIMER_STACKS === '1',
   now = () => performance.now(),
 } = {}) {
   if (!(thresholdMs > 0) || timers.__peerSlowTimerInstalled) return () => {};
@@ -261,11 +241,12 @@ export function installSlowTimerProbe({
     try {
       const elapsed = now() - started;
       if (elapsed < thresholdMs) return;
-      const label = `${fn?.name || 'anonymous'}@${site}`;
+      const label = site ? `${fn.name}@${site}` : fn;
       const at = now();
       if (at - (lastLoggedAt.get(label) ?? -Infinity) < RATE_LIMIT_MS) return;
+      if (lastLoggedAt.size >= 256) lastLoggedAt.delete(lastLoggedAt.keys().next().value);
       lastLoggedAt.set(label, at);
-      log(formatSlowTimer(elapsed, fn?.name || 'anonymous', site));
+      log(formatSlowTimer(elapsed, fn?.name || 'anonymous', site || captureSite()));
     } catch {
       // 探针失败不能替换回调自己的异常。
     } finally {
@@ -288,11 +269,11 @@ export function installSlowTimerProbe({
   }
 
   function patchedTimeout(fn, delay, ...args) {
-    const site = typeof fn === 'function' ? captureSite() : '';
+    const site = captureRegistration && typeof fn === 'function' ? captureSite() : '';
     return originalSetTimeout(wrap(fn, site), delay, ...args);
   }
   function patchedInterval(fn, delay, ...args) {
-    const site = typeof fn === 'function' ? captureSite() : '';
+    const site = captureRegistration && typeof fn === 'function' ? captureSite() : '';
     return originalSetInterval(wrap(fn, site), delay, ...args);
   }
   if (originalSetTimeout[PROMISIFY]) patchedTimeout[PROMISIFY] = originalSetTimeout[PROMISIFY];
@@ -332,6 +313,12 @@ export function recordDiagnosticPhase(name, fields) {
     if (fields.hit === 1) bucket.hit += 1;
     else bucket.miss += 1;
   }
+  if (Number.isFinite(fields.hits) && Number.isFinite(fields.misses)) {
+    bucket.calls += fields.hits + fields.misses - 1;
+    bucket.sawCache = true;
+    bucket.hit += fields.hits;
+    bucket.miss += fields.misses;
+  }
   if (Number.isFinite(fields.ms) && fields.ms > 0) bucket.ms += fields.ms;
   if (Number.isFinite(fields.plans) && fields.plans >= 0) {
     bucket.plans = Math.max(bucket.plans || 0, Math.round(fields.plans));
@@ -359,14 +346,14 @@ export function flushDiagnosticPhases(log, at = diagnosticStamp()) {
   }
   for (const [name, bucket] of phaseBuckets) {
     const watch = name.startsWith('watch.');
-    if ((!watch || name === 'watch.ledger') && bucket.ms < 20 && bucket.miss === 0) continue;
+    if (watch ? bucket.ms < 10 : bucket.ms < 20 && bucket.miss === 0) continue;
     const line = formatDiagnosticPhase(name, bucket, at);
     if (line) log(line);
   }
   phaseBuckets.clear();
 }
 
-function watchEventLoop(log) {
+export function watchEventLoop(log) {
   return import('node:perf_hooks').then(({ monitorEventLoopDelay }) => {
     const histogram = monitorEventLoopDelay({ resolution: 20 });
     histogram.enable();

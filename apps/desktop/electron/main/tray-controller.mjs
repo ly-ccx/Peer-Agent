@@ -342,23 +342,33 @@ export function createTrayController({
     }
   }
 
+  let badgeRevision = 0;
+  let badgeCount = 0;
+  let badgeRead = null;
+  let badgeReadingRevision = -1;
+
+  function badgeEnabled() {
+    try { return currentShell() === 'bots' && isProjectAgentEnabled() !== false; }
+    catch { return false; }
+  }
+
   function updateBadge() {
     if (destroyed || !tray) return;
-    let enabled = false;
-    try {
-      enabled = currentShell() === 'bots' && isProjectAgentEnabled() !== false;
-    } catch {
-      enabled = false;
-    }
-    let count = 0;
-    if (enabled) {
-      try {
-        count = getNeedsYouCount();
-      } catch {
-        count = 0;
-      }
-    }
-    badgeTitle = applyTrayBadge(tray, { enabled, count, previous: badgeTitle });
+    const enabled = badgeEnabled();
+    badgeTitle = applyTrayBadge(tray, { enabled, count: badgeCount, previous: badgeTitle });
+    if (!enabled || badgeRead) return badgeRead;
+    badgeReadingRevision = badgeRevision;
+    badgeRead = Promise.resolve().then(getNeedsYouCount).then(count => {
+      if (destroyed || !tray) return;
+      badgeCount = count;
+      badgeTitle = applyTrayBadge(tray, { enabled: badgeEnabled(), count, previous: badgeTitle });
+    }).catch(error => {
+      console.warn('[tray] badge refresh failed:', error);
+    }).finally(() => {
+      badgeRead = null;
+      if (badgeReadingRevision !== badgeRevision) scheduleBadgeRefresh();
+    });
+    return badgeRead;
   }
 
   async function loadTrayMenuInputs({ force = false } = {}) {
@@ -379,7 +389,7 @@ export function createTrayController({
         needsYou = Array.isArray(listed) ? listed : [];
       } catch (err) {
         console.warn('[tray] listNeedsYouBots failed:', err);
-        needsYou = [];
+        needsYou = cachedMenuInputs?.needsYou ?? [];
       }
     } else {
       try {
@@ -407,13 +417,18 @@ export function createTrayController({
     return inputs;
   }
 
-  function refreshBadge() {
-    if (destroyed || !tray || badgeRefreshTimer !== null) return;
+  function scheduleBadgeRefresh() {
+    if (destroyed || !tray || badgeRead || badgeRefreshTimer !== null) return;
     badgeRefreshTimer = setTimeout(() => {
       badgeRefreshTimer = null;
-      updateBadge();
+      void updateBadge();
     }, TRAY_BADGE_REFRESH_DELAY_MS);
     badgeRefreshTimer.unref?.();
+  }
+
+  function refreshBadge() {
+    badgeRevision += 1;
+    scheduleBadgeRefresh();
   }
 
   async function refresh({ force = false } = {}) {
@@ -422,11 +437,12 @@ export function createTrayController({
       clearTimeout(badgeRefreshTimer);
       badgeRefreshTimer = null;
     }
-    updateBadge();
+    const badge = updateBadge();
     try {
       const inputs = await loadTrayMenuInputs({ force });
       const fingerprint = buildTrayMenuFingerprint(inputs);
       if (!force && fingerprint === lastMenuFingerprint) {
+        await badge;
         return;
       }
       const template = buildTrayMenuTemplate({
@@ -445,6 +461,7 @@ export function createTrayController({
     } catch (err) {
       console.warn('[tray] refresh failed:', err);
     }
+    await badge;
   }
 
   // 性能治理：订阅驱动刷新抬到 5s 退避；TTL 内复用输入，跳过 listConversations/listRuns。

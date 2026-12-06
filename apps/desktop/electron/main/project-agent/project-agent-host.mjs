@@ -856,6 +856,17 @@ export function registerDesktopProjectAgent({
       const profile = profileStore.read(owner.workspaceId);
       return profile?.status === 'active' && profile.agentConversationId === owner.conversationId;
     } });
+    let needsYouRead = null;
+    function listNeedsYouBots() {
+      return needsYouRead ??= (async () => {
+        if (classicCoreBridge?.isAvailable?.()) {
+          const result = await classicCoreBridge.projectBotList({ needsYouOnly: true });
+          if (!result?.ok || !Array.isArray(result.items)) throw new Error(result?.code || 'bot_attention_unavailable');
+          return result.items;
+        }
+        return directory.listNeedsYou(ids => supervisor.listAttentionSessions(ids));
+      })().finally(() => { needsYouRead = null; });
+    }
     const remoteDirectory = {
       get: (ws) => directory.get(ws),
       workspaceIds: () => directory.workspaceIds(),
@@ -935,6 +946,8 @@ export function registerDesktopProjectAgent({
         },
       },
       listItems: () => directory.list(),
+      listNeedsYouBots,
+      readNeedsYouCount: async () => (await listNeedsYouBots()).reduce((count, bot) => count + (Number(bot.state?.needsYou) || 0), 0),
       submitInput: (input) => {
         try {
           const saved = inputQueue.submitInput(input);

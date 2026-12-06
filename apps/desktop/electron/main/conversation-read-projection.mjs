@@ -58,3 +58,11 @@ export function createConversationReadProjection({ conversationStore, goalPlanSt
     return projectConversationWindowPage(page, { goalPlanStore, llmConfigStore });
   };
 }
+
+/** The notification broker needs only the last three committed messages. */
+export function createConversationNotificationReader(conversationStore) {
+  return conversationStore.createHistoryProjection(history => history.messages.slice(-3), {
+    tailLimit: 16, headLimit: 0, maxTailScanBytes: 512 * 1024, minimumTailMessages: 3,
+    maxEntries: 8, maxBytes: 1024 * 1024,
+  });
+}

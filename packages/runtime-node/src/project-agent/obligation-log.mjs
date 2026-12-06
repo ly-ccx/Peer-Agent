@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { appendFile, mkdir, rename, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -13,31 +13,51 @@ export function obligationLogPath(env = process.env, home = os.homedir()) {
   return path.join(root, 'logs', 'obligation.log');
 }
 
-export function rotateLogFile(file, keep = KEEP) {
-  try { unlinkSync(`${file}.${keep}`); } catch (error) { if (error?.code !== 'ENOENT') return; }
-  for (let index = keep - 1; index >= 1; index -= 1) {
-    try { renameSync(`${file}.${index}`, `${file}.${index + 1}`); }
-    catch (error) { if (error?.code !== 'ENOENT') return; }
-  }
-  try { renameSync(file, `${file}.1`); }
-  catch (error) { if (error?.code !== 'ENOENT') return; }
+async function ignoreMissing(operation) {
+  try { return await operation(); }
+  catch (error) { if (error?.code !== 'ENOENT') throw error; }
 }
 
-export function createRotatingLineLog({ file, maxBytes = MAX_BYTES, keep = KEEP } = {}) {
-  return function write(line) {
-    const safe = String(line).replace(/[\r\n]/g, ' ').slice(0, 2000);
+async function rotateLogFile(file, keep) {
+  await ignoreMissing(() => unlink(`${file}.${keep}`));
+  for (let index = keep - 1; index >= 1; index -= 1) {
+    await ignoreMissing(() => rename(`${file}.${index}`, `${file}.${index + 1}`));
+  }
+  await ignoreMissing(() => rename(file, `${file}.1`));
+}
+
+export function createRotatingLineLog({ file, maxBytes = MAX_BYTES, keep = KEEP, maxLineLength = 2000, deduplicate = false } = {}) {
+  const queue = [];
+  let draining = null;
+  async function drain() {
     try {
-      mkdirSync(path.dirname(file), { recursive: true });
-      let size = 0;
-      try { size = statSync(file).size; }
-      catch (error) { if (error?.code !== 'ENOENT') return; }
-      if (size > 0 && size + safe.length + 1 > maxBytes) rotateLogFile(file, keep);
-      appendFileSync(file, `${safe}\n`, 'utf8');
+      await mkdir(path.dirname(file), { recursive: true });
+      let size = (await ignoreMissing(() => stat(file)))?.size ?? 0;
+      while (queue.length) {
+        const line = queue.shift();
+        const bytes = Buffer.byteLength(line);
+        if (size > 0 && size + bytes > maxBytes) {
+          await rotateLogFile(file, keep);
+          size = 0;
+        }
+        await appendFile(file, line, 'utf8');
+        size += bytes;
+      }
     } catch {
-      // A log must not change tool, cancel, or timer behavior.
+      // Best-effort diagnostics. Canonical audit records use the coordination journal.
+      queue.length = 0;
+    } finally {
+      draining = null;
     }
+  }
+  return function write(line) {
+    const safe = String(line).replace(/[\r\n]/g, ' ').slice(0, maxLineLength) + '\n';
+    if (queue.length < 256 && (!deduplicate || queue.at(-1) !== safe)) queue.push(safe);
+    return draining ??= drain();
   };
 }
+
+const obligationWriters = new Map();
 
 function compact(value) {
   if (typeof value === 'string') return value.slice(0, 200);
@@ -48,10 +68,17 @@ function compact(value) {
 
 /** Names, ids, and refusal codes only. Tool arguments and file contents stay out. */
 export function appendObligationLog(record, env = process.env) {
+  if (record?.event === 'list' && record.raw === 0 && record.count === 0 && !record.reason?.length && !record.code) return;
   const body = { at: new Date().toISOString() };
   for (const [key, value] of Object.entries(record || {})) {
     const safe = compact(value);
     if (safe !== undefined) body[key] = safe;
   }
-  createRotatingLineLog({ file: obligationLogPath(env) })(JSON.stringify(body));
+  const file = obligationLogPath(env);
+  let write = obligationWriters.get(file);
+  if (!write) {
+    write = createRotatingLineLog({ file });
+    obligationWriters.set(file, write);
+  }
+  return write(JSON.stringify(body));
 }

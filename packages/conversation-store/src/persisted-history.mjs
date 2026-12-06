@@ -145,10 +145,12 @@ export function readPersistedHistoryTailFiles({
   contentRevision,
   tailLimit = 64,
   headLimit = 16,
+  maxTailScanBytes,
+  minimumTailMessages = 0,
   maxBytes,
   readBudget,
 }) {
-  const sidecarText = readPersistedText(sidecarFile, true, maxBytes, readBudget);
+  const sidecarText = readPersistedText(sidecarFile, true, maxTailScanBytes ?? maxBytes, readBudget);
   let activeMessageId = null;
   if (sidecarText !== null) {
     try {
@@ -161,16 +163,25 @@ export function readPersistedHistoryTailFiles({
       activeMessageId = sidecar.messageId;
     } catch (error) { fail('BACKGROUND_STREAM_STATE_INVALID', error); }
   }
-  const page = readJsonlByteWindow(historyFile, { limit: tailLimit });
+  const bounded = Number.isSafeInteger(maxTailScanBytes) && maxTailScanBytes > 0;
+  const limit = bounded && !activeMessageId && minimumTailMessages > 0 ? minimumTailMessages : tailLimit;
+  const page = readJsonlByteWindow(historyFile, { limit, maxScanBytes: maxTailScanBytes, strict: bounded });
   let tail = page.messages;
   if (activeMessageId) {
     const provisionalIndex = tail.findIndex((message) => message.id === activeMessageId);
     if (provisionalIndex < 0) {
+      if (bounded) fail(page.hasMore ? 'BACKGROUND_HISTORY_LIMIT' : 'BACKGROUND_STREAM_TARGET_MISSING');
       return readPersistedHistoryFiles({ historyFile, sidecarFile, conversationId, contentRevision, maxBytes, readBudget });
     }
     tail = tail.slice(0, provisionalIndex);
   }
+  if (bounded && page.hasMore && tail.length < minimumTailMessages) fail('BACKGROUND_HISTORY_LIMIT');
   if (contentRevision > 0 && !page.hasMore && tail.length === 0 && !activeMessageId) {
+    if (bounded) {
+      try { lstatSync(historyFile); }
+      catch (error) { if (error.code === 'ENOENT') fail('BACKGROUND_HISTORY_MISSING', error); throw error; }
+      fail('BACKGROUND_HISTORY_CORRUPT');
+    }
     return readPersistedHistoryFiles({ historyFile, sidecarFile, conversationId, contentRevision, maxBytes, readBudget });
   }
   if (!page.hasMore || headLimit <= 0) {

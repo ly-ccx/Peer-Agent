@@ -254,6 +254,7 @@ import { createBrowserSessionImportApplicationService } from './browser-session-
 import { createChatStreamApplicationService } from './chat-stream-application-service.mjs';
 import { createConversationApplicationService } from './conversation-application-service.mjs';
 import {
+  createConversationNotificationReader,
   createConversationReadProjection,
   projectConversationWindowPage,
 } from './conversation-read-projection.mjs';
@@ -421,6 +422,7 @@ const waitForMcpOAuthCallback = mcpOAuthCallback.wait;
 
 const llmConfigStore = createLlmConfigStore();
 const conversationStore = createConversationStore();
+const readNotificationMessages = createConversationNotificationReader(conversationStore);
 const classicAdapter = createClassicJsonlAdapter(conversationStore);
 const classicSessions = createSessionService(classicAdapter);
 // taskOverview:changed 节流调度器：合并 conversations/automations/goalPlans 三类变更的
@@ -487,15 +489,13 @@ function notifyProjectBotConversationChanged({ workspaceId, conversationId } = {
       : '')
     || '';
   if (!cid) return;
-  const history = conversationStore.getPersistedConversationHistory(cid);
-  const messages = Array.isArray(history?.messages) ? history.messages : [];
-  for (const message of messages.slice(-3)) {
+  let messages;
+  try { messages = readNotificationMessages(cid); }
+  catch (error) { console.warn('[project-agent-notifier] committed tail unavailable:', error); return; }
+  for (const message of messages || []) {
     if (!message?.meta?.surfacingFacts && !message?.meta?.surfacing) continue;
-    try {
-      notifier.handleAppended({ conversationId: cid, message });
-    } catch (error) {
-      console.warn('[project-agent-notifier] rust push hook failed:', error);
-    }
+    try { notifier.handleAppended({ conversationId: cid, message }); }
+    catch (error) { console.warn('[project-agent-notifier] rust push hook failed:', error); }
   }
 }
 const classicCoreBridge = createClassicCoreBridge({
@@ -505,6 +505,10 @@ const classicCoreBridge = createClassicCoreBridge({
   onGoalPlanChanged: (payload) => handleGoalPlanChanged(payload),
   onProjectBotConversationChanged: (payload) => notifyProjectBotConversationChanged(payload),
   onProjectBotHostStateChanged: ({ active, reason }) => {
+    if (active) {
+      broadcastToAllWindows('project-agent:obligation-grants', {});
+      trayController?.refreshBadge();
+    }
     if (!active && reason === 'unexpected_exit' && !peerCoreDisposing) {
       peerCoreStartupPending = false;
       hostLeases.pulse();
@@ -751,13 +755,7 @@ function broadcastToAllWindows(channel, payload) {
   for (const win of wins) {
     if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
   }
-  if (channel === 'project-agent:changed') {
-    try {
-      trayController?.refreshBadge?.();
-    } catch (error) {
-      console.warn('[tray] badge refresh failed:', error);
-    }
-  }
+  if (channel === 'project-agent:changed') trayController?.refreshBadge();
 }
 
 function getPeerAgentMainWindow() {
@@ -955,12 +953,9 @@ function createAppTrayController() {
       },
     },
     isProjectAgentEnabled: () => true,
-    shellMode: () => (settingsStore.getAll()?.projectAgent?.shell === 'classic' ? 'classic' : 'bots'),
-    listNeedsYouBots: () => (projectAgentDirectory.listItems?.() || []).filter((item) => Number(item?.state?.needsYou) > 0),
-    getNeedsYouCount: () => {
-      const items = projectAgentDirectory.listItems?.() || [];
-      return items.reduce((sum, item) => sum + (Number(item?.state?.needsYou) || 0), 0);
-    },
+    shellMode: () => settingsStore.getRuntimePolicy()?.projectAgent?.shell,
+    listNeedsYouBots: () => projectAgentDirectory.listNeedsYouBots?.(),
+    getNeedsYouCount: () => projectAgentDirectory.readNeedsYouCount?.() ?? 0,
   });
 }
 
@@ -2775,7 +2770,7 @@ function registerDesktopIpcHost() {
       getSettings: () => settingsStore.getAll(), readRuntimePolicy: () => settingsStore.getRuntimePolicy(), mergeSettings: (patch) => settingsStore.merge(patch),
       dialog, BrowserWindow, shell, listModels: () => llmConfigStore.listProviders(),
       readUiDelivery: (plan) => desktopPreviewProvider?.authority.read(plan.planId, plan),
-      onReady: (api) => { projectAgentDirectory = api; },
+      onReady: (api) => { projectAgentDirectory = api; trayController?.refreshBadge(); },
       onViewing: (workspaceId) => {
         if (workspaceId !== viewingBotWorkspaceId) embeddedBrowserHost.invalidatePicks();
         viewingBotWorkspaceId = typeof workspaceId === 'string' && workspaceId ? workspaceId : null;

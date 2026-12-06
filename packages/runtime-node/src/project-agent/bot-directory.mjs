@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 /**
  * 机器人列表、详情、对话、任务和未读游标的汇集。
  * 不依赖桌面或 TUI。列表行交给 projectBotListItem。
@@ -162,18 +163,23 @@ export function createBotDirectory({
     return Array.isArray(sessions) ? sessions : [];
   }
 
+  function attentionOf(profile, messages, sessions, approvals) {
+    const confirmations = listConfirmations(profile.workspaceId);
+    const cards = readQuestionCards(profile.workspaceId, sessions);
+    return projectBotAttention({ profile, messages, sessions, cards: Array.isArray(cards) ? cards : [],
+      approvals: Array.isArray(approvals) ? approvals : [], confirmations: Array.isArray(confirmations) ? confirmations : [],
+      now: Date.parse(stamp()) });
+  }
+
   function projectRow(profile, messageBatch = null, approvalBatch = null, sessionBatch = null) {
     const messages = summaryMessagesOf(profile, messageBatch);
     const visible = messages.filter(message => isVisibleBotMessage(message) && messageKind(message) !== 'agent_activity');
     const last = visible.length ? projectBotListMessage(visible[visible.length - 1]) : null;
     const sessions = sessionsOf(profile.workspaceId, sessionBatch);
-    const confirmations = listConfirmations(profile.workspaceId);
     const mappedSessions = sessions.map(session => ({ status: session?.status, updatedAt: session?.updatedAt }));
     const approvals = approvalBatch instanceof Map && approvalBatch.has(profile.workspaceId)
       ? approvalBatch.get(profile.workspaceId) : listApprovals(profile.workspaceId);
-    const cards = readQuestionCards(profile.workspaceId, sessions);
-    const attention = projectBotAttention({ profile, messages, sessions, cards: Array.isArray(cards) ? cards : [], approvals: Array.isArray(approvals) ? approvals : [],
-      confirmations: Array.isArray(confirmations) ? confirmations : [], now: Date.parse(stamp()) });
+    const attention = attentionOf(profile, messages, sessions, approvals);
     const item = projectBotListItem({
       profile: { ...profile },
       lastMessage: last,
@@ -387,6 +393,26 @@ export function createBotDirectory({
 
   return {
     list,
+    async listNeedsYou(readAttentionSessions) {
+      const current = [];
+      for (const workspaceId of profileIds()) {
+        await yieldToEventLoop();
+        const profile = profiles.read(workspaceId);
+        if (profile && profile.status !== 'archived') current.push(profile);
+      }
+      const ids = current.map(profile => profile.workspaceId);
+      const sessions = await readAttentionSessions(ids);
+      const approvals = readApprovalsBatch?.(ids);
+      const results = [];
+      for (const profile of current) {
+        await yieldToEventLoop();
+        const { workspaceId } = profile;
+        const needsYou = attentionOf(profile, summaryMessagesOf(profile), sessions.get(workspaceId) || [],
+          approvals?.get(workspaceId) ?? listApprovals(workspaceId)).length;
+        if (needsYou > 0) results.push({ workspaceId, profile, state: { needsYou } });
+      }
+      return results;
+    },
     /** Identity-only lookup for local intent; never project history or task state. */
     hasActiveBot(workspaceId) {
       const profile = profiles.read(workspaceId);

@@ -19,6 +19,7 @@ import { normalizeInteractiveUserArtifact, parseInteractiveArtifactRef, normaliz
   isInteractiveInspectionEvidenceRef, interactiveInspectionEvidenceRef } from '@peer-agent/protocol';
 import path from "node:path";
 import { syncDirectory } from './fsync-path.mjs';
+import { noteDiagnosticPhase } from './diagnostic-phase.mjs';
 
 export function readJsonl(filePath) {
   if (!existsSync(filePath)) return [];
@@ -203,30 +204,56 @@ export function writeJsonAtomic(filePath, obj) {
   writeFileSync(tmp, text, 'utf8');
   renameSync(tmp, filePath);
   const writeMs = performance.now() - writeStarted;
-  jsonReadCache.delete(filePath);
+  evictJson(filePath);
   notifyJsonWrite('stringify', stringifyMs, text);
   notifyJsonWrite('write', writeMs, text);
 }
 
 /** 单文件 JSON 读缓存（plan 详情热路径，避免 overview 反复 readFile+JSON.parse）。 */
 const jsonReadCache = new Map();
+const JSON_CACHE_ENTRIES = 32;
+const JSON_CACHE_BYTES = 32 * 1024 * 1024;
+let jsonCacheBytes = 0;
+
+function evictJson(filePath) {
+  const old = jsonReadCache.get(filePath);
+  if (!old) return;
+  jsonCacheBytes -= old.bytes;
+  jsonReadCache.delete(filePath);
+}
+
+export function goalPlanBodyCacheUsage() {
+  return { entries: jsonReadCache.size, bytes: jsonCacheBytes };
+}
 
 // Native Core may atomically replace a plan without going through writeJsonAtomic.
 export function readJson(filePath) {
+  const started = performance.now();
   const version = goalFileVersion(filePath);
-  if (!version) {
-    jsonReadCache.delete(filePath);
-    return null;
-  }
   const cached = jsonReadCache.get(filePath);
-  if (cached?.version === version) return cached.value;
+  if (version && cached?.version === version) {
+    jsonReadCache.delete(filePath);
+    jsonReadCache.set(filePath, cached);
+    noteDiagnosticPhase('plan.read', { hit: 1, ms: performance.now() - started });
+    return cached.value;
+  }
+  evictJson(filePath);
+  if (!version) return null;
   try {
-    const value = JSON.parse(readFileSync(filePath, 'utf8'));
-    jsonReadCache.set(filePath, { version, value });
+    const body = readFileSync(filePath);
+    const value = JSON.parse(body.toString('utf8'));
+    if (body.length <= JSON_CACHE_BYTES && goalFileVersion(filePath) === version) {
+      while (jsonReadCache.size >= JSON_CACHE_ENTRIES || jsonCacheBytes + body.length > JSON_CACHE_BYTES) {
+        evictJson(jsonReadCache.keys().next().value);
+      }
+      jsonReadCache.set(filePath, { version, value, bytes: body.length });
+      jsonCacheBytes += body.length;
+    }
     return value;
   } catch {
-    jsonReadCache.delete(filePath);
     return null;
+  } finally {
+    noteDiagnosticPhase('plan.read', { hit: 0, ms: performance.now() - started });
   }
 }
 

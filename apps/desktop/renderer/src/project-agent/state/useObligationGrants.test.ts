@@ -6,9 +6,15 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { conversationValuesEqual } from './conversationValueEquality.ts';
 
-test('polling and obligation events retain equal grant and writer references', async () => {
+test('obligation and reconnect events reload while visible with zero interval reads', async () => {
   let grantedTitle = 'Review';
-  let poll = () => {};
+  let calls = 0;
+  let hidden = false;
+  const listeners = new Map<string, () => void>();
+  const eventTarget = {
+    addEventListener: (name: string, callback: () => void) => listeners.set(name, callback),
+    removeEventListener: (name: string) => listeners.delete(name),
+  };
   let changed = (_event: { workspaceId: string }) => {};
   const state: unknown[] = [];
   const modules = {
@@ -20,14 +26,16 @@ test('polling and obligation events retain equal grant and writer references', a
         }];
       },
       useEffect: (effect: () => void) => effect(),
+      useRef: (current: unknown) => ({ current }),
       useCallback: (callback: unknown) => callback,
     },
     '../../clientApi': { clientApi: {
       async projectAgentListObligationGrants() {
+        calls++;
         return {
           ok: true,
-          grants: [{ grantId: 'grant', status: 'pending', items: [{ sessionId: 'task', displayTitle: grantedTitle,
-            gaps: ['host_epoch_mismatch'], actions: ['confirm'] }] }],
+          grants: grantedTitle ? [{ grantId: 'grant', status: 'pending', items: [{ sessionId: 'task', displayTitle: grantedTitle,
+            gaps: ['host_epoch_mismatch'], actions: ['confirm'] }] }] : [],
           writer: { ok: false, code: 'coordination_unavailable' },
         };
       },
@@ -40,15 +48,23 @@ test('polling and obligation events retain equal grant and writer references', a
   runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
     exports,
     require: (name: keyof typeof modules) => modules[name],
-    window: { setInterval: (callback: typeof poll) => { poll = callback; } },
+    document: { ...eventTarget, get hidden() { return hidden; } },
+    window: { ...eventTarget, setInterval: () => assert.fail('empty grants scheduled a polling interval') },
   });
   exports.useObligationGrants('bot');
   await setImmediate();
   const [grants, , writer] = state;
   assert.ok(Array.isArray(grants) && grants.length === 1);
   assert.ok(writer);
-  poll();
+  assert.equal(calls, 1);
+  hidden = true;
   changed({ workspaceId: 'bot' });
+  listeners.get('visibilitychange')?.();
+  assert.equal(calls, 1);
+  hidden = false;
+  listeners.get('visibilitychange')?.();
+  changed({ workspaceId: 'other' });
+  assert.equal(calls, 2);
   await setImmediate();
   assert.equal(state[0], grants);
   assert.equal(state[2], writer);
@@ -58,4 +74,9 @@ test('polling and obligation events retain equal grant and writer references', a
   await setImmediate();
   assert.notEqual(state[0], grants);
   assert.equal(state[2], writer);
+  grantedTitle = '';
+  listeners.get('online')?.();
+  await setImmediate();
+  assert.equal(calls, 4);
+  assert.equal((state[0] as unknown[]).length, 0);
 });

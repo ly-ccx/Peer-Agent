@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { setTimeout } from 'node:timers/promises';
 import path from 'node:path';
 import {
   createDiagnosticWriter,
@@ -22,6 +23,7 @@ import {
   recordMainSegment,
   setMainSegmentSink,
   shouldReportEventLoop,
+  watchEventLoop,
 } from './slow-timer-probe.mjs';
 
 function fakeTimers() {
@@ -338,15 +340,15 @@ test('recordMainSegment ignores sink failures without throwing', () => {
   }
 });
 
-test('diagnostic file stores one sanitized line under ~/.peer-agent and rotates past the cap', () => {
+test('diagnostic file buffers sanitized lines and rotates past the cap', async () => {
   const home = mkdtempSync(path.join(tmpdir(), 'slow-timer-'));
-  const file = diagnosticLogPath(home);
+  const file = diagnosticLogPath(home, {});
   try {
     const write = createDiagnosticWriter({ file, maxBytes: 80 });
-    write('[slow-timer] ms=10 callback=burn site=main.mjs:1\nnext-line');
+    await write('[slow-timer] ms=10 callback=burn site=main.mjs:1\nnext-line');
     const text = readFileSync(file, 'utf8');
     assert.equal(text, '[slow-timer] ms=10 callback=burn site=main.mjs:1 next-line\n');
-    write('[slow-timer] ms=11 callback=again site=main.mjs:2');
+    await write('[slow-timer] ms=11 callback=again site=main.mjs:2');
     assert.match(readFileSync(`${file}.1`, 'utf8'), /callback=burn/);
     assert.match(readFileSync(file, 'utf8'), /callback=again/);
     assert.equal(readFileSync(file, 'utf8').includes('callback=burn'), false);
@@ -366,13 +368,53 @@ test('watch phase lines keep hit, miss, and duration, never plan text', () => {
   assert.equal(leaked.includes(secret), false);
   assert.match(leaked, /\[phase\] at=2026-11-07T12:21:52.204 name=plan.normalize calls=22 hit=20 miss=2 ms=2310 plans=2/);
   recordDiagnosticPhase('plan.normalize', { hit: 1, ms: 1, planId: secret });
-  recordDiagnosticPhase('watch.reconcile', { ms: 3, planId: secret });
-  recordDiagnosticPhase('watch.readFacts', { hit: 1, ms: 4, plans: 2, body: secret });
+  recordDiagnosticPhase('watch.reconcile', { ms: 13, planId: secret });
+  recordDiagnosticPhase('watch.readFacts', { hit: 1, ms: 14, plans: 2, body: secret });
   const lines = [];
   flushDiagnosticPhases((line) => lines.push(line), '2026-11-07T12:22:24.814');
   const text = lines.join('\n');
   assert.equal(text.includes(secret), false);
   assert.equal(text.includes('plan.normalize'), false);
-  assert.match(text, /name=watch.reconcile calls=1 ms=3/);
-  assert.match(text, /name=watch.readFacts calls=1 hit=1 miss=0 ms=4 plans=2/);
+  assert.match(text, /name=watch.reconcile calls=1 ms=13/);
+  assert.match(text, /name=watch.readFacts calls=1 hit=1 miss=0 ms=14 plans=2/);
+});
+
+test('the real event-loop monitor and idle watches write zero log lines in three sampling windows', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'peer-idle-timer-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = diagnosticLogPath(home, {});
+  const write = createDiagnosticWriter({ file });
+  const lines = [];
+  const stop = await watchEventLoop(line => { lines.push(line); void write(line); });
+  try {
+    assert.equal(shouldReportEventLoop({ maxMs: 26, meanMs: 21 }), false);
+    for (let index = 0; index < 3; index++) {
+      recordDiagnosticPhase('watch.inventory', { ms: 0 });
+      recordDiagnosticPhase('watch.sync', { ms: 0 });
+      recordDiagnosticPhase('watch.reconcile', { ms: 0 });
+      await setTimeout(1010);
+    }
+    assert.equal(lines.length, 0);
+    assert.equal(existsSync(file), false);
+  } finally {
+    stop();
+  }
+});
+
+test('empty obligation list skips disk writes while failures and state changes are retained', async t => {
+  const { appendObligationLog, obligationLogPath } = await import('@peer-agent/runtime-node/obligation-log');
+  const home = mkdtempSync(path.join(tmpdir(), 'peer-obligation-log-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { PEER_AGENT_HOME: home };
+  const file = obligationLogPath(env);
+  const empty = { event: 'list', raw: 0, count: 0, reason: [], code: null };
+  for (let query = 0; query < 10; query++) assert.equal(appendObligationLog(empty, env), undefined);
+  assert.equal(existsSync(file), false);
+  await Promise.all([
+    appendObligationLog({ ...empty, code: 'coordination_unavailable' }, env),
+    appendObligationLog({ event: 'confirm', status: 'confirmed' }, env),
+  ]);
+  const rows = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.event), ['list', 'confirm']);
+  assert.equal(rows[0].code, 'coordination_unavailable');
 });

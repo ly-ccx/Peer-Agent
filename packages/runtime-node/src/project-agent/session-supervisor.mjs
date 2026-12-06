@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { CONTINUITY_CAPABILITY_IDS } from './working-context-specs.mjs';
 import { INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_PUBLISH_CAPABILITY } from '@peer-agent/protocol';
 import { interactiveRoleAllows, workSessionCapabilityRequirements } from '../interactive-results/role-policy.mjs';
@@ -1470,18 +1471,31 @@ export function createSessionSupervisor({
     /** One fresh plan read for a presentation query; same default bound/order as list(). */
     listByWorkspaceIds(workspaceIds) {
       return readQuery.run(() => {
+        const grouped = new Map(workspaceIds.map(id => [id, []]));
+        if (!grouped.size) return grouped;
+        const plans = readQuery.has('delegated-plans')
+          ? delegatedPlans()
+          : planCatalog.read({ workspaceIds: new Set(grouped.keys()) });
+        for (const plan of plans) {
+          const rows = grouped.get(plan.delegationOrigin.workspaceId);
+          const session = rows && rows.length < 50 ? presentSession(plan, plans) : null;
+          if (session) rows.push(session);
+        }
+        return grouped;
+      });
+    },
+    async listAttentionSessions(workspaceIds) {
       const grouped = new Map(workspaceIds.map(id => [id, []]));
       if (!grouped.size) return grouped;
-      const plans = readQuery.has('delegated-plans')
-        ? delegatedPlans()
-        : planCatalog.read({ workspaceIds: new Set(grouped.keys()) });
+      const plans = await planCatalog.readAsync({ workspaceIds: new Set(grouped.keys()) });
       for (const plan of plans) {
         const rows = grouped.get(plan.delegationOrigin.workspaceId);
-        const session = rows && rows.length < 50 ? presentSession(plan, plans) : null;
+        if (!rows || rows.length >= 50) continue;
+        await yieldToEventLoop();
+        const session = readQuery.run(() => presentSession(plan, plans));
         if (session) rows.push(session);
       }
       return grouped;
-      });
     },
     /** Complete project facts for the host; model-facing list() remains bounded. */
     sessionsForProject(workspaceId) {

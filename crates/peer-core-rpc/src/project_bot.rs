@@ -6,8 +6,8 @@
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     AvatarPartsPatch, BOT_AVATAR_COLORS, BOT_AVATAR_HEADS, BOT_AVATAR_NECKS, BOT_AVATAR_SHAPES,
-    BotDirectory, BotProfileStore, ProjectRegistry, bot_search::read_all_goal_plans,
-    clean_display_name, is_valid_workspace_id, now_iso,
+    BotDirectory, BotProfileStore, ProjectRegistry, bot_search::GoalPlanIndex, clean_display_name,
+    is_valid_workspace_id, now_iso,
 };
 use peer_protocol::LocalAccessLevel;
 use peer_store::{
@@ -588,23 +588,6 @@ fn read_workspace_access_policy(data_home: &Path, workspace_id: &str) -> Value {
     }
 }
 
-fn active_plan_for_conversation<'a>(plans: &'a [Value], conv_id: &str) -> Option<&'a Value> {
-    plans
-        .iter()
-        .filter(|plan| plan["conversationId"].as_str() == Some(conv_id))
-        .filter(|plan| {
-            plan["status"]
-                .as_str()
-                .is_some_and(|s| ACTIVE_PLAN_STATUSES.contains(&s))
-        })
-        .max_by(|a, b| {
-            a["updatedAt"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["updatedAt"].as_str().unwrap_or(""))
-        })
-}
-
 pub fn handle_access_read(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let Some(obj) = params_val.as_object() else {
         return Ok(ok_fail("INVALID_INPUT"));
@@ -653,8 +636,15 @@ pub fn handle_access_read(ctx: &ServerContext, params_val: Value) -> Result<Valu
         }
     }
     let meta = by_id.get(conv_id);
-    let plans = read_all_goal_plans(data_home);
-    let plan = active_plan_for_conversation(&plans, conv_id);
+    let plans = match GoalPlanIndex::read(data_home) {
+        Ok(plans) => plans,
+        Err(_) => return Ok(ok_fail("POLICY_UNAVAILABLE")),
+    };
+    let plan = match plans.latest_active(conv_id, &ACTIVE_PLAN_STATUSES) {
+        Ok(plan) => plan,
+        Err(_) => return Ok(ok_fail("POLICY_UNAVAILABLE")),
+    };
+    let plan = plan.as_ref();
     let ws_opt = plan
         .and_then(|p| p["delegationOrigin"]["workspaceId"].as_str())
         .or_else(|| meta.and_then(|m| m["workspaceId"].as_str()))
@@ -711,19 +701,26 @@ pub fn handle_access_read(ctx: &ServerContext, params_val: Value) -> Result<Valu
         {
             return Ok(ok_fail("OUT_OF_SCOPE"));
         }
-        let next_parent = row
+        let mut next_parent = row
             .and_then(|r| r["parentConversationId"].as_str())
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let p = if cur == conv_id {
-                    plan
-                } else {
-                    active_plan_for_conversation(&plans, cur)
-                };
-                p.and_then(|p| p["delegationOrigin"]["parentConversationId"].as_str())
-                    .filter(|s| !s.is_empty())
-            })
             .map(str::to_owned);
+        if next_parent.is_none() {
+            let ancestor;
+            let current = if cur == conv_id {
+                plan
+            } else {
+                ancestor = match plans.latest_active(cur, &ACTIVE_PLAN_STATUSES) {
+                    Ok(plan) => plan,
+                    Err(_) => return Ok(ok_fail("POLICY_UNAVAILABLE")),
+                };
+                ancestor.as_ref()
+            };
+            next_parent = current
+                .and_then(|p| p["delegationOrigin"]["parentConversationId"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
         cursor = next_parent;
     }
     if cursor.as_deref() != Some(bot_conv_id) {
@@ -1011,7 +1008,11 @@ pub fn handle_bot_list_history(ctx: &ServerContext, params_val: Value) -> Result
             .iter()
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect();
-        for plan in read_all_goal_plans(&ctx.config.data_home) {
+        let plans = match GoalPlanIndex::read(&ctx.config.data_home) {
+            Ok(plans) => plans,
+            Err(_) => return Ok(ok_fail("GOAL_PLANS_UNAVAILABLE")),
+        };
+        for plan in plans.workspace_plans(&folder, &history_ids) {
             if js_truthy(plan.get("delegationOrigin")) {
                 continue;
             }
