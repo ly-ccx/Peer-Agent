@@ -1,5 +1,5 @@
 use super::{Active, Channel, Pending, RemoteAccess, SessionGuard};
-use peer_client_core::{Error, FrameTransport, HandshakeRequest, RemoteResponse, Result};
+use peer_client_core::{Error, FrameTransport, HandshakeRequest, RemoteRequest, Result};
 use peer_runtime::CancellationToken;
 use std::time::Duration;
 use tokio::{sync::oneshot, time::timeout};
@@ -38,17 +38,34 @@ impl RemoteAccess {
                 .await
                 .map_err(|_| Error::Offline)??
         };
-        let (confirmation, reply) = {
+        let direct = relay_id
+            .is_none()
+            .then(|| HandshakeRequest::from_frame(&hello))
+            .transpose()?;
+        let received = {
             let _admission = self.admission.lock().map_err(|_| Error::Offline)?;
             if generation.is_cancelled() || !self.config()?.enabled {
                 return Err(Error::Revoked);
             }
             if let Some(route) = relay_id {
-                self.registry.receive_on_relay(route, hello, self.now())?
+                self.registry.receive_on_relay(route, hello, self.now())
             } else {
+                // Keep the direct hello available to bind a signed refusal to this attempt.
                 self.registry
-                    .receive(HandshakeRequest::from_frame(&hello)?, self.now())?
+                    .receive(direct.clone().ok_or(Error::Invalid)?, self.now())
             }
+        };
+        let (confirmation, reply) = match received {
+            Ok(accept) => accept,
+            Err(Error::Revoked) => {
+                if let Some(direct) = direct
+                    && let Ok(refusal) = self.registry.reconnect_rejection(&direct)
+                {
+                    let _ = timeout(Duration::from_millis(10), wire.send(refusal)).await;
+                }
+                return Err(Error::Revoked);
+            }
+            Err(error) => return Err(error),
         };
         let id = Uuid::new_v4();
         let _session = SessionGuard {
@@ -118,40 +135,70 @@ impl RemoteAccess {
             Ok(())
         })?;
         let mut revocation = session.revocation();
-        let connection = async {
+        let bootstrap = async {
             wire.send(receipt).await?;
-            {
-                self.sessions
-                    .lock()
-                    .map_err(|_| Error::Offline)?
-                    .active
-                    .insert(
-                        id,
-                        Active {
-                            device_id,
-                            channel,
-                            connected_at_ms,
-                        },
-                    );
-            }
+            self.sessions
+                .lock()
+                .map_err(|_| Error::Offline)?
+                .active
+                .insert(
+                    id,
+                    Active {
+                        device_id: device_id.clone(),
+                        channel,
+                        connected_at_ms,
+                    },
+                );
             self.wake.notify_one();
-            // A bootstrap relay route has served its purpose. Give the peer
-            // a bounded window to receive the encrypted grant and reconnect.
-            if is_pairing && relay_id.is_some() {
-                let _ = timeout(Duration::from_secs(1), wire.receive()).await;
-                return Ok(());
-            }
-            loop {
-                session.read_request(wire).await?;
-                session.write_response(wire, RemoteResponse::Denied).await?;
-            }
+            Ok::<_, Error>(())
         };
         tokio::select! {
             biased;
-            _ = async {
-                if !*revocation.borrow() { let _ = revocation.changed().await; }
-            } => Err(Error::Revoked),
-            result = connection => result,
+            _ = revoked(&mut revocation) => return Err(Error::Revoked),
+            result = bootstrap => result?,
         }
+        // The temporary pairing relay route has served its purpose.
+        if is_pairing && relay_id.is_some() {
+            tokio::select! {
+                biased;
+                _ = revoked(&mut revocation) => return Err(Error::Revoked),
+                _ = timeout(Duration::from_secs(1), wire.receive()) => return Ok(()),
+            }
+        }
+        loop {
+            let request = tokio::select! {
+                biased;
+                _ = revoked(&mut revocation) => return Err(Error::Revoked),
+                request = session.read_request(wire) => request?,
+            };
+            if let RemoteRequest::RevokePairedDevice { device_id: target } = &request
+                && target == &device_id
+            {
+                let input = super::RevokeDevice { device_id };
+                let changed = self.revoke_local(&input)?;
+                let receipt = serde_json::from_value(self.revoke_receipt(&input, changed)?)
+                    .map_err(|_| Error::Invalid)?;
+                let _ = timeout(
+                    Duration::from_millis(10),
+                    session.write_final_revocation(wire, receipt),
+                )
+                .await;
+                return Err(Error::Revoked);
+            }
+            tokio::select! {
+                biased;
+                _ = revoked(&mut revocation) => return Err(Error::Revoked),
+                reply = async {
+                    let response = self.dispatch(session.grant(), request).await;
+                    session.write_response(wire, response).await
+                } => reply?,
+            }
+        }
+    }
+}
+
+async fn revoked(watch: &mut tokio::sync::watch::Receiver<bool>) {
+    if !*watch.borrow() {
+        let _ = watch.changed().await;
     }
 }

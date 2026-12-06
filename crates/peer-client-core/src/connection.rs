@@ -1,7 +1,10 @@
 use crate::{
-    ApprovalReceipt, ApprovalSubmission, ClientHandshake, DeviceGrant, DispatchReceipt, Error,
-    Event, HardwareKeyStore, HostEndpoint, HostSession, MAX_NOISE_PLAINTEXT, Mutation,
-    MutationState, OfflineMirror, RelayAccess, Result, SecureChannel, SyncCursor, attest_approval,
+    ApprovalReceipt, ApprovalSubmission, ClientHandshake, D3Delta, D3Snapshot, DeviceGrant,
+    DispatchReceipt, Error, Event, HandoffCommit, HandoffCommitReceipt, HandoffPreviewReceipt,
+    HandoffTarget, HardwareKeyStore, HostEndpoint, HostSession, MAX_NOISE_PLAINTEXT, Mutation,
+    MutationState, OfflineMirror, PairedDevice, PushEnvelope, PushSubscription, Rejection,
+    RelayAccess, ReleaseRuntimeReceipt, ResolveApproval, Result, RevocationReceipt, SecureChannel,
+    SendMessage, SyncCursor, attest_approval,
     pairing::{decode, encode},
     valid_id, validate_approval,
 };
@@ -90,6 +93,30 @@ pub enum RemoteRequest {
     },
     Approval(ApprovalSubmission),
     Stop(StopTarget),
+    SyncSnapshot,
+    SyncSnapshotPage {
+        event_seq: u64,
+        offset: u64,
+    },
+    SyncDelta {
+        since_event_seq: u64,
+    },
+    SendMessage(SendMessage),
+    ResolveApproval(ResolveApproval),
+    ConversationHandoffPreview(HandoffTarget),
+    ConversationHandoffCommit(HandoffCommit),
+    ReleaseRuntimePool {
+        instance_id: Option<String>,
+    },
+    ListPairedDevices,
+    RevokePairedDevice {
+        device_id: String,
+    },
+    RegisterPushSubscription(PushSubscription),
+    UnregisterPushSubscription,
+    PullPushEnvelopes {
+        since_event_seq: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +132,16 @@ pub enum RemoteResponse {
     Approval(ApprovalReceipt),
     Stop(StopReceipt),
     Denied,
+    Snapshot(D3Snapshot),
+    Delta(D3Delta),
+    HandoffPreview(HandoffPreviewReceipt),
+    HandoffCommit(HandoffCommitReceipt),
+    RuntimeReleased(ReleaseRuntimeReceipt),
+    PairedDevices(Vec<PairedDevice>),
+    DeviceRevocation(RevocationReceipt),
+    PushSubscriptionChanged { changed: bool },
+    PushEnvelopes(Vec<PushEnvelope>),
+    Rejected(Rejection),
 }
 
 trait FrameCipher {
@@ -181,6 +218,28 @@ impl HostSession {
     ) -> Result<()> {
         send_record(self, wire, &response).await
     }
+    /// The only reply permitted after the durable revocation has been published.
+    pub async fn write_final_revocation(
+        &mut self,
+        wire: &mut dyn FrameTransport,
+        receipt: RevocationReceipt,
+    ) -> Result<()> {
+        if !receipt.revoked {
+            return Err(Error::Conflict);
+        }
+        let channel = self.revoked_channel(&receipt.device_id)?;
+        send_record(channel, wire, &RemoteResponse::DeviceRevocation(receipt)).await
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+pub async fn request_over_noise(
+    channel: &mut SecureChannel,
+    wire: &mut dyn FrameTransport,
+    request: RemoteRequest,
+) -> Result<RemoteResponse> {
+    send_record(channel, wire, &request).await?;
+    receive_record(channel, wire).await
 }
 
 struct Route {
@@ -474,8 +533,37 @@ impl HostConnectionPool {
                 Ok(receipt)
             }
             Ok(Ok(RemoteResponse::Denied)) => Err(Error::Conflict),
+            Ok(Err(error @ (Error::Revoked | Error::Rejected(_)))) => Err(error),
             _ => Ok(StopReceipt::Unknown { request_id }),
         }
+    }
+
+    /// Send a typed operation on the current authenticated route.
+    pub async fn request_d3(
+        &self,
+        host_id: &str,
+        command: RemoteRequest,
+    ) -> Result<RemoteResponse> {
+        let host = self.host(host_id)?;
+        let mut paired = host.lock().await;
+        request(&mut paired, command).await
+    }
+
+    pub async fn attest_d3(
+        &self,
+        host_id: &str,
+        request: &ResolveApproval,
+        key_store: &dyn HardwareKeyStore,
+    ) -> Result<crate::ApprovalProof> {
+        let host = self.host(host_id)?;
+        let grant = {
+            let paired = host.lock().await;
+            if paired.route.is_none() {
+                return Err(Error::Offline);
+            }
+            paired.grant.clone()
+        };
+        crate::sign_approval_proof(&grant, request, key_store).await
     }
 
     pub async fn endpoint(&self, host_id: &str) -> Result<HostEndpoint> {
@@ -560,11 +648,52 @@ async fn catch_up(
         )
         .await
         .map_err(|_| Error::Offline)??;
-        let RemoteResponse::Sync { events, more } = response else {
-            return Err(Error::Conflict);
-        };
         let previous = cursor.last_seen_seq;
-        cursor = mirror.apply_batch(host_id, &events, now_ms)?;
+        let more;
+        match response {
+            RemoteResponse::Sync {
+                events,
+                more: pending,
+            } => {
+                cursor = mirror.apply_batch(host_id, &events, now_ms)?;
+                more = pending;
+            }
+            RemoteResponse::Snapshot(mut snapshot) => {
+                for _ in 0..512 {
+                    let Some(offset) = snapshot.next_offset else {
+                        return mirror.apply_d3_snapshot(host_id, snapshot, now_ms);
+                    };
+                    let response = timeout(
+                        CALL_TIMEOUT,
+                        route.request(RemoteRequest::SyncSnapshotPage {
+                            event_seq: snapshot.event_seq,
+                            offset,
+                        }),
+                    )
+                    .await
+                    .map_err(|_| Error::Offline)??;
+                    let RemoteResponse::Snapshot(page) = response else {
+                        return Err(Error::Conflict);
+                    };
+                    if page.event_seq != snapshot.event_seq
+                        || page.next_offset.is_some_and(|next| next <= offset)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    snapshot.entities.extend(page.entities);
+                    snapshot.next_offset = page.next_offset;
+                }
+                return Err(Error::Conflict);
+            }
+            RemoteResponse::Delta(delta) => {
+                more = delta.more;
+                cursor = mirror.apply_d3_delta(host_id, delta, now_ms)?;
+            }
+            RemoteResponse::Rejected(rejection) => {
+                return Err(Error::Rejected(Box::new(rejection)));
+            }
+            _ => return Err(Error::Conflict),
+        }
         if !more {
             return Ok(cursor);
         }
@@ -581,8 +710,27 @@ async fn request(paired: &mut PairedHost, request: RemoteRequest) -> Result<Remo
     let response = timeout(CALL_TIMEOUT, route.request(request))
         .await
         .map_err(|_| Error::Offline)??;
-    paired.route = Some(route);
-    Ok(response)
+    match response {
+        RemoteResponse::Rejected(rejection)
+            if rejection.code == crate::RemoteErrorCode::DeviceRevoked =>
+        {
+            Err(Error::Revoked)
+        }
+        RemoteResponse::Rejected(rejection) => {
+            paired.route = Some(route);
+            Err(Error::Rejected(Box::new(rejection)))
+        }
+        RemoteResponse::DeviceRevocation(receipt)
+            if receipt.revoked && receipt.device_id == paired.grant.device_id() =>
+        {
+            paired.retired = true;
+            Ok(RemoteResponse::DeviceRevocation(receipt))
+        }
+        reply => {
+            paired.route = Some(route);
+            Ok(reply)
+        }
+    }
 }
 
 impl OfflineMirror {

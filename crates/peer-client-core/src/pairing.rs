@@ -25,6 +25,7 @@ const PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_SHA256";
 const MAX_HANDSHAKE_FRAME: usize = 2048;
 const MAX_URI_BYTES: usize = 8192;
 const PAIRING_ROUTE_PREFIX: &str = "pair.";
+const REVOKED_PREFIX: &[u8] = b"peer.reconnect-revoked.v1\0";
 pub const MAX_NOISE_PLAINTEXT: usize = 3072;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
@@ -309,7 +310,7 @@ pub enum HandshakeAdmission {
     Reconnect(Uuid),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HandshakeRequest {
     pub admission: HandshakeAdmission,
@@ -411,6 +412,7 @@ impl ClientAdmission {
 
 pub struct ClientHandshake {
     noise: HandshakeState,
+    hello_digest: [u8; 32],
     admission: ClientAdmission,
     device_id: String,
 }
@@ -448,6 +450,7 @@ impl ClientHandshake {
         Ok((
             Self {
                 noise,
+                hello_digest: Sha256::digest(&frame).into(),
                 admission,
                 device_id,
             },
@@ -460,6 +463,13 @@ impl ClientHandshake {
 
     pub fn receive(mut self, response: &[u8]) -> Result<ClientConfirmation> {
         let (_, ed, _, secret, admission) = self.admission.facts();
+        if let (HandshakeAdmission::Reconnect(grant), Some(signature)) =
+            (admission, response.strip_prefix(REVOKED_PREFIX))
+        {
+            let message = reconnect_rejection_challenge(grant, &self.hello_digest)?;
+            crate::identity::verify_ed25519(ed, &message, signature)?;
+            return Err(Error::Revoked);
+        }
         let before = self.noise.get_handshake_hash().to_vec();
         if response.len() > MAX_HANDSHAKE_FRAME {
             return Err(Error::Invalid);
@@ -927,6 +937,25 @@ impl HostPairingRegistry {
         ))
     }
 
+    /// Authenticates a terminal direct reconnect refusal without retaining the
+    /// revoked device's session keys. The caller only sends this while enabled.
+    pub fn reconnect_rejection(&self, request: &HandshakeRequest) -> Result<Vec<u8>> {
+        let HandshakeAdmission::Reconnect(grant) = request.admission else {
+            return Err(Error::Invalid);
+        };
+        if request.frame.len() != 96 {
+            return Err(Error::Invalid);
+        }
+        let state = self.state.lock().map_err(|_| Error::Offline)?;
+        if state.store.is_active(&self.host_id, grant)? {
+            return Err(Error::Conflict);
+        }
+        let hello_digest = Sha256::digest(&request.frame).into();
+        let challenge = reconnect_rejection_challenge(grant, &hello_digest)?;
+        let signature = self.identity.signing.sign(&challenge);
+        Ok([REVOKED_PREFIX, &signature.to_bytes()].concat())
+    }
+
     /// On the relay, route metadata identifies the offer/device. Only the raw
     /// Noise message crosses the relay; the direct transport's locator stays out.
     pub fn receive_on_relay(
@@ -1069,6 +1098,10 @@ impl HostConfirmation {
     }
 }
 
+fn reconnect_rejection_challenge(grant: Uuid, hello_digest: &[u8; 32]) -> Result<Vec<u8>> {
+    encode(&(REVOKED_PREFIX, grant, hello_digest))
+}
+
 fn ensure_active(store: &dyn HostGrantStore, grant: &DeviceGrant) -> Result<()> {
     if store.is_active(grant.host_id(), grant.id())? {
         Ok(())
@@ -1096,6 +1129,13 @@ impl HostSession {
         let state = self.registry.state.lock().map_err(|_| Error::Offline)?;
         ensure_active(&*state.store, &self.grant)?;
         f()
+    }
+
+    pub(crate) fn revoked_channel(&mut self, device_id: &str) -> Result<&mut SecureChannel> {
+        if self.grant.device_id() != device_id || !*self.revocation.borrow() {
+            return Err(Error::Authentication);
+        }
+        Ok(&mut self.channel)
     }
 
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {

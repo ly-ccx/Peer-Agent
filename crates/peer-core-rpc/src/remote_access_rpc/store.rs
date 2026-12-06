@@ -35,11 +35,26 @@ pub(super) struct State {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Device {
+    #[serde(default)]
+    pub push_subscription: Option<peer_client_core::PushSubscription>,
+    #[serde(default)]
+    pub push_registration: Option<Uuid>,
+    #[serde(default)]
+    pub mutations: std::collections::BTreeMap<Uuid, MutationBinding>,
+    #[serde(default)]
+    pub approval_nonces: std::collections::BTreeMap<Uuid, u64>,
     pub pairing_id: Uuid,
     pub paired_at_ms: u64,
     pub last_active_at_ms: u64,
     pub channel: Option<Channel>,
     pub grant: DeviceGrant,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct MutationBinding {
+    pub workspace: String,
+    pub fingerprint: [u8; 32],
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -190,6 +205,10 @@ impl HostGrantStore for GrantStore {
                 }
             }
             state.devices.push(Device {
+                push_subscription: None,
+                push_registration: None,
+                approval_nonces: Default::default(),
+                mutations: Default::default(),
                 pairing_id,
                 paired_at_ms: now_ms,
                 last_active_at_ms: now_ms,
@@ -272,7 +291,7 @@ pub(super) fn private_read(path: &Path, limit: u64) -> io::Result<Zeroizing<Vec<
     Ok(bytes)
 }
 
-fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let directory = path.parent().ok_or_else(invalid_state)?;
     let mut draft = NamedTempFile::new_in(directory)?;
     #[cfg(unix)]

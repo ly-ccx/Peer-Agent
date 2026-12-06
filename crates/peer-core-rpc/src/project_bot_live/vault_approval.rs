@@ -1,17 +1,40 @@
 use super::*;
 
+type Admission = fn(&Value) -> Result<Value, &'static str>;
+
 pub(super) async fn decide(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    decide_inner(ctx, params, None::<Admission>).await
+}
+
+pub(super) async fn decide_remote(
+    ctx: &ServerContext,
+    params: Value,
+    authorize: impl FnOnce(&Value) -> Result<Value, &'static str>,
+) -> Result<Value, RpcError> {
+    decide_inner(ctx, params, Some(authorize)).await
+}
+
+async fn decide_inner(
+    ctx: &ServerContext,
+    mut params: Value,
+    authorize: Option<impl FnOnce(&Value) -> Result<Value, &'static str>>,
+) -> Result<Value, RpcError> {
     use peer_protocol::vault::VaultScopeConstraint;
     use peer_store::vault_rules::ApprovalIntent;
 
     let _decision_guard = ctx.project_write_guard(&params).await;
-    let decision = params["decision"].as_str().unwrap_or_default();
+    let remote = authorize.is_some();
+    if let Some(fields) = params.as_object_mut() {
+        fields.remove("remoteDecision");
+    }
+    let decision = params["decision"].as_str().unwrap_or_default().to_owned();
+    let decision = decision.as_str();
     let explicit = matches!(decision, "allow_once" | "allow_always")
         || decision == "deny"
             && (params.get("operationId").is_some()
                 || params.get("expectedPolicyRevision").is_some());
     if !explicit {
-        return decide_approval_legacy(ctx, params).await;
+        return decide_approval_legacy(ctx, params, None).await;
     }
     let workspace = params["workspaceId"]
         .as_str()
@@ -26,6 +49,13 @@ pub(super) async fn decide(ctx: &ServerContext, params: Value) -> Result<Value, 
     else {
         return Ok(ok_fail("INVALID_INPUT"));
     };
+    let (workspace, approval, operation) = (
+        workspace.to_owned(),
+        approval.to_owned(),
+        operation.to_owned(),
+    );
+    let (workspace, approval, operation) =
+        (workspace.as_str(), approval.as_str(), operation.as_str());
     if params.get("duration").is_some()
         || decision != "allow_always" && params.get("ruleScopeOverride").is_some()
     {
@@ -36,6 +66,20 @@ pub(super) async fn decide(ctx: &ServerContext, params: Value) -> Result<Value, 
     let Ok(policy) = policy_store.read_existing(workspace) else {
         return Ok(ok_fail("NOT_FOUND"));
     };
+    let remote_row = if let Some(authorize) = authorize {
+        let Some(row) = find_approval(home, workspace, approval) else {
+            return Ok(ok_fail("NOT_FOUND"));
+        };
+        let facts = match authorize(&row) {
+            Ok(facts) => facts,
+            Err(code) => return Ok(ok_fail(code)),
+        };
+        params["remoteDecision"] = facts;
+        params["expectedPolicyRevision"] = json!(policy.revision);
+        Some(row)
+    } else {
+        None
+    };
     match policy_store.vault_approval_receipt(operation, &params) {
         Ok(Some(reply)) => return Ok(reply),
         Ok(None) => (),
@@ -45,7 +89,7 @@ pub(super) async fn decide(ctx: &ServerContext, params: Value) -> Result<Value, 
         Ok(pending) => pending,
         Err(error) => return Ok(ok_fail(error.code())),
     };
-    let Some(row) = find_approval(home, workspace, approval) else {
+    let Some(row) = remote_row.or_else(|| find_approval(home, workspace, approval)) else {
         return Ok(ok_fail("NOT_FOUND"));
     };
     if pending
@@ -191,9 +235,12 @@ pub(super) async fn decide(ctx: &ServerContext, params: Value) -> Result<Value, 
     } else {
         json!({"workspaceId":workspace,"approvalId":approval,"decision":"deny"})
     };
-    let result = decide_approval_legacy(ctx, legacy).await?;
+    let mut result = decide_approval_legacy(ctx, legacy, remote.then_some(&row)).await?;
     if result["ok"] != true || result["decisionPending"] == true {
         return Ok(result);
+    }
+    if remote {
+        result["remoteDecision"] = params["remoteDecision"].clone();
     }
     Ok(policy_store
         .remember_approval_result(operation, &params, &result)

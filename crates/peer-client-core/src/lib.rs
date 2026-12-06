@@ -2,6 +2,7 @@
 
 mod approval;
 mod connection;
+mod d3;
 mod identity;
 mod mirror;
 mod pairing;
@@ -9,6 +10,7 @@ mod push;
 
 pub use approval::*;
 pub use connection::*;
+pub use d3::*;
 pub use identity::*;
 pub use mirror::*;
 pub use pairing::*;
@@ -30,6 +32,8 @@ pub enum Error {
     Offline,
     #[error("operation conflicts with current state")]
     Conflict,
+    #[error("host rejected request: {0:?}")]
+    Rejected(Box<Rejection>),
     #[error("sync gap: expected event {expected}")]
     SyncGap { expected: u64 },
     #[error("local database operation failed")]
