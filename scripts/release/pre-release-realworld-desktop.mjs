@@ -133,6 +133,13 @@ export async function measureTyping(desktop, name) {
 
 export async function inspectSidebar(page, name) {
   await chooseBot(page, name);
+  const header = page.locator('.bot-main-head');
+  const actions = header.locator('.bot-profile');
+  await header.locator('.bot-work-panel-toggle').waitFor();
+  assert.equal(await actions.count(), 3);
+  await header.locator('.bot-cap-trigger').waitFor();
+  await header.getByRole('button', { name: '工作区', exact: true }).waitFor();
+  const headerActions = await actions.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')));
   const sidebar = page.locator('.bot-column');
   const bounds = locator => locator.evaluate(el => {
     const box = el.getBoundingClientRect();
@@ -152,7 +159,7 @@ export async function inspectSidebar(page, name) {
   assert.deepEqual(after, before);
   assert.equal(after.pinArea.overflow, 0);
   assert.equal(after.toolbar.overflow, 0);
-  return { expanded: before, collapsed, restored: after };
+  return { expanded: before, collapsed, restored: after, headerActions };
 }
 
 export function readContrast(elements) {
@@ -237,22 +244,27 @@ async function usageModal(page, capture, record) {
 
 async function settingsTabs(page, record) {
   await page.locator('.bot-settings-button').click();
-  const tabs = page.locator('.settings-nav-group:has(> h2) .settings-nav-item');
-  await tabs.first().waitFor();
-  const expected = await tabs.allTextContents();
-  assert.ok(expected.length >= 13, JSON.stringify(expected));
+  const groups = page.locator('.settings-nav-group');
+  await groups.first().waitFor();
+  const sections = await groups.evaluateAll(rows => rows.map(row =>
+    [...row.querySelectorAll('[data-settings-section]')].map(tab => tab.getAttribute('data-settings-section'))));
+  assert.deepEqual(sections, [
+    ['general', 'appearance', 'instructions', 'shortcuts'],
+    ['runtimes', 'providers', 'routing', 'usage'],
+    ['rules', 'remote'],
+    ['updates', 'archived'],
+  ]);
   record.tabs = [];
-  for (const name of expected) {
-    const tab = page.locator('.settings-nav-item').getByText(name.trim(), { exact: true });
+  for (const section of sections.flat()) {
+    const tab = page.locator(`[data-settings-section="${section}"]`);
+    const name = (await tab.innerText()).trim();
     await tab.click();
-    await page.waitForFunction(label => [...document.querySelectorAll('.settings-nav-item[aria-current="page"]')]
-      .some(el => el.textContent.trim() === label), name.trim());
+    await page.locator(`[data-settings-section="${section}"][aria-current="page"]`).waitFor();
     const content = page.locator('.settings-content');
     await page.waitForFunction(() => document.querySelector('.settings-content')?.innerText.trim().length > 0);
-    record.tabs.push({ name: name.trim(), heading: (await content.locator('h1,h2,h3').allTextContents())[0] ?? null });
-
+    record.tabs.push({ name, heading: (await content.locator('h1,h2,h3').allTextContents())[0] ?? null });
   }
-  await page.locator('.settings-nav-item').getByText('使用统计', { exact: true }).click();
+  await page.locator('[data-settings-section="usage"]').click();
 }
 
 async function usageBreakdown(page, record, { narrow = false } = {}) {
@@ -339,9 +351,12 @@ async function runtimeSettings(page, capture, record, codexVersion) {
   validateContrast(record.contrast);
   record.manifests = await page.evaluate(() => window.peerAgent.runtimeManifestsList());
   assert.ok(record.manifests.manifests.length >= 11);
+  const probeStarted = performance.now();
   record.openCode = await page.evaluate(() => window.peerAgent.runtimeInstancesProbe({ instanceId: 'opencode-default' }));
+  record.openCodeProbeMs = performance.now() - probeStarted;
   assert.equal(record.openCode.probes[0]?.admitted, true, JSON.stringify(record.openCode));
   assert.ok(record.openCode.probes[0].installationPath);
+  assert.match(record.openCode.probes[0].version, /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
   await capture('settings-runtime-finder-path');
 
   const receipt = await page.evaluate(async () => {
@@ -429,7 +444,8 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
   const { app, page, cdp } = desktop;
   await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
   const capture = async name => {
-    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win => win.isVisible())), false);
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()
+      .some(win => win.isVisible() || win.isFocused())), false);
     const viewport = await page.evaluate(async () => {
       await document.fonts.ready;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));

@@ -44,6 +44,9 @@ if (!SEMVER.test(version)) {
 const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
+  'apps/gateway/package.json',
+  'packages/conversation-store/package.json',
+  'packages/credential-helper/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
