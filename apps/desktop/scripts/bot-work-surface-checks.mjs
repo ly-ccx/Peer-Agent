@@ -66,14 +66,22 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await work.locator(':scope > summary').focus(); await page.keyboard.press('Enter');
   const keyboardFocus = await work.locator(':scope > summary').evaluate(node => {
     const style = getComputedStyle(node);
-    return { visible: node.matches(':focus-visible'), width: style.outlineWidth,
-      offset: parseFloat(style.outlineOffset), color: style.outlineColor,
-      textColor: getComputedStyle(document.documentElement).getPropertyValue('--graphite-base').trim() };
+    const color = document.createElement('canvas').getContext('2d');
+    color.fillStyle = style.outlineColor;
+    const outlineColor = color.fillStyle;
+    color.fillStyle = style.getPropertyValue('--ui-focus-color').trim();
+    return { visible: node.matches(':focus-visible'), style: style.outlineStyle, width: style.outlineWidth,
+      offset: parseFloat(style.outlineOffset), outlineColor, tokenColor: color.fillStyle,
+      tokenWidth: style.getPropertyValue('--ui-focus-width').trim() };
   });
   assert.equal(keyboardFocus.visible, true);
-  assert.equal(keyboardFocus.width, '1px');
+  assert.equal(keyboardFocus.style, 'solid');
+  assert.equal(keyboardFocus.tokenWidth, '2px');
+  assert.equal(keyboardFocus.width, keyboardFocus.tokenWidth);
+  assert.equal(keyboardFocus.outlineColor, keyboardFocus.tokenColor);
   assert.ok(keyboardFocus.offset <= -1, 'keyboard outline fits inside the clipped task list');
-  checks.push('keyboard work disclosure uses a thin inset focus indicator, without the clipped white frame');
+  report.workDisclosureKeyboardFocus = keyboardFocus;
+  checks.push('keyboard work disclosure draws the shared neutral Frost focus ring inside the task list');
   await until(() => work.innerText(), text => text.includes('逐条核对历史记录'));
   assert.match(await work.innerText(), /逐条核对历史记录/);
   assert.doesNotMatch(await reply.locator('.bot-reply-source').innerText(), /rc-message-/);
