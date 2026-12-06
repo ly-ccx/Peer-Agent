@@ -3,6 +3,7 @@ import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import type { BotInputDeliveryBlocker, BotRecoveryStatus, ProjectRecoveryView } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
+import { accountAdmissionMessage } from '../state/recoveryPresentation';
 import { useBotRecovery } from '../state/useBotRecovery';
 import { useQuestionDismissal } from './useQuestionDismissal';
 import '../styles/bot-recovery-control.css';
@@ -167,7 +168,7 @@ export function BotInputDeliveryControl({ workspaceId, matterId, blocker, action
   const display = blocker ?? lastBlocker.current;
   const title = display?.heldByOtherHost
     ? display.leaseOwnerSurface === 'tui' ? 'projectAgent.delivery.terminal' : 'projectAgent.delivery.otherHost'
-    : display?.stage === 'model' ? 'projectAgent.delivery.model' : 'projectAgent.delivery.blocked';
+    : accountAdmissionMessage(display?.errorCode) ?? (display?.stage === 'model' ? 'projectAgent.delivery.model' : 'projectAgent.delivery.blocked');
   const actions = display?.suggestedActions ?? [];
   const retry = async () => {
     setBusy(true); setFeedback(null);

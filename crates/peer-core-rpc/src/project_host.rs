@@ -21,7 +21,7 @@ use crate::{
 use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
-    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    input_delivery::{InputDeliveryBlocker, InputDeliveryStage, account_admission_code},
     is_valid_workspace_id, needs_recovery_attention, now_iso,
     supervisor::frozen_worker_selection,
 };
@@ -1612,6 +1612,13 @@ impl ProjectHostRuntime {
                 }
             }
             Err(err) => {
+                if account_admission_code(err.code).is_some() {
+                    // The input host owns backoff and the single thread-scoped receipt.
+                    self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Execution]);
+                    self.emit_conversation_changed(workspace_id, None);
+                    self.emit_changed(vec![workspace_id.to_owned()]);
+                    return;
+                }
                 if !turn_cancel.is_cancelled()
                     && !matches!(
                         err.code,
@@ -1625,6 +1632,7 @@ impl ProjectHostRuntime {
                         InputDeliveryStage::Execution
                     };
                     self.block_delivery(workspace_id, stage, err.code);
+                    self.pause_after_failure(workspace_id);
                     if self
                         .host
                         .record_host_input_failure(workspace_id, err.code)
@@ -1920,7 +1928,10 @@ impl ProjectHostRuntime {
             None
         };
         if let Some(frozen) = &frozen {
-            if frozen.run_runtime_kind == RuntimeKind::Codex {
+            if matches!(
+                frozen.run_runtime_kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode
+            ) {
                 return Ok(None);
             }
             if frozen.run_runtime_kind != RuntimeKind::Peer {
@@ -1951,7 +1962,12 @@ impl ProjectHostRuntime {
         }
         if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref()) {
             match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
-                Ok(Some(selected)) if selected.binding.kind == RuntimeKind::Codex => {
+                Ok(Some(selected))
+                    if matches!(
+                        selected.binding.kind,
+                        RuntimeKind::Codex | RuntimeKind::ClaudeCode
+                    ) =>
+                {
                     return Ok(None);
                 }
                 Ok(Some(selected)) if selected.binding.kind != RuntimeKind::Peer => {
@@ -1984,7 +2000,9 @@ impl ProjectHostRuntime {
         } else if profile
             .as_ref()
             .and_then(|profile| profile.runtime_binding.as_ref())
-            .is_some_and(|binding| binding.kind == RuntimeKind::Codex)
+            .is_some_and(|binding| {
+                matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode)
+            })
         {
             return Ok(None);
         }
@@ -2976,12 +2994,15 @@ mod yielded_turn_tests {
         let snap = peer_store::ConversationStore::new(home.path())
             .read_committed(&conv_id, None, 1024 * 1024)
             .unwrap();
-        assert!(
-            snap.history
-                .messages
-                .iter()
-                .any(|m| m["meta"]["diagnosticTiming"]["outcome"] == "stopped")
-        );
+        let stopped = snap
+            .history
+            .messages
+            .iter()
+            .find(|row| row["meta"]["diagnosticTiming"]["outcome"] == "stopped")
+            .expect("the stopped continuation settles an agent turn");
+        assert_eq!(stopped["meta"]["workTrace"]["previousTurnId"], turn);
+        assert_eq!(stopped["meta"]["workTrace"]["summary"]["steps"], 14);
+        assert_eq!(stopped["meta"]["workTrace"]["summary"]["failures"], 0);
         assert!(
             runtime
                 .host

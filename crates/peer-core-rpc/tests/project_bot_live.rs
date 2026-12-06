@@ -863,6 +863,12 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
     let resumed_id = activity["turnId"].as_str().unwrap();
     assert_ne!(resumed_id, first_id);
     assert!(activity["finishedAt"].is_null());
+    assert_eq!(activity["priorWorkTrace"]["previousTurnId"], first_id);
+    assert_eq!(activity["priorWorkTrace"]["summary"]["steps"], 14);
+    assert_eq!(
+        activity["priorWorkTrace"]["startedAt"],
+        first["params"]["activity"]["startedAt"]
+    );
     let stop = client
         .call(
             "project.bot.stopResponse",

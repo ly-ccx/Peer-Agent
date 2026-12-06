@@ -333,6 +333,12 @@ export interface ReplyTraceSummary {
   readonly toolDurationMs?: number;
 }
 
+export interface WorkReplyTrace {
+  readonly startedAt: string;
+  readonly summary: ReplyTraceSummary;
+  readonly previousTurnId?: string;
+}
+
 export interface ProjectAgentToolActivity {
   readonly kind: 'tool';
   readonly id: string;
@@ -382,6 +388,7 @@ export interface ProjectAgentActivity {
   readonly workId?: string;
   readonly revision: number;
   readonly startedAt: string;
+  readonly priorWorkTrace?: WorkReplyTrace;
   readonly finishedAt?: string;
   readonly modelSelection?: Pick<import('./model-routing.ts').RuntimeModelSelection, 'modelProviderId' | 'reasoningEffort'>;
   readonly replyTo: readonly string[];

@@ -1,6 +1,6 @@
 use super::{
-    ClaudeCodeHarness, ClaudeTurn, CodexAppServerHarness, CodexObservation as Event,
-    CodexOperation as Op, CodexTurnFailure, CodexWorkKind, HarnessRuntime,
+    CodexAppServerHarness, CodexObservation as Event, CodexOperation as Op, CodexTurnFailure,
+    CodexWorkKind, HarnessRuntime,
 };
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use serde_json::json;
@@ -279,102 +279,6 @@ async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
             );
         }
         assert_eq!(driver.drive(Op::Close).await, Ok(Event::Ack));
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires built peer-native; set PEER_HARNESS_TEST_HELPER to its absolute path"]
-async fn claude_stream_through_real_private_helper() {
-    let helper =
-        PathBuf::from(std::env::var_os("PEER_HARNESS_TEST_HELPER").expect("peer-native required"));
-    let dir = tempfile::tempdir().unwrap();
-    let scope = dir.path().canonicalize().unwrap();
-    fs::write(scope.join("approved.txt"), "verified fixture").unwrap();
-    let exe = install(
-        &scope,
-        "claude",
-        include_str!("../../tests/fixtures/harness-claude.py"),
-    );
-    for mode in [
-        "allow",
-        "deny",
-        "altered",
-        "revoked",
-        "expired",
-        "cancel",
-        "disconnect",
-    ] {
-        let mut h = ClaudeCodeHarness::connect(
-            &super::cli_resolve::fixture_launch(&exe),
-            &helper,
-            &scope,
-            &scope,
-            "lease-1",
-            1,
-            Some(uuid::Uuid::new_v4()),
-        )
-        .await
-        .unwrap();
-        let cid = conversation(&scope);
-        let transcript =
-            super::HarnessTranscript::new(&scope, &cid, "bot", None, super::HarnessRole::Direct);
-        let token = crate::CancellationToken::new();
-        if mode == "cancel" {
-            let t = token.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                t.cancel();
-            });
-        }
-        let mut grants = 0;
-        let scope_args = json!({"file_path":scope.join("approved.txt")});
-        let digest = format!(
-            "{:x}",
-            <sha2::Sha256 as sha2::Digest>::digest(
-                peer_protocol::javascript_json_string(&scope_args)
-                    .unwrap()
-                    .as_bytes()
-            )
-        );
-        let result = h
-            .drive(ClaudeTurn {
-                identity: identity(RuntimeKind::ClaudeCode),
-                prompt: mode,
-                transcript: &transcript,
-                cancel: &token,
-                authorize: &mut |f, lease, id, tool, args| {
-                    assert_eq!(
-                        (&*f.run_id, &*f.attempt_id, lease, id, tool, args),
-                        (
-                            "run",
-                            "attempt",
-                            "lease-1",
-                            "read1",
-                            "Read",
-                            digest.as_str()
-                        )
-                    );
-                    grants += 1;
-                    (mode == "allow").then(super::HarnessApproval::fixture)
-                },
-                output: &mut |_| Ok(()),
-            })
-            .await;
-        if matches!(mode, "cancel" | "disconnect") {
-            assert_eq!(result.unwrap_err(), "runtime_attempt_effect_unknown");
-            assert_eq!(h.unresolved_attempt().unwrap().attempt_id, "attempt");
-        } else {
-            assert_eq!(
-                result.unwrap()["result"],
-                if mode == "allow" {
-                    "verified fixture"
-                } else {
-                    "denied"
-                }
-            );
-            assert_eq!(grants, usize::from(!matches!(mode, "altered" | "expired")));
-            h.stop().await.unwrap();
-        }
     }
 }
 

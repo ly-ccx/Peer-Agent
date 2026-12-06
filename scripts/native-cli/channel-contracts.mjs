@@ -55,7 +55,7 @@ const declaration=source.match(/const OPENCODE_GO_MODEL_REASONING = \{([\s\S]*?)
 assert.ok(declaration,'explicit Go model declarations');
 const names=[...new Set([...declaration[1].matchAll(/^\s*(?:'([^']+)'|(\w+)):\s*\{/gm)].map(m=>m[1]??m[2]))];
 const sessionId='fixture-go-session';
-const goProfiles=Object.fromEntries(names.map(model=>[model,resolveChannel({channelId:'opencode-go',model,sessionId}).capabilities.reasoning]));
+const goProfiles=Object.fromEntries(names.map(model=>[model,resolveChannel({channelId:'opencode-go',model,sessionId,wireOverride:'openai-chat'}).capabilities.reasoning]));
 const goDefaults=Object.fromEntries(['openai-chat','openai-responses','anthropic-messages'].map(wireOverride=>[wireOverride,resolveChannel({channelId:'opencode-go',model:'unknown-model',wireOverride,sessionId}).capabilities.reasoning]));
 const goAnthropicHeaders=Object.fromEntries(Object.entries(resolveChannel({channelId:'opencode-go',model:'claude-test',sessionId}).headers).filter(([k])=>['user-agent','x-app','anthropic-beta'].includes(k.toLowerCase())));
 const goRoutingModels=[...names,' Claude-Opus-4.8 ','MiniMax-M3','anthropic/model','Qwen3.8-new','vendor/qwen3-next','unknown-model','gpt-luna-custom','not-luna-suffix'];
@@ -72,6 +72,17 @@ for(const channelId of ['opencode-go','opencode-go-openai','opencode-go-anthropi
  if(variant==='headers') { delete channel.sessionId; channel.conversationId='fixture-conversation'; model.customHeaders={'x-opencode-session':'custom-session'}; }
  const selected={providerId:'group',modelProviderId:model.id,modelId:model.model,family:'openai',reasoningEffort:'max',fastMode:true};
  capture(`${channelId}/${wireOverride}/${variant}`,channel,model,selected);
+}
+for (const effort of ['off', 'low', 'high', 'xhigh', 'max']) {
+ const channel={id:'group',provider:'openai',channelId:'opencode-go',authMethod:'api_key',sessionId};
+ const model={id:'group::model',groupId:'group',model:'minimax-m4',reasoningEffortValues:['none','low','medium','high','xhigh','max']};
+ const selected={providerId:'group',modelProviderId:model.id,modelId:model.model,family:'openai',reasoningEffort:effort};
+ capture(`opencode-go/minimax-m4/declared/${effort}`,channel,model,selected);
+ const {wire,request}=cases.at(-1).expected;
+ assert.equal(wire,'anthropic-messages');
+ assert.deepEqual(request.output_config,effort==='off'?undefined:{effort});
+ assert.deepEqual(request.thinking,effort==='off'?undefined:{type:'adaptive',display:'summarized'});
+ assert.equal(request.reasoning_effort,undefined);
 }
 for(const [name,data] of Object.entries({'model-channel-registry':{schemaVersion:1,descriptors,protectedHeaders},'model-go-registry':{schemaVersion:1,profiles:goProfiles,defaults:goDefaults,anthropicHeaders:goAnthropicHeaders,sessionHeader:OPENCODE_GO_SESSION_HEADER},'model-channels':{schemaVersion:1,system,messages,tools,cases}})) {
  const file=new URL(`../../packages/protocol/contracts/native-cli/${name}.json`,import.meta.url);
