@@ -52,7 +52,8 @@ export function replyTraceHistory(workspacePath) {
         ] },
       } },
     { id: 'trace-tool-reply', kind: 'agent_reply', role: 'assistant', turnId: 'trace-fixture-turn',
-      content: 'Git 里没有目标基线分支，独立工作树尚未创建。任务建立前还需要一个归属事项。', replyTo: ['trace-tool-input'], createdAt: at(193_000) },
+      content: 'Git 里没有目标基线分支，独立工作树尚未创建。任务建立前还需要一个归属事项。', replyTo: ['trace-tool-input'], createdAt: at(193_000),
+      meta: { surfacing: 'interrupt' } },
   ];
 }
 
@@ -72,7 +73,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
   await inline.waitFor();
   assert.equal(await pure.locator('.bot-trace-inline, .bot-turn-process').count(), 0);
   assert.equal(await pureAction.count(), 1);
-  assert.match(await inline.textContent(), /7 步.*3m 13s.*3 处异常.*查看 Trace/);
+  assert.match(await inline.textContent(), /7 步.*3m 13s.*3 处异常.*查看过程记录/);
   for (const theme of ['light', 'dark']) {
     await page.setViewportSize({ width: 1280, height: 850 });
     await page.evaluate(theme => {
@@ -100,6 +101,20 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
     await page.setViewportSize({ width: 1178, height: 920 });
     await inline.click();
     await narrow.waitFor();
+    const callRecordLabel = /^(完整调用记录|Full call record)$/i;
+    const removedCallRecord = {
+      label: await details.getByText(callRecordLabel).count(),
+      trigger: await details.locator('summary, button').filter({ hasText: callRecordLabel }).count(),
+      legacyProcess: await details.locator('.bot-reply-rounds, .bot-process').count(),
+    };
+    assert.deepEqual(removedCallRecord, { label: 0, trigger: 0, legacyProcess: 0 });
+    assert.equal(await details.locator('.bot-reply-delivery').textContent(), '通知方式：即时提醒');
+    const waterfall = narrow.locator('.bot-trace-waterfall');
+    assert.equal(await waterfall.isVisible(), true);
+    assert.deepEqual(await waterfall.locator('.bot-trace-lane-label').allTextContents(), ['模型2m 48s', '工具5.7s']);
+    for (const lane of ['model', 'tool']) {
+      assert.equal(await waterfall.locator(`[data-lane="${lane}"]`).first().isVisible(), true);
+    }
     await page.waitForFunction(() => !document.querySelector('.resource-workspace')?.getAnimations().some(animation =>
       animation.playState === 'running' && Number.isFinite(animation.effect?.getComputedTiming().endTime)));
     await narrow.getByText('MATTER_REQUIRED', { exact: true }).click();
@@ -119,9 +134,10 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
     });
     assert.deepEqual(header.map(item => item.text), ['有异常', 'project-000', '· 7 步 · 3m 13s']);
     assert.ok(header.every(item => item.scrollWidth <= item.clientWidth), JSON.stringify(header));
-    await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `narrow-${theme}.png`) });
-    geometry.push({ theme, view: 'narrow', header, preview, ...await inspectTrace(narrow) });
+    geometry.push({ theme, view: 'narrow', header, preview, removedCallRecord, ...await inspectTrace(narrow) });
     await narrow.locator('.bot-trace-step[open] > summary').click();
+    await narrow.locator('.bot-trace-step[open]').waitFor({ state: 'detached' });
+    await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `narrow-${theme}.png`) });
     await page.setViewportSize({ width: 1178, height: 850 });
     await expand.click();
     await wide.waitFor();
@@ -142,7 +158,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
   await inline.click();
   await narrow.waitFor();
   assert.doesNotMatch(await details.innerText(), /PRIVATE_REASONING_MUST_NOT_RENDER/);
-  await narrow.getByRole('button', { name: '4 条命令与调度' }).click();
+  await narrow.getByRole('button', { name: '4 条命令和任务安排' }).click();
   assert.equal(await narrow.locator('.bot-trace-step').count(), 4);
   await narrow.getByRole('button', { name: '3 处失败' }).click();
   assert.equal(await narrow.locator('.bot-trace-step').count(), 3);
@@ -180,7 +196,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
   await page.keyboard.press('Escape');
   await details.waitFor({ state: 'hidden' });
   await page.waitForFunction(node => node === document.activeElement, await pureAction.elementHandle());
-  report.replyTrace = { geometry, longPreview, keyboard: true, outerClose: true, pureClose: true, failureFilter: true, waterfallFocus: true, legacyPath: true, backdrop: true };
+  report.replyTrace = { geometry, longPreview, keyboard: true, outerClose: true, pureClose: true, failureFilter: true, waterfallFocus: true, backdrop: true };
 }
 
 async function inspectPreview(preview) {

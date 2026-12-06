@@ -651,7 +651,6 @@ export type TranslationKey =
   | 'projectAgent.chat.context.details'
   | 'projectAgent.chat.context.title'
   | 'projectAgent.chat.context.back'
-  | 'projectAgent.chat.context.rounds'
   | 'projectAgent.chat.context.unavailable'
   | 'projectAgent.chat.context.memoryUnavailable'
   | 'projectAgent.drawer.inspectBack'
@@ -2824,7 +2823,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.context.details': '回复详情',
     'projectAgent.chat.context.title': '回复详情',
     'projectAgent.chat.context.back': '返回回复详情',
-    'projectAgent.chat.context.rounds': '完整调用记录',
     'projectAgent.chat.context.unavailable': '这条回复的详情暂时无法读取。',
     'projectAgent.chat.context.memoryUnavailable': '相关记忆暂不可用。',
     'projectAgent.drawer.inspectBack': '返回机器人资料',
@@ -4736,7 +4734,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.context.details': 'Reply details',
     'projectAgent.chat.context.title': 'Reply details',
     'projectAgent.chat.context.back': 'Back to reply details',
-    'projectAgent.chat.context.rounds': 'Full call record',
     'projectAgent.chat.context.unavailable': 'Details for this reply are currently unavailable.',
     'projectAgent.chat.context.memoryUnavailable': 'The related memories are unavailable.',
     'projectAgent.drawer.inspectBack': 'Back to bot profile',

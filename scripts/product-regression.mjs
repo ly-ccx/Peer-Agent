@@ -208,6 +208,7 @@ export function createReviewPacket({ root, output, artifactRoot, machine }) {
     reviewCriteria: [
       '默认内容能回答任务目标、当前进展和下一步；动作写明去向，主机器人负责对用户传达。',
       '内部 ID、模型机制和原始参数按需披露；状态来自结构化事实，目标与完成结论不得混淆。',
+      '回复详情只展示一份过程时间轴和步骤列表；展开步骤可查看调用参数与返回内容，回复依据和通知方式按事实显示。',
       '排版有清晰层级；说明小而轻；无裁切、溢出、过宽导航按钮、重复空字段或字符图标。',
       '对照自动交互证据检查键盘、展开收起、状态过渡和失败恢复；单张截图不能证明动画或性能。',
     ], limits: ['Scripted model cognition; no real provider quality or network timing', 'Source Electron; not an installed RC', 'No full screen-reader or long-duration acceptance'] };

@@ -75,6 +75,10 @@ assert.ok(!updaterVisualAudit || (updaterOnly && artifactDirectory),
   '--updater-visual-audit requires --updater-only --output <report.json>');
 const workPanelAudit = args.includes('--work-panel-audit');
 const replyTraceAudit = args.includes('--reply-trace-audit');
+const replyDetailsOnly = args.includes('--reply-details-only');
+const chatDetailsOnly = replyDetailsOnly || args.includes('--chat-details-only');
+const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
+const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
@@ -113,7 +117,7 @@ const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly || windowMa
   : sharedUiOnly || historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace || focusedTypography ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
-  : workPanelAudit || replyTraceAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
+  : workPanelAudit || replyDetailsAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
@@ -176,7 +180,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const interactionFixtures = !l1Smoke && !updaterOnly && !windowMaterialOnly && !longHistoryRender && !workPanelAudit && !replyTraceAudit;
+const interactionFixtures = !l1Smoke && !updaterOnly && !windowMaterialOnly && !longHistoryRender && !workPanelAudit && !replyDetailsAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -370,7 +374,7 @@ let observedService = serviceText.replace('function readConversation(payload = {
   }
   globalThis.rcBotShellRecord('reads',{  before: payload.before ?? null, nextCursor: result.nextCursor,
     count: result.messages?.length, firstId: result.messages?.[0]?.id, lastId: result.messages?.at(-1)?.id });`);
-if (args.includes('--chat-details-only')) {
+if (chatDetailsOnly && !replyDetailsOnly) {
   observedService = `import { withChatDetailClocks } from ${JSON.stringify(new URL('./bot-shell-chat-detail-checks.mjs', import.meta.url).href)};\n` + observedService.replace(
     '  const result = page;', '  const result = page; if (payload.processFor && page.messages) page.messages = withChatDetailClocks(page.messages);',
   );
@@ -577,7 +581,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   validationMode: mode.kind, catalogPerfEnforced,
   ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
-if (workPanelAudit || l1Smoke) report.consoleErrors = [];
+if (workPanelAudit || l1Smoke || replyDetailsAudit) report.consoleErrors = [];
 if (args.includes('--streaming')) {
   // Move these assertions back into this gate once native Bot checkpoint recovery
   // is available. The old TS test remains the specification and never supplies
@@ -1031,7 +1035,7 @@ try {
   app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
-  if (workPanelAudit || l1Smoke) {
+  if (workPanelAudit || l1Smoke || replyDetailsAudit) {
     const observeConsole = window => window.on('console', message => {
       if (message.type() === 'error') report.consoleErrors.push(message.text());
     });
@@ -1047,7 +1051,7 @@ try {
   report.oversizedCiWindow = oversizedCiWindow;
   report.windowReadyMs = Date.now() - Date.parse(report.startedAt);
   page.setDefaultTimeout(15000);
-  if (l1Smoke) {
+  if (l1Smoke || replyDetailsAudit) {
     const observeErrors = window => window.on('pageerror', error => report.pageErrors.push(error.message));
     for (const window of app.windows()) observeErrors(window);
     app.on('window', observeErrors);
@@ -1064,12 +1068,13 @@ try {
   assert.match(hostStartup, /botHost=active\(owned=[1-9]/, 'the isolated Electron must start the real owning Rust Bot Host');
   report.nativeHost = hostStartup;
   report.shellReadyMs = Date.now() - Date.parse(report.startedAt);
-  await page.bringToFront();
+  if (!hiddenReplyDetailsAudit) await page.bringToFront();
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
   const nativeWindow = await app.browserWindow(page);
   report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
     visible: window.isVisible(), focused: window.isFocused(),
   }));
+  if (hiddenReplyDetailsAudit) assert.deepEqual(report.initialNativeWindowState, { visible: false, focused: false });
   if (!adr152RendererAudit) {
     await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
   }
@@ -1201,11 +1206,12 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotMessageColors({ page, until, report, captureDirectory: root });
-  } else if (args.includes('--chat-details-only')) {
+  } else if (chatDetailsOnly) {
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
-    await checkBotChatDetails({ page, app, until, report, captureDirectory: root, conversationFile: fixtureConversation });
+    await checkBotChatDetails({ page, app, until, report, captureDirectory: artifactDirectory ?? root,
+      conversationFile: fixtureConversation, traceOnly: replyDetailsOnly });
   } else if (args.includes('--fallback-vision-only')) {
     await page.locator('.bot-settings-button').click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
@@ -1279,9 +1285,15 @@ try {
     if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
     if (args.includes('--diagnostics')) await checkBotShellDiagnostics({ page, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
+  if (hiddenReplyDetailsAudit) {
+    report.finalNativeWindowState = await nativeWindow.evaluate(window => ({
+      visible: window.isVisible(), focused: window.isFocused(),
+    }));
+    assert.deepEqual(report.finalNativeWindowState, { visible: false, focused: false });
+  }
   }
   assert.deepEqual(report.pageErrors, []);
-  if (l1Smoke) assert.deepEqual(report.consoleErrors, []);
+  if (l1Smoke || replyDetailsAudit) assert.deepEqual(report.consoleErrors, []);
   assert.equal(logs.some(line => line.includes('ERR_PEER_DESKTOP_IPC_UNAUTHORIZED')), false, 'no window role may call a forbidden channel');
   assert.deepEqual(model.errors, [], 'controlled model service must complete without fixture errors');
   report.ok = true;
