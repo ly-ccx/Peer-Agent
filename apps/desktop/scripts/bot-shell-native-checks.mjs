@@ -175,8 +175,13 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   assert.equal(await composer.inputValue(), draft);
   const retryButton = stopped.getByRole('button', { name: '重试', exact: true });
   await retryButton.waitFor();
-  await composer.focus();
-  for (let step = 0; step < 40 && !await retryButton.evaluate(node => document.activeElement === node); step++) {
+  await until(() => retryButton.isEnabled(), Boolean);
+  // Start in the same reply after re-entry settles. Sidebar focus restoration
+  // can run while the Composer is mounting, independent of this tab order.
+  const process = stopped.locator('xpath=ancestor::article[1]').locator('.bot-trace-inline');
+  await process.focus();
+  assert.equal(await process.evaluate(node => document.activeElement === node), true);
+  for (let step = 0; step < 4 && !await retryButton.evaluate(node => document.activeElement === node); step++) {
     await page.keyboard.press('Shift+Tab');
   }
   assert.equal(await retryButton.evaluate(node => document.activeElement === node && node.matches(':focus-visible')), true);
@@ -188,6 +193,7 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
       return originalTheme;
     }, theme);
     try {
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       metrics[theme] = await retryButton.evaluate(node => {
         const style = getComputedStyle(node);
         const { width, height } = node.getBoundingClientRect();
