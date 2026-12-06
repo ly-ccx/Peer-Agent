@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { IDLE_RELEASE_MINUTES, loadManifestCatalog, validateManifest } from './index.ts';
+import schema from '../schema/runtime-manifest.schema.json' with { type: 'json' };
+import {
+  IDLE_RELEASE_MINUTES, loadManifestCatalog, validateManifest,
+  type RuntimeAuthMode, type RuntimeCategory, type RuntimeSettingKey,
+  type RuntimeSettingSection, type RuntimeSettingType, type RuntimeTransport,
+} from './index.ts';
 
 test('the declarative catalog is closed, coherent, and embedded in Rust', () => {
   const manifests = loadManifestCatalog();
@@ -40,4 +45,23 @@ test('schema rejects unknown, unsafe, or mistyped inputs', () => {
   const idle = manifest.settingsSchema.find(field => field.key === "idleReleaseMinutes");
   assert.ok(!validateManifest({ ...manifest, settingsSchema: [{ ...idle, default: 0 }] }));
   assert.ok(!validateManifest({ ...manifest, authModes: [...manifest.authModes, ...manifest.authModes] }));
+});
+
+
+test('TypeScript unions and JSON Schema enumerate the same values', () => {
+  const fields = schema.properties;
+  const settings = fields.settingsSchema.items.properties;
+  const category = { builtin: true, native_cli: true, acp: true, custom_acp: true } satisfies Record<RuntimeCategory, true>;
+  const transport = { peer_native: true, codex_app_server: true, claude_stream_json: true, acp_stdio: true } satisfies Record<RuntimeTransport, true>;
+  const auth = { builtin_provider: true, byos: true, peer_gateway: true } satisfies Record<RuntimeAuthMode, true>;
+  const keys = { binaryPath: true, configDir: true, launchArgs: true, idleReleaseMinutes: true } satisfies Record<RuntimeSettingKey, true>;
+  const sections = { overview: true, permissions: true, diagnostics: true } satisfies Record<RuntimeSettingSection, true>;
+  const types = { path: true, string: true, stringArray: true, number: true, boolean: true, select: true } satisfies Record<RuntimeSettingType, true>;
+  for (const [values, expected] of [
+    [category, fields.category.enum], [transport, fields.transport.enum],
+    [auth, fields.authModes.items.properties.id.enum], [keys, settings.key.enum],
+    [sections, settings.section.enum], [types, settings.type.enum],
+  ] as const) {
+    assert.deepEqual(Object.keys(values).sort(), [...expected].sort());
+  }
 });

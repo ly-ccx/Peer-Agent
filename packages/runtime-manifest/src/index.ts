@@ -140,7 +140,7 @@ export interface RuntimeInstanceMutationResult {
 
 export type RuntimeInstancesProbeInput = { readonly instanceId: string } | { readonly all: true };
 
-export interface RuntimeInstanceProbeResult extends RuntimeProbeResult {
+export interface RuntimeInstanceProbeResult extends Omit<RuntimeProbeResult, 'admissionCode'> {
   readonly manifestId: string;
   readonly transport: RuntimeTransport;
   readonly installationPath: string | null;
