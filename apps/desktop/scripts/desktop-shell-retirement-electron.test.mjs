@@ -154,7 +154,7 @@ test('retired shell preferences open the production Bot shell in both themes and
       const settingsButton = page.locator('.bot-settings-button');
       await settingsButton.click();
       const nav = page.locator('.settings-nav');
-      await nav.getByRole('button', { name: '开发者', exact: true }).click();
+      assert.equal(await nav.getByRole('button', { name: '开发者', exact: true }).count(), 0);
       assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
       await nav.getByRole('button', { name: '通用', exact: true }).click();
       const settingsPanel = page.locator('.settings-content');

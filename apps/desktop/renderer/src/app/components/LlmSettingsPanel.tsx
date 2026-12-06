@@ -1,4 +1,3 @@
-import { RuntimeEngines } from '../../settings/RuntimeEngines';
 import { emptyForm, descriptorFor, defaultAuthMethod, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
 import { ManualModelConnection } from './ManualModelConnection';
 import './settings-section-header.css';
@@ -875,19 +874,19 @@ export function LlmSettingsPanel({
           <button type="button" onClick={() => navigate(onBack)} aria-label="Back">
             <PeerIcon name="back" size={18} />
           </button>
-          <strong>{i18n.locale === 'zh-CN' ? '服务商' : 'Providers'}</strong>
+          <strong>{i18n.t('settings.providers')}</strong>
         </header>
       ) : null}
 
       <FormFeedback i18n={i18n} loading={providersLoading} readError={providersError} onReload={refresh} />
       <header className="frost-page-heading llm-page-heading">
         <div>
-          <h1>{i18n.locale === 'zh-CN' ? '服务商' : 'Providers'}</h1>
-          <p>{i18n.locale === 'zh-CN' ? '管理机器人使用的服务与模型。' : 'Manage the services and models your bots use.'}</p>
+          <h1>{i18n.t('settings.providers')}</h1>
+          <p>{i18n.locale === 'zh-CN' ? '管理 Peer 内置引擎使用的模型服务与凭据。' : 'Manage model services and credentials used by the built-in Peer engine.'}</p>
         </div>
         <div className="settings-actions">
-          <button type="button" className="ui-button is-primary" onClick={() => setManual('new')}>{i18n.locale.startsWith('zh') ? '手动添加模型' : 'Add model manually'}</button>
-        {!catalogOpen ? <button type="button" className="llm-add-channel-btn" onClick={openAdd}>
+          <button type="button" className="ui-button" onClick={() => setManual('new')}>{i18n.locale.startsWith('zh') ? '手动添加模型' : 'Add model manually'}</button>
+        {!catalogOpen ? <button type="button" className="ui-button is-primary" onClick={openAdd}>
           <PeerIcon name="plus" size={16} />
           {i18n.locale === 'zh-CN' ? '添加服务' : 'Add service'}
         </button> : null}</div>
@@ -996,7 +995,6 @@ export function LlmSettingsPanel({
         </div>
       ) : (
         <>
-        <RuntimeEngines zh={i18n.locale.startsWith('zh')} modelCount={providers.length} />
         <section className="llm-connected-group" aria-label={i18n.locale === 'zh-CN' ? '已连接服务' : 'Connected services'}>
           <header className="llm-connected-band">
             <h2>{i18n.locale === 'zh-CN' ? '已连接服务' : 'Connected services'}</h2>

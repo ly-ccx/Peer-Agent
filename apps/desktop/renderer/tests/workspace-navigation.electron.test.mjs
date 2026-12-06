@@ -5,17 +5,20 @@ import path from 'node:path';
 import test from 'node:test';
 import { desktopFixture, names, until } from './desktop-test-fixture.mjs';
 
-test('work directories and permissions settings are available through the RC.51 desktop routes', { timeout: 120_000 }, async t => {
+test('work directories and permissions settings are available through the current desktop routes', { timeout: 120_000 }, async t => {
   const { bots, home, launch, errors } = await desktopFixture(t);
   const settingsFile = path.join(home, 'settings.json');
   const initial = JSON.parse(await readFile(settingsFile, 'utf8'));
   initial.appearance.mode = 'system';
   await writeFile(settingsFile, JSON.stringify(initial));
+  await mkdir(path.join(home, 'vault'), { recursive: true });
+  await writeFile(path.join(home, 'vault', 'GLOBAL_RULES.md'), '交还工作时说明已核对的结果。');
+
   const { page } = await launch();
   const button = name => page.getByRole('button', { name, exact: true });
   const work = page.locator('.bot-work-panel');
   const settings = page.locator('.settings-content');
-  const rules = page.locator('.ws-settings-rules');
+  const rules = page.locator('.settings-permissions');
   const botRules = page.locator('.ws-bot-rules');
   const project = i => page.locator('[data-entry="bot:' + bots[i] + '"]');
   const scope = name => page.getByRole('group', { name: '项目范围' }).getByRole('button', { name, exact: true });
@@ -46,7 +49,7 @@ test('work directories and permissions settings are available through the RC.51 
         overflowY: getComputedStyle(el.parentElement).overflowY,
         headingVisible: el.querySelector('h2,h3')?.getBoundingClientRect().top >=
           (el.closest('.settings-content,.bot-drawer-body')?.getBoundingClientRect().top ?? 0),
-        approvalFilterHeight: el.querySelector('.ws-approval-rules > label')?.getBoundingClientRect().height,
+        approvalFilterHeight: el.querySelector('.ws-approval-filter')?.getBoundingClientRect().height,
         footer: measured(document.querySelector('.bot-column-footer')),
         browser: browser && {
           ...measured(browser),
@@ -102,7 +105,8 @@ test('work directories and permissions settings are available through the RC.51 
   const footer = page.locator('.bot-column-footer');
   assert.equal(await footer.locator('.bot-settings-button').count(), 1);
   assert.equal(await footer.locator('.ws-footer-version').count(), 1);
-  assert.equal(await footer.getByRole('button').count(), 1, 'the idle footer exposes only Settings');
+  assert.equal(await footer.locator('.bot-usage-button').count(), 1);
+  assert.equal(await footer.getByRole('button').count(), 2, 'the footer actions are Settings and the usage indicator');
   const docEntry = work.getByRole('button', { name: '产出与文档', exact: true });
   const automationEntry = work.getByRole('button', { name: '自动任务与事件提醒', exact: true });
   await docEntry.waitFor();
@@ -150,25 +154,34 @@ test('work directories and permissions settings are available through the RC.51 
   await otherRoutine.waitFor();
   await button('返回工作现场').click();
 
-  // Include the complete ledger and browser card in the settings evidence.
-  // The separate browser controls regression verifies scrolling at 960px.
   await page.setViewportSize({ width: 1440, height: 1080 });
   await page.locator('.bot-settings-button').click();
-  await button('规则与授权').click();
-  const editor = rules.getByRole('textbox', { name: '全局规则' });
+  await button('个性化').click();
+  const legacyRules = settings.getByRole('region', { name: '旧版全局规则' });
+  await legacyRules.getByRole('button', { name: '编辑规则' }).click();
+  const editor = legacyRules.getByRole('textbox', { name: '旧版全局规则' });
   await editor.fill('交还工作时说明已核对的结果和待确认事项。');
-  const saveRules = rules.getByRole('button', { name: '保存规则', exact: true });
-  await saveRules.click();
+  await legacyRules.getByRole('button', { name: '保存设置', exact: true }).click();
   await until(async () => (await request('vault.global_rules.get', {})).content === await editor.inputValue(),
     'global rules commit through the existing Core record');
-  await settings.getByRole('combobox', { name: '所属机器人' }).selectOption({ label: names[0] });
-  await button('浏览器会话与配置').click();
-  await page.getByRole('status').filter({ hasText: '未连接' }).waitFor();
-  await rules.getByText('命名配置', { exact: true }).click();
-  await settings.getByRole('textbox', { name: '新配置名称' }).fill('项目研究');
-  await button('创建').click();
-  await rules.getByText('项目研究', { exact: true }).waitFor();
-  await rules.getByText('命名配置', { exact: true }).click();
+  await settings.getByRole('switch', { name: '启用个人长期记忆' }).waitFor();
+  await page.locator('.settings-nav-header button').click();
+
+  // The selected Bot owns its browser profile and sharing controls.
+  await project(0).click();
+  const profile = button('机器人设置');
+  await profile.click();
+  const permissions = page.getByRole('tab', { name: '权限与授权', exact: true });
+  await permissions.click();
+  const pane = page.getByRole('tabpanel', { name: '权限与授权' });
+  await botRules.getByRole('heading', { name: /^当前机器人长期批准/ }).waitFor();
+  await botRules.getByRole('button', { name: '浏览器会话与配置' }).click();
+  await botRules.getByRole('status').filter({ hasText: '未连接' }).waitFor();
+  await botRules.getByText('命名配置', { exact: true }).click();
+  await botRules.getByRole('textbox', { name: '新配置名称' }).fill('项目研究');
+  await botRules.getByRole('button', { name: '创建', exact: true }).click();
+  await botRules.getByText('项目研究', { exact: true }).waitFor();
+  await botRules.getByText('命名配置', { exact: true }).click();
   const detail = await page.evaluate(workspaceId => window.peerAgent.projectAgentGet({ workspaceId }), bots[0]);
   const { profiles } = await request('browser.control', {
     workspaceId: bots[0], conversationId: detail.item.profile.agentConversationId, action: 'profiles',
@@ -181,32 +194,7 @@ test('work directories and permissions settings are available through the RC.51 
       scopeConstraint: { kind: 'browser_origin', scheme: 'https', host: 'research.example.test', port: 443,
         targetKind: 'managed_isolated', profileId }, decision: 'allow_always' },
   });
-  await rules.locator('#vault-rule-' + otherProjectRule.id).waitFor();
-  const globalRule = rules.locator('#vault-rule-' + browserRule.id);
-  await globalRule.getByText('网站 · ' + browserOrigin + ' · 配置 ' + profileId, { exact: true }).waitFor();
-  for (const mode of ['light', 'dark']) {
-    await theme(mode);
-    await settings.evaluate(el => { el.scrollTop = 0; });
-    await rules.locator('.ws-browser-fields').scrollIntoViewIfNeeded();
-    await capture('settings-rules-' + mode, rules);
-  }
-  const outer = await settings.evaluate(el => ({
-    overflowY: getComputedStyle(el).overflowY, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
-  }));
-  assert.equal(outer.overflowY, 'auto');
-  assert.equal(outer.scrollWidth, outer.clientWidth);
-  await settings.getByText('共享模板', { exact: true }).scrollIntoViewIfNeeded();
-  await rules.locator(':scope > details > summary').click();
-  await rules.getByRole('switch', { name: '全局记忆', exact: true }).waitFor();
-  await page.locator('.settings-nav-header button').click();
 
-  await project(0).click();
-  const profile = button('机器人设置');
-  await profile.click();
-  const permissions = page.getByRole('tab', { name: '权限与授权', exact: true });
-  await permissions.click();
-  const pane = page.getByRole('tabpanel', { name: '权限与授权' });
-  await botRules.getByRole('heading', { name: /^当前机器人长期批准/ }).waitFor();
   const access = page.locator('.bot-composer .bot-access-picker .pa-dropdown-trigger');
   const ask = pane.getByRole('radio', { name: '每次询问' });
   const approve = pane.getByRole('radio', { name: '帮我批准' });
@@ -218,7 +206,6 @@ test('work directories and permissions settings are available through the RC.51 
   await page.getByRole('option', { name: /每次询问/ }).click();
   await until(() => ask.isChecked(), 'a composer change immediately appears in the drawer');
 
-  await botRules.getByRole('button', { name: '浏览器会话与配置' }).click();
   await botRules.getByText('命名配置', { exact: true }).click();
   await botRules.getByText('项目研究', { exact: true }).waitFor();
   await botRules.getByText('命名配置', { exact: true }).click();
@@ -231,13 +218,27 @@ test('work directories and permissions settings are available through the RC.51 
     await botRules.scrollIntoViewIfNeeded();
     await capture('bot-settings-rules-' + mode, botRules);
   }
-  const globalLink = botRules.getByRole('button', { name: '管理全局规则与全部授权' });
+  const globalLink = botRules.getByRole('button', { name: '查看全部长期授权' });
   await globalLink.click();
   await rules.waitFor();
-  assert.equal(await button('规则与授权').getAttribute('aria-current'), 'page');
+  assert.equal(await button('授权与权限').getAttribute('aria-current'), 'page');
+  await rules.locator('#vault-rule-' + otherProjectRule.id).waitFor();
+  const globalRule = rules.locator('#vault-rule-' + browserRule.id);
+  await globalRule.locator('.ws-approval-scope').filter({ hasText: '网站 · ' + browserOrigin + ' · 配置 ' + profileId }).waitFor();
+  assert.equal(await rules.locator('.ws-browser-controls, textarea').count(), 0);
+  assert.equal(await rules.getByText('共享模板', { exact: true }).count(), 0);
+  for (const mode of ['light', 'dark']) {
+    await theme(mode);
+    await capture('settings-rules-' + mode, rules);
+  }
+  const outer = await settings.evaluate(el => ({
+    overflowY: getComputedStyle(el).overflowY, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+  }));
+  assert.equal(outer.overflowY, 'auto');
+  assert.equal(outer.scrollWidth, outer.clientWidth);
   await page.locator('.settings-nav-header button').click();
   await until(() => globalLink.evaluate(el => el === document.activeElement), 'restore focus to the Bot settings link');
-  await ownRule.getByRole('button', { name: '撤销', exact: true }).click();
+  await ownRule.getByRole('button', { name: '撤销授权', exact: true }).click();
   await ownRule.waitFor({ state: 'detached' });
   const { items } = await request('vault.rules.list', { includeRevoked: true });
   assert.ok(items.find(rule => rule.id === browserRule.id)?.revokedAt);

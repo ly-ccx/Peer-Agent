@@ -3,7 +3,7 @@ import path from 'node:path';
 
 /** Real settings renderer/persistence, with disposable models and no provider network. */
 export async function checkFallbackVisionLayout({ page, until, report, captureDirectory }) {
-  const navigate = async () => page.locator('.settings-nav').getByRole('button', { name: '服务商', exact: true }).click();
+  const navigate = async () => page.locator('.settings-nav').getByRole('button', { name: '模型提供商', exact: true }).click();
   await navigate();
   const row = page.locator('.llm-fallback-vision');
   const toggle = row.locator('.llm-fallback-vision-toggle');

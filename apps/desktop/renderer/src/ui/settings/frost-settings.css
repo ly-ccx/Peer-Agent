@@ -1,11 +1,6 @@
 /* Frost settings: paper groups and A × G sidebar/control hierarchy. */
-.settings-page { --settings-panel-max-width: 920px; --settings-group-inset: 18px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); grid-template-columns: 226px minmax(0, 1fr); }
-.settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); padding-inline: 16px; }
-.settings-nav-list { gap: 14px; }
-.settings-nav-group h2 { color: var(--graphite-fade); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; padding-bottom: 6px; }
-.settings-nav-item { min-height: 34px; padding-block: 6px; border: 1px solid transparent; border-radius: var(--ui-radius-row); font-size: var(--ui-font-control); color: var(--graphite-soft); }
-.settings-nav-item:hover:not(.active) { background: var(--chrome-glass-hover); color: var(--graphite-base); }
-.settings-nav-item.active { background: var(--chrome-keycap-bg); border-color: var(--chrome-keycap-border); color: var(--chrome-keycap-fg); font-weight: 600; box-shadow: var(--chrome-keycap-shadow); }
+.settings-page { --settings-panel-max-width: 920px; --settings-group-inset: 18px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
+.settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); }
 .settings-content { --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
 .settings-content > :is(.general-panel, .appearance-panel, .system-instructions-panel, .llm-settings-panel, .settings-panel, .remote-access-panel, .settings-provider-page) {
   width: 100%; max-width: var(--settings-panel-max-width); margin: 0 auto;
@@ -135,8 +130,7 @@ html[data-vibrancy='true'] .pa-overlay-panel.app-settings-page {
   border-radius: 0;
 }
 html[data-vibrancy='true'] .settings-page {
-  gap: 10px;
-  padding: 10px 10px 10px 0;
+  padding-inline-end: 10px;
   animation: none;
 }
 html[data-vibrancy='true'] .settings-nav {
@@ -145,8 +139,70 @@ html[data-vibrancy='true'] .settings-nav {
   backdrop-filter: none;
 }
 html[data-vibrancy='true'] .settings-content {
+  margin-block: 10px;
   background: var(--paper-sheet);
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-panel);
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
+}
+
+/* The paper itself supplies the only outer edge on the streamlined settings pages. */
+.settings-content > .settings-flat-page {
+  max-width: 792px;
+  margin-inline: 0;
+  padding: 28px 36px 40px;
+  gap: 20px;
+}
+.settings-content .settings-flat-page .frost-page-heading h1,
+.settings-content .settings-flat-page .general-panel-header h1 {
+  font-size: 1.3125rem;
+  letter-spacing: -.015em;
+}
+.settings-content .settings-flat-page .frost-settings-group {
+  border: 0;
+  border-top: 1px solid var(--chrome-hairline);
+  border-radius: 0;
+  background: transparent;
+}
+.settings-content .settings-flat-page .frost-group-heading {
+  padding: 16px 0 4px;
+  border: 0;
+  background: transparent;
+}
+.settings-content .settings-flat-page .frost-group-heading h2 { font-weight: 600; }
+.settings-content .settings-flat-page .general-setting-row,
+.settings-content .settings-flat-page .settings-help-links { padding-inline: 0; }
+.settings-content .settings-flat-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 11px 14px;
+  border-radius: var(--ui-radius-control);
+  background: var(--control-fill);
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-control);
+}
+.settings-flat-callout p { flex: 1 1 32ch; margin: 0; }
+.settings-flat-callout .ui-button { flex-shrink: 0; }
+.settings-flat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.settings-content .settings-flat-page .settings-inline-status { color: var(--graphite-soft); font-size: .8125rem; }
+.settings-inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-inline-status::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--ui-radius-pill);
+  background: var(--graphite-soft);
+}
+.settings-inline-status[data-state='ready']::before { background: var(--state-success); }
+.settings-inline-status[data-state='gated']::before { background: var(--state-warning); }
+@container settings (max-width: 620px) {
+  .settings-content > .settings-flat-page { padding-inline: var(--space-5); }
 }

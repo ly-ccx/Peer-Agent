@@ -20,7 +20,7 @@ export function BotRulesAndPermissions({ workspaceId, conversationId, i18n, onOp
           <button type="button" onClick={onOpenChat}>{zh ? '开启对话' : 'Start conversation'}</button>
         </EmptyState>}
       <button type="button" className="matter-text-button bot-permissions-global" onClick={onOpenGlobal}>
-        {zh ? '管理全局规则与全部授权' : 'Manage global rules and all permissions'}
+        {zh ? '查看全部长期授权' : 'View all standing approvals'}
         <PeerIcon name="arrowUpRight" size={14} />
       </button>
     </section>

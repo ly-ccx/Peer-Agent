@@ -60,12 +60,13 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   };
   const openHistory = async () => {
     await page.locator('.bot-settings-button').click();
-    await page.locator('.settings-nav').getByRole('button', { name: '历史对话', exact: true }).click();
+    await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).click();
+    await page.getByRole('tab', { name: '历史对话（未归属）', exact: true }).click();
     await page.locator('.bot-history-sheet').waitFor();
     await until(() => page.locator('.bot-history-sheet').evaluate(node => node.getAnimations().filter(animation => animation.playState === 'running').length), count => count === 0);
   };
   const closeHistory = async () => {
-    await page.locator('.bot-history-sheet .bot-sheet-close').click();
+    await page.locator('.settings-nav-header button').click();
     await page.locator('.bot-history-sheet').waitFor({ state: 'detached' });
   };
   refreshHistoryFixtureDates({ home, rows: fixtureRows });
@@ -76,9 +77,9 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   assert.deepEqual(await sheet.locator('.bot-history-group h3').allTextContents(), ['今天', '昨天', '最近 7 天', '更早']);
   assert.equal(await sheet.locator('.bot-sheet-choice').count(), 0);
   assert.equal(await sheet.locator('.bot-history-row').first().evaluate(node => getComputedStyle(node).borderWidth), '0px');
-  const headerTop = await sheet.locator('.bot-sheet-head').evaluate(node => node.getBoundingClientRect().top);
+  const headerTop = await page.locator('.settings-archives .frost-page-heading').evaluate(node => node.getBoundingClientRect().top);
   await sheet.locator('.bot-history-results').evaluate(node => { node.scrollTop = 700; });
-  assert.equal(await sheet.locator('.bot-sheet-head').evaluate(node => node.getBoundingClientRect().top), headerTop);
+  assert.equal(await page.locator('.settings-archives .frost-page-heading').evaluate(node => node.getBoundingClientRect().top), headerTop);
   await sheet.getByRole('button', { name: '显示更多对话', exact: true }).click();
   await until(() => sheet.locator('.bot-history-row').count(), count => count === 48);
   await sheet.locator('.bot-history-results').evaluate(node => { node.scrollTop = 0; });

@@ -25,6 +25,7 @@ interface HistoryLine {
 export function HistorySheet({
   open,
   unscoped = false,
+  embedded = false,
   workspaceId = '',
   items,
   bots = [],
@@ -35,11 +36,12 @@ export function HistorySheet({
 }: {
   readonly open: boolean;
   readonly unscoped?: boolean;
+  readonly embedded?: boolean;
   readonly workspaceId?: string;
   readonly items?: readonly HistoryConversation[];
   readonly bots?: readonly HistoryBotChoice[];
   readonly i18n: I18nRuntime;
-  readonly onClose: () => void;
+  readonly onClose?: () => void;
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
   readonly onContinued?: (workspaceId: string) => void;
 }) {
@@ -113,22 +115,14 @@ export function HistorySheet({
   const selected = rows.find((item) => item.id === selectedId) ?? null;
   const targetBot = unscoped ? botId : workspaceId;
 
-  return (
-    <Overlay
-      ariaLabel={i18n.t('projectAgent.list.history')}
-      panelClassName="bot-sheet bot-history-sheet"
-      restoreFocusRef={restoreFocusRef}
-      backdropClassName="bot-history-backdrop"
-      onClose={() => { if (continuedTo && onContinued) onContinued(continuedTo); else onClose(); }}
-    >
-      {({ requestClose }) => <>
-      <div className="bot-sheet-head">
+  const content = (requestClose?: () => void) => <>
+      {(!embedded || selected) && <div className="bot-sheet-head">
         <div><h2 id={titleId}>{selected ? historyTitle(selected, i18n.t('projectAgent.history.untitled')) : i18n.t('projectAgent.list.history')}</h2>
           <p>{selected ? formatDrawerStamp(selected.updatedAt) : i18n.t('projectAgent.history.hint')}</p></div>
-        <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
+        {!embedded && <button type="button" className="bot-sheet-close" aria-label={i18n.t('projectAgent.drawer.close')} onClick={requestClose}>
           <PeerIcon name="close" size={18} />
-        </button>
-      </div>
+        </button>}
+      </div>}
       {selected ? (
         <div className="bot-history-detail">
           <button type="button" className="bot-history-back" onClick={() => setSelectedId(null)}>
@@ -169,7 +163,10 @@ export function HistorySheet({
                 setBusy,
                 setError,
                 setNeedsConfirm,
-                workspaceId => { setContinuedTo(workspaceId); requestClose(); },
+                workspaceId => {
+                  if (embedded) onContinued?.(workspaceId);
+                  else { setContinuedTo(workspaceId); requestClose?.(); }
+                },
               );
             }}
           >
@@ -182,9 +179,17 @@ export function HistorySheet({
       ) : null}
       <HistoryConversationList items={rows} active={!selected} state={items || !unscoped ? 'ready' : readState}
         i18n={i18n} onRetry={() => setReadEpoch(value => value + 1)} onChoose={id => { setError(''); setLines([]); setPreviewState('loading'); setSelectedId(id); }} />
-      </>}
-    </Overlay>
-  );
+  </>;
+  if (embedded) return <div className="bot-history-sheet settings-unassigned-history">{content()}</div>;
+  return <Overlay
+    ariaLabel={i18n.t('projectAgent.list.history')}
+    panelClassName="bot-sheet bot-history-sheet"
+    restoreFocusRef={restoreFocusRef}
+    backdropClassName="bot-history-backdrop"
+    onClose={() => { if (continuedTo && onContinued) onContinued(continuedTo); else onClose?.(); }}
+  >
+    {({ requestClose }) => content(requestClose)}
+  </Overlay>;
 }
 
 function historyLines(messages: unknown): readonly HistoryLine[] {

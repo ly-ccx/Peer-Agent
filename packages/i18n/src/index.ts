@@ -145,24 +145,9 @@ export type TranslationKey =
   | 'projectAgent.host.ready'
   | 'projectAgent.host.failed'
   | 'projectAgent.host.notOwnerAction'
-  | 'developer.projectAgent.nav'
-  | 'developer.projectAgent.title'
-  | 'developer.projectAgent.diagnostics'
-  | 'developer.projectAgent.inactive'
-  | 'developer.diagnostics.description'
-  | 'developer.diagnostics.refresh'
-  | 'developer.diagnostics.export'
-  | 'developer.diagnostics.busy'
   | 'developer.diagnostics.saved'
   | 'developer.diagnostics.cancelled'
   | 'developer.diagnostics.failed'
-  | 'developer.diagnostics.unknown'
-  | 'developer.diagnostics.generated'
-  | 'developer.diagnostics.bots'
-  | 'developer.diagnostics.slots'
-  | 'developer.diagnostics.waiting'
-  | 'developer.diagnostics.errors'
-  | 'developer.diagnostics.preview'
   | 'projectAgent.list.brand'
   | 'projectAgent.list.newBot'
   | 'projectAgent.list.searchPlaceholder'
@@ -1271,6 +1256,52 @@ export type TranslationKey =
   | 'appearance.language'
   | 'settings.search'
   | 'settings.searchEmpty'
+  | 'settings.group.personal'
+  | 'settings.group.security'
+  | 'settings.group.app'
+  | 'settings.nav'
+  | 'settings.personalization'
+  | 'settings.remote'
+  | 'settings.clearSearch'
+  | 'settings.runtimes'
+  | 'settings.providers'
+  | 'settings.permissions'
+  | 'settings.updates'
+  | 'settings.archive'
+  | 'settings.archive.saved'
+  | 'settings.archive.unscoped'
+  | 'settings.archive.description'
+  | 'settings.permissions.description'
+  | 'settings.permissions.guidance'
+  | 'settings.permissions.personalize'
+  | 'settings.runtimes.description'
+  | 'settings.runtimes.instances'
+  | 'settings.runtimes.providersHint'
+  | 'settings.runtimes.openProviders'
+  | 'settings.legacyRules.title'
+  | 'settings.legacyRules.description'
+  | 'settings.legacyRules.edit'
+  | 'settings.legacyRules.clear'
+  | 'settings.memory.title'
+  | 'settings.memory.effectiveOn'
+  | 'settings.memory.effectiveOff'
+  | 'settings.memory.description'
+  | 'settings.memory.manage'
+  | 'settings.memory.hide'
+  | 'settings.memory.unavailable'
+  | 'settings.memory.globalEnabled'
+  | 'settings.memory.globalEnabled.hint'
+  | 'settings.memory.autoCurate'
+  | 'settings.memory.autoCurate.hint'
+  | 'settings.memory.learnPreferences'
+  | 'settings.memory.learnPreferences.hint'
+  | 'settings.diagnostics.title'
+  | 'settings.diagnostics.description'
+  | 'settings.diagnostics.export'
+  | 'settings.diagnostics.busy'
+  | 'settings.diagnostics.saved'
+  | 'settings.diagnostics.cancelled'
+  | 'settings.diagnostics.failed'
   | 'settings.general'
   | 'settings.archived'
   | 'settings.archived.description'
@@ -2085,6 +2116,52 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'appearance.language': '语言',
     'settings.search': '搜索设置…',
     'settings.searchEmpty': '无匹配的设置项',
+    'settings.group.personal': '个人',
+    'settings.group.security': '安全与连接',
+    'settings.group.app': '应用',
+    'settings.nav': '设置导航',
+    'settings.personalization': '个性化',
+    'settings.remote': '远程访问',
+    'settings.clearSearch': '清空搜索',
+    'settings.runtimes': '执行引擎',
+    'settings.providers': '模型提供商',
+    'settings.permissions': '授权与权限',
+    'settings.updates': '更新与关于',
+    'settings.archive': '已归档与历史',
+    'settings.archive.saved': '已归档会话',
+    'settings.archive.unscoped': '历史对话（未归属）',
+    'settings.archive.description': '恢复已归档的会话，或查看未归属的历史对话并交给机器人继续。',
+    'settings.permissions.description': '查看和撤销你此前授予机器人的长期授权。',
+    'settings.permissions.guidance': '单个机器人的权限档位和浏览器管理位于对应机器人的「机器人设置 → 权限与授权」。全局偏好与用户记忆位于「个人 → 个性化」。',
+    'settings.permissions.personalize': '前往个性化',
+    'settings.runtimes.description': '查看本机执行引擎的可用状态，检测版本与连接。',
+    'settings.runtimes.instances': '本机运行时实例',
+    'settings.runtimes.providersHint': 'Peer 内置引擎使用你连接的模型服务。外部 CLI 与 ACP 引擎使用各自的本机登录和配置。',
+    'settings.runtimes.openProviders': '查看模型提供商',
+    'settings.legacyRules.title': '旧版全局规则',
+    'settings.legacyRules.description': '此设备上已有全局规则，仍会应用于本机项目机器人。你可以在这里编辑或清空。',
+    'settings.legacyRules.edit': '编辑规则',
+    'settings.legacyRules.clear': '清空草稿',
+    'settings.memory.title': '用户长期记忆',
+    'settings.memory.effectiveOn': '当前已生效',
+    'settings.memory.effectiveOff': '当前未生效',
+    'settings.memory.description': '管理跨会话生效的个人记忆。',
+    'settings.memory.manage': '管理记忆条目',
+    'settings.memory.hide': '收起记忆条目',
+    'settings.memory.unavailable': '全局 Peer 的记忆暂不可用。',
+    'settings.memory.globalEnabled': '启用个人长期记忆',
+    'settings.memory.globalEnabled.hint': '在会话之间记住稳定的个人偏好与背景。',
+    'settings.memory.autoCurate': '自动整理与去重',
+    'settings.memory.autoCurate.hint': '整理重复条目，保留相关记忆。',
+    'settings.memory.learnPreferences': '从对话中学习表达偏好',
+    'settings.memory.learnPreferences.hint': '将表达偏好整理为待确认候选。',
+    'settings.diagnostics.title': '导出脱敏诊断报告',
+    'settings.diagnostics.description': '保存运行快照，用于反馈问题。报告不含密钥、项目绝对路径或对话原文。',
+    'settings.diagnostics.export': '导出 JSON',
+    'settings.diagnostics.busy': '正在导出诊断…',
+    'settings.diagnostics.saved': '诊断已导出',
+    'settings.diagnostics.cancelled': '已取消导出',
+    'settings.diagnostics.failed': '导出失败，请重试。',
     'settings.general': '通用',
     'settings.archived': '已归档会话',
     'settings.archived.description': '查看和管理当前工作区中已归档的会话。',
@@ -2323,24 +2400,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.host.requested': "已请求接手。原来的一端停下后，桌面会继续任务。",
     'projectAgent.host.ready': "桌面已可承载这个机器人。",
     'projectAgent.host.failed': "未能接手。请查看机器人状态，以及原来的一端是否仍在运行。",
-    'developer.projectAgent.nav': '开发者',
-    'developer.projectAgent.title': '开发者',
-    'developer.projectAgent.diagnostics': '项目代理诊断',
-    'developer.projectAgent.inactive': '未启用',
-    'developer.diagnostics.description': '查看本机运行记录。标识和正文仅保留长度和哈希，项目路径已匿名处理。每个机器人保留最近 200 条事件和 20 轮处理记录，更早的耗时无法确定。',
-    'developer.diagnostics.refresh': '刷新诊断',
-    'developer.diagnostics.export': '导出 JSON',
-    'developer.diagnostics.busy': '正在读取诊断…',
     'developer.diagnostics.saved': '诊断已导出',
     'developer.diagnostics.cancelled': '已取消导出',
     'developer.diagnostics.failed': '诊断读取或导出失败，请重试。',
-    'developer.diagnostics.unknown': '未知',
-    'developer.diagnostics.generated': '记录生成时间',
-    'developer.diagnostics.bots': '机器人',
-    'developer.diagnostics.slots': '正在处理的轮数',
-    'developer.diagnostics.waiting': '排队中的轮次',
-    'developer.diagnostics.errors': '不可用的来源',
-    'developer.diagnostics.preview': '查看脱敏 JSON',
     'projectAgent.list.brand': 'Peer',
     'projectAgent.list.newBot': '新建机器人',
     'projectAgent.list.searchPlaceholder': '搜索机器人、消息、任务',
@@ -4002,6 +4064,52 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'appearance.language': 'Language',
     'settings.search': 'Search settings…',
     'settings.searchEmpty': 'No matching settings',
+    'settings.group.personal': 'Personal',
+    'settings.group.security': 'Security & Connectivity',
+    'settings.group.app': 'Application',
+    'settings.nav': 'Settings navigation',
+    'settings.personalization': 'Personalization',
+    'settings.remote': 'Remote access',
+    'settings.clearSearch': 'Clear search',
+    'settings.runtimes': 'Execution Engines',
+    'settings.providers': 'Model Providers',
+    'settings.permissions': 'Permissions & Approvals',
+    'settings.updates': 'Updates & About',
+    'settings.archive': 'Archives & History',
+    'settings.archive.saved': 'Archived chats',
+    'settings.archive.unscoped': 'Unassigned history',
+    'settings.archive.description': 'Restore archived chats or review unassigned conversations and hand them to a bot.',
+    'settings.permissions.description': 'Review and revoke standing approvals you granted to bots.',
+    'settings.permissions.guidance': 'Manage access levels and browser sessions in Bot Settings → Permissions & Approvals. Find global preferences and user memory under Personal → Personalization.',
+    'settings.permissions.personalize': 'Open Personalization',
+    'settings.runtimes.description': 'Check the availability, version, and connection of local execution engines.',
+    'settings.runtimes.instances': 'Local runtime instances',
+    'settings.runtimes.providersHint': 'The built-in Peer engine uses your connected model services. External CLI and ACP engines use their own local sign-in and configuration.',
+    'settings.runtimes.openProviders': 'View Model Providers',
+    'settings.legacyRules.title': 'Legacy global rules',
+    'settings.legacyRules.description': 'Existing global rules on this device still apply to local project bots. Edit or clear them here.',
+    'settings.legacyRules.edit': 'Edit rules',
+    'settings.legacyRules.clear': 'Clear draft',
+    'settings.memory.title': 'Personal long-term memory',
+    'settings.memory.effectiveOn': 'Currently active',
+    'settings.memory.effectiveOff': 'Currently inactive',
+    'settings.memory.description': 'Manage personal memory across conversations.',
+    'settings.memory.manage': 'Manage memory entries',
+    'settings.memory.hide': 'Hide memory entries',
+    'settings.memory.unavailable': 'Global Peer memory is currently unavailable.',
+    'settings.memory.globalEnabled': 'Enable personal long-term memory',
+    'settings.memory.globalEnabled.hint': 'Remember stable preferences and context across conversations.',
+    'settings.memory.autoCurate': 'Organize and deduplicate automatically',
+    'settings.memory.autoCurate.hint': 'Consolidate duplicate entries and preserve relevant memories.',
+    'settings.memory.learnPreferences': 'Learn communication preferences from chats',
+    'settings.memory.learnPreferences.hint': 'Collect communication preferences as candidates for your review.',
+    'settings.diagnostics.title': 'Export a redacted diagnostic report',
+    'settings.diagnostics.description': 'Save a runtime snapshot for troubleshooting. The report omits secrets, absolute project paths, and conversation text.',
+    'settings.diagnostics.export': 'Export JSON',
+    'settings.diagnostics.busy': 'Exporting diagnostics…',
+    'settings.diagnostics.saved': 'Diagnostics exported',
+    'settings.diagnostics.cancelled': 'Export cancelled',
+    'settings.diagnostics.failed': 'Export failed. Try again.',
     'settings.general': 'General',
     'settings.archived': 'Archived chats',
     'settings.archived.description': 'View and manage archived chats in the current workspace.',
@@ -4240,24 +4348,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.host.requested': "Takeover requested. Work will resume here once it stops on the other side.",
     'projectAgent.host.ready': "Desktop can now host this bot.",
     'projectAgent.host.failed': "Takeover failed. Check the bot and its host.",
-    'developer.projectAgent.nav': 'Developer',
-    'developer.projectAgent.title': 'Developer',
-    'developer.projectAgent.diagnostics': 'Project agent diagnostics',
-    'developer.projectAgent.inactive': 'Not enabled',
-    'developer.diagnostics.description': 'Read-only runtime snapshot. Identifiers and text retain only length and hash; project paths are anonymized. Keeps the latest 200 events and 20 turns per bot. Older turn timing is unknown.',
-    'developer.diagnostics.refresh': 'Refresh diagnostics',
-    'developer.diagnostics.export': 'Export JSON',
-    'developer.diagnostics.busy': 'Reading diagnostics…',
     'developer.diagnostics.saved': 'Diagnostics exported',
     'developer.diagnostics.cancelled': 'Export cancelled',
     'developer.diagnostics.failed': 'Could not read or export diagnostics. Try again.',
-    'developer.diagnostics.unknown': 'Unknown',
-    'developer.diagnostics.generated': 'Snapshot time',
-    'developer.diagnostics.bots': 'Bots',
-    'developer.diagnostics.slots': 'Active turn slots',
-    'developer.diagnostics.waiting': 'Waiting turns',
-    'developer.diagnostics.errors': 'Unavailable sources',
-    'developer.diagnostics.preview': 'View redacted JSON',
     'projectAgent.list.brand': 'Peer',
     'projectAgent.list.newBot': 'New bot',
     'projectAgent.list.searchPlaceholder': 'Search bots, messages, tasks',

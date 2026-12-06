@@ -1,5 +1,4 @@
-/* Connected services: Frost unified card groups; technical detail disclosed on demand.
-   Overrides the base llm-settings card styles scoped to the settings provider page. */
+/* Connected services share the settings paper, with technical details disclosed on demand. */
 .settings-content > .settings-provider-page .llm-settings-panel { margin: 0; gap: 18px; }
 .settings-content .settings-provider-page .llm-page-heading {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 8px;
@@ -8,17 +7,16 @@
   flex: none; min-height: 34px; padding: 7px 12px; gap: 8px; border-radius: var(--ui-radius-control); font-size: .8125rem;
 }
 
-/* ── Card group shell, shared by the connected list and fallback vision ── */
+/* Connected services heading */
 .settings-content .settings-provider-page .llm-connected-group {
   padding: 0;
-  border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-panel);
-  background: var(--paper-sheet); box-shadow: none;
+  border: 0; border-radius: 0;
+  background: transparent; box-shadow: none;
 }
 .settings-content .settings-provider-page .llm-connected-band {
   display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
-  padding: 12px var(--settings-group-inset);
-  background: var(--paper-base); border-bottom: 1px solid var(--chrome-hairline);
-  border-radius: calc(var(--ui-radius-panel) - 1px) calc(var(--ui-radius-panel) - 1px) 0 0;
+  padding: 0 0 10px;
+  background: transparent; border-bottom: 1px solid var(--chrome-hairline);
 }
 .settings-content .settings-provider-page .llm-connected-band h2 {
   margin: 0; color: var(--graphite-base); font-size: .9375rem; font-weight: 500; line-height: 1.4;
@@ -34,15 +32,11 @@
 .settings-content .settings-provider-page .llm-provider-group + .llm-provider-group { border-top: 1px solid var(--chrome-hairline); }
 .settings-content .settings-provider-page .llm-provider-group.is-highlight { background: var(--paper-hover); animation: none; }
 .settings-content .settings-provider-page .llm-group-header {
-  display: flex; flex-direction: row; align-items: center; gap: 18px; min-height: 72px;
-  padding: 12px var(--settings-group-inset); border: 0; border-radius: 0; background: transparent;
+  display: flex; flex-direction: row; align-items: center; gap: 14px; min-height: 58px;
+  padding: 10px 0; border: 0; border-radius: 0; background: transparent;
 }
 /* Whole-row hover/expanded highlight; the header spans the full row width. */
 .settings-content .settings-provider-page .llm-provider-group:is(:has(.llm-group-toggle:hover), :has(.llm-group-toggle[aria-expanded='true'])) > .llm-group-header { background: var(--paper-hover); }
-/* Keep the last closed row's highlight inside the card's rounded bottom corners. */
-.settings-content .settings-provider-page .llm-provider-list > .llm-provider-group:last-child:not(:has(.llm-group-toggle[aria-expanded='true'])) > .llm-group-header {
-  border-radius: 0 0 var(--ui-radius-panel) var(--ui-radius-panel);
-}
 .settings-content .settings-provider-page .llm-group-toggle { flex: 1; align-self: stretch; gap: 18px; text-align: left; }
 .settings-content .settings-provider-page .llm-group-toggle > .llm-brand-icon { width: 32px; height: 32px; border: 0; border-radius: var(--ui-radius-control); box-shadow: none; }
 .settings-content .settings-provider-page .llm-service-copy { display: grid; gap: 3px; min-width: 0; }
@@ -70,7 +64,7 @@
 
 /* ── Disclosed body: connection details + model manager ── */
 .settings-content .settings-provider-page .llm-group-body {
-  padding: 12px var(--settings-group-inset) 18px; border: 0;
+  padding: 12px 0 18px; border: 0;
 }
 /* Connection details: plain text row */
 .settings-content .settings-provider-page .llm-service-connection-details {
@@ -159,4 +153,10 @@
 @media (prefers-reduced-motion: reduce) {
   .llm-settings-disclosure, .llm-fallback-vision-caret,
   .settings-content .settings-provider-page .llm-group-caret { transition: none; }
+}
+
+.settings-content .settings-provider-page .llm-page-heading h1 {
+  font-size: 1.3125rem;
+  line-height: 1.3;
+  letter-spacing: -.015em;
 }

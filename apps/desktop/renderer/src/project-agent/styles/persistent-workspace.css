@@ -637,19 +637,6 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   color: var(--graphite-soft);
 }
 
-.ws-settings-rules.ws-paper {
-  width: 100%;
-  max-width: var(--settings-panel-max-width);
-  margin-inline: auto;
-  overflow: visible;
-}
-.ws-settings-rules > section {
-  margin-block: var(--space-3);
-}
-.ws-settings-rules textarea {
-  box-sizing: border-box;
-}
-.ws-settings-rules .ws-browser-controls,
 .ws-bot-rules .ws-browser-controls {
   margin-block-start: var(--space-3);
   padding: 0;
@@ -657,23 +644,9 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 .ws-bot-rules .ws-browser-controls {
   display: block;
 }
-.ws-settings-rules .ws-browser-fields,
 .ws-bot-rules .ws-browser-fields {
   margin-block: var(--space-3) 0;
   padding-block: calc(var(--space-3) + 1px);
-}
-.ws-settings-rules > details > summary {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  cursor: pointer;
-  list-style: none;
-}
-.ws-settings-rules > details > summary::-webkit-details-marker {
-  display: none;
-}
-.ws-settings-rules > details[open] > summary > svg {
-  transform: rotate(90deg);
 }
 .ws-bot-rules {
   margin: var(--space-4) 0 0;
@@ -697,13 +670,12 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   border-color: transparent;
   color: var(--graphite-soft);
 }
-.ws-bot-rules .ws-approval-rules > label {
+.ws-approval-filter {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   align-self: flex-start;
 }
-.ws-approval-rules .peer-checkbox { width: 24px; height: 24px; }
 
 .ws-bot-rules .ws-approval-rules .ws-line {
   font-size: var(--ui-font-control);
@@ -768,12 +740,19 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 .ws-routine-name small, .ws-routine-history small { color: var(--graphite-soft); }
 .ws-routine-history { padding: 0 16px 16px; }
 
-.ws-global-rule-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2); }
-.ws-global-rule-heading small { color: var(--graphite-soft); }
 .ws-message[data-author='bot'] .pa-overflow-menu { left: 0; right: auto; }
 .ws-approval-rules .ws-line > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .ws-approval-rules .ws-line details { display: inline-block; margin-inline-start: var(--space-2); font-size: var(--ui-font-caption); }
-.ws-approval-rules .ws-line summary { cursor: pointer; color: var(--graphite-soft); }
+.ws-approval-rules .ws-line summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  list-style: none;
+  cursor: pointer;
+  color: var(--graphite-soft);
+}
+.ws-approval-rules .ws-line summary::-webkit-details-marker { display: none; }
+.ws-approval-rules .ws-line details[open] > summary > svg { transform: rotate(90deg); }
 .ws-dialog .ws-line > label { flex: 1; }
 .ws-dialog .ws-line > button[aria-pressed='true'] { background: var(--control-fill); border-color: transparent; }
 .ws-dialog footer { justify-content: flex-end; }
@@ -781,3 +760,28 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 
 .ws-page-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; text-align: start; }
 .ws-page-title span { overflow-wrap: anywhere; }
+
+.ws-approval-heading { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.ws-approval-heading p, .ws-approval-scope { margin: 3px 0 0; color: var(--graphite-soft); }
+.ws-approval-filter { font-size: var(--ui-font-control); color: var(--graphite-soft); }
+.settings-permissions .ws-approval-heading { margin-block-end: var(--space-3); }
+.settings-permissions .ws-approval-heading h2 { margin: 0; font-size: .875rem; font-weight: 600; }
+.settings-permissions .ws-approval-rules { font-size: .8125rem; }
+.settings-permissions .ws-approval-rules > .ws-line {
+  padding: 13px 0;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid var(--chrome-hairline);
+  border-radius: 0;
+  background: transparent;
+}
+.ws-approval-identity { font-size: var(--ui-font-control); }
+.ws-approval-identity > span { color: var(--graphite-soft); }
+.settings-permissions .ws-approval-rules .ws-line[data-located='true'] { box-shadow: inset 2px 0 var(--graphite-soft); padding-inline-start: var(--space-2); }
+.settings-permissions .ws-approval-revoke {
+  flex-shrink: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--state-danger);
+}
+.settings-permissions .ws-approval-revoke:hover { background: var(--state-danger-soft); }

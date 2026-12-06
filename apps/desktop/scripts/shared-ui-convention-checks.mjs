@@ -135,14 +135,14 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     }
   }
   const nav = page.locator('.settings-nav');
-  const preview = page.locator('.project-diagnostics summary');
-  await preview.focus(); await page.keyboard.press('Enter');
-  assert.equal(await preview.locator('svg').count(), 1);
-  assert.equal(await preview.evaluate(node => node.parentElement.open), true);
+  await nav.getByRole('button', { name: '更新与关于', exact: true }).click();
+  const diagnostics = page.locator('.settings-diagnostics-export');
+  const exportButton = diagnostics.getByRole('button', { name: '导出 JSON', exact: true });
+  await diagnostics.getByRole('heading', { name: '导出脱敏诊断报告' }).waitFor();
   await layouts('diagnostics', async () => {
-    await preview.focus();
-    assert.equal(await preview.evaluate(node => getComputedStyle(node).listStyleType), 'none');
-    assert.equal(await preview.evaluate(node => node === document.activeElement), true);
+    assert.equal(await diagnostics.locator('details, pre').count(), 0);
+    await exportButton.focus();
+    assert.equal(await exportButton.evaluate(node => node === document.activeElement), true);
   });
   await nav.getByRole('button', { name: '通用', exact: true }).click();
   const modes = page.getByRole('radiogroup', { name: '主题模式', exact: true });

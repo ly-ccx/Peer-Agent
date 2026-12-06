@@ -70,6 +70,9 @@ const outputFile = outputIndex < 0 ? null : args[outputIndex + 1];
 assert.ok(outputIndex < 0 || outputFile, '--output requires a report file path');
 const artifactDirectory = outputFile ? path.dirname(outputFile) : null;
 const updaterOnly = args.includes('--updater-only');
+const diagnosticsOnly = args.includes('--diagnostics-only');
+const surfaceMotionOnly = args.includes('--surface-motion-only');
+const accessibilityOnly = args.includes('--accessibility-only');
 const updaterVisualAudit = args.includes('--updater-visual-audit');
 assert.ok(!updaterVisualAudit || (updaterOnly && artifactDirectory),
   '--updater-visual-audit requires --updater-only --output <report.json>');
@@ -114,8 +117,8 @@ const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
 const windowMaterialOnly = args.includes('--window-material-only') || args.includes('--flat-window-material-only');
-const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly || windowMaterialOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
-  : sharedUiOnly || historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
+const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly || windowMaterialOnly || diagnosticsOnly || surfaceMotionOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
+  : sharedUiOnly || historyMotionOnly || accessibilityOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace || focusedTypography ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : workPanelAudit || replyDetailsAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
@@ -181,7 +184,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const interactionFixtures = !l1Smoke && !updaterOnly && !windowMaterialOnly && !longHistoryRender && !workPanelAudit && !replyDetailsAudit;
+const interactionFixtures = !diagnosticsOnly && !surfaceMotionOnly && !l1Smoke && !updaterOnly && !windowMaterialOnly && !longHistoryRender && !workPanelAudit && !replyDetailsAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -497,7 +500,18 @@ startMainThreadProbe(process.env.PEER_RC_PROFILE_PREFIX);
 app.setPath('userData',${JSON.stringify(path.join(root, 'chromium'))});
 // A bare Electron entry otherwise reports Electron's version, not the product's.
 app.getVersion=()=>${JSON.stringify(JSON.parse(readFileSync(path.join(source, 'apps/desktop/package.json'), 'utf8')).version)};
-${args.includes('--diagnostics') ? `dialog.showSaveDialog=async()=>({canceled:false,filePath:${JSON.stringify(diagnosticsFile)}});` : ''}
+${(args.includes('--diagnostics') || diagnosticsOnly) ? `
+const saveOtherReport = dialog.showSaveDialog.bind(dialog);
+globalThis.rcDiagnosticDialogs = [];
+dialog.showSaveDialog = async (...args) => {
+  const options = args.at(-1);
+  if (options?.defaultPath !== 'peer-agent-diagnostics.json') return saveOtherReport(...args);
+  const index = globalThis.rcDiagnosticDialogs.push({ parent: args.length === 2, options });
+  if (index === 1) return { canceled: true };
+  if (index === 2) return { canceled: false, filePath: ${JSON.stringify(path.join(root, 'missing-export-directory', 'diagnostics.json'))} };
+  return { canceled: false, filePath: ${JSON.stringify(diagnosticsFile)} };
+};
+` : ''}
 globalThis.rcBotModelFixtures=${JSON.stringify(botModelFixtures)};
 const observations={reads:[],list:[],search:[],turns:[]};
 const publishObservations=()=>{
@@ -940,7 +954,7 @@ const fullSuites = [
     report.checks.push('Bot settings opens configuration directly');
     await page.locator('.bot-settings-button').click();
     if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
-    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
+    assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
     await page.locator('.bot-shell').waitFor();
@@ -961,7 +975,7 @@ const fullSuites = [
     await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
   }},
   { id: 'diagnostics', enabled: args.includes('--diagnostics'), run: async () => {
-    await checkBotShellDiagnostics({ page, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
+    await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }},
 ];
 
@@ -1128,7 +1142,7 @@ try {
     await selectBotByName(page, 'project-000');
     await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
       selectFullBot: () => selectBotByName(page, 'project-000') });
-  } else if (args.includes('--accessibility-only')) {
+  } else if (accessibilityOnly) {
     await checkBotShellAccessibility({ page, app, until, report, captureDirectory: artifactDirectory || root,
       fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
   } else if (memoryPolicyOnly) {
@@ -1136,7 +1150,7 @@ try {
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });
   } else if (recoveryOnly) {
     await checkHistoryRecovery({ page, until, report, captureDirectory: root, bots: fixture.bots, histories: recoveryHistories, readTurns: () => readObserved('turns') });
-  } else if (args.includes('--surface-motion-only')) {
+  } else if (surfaceMotionOnly) {
     assert.ok(args.includes('--effort-stability'), '--surface-motion-only requires controlled save latency/failure');
     await checkSurfaceMotion({ page, fixture, until, report, captureDirectory: root,
       failNext: () => writeFileSync(effortCommand, JSON.stringify({ failNext: true })) });
@@ -1158,11 +1172,19 @@ try {
     await checkBotAccessPolicy({ page, until, report, captureDirectory: root, home, bots: fixture.bots, commandFile: workCommand });
   } else if (args.includes('--image-permission-only')) {
     throw Error('The retained Bot image permission checks require the A-level native view_image migration. Use --native-classic-image-only for the current Classic authorization path.');
+  } else if (diagnosticsOnly) {
+    await selectBotByName(page, 'project-000');
+    const composer = page.locator('.bot-composer textarea');
+    await composer.fill(STREAM_INPUT);
+    await composer.press('Enter');
+    await until(() => model.streaming(STREAM_INPUT), Boolean);
+    model.send(STREAM_INPUT, FIRST_PARAGRAPH);
+    model.finish(STREAM_INPUT);
+    await until(() => page.evaluate(() => window.peerAgent.projectAgentDiagnostics({ action: 'read' })),
+      receipt => receipt.ok && receipt.report.bots.some(bot => bot.turns.some(turn => turn.outcome === 'done')));
+    await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   } else if (sharedUiOnly) {
     await page.locator('.bot-settings-button').click();
-    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
-    await page.getByRole('button', { name: '刷新诊断', exact: true }).click();
-    await page.locator('.project-diagnostics__summary').waitFor();
     await checkSharedUiConventions({ page, app, report, captureDirectory: root, uiFixture });
   } else if (focusedTaskWorkspace) {
     await selectBotByName(page, 'project-000');
@@ -1288,7 +1310,7 @@ try {
   if (mode.kind === 'legacy' && !ranFullSuites) {
     if (args.includes('--work-surfaces')) await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
     if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
-    if (args.includes('--diagnostics')) await checkBotShellDiagnostics({ page, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
+    if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   if (hiddenReplyDetailsAudit) {
     report.finalNativeWindowState = await nativeWindow.evaluate(window => ({

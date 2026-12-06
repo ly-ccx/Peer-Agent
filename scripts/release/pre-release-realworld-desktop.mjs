@@ -318,11 +318,15 @@ async function usageBreakdown(page, record, { narrow = false } = {}) {
 }
 
 async function runtimeSettings(page, capture, record, codexVersion) {
-  await page.locator('.settings-nav-item').getByText('服务商', { exact: true }).click();
+  await page.locator('[data-settings-section="providers"]').click();
+  await page.getByRole('heading', { name: '模型提供商', exact: true }).waitFor();
+  assert.equal(await page.locator('.llm-runtime-engines, .llm-runtime-card').count(), 0);
+  record.providersSeparated = true;
+  await page.locator('[data-settings-section="runtimes"]').click();
   const engines = page.locator('.llm-runtime-engines');
   await engines.getByRole('button', { name: '检测全部', exact: true }).click();
   const codex = engines.locator('.llm-runtime-card').filter({ hasText: 'Codex CLI' });
-  await codex.locator('.llm-runtime-status[data-state]:not([data-state="checking"])').waitFor();
+  await codex.locator('.llm-runtime-status[data-state="ready"]').waitFor();
   // The action and all resulting statuses come from the packaged preload and Core.
   await engines.getByRole('button', { name: '检测全部', exact: true }).waitFor();
   await page.waitForFunction(() => !document.querySelector('.llm-runtime-engines .llm-runtime-status[data-state="checking"]'));
