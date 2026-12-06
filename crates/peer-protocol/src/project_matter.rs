@@ -5,6 +5,85 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MATTER_CRITERIA: usize = 8;
 pub const MAX_DECISION_OPTIONS: usize = 5;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterStatus {
+    Pending,
+    InProgress,
+    Waiting,
+    Delivered,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatterWaitInput {
+    pub reason: String,
+    pub wake_source: Option<String>,
+    pub external_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterWaitState {
+    pub reason: String,
+    pub wake_source: Option<String>,
+    pub external_ref: Option<String>,
+    pub since: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterExternalLinkKind {
+    Pr,
+    Ci,
+    Wait,
+    Issue,
+    Deliverable,
+    Url,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatterExternalLinkInput {
+    pub kind: MatterExternalLinkKind,
+    pub label: String,
+    pub url: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterExternalLink {
+    #[serde(flatten)]
+    pub link: MatterExternalLinkInput,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum MatterClosingBlocker {
+    ActiveRun {
+        session_id: String,
+        follow_up_epoch: u64,
+        state: String,
+    },
+    PendingSettlement,
+    PendingDecision {
+        request_id: String,
+    },
+    PendingApproval,
+    UnmetCriterion {
+        criterion_id: String,
+        text: String,
+    },
+    MissingAcceptance,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum MatterReviewCandidate {

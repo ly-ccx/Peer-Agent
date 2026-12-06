@@ -183,6 +183,21 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.cancel" => (Write, |ctx, params| {
             project_matter::handle(ctx, "cancel", params)
         }),
+        "project.matter.set_waiting" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "set_waiting", params)
+        }),
+        "project.matter.link_external" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "link_external", params)
+        }),
+        "project.matter.close" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "close", params)
+        }),
+        "project.matter.force_close" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "force_close", params)
+        }),
+        "project.matter.handoff_runtime" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "handoff_runtime", params)
+        }),
         "project.matter.claim_session" => (Write, |ctx, params| {
             project_matter::handle(ctx, "claim_session", params)
         }),

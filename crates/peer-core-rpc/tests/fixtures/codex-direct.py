@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import uuid
 
+worker = "worktrees" in Path.cwd().parts and "goal-plans" in Path.cwd().parts
+
 args = sys.argv[1:]
 if args == ["--version"]:
     print("codex-cli 0.174.0")
@@ -78,8 +80,9 @@ for line in sys.stdin:
         else:
             assert not saved_id
             thread = str(uuid.uuid4())
-        with trace.open("a") as trace_file:
-            print(method, thread, file=trace_file)
+        if not worker:
+            with trace.open("a") as trace_file:
+                print(method, thread, file=trace_file)
         reply(request, {"thread": {"id": thread}, "model": params.get("model", "gpt-5.5"),
             "cwd": params["cwd"], "approvalPolicy": "on-request", "approvalsReviewer": "user",
             "sandbox": {"type": "readOnly" if params["sandbox"] == "read-only" else "workspaceWrite"}})
@@ -88,7 +91,13 @@ for line in sys.stdin:
         identity = {"threadId": thread, "turnId": turn}
         prompt = params["input"][0]["text"]
         reply(request, {"turn": {"id": turn}})
-        if prompt == "fixture unauthorized":
+        if worker and "wait for stop" in prompt:
+            notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": "STARTED"})
+        elif worker and "disconnect the worker" in prompt:
+            os._exit(0)
+        elif worker:
+            text_reply("Verified fixture Worker reply")
+        elif prompt == "fixture unauthorized":
             finish("failed", {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}}})
         elif prompt == "fixture stop":
             notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": "STARTED"})

@@ -1,6 +1,575 @@
 use super::*;
 use std::collections::HashMap;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let binaries = TempDir::new().unwrap();
+    init_committed_task_repo(workspace.path());
+    fs::write(home.path().join("llm-providers.json"), json!({
+        "version":2,
+        "channels":[{"id":"openai","name":"Fixture","provider":"openai","providerType":"openai",
+            "authMethod":"api_key","apiKeyConfigured":true,"enabled":true}],
+        "models":[{"id":"fixture-native","groupId":"openai","model":"mock-gpt","isDefault":true,"enabled":true}],
+    }).to_string()).unwrap();
+    let workers = [
+        ("peer", "peer-builtin", &[][..]),
+        (
+            "codex",
+            "fixture-codex",
+            include_bytes!("../fixtures/codex-direct.py").as_slice(),
+        ),
+        (
+            "claude_code",
+            "fixture-claude",
+            include_bytes!("../../../peer-runtime/tests/fixtures/harness-claude.py").as_slice(),
+        ),
+        (
+            "opencode",
+            "fixture-acp",
+            include_bytes!("../../../peer-runtime/tests/fixtures/harness-acp.py").as_slice(),
+        ),
+    ];
+    let (endpoint, observed, stop) = dossier_model(|body| {
+        if let Some(matter) = live_matter_context(body) {
+            let task = matter["brief"]["goal"].as_str().or(matter["goal"].as_str()).unwrap_or_default();
+            let dispatched = tool_output(body, "dispatch-run-matter");
+            if dispatched.is_none()
+                && matter["runs"].as_array().is_none_or(Vec::is_empty)
+                && let Some(instance) = ["peer-builtin","fixture-codex","fixture-claude","fixture-acp","missing-runtime"].into_iter().find(|id| task.contains(id))
+            {
+                let runtime = if instance == "peer-builtin" {
+                    json!({"instanceId":instance,"model":"mock-gpt"})
+                } else if task.contains("invalid model") {
+                    json!({"instanceId":instance,"model":"invalid-model"})
+                } else {
+                    json!({"instanceId":instance})
+                };
+                let write = instance == "fixture-acp" && task.contains("write the fixture");
+                return call("dispatch-run-matter", "dispatch_matter_run", json!({
+                    "matterId":matter["target"]["matterId"],"revision":matter["revision"],
+                    "run":{"executionMode":if write {"write"} else {"read_only_review"},
+                           "instruction":task,"isolation":"worktree","requireIndependentVerifier":true,
+                           "requiredCapabilities":if write {vec!["local.file.edit"]} else {Vec::new()},
+                           "runtimeSpec":runtime},
+                }));
+            }
+            if dispatched.as_ref().is_some_and(|receipt| receipt["ok"] == false) {
+                return sse_text_response("The requested Worker was unavailable.");
+            }
+            return sse_text_response("NO_REPLY");
+        }
+        if body["messages"].to_string().contains("Delegated Task: Review with peer-builtin") {
+            return sse_text_response("I inspected the native Worker fixture.");
+        }
+        sse_text_response(r#"{"passed":false,"summary":"The independent verifier observed no artifact proving this read-only candidate.","failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":[]}"#)
+    }).await;
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    for (manifest, instance, script) in workers {
+        if script.is_empty() {
+            continue;
+        }
+        let binary = binaries.path().join(instance);
+        if manifest == "claude_code" {
+            fs::write(binaries.path().join("worker-claude.py"), script).unwrap();
+            fs::write(
+                &binary,
+                br#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+    printf '%s\n' '2.1.335 (Claude Code)'
+    exit 0
+fi
+exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
+"#,
+            )
+            .unwrap();
+        } else {
+            fs::write(&binary, script).unwrap();
+        }
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let saved = client
+            .call(
+                "runtime.instances.upsert",
+                json!({"instance":{
+                    "instanceId":instance,"manifestId":manifest,"displayName":instance,
+                    "enabled":true,"authMode":"byos","binaryPath":binary,
+                }}),
+            )
+            .await;
+        assert_eq!(saved["instance"]["instanceId"], instance, "{saved}");
+    }
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace.path(),"name":"External Workers","startFamiliarize":false,
+            }),
+        )
+        .await;
+    let scope = bot["profile"]["workspaceId"].as_str().unwrap();
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let mut worktrees = std::collections::HashSet::new();
+    let mut codex_source = None;
+    for (manifest, instance, _) in workers {
+        let goal = if instance == "fixture-acp" {
+            format!("Dispatch {instance} and write the fixture.")
+        } else {
+            format!("Dispatch {instance}.")
+        };
+        let matter = client
+            .call(
+                "project.matter.create",
+                json!({
+                    "workspaceId":scope,"operationId":format!("create-{instance}"),
+                    "brief":{"title":format!("Review with {instance}"),"goal":goal,
+                        "doneMeans":"Review the isolated baseline."},
+                }),
+            )
+            .await;
+        let id = matter["matterId"].as_str().unwrap();
+        let submitted = client
+            .call(
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":scope,"matterId":id,"inputId":format!("review-{instance}"),
+                    "surface":"desktop","text":format!("Review the baseline with {instance}."),
+                }),
+            )
+            .await;
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        if instance == "fixture-acp" {
+            let waiting = wait_for_matter(&mut client, scope, id, |detail| {
+                detail["runs"][0]["hostStatus"] == "awaiting_approval"
+            })
+            .await;
+            let open = &waiting["runs"][0];
+            let checkout = Path::new(open["deliveryBinding"]["worktreePath"].as_str().unwrap());
+            assert!(!checkout.join("fixture-effect.txt").exists());
+            let approval = peer_store::ApprovalStore::new(home.path())
+                .list(Some(scope), None)
+                .unwrap()
+                .into_iter()
+                .find(|row| row["approvalId"] == open["approvalId"])
+                .unwrap();
+            assert_eq!(approval["runtimeWorker"]["runId"], open["planId"]);
+            assert_eq!(approval["runtimeWorker"]["attemptId"], open["attemptId"]);
+            assert!(
+                open["workerEvents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        event["kind"] == "approval" && event["approvalId"] == open["approvalId"]
+                    })
+            );
+            assert_eq!(
+                approval["runtimeWorker"]["paramHash"],
+                approval["argsDigest"]
+            );
+            assert!(approval["runtimeWorker"]["leaseId"].is_string());
+            assert!(
+                peer_store::ExecutionResourceStore::open_or_initialize(home.path())
+                    .unwrap()
+                    .inspect_owned_resources(&[peer_store::checkout_write_scope(checkout).unwrap()])
+                    .unwrap()
+                    .is_some()
+            );
+            let approved = client.call("project.bot.decideApproval", json!({
+                "workspaceId":scope,"approvalId":open["approvalId"],"decision":"approve","duration":"once",
+            })).await;
+            assert_eq!(approved["ok"], true, "{approved}");
+        }
+        let detail = wait_for_matter(&mut client, scope, id, |detail| {
+            detail["runs"][0]["state"] == "settled"
+        })
+        .await;
+        let run = &detail["runs"][0];
+        if run["runtimeIdentity"].is_null() {
+            let plan = fs::read_to_string(
+                home.path()
+                    .join("goal-plans")
+                    .join(format!("{}.json", run["planId"].as_str().unwrap())),
+            )
+            .unwrap_or_default();
+            panic!("Worker did not reach runtime admission: {run}; plan: {plan}");
+        }
+        assert_eq!(
+            run["runtimeIdentity"]["runtimeInstanceId"], instance,
+            "{run}"
+        );
+        assert_eq!(run["runtimeIdentity"]["manifestId"], manifest);
+        assert_eq!(run["runtimeIdentity"]["attemptId"], run["attemptId"]);
+        assert_eq!(run["git"]["isolation"], "worktree");
+        assert!(
+            worktrees.insert(
+                run["deliveryBinding"]["worktreePath"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        assert_eq!(run["hostStatus"], "result_ready", "{run}");
+        assert!(run["acceptance"].is_null(), "{run}");
+        if instance != "peer-builtin" {
+            assert!(
+                run["workerEvents"].as_array().unwrap().iter().any(|event| {
+                    event["kind"] == "text"
+                        && event["preview"].as_str().is_some_and(|s| !s.is_empty())
+                }),
+                "{run}"
+            );
+        }
+        if instance == "fixture-acp" {
+            assert!(
+                run["workerEvents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| { event["kind"] == "tool" && event["state"] == "completed" }),
+                "{run}"
+            );
+            let checkout = Path::new(run["deliveryBinding"]["worktreePath"].as_str().unwrap());
+            assert_eq!(
+                fs::read_to_string(checkout.join("fixture-effect.txt")).unwrap(),
+                "applied"
+            );
+            assert!(!workspace.path().join("fixture-effect.txt").exists());
+        }
+        let plan: Value = serde_json::from_str(
+            &fs::read_to_string(
+                home.path()
+                    .join("goal-plans")
+                    .join(format!("{}.json", run["planId"].as_str().unwrap())),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan["verificationReport"]["passed"], false, "{plan}");
+        assert!(
+            plan["delegationOrigin"]["verifierConversationId"].is_string(),
+            "{plan}"
+        );
+        assert!(
+            plan["delegationOrigin"]["workerTurnLimit"].is_null(),
+            "{plan}"
+        );
+        let rows: Vec<Value> = fs::read_to_string(home.path().join("usage/requests.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        let billed: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["runtimeInstanceId"] == instance && row["attemptId"] == run["attemptId"]
+            })
+            .collect();
+        assert_eq!(billed.len(), 1, "{rows:?}");
+        assert_eq!(billed[0]["matterId"], id);
+        assert_eq!(billed[0]["botId"], scope);
+        assert_eq!(billed[0]["runId"], run["planId"]);
+        if instance == "fixture-codex" {
+            codex_source = Some((id.to_owned(), run["attemptId"].clone()));
+        }
+    }
+    let (matter, old_attempt) = codex_source.unwrap();
+    let request = json!({
+        "workspaceId":scope,"matterId":matter,"operationId":"resume-in-acp",
+        "targetRuntime":{"instanceId":"fixture-acp"},"instruction":"Continue the independent baseline review.",
+    });
+    let receipt = client
+        .call("project.matter.handoff_runtime", request.clone())
+        .await;
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_ne!(receipt["attemptId"], old_attempt);
+    assert!(
+        receipt["handoffPackBytes"]
+            .as_u64()
+            .is_some_and(|size| size <= 8192)
+    );
+    assert_eq!(
+        client.call("project.matter.handoff_runtime", request).await,
+        receipt
+    );
+    let detail = wait_for_matter(&mut client, scope, &matter, |detail| {
+        detail["runs"][0]["state"] == "settled"
+            && detail["runs"][0]["attemptId"] == receipt["attemptId"]
+    })
+    .await;
+    assert!(detail["activities"].as_array().unwrap().iter().any(|row| {
+        row["kind"] == "runtime_handoff"
+            && row["payload"]["sourceAttemptId"] == old_attempt
+            && row["payload"]["attemptId"] == receipt["attemptId"]
+    }));
+    for (goal, expected_state, expected_error) in [
+        (
+            "Dispatch fixture-codex and wait for stop.",
+            "running",
+            "HANDOFF_BLOCKED_ACTIVE_RUN",
+        ),
+        (
+            "Dispatch fixture-codex and disconnect the worker.",
+            "unknown",
+            "HANDOFF_BLOCKED_UNKNOWN_OUTCOME",
+        ),
+    ] {
+        let created = client.call("project.matter.create", json!({
+            "workspaceId":scope, "operationId":format!("create-{expected_state}"),
+            "brief":{"title":format!("Fixture {expected_state}"),"goal":goal,"doneMeans":"Review the baseline."},
+        })).await;
+        let id = created["matterId"].as_str().unwrap();
+        let submitted = client
+            .call(
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":scope, "matterId":id, "inputId":format!("input-{expected_state}"),
+                    "surface":"desktop", "text":goal,
+                }),
+            )
+            .await;
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        let before = wait_for_matter(&mut client, scope, id, |entry| {
+            entry["runs"][0]["state"] == expected_state
+                && entry["runs"][0]["runtimeIdentity"].is_object()
+        })
+        .await;
+        let blocked = client
+            .call(
+                "project.matter.handoff_runtime",
+                json!({
+                    "workspaceId":scope,"matterId":id,"targetRuntime":{"instanceId":"fixture-acp"},
+                }),
+            )
+            .await;
+        assert_eq!(blocked["code"], expected_error, "{blocked}");
+        let after = client
+            .call(
+                "project.matter.get",
+                json!({"workspaceId":scope,"matterId":id}),
+            )
+            .await;
+        assert_eq!(after["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after["runs"][0]["attemptId"],
+            before["runs"][0]["attemptId"]
+        );
+        let checkout = Path::new(
+            after["runs"][0]["deliveryBinding"]["worktreePath"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(checkout.is_dir());
+        if expected_state == "unknown" {
+            let claim = peer_store::ExecutionResourceStore::open_or_initialize(home.path())
+                .unwrap()
+                .inspect_owned_resources(&[peer_store::checkout_write_scope(checkout).unwrap()])
+                .unwrap();
+            assert!(
+                claim.is_some(),
+                "The original worktree claim must remain held"
+            );
+        }
+        if expected_state == "running" {
+            let cancelled = client.call("project.bot.cancelSession", json!({
+                "workspaceId":scope, "sessionId":before["runs"][0]["sessionId"], "reason":"Stop the fixture",
+            })).await;
+            assert_eq!(cancelled["ok"], true, "{cancelled}");
+        }
+    }
+    for (goal, decision_code) in [
+        ("Dispatch missing-runtime.", "RUNTIME_INSTANCE_NOT_FOUND"),
+        (
+            "Dispatch fixture-codex with an invalid model.",
+            "runtime_capability_mismatch",
+        ),
+    ] {
+        let created = client.call("project.matter.create", json!({
+            "workspaceId":scope, "operationId":format!("reject-{decision_code}"),
+            "brief":{"title":"Rejected selection","goal":goal,"doneMeans":"Review the baseline."},
+        })).await;
+        let id = created["matterId"].as_str().unwrap();
+        let submitted = client
+            .call(
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":scope,"matterId":id,"inputId":format!("reject-{decision_code}"),
+                    "surface":"desktop","text":goal,
+                }),
+            )
+            .await;
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if observed.lock().await.iter().any(|body| {
+                tool_output(body, "dispatch-run-matter")
+                    .is_some_and(|receipt| receipt["error"] == decision_code)
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Missing {decision_code} denial"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let detail = client
+            .call(
+                "project.matter.get",
+                json!({"workspaceId":scope,"matterId":id}),
+            )
+            .await;
+        assert!(detail["runs"].as_array().unwrap().is_empty(), "{detail}");
+        assert!(
+            !detail["activities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["kind"] == "run_dispatched")
+        );
+    }
+    client.shutdown(handle).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn matter_ledger_wait_links_close_and_handoff_use_the_core_rpc() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let (mut client, handle) = spawn_live_server(home.path(), None).await;
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace.path(),"name":"Matter ledger","startFamiliarize":false,
+            }),
+        )
+        .await;
+    let scope = &bot["profile"]["workspaceId"];
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let created = client.call("project.matter.create", json!({
+        "workspaceId":scope,"operationId":"create-ledger",
+        "brief":{"title":"Check a report","goal":"Follow the test result","doneMeans":"Test passed"},
+    })).await;
+    assert_eq!(created["ok"], true, "{created}");
+    let id = &created["matterId"];
+    let wait = json!({
+        "workspaceId":scope,"matterId":id,"operationId":"wait-ledger","revision":created["revision"],
+        "waitingOn":{"reason":"Waiting for CI","wakeSource":"ci","externalRef":"checks:42"},
+    });
+    let waiting = client
+        .call("project.matter.set_waiting", wait.clone())
+        .await;
+    assert_eq!(waiting["status"], "waiting", "{waiting}");
+    assert_eq!(
+        client.call("project.matter.set_waiting", wait).await,
+        waiting
+    );
+    let linked = client.call("project.matter.link_external", json!({
+        "workspaceId":scope,"matterId":id,"operationId":"external-ci","revision":waiting["revision"],
+        "link":{"kind":"ci","label":"Test report","url":"https://example.com/check/42","state":"waiting"},
+    })).await;
+    let details = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":scope,"matterId":id}),
+        )
+        .await;
+    assert_eq!(details["matter"]["waitingOn"]["externalRef"], "checks:42");
+    assert!(details["matter"]["waitingOn"]["since"].is_string());
+    assert_eq!(details["matter"]["externalLinks"][0]["kind"], "ci");
+    assert!(details["matter"]["externalLinks"][0]["updatedAt"].is_string());
+    let woken = client
+        .call(
+            "project.matter.set_waiting",
+            json!({
+                "workspaceId":scope,"matterId":id,"operationId":"wake-ledger",
+                "revision":linked["revision"],"waitingOn":null,
+            }),
+        )
+        .await;
+    assert_eq!(woken["status"], "in_progress", "{woken}");
+    let handoff = client
+        .call(
+            "project.matter.handoff_runtime",
+            json!({
+                "workspaceId":scope,"matterId":id,"targetRuntime":{"instanceId":"peer-builtin"},
+            }),
+        )
+        .await;
+    assert_eq!(handoff["code"], "HANDOFF_SOURCE_UNAVAILABLE", "{handoff}");
+    let decision = client.call("project.matter.update", json!({
+        "workspaceId":scope,"matterId":id,"operationId":"decision-ledger",
+        "revision":woken["revision"],
+        "patch":{"decision":{"question":"Inspect another report?","context":"CI is incomplete","options":[]}},
+    })).await;
+    assert_eq!(decision["ok"], true, "{decision}");
+    let close = json!({
+        "workspaceId":scope,"matterId":id,"operationId":"close-ledger","revision":decision["revision"],
+    });
+    let blocked = client.call("project.matter.close", close.clone()).await;
+    assert_eq!(blocked["code"], "MATTER_CLOSING_BLOCKED", "{blocked}");
+    let blockers = blocked["closingBlockers"].as_array().unwrap();
+    assert!(
+        blockers
+            .iter()
+            .any(|blocker| blocker["kind"] == "pending_decision")
+    );
+    assert!(
+        blockers
+            .iter()
+            .any(|blocker| blocker["kind"] == "unmet_criterion")
+    );
+    let missing = client
+        .call("project.matter.force_close", close.clone())
+        .await;
+    assert_eq!(missing["code"], "FORCE_CLOSE_REASON_REQUIRED", "{missing}");
+    let mut force = close;
+    force["forceReason"] = "The CI report belongs to a superseded change.".into();
+    let forced = client
+        .call("project.matter.force_close", force.clone())
+        .await;
+    assert_eq!(forced["status"], "cancelled", "{forced}");
+    assert_eq!(
+        client.call("project.matter.force_close", force).await,
+        forced
+    );
+    let details = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":scope,"matterId":id}),
+        )
+        .await;
+    assert_eq!(details["matter"]["needsYou"], false);
+    assert!(details["matter"]["needsYouDecision"].is_null());
+    let audit = details["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "matter_force_closed")
+        .unwrap();
+    assert_eq!(
+        audit["payload"]["closingBlockers"],
+        blocked["closingBlockers"]
+    );
+    assert!(audit["payload"]["forceReason"].is_string());
+    drop(client);
+    handle.await.unwrap().unwrap();
+}
+
 async fn dossier_model(
     responder: impl Fn(&Value) -> String + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<Value>>>, CancellationToken) {

@@ -98,6 +98,7 @@ impl ProjectAgentRunner {
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: settings.instance_id.clone(),
+            manifest_id: Some(selection.instance.manifest().id.clone()),
             instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: selection.binding.model.clone(),
             effort: None,

@@ -326,7 +326,9 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
             versions(2, 1),
             delivery()
         ),
-        Err(MatterError::Rejected("SETTLEMENT_PENDING"))
+        Err(MatterError::ClosingBlocked(blockers))
+            if matches!(blockers.as_slice(), [MatterClosingBlocker::ActiveRun { session_id, .. }]
+                if session_id == "run-id")
     ));
     run["state"] = "settled".into();
     service

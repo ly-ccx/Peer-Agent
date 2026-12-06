@@ -697,6 +697,7 @@ pub(crate) fn in_place_binding(requested: &str, path: &Path) -> Value {
 pub(crate) enum Baseline<'a> {
     Named(Option<&'a str>),
     Frozen(&'a str),
+    Handoff(&'a str),
 }
 
 #[derive(Clone)]
@@ -809,7 +810,7 @@ impl GoalWorktreeAdapter {
             Baseline::Named(reference) => {
                 (reference.unwrap_or("HEAD"), baseline(&repo.root, reference))
             }
-            Baseline::Frozen(commit) => (
+            Baseline::Frozen(commit) | Baseline::Handoff(commit) => (
                 commit,
                 valid_oid(commit)
                     .then(|| resolve_commit(&repo.root, commit))

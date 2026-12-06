@@ -810,6 +810,21 @@ impl Host<'_> {
         };
         let review = review::build(operation, scope, &ctx);
         let row = if direct {
+            let runtime_worker = self.delegated_contract.as_ref().and_then(|contract| {
+                let run_id = contract
+                    .plan_id
+                    .as_deref()
+                    .filter(|_| self.managed_worker())?;
+                Some(
+                    peer_protocol::runtime_harness::RuntimeWorkerApprovalBinding {
+                        run_id,
+                        session_id: &contract.session_id,
+                        attempt_id: &self.identity.stream_id,
+                        lease_id: &self.run.owner().host_id,
+                        param_hash: digest,
+                    },
+                )
+            });
             let operation_digest = peer_protocol::approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?;
             store.open_project_turn(
@@ -820,6 +835,7 @@ impl Host<'_> {
                     scope,
                     suggested_rule_scope: ctx.suggested_rule_scope.as_ref(),
                     review: review.as_deref(),
+                    runtime_worker,
                 },
             )?
         } else {

@@ -321,6 +321,8 @@ pub(crate) struct RunBinding {
     pub(crate) brief_revision: u64,
     pub(crate) execution_mode: &'static str,
     pub(crate) review_commit: Option<String>,
+    pub(crate) context_handoff: Option<peer_protocol::runtime_harness::ContextHandoffPack>,
+    pub(crate) handoff_commit: Option<String>,
 }
 
 impl RunBinding {
@@ -330,6 +332,9 @@ impl RunBinding {
         origin["matterDispatchOperation"] = json!(self.operation_id);
         origin["matterBriefRevision"] = json!(self.brief_revision);
         origin["matterExecutionMode"] = json!(self.execution_mode);
+        if let Some(pack) = &self.context_handoff {
+            origin["contextHandoffPack"] = json!(pack);
+        }
     }
 
     pub(crate) fn from_previous(origin: &Value, git: &Value) -> Option<Self> {
@@ -339,6 +344,8 @@ impl RunBinding {
             operation_id: origin["matterDispatchOperation"].as_str()?.to_owned(),
             brief_revision: origin["matterBriefRevision"].as_u64()?,
             execution_mode: mode.as_str(),
+            context_handoff: None,
+            handoff_commit: None,
             review_commit: (git["readOnlyReview"] == true)
                 .then(|| git["baselineCommit"].as_str().map(str::to_owned))
                 .flatten(),
@@ -384,6 +391,8 @@ pub(super) struct Dispatch {
     target_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_spec: Option<peer_protocol::runtime_harness::WorkerRuntimeSpec>,
     #[serde(skip)]
     pub(super) handoff: Option<peer_store::delegation_handoff::DelegationHandoff>,
 }
@@ -436,6 +445,18 @@ impl MatterService {
                 && request.execution_mode != ExecutionMode::ReadOnlyReview)
         {
             return Err(invalid());
+        }
+        if request.session_id.is_some() && request.runtime_spec.is_some() {
+            return Err(MatterError::Rejected("USE_RUNTIME_HANDOFF"));
+        }
+        if request.session_id.is_none() {
+            supervisor
+                .resolve_worker_selection(
+                    op.scope,
+                    request.runtime_spec.as_ref(),
+                    request.execution_mode != ExecutionMode::Write,
+                )
+                .map_err(MatterError::RuntimeRejected)?;
         }
         let profile = crate::BotProfileStore::new(&self.home)
             .read(op.scope)
@@ -543,6 +564,8 @@ impl MatterService {
             brief_revision,
             execution_mode: request.execution_mode.as_str(),
             review_commit: request.review_commit.clone(),
+            context_handoff: None,
+            handoff_commit: None,
         };
         let target_repo = request.target_repo.as_deref().or(review_repo.as_deref());
         let effect = if let Some(session) = &request.session_id {
@@ -615,6 +638,7 @@ impl MatterService {
                         .unwrap_or_else(|| "auto".to_owned()),
                     target_repo: target_repo.map(str::to_owned),
                     base_ref: request.base_ref.clone(),
+                    runtime_spec: request.runtime_spec,
                     worker_model_selection: state.worker_model_selection.clone(),
                 },
                 binding,
@@ -668,6 +692,9 @@ impl MatterService {
         self.store.write(scope, |tx| {
             let mut doc = tx.get(id)?;
             let versions = current_versions(&doc);
+            let reservation = tx
+                .dispatch_intent(id, activity)?
+                .ok_or(MatterStoreError::NotFound)?;
             let session = run["sessionId"].as_str().ok_or_else(invalid)?;
             let epoch = run["followUpEpoch"].as_u64().ok_or_else(invalid)?;
             tx.link_run(id, session, epoch, run)?;
@@ -679,13 +706,26 @@ impl MatterService {
             if run["state"] == "running" && doc["cancelSettling"] != true {
                 set_state(&mut doc, Status::InProgress, None)?;
             }
-            let confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
+            let mut confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
                 "reservationActivityId":activity,"run":run,"targetRevision":run["briefRevision"],
             }))?;
+            let mut handoff = reservation.payload["runtimeHandoff"].clone();
+            if handoff.is_object() {
+                handoff["runId"] = run["planId"].clone();
+                handoff["attemptId"] = run["attemptId"].clone();
+                handoff["sessionId"] = run["sessionId"].clone();
+                handoff["state"] = run["state"].clone();
+                confirmed = op.record(tx, &doc, "runtime_handoff", "", handoff.clone())?;
+            }
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
             let mut result = receipt(&doc, &confirmed);
             result["run"] = run.clone();
+            if handoff.is_object() {
+                for field in ["runId", "attemptId", "handoffPackBytes"] {
+                    result[field] = handoff[field].clone();
+                }
+            }
             tx.replace_operation_receipt(operation, id, &result)?;
             Ok(MatterCommit {
                 receipt: result,
@@ -695,7 +735,7 @@ impl MatterService {
     }
 }
 
-fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
+pub(super) fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
     let done: DoneMeans = parse(doc["doneMeans"].clone())?;
     let criteria = match done {
         DoneMeans::Text(text) => vec![("matter".to_owned(), text)],
@@ -745,7 +785,7 @@ pub(super) fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
         .as_str()
 }
 
-fn worker_brief(doc: &Value, instruction: &str) -> String {
+pub(super) fn worker_brief(doc: &Value, instruction: &str) -> String {
     let text = format!(
         "Matter goal: {}\nConstraints: {}\n\n{instruction}",
         doc["goal"].as_str().unwrap_or_default(),
@@ -789,8 +829,15 @@ pub(super) fn run_fact(
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
+    if let Some(attempt) = plan["delegationOrigin"]["initialAttemptId"]
+        .as_str()
+        .filter(|_| epoch == 0)
+    {
+        run["attemptId"] = json!(attempt);
+    }
     if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
         run["runtimeIdentity"] = identity.clone();
+        run["attemptId"] = identity["attemptId"].clone();
     }
     if let Some(mut binding) = crate::session_projection::session_delivery_binding(plan) {
         binding["branch"] = plan["deliveryBinding"]["branch"].clone();
@@ -1077,6 +1124,7 @@ mod tests {
             isolation: None,
             target_repo: None,
             base_ref: None,
+            runtime_spec: None,
             handoff: None,
         };
         let reject = || {
@@ -1401,6 +1449,7 @@ mod tests {
             isolation: None,
             target_repo: None,
             base_ref: None,
+            runtime_spec: None,
             handoff: None,
         };
         let shared = json!({"executionMode":"write","state":"running","git":claimed});

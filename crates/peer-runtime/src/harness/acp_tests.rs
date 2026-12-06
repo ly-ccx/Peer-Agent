@@ -49,6 +49,7 @@ fn identity(attempt: &str) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
         run_runtime_kind: RuntimeKind::Acp,
         runtime_instance_id: "opencode-default".into(),
+        manifest_id: None,
         instance_config_fingerprint: None,
         model_provider_id: None,
         model: None,

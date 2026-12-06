@@ -3,6 +3,38 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Host facts accompanying the approval for one proposed external Worker effect.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeWorkerApprovalBinding<'a> {
+    pub run_id: &'a str,
+    pub session_id: &'a str,
+    pub attempt_id: &'a str,
+    pub lease_id: &'a str,
+    pub param_hash: &'a str,
+}
+
+/// Provisional presentation from a Worker attempt and its host approval queue.
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum WorkerEvent<'a> {
+    Text {
+        preview: &'a str,
+    },
+    Tool {
+        step_id: &'a str,
+        name: &'a str,
+        state: &'a str,
+    },
+    Approval {
+        approval_id: &'a str,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
@@ -11,6 +43,67 @@ pub enum RuntimeKind {
     Codex,
     ClaudeCode,
     Acp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerRuntimeSpec {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+pub fn worker_runtime_spec_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["instanceId"],
+        "properties":{"instanceId":{"type":"string","minLength":1,"maxLength":64},
+            "model":{"type":"string","minLength":1,"maxLength":256},
+            "effort":{"type":"string","minLength":1,"maxLength":256}}})
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedCriterionFact {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedTaskContract {
+    pub session_id: String,
+    /// Host-owned Plan binding for Tool Result provenance.
+    pub plan_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub success_criteria: Vec<DelegatedCriterionFact>,
+    pub read_only: bool,
+    pub follow_up_epoch: u64,
+    pub follow_up_prompt: Option<String>,
+    pub turn_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_spec: Option<WorkerRuntimeSpec>,
+}
+
+pub const MAX_HANDOFF_PACK_BYTES: usize = 8_192;
+
+/// A Core-authored continuation. History and engine state remain at the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContextHandoffPack {
+    pub pack_version: u32,
+    pub source_runtime_instance_id: String,
+    pub source_runtime_kind: RuntimeKind,
+    pub source_attempt_id: Option<String>,
+    pub matter_id: Option<String>,
+    pub current_goal: String,
+    pub decisions: Vec<String>,
+    pub touched_files: Vec<String>,
+    pub recent_turns_summary: String,
+    pub open_questions: Vec<String>,
+    pub source_links: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -136,6 +229,8 @@ pub struct RuntimeProbeResult {
 pub struct RuntimeFrozenIdentity {
     pub run_runtime_kind: RuntimeKind,
     pub runtime_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_config_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

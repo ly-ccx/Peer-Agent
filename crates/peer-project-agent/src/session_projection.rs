@@ -667,7 +667,9 @@ pub fn decide_lifecycle(
         false,
     );
 
-    let status = if plan_status == "cancelled"
+    let status = if phase == Some("awaiting_outcome") && origin["runtimeOutcome"] == "unknown" {
+        "awaiting_outcome"
+    } else if plan_status == "cancelled"
         || (cancel_phase.as_deref() == Some("completed") && ownership != "live")
     {
         "cancelled"

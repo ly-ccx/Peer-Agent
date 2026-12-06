@@ -26,6 +26,10 @@ impl Default for AcpApprovalBridge {
 }
 
 impl AcpApprovalBridge {
+    pub(in crate::harness) fn worker() -> Self {
+        Self(CodexApprovalBridge::for_acp_worker())
+    }
+
     pub fn capabilities() -> [String; 1] {
         ["local.file.edit".into()]
     }
@@ -192,7 +196,7 @@ fn proposal(
         || permissions.decide(
             RuntimeToolAccess::Write,
             true,
-            protected_runtime_path(&target),
+            protected_runtime_path(relative),
         ) == RuntimePermissionDecision::Deny
     {
         return None;

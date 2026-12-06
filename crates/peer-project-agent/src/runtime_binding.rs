@@ -140,6 +140,7 @@ pub(crate) fn freeze_direct(
     Ok(RuntimeFrozenIdentity {
         run_runtime_kind: RuntimeKind::Peer,
         runtime_instance_id: "local:peer".into(),
+        manifest_id: Some("peer".into()),
         instance_config_fingerprint: None,
         model_provider_id: Some(model.provider_id().into()),
         model: Some(model.model_id().into()),

@@ -461,26 +461,7 @@ pub struct DelegatedInput {
     pub model_context: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DelegatedCriterionFact {
-    pub id: String,
-    pub kind: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DelegatedTaskContract {
-    pub session_id: String,
-    /// Host-owned Plan binding for Tool Result provenance.
-    pub plan_id: Option<String>,
-    pub title: String,
-    pub goal: String,
-    pub success_criteria: Vec<DelegatedCriterionFact>,
-    pub read_only: bool,
-    pub follow_up_epoch: u64,
-    pub follow_up_prompt: Option<String>,
-    pub turn_budget: Option<usize>,
-}
+pub use peer_protocol::runtime_harness::{DelegatedCriterionFact, DelegatedTaskContract};
 
 /// One Host instance owns the bounded live registry across ordinary sessions.
 /// Discovery is read-only. A dropped runner stays unknown, never implicitly idle.
