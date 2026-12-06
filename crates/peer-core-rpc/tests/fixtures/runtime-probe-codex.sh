@@ -9,7 +9,7 @@ case "$1:${2-}" in
     ;;
   app-server:generate-json-schema)
     mkdir "$4/v2"
-    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{}}}' > "$4/v2/ThreadStartParams.json"
+    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{},"approvalsReviewer":{},"cwd":{}}}' > "$4/v2/ThreadStartParams.json"
     printf '%s\n' '{"properties":{"threadId":{},"input":{},"model":{},"effort":{}}}' > "$4/v2/TurnStartParams.json"
     printf '%s\n' '{"properties":{"threadId":{},"turnId":{}}}' > "$4/v2/TurnInterruptParams.json"
     ;;

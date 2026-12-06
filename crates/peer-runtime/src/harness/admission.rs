@@ -58,6 +58,9 @@ impl RuntimeCatalog {
         if binding.kind == RuntimeKind::Peer {
             return Self::validate_binding(binding).map_err(denied);
         }
+        if binding.profile_override.is_some() {
+            return Err(denied("runtime_profile_unavailable"));
+        }
         let mut probe = probe
             .cloned()
             .ok_or_else(|| denied("runtime_probe_failed"))?;
@@ -85,6 +88,23 @@ impl RuntimeCatalog {
                     "direct_chat",
                     "Direct input requires a supported chat session.",
                 );
+                if binding.kind == RuntimeKind::Codex && caps.supports_direct_chat {
+                    require(
+                        caps.supports_persistent_thread && caps.supports_resume,
+                        "persistent_thread",
+                        "The application server must support thread resume.",
+                    );
+                    require(
+                        caps.supports_approval_bridge == ApprovalBridge::Callback,
+                        "approval_bridge",
+                        "The application server must support host approval callbacks.",
+                    );
+                    require(
+                        !caps.models.is_empty(),
+                        "model_catalog",
+                        "The application server did not return a usable model catalog.",
+                    );
+                }
             }
             require(
                 caps.supports_process_tree_containment,
@@ -110,6 +130,16 @@ impl RuntimeCatalog {
                     "The requested effort was not confirmed by this engine.",
                 );
             }
+        }
+        if binding.kind == RuntimeKind::Codex
+            && matches!(role, HarnessRole::Direct)
+            && probe.diagnostic.is_none()
+            && probe.protocol.as_deref() == Some("codex_app_server")
+            && probe.version.is_some()
+            && probe.capabilities.is_some()
+            && probe.admission_blockers.is_empty()
+        {
+            return Ok(());
         }
         let code = match probe.diagnostic.as_deref() {
             Some("runtime_not_installed") => "runtime_not_installed",

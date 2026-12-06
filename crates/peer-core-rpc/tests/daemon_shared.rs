@@ -451,9 +451,12 @@ async fn runtime_reprobe_discovers_cli_installed_after_shared_daemon_initializes
     assert_eq!(recovered["protocol"], "codex_app_server", "{recovered}");
     assert_eq!(recovered["diagnostic"], Value::Null);
     assert_eq!(recovered["admitted"], false);
-    assert_eq!(
-        recovered["admissionBlockers"][0]["code"],
-        "runtime_tree_containment_unverified"
+    assert!(
+        recovered["admissionBlockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["missingCapability"] == "approval_bridge")
     );
     assert_eq!(desc.pid, daemon.id().unwrap());
     assert!(daemon.try_wait().unwrap().is_none());
@@ -482,4 +485,335 @@ async fn runtime_reprobe_daemon_child() {
     )
     .await
     .unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempdir().unwrap();
+    let cwd = tempdir().unwrap();
+    let data = tempfile::tempdir_in(cwd.path()).unwrap();
+    fs::create_dir(cwd.path().join("nested")).unwrap();
+    let offline_codex = home.path().join(".local/bin/codex");
+    fs::create_dir_all(offline_codex.parent().unwrap()).unwrap();
+    fs::write(&offline_codex, include_bytes!("fixtures/codex-direct.py")).unwrap();
+    fs::set_permissions(&offline_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let portable_path = std::env::join_paths(
+        std::iter::once(offline_codex.parent().unwrap().to_path_buf())
+            .chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let mut daemon = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "runtime_reprobe_daemon_child"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("SHELL", "/bin/sh")
+        .env("PATH", portable_path)
+        .env("PEER_REPROBE_TEST_DATA_HOME", data.path())
+        .env("PEER_MODEL_API_KEY", "synthetic-peer-secret")
+        .env("OPENAI_API_KEY", "synthetic-openai-secret")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let desc = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(Some(desc)) = peer_core_rpc::read_daemon_descriptor(data.path()) {
+                break desc;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut client = DaemonClient::connect_descriptor(&desc, "peer-desktop", "0.1.0-test", vec![])
+        .await
+        .unwrap();
+    async fn call(client: &mut DaemonClient, method: &str, params: Value) -> Value {
+        client.request(method, params).await.unwrap().unwrap()
+    }
+    async fn next_activity(client: &mut DaemonClient, anchor: &str, phase: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((method, value)) = client
+                    .next_notification(Duration::from_secs(1))
+                    .await
+                    .unwrap()
+                    && method == "project.bot.activity"
+                    && value["activity"]["phase"] == phase
+                    && value["activity"]["replyTo"] == json!([anchor])
+                {
+                    return value["activity"].clone();
+                }
+            }
+        })
+        .await
+        .expect("matching project activity")
+    }
+
+    let result = call(&mut client, "runtime.probe", json!({"kind":"codex"})).await;
+    assert_eq!(result["admitted"], true, "{result}");
+    assert_eq!(result["capabilities"]["models"], json!(["gpt-5.5"]));
+    let bot = call(
+        &mut client,
+        "project.bot.create",
+        json!({
+            "workspacePath": cwd.path(), "displayName": "Offline Codex", "startFamiliarize": false,
+        }),
+    )
+    .await;
+    assert_eq!(bot["ok"], true, "{bot}");
+    let ws = bot["workspaceId"].as_str().unwrap();
+    let conversation = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let created = call(
+        &mut client,
+        "project.profile.update",
+        json!({"workspaceId":ws,"runtimeBinding":{"kind":"codex"}}),
+    )
+    .await;
+    assert_eq!(
+        created["profile"]["runtimeBinding"]["kind"], "codex",
+        "{created}"
+    );
+    assert_eq!(
+        call(
+            &mut client,
+            "project.bot.hostConfigure",
+            json!({"enabled":true})
+        )
+        .await["enabled"],
+        true
+    );
+
+    for (id, prompt) in [
+        ("first", "FIRST_CODEX_REPLY"),
+        ("resume", "RESUMED_CODEX_REPLY"),
+    ] {
+        let result = call(
+            &mut client,
+            "project.bot.submitInput",
+            json!({
+                "workspaceId":ws, "inputId":id, "text":prompt,
+            }),
+        )
+        .await;
+        assert_eq!(result["ok"], true, "{result}");
+        let anchor = format!("input-{id}");
+        let first = next_activity(&mut client, &anchor, "responding").await;
+        assert_eq!(first["replyText"], &prompt[..5]);
+        let done = next_activity(&mut client, &anchor, "done").await;
+        assert_eq!(done["replyText"], prompt);
+    }
+    let trace = fs::read_to_string(cwd.path().join("fixture-thread-requests")).unwrap();
+    let methods: Vec<_> = trace
+        .lines()
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(methods, ["thread/start", "thread/resume"]);
+    let ledger = fs::read_to_string(data.path().join("usage/requests.jsonl")).unwrap();
+    let rows: Vec<Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["runtimeKind"], "codex");
+        assert_eq!(row["conversationId"], conversation);
+        assert_eq!(row["botId"], ws);
+        assert_eq!(row["inputTokens"], 8);
+        assert_eq!(row["cacheReadTokens"], 5);
+        assert_eq!(row["outputTokens"], 4);
+        assert_eq!(row["costBasis"], "subscription_equivalent");
+    }
+
+    let vault_file = format!(
+        "fixture file vault {}",
+        data.path()
+            .canonicalize()
+            .unwrap()
+            .join("blocked.txt")
+            .display(),
+    );
+    for (id, prompt, decision, expected) in [
+        (
+            "approval-allow",
+            "fixture approval",
+            "allow_once",
+            "APPROVAL_ACCEPT",
+        ),
+        (
+            "approval-deny",
+            "fixture approval",
+            "deny",
+            "APPROVAL_DECLINE",
+        ),
+        ("approval-stop", "fixture approval stop", "stop", ""),
+        (
+            "file-readonly",
+            "fixture file readonly",
+            "automatic_decline",
+            "APPROVAL_DECLINE",
+        ),
+        (
+            "file-outside",
+            "fixture file outside",
+            "automatic_decline",
+            "APPROVAL_DECLINE",
+        ),
+        (
+            "file-vault",
+            &vault_file,
+            "automatic_decline",
+            "APPROVAL_DECLINE",
+        ),
+        (
+            "file-allow",
+            "fixture file workspace",
+            "allow_once",
+            "APPROVAL_ACCEPT",
+        ),
+    ] {
+        if id == "file-outside" {
+            let policy = call(
+                &mut client,
+                "project.access.update",
+                json!({
+                    "workspaceId":ws, "expectedRevision":1, "accessLevel":"session_local",
+                }),
+            )
+            .await;
+            assert_eq!(policy["ok"], true, "{policy}");
+        }
+        let sent = call(
+            &mut client,
+            "project.bot.submitInput",
+            json!({"workspaceId":ws,"inputId":id,"text":prompt}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let anchor = format!("input-{id}");
+        let activity = next_activity(&mut client, &anchor, "thinking").await;
+        let turn = activity["turnId"].as_str().unwrap();
+        if decision == "automatic_decline" {
+            let done = next_activity(&mut client, &anchor, "done").await;
+            assert_eq!(done["replyText"], expected);
+            continue;
+        }
+        let approval = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let cards = call(&mut client, "project.bot.listApprovals", json!({
+                    "directTurn":true,"workspaceId":ws,"conversationId":conversation,"streamId":turn,
+                })).await;
+                if let Some(row) = cards["directCards"].as_array().and_then(|rows| rows.iter().find(|row| row["approvalReview"].is_string())) {
+                    break row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("review card");
+        assert_eq!(approval["allowedDecisions"], json!(["allow_once", "deny"]));
+        let review: Value =
+            serde_json::from_str(approval["approvalReview"].as_str().unwrap()).unwrap();
+        let workspace = cwd.path().canonicalize().unwrap();
+        if id == "file-allow" {
+            assert_eq!(
+                review["arguments"]["changes"][0]["path"],
+                json!(workspace.join("reviewed.txt"))
+            );
+        } else {
+            assert_eq!(
+                review["arguments"]["command"],
+                "/usr/bin/printf '%s\\n' 'fixture command'"
+            );
+            assert_eq!(review["arguments"]["cwd"], json!(workspace.join("nested")));
+        }
+        if decision == "stop" {
+            let started = std::time::Instant::now();
+            let stopped = call(
+                &mut client,
+                "project.bot.stopResponse",
+                json!({
+                    "workspaceId":ws, "turnId":turn,
+                }),
+            )
+            .await;
+            assert_eq!(stopped["ok"], true, "{stopped}");
+            next_activity(&mut client, &anchor, "stopped").await;
+            let elapsed = started.elapsed();
+            println!("codex_rpc_stop_pending_approval_ms={}", elapsed.as_millis());
+            assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
+            assert_eq!(
+                fs::read_to_string(cwd.path().join("fixture-approval-stop")).unwrap(),
+                "decline"
+            );
+            continue;
+        }
+        let action = approval["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|action| {
+                action["id"]
+                    == if decision == "allow_once" {
+                        "allow"
+                    } else {
+                        "reject"
+                    }
+            })
+            .unwrap();
+        let mut payload = action["payload"].clone();
+        payload["workspaceId"] = json!(ws);
+        let decided = call(&mut client, "project.bot.decideApproval", payload).await;
+        assert_eq!(decided["ok"], true, "{decided}");
+        let done = next_activity(&mut client, &anchor, "done").await;
+        assert_eq!(done["replyText"], expected);
+    }
+
+    let sent = call(
+        &mut client,
+        "project.bot.submitInput",
+        json!({"workspaceId":ws, "inputId":"stop", "text":"fixture stop"}),
+    )
+    .await;
+    assert_eq!(sent["ok"], true, "{sent}");
+    let live = next_activity(&mut client, "input-stop", "responding").await;
+    let started = std::time::Instant::now();
+    let stopped = call(
+        &mut client,
+        "project.bot.stopResponse",
+        json!({"workspaceId":ws, "turnId":live["turnId"]}),
+    )
+    .await;
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    next_activity(&mut client, "input-stop", "stopped").await;
+    let elapsed = started.elapsed();
+    println!("codex_rpc_stop_ms={}", elapsed.as_millis());
+    assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
+
+    let sent = call(
+        &mut client,
+        "project.bot.submitInput",
+        json!({"workspaceId":ws, "inputId":"unauth", "text":"fixture unauthorized"}),
+    )
+    .await;
+    assert_eq!(sent["ok"], true, "{sent}");
+    next_activity(&mut client, "input-unauth", "error").await;
+    let history = fs::read_to_string(
+        data.path()
+            .join("conversations")
+            .join(format!("{conversation}.jsonl")),
+    )
+    .unwrap();
+    assert!(
+        history.contains("codex_unauthorized") && history.contains("codex login"),
+        "{history}"
+    );
+    client.shutdown_daemon().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }

@@ -708,7 +708,9 @@ impl BotProfileStore {
         if let Some(binding) = &binding {
             peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
                 .map_err(ProjectError::code)?;
-            if binding.model.is_some() || binding.effort.is_some() {
+            if binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer
+                && (binding.model.is_some() || binding.effort.is_some())
+            {
                 let home = self
                     .projects_dir
                     .parent()

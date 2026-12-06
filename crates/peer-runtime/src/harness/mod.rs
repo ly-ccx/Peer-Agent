@@ -15,6 +15,8 @@ mod checkout;
 pub use checkout::WorkerCheckout;
 mod cli_resolve;
 mod codex;
+mod codex_approval;
+pub use codex_approval::CodexApprovalBridge;
 mod driver;
 mod process;
 mod transcript;
@@ -53,13 +55,11 @@ impl RuntimeCatalog {
             RuntimeKind::Peer if binding.profile_override.is_none() => Ok(()),
             RuntimeKind::Peer => Err("runtime_profile_unavailable"),
             RuntimeKind::Acp => Err("runtime_kind_reserved"),
-            RuntimeKind::Codex | RuntimeKind::ClaudeCode => {
-                let (engine, blocker) = match binding.kind {
-                    RuntimeKind::Codex => (EngineCli::Codex, "runtime_tree_containment_unverified"),
-                    _ => (EngineCli::Claude, "runtime_private_approval_unverified"),
-                };
-                cli_resolve::check_installed(engine)?;
-                Err(blocker)
+            RuntimeKind::Codex if binding.profile_override.is_none() => Ok(()),
+            RuntimeKind::Codex => Err("runtime_profile_unavailable"),
+            RuntimeKind::ClaudeCode => {
+                cli_resolve::check_installed(EngineCli::Claude)?;
+                Err("runtime_private_approval_unverified")
             }
         }
     }
@@ -125,7 +125,6 @@ impl RuntimeCatalog {
                     capabilities.models = catalog.models;
                     capabilities.efforts = catalog.shared_efforts;
                     result.capabilities = Some(capabilities);
-                    result.admission_blockers = codex_blockers();
                 }
                 RuntimeKind::ClaudeCode => {
                     claude::handshake(&launch, dir.path()).await?;
@@ -153,17 +152,6 @@ impl RuntimeCatalog {
         result.diagnostic = probe.err().map(str::to_owned);
         result
     }
-}
-fn codex_blockers() -> Vec<RuntimeAdmissionDiagnostic> {
-    let mut reasons = Vec::new();
-    if cfg!(unix) {
-        reasons.push(RuntimeAdmissionDiagnostic {
-            code: "runtime_tree_containment_unverified".into(),
-            missing_capability: "process_tree_containment".into(),
-            reason: "Unix process groups cannot contain detached Codex descendants. An inherited environment marker can be removed and does not establish containment.".into(),
-        });
-    }
-    reasons
 }
 fn is_semver(token: &str) -> bool {
     static SEMVER: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -250,6 +238,8 @@ app-server)
   read -r init
   printf '%s\n' '{"id":1,"result":{"userAgent":"offline-codex/1.0"}}'
   read -r ready
+  read -r models
+  printf '%s\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'
   ;;
 hold)
   /bin/sleep 60 &
@@ -348,6 +338,111 @@ esac
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn containment_detached_fixture() {
+        if std::env::var_os("PEER_RUNTIME_CONTAINMENT_ID").is_none() {
+            return;
+        }
+        rustix::process::setsid().unwrap();
+        println!("detached:{}", std::process::id());
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn stop_reaps_group_and_marked_detached_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("containment-fixture");
+        let executable = std::env::current_exe().unwrap();
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+printf 'main:%s\n' "$$"
+/bin/sleep 60 &
+printf 'child:%s\n' "$!"
+(/bin/sh -c '"$1" --exact harness::tests::containment_detached_fixture --nocapture & exit' sh "$1") &
+wait
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cli = process::ManagedCli::spawn(
+            &cli_resolve::fixture_launch(&script),
+            &[executable.to_str().unwrap()],
+            dir.path(),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let mut pids = std::collections::BTreeMap::new();
+        timeout(Duration::from_secs(2), async {
+            while pids.len() != 3 {
+                let bytes = cli.line(4096).await.unwrap();
+                let line = std::str::from_utf8(&bytes).unwrap();
+                if let Some((role, pid)) = line.split_once(':')
+                    && matches!(role, "main" | "child" | "detached")
+                {
+                    let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+                    assert!(rustix::process::test_kill_process(pid).is_ok());
+                    pids.insert(role.to_owned(), pid);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let detached = pids["detached"];
+        assert_eq!(rustix::process::getpgid(Some(detached)).unwrap(), detached);
+        // The intermediate shell exits before Stop. Only the inherited marker
+        // can associate this detached process with the managed CLI.
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let output = tokio::process::Command::new("/bin/ps")
+                    .args(["-o", "ppid=", "-p", &detached.as_raw_pid().to_string()])
+                    .output()
+                    .await
+                    .unwrap();
+                let parent = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap();
+                if parent != pids["main"].as_raw_pid()
+                    && rustix::process::getpgid(rustix::process::Pid::from_raw(parent))
+                        .is_ok_and(|group| group.as_raw_pid() != cli.group() as i32)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        cli.stop().await.unwrap();
+        for (role, pid) in pids {
+            #[cfg(target_os = "linux")]
+            let stopped = || {
+                fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid())).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with("Z "))
+                })
+            };
+            #[cfg(target_os = "macos")]
+            let stopped = || false;
+            assert!(
+                rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                    || stopped(),
+                "{role} is alive"
+            );
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "containment_stop_ms={} live_processes=0",
+            elapsed.as_millis()
+        );
+        assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
     }
     #[tokio::test]
     #[ignore = "installed CLI handshake in isolated homes; zero model requests"]

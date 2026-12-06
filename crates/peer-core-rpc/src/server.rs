@@ -1366,6 +1366,23 @@ impl ServerContext {
         if let Some(method) = method.strip_prefix("group.chat.") {
             return crate::group_chat::handle(self, method, params).await;
         }
+        if method == "project.profile.update"
+            && let Some(binding) = params.get("runtimeBinding").filter(|v| !v.is_null())
+        {
+            use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+            let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
+                return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
+            };
+            if binding.kind == RuntimeKind::Codex
+                && let Err(denied) = peer_runtime::harness::RuntimeCatalog::admit(
+                    &binding,
+                    peer_runtime::harness::HarnessRole::Direct,
+                )
+                .await
+            {
+                return Ok(json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers}));
+            }
+        }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
             return self
                 .engine

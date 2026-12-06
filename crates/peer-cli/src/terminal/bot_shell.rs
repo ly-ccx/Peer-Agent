@@ -1515,6 +1515,15 @@ impl<'a> BotShellState<'a> {
             })?;
             let (provider, model, effort) = requested.unwrap_or_default();
             let prepare = async {
+                let profile = host.profiles().read(&ws_id);
+                let binding = prepared
+                    .first_runtime_override()
+                    .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
+                if binding.is_some_and(|binding| {
+                    binding.kind == peer_protocol::runtime_harness::RuntimeKind::Codex
+                }) {
+                    return Ok((None, serde_json::Value::Null, None));
+                }
                 let resolved = host
                     .resolve_bot_model_selection(
                         &ws_id,
@@ -1535,7 +1544,6 @@ impl<'a> BotShellState<'a> {
                 let worker = host
                     .resolve_bot_model_selection(&ws_id, "session_worker", None, None, None, false)
                     .map_or(resolved.selection, |resolved| resolved.selection);
-                let profile = host.profiles().read(&ws_id);
                 let verifier = if has_role_model_config(
                     &home,
                     "verifier",
@@ -1556,7 +1564,7 @@ impl<'a> BotShellState<'a> {
                 } else {
                     None
                 };
-                Ok((model, worker, verifier))
+                Ok((Some(model), worker, verifier))
             };
             let (model, worker, verifier) = tokio::select! {
                 biased;
@@ -1573,7 +1581,7 @@ impl<'a> BotShellState<'a> {
             };
             host.tick_foreground_after_delivery(
                 &ws_id,
-                (&model, verifier.as_ref()),
+                (model.as_ref(), verifier.as_ref()),
                 worker,
                 &task_cancel,
                 Some(prepared),
