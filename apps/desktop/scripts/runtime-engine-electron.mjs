@@ -309,7 +309,8 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   await page.locator('.bot-runtime-binding-row[aria-busy="false"]').getByText(/Peer 内置引擎 · 就绪/).waitFor();
   assert.equal(await readBinding(), undefined);
   await page.locator('.bot-drawer-close:visible').click();
-  await bindingPicker.waitFor({ state: 'hidden' });
+  // The dock keeps an inert, aria-hidden subtree for continuity.
+  await page.getByRole('button', { name: '执行引擎', exact: true }).waitFor({ state: 'hidden' });
   report.checks.push('The Bot drawer saved the exact cloned account ID and then restored global inheritance.');
   report.checks.push('Manifest catalog, native discovery, clone conflict, default deletion, idle release with a busy slot, composer switching, settings deep link and draft continuity.');
 }

@@ -296,7 +296,8 @@ function MainApp() {
                   i18n={i18n}
                   initialSection={settingsRoute.section}
                   ruleId={settingsRoute.ruleId}
-                  modelCount={providers.length}
+                  modelCount={providers.filter(provider => provider.enabled !== false && provider.apiKeyConfigured
+                    && !['draft', 'needs_attention', 'unavailable', 'disabled'].includes(provider.connectionState ?? '')).length}
                   onBack={() => {
                     restoreSettingsFocus.current = true;
                     setActivePage('chat');

@@ -197,13 +197,16 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
           const id = row.instance.instanceId;
           const binding = bindingForRuntime(row);
           const quota = row.probe?.capabilities && quotaSourceLabel(row.probe.capabilities.quotaSource, zh);
+          const summary = row.manifest.category === 'builtin'
+            ? (zh ? `已连接 ${modelCount} 个模型` : `${modelCount} connected models`)
+            : poolLabel(row) ?? quota;
           return <button key={id} type="button" className="llm-runtime-card" data-runtime-instance={id}
             aria-pressed={id === selected.instance.instanceId} onClick={() => setSelectedId(id)}>
             <span className="llm-runtime-tile"><ExecutorIcon size={16} kind={executorKindFromRuntime(binding.kind, row.manifest.icon)} /></span>
             <span className="llm-runtime-copy">
               <span><strong>{runtimeDisplayName(row, zh)}</strong>{id === defaultId && <small className="runtime-default">{zh ? '默认' : 'Default'}</small>}</span>
               <small>{runtimeProtocol[row.manifest.transport]} · <RuntimeStatus entry={row} zh={zh} checking={checking.has(id)} /></small>
-              {(poolLabel(row) ?? quota) && <small>{poolLabel(row) ?? quota}</small>}
+              {summary && <small>{summary}</small>}
             </span>
           </button>;
         })}
