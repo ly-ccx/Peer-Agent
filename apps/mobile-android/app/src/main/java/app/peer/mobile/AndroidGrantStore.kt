@@ -13,17 +13,17 @@ import org.json.JSONObject
 import uniffi.peer_mobile_ffi.MobileGrant
 import uniffi.peer_mobile_ffi.importDeviceGrant
 
-internal data class StoredGrant(val grant: MobileGrant, val name: String, val fingerprint: String)
+internal data class StoredGrant(val grant: MobileGrant, val name: String, val fingerprint: String, val revoked: Boolean)
 internal data class StoredGrants(val available: List<StoredGrant>, val unreadable: Boolean)
 
 internal class AndroidGrantStore(context: Context) {
     private val application = context.applicationContext
     private val prefs = application.getSharedPreferences("peer.protected-grants.v1", Context.MODE_PRIVATE)
 
-    @Synchronized fun save(hostId: String, name: String, fingerprint: String, bytes: ByteArray) {
+    @Synchronized fun save(hostId: String, name: String, fingerprint: String, bytes: ByteArray, revoked: Boolean = false) {
         check(hostId.matches(Regex("[A-Za-z0-9._-]{1,128}")))
         val secret = JSONObject().put("name", name).put("fingerprint", fingerprint)
-            .put("grant", Base64.encodeToString(bytes, Base64.NO_WRAP)).toString().toByteArray(Charsets.UTF_8)
+            .put("revoked", revoked).put("grant", Base64.encodeToString(bytes, Base64.NO_WRAP)).toString().toByteArray(Charsets.UTF_8)
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key())
@@ -32,6 +32,13 @@ internal class AndroidGrantStore(context: Context) {
         } finally {
             secret.fill(0)
             bytes.fill(0)
+        }
+    }
+
+    @Synchronized fun markRevoked(host: String) {
+        val entry = load(host) ?: return
+        entry.grant.use {
+            if (!entry.revoked) save(host, entry.name, entry.fingerprint, it.exportCredential(), revoked = true)
         }
     }
 
@@ -57,7 +64,7 @@ internal class AndroidGrantStore(context: Context) {
                     grant.close()
                     error("Stored grant host mismatch")
                 }
-                StoredGrant(grant, entry.getString("name"), entry.getString("fingerprint"))
+                StoredGrant(grant, entry.getString("name"), entry.getString("fingerprint"), entry.optBoolean("revoked"))
             } finally { raw.fill(0) }
         } finally { plain.fill(0) }
     }

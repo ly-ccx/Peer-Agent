@@ -27,6 +27,55 @@ final class SimulatorTests: XCTestCase {
     }
 
     @MainActor
+    func testLinkedD3SendFailsOfflineWithoutCreatingALegacyOutboxEntry() async throws {
+        let storage = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let keyStore = ForeignEnclaveKeys(SecureEnclaveKeyStore(keychain: Keychain(service: "test.peer.mobile.d3")))
+        let core = try MobileCoreHandle.open(databasePath: storage.appending(path: "mirror.sqlite").path, keyStore: keyStore)
+        XCTAssertTrue(try core.structuredSnapshot(hostId: nil).isEmpty)
+        do {
+            _ = try await core.sendMessage(hostId: "studio", workspaceId: "workspace", conversationId: "thread",
+                                           clientMutationId: UUID().uuidString.lowercased(), text: "draft", engine: nil)
+            XCTFail("An unpaired host cannot acknowledge a draft.")
+        } catch RemoteOperationError.HostUnreachable {
+            // The test bundle owns its own generated module. Catch the error at the call boundary.
+        } catch {
+            XCTFail("Expected HostUnreachable, got \(error)")
+        }
+        XCTAssertTrue(try core.snapshot(hostId: nil).conversation.outbox.isEmpty)
+    }
+
+    func testD3ErrorsAndHandoffRevisionMapFromGeneratedTypes() throws {
+        XCTAssertEqual(RemoteOperationError.ConversationRuntimeLocked(instanceId: "codex").mobileFailure,
+                       .conversationRuntimeLocked)
+        XCTAssertEqual(RemoteOperationError.ApprovalStaleRevision.mobileFailure, .approvalStaleRevision)
+        XCTAssertEqual(RemoteOperationError.BiometricAttestationRequired.mobileFailure, .biometricAttestationRequired)
+        XCTAssertEqual(RemoteOperationError.DeviceRevoked.mobileFailure, .deviceRevoked)
+        XCTAssertEqual(RemoteOperationError.HostUnreachable.mobileFailure, .offline)
+        let content = RemoteContextHandoffPack(
+            packVersion: 1, sourceRuntimeInstanceId: "codex", sourceRuntimeKind: .codex,
+            sourceAttemptId: "attempt", matterId: nil, currentGoal: "目标", decisions: ["决定"],
+            touchedFiles: ["App.swift"], fileRevisions: ["App.swift": "git-r2"], recentTurnsSummary: "最近对话",
+            openQuestions: [], sourceLinks: ["original"]
+        )
+        let receipt = HandoffPreviewReceipt(
+            version: 1, sourceRevision: "source-r3", settled: true, blockers: [], byteLength: 128,
+            truncated: true, pack: content,
+            targetAdmission: HandoffAdmission(admitted: true, revision: 42, code: nil, diagnostic: nil)
+        )
+        let source = HostedID("studio", "original")
+        let target = EngineOption(id: "acp", generation: "manifest", label: "ACP", models: [], kind: .acp)
+        let pack = try receipt.mobilePack(source: source, workspace: "workspace", target: target)
+        XCTAssertEqual(pack.source, source)
+        XCTAssertEqual(pack.workspaceID, "workspace")
+        XCTAssertEqual(pack.sourceRevision, "source-r3")
+        XCTAssertEqual(pack.targetRevision, "42")
+        XCTAssertEqual(pack.content?.fileRevisions, ["App.swift": "git-r2"])
+        XCTAssertTrue(pack.truncated)
+    }
+
+    @MainActor
     func testCapturePaperAndObsidianAtNativeScale() async throws {
         let fixture = MobileFixture()
         let model = MobileModel(bridge: fixture)

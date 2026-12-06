@@ -21,6 +21,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import uniffi.peer_mobile_ffi.RemoteOperationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -95,7 +96,7 @@ internal class AndroidHardware(private val context: Context) : ForeignHardwareKe
         biometricCancelled = false
         try {
             block()
-        } catch (error: MobileException.Authentication) {
+        } catch (error: RemoteOperationException.BiometricAttestationRequired) {
             if (biometricCancelled) throw BiometricCancelled()
             throw error
         }

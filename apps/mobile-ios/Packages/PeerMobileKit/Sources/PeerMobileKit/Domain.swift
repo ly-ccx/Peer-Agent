@@ -3,6 +3,9 @@ import Foundation
 public enum MobileFailure: Error, Equatable, LocalizedError {
     case invalidInput, offline, denied, featureUnavailable, biometricUnavailable, expired, stale, storage
 
+    case conversationRuntimeLocked, approvalStaleRevision, biometricAttestationRequired, biometricAttestationReplayed
+    case deviceRevoked, draftOffline, outcomeUnknown, handoffBlocked
+
     public var errorDescription: String? {
         switch self {
         case .invalidInput: "输入无效，请核对后重试。"
@@ -13,6 +16,14 @@ public enum MobileFailure: Error, Equatable, LocalizedError {
         case .expired: "请求已过期，请获取新的请求。"
         case .stale: "来源已变化，请重新查看。"
         case .storage: "无法读取或保存本机凭据。"
+        case .conversationRuntimeLocked: "此对话已锁定引擎。要切换引擎，请选择「交接上下文…」。"
+        case .approvalStaleRevision: "审批内容已更新，请刷新后重新核对。"
+        case .biometricAttestationRequired: "缺少本次审批的生物识别凭证，请核对设备授权后重新验签。"
+        case .biometricAttestationReplayed: "本次验签已使用，请重新核对审批并验签。"
+        case .deviceRevoked: "此设备的授权已吊销，请重新扫码配对。"
+        case .draftOffline: "宿主机暂不可达。草稿已保留，重连后点发送即可重试。"
+        case .outcomeUnknown: "尚未收到宿主机回执，请核对工作现场后重试。"
+        case .handoffBlocked: "宿主机暂未准入交接，请核对来源和目标引擎状态。"
         }
     }
 }
@@ -37,6 +48,7 @@ public struct Projection: Identifiable, Sendable {
     public var status: WorkStatus?
     public var groupMembers: [HostedID] = []
     public var coat: BotAvatar.Coat?
+    public var conversation: HostedID?
 
     public init(id: HostedID, title: String, detail: String) {
         self.id = id
@@ -90,6 +102,7 @@ public struct ApprovalTicket: Identifiable, Sendable {
     public let eligibleForStandingGrant: Bool
     public let expiresAt: Date
     public let summary: String
+    public var approvalRevision: String?
     public var command: String?
     public var scope: String?
     public var executor: String?
@@ -97,13 +110,14 @@ public struct ApprovalTicket: Identifiable, Sendable {
     public var allowsStandingGrant: Bool { risk != .high && eligibleForStandingGrant }
 
     public init(id: HostedID, parameterHash: Data, risk: ApprovalRisk,
-                eligibleForStandingGrant: Bool, expiresAt: Date, summary: String) {
+                eligibleForStandingGrant: Bool, expiresAt: Date, summary: String, approvalRevision: String? = nil) {
         self.id = id
         self.parameterHash = parameterHash
         self.risk = risk
         self.eligibleForStandingGrant = eligibleForStandingGrant
         self.expiresAt = expiresAt
         self.summary = summary
+        self.approvalRevision = approvalRevision
     }
 }
 
@@ -121,17 +135,21 @@ public struct ApprovalResolution: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct EngineOption: Identifiable, Equatable, Sendable {
+public enum RemoteEngineKind: String, Codable, Sendable { case peer, codex, claudeCode, acp }
+
+public struct EngineOption: Identifiable, Equatable, Codable, Sendable {
     public let id: String
     public let generation: String
     public let label: String
     public let models: [String]
+    public let kind: RemoteEngineKind?
 
-    public init(id: String, generation: String, label: String, models: [String]) {
+    public init(id: String, generation: String, label: String, models: [String], kind: RemoteEngineKind? = nil) {
         self.id = id
         self.generation = generation
         self.label = label
         self.models = models
+        self.kind = kind
     }
 
     public func matchesIdentity(_ other: Self) -> Bool {
@@ -166,6 +184,39 @@ public enum ThreadEngine: Equatable, Sendable {
     }
 }
 
+public struct ContextHandoffContent: Equatable, Sendable {
+    public let version: UInt32
+    public let sourceEngineID: String
+    public let sourceEngineKind: RemoteEngineKind?
+    public let sourceAttemptID: String?
+    public let matterID: String?
+    public let currentGoal: String
+    public let decisions: [String]
+    public let touchedFiles: [String]
+    public let fileRevisions: [String: String]
+    public let recentTurnsSummary: String
+    public let openQuestions: [String]
+    public let sourceLinks: [String]
+
+    public init(version: UInt32, sourceEngineID: String, sourceEngineKind: RemoteEngineKind?,
+                sourceAttemptID: String?, matterID: String?, currentGoal: String, decisions: [String],
+                touchedFiles: [String], fileRevisions: [String: String], recentTurnsSummary: String,
+                openQuestions: [String], sourceLinks: [String]) {
+        self.version = version
+        self.sourceEngineID = sourceEngineID
+        self.sourceEngineKind = sourceEngineKind
+        self.sourceAttemptID = sourceAttemptID
+        self.matterID = matterID
+        self.currentGoal = currentGoal
+        self.decisions = decisions
+        self.touchedFiles = touchedFiles
+        self.fileRevisions = fileRevisions
+        self.recentTurnsSummary = recentTurnsSummary
+        self.openQuestions = openQuestions
+        self.sourceLinks = sourceLinks
+    }
+}
+
 public struct ContextHandoffPack: Equatable, Sendable {
     public static let byteLimit = 8192
     public let source: HostedID
@@ -175,9 +226,12 @@ public struct ContextHandoffPack: Equatable, Sendable {
     public let preview: String
     public let omitted: [String]
     public let truncated: Bool
+    public let content: ContextHandoffContent?
+    public let workspaceID: String?
 
     public init(source: HostedID, sourceRevision: String, target: EngineOption,
-                targetRevision: String, preview: String, omitted: [String], truncated: Bool) throws {
+                targetRevision: String, preview: String, omitted: [String], truncated: Bool,
+                content: ContextHandoffContent? = nil, workspaceID: String? = nil) throws {
         guard preview.utf8.count <= Self.byteLimit else { throw MobileFailure.invalidInput }
         self.source = source
         self.sourceRevision = sourceRevision
@@ -186,6 +240,8 @@ public struct ContextHandoffPack: Equatable, Sendable {
         self.preview = preview
         self.omitted = omitted
         self.truncated = truncated
+        self.content = content
+        self.workspaceID = workspaceID
     }
 }
 
@@ -217,12 +273,32 @@ public struct HostStatus: Identifiable, Sendable {
     public var rss: String?
     public var processes: Int?
     public var lastSync: Date?
+    public var eventSeq: UInt64?
+    public var revoked = false
     public var diagnostic: String?
 
     public init(id: String, name: String, deviceID: String? = nil) {
         self.id = id
         self.name = name
         self.deviceID = deviceID
+    }
+}
+
+public struct PairedDeviceStatus: Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let pairedAt: Date
+    public let lastActiveAt: Date
+    public let link: HostLink?
+    public let activeConnections: UInt64
+
+    public init(id: String, name: String, pairedAt: Date, lastActiveAt: Date, link: HostLink?, activeConnections: UInt64) {
+        self.id = id
+        self.name = name
+        self.pairedAt = pairedAt
+        self.lastActiveAt = lastActiveAt
+        self.link = link
+        self.activeConnections = activeConnections
     }
 }
 
@@ -284,6 +360,9 @@ public struct ConversationTabViewModel: Sendable {
     public var currentRuns: [HostedID: StopTarget] = [:]
     public var engineBindings: [HostedID: ThreadEngine] = [:]
     public var eligibleEngines: [HostedID: [EngineOption]] = [:]
+    public var workspaces: [HostedID: String] = [:]
+    public var handoffOrigins: [HostedID: HostedID] = [:]
+    public var handoffDestinations: [HostedID: HostedID] = [:]
     public init() {}
 }
 
