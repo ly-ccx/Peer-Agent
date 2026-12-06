@@ -1,3 +1,4 @@
+export type * from './daemon-remote-access.ts';
 export type * from './bot-bus.ts';
 export type * from './computer-use.ts';
 

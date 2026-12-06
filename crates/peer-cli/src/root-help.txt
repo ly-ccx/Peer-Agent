@@ -17,6 +17,7 @@ Usage:
   peer exec [options] [prompt]
   peer acp                  Run the ACP agent on stdio
   peer core --stdio | --daemon | status | stop
+  peer daemon pair | devices | revoke <device_id>
   peer result <interactive-result://…> [--json]
   peer result-cleanup-receipt < request.json
   peer recover --session <conversation-id> | --plan <goal-id>

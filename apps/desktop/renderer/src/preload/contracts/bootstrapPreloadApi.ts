@@ -1,3 +1,4 @@
+import type { DaemonRemoteAccessRpc, DaemonRemoteAccessFailure } from '@peer-agent/protocol';
 import type { RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
 import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
@@ -1252,6 +1253,13 @@ export interface BootstrapPreloadApi {
   }) => Promise<{ ok: boolean; reason?: string; workspace?: unknown }>;
   readonly workspaceInfo: (params: { path: string }) => Promise<{ name: string; absolutePath: string; git?: { branch?: string; isDirty?: boolean } } | null>;
   readonly runtimeManifestsList: () => Promise<RuntimeManifestRpc['runtime.manifests.list']['result']>;
+  readonly remoteAccessStatus: () => Promise<DaemonRemoteAccessRpc['remoteAccess.status']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessSetConfig: (params: DaemonRemoteAccessRpc['remoteAccess.setConfig']['params']) => Promise<DaemonRemoteAccessRpc['remoteAccess.setConfig']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessCreatePairing: () => Promise<DaemonRemoteAccessRpc['remoteAccess.createPairing']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessConfirmPairing: (params: DaemonRemoteAccessRpc['remoteAccess.confirmPairing']['params']) => Promise<DaemonRemoteAccessRpc['remoteAccess.confirmPairing']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessListDevices: () => Promise<DaemonRemoteAccessRpc['remoteAccess.listDevices']['result'] | DaemonRemoteAccessFailure>;
+  readonly remoteAccessRevokeDevice: (params: DaemonRemoteAccessRpc['remoteAccess.revokeDevice']['params']) => Promise<DaemonRemoteAccessRpc['remoteAccess.revokeDevice']['result'] | DaemonRemoteAccessFailure>;
+
   readonly runtimeInstancesList: () => Promise<RuntimeManifestRpc['runtime.instances.list']['result']>;
   readonly runtimeInstancesUpsert: (params: RuntimeManifestRpc['runtime.instances.upsert']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.upsert']['result']>>;
   readonly runtimeInstancesDelete: (params: RuntimeManifestRpc['runtime.instances.delete']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.delete']['result']>>;

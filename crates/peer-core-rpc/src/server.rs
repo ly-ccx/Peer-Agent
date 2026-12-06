@@ -789,6 +789,7 @@ pub struct CoreEngine {
     pub hub: Arc<PeerHub>,
     pub shutdown: CancellationToken,
     pub daemon_meta: Option<DaemonRuntimeMeta>,
+    pub(crate) remote_access: Option<Arc<crate::remote_access_rpc::RemoteAccess>>,
     memory_root_at_startup: MemoryRootStatus,
     computer_use: Arc<crate::computer_use_rpc::ComputerUseService>,
     draining: AtomicBool,
@@ -907,12 +908,16 @@ impl CoreEngine {
             project_host.start_routines(Arc::clone(&routine_wake));
         }
 
+        let remote_access = daemon_meta.as_ref().and_then(|_| {
+            crate::remote_access_rpc::RemoteAccess::open(&config.data_home, shutdown.clone()).ok()
+        });
         Ok(Arc::new(Self {
             config,
             started_at: Instant::now(),
             hub,
             shutdown,
             daemon_meta,
+            remote_access,
             memory_root_at_startup,
             computer_use: Arc::new(computer_use),
             draining: AtomicBool::new(false),
@@ -1529,6 +1534,12 @@ impl ServerContext {
         }
         if let Some(operation) = method.strip_prefix("runtime.instances.") {
             return crate::runtime_rpc::instances(self, operation, params).await;
+        }
+        if let Some(operation) = method.strip_prefix("remoteAccess.") {
+            let access = self.engine.remote_access.as_ref().ok_or_else(|| {
+                RpcError::internal_error("Remote access requires an available local daemon")
+            })?;
+            return access.request(operation, params).await;
         }
         match method {
             "core.ping" => {
