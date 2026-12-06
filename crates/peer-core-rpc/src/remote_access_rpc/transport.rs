@@ -87,6 +87,7 @@ impl Listener {
                     _ = sessions.join_next(), if !sessions.is_empty() => {}
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
+                        let _ = stream.set_nodelay(true);
                         let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                         let paths = paths.clone();
                         let service = service.clone();

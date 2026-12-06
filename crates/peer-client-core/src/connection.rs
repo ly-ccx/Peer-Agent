@@ -381,6 +381,11 @@ impl HostConnectionPool {
             .await
             {
                 Ok(Ok(route)) => route,
+                Ok(Err(Error::Revoked)) => {
+                    paired.route = None;
+                    paired.retired = true;
+                    return Err(Error::Revoked);
+                }
                 Ok(Err(failure)) => {
                     error = failure;
                     continue;

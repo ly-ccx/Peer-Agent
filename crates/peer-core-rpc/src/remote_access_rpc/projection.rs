@@ -132,11 +132,12 @@ impl Journal {
 }
 
 impl RemoteAccess {
-    pub(super) async fn refresh_projection(&self) -> Result<()> {
+    pub(super) async fn refresh_projection(&self, force: bool) -> Result<()> {
         let mut journal = self.projection.lock().await;
-        if journal
-            .refresh_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
+        if !force
+            && journal
+                .refresh_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
         {
             return Ok(());
         }
@@ -211,7 +212,7 @@ impl RemoteAccess {
     }
 
     pub(super) async fn sync_projection(&self, since: Option<u64>) -> Result<RemoteResponse> {
-        self.refresh_projection().await?;
+        self.refresh_projection(since.is_none()).await?;
         let reply = self.projection.lock().await.response(since)?;
         if serde_json::to_vec(&reply)
             .map_err(|_| Error::Invalid)?
@@ -224,7 +225,7 @@ impl RemoteAccess {
     }
 
     pub(super) async fn push_envelopes(&self, id: Uuid, since: u64) -> Result<Vec<PushEnvelope>> {
-        self.refresh_projection().await?;
+        self.refresh_projection(false).await?;
         let journal = self.projection.lock().await;
         Ok(journal
             .state

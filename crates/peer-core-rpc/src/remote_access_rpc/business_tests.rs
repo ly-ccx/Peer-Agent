@@ -379,6 +379,41 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         .await;
         assert!(matches!(readonly,RemoteResponse::Rejected(error)
             if error.host_code.as_deref() == Some("CONVERSATION_HANDED_OFF_READONLY")));
+
+        use peer_protocol::{LocalAccessLevel, runtime_harness::RuntimeBinding};
+        use peer_runtime::{harness::CodexLease, manifest::RuntimeInstanceStore};
+
+        // Park an actual admitted Codex app-server fixture in the same global
+        // pool used by the daemon. The remote response must empty that slot.
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Codex,
+            instance_id: Some("d3-codex".into()),
+            ..Default::default()
+        };
+        let instance = RuntimeInstanceStore::new(home.path())
+            .freeze(Some(&binding))
+            .unwrap();
+        let cwd = home.path().join("bots/D3 Fixture");
+        let lease = CodexLease::acquire(
+            home.path(),
+            &cwd,
+            &instance,
+            &binding,
+            LocalAccessLevel::RestrictedLocal,
+        )
+        .await
+        .unwrap();
+        lease.finish(true).await.unwrap();
+        let released = remote(
+            &mut channel,
+            &mut wire,
+            RemoteRequest::ReleaseRuntimePool {
+                instance_id: Some("d3-codex".into()),
+            },
+        )
+        .await;
+        assert!(matches!(released,RemoteResponse::RuntimeReleased(receipt)
+            if receipt.released_count == 1 && receipt.skipped_busy_count == 0));
     }
 
     let push = PushSubscription {
@@ -400,7 +435,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
     );
 
     let revoke = Instant::now();
-    let (response, disconnected) = tokio::join!(
+    let (response, (disconnected, disconnect_elapsed)) = tokio::join!(
         remote(
             &mut admin,
             &mut admin_wire,
@@ -408,9 +443,11 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
                 device_id: PHONE.into()
             }
         ),
-        timeout(DEADLINE, wire.receive()),
+        async {
+            let disconnected = timeout(DEADLINE, wire.receive()).await;
+            (disconnected, revoke.elapsed())
+        },
     );
-    let disconnect_elapsed = revoke.elapsed();
     assert!(matches!(response, RemoteResponse::DeviceRevocation(receipt) if receipt.revoked));
     assert!(disconnected.unwrap().is_err());
     assert!(
@@ -802,14 +839,15 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
         }),
     )
     .await;
+    assert!(
+        matches!(response, RemoteResponse::Stop(StopReceipt::Stopped { .. })),
+        "Core did not confirm the direct turn was stopped: {}",
+        serde_json::to_string(&response).unwrap()
+    );
     timeout(Duration::from_millis(500), model.disconnected.notified())
         .await
-        .unwrap();
+        .expect("fixture HTTP stream did not close after Stop");
     let elapsed = start.elapsed();
-    assert!(matches!(
-        response,
-        RemoteResponse::Stop(StopReceipt::Stopped { .. })
-    ));
     assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
     println!(
         "D3 approval/Stop: {} encrypted push bytes, running turn stopped in {elapsed:?}",

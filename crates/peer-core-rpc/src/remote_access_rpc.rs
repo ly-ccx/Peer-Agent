@@ -300,7 +300,7 @@ impl RemoteAccess {
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
-                        _ = access.refresh_projection() => {}
+                        _ = access.refresh_projection(false) => {}
                     }
                 }
             }
