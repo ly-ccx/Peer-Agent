@@ -131,7 +131,6 @@ impl ProjectAgentRunner {
             reply_text: String::new(),
             segments: vec![],
             model_spans: vec![],
-            prior_work_trace: None,
         });
         let mut content = TurnContent::default();
         let turn = async {
