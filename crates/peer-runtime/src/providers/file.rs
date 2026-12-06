@@ -63,20 +63,11 @@ impl RunGuard {
         }
         #[cfg(unix)]
         {
-            use rustix::fs::OFlags as O;
             let Some(parent) = path.parent() else {
                 return target::directory(path);
             };
             let directory = target::directory(parent)?;
-            let leaf = path.file_name().ok_or(HostError("invalid_path"))?;
-            rustix::fs::openat(
-                &directory,
-                leaf,
-                O::RDONLY | O::NOFOLLOW | O::CLOEXEC | O::NONBLOCK,
-                rustix::fs::Mode::empty(),
-            )
-            .map(std::fs::File::from)
-            .map_err(|_| HostError("file_unavailable"))
+            open_child(&directory, path)
         }
         #[cfg(windows)]
         {
@@ -98,6 +89,19 @@ impl RunGuard {
         self.cancel()?;
         self.runtime.block_on(self.port.check())
     }
+}
+#[cfg(unix)]
+fn open_child(directory: &std::fs::File, path: &Path) -> Result<std::fs::File, HostError> {
+    use rustix::fs::OFlags as O;
+    let leaf = path.file_name().ok_or(HostError("invalid_path"))?;
+    rustix::fs::openat(
+        directory,
+        leaf,
+        O::RDONLY | O::NOFOLLOW | O::CLOEXEC | O::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|_| HostError("file_unavailable"))
 }
 fn open_file(path: &Path) -> Result<std::fs::File, HostError> {
     #[cfg(unix)]

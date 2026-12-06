@@ -1,5 +1,6 @@
 //! Actual ordinary production Host with real HTTP and original canonical Stores.
 use super::*;
+pub(super) mod batch_search;
 mod retry;
 use crate::model::{
     ModelConfig,
