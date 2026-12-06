@@ -64,6 +64,18 @@ impl SessionSupervisor {
         plan: &mut Value,
         paths: &[&Path],
     ) -> Result<bool, ProjectError> {
+        if !self.reserve_worktree_operation(plan, paths)? {
+            return Ok(false);
+        }
+        self.allow_worktree_dispatch(plan)?;
+        Ok(true)
+    }
+
+    pub(super) fn reserve_worktree_operation(
+        &self,
+        plan: &Value,
+        paths: &[&Path],
+    ) -> Result<bool, ProjectError> {
         let operation = Self::read_worktree_operation(plan)?;
         let owner = Self::operation_resource(plan, &operation)?;
         let scopes: Vec<_> = paths
@@ -85,12 +97,12 @@ impl SessionSupervisor {
                 &operation.started_at,
             )
             .map_err(|error| ProjectError::code(error.code()))?;
-        if result["allowed"] != true {
-            return Ok(false);
-        }
+        Ok(result["allowed"] == true)
+    }
+
+    pub(super) fn allow_worktree_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
         plan["worktreeOperation"]["dispatchAllowed"] = json!(true);
-        self.write_plan(plan)?;
-        Ok(true)
+        self.write_plan(plan)
     }
 
     pub(super) fn protect_worktree_operation(&self, plan: &Value) -> Result<(), ProjectError> {

@@ -280,3 +280,159 @@ impl PreparedEffect for Effect {
         }))
     }
 }
+
+/// A private bridge callback, a host approval, and a checked launcher must all
+/// refer to this same action. The CLI callback token authenticates transport.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShellBinding {
+    run: String,
+    attempt: String,
+    lease: String,
+    session: String,
+    tool_use: String,
+    param_hash: String,
+    worktree: String,
+    policy_epoch: u64,
+    egress_revision: u64,
+}
+
+#[cfg(test)]
+pub(super) struct ShellTicket {
+    binding: Option<ShellBinding>,
+    expires: tokio::time::Instant,
+}
+
+#[cfg(test)]
+impl ShellTicket {
+    pub(super) fn consume(
+        &mut self,
+        binding: &ShellBinding,
+        current: &peer_sandbox::claude_shell_gate::ClaudeShellAdmissionInput<'_>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        use peer_sandbox::claude_shell_gate::{
+            ClaudeShellAdmission, evaluate_claude_shell_admission,
+        };
+        self.binding.take().as_ref() == Some(binding)
+            && tokio::time::Instant::now() < self.expires
+            && !cancel.is_cancelled()
+            && evaluate_claude_shell_admission(current) == ClaudeShellAdmission::Allowed
+    }
+}
+
+pub(super) fn shell_param_hash(callback: &hook::Request) -> Option<String> {
+    let args = callback.tool_input.as_object()?;
+    if callback.tool_name != "Bash"
+        || !args.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "command" | "description" | "timeout" | "run_in_background"
+            )
+        })
+        || !args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| {
+                !command.is_empty() && command.len() <= 4096 && !command.contains('\0')
+            })
+        || args
+            .get("run_in_background")
+            .is_some_and(|value| value != false)
+        || args
+            .get("description")
+            .is_some_and(|value| !value.is_string())
+        || args
+            .get("timeout")
+            .is_some_and(|value| !value.as_u64().is_some_and(|ms| (1..=600_000).contains(&ms)))
+    {
+        return None;
+    }
+    super::super::approval::digest(&callback.tool_input)
+}
+
+#[cfg(test)]
+pub(super) fn shell_binding(
+    callback: &hook::Request,
+    frozen: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+    lease: &str,
+    epoch: u64,
+    egress_revision: u64,
+) -> Option<ShellBinding> {
+    if lease.is_empty() || epoch == 0 || egress_revision == 0 {
+        return None;
+    }
+    Some(ShellBinding {
+        run: frozen.run_id.clone(),
+        attempt: frozen.attempt_id.clone(),
+        lease: lease.into(),
+        session: callback.session_id.clone(),
+        tool_use: callback.tool_use_id.clone(),
+        param_hash: shell_param_hash(callback)?,
+        worktree: frozen.worktree_id.clone()?,
+        policy_epoch: epoch,
+        egress_revision,
+    })
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+    use peer_sandbox::{
+        claude_shell_gate::{ClaudeShellAdmissionInput, CredentialIsolation, PermissionTier},
+        sandbox::SandboxAvailability,
+    };
+
+    #[tokio::test]
+    async fn verified_fixture_ticket_is_one_use_and_bound_to_the_current_action() {
+        let frozen = serde_json::from_value(json!({
+            "runRuntimeKind":"claude_code", "runtimeInstanceId":"fixture",
+            "model":null, "effort":null, "profileRevision":null, "accountScope":null,
+            "accountUsageRevision":null, "worktreeId":"fixture-worktree",
+            "runId":"run", "turnId":"turn", "attemptId":"attempt",
+        }))
+        .unwrap();
+        let request = |command| hook::Request {
+            session_id: "session".into(),
+            cwd: "/worktree".into(),
+            hook_event_name: "PreToolUse".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: "tool".into(),
+            tool_input: json!({"command":command}),
+        };
+        let binding = shell_binding(&request("echo allowed"), &frozen, "lease", 1, 1).unwrap();
+        let make = || ShellTicket {
+            binding: Some(binding.clone()),
+            expires: tokio::time::Instant::now() + hook::REVIEW_BUDGET,
+        };
+        let proof = ClaudeShellAdmissionInput {
+            permission: PermissionTier::Ask,
+            sandbox: &SandboxAvailability::VerifiedFull,
+            worktree_verified: true,
+            private_approval_bridge_verified: true,
+            egress_binding_verified: true,
+            credentials: CredentialIsolation::VerifiedGateway,
+            single_use_launch_ticket_verified: true,
+        };
+        let cancel = CancellationToken::new();
+        let mut ticket = make();
+        assert!(ticket.consume(&binding, &proof, &cancel));
+        assert!(!ticket.consume(&binding, &proof, &cancel));
+        for other in [
+            shell_binding(&request("echo changed"), &frozen, "lease", 1, 1).unwrap(),
+            shell_binding(&request("echo allowed"), &frozen, "other-lease", 1, 1).unwrap(),
+            shell_binding(&request("echo allowed"), &frozen, "lease", 2, 1).unwrap(),
+            shell_binding(&request("echo allowed"), &frozen, "lease", 1, 2).unwrap(),
+        ] {
+            let mut ticket = make();
+            assert!(!ticket.consume(&other, &proof, &cancel));
+            assert!(!ticket.consume(&binding, &proof, &cancel));
+        }
+        let mut expired = make();
+        expired.expires = tokio::time::Instant::now();
+        assert!(!expired.consume(&binding, &proof, &cancel));
+        let mut revoked = make();
+        cancel.cancel();
+        assert!(!revoked.consume(&binding, &proof, &cancel));
+    }
+}

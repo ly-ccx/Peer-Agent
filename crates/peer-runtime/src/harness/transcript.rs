@@ -145,15 +145,20 @@ impl HarnessTranscript {
         id: &str,
         tool: &str,
         allowed: bool,
+        shell_denial: Option<(&str, Option<&str>)>,
     ) -> Result<(), &'static str> {
         let at = crate::capability::now();
         let receipt = Self::id(f, "claude-hook")?;
-        let message = json!({
+        let mut message = json!({
             "id":format!("{receipt}-{id}"),"kind":"direct_tool_step","role":"assistant","content":"",
             "turnId":f.turn_id,"runtimeIdentity":f,"runtimeProtocol":{
                 "phase":"permission","toolCallId":id,"tool":tool,"status":if allowed { "allowed" } else { "denied" },
             },
         });
+        if let Some((reason, param_hash)) = shell_denial {
+            message["runtimeProtocol"]["denialReason"] = json!(reason);
+            message["runtimeProtocol"]["paramHash"] = json!(param_hash);
+        }
         self.store
             .append_message_idempotent(&self.conversation, &message, &at, None)
             .map(|_| ())

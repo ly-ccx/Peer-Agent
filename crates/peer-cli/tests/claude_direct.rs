@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![forbid(unsafe_code)]
 
 use peer_core_rpc::{DaemonClient, read_daemon_descriptor};
 use serde_json::{Value, json};
@@ -250,6 +251,18 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
         true
     );
 
+    let status = call(&mut client, "sandbox.status", json!({})).await;
+    assert_eq!(
+        status["claudeShell"]["denialReason"],
+        "runtime_sandbox_unavailable"
+    );
+    assert_eq!(
+        status["claudeShell"]["checks"].as_object().unwrap().len(),
+        6
+    );
+    let hooks = call(&mut client, "sandbox.hooks.list", json!({})).await;
+    assert_eq!(hooks["layers"].as_array().unwrap().len(), 3);
+
     submit(&mut client, ws, "allow").await;
     let live = activity(&mut client, &data, "allow", "responding").await;
     assert_eq!(live["replyText"], "live ");
@@ -281,6 +294,30 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
     let first = trace(&workspace, "allow");
     assert_eq!(first["config"], json!(a));
     assert_cleanup(&first);
+
+    submit(&mut client, ws, "shell-denied").await;
+    let done = activity(&mut client, &data, "shell-denied", "done").await;
+    assert_eq!(done["replyText"], "shell-denied");
+    assert!(!workspace.join("shell-sentinel").exists());
+    let history = peer_store::ConversationStore::new(&data)
+        .read_execution_history(conversation)
+        .unwrap();
+    let shell_denials: Vec<_> = history
+        .history
+        .messages
+        .iter()
+        .map(|row| &row["runtimeProtocol"])
+        .filter(|step| step["denialReason"] == "runtime_sandbox_unavailable")
+        .collect();
+    assert_eq!(shell_denials.len(), 2);
+    assert_eq!(
+        shell_denials
+            .iter()
+            .filter(|step| step["paramHash"].is_string())
+            .count(),
+        1
+    );
+    assert_cleanup(&trace(&workspace, "shell-denied"));
 
     submit(&mut client, ws, "deny").await;
     let live = activity(&mut client, &data, "deny", "responding").await;
@@ -407,7 +444,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
         .lines()
         .map(|row| serde_json::from_str(row).unwrap())
         .collect();
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 9);
     for row in rows {
         assert_eq!(row["runtimeKind"], "claude_code");
         assert_eq!(row["botId"], ws);

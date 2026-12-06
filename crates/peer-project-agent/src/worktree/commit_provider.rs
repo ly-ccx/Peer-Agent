@@ -8,6 +8,9 @@ use peer_runtime::{
         CapabilityProvider, EffectAdmission, EffectFuture, EffectOutcome, PreparedEffect,
         ProviderCall,
     },
+    sandbox_runtime::{
+        Action, HookPhase, LifecycleIdentity, RuntimeSandboxFacade, ScanInput, digest,
+    },
 };
 use std::path::Component;
 
@@ -17,11 +20,22 @@ pub(crate) const TASK_COMMIT_CAPABILITY: &str = "local.git.commit_task";
 pub(crate) struct TaskCommitProvider {
     adapter: GoalWorktreeAdapter,
     binding: Value,
+    run_id: String,
+    attempt_id: String,
 }
 
 impl TaskCommitProvider {
-    pub(crate) fn new(adapter: GoalWorktreeAdapter, binding: Value) -> Self {
-        Self { adapter, binding }
+    pub(crate) fn new(
+        adapter: GoalWorktreeAdapter,
+        binding: Value,
+        runtime: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+    ) -> Self {
+        Self {
+            adapter,
+            binding,
+            run_id: runtime.run_id.clone(),
+            attempt_id: runtime.attempt_id.clone(),
+        }
     }
 
     fn path(&self, field: &str) -> Result<&Path, HostError> {
@@ -122,6 +136,74 @@ impl CapabilityProvider for TaskCommitProvider {
     }
 }
 
+/// Git writes candidate blobs, trees and the commit as loose objects in the
+/// private overlay. Promote them only after exact-tree scanning and admission.
+fn publish_loose_objects(private: &Path, shared: &Path) -> io::Result<()> {
+    for directory in fs::read_dir(private)? {
+        let directory = directory?;
+        let prefix = directory.file_name();
+        let valid_prefix = prefix.to_str().is_some_and(|prefix| {
+            prefix.len() == 2 && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if !valid_prefix || !directory.file_type()?.is_dir() {
+            return Err(io::Error::other("unexpected Git object directory"));
+        }
+        let target = shared.join(prefix);
+        fs::create_dir_all(&target)?;
+        if target.canonicalize()? != target {
+            return Err(io::Error::other("Git object directory changed"));
+        }
+        for object in fs::read_dir(directory.path())? {
+            let object = object?;
+            let name = object.file_name();
+            let valid_object = name.to_str().is_some_and(|name| {
+                matches!(name.len(), 38 | 62) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            if !valid_object || !object.file_type()?.is_file() {
+                return Err(io::Error::other("unexpected Git loose object"));
+            }
+            let destination = target.join(name);
+            if destination
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            {
+                continue;
+            }
+            let mut file = tempfile::NamedTempFile::new_in(&target)?;
+            io::copy(&mut fs::File::open(object.path())?, &mut file)?;
+            file.as_file().sync_all()?;
+            match file.persist_noclobber(&destination) {
+                Ok(_) => (),
+                Err(error)
+                    if error.error.kind() == io::ErrorKind::AlreadyExists
+                        && destination
+                            .symlink_metadata()
+                            .is_ok_and(|meta| meta.is_file()) => {}
+                Err(error) => return Err(error.error),
+            }
+        }
+    }
+    Ok(())
+}
+
+struct IndexLock(PathBuf);
+
+impl IndexLock {
+    fn install(mut self, index: &Path) -> Result<(), HostError> {
+        let path = std::mem::take(&mut self.0);
+        fs::rename(path, index).map_err(|_| HostError("execution_outcome_unknown"))?;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
 struct TaskCommit {
     provider: TaskCommitProvider,
     args: Value,
@@ -134,6 +216,7 @@ impl TaskCommit {
         cancel: &CancellationToken,
         port: &EffectAdmission,
         runtime: &tokio::runtime::Handle,
+        call: &ProviderCall,
     ) -> EffectOutcome {
         let result = (|| -> Result<Value, HostError> {
             let common = self.provider.path("repoCommonDir")?;
@@ -171,38 +254,145 @@ impl TaskCommit {
                 .into_iter()
                 .chain(paths)
                 .collect::<Vec<_>>();
-            let uncertain = |_| HostError("execution_outcome_unknown");
-            local_checkout_git(tree, &git_add).map_err(uncertain)?;
-            if staged()
-                .map_err(|_| HostError("execution_outcome_unknown"))?
-                .is_empty()
-            {
+            let home = &self.provider.adapter.data_home;
+            let dir = tempfile::tempdir_in(home)
+                .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            let private = dir.path().join("index");
+            let git_dir = git_path(tree, "--absolute-git-dir")
+                .ok_or(HostError("worktree_identity_mismatch"))?;
+            let index = git_dir.join("index");
+            let original_index =
+                fs::read(&index).map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            if !index.symlink_metadata().is_ok_and(|meta| meta.is_file()) || !staged()?.is_empty() {
+                return Err(HostError("worktree_git_index_not_empty"));
+            }
+            let branch = local_checkout_git(tree, &["symbolic-ref", "HEAD"])
+                .map_err(|_| HostError("worktree_identity_mismatch"))?;
+            let expected_branch = self.provider.binding["branch"]
+                .as_str()
+                .ok_or(HostError("worktree_identity_mismatch"))?;
+            if branch != format!("refs/heads/{expected_branch}") {
+                return Err(HostError("worktree_identity_mismatch"));
+            }
+            let private_objects = dir.path().join("objects");
+            let shared_objects = common.join("objects");
+            fs::create_dir(&private_objects)
+                .map_err(|_| HostError("worktree_git_candidate_unavailable"))?;
+            if shared_objects.canonicalize().as_deref().ok() != Some(shared_objects.as_path()) {
+                return Err(HostError("worktree_git_candidate_unavailable"));
+            }
+            let environment = GitEnvironment {
+                index: Some(&private),
+                object_overlay: Some((&private_objects, &shared_objects)),
+            };
+            let private_git = |args: &[&str]| {
+                local_checkout_output_with_environment(tree, args, environment)
+                    .and_then(git_result)
+                    .map_err(|_| HostError("worktree_git_candidate_unavailable"))
+            };
+            private_git(&["read-tree", &before])?;
+            let base_tree = private_git(&["write-tree"])?;
+            private_git(&git_add)?;
+            let candidate = private_git(&["write-tree"])?;
+            if base_tree == candidate {
                 return Ok(json!({"status":"nothing_to_commit","commitSha":before}));
             }
-            runtime
-                .block_on(port.check())
-                .map_err(|_| HostError("execution_outcome_unknown"))?;
-            self.provider
-                .check_tree()
-                .map_err(|_| HostError("execution_outcome_unknown"))?;
-            if resolve_commit(tree, "HEAD").as_ref() != Some(&before) {
-                return Err(HostError("execution_outcome_unknown"));
+            let objects = hook_scan::candidate(tree, &base_tree, &candidate, environment);
+            let message = self.args["message"]
+                .as_str()
+                .expect("validated commit message");
+            let views = objects.as_ref().map(|blobs| {
+                blobs
+                    .iter()
+                    .map(Vec::as_slice)
+                    .chain([message.as_bytes()])
+                    .collect::<Vec<_>>()
+            });
+            let owner = port
+                .execution_owner()
+                .ok_or(HostError("execution_admission_closed"))?;
+            let lease = format!("{}:{}", owner.host_id, owner.acquired_at);
+            RuntimeSandboxFacade::check_hook(
+                home,
+                LifecycleIdentity {
+                    run: &self.provider.run_id,
+                    attempt: &self.provider.attempt_id,
+                    lease: &lease,
+                    effect: call.tool_call_id(),
+                },
+                HookPhase::PreCommit,
+                digest(format!("{before}:{candidate}:{message}").as_bytes()),
+                Action::Commit {
+                    candidate: views
+                        .as_deref()
+                        .map_or(ScanInput::Unavailable, ScanInput::Frozen),
+                    gate_verified: true,
+                },
+                cancel,
+            )
+            .map_err(HostError)?;
+            self.provider.check_tree()?;
+            private_git(&git_add)?;
+            if private_git(&["write-tree"])? != candidate {
+                return Err(HostError("worktree_git_candidate_changed"));
+            }
+            let commit = private_git(&["commit-tree", &candidate, "-p", &before, "-m", message])?;
+            if !valid_oid(&commit) {
+                return Err(HostError("worktree_git_candidate_unavailable"));
+            }
+            runtime.block_on(port.check())?;
+            let mut lock = tempfile::NamedTempFile::new_in(&git_dir)
+                .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            io::copy(
+                &mut fs::File::open(&private)
+                    .map_err(|_| HostError("worktree_git_index_unavailable"))?,
+                &mut lock,
+            )
+            .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            lock.as_file()
+                .sync_all()
+                .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            let index_lock = git_dir.join("index.lock");
+            let lock = lock
+                .into_temp_path()
+                .persist_noclobber(&index_lock)
+                .map(|()| IndexLock(index_lock))
+                .map_err(|_| HostError("worktree_git_operation_pending"))?;
+            if !verify_binding(&self.provider.binding)
+                || fs::read(&index).ok().as_ref() != Some(&original_index)
+                || local_checkout_git(tree, &["symbolic-ref", "HEAD"])
+                    .ok()
+                    .as_ref()
+                    != Some(&branch)
+                || resolve_commit(tree, "HEAD").as_ref() != Some(&before)
+            {
+                return Err(HostError("worktree_git_candidate_changed"));
+            }
+            runtime.block_on(port.check())?;
+            if cancel.is_cancelled() {
+                return Err(HostError("CANCELLED"));
+            }
+            publish_loose_objects(&private_objects, &shared_objects)
+                .map_err(|_| HostError("worktree_git_object_publish_failed"))?;
+            runtime.block_on(port.check())?;
+            if cancel.is_cancelled() {
+                return Err(HostError("CANCELLED"));
             }
             local_checkout_git(
                 tree,
                 &[
-                    "commit",
-                    "--no-gpg-sign",
-                    "--no-verify",
+                    "update-ref",
                     "-m",
-                    self.args["message"].as_str().unwrap(),
+                    "Peer task commit",
+                    &branch,
+                    &commit,
+                    &before,
                 ],
             )
-            .map_err(uncertain)?;
-            let commit =
-                resolve_commit(tree, "HEAD").ok_or(HostError("execution_outcome_unknown"))?;
+            .map_err(|_| HostError("execution_outcome_unknown"))?;
+            lock.install(&index)?;
             if self.provider.check_tree().is_err()
-                || resolve_commit(tree, "HEAD^").as_ref() != Some(&before)
+                || resolve_commit(tree, "HEAD").as_ref() != Some(&commit)
             {
                 return Err(HostError("execution_outcome_unknown"));
             }
@@ -253,7 +443,7 @@ impl PreparedEffect for TaskCommit {
     }
     fn start(
         mut self: Box<Self>,
-        _: ProviderCall,
+        call: ProviderCall,
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         let port = self
@@ -262,7 +452,7 @@ impl PreparedEffect for TaskCommit {
             .ok_or(HostError("execution_admission_closed"))?;
         let runtime = tokio::runtime::Handle::current();
         Ok(Box::pin(async move {
-            tokio::task::spawn_blocking(move || self.run(&cancel, &port, &runtime))
+            tokio::task::spawn_blocking(move || self.run(&cancel, &port, &runtime, &call))
                 .await
                 .unwrap_or_else(|_| EffectOutcome::failed("execution_outcome_unknown"))
         }))

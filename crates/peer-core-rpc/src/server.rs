@@ -1530,6 +1530,9 @@ impl ServerContext {
         if let Some(operation) = method.strip_prefix("runtime.instances.") {
             return crate::runtime_rpc::instances(self, operation, params).await;
         }
+        if let Some(operation) = method.strip_prefix("sandbox.") {
+            return crate::sandbox_rpc::handle(operation, params).await;
+        }
         match method {
             "core.ping" => {
                 let parsed: PingParams = if params.is_null() {

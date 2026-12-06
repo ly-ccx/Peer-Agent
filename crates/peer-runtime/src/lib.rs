@@ -45,6 +45,7 @@ pub mod one_time_approval;
 pub mod principal;
 pub mod providers;
 pub mod recorder;
+pub mod sandbox_runtime;
 pub mod session_control;
 pub mod session_host;
 pub mod subscription_quota;

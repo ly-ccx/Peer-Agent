@@ -32,6 +32,7 @@ mod project_matter;
 pub mod protocol;
 mod routines;
 mod runtime_rpc;
+mod sandbox_rpc;
 pub mod server;
 mod transport;
 mod vault;

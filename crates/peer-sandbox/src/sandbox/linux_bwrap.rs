@@ -68,6 +68,7 @@ pub(super) async fn probe() -> SandboxProbe {
                 reason: SandboxLimitation::BubblewrapNetworkRelayAndSeccompUnverified,
             },
             passed: Default::default(),
+            cancel_stop_micros: None,
         }
     } else {
         unavailable(SandboxLimitation::KernelProbeFailed)
@@ -97,5 +98,6 @@ fn unavailable(reason: SandboxLimitation) -> SandboxProbe {
     SandboxProbe {
         availability: SandboxAvailability::Unavailable { reason },
         passed: Default::default(),
+        cancel_stop_micros: None,
     }
 }

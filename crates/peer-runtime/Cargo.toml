@@ -13,6 +13,7 @@ process-wrap = { version = "=9.0.0", default-features = false, features = ["toki
 tempfile = "3.23.0"
 same-file = "1"
 peer-computer-use = { path = "../peer-computer-use" }
+peer-sandbox = { path = "../peer-sandbox" }
 peer-browser = { path = "../peer-browser" }
 async-trait = "0.1"
 peer-store = { path = "../peer-store" }

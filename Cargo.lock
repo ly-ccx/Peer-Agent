@@ -2920,6 +2920,7 @@ dependencies = [
  "peer-browser",
  "peer-computer-use",
  "peer-protocol",
+ "peer-sandbox",
  "peer-store",
  "percent-encoding",
  "process-wrap",
