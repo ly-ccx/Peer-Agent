@@ -408,6 +408,8 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   assert.equal(await modal.locator('[data-cost-basis="subscriptionEquivalentByCurrency"]').count(), 0);
   const close = modal.getByRole('button', { name: '关闭', exact: true });
   await close.focus();
+  // The methodology tooltip owns Escape until its blur dismissal completes.
+  await explanation.waitFor({ state: 'detached' });
   await close.dispatchEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
   await modal.waitFor({ state: 'detached' });
   assert.ok(await trigger.evaluate(button => document.activeElement === button));
