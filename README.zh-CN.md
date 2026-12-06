@@ -9,7 +9,7 @@
 
 给代码仓库或工作目录绑定自己的 **项目 Bot**，让它延续项目规则、关键决定和历史。Bot 可按当前授权使用文件、命令、网页以及已连接的 Skill 和 MCP 工具，直接处理或委派给后台执行者。
 
-> 本指南介绍 0.1 预览版。本分支准备的候选版本为 beta 通道 **`0.1.0-rc.52`**。稳定版 `0.0.18` 使用经典界面。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
+> 本指南介绍 0.1 预览版。本分支准备的候选版本为 beta 通道 **`0.1.0-rc.53`**。稳定版 `0.0.18` 使用经典界面。可用的安装包和对应说明见 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases)。
 
 <a id="-任务流流转继承追问"></a>
 
@@ -124,9 +124,9 @@ peer skills save-from-prompt --help
 
 文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
-为 Bot 选择 Peer 内置引擎、本机 Codex App-Server、本机 Claude Code 或已配置的 ACP 代理。可在桌面输入区为下一轮临时切换可用引擎，Claude Code 工具操作可在 Peer 中审批。[执行引擎指南](docs/docs.html#execution-engines)
+为 Bot 选择 Peer 内置引擎、本机 Codex App-Server、本机 Claude Code 或已配置的 ACP 代理。可在桌面输入区为下一轮临时切换可用引擎，Codex 与 Claude Code 需要批准的工具操作可在 Peer 中审批。[执行引擎指南](docs/docs.html#execution-engines)
 
-点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」，查看配额窗口、重置时间、活动图与渠道预算。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](docs/docs.html#usage-quotas)
+点桌面侧栏底部「设置」旁的折线图标，打开「额度与用量」，查看配额窗口、重置时间、每日活动与渠道预算。在「设置 → 使用统计」可进一步查看趋势、热力图和归因明细。内置离线价格目录分别汇总 USD 和 CNY。授权读取本机 Codex 或 Claude Code 日志后，可查看单独标注的订阅用量折算参考。[用量与预算指南](docs/docs.html#usage-quotas)
 
 ## 开发与扩展
 
