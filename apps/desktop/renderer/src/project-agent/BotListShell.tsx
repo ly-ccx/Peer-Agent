@@ -950,6 +950,12 @@ export function BotListShell({
                     onOpenGlobalPlugins={onOpenCapabilities}
                   />
                   {isGlobalBotProfile(opened.profile) ? <span ref={setNewConversationTarget} /> : null}
+                </>
+              )}
+              {splitRun && <button className="matter-ghost" onClick={() => { setSplitRun(false); setNav(current => navigateTo(current,{kind:'bot',workspaceId:opened.workspaceId})); }}>{isZh?'查看任务书':'View dossier'}</button>}
+              <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
+              {!matterTarget && !activeTaskSessionId ? (
+                <>
                   <button
                     ref={profileButtonRef}
                     type="button"
@@ -967,9 +973,7 @@ export function BotListShell({
                   <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
                   <BotResourceButton isZh={isZh} />
                 </>
-              )}
-              {splitRun && <button className="matter-ghost" onClick={() => { setSplitRun(false); setNav(current => navigateTo(current,{kind:'bot',workspaceId:opened.workspaceId})); }}>{isZh?'查看任务书':'View dossier'}</button>}
-              <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
+              ) : null}
             </header>
             <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
               <div className="bot-main-stage-convo">

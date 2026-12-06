@@ -70,6 +70,14 @@ test('机器人列表文案在中英文里都有', () => {
   assert.equal(zh.t('projectAgent.list.nameInvalid'), '这个名字不能用');
 });
 
+test('主聊天顶栏依次渲染能力、工作现场、历史任务和工作区', () => {
+  const shell = readFileSync(shellUrl, 'utf8');
+  const headerStart = shell.indexOf('<header className={`bot-main-head');
+  const header = shell.slice(headerStart, shell.indexOf('</header>', headerStart));
+  assert.match(header, /<BotCapabilitiesButton\s+mode="bot"[\s\S]*ref=\{setWorkPanelTarget\}[\s\S]*data-profile-drawer="b2-16"[\s\S]*<BotResourceButton/);
+  assert.equal(header.match(/ref=\{setWorkPanelTarget\}/g)?.length, 1, 'task and main headers retain the same portal slot');
+});
+
 test('额度入口紧邻设置，关闭时不挂载弹窗，设置链接直达使用统计', () => {
   const shell = readFileSync(shellUrl, 'utf8');
   const app = readFileSync(appUrl, 'utf8');
