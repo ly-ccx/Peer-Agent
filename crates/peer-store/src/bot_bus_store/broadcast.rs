@@ -160,21 +160,24 @@ impl BusTransaction<'_> {
             .map_err(|_| wire::INVALID)?;
         let ids = std::str::from_utf8(&ids).map_err(|_| wire::INVALID)?;
         let mut query = self.sql.prepare_cached(
-            "SELECT target.value, existing.id, existing.coalesced,
+            "WITH admission AS NOT MATERIALIZED (
+                SELECT target.value AS recipient, existing.id, existing.coalesced,
                     existing.id IS NULL AND EXISTS (
                         SELECT 1 FROM bus_deliveries INDEXED BY delivery_inbox
                         WHERE recipient=target.value AND expires>?4
                           AND state IN ('pending','delivering','awaiting_async_reply')
-                        LIMIT 1 OFFSET 63)
-             FROM json_each(?1) AS target
-             LEFT JOIN bus_deliveries existing ON existing.id=CASE WHEN EXISTS (
-                 SELECT 1 FROM bus_deliveries INDEXED BY delivery_merge
-                 WHERE topic=?2 AND correlation=?3 AND state='pending') THEN (
-                 SELECT d.id FROM bus_deliveries d INDEXED BY delivery_merge
-                 JOIN bus_messages m ON m.id=d.message
-                 WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
-                   AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
-                   AND m.issuer=?6 ORDER BY d.ready,d.id LIMIT 1) END",
+                        LIMIT 1 OFFSET 63) AS full
+                FROM json_each(?1) AS target
+                LEFT JOIN bus_deliveries existing ON existing.id=CASE WHEN EXISTS (
+                    SELECT 1 FROM bus_deliveries INDEXED BY delivery_merge
+                    WHERE topic=?2 AND correlation=?3 AND state='pending') THEN (
+                    SELECT d.id FROM bus_deliveries d INDEXED BY delivery_merge
+                    JOIN bus_messages m ON m.id=d.message
+                    WHERE d.recipient=target.value AND d.topic=?2 AND d.correlation=?3
+                      AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4
+                      AND m.issuer=?6 ORDER BY d.ready,d.id LIMIT 1) END
+             )
+             SELECT recipient,id,coalesced,full FROM admission WHERE id IS NOT NULL OR full",
         )?;
         let mut rows = query.query(params![
             ids,

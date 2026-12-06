@@ -2768,15 +2768,18 @@ impl ProjectAgentRunner {
         model: Option<&NativeModel>,
         verifier: Option<&NativeModel>,
         admission: TurnAdmission<'_>,
-        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+        selection: &crate::host::DirectRuntimeSelection,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
-        if let Some(binding) = binding
-            .filter(|binding| binding.kind == peer_protocol::runtime_harness::RuntimeKind::Codex)
-        {
-            return self
-                .run_codex_turn(opts, binding, admission.retry_turn, cancel)
-                .await;
+        use peer_protocol::runtime_harness::RuntimeKind;
+        match selection.binding.kind {
+            RuntimeKind::Codex => {
+                return self
+                    .run_codex_turn(opts, selection, admission.retry_turn, cancel)
+                    .await;
+            }
+            RuntimeKind::Peer => {}
+            _ => return Err(ProjectError::code("runtime_execution_driver_pending")),
         }
         let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
         self.run_turn_with_verifier(opts, model, verifier, admission, cancel)

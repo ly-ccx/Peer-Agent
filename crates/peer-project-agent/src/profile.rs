@@ -708,6 +708,15 @@ impl BotProfileStore {
         if let Some(binding) = &binding {
             peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
                 .map_err(ProjectError::code)?;
+            if binding.instance_id.is_some() {
+                let home = self
+                    .projects_dir
+                    .parent()
+                    .ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
+                peer_runtime::manifest::RuntimeInstanceStore::new(home)
+                    .freeze(Some(binding))
+                    .map_err(|error| ProjectError::code(error.code))?;
+            }
             if binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer
                 && (binding.model.is_some() || binding.effort.is_some())
             {

@@ -1,4 +1,5 @@
-//! Resolve the two supported local engines and the PATH their wrappers inherit.
+//! Resolve manifest-declared executables and the PATH their wrappers inherit.
+use peer_protocol::runtime_manifest::RuntimeDiscoverySpec;
 use std::{
     collections::HashSet,
     env,
@@ -16,19 +17,14 @@ pub(super) enum EngineCli {
 }
 
 impl EngineCli {
-    fn name(self) -> &'static str {
-        match self {
+    pub(super) fn discovery(self) -> &'static RuntimeDiscoverySpec {
+        let id = match self {
             Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-
-    #[cfg(windows)]
-    fn npm_entry(self) -> &'static str {
-        match self {
-            Self::Codex => "node_modules/@openai/codex/bin/codex.js",
-            Self::Claude => "node_modules/@anthropic-ai/claude-code/cli.js",
-        }
+            Self::Claude => "claude_code",
+        };
+        &crate::manifest::ManifestCatalog::get(id)
+            .expect("embedded CLI manifest")
+            .discovery
     }
 }
 
@@ -38,6 +34,7 @@ impl EngineCli {
 pub(super) struct ResolvedLaunch {
     pub(super) program: PathBuf,
     pub(super) effective_path: OsString,
+    pub(super) config_override: Option<(String, PathBuf)>,
     #[cfg(windows)]
     pub(super) script: Option<PathBuf>,
 }
@@ -83,62 +80,41 @@ impl ResolveContext {
         }
     }
 
-    fn fast_path(&self) -> SearchPath {
+    fn fast_path(&self, discovery: &RuntimeDiscoverySpec) -> SearchPath {
         let mut path = SearchPath::default();
         path.extend(env::split_paths(&self.inherited_path));
         #[cfg(unix)]
         {
-            path.extend(self.home_paths(&[".local/bin", "bin"]));
-            path.extend(
-                ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"].map(PathBuf::from),
-            );
-            path.extend(self.home_paths(&[".volta/bin", ".bun/bin"]));
-            #[cfg(target_os = "macos")]
-            path.extend(self.home_paths(&["Library/pnpm"]));
-            #[cfg(not(target_os = "macos"))]
-            path.extend(self.home_paths(&[".local/share/pnpm"]));
-            path.extend(self.home_paths(&[
-                ".npm-global/bin",
-                ".cargo/bin",
-                ".asdf/shims",
-                ".local/share/mise/shims",
-                ".claude/local",
-                ".opencode/bin",
-                ".fnm/aliases/default/bin",
-                ".local/share/fnm/aliases/default/bin",
-            ]));
+            path.extend(discovery.static_dirs_unix.iter().filter_map(|dir| {
+                if let Some(relative) = dir.strip_prefix("~/") {
+                    self.home.as_ref().map(|home| home.join(relative))
+                } else {
+                    Some(PathBuf::from(dir))
+                }
+            }));
             path.extend(self.nvm_alias_bin());
-            path.extend(["/usr/bin", "/bin"].map(PathBuf::from));
         }
         #[cfg(windows)]
-        {
-            path.extend(self.app_data.iter().map(|dir| dir.join("npm")));
-            path.extend(self.local_app_data.iter().flat_map(|dir| {
-                [
-                    "Programs",
-                    "Programs/nodejs",
-                    "Programs/Claude",
-                    "Volta/bin",
-                    "pnpm",
-                ]
-                .map(|part| dir.join(part))
-            }));
-            path.extend(self.home_paths(&[".volta/bin", ".bun/bin", ".cargo/bin", ".local/bin"]));
-            path.extend(
-                self.program_files
-                    .iter()
-                    .chain(&self.program_files_x86)
-                    .map(|dir| dir.join("nodejs")),
-            );
-            path.extend(self.system_root.iter().map(|dir| dir.join("System32")));
-        }
+        path.extend(discovery.static_dirs_win.iter().filter_map(|dir| {
+            let Some(dir_without_percent) = dir.strip_prefix('%') else {
+                return Some(PathBuf::from(dir));
+            };
+            let (variable, relative) = dir_without_percent.split_once('%')?;
+            let root = match variable {
+                "USERPROFILE" => &self.home,
+                "APPDATA" => &self.app_data,
+                "LOCALAPPDATA" => &self.local_app_data,
+                "ProgramFiles" => &self.program_files,
+                "ProgramFiles(x86)" => &self.program_files_x86,
+                "SystemRoot" => &self.system_root,
+                _ => return None,
+            };
+            Some(
+                root.as_ref()?
+                    .join(relative.trim_start_matches(['\\', '/'])),
+            )
+        }));
         path
-    }
-
-    fn home_paths<'a>(&'a self, parts: &'a [&str]) -> impl Iterator<Item = PathBuf> + 'a {
-        self.home
-            .iter()
-            .flat_map(|dir| parts.iter().map(|part| dir.join(part)))
     }
 
     #[cfg(unix)]
@@ -190,12 +166,21 @@ impl ResolveContext {
     }
 
     #[cfg(unix)]
-    fn add_nvm_fallback(&self, engine: EngineCli, path: &mut SearchPath, needs_cli: bool) {
+    fn add_nvm_fallback(
+        &self,
+        discovery: &RuntimeDiscoverySpec,
+        path: &mut SearchPath,
+        needs_cli: bool,
+    ) {
         let Some(root) = self.nvm_root() else { return };
         let bins = nvm_bins(&root);
         let bin = if needs_cli {
-            bins.iter()
-                .find(|(_, bin)| executable(&bin.join(engine.name())).is_some())
+            bins.iter().find(|(_, bin)| {
+                discovery
+                    .binary_names
+                    .iter()
+                    .any(|name| executable(&bin.join(name)).is_some())
+            })
         } else {
             None
         };
@@ -248,10 +233,15 @@ impl SearchPath {
     }
 
     #[cfg(unix)]
-    fn locate(&self, engine: EngineCli) -> Result<PathBuf, &'static str> {
+    fn locate(&self, discovery: &RuntimeDiscoverySpec) -> Result<PathBuf, &'static str> {
         let mut inaccessible = false;
-        for dir in &self.dirs {
-            match checked_executable(&dir.join(engine.name())) {
+        for path in self.dirs.iter().flat_map(|dir| {
+            discovery
+                .binary_names
+                .iter()
+                .map(move |name| dir.join(name))
+        }) {
+            match checked_executable(&path) {
                 Ok(path) => return Ok(path),
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     inaccessible = true;
@@ -266,34 +256,37 @@ impl SearchPath {
         })
     }
 
-    #[cfg(unix)]
     fn resolved(mut self, program: PathBuf) -> ResolvedLaunch {
         self.extend(program.parent().map(Path::to_owned));
         ResolvedLaunch {
             program,
             effective_path: self.joined(),
+            config_override: None,
+            #[cfg(windows)]
+            script: None,
         }
     }
 
     #[cfg(windows)]
-    fn resolve(mut self, engine: EngineCli) -> Result<ResolvedLaunch, &'static str> {
-        let exe = format!("{}.exe", engine.name());
-        let cmd = format!("{}.cmd", engine.name());
+    fn resolve(mut self, discovery: &RuntimeDiscoverySpec) -> Result<ResolvedLaunch, &'static str> {
         let mut missing_node = false;
-        for dir in &self.dirs {
-            if let Some(program) = executable(&dir.join(&exe)) {
-                self.extend(program.parent().map(Path::to_owned));
-                return Ok(ResolvedLaunch {
-                    program,
-                    effective_path: self.joined(),
-                    script: None,
-                });
+        for (dir, name) in self
+            .dirs
+            .iter()
+            .flat_map(|dir| discovery.binary_names.iter().map(move |name| (dir, name)))
+        {
+            let exe = format!("{name}.exe");
+            if let Some(program) = executable(&dir.join(exe)) {
+                return Ok(self.resolved(program));
             }
-            if !dir.join(&cmd).is_file() {
+            let Some(entry) = &discovery.windows_npm_entry else {
+                continue;
+            };
+            if !dir.join(format!("{name}.cmd")).is_file() {
                 continue;
             }
             let Some(script) = dir
-                .join(engine.npm_entry())
+                .join(entry)
                 .canonicalize()
                 .ok()
                 .filter(|entry| entry.is_file())
@@ -304,17 +297,10 @@ impl SearchPath {
                 .chain(&self.dirs)
                 .find_map(|bin| executable(&bin.join("node.exe")));
             if let Some(program) = node {
-                self.extend(
-                    [script.parent(), program.parent()]
-                        .into_iter()
-                        .flatten()
-                        .map(Path::to_owned),
-                );
-                return Ok(ResolvedLaunch {
-                    program,
-                    effective_path: self.joined(),
-                    script: Some(script),
-                });
+                self.extend(script.parent().map(Path::to_owned));
+                let mut launch = self.resolved(program);
+                launch.script = Some(script);
+                return Ok(launch);
             }
             missing_node = true;
         }
@@ -422,43 +408,80 @@ fn uses_node(program: &Path) -> bool {
 }
 
 pub(super) async fn resolve(engine: EngineCli) -> Result<ResolvedLaunch, &'static str> {
-    resolve_in(engine, ResolveContext::from_host()).await
+    resolve_spec(engine.discovery(), None).await
 }
 
+pub(super) fn validate_override(path: &Path) -> Result<PathBuf, &'static str> {
+    if !path
+        .to_str()
+        .is_some_and(crate::manifest::safe_absolute_path)
+    {
+        return Err("runtime_invalid_binary_override");
+    }
+    checked_executable(path).map_err(|_| "runtime_invalid_binary_override")
+}
+
+pub(super) async fn resolve_spec(
+    discovery: &'static RuntimeDiscoverySpec,
+    override_path: Option<PathBuf>,
+) -> Result<ResolvedLaunch, &'static str> {
+    resolve_in_spec(discovery, ResolveContext::from_host(), override_path).await
+}
+
+#[cfg(all(test, unix))]
 async fn resolve_in(
     engine: EngineCli,
     context: ResolveContext,
 ) -> Result<ResolvedLaunch, &'static str> {
+    resolve_in_spec(engine.discovery(), context, None).await
+}
+
+async fn resolve_in_spec(
+    discovery: &'static RuntimeDiscoverySpec,
+    context: ResolveContext,
+    override_path: Option<PathBuf>,
+) -> Result<ResolvedLaunch, &'static str> {
     #[cfg(windows)]
-    return tokio::task::spawn_blocking(move || context.fast_path().resolve(engine))
-        .await
-        .map_err(|_| "runtime_probe_unavailable")?;
+    return tokio::task::spawn_blocking(move || {
+        let path = context.fast_path(discovery);
+        match override_path {
+            Some(program) => Ok(path.resolved(validate_override(&program)?)),
+            None => path.resolve(discovery),
+        }
+    })
+    .await
+    .map_err(|_| "runtime_probe_unavailable")?;
     #[cfg(unix)]
     {
-        // PATH and HOME can reside on slow mounts. Do not hold up the local
-        // daemon's async loop while it serves unrelated connections.
-        let (context, path, ready) = tokio::task::spawn_blocking(move || {
-            let path = context.fast_path();
-            let ready = path
-                .locate(engine)
-                .ok()
+        let (context, path, explicit, ready) = tokio::task::spawn_blocking(move || {
+            let explicit = override_path
+                .as_deref()
+                .map(validate_override)
+                .transpose()?;
+            let path = context.fast_path(discovery);
+            let ready = explicit
+                .clone()
+                .or_else(|| path.locate(discovery).ok())
                 .filter(|program| !uses_node(program) || path.has_node());
-            (context, path, ready)
+            Ok::<_, &'static str>((context, path, explicit, ready))
         })
         .await
-        .map_err(|_| "runtime_probe_unavailable")?;
+        .map_err(|_| "runtime_probe_unavailable")??;
         if let Some(program) = ready {
             return Ok(path.resolved(program));
+        }
+        if discovery.binary_names.is_empty() && explicit.is_none() {
+            return Err("runtime_not_installed");
         }
         let shell_dirs = shell::cached_path(context.clone(), path.joined()).await;
         tokio::task::spawn_blocking(move || {
             let mut path = path;
             path.extend(shell_dirs);
-            let installed = path.locate(engine);
+            let installed = explicit.map_or_else(|| path.locate(discovery), Ok);
             if installed.is_err() || !path.has_node() {
-                context.add_nvm_fallback(engine, &mut path, installed.is_err());
+                context.add_nvm_fallback(discovery, &mut path, installed.is_err());
             }
-            let program = installed.or_else(|_| path.locate(engine))?;
+            let program = installed.or_else(|_| path.locate(discovery))?;
             Ok(path.resolved(program))
         })
         .await
@@ -466,25 +489,33 @@ async fn resolve_in(
     }
 }
 
-/// Binding validation runs under the profile's write lock. It can check disk
-/// and reuse observed shell directories but must never start a login shell.
-pub(super) fn check_installed(engine: EngineCli) -> Result<(), &'static str> {
+/// Read-only installation discovery does not start a CLI or a login shell.
+pub(super) fn discover(discovery: &RuntimeDiscoverySpec) -> bool {
+    check_discovery(discovery).is_ok()
+}
+
+fn check_discovery(discovery: &RuntimeDiscoverySpec) -> Result<(), &'static str> {
     let context = ResolveContext::from_host();
+    let path = context.fast_path(discovery);
     #[cfg(windows)]
-    return context.fast_path().resolve(engine).map(|_| ());
+    return path.resolve(discovery).map(|_| ());
     #[cfg(unix)]
     {
-        let mut path = context.fast_path();
-        if path.locate(engine).is_ok() {
+        let mut path = path;
+        if path.locate(discovery).is_ok() {
             return Ok(());
         }
         path.extend(shell::observed_path(&context));
-        if path.locate(engine).is_ok() {
+        if path.locate(discovery).is_ok() {
             return Ok(());
         }
-        context.add_nvm_fallback(engine, &mut path, true);
-        path.locate(engine).map(|_| ())
+        context.add_nvm_fallback(discovery, &mut path, true);
+        path.locate(discovery).map(|_| ())
     }
+}
+
+pub(super) fn check_installed(engine: EngineCli) -> Result<(), &'static str> {
+    check_discovery(engine.discovery())
 }
 
 pub(super) fn refresh_shell_path() {
@@ -608,7 +639,7 @@ mod shell {
 #[cfg(all(test, unix))]
 pub(super) fn fixture_launch(program: &Path) -> ResolvedLaunch {
     ResolveContext::from_host()
-        .fast_path()
+        .fast_path(EngineCli::Codex.discovery())
         .resolved(executable(program).unwrap())
 }
 
@@ -902,12 +933,18 @@ mod windows_tests {
             node.clone(),
         ]);
         assert_eq!(path.dirs, [npm.clone(), node.clone()]);
-        let script = npm.join(EngineCli::Codex.npm_entry());
+        let script = npm.join(
+            EngineCli::Codex
+                .discovery()
+                .windows_npm_entry
+                .as_deref()
+                .unwrap(),
+        );
         fs::create_dir_all(script.parent().unwrap()).unwrap();
         fs::write(&script, "").unwrap();
         fs::write(npm.join("codex.cmd"), "This text must never be run").unwrap();
         assert_eq!(
-            path.resolve(EngineCli::Codex).unwrap_err(),
+            path.resolve(EngineCli::Codex.discovery()).unwrap_err(),
             "runtime_spawn_failed"
         );
 
@@ -915,7 +952,7 @@ mod windows_tests {
         let mut path = SearchPath::default();
         path.extend(dirs.clone());
         fs::write(node.join("node.exe"), "").unwrap();
-        let launch = path.resolve(EngineCli::Codex).unwrap();
+        let launch = path.resolve(EngineCli::Codex.discovery()).unwrap();
         assert_eq!(
             launch.program,
             node.join("node.exe").canonicalize().unwrap()
@@ -926,7 +963,7 @@ mod windows_tests {
         path.extend(dirs);
         let exe = npm.join("codex.exe");
         fs::write(&exe, "").unwrap();
-        let launch = path.resolve(EngineCli::Codex).unwrap();
+        let launch = path.resolve(EngineCli::Codex.discovery()).unwrap();
         assert_eq!(launch.program, exe.canonicalize().unwrap());
         assert_eq!(launch.script, None);
     }

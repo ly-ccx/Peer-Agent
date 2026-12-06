@@ -18,6 +18,11 @@ mod codex;
 mod codex_approval;
 pub use codex_approval::CodexApprovalBridge;
 mod driver;
+mod instance;
+pub use instance::{
+    AdmittedCodexLaunch, admit_codex_instance, discovered_instances, probe_instance,
+    validate_binary_override,
+};
 mod process;
 mod transcript;
 use cli_resolve::EngineCli;

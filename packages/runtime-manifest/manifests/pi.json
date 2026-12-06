@@ -1,0 +1,99 @@
+{
+  "manifestVersion": 1,
+  "id": "pi",
+  "displayName": "Pi",
+  "shortDescription": "Pi ACP agent",
+  "icon": "pi",
+  "category": "acp",
+  "transport": "acp_stdio",
+  "discovery": {
+    "binaryNames": [
+      "pi"
+    ],
+    "staticDirsUnix": [
+      "~/.local/bin",
+      "~/bin",
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin",
+      "~/.volta/bin",
+      "~/.bun/bin",
+      "~/Library/pnpm",
+      "~/.local/share/pnpm",
+      "~/.npm-global/bin",
+      "~/.cargo/bin",
+      "~/.asdf/shims",
+      "~/.local/share/mise/shims",
+      "~/.fnm/aliases/default/bin",
+      "~/.local/share/fnm/aliases/default/bin",
+      "/usr/bin",
+      "/bin",
+      "~/.pi/agent/bin"
+    ],
+    "staticDirsWin": [
+      "%APPDATA%\\npm",
+      "%LOCALAPPDATA%\\Programs",
+      "%LOCALAPPDATA%\\Programs\\nodejs",
+      "%LOCALAPPDATA%\\Volta\\bin",
+      "%LOCALAPPDATA%\\pnpm",
+      "%USERPROFILE%\\.volta\\bin",
+      "%USERPROFILE%\\.bun\\bin",
+      "%USERPROFILE%\\.cargo\\bin",
+      "%USERPROFILE%\\.local\\bin",
+      "%ProgramFiles%\\nodejs",
+      "%ProgramFiles(x86)%\\nodejs",
+      "%SystemRoot%\\System32"
+    ],
+    "versionArgs": [
+      "--version"
+    ],
+    "defaultAcpArgs": [],
+    "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
+    "installHint": "Install Pi and its standalone ACP adapter from their official distributions.",
+    "loginHint": "Use the agent\u2019s native sign-in flow."
+  },
+  "authModes": [
+    {
+      "id": "byos",
+      "label": "Native account"
+    }
+  ],
+  "permissionMapping": {
+    "readonly": "Verified read-only tool set and write denial.",
+    "ask": "Core approval via ACP permission callbacks.",
+    "auto_workspace": "ACP callback checks current workspace grants.",
+    "full_access": "Core approval bridge with Vault exclusions and high-risk gates.",
+    "legacy": {
+      "approve_edits": "ask",
+      "workspace_write": "auto_workspace"
+    }
+  },
+  "capabilities": {
+    "directChat": true,
+    "workerEpisode": true,
+    "persistentThread": true,
+    "midTurnCancel": true,
+    "approvalBridge": true,
+    "modelCatalog": true,
+    "usageAccounting": true,
+    "mcpInjection": true,
+    "nativeBrowser": false
+  },
+  "settingsSchema": [
+    {
+      "key": "binaryPath",
+      "type": "path",
+      "section": "overview",
+      "hotReload": true,
+      "sensitive": false
+    },
+    {
+      "key": "idleReleaseMinutes",
+      "type": "number",
+      "section": "diagnostics",
+      "hotReload": true,
+      "sensitive": false,
+      "default": 60
+    }
+  ]
+}

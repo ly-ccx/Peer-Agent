@@ -1,0 +1,53 @@
+{
+  "manifestVersion": 1,
+  "id": "peer",
+  "displayName": "Peer",
+  "shortDescription": "Built-in Peer runtime",
+  "icon": "peer",
+  "category": "builtin",
+  "transport": "peer_native",
+  "discovery": {
+    "binaryNames": [],
+    "staticDirsUnix": [],
+    "staticDirsWin": [],
+    "versionArgs": [],
+    "defaultAcpArgs": []
+  },
+  "authModes": [
+    {
+      "id": "builtin_provider",
+      "label": "Peer provider"
+    }
+  ],
+  "permissionMapping": {
+    "readonly": "Read-only tools.",
+    "ask": "Core approval for writes and commands.",
+    "auto_workspace": "Workspace grants with approval outside scope.",
+    "full_access": "Explicit authorization with Vault exclusions and high-risk gates.",
+    "legacy": {
+      "approve_edits": "ask",
+      "workspace_write": "auto_workspace"
+    }
+  },
+  "capabilities": {
+    "directChat": true,
+    "workerEpisode": true,
+    "persistentThread": true,
+    "midTurnCancel": true,
+    "approvalBridge": true,
+    "modelCatalog": true,
+    "usageAccounting": true,
+    "mcpInjection": true,
+    "nativeBrowser": true
+  },
+  "settingsSchema": [
+    {
+      "key": "idleReleaseMinutes",
+      "type": "number",
+      "section": "diagnostics",
+      "hotReload": true,
+      "sensitive": false,
+      "default": 60
+    }
+  ]
+}

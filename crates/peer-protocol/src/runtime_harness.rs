@@ -18,6 +18,8 @@ pub enum RuntimeKind {
 pub struct RuntimeBinding {
     pub kind: RuntimeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -49,6 +51,18 @@ impl RuntimeBinding {
             {
                 return Err("invalid_runtime_binding");
             }
+        }
+        if self.instance_id.as_ref().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 64
+                || !id.as_bytes()[0].is_ascii_lowercase()
+                || id.ends_with('-')
+                || id.contains("--")
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }) {
+            return Err("invalid_runtime_binding");
         }
         if self.acp_product_id.is_some() != (self.kind == RuntimeKind::Acp)
             || self
@@ -122,6 +136,8 @@ pub struct RuntimeProbeResult {
 pub struct RuntimeFrozenIdentity {
     pub run_runtime_kind: RuntimeKind,
     pub runtime_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_config_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider_id: Option<String>,
     pub model: Option<String>,

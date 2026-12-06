@@ -117,6 +117,9 @@ impl ManagedCli {
                         || cfg!(windows) && matches!(name, "USERPROFILE" | "TMP" | "TEMP")
                 }));
             }
+            if let Some((name, path)) = &launch.config_override {
+                c.env(name, path);
+            }
             #[cfg(unix)]
             {
                 use std::os::fd::OwnedFd;

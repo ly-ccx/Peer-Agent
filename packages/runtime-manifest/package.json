@@ -1,0 +1,22 @@
+{
+  "name": "@peer-agent/runtime-manifest",
+  "version": "0.1.0-rc.53",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./schema": "./schema/runtime-manifest.schema.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test src/*.test.ts"
+  },
+  "dependencies": {
+    "@peer-agent/protocol": "workspace:*",
+    "ajv": "8.20.0"
+  }
+}

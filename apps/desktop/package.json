@@ -20,7 +20,7 @@
     "smoke:packaged": "node scripts/packaged-desktop-smoke.mjs",
     "e2e:keepalive-cdp": "node scripts/packaged-keepalive-cdp.mjs",
     "ipc:generate": "node scripts/sync-ipc-catalog.mjs",
-    "ipc:check": "node scripts/sync-ipc-catalog.mjs --check",
+    "ipc:check": "node scripts/sync-ipc-catalog.mjs --check && pnpm --filter @peer-agent/runtime-manifest test",
     "typecheck": "tsc -p tsconfig.json",
     "build:core": "node ../../scripts/build-peer-core.mjs --profile debug",
     "pack": "pnpm --dir ../.. marketplace:build && node ../../scripts/build-credential-helper.mjs --profile release && node ../../scripts/build-peer-core.mjs --profile release && electron-builder --dir && pnpm verify:packaged",

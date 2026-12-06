@@ -1912,14 +1912,14 @@ impl ProjectHostRuntime {
             .profiles()
             .read_strict(workspace)
             .map_err(|e| e.code.to_owned())?;
-        let requested = prepared
-            .and_then(|p| p.first_runtime_override())
-            .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
-        if let (Some(delivery), Some(cid)) = (prepared, conversation)
-            && let Some(frozen) = delivery
+        let frozen = if let (Some(delivery), Some(cid)) = (prepared, conversation) {
+            delivery
                 .frozen_input_runtime(self.host.conversations(), cid)
-                .map_err(|e| e.code.to_owned())?
-        {
+                .map_err(|error| error.code.to_owned())?
+        } else {
+            None
+        };
+        if let Some(frozen) = &frozen {
             if frozen.run_runtime_kind == RuntimeKind::Codex {
                 return Ok(None);
             }
@@ -1928,13 +1928,14 @@ impl ProjectHostRuntime {
             }
             let id = frozen
                 .model_provider_id
+                .clone()
                 .ok_or_else(|| RoleLoadFailure::Model("frozen_model_unavailable".into()))?;
             let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
             let model = if let Some(loader) = &self.model_loader {
                 loader(
                     self.data_home.clone(),
                     Some(id.clone()),
-                    frozen.effort,
+                    frozen.effort.clone(),
                     false,
                     cancel.clone(),
                 )
@@ -1948,7 +1949,43 @@ impl ProjectHostRuntime {
             };
             return Ok(Some(model));
         }
-        if requested.is_some_and(|binding| binding.kind == RuntimeKind::Codex) {
+        if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref()) {
+            match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
+                Ok(Some(selected)) if selected.binding.kind == RuntimeKind::Codex => {
+                    return Ok(None);
+                }
+                Ok(Some(selected)) if selected.binding.kind != RuntimeKind::Peer => {
+                    return Err(RoleLoadFailure::Runtime(
+                        peer_runtime::harness::RuntimeDenied {
+                            code: "runtime_execution_driver_pending",
+                            role: peer_runtime::harness::HarnessRole::Direct,
+                            kind: selected.binding.kind,
+                            version: None,
+                            blockers: vec![],
+                        },
+                    ));
+                }
+                Err(error) => {
+                    return Err(RoleLoadFailure::Runtime(
+                        peer_runtime::harness::RuntimeDenied {
+                            code: error.code,
+                            role: peer_runtime::harness::HarnessRole::Direct,
+                            kind: delivery
+                                .first_runtime_override()
+                                .or(profile.runtime_binding.as_ref())
+                                .map_or(RuntimeKind::Peer, |binding| binding.kind),
+                            version: None,
+                            blockers: vec![],
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        } else if profile
+            .as_ref()
+            .and_then(|profile| profile.runtime_binding.as_ref())
+            .is_some_and(|binding| binding.kind == RuntimeKind::Codex)
+        {
             return Ok(None);
         }
         self.prepare_role_model(
