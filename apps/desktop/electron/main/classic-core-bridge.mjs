@@ -1,3 +1,4 @@
+import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
 import { runInteractiveValidation } from '@peer-agent/runtime-node/interactive-results';
@@ -107,6 +108,7 @@ async function writeRuntimeInstance(client, method, params) {
 
 export function createClassicCoreBridge({
   getClient,
+  computerUseHotkeyStatus = () => false,
   getLocalToolHost = () => null,
   broadcast = null,
   onGoalPlanChanged = null,
@@ -1734,9 +1736,12 @@ export function createClassicCoreBridge({
     runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
     computerUsePolicyGet: async () => requireClient().request('computerUse.policy.get', { version: 1 }),
-    computerUsePolicyUpdate: async ({ expectedRevision, policy }) => requireClient().request(
-      'computerUse.policy.update', { version: 1, expectedRevision, policy },
-    ),
+    computerUseHotkeyStatus,
+    computerUsePolicyUpdate: async ({ expectedRevision, policy }) => updateComputerUsePolicy({
+      client: requireClient(), hotkeyReady: computerUseHotkeyStatus, expectedRevision, policy,
+    }),
+    sandboxStatus: async () => requireClient().request('sandbox.status', {}),
+    sandboxHooksList: async () => requireClient().request('sandbox.hooks.list', {}),
     computerUsePreflight: async () => requireClient().request('computerUse.preflight', { version: 1 }),
     computerUseEmergencyStop: async () => requireClient().request('computerUse.emergencyStop', { version: 1 }),
     computerUseActionExecute: async ({ callId, input }) => requireClient().request(

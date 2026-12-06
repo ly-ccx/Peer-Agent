@@ -47,6 +47,9 @@ function createHarness() {
       runtimeInstancesSetDefault: port('runtime.instances.setDefault'),
       runtimeInstancesProbe: port('runtime.instances.probe'),
       runtimeProbe: port('runtime.probe'),
+      computerUseHotkeyStatus: port('computerUse.hotkey.status'),
+      sandboxStatus: port('sandbox.status'),
+      sandboxHooksList: port('sandbox.hooks.list'),
       computerUsePolicyGet: port('computerUse.policy.get'),
       computerUsePolicyUpdate: port('computerUse.policy.update'),
       computerUsePreflight: port('computerUse.preflight'),
@@ -113,6 +116,7 @@ test('data owners register the catalogued invoke channels', () => {
     'prompt-snapshots-ipc',
     'prompt-context-epochs-ipc',
     'computer-use-ipc',
+    'sandbox-ipc',
     'runtime-ipc',
     'daemon-remote-access-ipc',
     'usage-ipc',
@@ -121,6 +125,7 @@ test('data owners register the catalogued invoke channels', () => {
     ...CONVERSATION_CHANNELS,
     'computer-use:action:execute',
     'computer-use:emergency-stop',
+    'computer-use:hotkey:status',
     'computer-use:policy:get',
     'computer-use:policy:update',
     'computer-use:preflight',
@@ -129,6 +134,8 @@ test('data owners register the catalogued invoke channels', () => {
     'prompt-context-epochs:list',
     'prompt-snapshots:get',
     'prompt-snapshots:list',
+    'sandbox:status',
+    'sandbox:hooks:list',
     'runtime:list',
     'runtime:manifests:list',
     'runtime:instances:list',
@@ -235,12 +242,14 @@ test('Computer Use routes explicit controls through Core', () => {
   const { calls, handlers } = createHarness();
   const update = { expectedRevision: 0, policy: { enabled: false, allowed_apps: [], bot_apps: {} } };
   const action = { callId: 'call-1', input: { targetRef: 'selected-window', delivery: 'background', action: { action: 'inspect_tree' } } };
+  handlers.get('computer-use:hotkey:status')();
   handlers.get('computer-use:policy:get')();
   handlers.get('computer-use:policy:update')({}, update);
   handlers.get('computer-use:preflight')();
   handlers.get('computer-use:action:execute')({}, action);
   handlers.get('computer-use:emergency-stop')();
   assert.deepEqual(calls, [
+    ['computerUse.hotkey.status'],
     ['computerUse.policy.get'],
     ['computerUse.policy.update', update],
     ['computerUse.preflight'],
@@ -261,4 +270,11 @@ test('daemon remote access only forwards calls to the local Core bridge', () => 
   assert.equal(handlers.get('daemon-remote-access:list-devices')({}), 'remoteAccess.listDevices');
   assert.equal(handlers.get('daemon-remote-access:revoke-device')({}, device), 'remoteAccess.revokeDevice');
   assert.deepEqual(calls.map(([, ...args]) => args), [[], [config], [], [confirmation], [], [device]]);
+});
+
+test('sandbox reads are routed without a renderer-supplied permission tier', () => {
+  const { calls, handlers } = createHarness();
+  handlers.get('sandbox:status')({}, { permissionTier: 'full_access' });
+  handlers.get('sandbox:hooks:list')();
+  assert.deepEqual(calls, [['sandbox.status'], ['sandbox.hooks.list']]);
 });

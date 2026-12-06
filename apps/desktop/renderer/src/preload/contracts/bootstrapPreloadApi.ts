@@ -452,6 +452,28 @@ export interface ActiveStreamProjection {
 }
 
 /** `settings.json` 的 `developer` 对象。缺省的 projectAgentMode 视为关闭。 */
+/** Read-only diagnostics for the default Core sandbox probe. */
+export interface SandboxStatus {
+  readonly probe: {
+    readonly availability: 'verified_full'
+      | { readonly partial_or_unavailable: { readonly reason: string } }
+      | { readonly unavailable: { readonly reason: string } };
+  };
+  readonly claudeShell: {
+    readonly enabled: boolean;
+    readonly checks: { readonly egress: { readonly verified: boolean } };
+  };
+}
+
+export type SandboxHookPhase = 'pre_dispatch' | 'pre_tool_use' | 'post_tool_use' | 'pre_commit' | 'pre_handoff';
+
+export interface SandboxHooks {
+  readonly layers: readonly {
+    readonly source: 'global_read_only' | 'workspace_reviewed' | 'bot_policy';
+    readonly rules: readonly { readonly phase: SandboxHookPhase; readonly id: string }[];
+  }[];
+}
+
 export interface DeveloperSettingsView {
   readonly projectAgentMode?: boolean;
 }
@@ -1088,6 +1110,9 @@ export interface BootstrapPreloadApi {
   readonly mcpReadResource: (params: { mcpId?: string | number; serverId?: string | number; uri: string }) => Promise<unknown>;
   readonly mcpGetPrompt: (params: { mcpId?: string | number; serverId?: string | number; name: string; arguments?: Record<string, unknown> }) => Promise<unknown>;
   readonly mcpConnectAndRegister: (params: { serverUrl: string; serverName: string }) => Promise<McpConnectionProbeResult & { readonly success: boolean; readonly toolCount: number }>;
+  readonly computerUseHotkeyStatus: () => Promise<boolean>;
+  readonly sandboxStatus: () => Promise<SandboxStatus>;
+  readonly sandboxHooksList: () => Promise<SandboxHooks>;
   readonly computerUse: import('@peer-agent/protocol').ComputerUseApi;
   readonly botBus: import('@peer-agent/protocol').BotBusApi;
   readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;

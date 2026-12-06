@@ -1,3 +1,4 @@
+import { securityConnectivityZh, securityConnectivityEn, type SecurityConnectivityKey } from './security-connectivity.ts';
 import { botBusZh, botBusEn, type BotBusTranslationKey } from './bot-bus.ts';
 import { skillMarketZh, skillMarketEn, type SkillMarketTranslationKey } from './skill-market.ts';
 import { mcpZh, mcpEn, type McpTranslationKey } from './mcp.ts';
@@ -67,6 +68,7 @@ export type TranslationKey =
   | GlobalBotTranslationKey
   | WorkPanelTranslationKey
   | RecoveryTranslationKey
+  | SecurityConnectivityKey
   | RemoteAccessTranslationKey
   | ResourcesTranslationKey
   | SkillMarketTranslationKey
@@ -2026,6 +2028,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     "projectAgent.settings.minute": "{label}：分钟",
 
     ...remoteAccessZh,
+    ...securityConnectivityZh,
     ...resourcesZh,
     ...workPanelZh,
     ...persistentWorkspaceZh,
@@ -3975,6 +3978,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     "projectAgent.settings.minute": "{label}: minute",
 
     ...remoteAccessEn,
+    ...securityConnectivityEn,
     ...resourcesEn,
     ...workPanelEn,
     ...persistentWorkspaceEn,
