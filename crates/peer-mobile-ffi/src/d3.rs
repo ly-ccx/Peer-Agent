@@ -190,7 +190,7 @@ impl From<core::LockedConversationRuntime> for LockedConversationRuntime {
 }
 
 #[derive(uniffi::Record)]
-pub struct ContextHandoffPack {
+pub struct RemoteContextHandoffPack {
     pub pack_version: u32,
     pub source_runtime_instance_id: String,
     pub source_runtime_kind: Option<RuntimeKind>,
@@ -205,7 +205,7 @@ pub struct ContextHandoffPack {
     pub source_links: Vec<String>,
 }
 
-impl From<core::ContextHandoffPack> for ContextHandoffPack {
+impl From<core::ContextHandoffPack> for RemoteContextHandoffPack {
     fn from(pack: core::ContextHandoffPack) -> Self {
         Self {
             pack_version: pack.pack_version,
@@ -236,7 +236,7 @@ pub struct HandoffPreviewReceipt {
     pub blockers: Vec<String>,
     pub byte_length: Option<u64>,
     pub truncated: bool,
-    pub pack: Option<ContextHandoffPack>,
+    pub pack: Option<RemoteContextHandoffPack>,
     pub target_admission: HandoffAdmission,
 }
 
