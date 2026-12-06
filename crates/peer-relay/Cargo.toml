@@ -1,0 +1,23 @@
+[package]
+name = "peer-relay"
+version = "0.1.0-rc.54"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bytes = "1"
+fastwebsockets = { version = "=0.10.0", default-features = false, features = ["upgrade", "unstable-split"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tempfile = "3.23.0"
+peer-client-core = { path = "../peer-client-core", features = ["test-fixtures"] }

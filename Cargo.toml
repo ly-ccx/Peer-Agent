@@ -10,6 +10,9 @@ members = [
   "crates/peer-sandbox",
   "crates/peer-project-agent",
   "crates/peer-core-rpc",
+  "crates/peer-relay",
+  "crates/peer-mobile-ffi",
+  "crates/peer-client-core",
 ]
 resolver = "3"
 
