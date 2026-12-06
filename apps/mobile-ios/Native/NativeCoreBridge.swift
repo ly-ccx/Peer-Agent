@@ -105,10 +105,6 @@ actor NativeCoreBridge: PeerCoreBridge {
         }
     }
 
-    func nextRevision(after revision: UInt64?) async throws -> UInt64 {
-        try await core.watchSnapshot(hostId: nil, afterRevision: revision).revision
-    }
-
     func refreshHosts() async {
         let hostIDs = Array(hosts.keys)
         await withTaskGroup(of: Void.self) { group in
@@ -382,7 +378,7 @@ private extension ApprovalReceipt {
 private extension MobileSnapshot {
     var mobileState: MobileState {
         var state = MobileState()
-        func projection(_ value: Projection) -> PeerMobileKit.Projection {
+        func projection(_ value: PeerMobileBindings.Projection) -> PeerMobileKit.Projection {
             .init(id: HostedID(value.hostId, value.id), title: value.title, detail: value.detail)
         }
         func ledger(_ value: LedgerSnapshot) -> Ledger {

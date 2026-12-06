@@ -44,23 +44,10 @@ private struct AppRoot: View {
         .task { await load() }
         .task(id: PollingKey(coreReady: core != nil, phase: scenePhase)) {
             guard scenePhase == .active, let core, let model else { return }
-            await withTaskGroup(of: Void.self) { tasks in
-                tasks.addTask {
-                    while !Task.isCancelled {
-                        await core.refreshHosts()
-                        await model.refresh()
-                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                    }
-                }
-                tasks.addTask {
-                    var revision: UInt64?
-                    while !Task.isCancelled {
-                        do {
-                            revision = try await core.nextRevision(after: revision)
-                            await model.refresh()
-                        } catch { return }
-                    }
-                }
+            while !Task.isCancelled {
+                await core.refreshHosts()
+                await model.refresh()
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
         }
     }

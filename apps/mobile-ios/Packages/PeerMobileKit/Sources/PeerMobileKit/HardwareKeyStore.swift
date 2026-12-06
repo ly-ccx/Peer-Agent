@@ -100,27 +100,20 @@ public final class SecureEnclaveKeyStore: HardwareKeyStore, Sendable {
 
     @MainActor
     public func signWithBiometrics(_ challenge: Data) async throws -> Data {
-        let context = LAContext()
-        context.localizedFallbackTitle = ""
-        context.touchIDAuthenticationAllowableReuseDuration = 0
-        defer { context.invalidate() }
+        let session = BiometricSession()
+        defer { session.invalidate() }
         do {
-            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
-                throw MobileFailure.biometricUnavailable
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await session.authorize()
+            } onCancel: {
+                Task { @MainActor in session.invalidate() }
             }
             try Task.checkCancellation()
-            // LAContext's completion may run on a private queue. Keep the
-            // context itself on the main actor and transfer only the result.
-            let authorized = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
-                context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                                       localizedReason: "为本次高危审批进行硬件验签") { allowed, error in
-                    if let error { continuation.resume(throwing: error) }
-                    else { continuation.resume(returning: allowed) }
-                }
-            }
-            guard authorized else { throw MobileFailure.biometricUnavailable }
+            let signature = try key(.biometric, context: session.context, create: false)
+                .signature(for: challenge).derRepresentation
             try Task.checkCancellation()
-            return try key(.biometric, context: context, create: false).signature(for: challenge).derRepresentation
+            return signature
         } catch let error as LAError where [.appCancel, .systemCancel, .userCancel].contains(error.code) {
             throw CancellationError()
         } catch is CancellationError {
@@ -148,4 +141,31 @@ public final class SecureEnclaveKeyStore: HardwareKeyStore, Sendable {
             return key
         }
     }
+}
+
+@MainActor
+private final class BiometricSession {
+    let context = LAContext()
+
+    init() {
+        context.localizedFallbackTitle = ""
+        context.touchIDAuthenticationAllowableReuseDuration = 0
+    }
+
+    func authorize() async throws {
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
+            throw MobileFailure.biometricUnavailable
+        }
+        // Transfer only the result of LAContext's private-queue callback.
+        let allowed = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                                   localizedReason: "为本次高危审批进行硬件验签") { allowed, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: allowed) }
+            }
+        }
+        guard allowed else { throw MobileFailure.biometricUnavailable }
+    }
+
+    func invalidate() { context.invalidate() }
 }

@@ -120,7 +120,7 @@ struct ApprovalCard: View {
                 .disabled(busy)
                 if expanded {
                     commandDetail
-                    BioSlider(eligible: eligible, busy: busy) {
+                    BioSlider(eligible: eligible && ticket.command != nil && ticket.scope != nil, busy: busy) {
                         await model.approve(ticket, choice: .allowOnce, completedSlide: true)
                     }
                     action("拒绝", .deny, role: .normal).disabled(!eligible)
@@ -207,7 +207,10 @@ struct BioSlider: View {
                             slide.move(distance: value.translation.width, travel: travel)
                             hapticStage = Int(slide.progress * 3)
                         }
-                        .onEnded { _ in submit() })
+                        .onEnded { value in
+                            if eligible { slide.move(distance: value.translation.width, travel: travel) }
+                            submit()
+                        })
             }
         }
         .background(theme.sheet.color, in: .capsule)

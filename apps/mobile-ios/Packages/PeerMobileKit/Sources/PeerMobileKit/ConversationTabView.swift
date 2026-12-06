@@ -59,7 +59,11 @@ public struct ConversationTabView: View {
         }) { panel in
             switch panel {
             case .worksite:
-                worksite.presentationDetents([.medium, .large])
+                if let host = model.thread?.host {
+                    WorksiteSheet(model: model, host: host, showArtifact: { sheet = .artifact($0) },
+                                  showDiff: { sheet = .diff($0) }, close: { sheet = nil })
+                        .presentationDetents([.medium, .large])
+                }
             case .handoff:
                 HandoffSheet(model: model) { sheet = nil }.presentationDetents([.medium, .large])
             case let .diff(row):
@@ -296,18 +300,26 @@ public struct ConversationTabView: View {
             .accessibilityIdentifier("handoff")
     }
 
-    private var worksite: some View {
+}
+
+struct WorksiteSheet: View {
+    let model: MobileModel
+    let host: String
+    let showArtifact: (Projection) -> Void
+    let showDiff: (Projection) -> Void
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
         VStack(spacing: 0) {
-            SheetHeading(title: "工作现场") { sheet = nil }
+            SheetHeading(title: "工作现场", close: close)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let host = model.thread?.host {
-                        Text(model.hostName(host)).font(.caption).foregroundStyle(scheme.frost.soft.color)
-                        worksiteSection("Matter", rows: model.state.colleagues.matters.filter { $0.id.host == host })
-                        worksiteSection("产物", rows: model.state.conversation.artifacts.filter { $0.id.host == host }) { sheet = .artifact($0) }
-                        worksiteSection("Diff", rows: model.state.conversation.diffs.filter { $0.id.host == host }) { sheet = .diff($0) }
-                        worksiteSection("Routines", rows: model.state.conversation.routines.filter { $0.id.host == host })
-                    }
+                    Text(model.hostName(host)).font(.caption).foregroundStyle(scheme.frost.soft.color)
+                    worksiteSection("Matter", rows: model.state.colleagues.matters.filter { $0.id.host == host })
+                    worksiteSection("产物", rows: model.state.conversation.artifacts.filter { $0.id.host == host }, action: showArtifact)
+                    worksiteSection("Diff", rows: model.state.conversation.diffs.filter { $0.id.host == host }, action: showDiff)
+                    worksiteSection("Routines", rows: model.state.conversation.routines.filter { $0.id.host == host })
                 }
                 .padding(FrostTheme.gutter)
             }

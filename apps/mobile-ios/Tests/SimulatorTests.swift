@@ -46,6 +46,9 @@ final class SimulatorTests: XCTestCase {
                 ApprovalCard(ticket: high, model: model, initiallyExpanded: true)
                     .padding(FrostTheme.gutter)
             }, theme: theme, scheme: scheme, name: "high-risk-expanded")
+            try capture(WorksiteSheet(model: model, host: MobileFixture.host,
+                                      showArtifact: { _ in }, showDiff: { _ in }, close: {}),
+                        theme: theme, scheme: scheme, name: "worksite")
             try await model.previewHandoff(to: MobileFixture.openCode)
             try capture(HandoffSheet(model: model) {}, theme: theme, scheme: scheme, name: "handoff")
             model.clearHandoff()
