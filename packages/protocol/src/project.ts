@@ -390,6 +390,7 @@ export interface ProjectAgentActivity {
   readonly recovery?: 'connection' | 'provider';
   readonly segments: readonly (
     | ({ readonly kind: 'text' } & ProjectAgentPublicUpdate)
+    | { readonly kind: 'reasoning_summary'; readonly id: string; readonly text: string }
     | ProjectAgentToolActivity
   )[];
 }

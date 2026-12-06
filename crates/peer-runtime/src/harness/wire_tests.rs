@@ -557,7 +557,7 @@ if [ "$2" = "--stdio" ]; then
     read -r message
 else
     mkdir -p schema/v2
-    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{}}}' > schema/v2/ThreadStartParams.json
+    printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{},"approvalsReviewer":{},"cwd":{}}}' > schema/v2/ThreadStartParams.json
     printf '%s\n' '{"properties":{"threadId":{},"input":{},"model":{},"effort":{}}}' > schema/v2/TurnStartParams.json
 fi
 "#,

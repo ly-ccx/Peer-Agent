@@ -6,6 +6,12 @@ use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdout;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "process_tree.rs"]
+mod tree;
+
+const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
+
 pub(super) struct ManagedCli {
     child: Box<dyn ChildWrapper>,
     #[cfg(unix)]
@@ -16,6 +22,8 @@ pub(super) struct ManagedCli {
     partial: Vec<u8>,
     #[cfg(unix)]
     pid: u32,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    marker: String,
     stopped: bool,
 }
 
@@ -44,14 +52,22 @@ impl ManagedCli {
         cwd: &Path,
         home: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, home, false).await
+        Self::start(launch, args, cwd, Some(home), false).await
+    }
+
+    pub(super) async fn spawn_production(
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+    ) -> io::Result<Self> {
+        Self::start(launch, args, cwd, None, false).await
     }
 
     async fn start(
         launch: &ResolvedLaunch,
         args: &[&str],
         cwd: &Path,
-        home: &Path,
+        probe_home: Option<&Path>,
         #[cfg_attr(windows, allow(unused_variables))] capture_exit: bool,
     ) -> io::Result<Self> {
         #[cfg(unix)]
@@ -60,19 +76,47 @@ impl ManagedCli {
         let program = Path::new("/bin/sh");
         #[cfg(windows)]
         let program = &launch.program;
+        let marker = uuid::Uuid::new_v4().to_string();
         let mut cmd = CommandWrap::with_new(program, |c| {
             c.current_dir(cwd)
                 .env_clear()
-                .env("PATH", &launch.effective_path);
-            // Configuration and authentication are selected explicitly by the
-            // caller. A probe supplies a disposable home.
-            c.env("HOME", home)
-                .env("USERPROFILE", home)
-                .env("CODEX_HOME", home.join(".codex"))
-                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-                .env("TMPDIR", cwd)
-                .env("TMP", cwd)
-                .env("TEMP", cwd);
+                .env("PATH", &launch.effective_path)
+                .env(CONTAINMENT_ID, &marker);
+            if let Some(home) = probe_home {
+                c.env("HOME", home)
+                    .env("USERPROFILE", home)
+                    .env("CODEX_HOME", home.join(".codex"))
+                    .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+                    .env("TMPDIR", cwd)
+                    .env("TMP", cwd)
+                    .env("TEMP", cwd);
+            } else {
+                c.envs(std::env::vars_os().filter(|(name, _)| {
+                    let Some(name) = name.to_str() else {
+                        return false;
+                    };
+                    name.starts_with("LC_")
+                        || matches!(
+                            name,
+                            "HOME"
+                                | "CODEX_HOME"
+                                | "USER"
+                                | "LOGNAME"
+                                | "TMPDIR"
+                                | "LANG"
+                                | "TERM"
+                                | "HTTP_PROXY"
+                                | "HTTPS_PROXY"
+                                | "NO_PROXY"
+                                | "ALL_PROXY"
+                                | "http_proxy"
+                                | "https_proxy"
+                                | "no_proxy"
+                                | "all_proxy"
+                        )
+                        || cfg!(windows) && matches!(name, "USERPROFILE" | "TMP" | "TEMP")
+                }));
+            }
             #[cfg(unix)]
             {
                 use std::os::fd::OwnedFd;
@@ -136,6 +180,8 @@ impl ManagedCli {
             partial: Vec::new(),
             #[cfg(unix)]
             pid,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            marker,
             stopped: false,
         })
     }
@@ -178,7 +224,7 @@ impl ManagedCli {
         limit: usize,
         output_error: &'static str,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut cli = Self::start(launch, args, dir, dir, true)
+        let mut cli = Self::start(launch, args, dir, Some(dir), true)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         let outcome = tokio::time::timeout(budget, async {
@@ -219,25 +265,53 @@ impl ManagedCli {
     }
 
     pub(super) async fn stop(&mut self) -> io::Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(275);
+        // Capture descendants still attached to the leader before the
+        // guardian exits and the kernel reparents them.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut tree = tree::Tree::new(self.pid, &self.marker, deadline).await;
         let _ = self.input.shutdown().await;
         #[cfg(unix)]
         drop(self.child.stdin().take());
-        if tokio::time::timeout(Duration::from_millis(75), self.child.wait())
-            .await
-            .is_err()
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            let _ = self.child.start_kill();
-        }
-        tokio::time::timeout(Duration::from_millis(300), async {
-            self.child.wait().await?;
-            #[cfg(unix)]
-            while !crate::recorder::group_absent(self.pid) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            let result = tree.stop(deadline).await;
+            let graceful = deadline.min(tokio::time::Instant::now() + Duration::from_millis(65));
+            if !tokio::time::timeout_at(graceful, self.child.wait())
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                crate::recorder::kill_process_tree(self.pid);
+                let _ = self.child.start_kill();
+                tokio::time::timeout_at(deadline, self.child.wait())
+                    .await
+                    .map_err(|_| io::Error::other("runtime leader not stopped"))??;
             }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        .map_err(|_| io::Error::other("runtime tree not stopped"))??;
+            result?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            if tokio::time::timeout(Duration::from_millis(75), self.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = self.child.start_kill();
+            }
+            tokio::time::timeout(Duration::from_millis(300), async {
+                self.child.wait().await?;
+                #[cfg(unix)]
+                while !crate::recorder::group_absent(self.pid) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .map_err(|_| io::Error::other("runtime tree not stopped"))??;
+        }
         self.stopped = true;
         Ok(())
     }
@@ -246,6 +320,9 @@ impl ManagedCli {
 impl Drop for ManagedCli {
     fn drop(&mut self) {
         if !self.stopped {
+            #[cfg(unix)]
+            drop(self.child.stdin().take());
+            #[cfg(not(unix))]
             let _ = self.child.start_kill();
         }
     }

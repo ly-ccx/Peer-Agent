@@ -227,7 +227,8 @@ export function BotComposer({
         <div className="bot-composer-actions">
           {waitingForModel ? <span className="bot-model-wait" id={modelWaitId} role="status">
             {i18n.t('globalBot.connect.waiting')}
-          </span> : modelControls}
+          </span> : null}
+          {modelControls}
           {generating ? <button type="button" className="bot-stop-response" disabled={stopping} title={`${i18n.t('projectAgent.chat.stopHint')} (${displayShortcut(FIXED_SHORTCUTS.stop)})`} aria-label={i18n.t(stopping ? 'projectAgent.chat.stopping' : 'projectAgent.chat.stop')} onClick={onStop}><PeerIcon name="stop" size={15} /></button> : null}
           {!generating || hasContent ? <button type="submit" disabled={!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.reading || modelUpdating || permissionSaving} aria-label={i18n.t('projectAgent.chat.send')} title={i18n.t(waitingForModel ? 'globalBot.connect.waiting' : 'projectAgent.chat.send')} aria-describedby={waitingForModel ? modelWaitId : undefined}><PeerIcon name="send" size={17} /></button> : null}
         </div>

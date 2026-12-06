@@ -1,5 +1,5 @@
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
-import { engineDetails, engineLabel, engineState, engineStatus, probeRuntime, runtimeReason, useRuntimeCatalog, useRuntimeObservations } from './runtimeCatalog';
+import { engineDetails, engineLabel, engineState, engineStatus, probeRuntime, quotaSourceLabel, runtimeReason, useRuntimeCatalog, useRuntimeObservations } from './runtimeCatalog';
 import './runtime-engines.css';
 
 export function RuntimeEngines({ zh, modelCount }: { zh: boolean; modelCount: number }) {
@@ -18,15 +18,16 @@ export function RuntimeEngines({ zh, modelCount }: { zh: boolean; modelCount: nu
       const observation = observations[kind], result = observation?.result;
       const state = engineState(observation);
       const details = engineDetails(observation, zh);
+      const quota = result?.capabilities && quotaSourceLabel(result.capabilities.quotaSource, zh);
       const knownProtocols: Record<string, string> = { peer: 'Peer Native', codex_app_server: 'App-Server', claude_stream_json: 'stream-json' };
       return <article className="llm-runtime-card" key={instanceId}>
         <span className="llm-runtime-tile"><ExecutorIcon size={18} kind={executorKindFromRuntime(kind)} /></span>
-        <div className="llm-runtime-copy"><div><strong>{engineLabel(kind, zh)}</strong> <code>{knownProtocols[protocol] ?? protocol}</code> {result?.version && state !== 'gated' && <code>v{result.version}</code>}</div>
+        <div className="llm-runtime-copy"><div><strong>{engineLabel(kind, zh)}</strong> <code>{knownProtocols[protocol] ?? protocol}</code> {result?.version && state !== 'gated' && state !== 'ready' && <code>v{result.version}</code>}</div>
           {details ? <small>{details}</small>
             : kind === 'peer' ? <small>{zh ? `已连接 ${modelCount} 个模型` : `${modelCount} connected models`}</small>
-            : state === 'ready' && result?.capabilities && <small>{zh ? '额度来源' : 'Quota source'} · {result.capabilities.quotaSource}</small>}
+            : state === 'ready' && quota && <small>{zh ? '额度来源' : 'Quota source'} · {quota}</small>}
         </div><div className="llm-runtime-actions"><span className="llm-runtime-status" role="status" data-state={state}>
-          {engineStatus(observation, zh)}</span><button type="button" className="ui-button" aria-busy={!!observation?.busy} disabled={observation?.busy}
+          {engineStatus(observation, zh)}{state === 'ready' && result?.version ? ` · v${result.version}` : ''}</span><button type="button" className="ui-button" aria-busy={!!observation?.busy} disabled={observation?.busy}
             onClick={() => void probeRuntime(kind)}>{result || observation?.error ? (zh ? '重新检测' : 'Probe again') : (zh ? '检测' : 'Probe')}</button></div>
       </article>;
     })}</div>

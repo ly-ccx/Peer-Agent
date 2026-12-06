@@ -1,10 +1,8 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { BotProfile, RuntimeBinding, RuntimeKind } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { Dropdown } from '../../app/components/Dropdown';
-import { ModelPicker } from '../../ui/model-picker/ModelPicker';
-import { selectionGroupsFromItems } from '../../ui/model-picker/modelSelection';
-import { isEffortLevel } from '../../chat/state/preferences';
+import { RuntimeModelPicker } from '../RuntimeModelPicker';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
 import { engineLabel, engineState, engineSummary, probeRuntime, runtimeReason, useRuntimeObservations } from '../../settings/runtimeCatalog';
 
@@ -17,7 +15,10 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
   const observations = useRuntimeObservations();
   const binding = draft === undefined ? profile.runtimeBinding : draft;
   const kind = binding?.kind ?? 'peer';
-  const capabilities = observations[kind]?.result?.capabilities;
+  useEffect(() => {
+    if (!observations.codex) void probeRuntime('codex');
+    if (kind !== 'peer' && !observations[kind]) void probeRuntime(kind);
+  }, [kind, observations]);
   const disabled = busy || saving;
   async function save(value: RuntimeBinding | null) {
     if (disabled) return;
@@ -56,14 +57,7 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
     </div>
     {kind === 'peer' ? children : <div className="bot-settings-row bot-model-settings-row">
       <span>{zh ? '模型与强度' : 'Model and effort'}</span>
-      <ModelPicker variant="field" isZh={zh} busy={saving} selectionDisabled={disabled}
-        groups={selectionGroupsFromItems((capabilities?.models ?? []).map(model => ({ value: model, label: model, group: engineLabel(kind, zh),
-          supportsReasoning: !!capabilities?.efforts.length, reasoningEffortLevels: capabilities?.efforts })))}
-        label={binding?.model || engineLabel(kind, zh)} selectedModelId={binding?.model}
-        emptyLabel={zh ? '尚无引擎报告的模型' : 'No models reported by this engine'}
-        ariaLabel={zh ? '引擎模型' : 'Engine model'} effort={isEffortLevel(binding?.effort) ? binding.effort : 'default'}
-        onSelectModel={model => save({ ...binding, kind, model })}
-        onEffortChange={effort => save({ ...binding, kind, effort: effort === 'default' ? undefined : effort })} />
+      <RuntimeModelPicker binding={binding ?? { kind }} zh={zh} saving={saving} disabled={disabled} onChange={save} />
     </div>}
     {error && <div className="bot-runtime-rejection" role="alert"><p>{runtimeReason(error, zh)} <code>{error}</code></p>
       <button type="button" className="ui-button" onClick={() => { setDraft(undefined); setError(''); }}>{zh ? '恢复已保存配置' : 'Revert to saved'}</button></div>}

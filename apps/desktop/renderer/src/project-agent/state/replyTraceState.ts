@@ -197,7 +197,7 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
     id: `model:${index}`, kind: span.text ? 'thought' : 'model', name: 'model', text: span.text ?? '',
     started: span.startedAtMs, ended: span.endedAtMs, duration: span.durationMs, failed: span.failed,
   }));
-  const explicitText = activity ? activity.segments.filter(segment => segment.kind === 'text')
+  const explicitText = activity ? activity.segments.filter(segment => segment.kind === 'text' || segment.kind === 'reasoning_summary')
     : row.type === 'message' ? row.processUpdates ?? [] : [];
   const seenText = new Set([message?.content.trim(), ...models.map(model => model.text)]);
   for (const update of explicitText) {

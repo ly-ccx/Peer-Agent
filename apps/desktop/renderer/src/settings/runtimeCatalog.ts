@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import type { RuntimeKind, RuntimeProbeResult } from '@peer-agent/protocol';
+import type { RuntimeCapabilities, RuntimeKind, RuntimeProbeResult } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
 
 type Catalog = Awaited<ReturnType<typeof clientApi.runtimeList>>;
@@ -41,6 +41,17 @@ export async function probeRuntime(kind: RuntimeKind) {
 }
 export const engineLabel = (kind: RuntimeKind, zh: boolean) =>
   ({ peer: zh ? 'Peer 内置引擎' : 'Peer Built-in', codex: 'Codex CLI', claude_code: 'Claude Code', acp: 'ACP' })[kind];
+
+const quotaSourceLabels: Record<RuntimeCapabilities['quotaSource'], readonly [string, string]> = {
+  subscription: ['订阅窗口', 'Subscription window'],
+  api_ledger: ['用量账本', 'Usage ledger'],
+  log: ['本机日志', 'Local logs'],
+  combined: ['订阅与账本', 'Subscription and ledger'],
+};
+
+export function quotaSourceLabel(source: RuntimeCapabilities['quotaSource'], zh: boolean) {
+  return quotaSourceLabels[source]?.[zh ? 0 : 1];
+}
 
 export function engineState(observation: Observation | undefined) {
   if (observation?.busy) return 'checking';
@@ -97,6 +108,8 @@ const reasons: Record<string, [string, string]> = {
   runtime_hard_round_limit_unverified: ['尚未验证派发前的硬轮数上限。', 'The pre-dispatch round limit is unverified.'],
   runtime_tree_containment_unverified: ['尚未验证所有后代进程均可收容。', 'Containment of all descendant processes is unverified.'],
   runtime_private_approval_unverified: ['尚未验证所有工具路径均有阻断式审批。', 'Blocking approval is unverified on some tool paths.'],
+  runtime_model_catalog_unavailable: ['未能读取引擎模型列表，可重新检测。', 'The engine model list is unavailable. Probe again to retry.'],
+  runtime_model_unavailable: ['所选模型未出现在引擎模型列表中。', 'The selected model is unavailable for this engine.'],
   runtime_model_outside_scope: ['模型超出该 Bot 的作用域。', 'The model is outside this bot’s scope.'],
   runtime_effort_unavailable: ['引擎未提供该强度。', 'This effort is unavailable for the engine.'],
   runtime_kind_reserved: ['此引擎仍处于预留阶段。', 'This engine is reserved for a future release.'],

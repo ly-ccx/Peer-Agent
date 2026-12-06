@@ -1,0 +1,464 @@
+//! Project conversation adapter for the admitted Codex App Server.
+use super::*;
+use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind};
+use peer_runtime::harness::{
+    CodexAppServerHarness, CodexApprovalBridge, CodexObservation, CodexOperation, CodexTurnFailure,
+    HarnessRole, HarnessRuntime, HarnessTranscript,
+};
+
+const MAX_REPLY_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct TurnContent {
+    reply: String,
+    streamed: String,
+    steps: Vec<Value>,
+    visible_count: usize,
+}
+
+impl ProjectAgentRunner {
+    pub(super) async fn run_codex_turn(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        binding: &RuntimeBinding,
+        retry: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let input = opts
+            .user_inputs
+            .first()
+            .ok_or_else(|| ProjectError::code("invalid_runtime_input"))?;
+        let epoch = self
+            .coordination
+            .lease_epoch(opts.workspace_id)
+            .filter(|_| opts.holds_lease)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        let profile = BotProfileStore::new(&self.data_home)
+            .read_strict(opts.workspace_id)?
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let store = ConversationStore::new(&self.data_home);
+        let meta = store
+            .read_metadata(opts.conversation_id)?
+            .metadata
+            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        if meta["workspaceId"] != opts.workspace_id
+            || profile.is_global()
+            || meta["role"] != "project_agent"
+            || profile.agent_conversation_id.as_deref() != Some(opts.conversation_id)
+        {
+            return Err(ProjectError::code("runtime_scope_mismatch"));
+        }
+        let workspace = opts
+            .workspace_path
+            .canonicalize()
+            .map_err(|_| ProjectError::code("invalid_workspace"))?;
+        let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
+        let policy = access.snapshot().map_err(|err| ProjectError::code(err.0))?;
+        let still_admitted = || {
+            self.coordination
+                .holds_generation(opts.workspace_id, &epoch)
+                && !self.coordination.takeover_requested(opts.workspace_id)
+                && access.snapshot().is_ok_and(|current| current == policy)
+        };
+        let turn_id = format!(
+            "turn-{}",
+            crate::sha256_json(&json!([opts.conversation_id, input.input_id, retry]))
+        );
+        let anchor = format!("input-{}", input.input_id);
+        let transcript = HarnessTranscript::new(
+            &self.data_home,
+            opts.conversation_id,
+            opts.workspace_id,
+            None,
+            HarnessRole::Direct,
+        );
+        let existing_intake = store
+            .read_committed_message(opts.conversation_id, &direct_recovery::intake_id(&turn_id))?;
+        let previous = existing_intake
+            .history
+            .messages
+            .iter()
+            .find_map(|row| row.get("runtimeIdentity"))
+            .cloned()
+            .map(serde_json::from_value::<RuntimeFrozenIdentity>)
+            .transpose()
+            .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        let reply_id = format!("{turn_id}-reply");
+        let mut content = TurnContent::default();
+        self.init_activity(ProjectAgentActivity {
+            workspace_id: opts.workspace_id.into(),
+            conversation_id: opts.conversation_id.into(),
+            turn_id: turn_id.clone(),
+            work_id: None,
+            revision: 1,
+            started_at: now_iso(),
+            finished_at: None,
+            reply_to: vec![anchor.clone()],
+            phase: "thinking".into(),
+            reply_text: String::new(),
+            segments: Vec::new(),
+            model_spans: Vec::new(),
+        });
+
+        let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::Codex,
+            runtime_instance_id: "local:codex".into(),
+            model: binding.model.clone(),
+            effort: binding.effort.clone(),
+            profile_revision: Some(crate::sha256_json(&json!(profile))),
+            model_provider_id: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: turn_id.clone(),
+            turn_id: turn_id.clone(),
+            attempt_id: turn_id.clone(),
+        });
+        let turn = async {
+            if let Some(previous) = previous.as_ref()
+                && transcript.receipt(previous).map_err(ProjectError::code)?.is_some() {
+                    let saved = store.read_committed_message(opts.conversation_id, &reply_id)?;
+                    if let Some(text) = saved.history.messages.iter().find_map(|row| row["content"].as_str()) {
+                        content.reply = text.to_owned();
+                        return Ok(());
+                    }
+                    return Err(ProjectError::code("runtime_attempt_effect_unknown"));
+            }
+            if !is_codex_text_input(input) {
+                return Err(ProjectError::code("runtime_attachment_unsupported"));
+            }
+            crate::runtime_binding::admit(binding, HarnessRole::Direct).await?;
+            let (resume, _) = store.fold_committed(opts.conversation_id, || None, |latest, row, _| {
+                if row["runtimeIdentity"]["runRuntimeKind"] == "codex"
+                    && row["runtimeProtocol"]["phase"] == "dispatch"
+                    && let Some(session) = row["runtimeProtocol"]["sessionId"].as_str()
+                {
+                    *latest = Some(session.to_owned());
+                }
+                Ok(())
+            })?;
+            let mut harness = CodexAppServerHarness::connect_production(&workspace, policy.0, binding)
+                .await.map_err(ProjectError::code)?;
+            let bridge = CodexApprovalBridge::default();
+            let allowlist = CodexApprovalBridge::capabilities();
+            let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+            let approval_cancel = cancel.child_token();
+            let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
+                .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
+                    |factory| factory(opts.workspace_id));
+            let mut direct = None;
+            let run = async {
+                let opened = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                    result = harness.drive(CodexOperation::Open { model: binding.model.clone(), resume }) => result,
+                }.map_err(ProjectError::code)?;
+                let CodexObservation::Thread { model, effort, .. } = opened else {
+                    return Err(ProjectError::code("runtime_invalid_frame"));
+                };
+                frozen.model = Some(model);
+                frozen.effort = binding.effort.clone().or(effort);
+                let digest = crate::sha256_json(&json!({"kind":"user", "anchors":[anchor], "events":[]}));
+                direct_recovery::record_intake(&store, opts, &turn_id, &digest, None, &frozen)?;
+                if !still_admitted() || cancel.is_cancelled() {
+                    return Err(ProjectError::code("CANCELLED"));
+                }
+                direct = Some(runtime.begin_direct_turn_with_providers(
+                    peer_runtime::conversation_host::DirectTurnOptions {
+                        workspace_id: opts.workspace_id, workspace: &workspace,
+                        conversation_id: opts.conversation_id, turn_id: &turn_id,
+                        host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
+                    },
+                    port.as_mut(), None, &approval_cancel, vec![Box::new(bridge.clone())],
+                ).await.map_err(|err| ProjectError::code(err.0))?);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                    result = harness.drive(CodexOperation::Start {
+                        identity: Box::new(frozen.clone()), transcript: Box::new(transcript), input: input.text.clone(),
+                    }) => result.map_err(ProjectError::code)?,
+                };
+                let mut guard = tokio::time::interval(std::time::Duration::from_millis(100));
+                let revoked = async {
+                    loop {
+                        guard.tick().await;
+                        if !still_admitted() { return; }
+                    }
+                };
+                tokio::pin!(revoked);
+                loop {
+                    let observation = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                        _ = &mut revoked => return Err(ProjectError::code("runtime_authority_changed")),
+                        observation = harness.drive(CodexOperation::Next) => observation.map_err(ProjectError::code)?,
+                    };
+                    match observation {
+                        CodexObservation::Completed { status, failure, .. } => match status.as_str() {
+                            "interrupted" => return Err(ProjectError::code("CANCELLED")),
+                            "completed" => return Ok(()),
+                            _ => return Err(codex_failure(failure)),
+                        },
+                        CodexObservation::Approval { ticket, item, .. } => {
+                            if let Some(host) = direct.as_mut()
+                                && let Some(observed) = bridge.review(
+                                    &mut harness, host, ticket, item, &approval_cancel,
+                                ).await.map_err(ProjectError::code)?
+                            {
+                                self.project_codex_observation(opts.workspace_id, &mut content, observed);
+                            }
+                        }
+                        observed => self.project_codex_observation(opts.workspace_id, &mut content, observed),
+                    }
+                }
+            }.await;
+            let close = if run.as_ref().is_err_and(|e| matches!(e.code, "CANCELLED" | "runtime_authority_changed")) {
+                harness.cancel_turn().await
+            } else {
+                harness.drive(CodexOperation::Close).await.map(|_| ())
+            };
+            close.map_err(ProjectError::code)?;
+            if let Some(host) = direct {
+                host.finish().await.map_err(|err| ProjectError::code(err.0))?;
+            }
+            run
+        }.await;
+
+        let end = self.settle_codex_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn);
+        if end.is_err() {
+            self.set_activity_phase(opts.workspace_id, "error", None, true);
+        }
+        end
+    }
+
+    fn project_codex_observation(
+        &self,
+        workspace: &str,
+        content: &mut TurnContent,
+        event: CodexObservation,
+    ) {
+        match event {
+            CodexObservation::Delta(delta) => {
+                let available = MAX_REPLY_BYTES.saturating_sub(content.streamed.len());
+                content
+                    .streamed
+                    .push_str(clip_utf8_bytes(&delta, available));
+                self.set_activity_phase(workspace, "responding", Some(&content.streamed), false);
+            }
+            CodexObservation::ReasoningSummaryDelta {
+                item_id,
+                summary_index,
+                delta,
+            } => {
+                let id = format!("codex-summary-{item_id}-{summary_index}");
+                self.update_activity(workspace, |activity| {
+                    append_codex_summary(&mut activity.segments, &id, &delta);
+                });
+            }
+            CodexObservation::WorkOutputDelta { item_id, delta, .. } => {
+                self.update_activity(workspace, |activity| {
+                    if let Some(step) = activity.segments.iter_mut().find(|s| s["id"] == item_id) {
+                        let previous = step["receivedChars"].as_u64().unwrap_or_default();
+                        step["receivedChars"] =
+                            json!(previous.saturating_add(delta.chars().count() as u64));
+                    }
+                });
+            }
+            CodexObservation::Item { completed, item } => {
+                if item["type"] == "agentMessage" && completed {
+                    if let Some(text) = item["text"].as_str() {
+                        content.reply = clip_utf8_bytes(text, MAX_REPLY_BYTES).into();
+                    }
+                    content.streamed.clear();
+                    return;
+                }
+                let Some(id) = item["id"].as_str() else {
+                    return;
+                };
+                let name = match item["type"].as_str() {
+                    Some("commandExecution") => "codex.commandExecution",
+                    Some("fileChange") => "codex.fileChange",
+                    _ => return,
+                };
+                if completed {
+                    let status = item["status"].as_str().unwrap_or("unknown");
+                    self.record_activity_tool_finish(
+                        workspace,
+                        id,
+                        status == "completed",
+                        &now_iso(),
+                        json!({"status":status, "exitCode":item["exitCode"]}),
+                        None,
+                        None,
+                    );
+                    if content.steps.len() < 100 {
+                        content.steps.push(json!({"toolCallId":id,"name":name,
+                            "result":{"status":if status == "completed" { "success" } else { status },
+                                "exitCode":item["exitCode"]}}));
+                    }
+                } else {
+                    content.visible_count += 1;
+                    self.record_activity_tool_start(
+                        workspace,
+                        id,
+                        name,
+                        None,
+                        &now_iso(),
+                        json!({}),
+                        None,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn settle_codex_turn(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        frozen: &RuntimeFrozenIdentity,
+        anchor: &str,
+        reply_id: &str,
+        content: &mut TurnContent,
+        result: Result<(), ProjectError>,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let store = ConversationStore::new(&self.data_home);
+        let turn = &frozen.turn_id;
+        let at = now_iso();
+        let reply = if content.reply.trim().is_empty() {
+            &content.streamed
+        } else {
+            &content.reply
+        };
+        let result = result.and_then(|()| {
+            if reply.trim().is_empty() {
+                Err(ProjectError::code("empty_model_response"))
+            } else {
+                Ok(())
+            }
+        });
+        let (phase, end, hold) = match result {
+            Ok(()) => {
+                store.append_message_idempotent(
+                    opts.conversation_id,
+                    &json!({
+                        "id":reply_id,"role":"assistant","kind":"agent_reply","content":reply,"replyTo":[anchor],
+                        "turnId":turn,"turnKind":"user","createdAt":at,"runtimeIdentity":frozen,
+                        "meta":{"model":frozen.model,"runtimeIdentity":frozen},
+                    }),
+                    &at,
+                    None,
+                )?;
+                (
+                    "done",
+                    TurnEndKind::ReplyCommitted {
+                        message_id: reply_id.into(),
+                    },
+                    None,
+                )
+            }
+            Err(error) => {
+                let stopped = error.code == "CANCELLED";
+                let (phase, card, end) = if stopped {
+                    ("stopped", "agent_stopped", TurnEndKind::UserStopped)
+                } else {
+                    (
+                        "error",
+                        "agent_unavailable",
+                        TurnEndKind::Failed {
+                            code: error.code.into(),
+                        },
+                    )
+                };
+                let message = if stopped {
+                    "已停止 Codex CLI 回合。 / Codex CLI turn stopped.".to_owned()
+                } else if error.detail == error.code {
+                    format!(
+                        "Codex CLI 暂时不可用。 / Codex CLI is unavailable ({})",
+                        error.code
+                    )
+                } else {
+                    error.detail.clone()
+                };
+                store.append_message_idempotent(opts.conversation_id, &json!({
+                    "id":format!("{turn}-card"),"role":"assistant","kind":"system_card","card":card,
+                    "turnId":turn,"turnKind":"user","replyTo":[anchor],"content":message,"createdAt":at,
+                    "meta":{"errorCode":error.code,"runtimeIdentity":frozen},
+                    "actions":["retry"],"cards":[{"cardId":format!("card:{card}:{turn}"),"kind":card,"content":message,
+                        "actions":[{"id":"retry","channel":"project-agent:retry","payload":{"workspaceId":opts.workspace_id,"turnId":turn}}]}],
+                }), &at, None)?;
+                let hold = match error.code {
+                    "codex_unauthorized" => Some(FailureHoldSignal::AuthRejected),
+                    "codex_usage_limit" => Some(FailureHoldSignal::UsageLimit {
+                        retry_after_seconds: None,
+                        last_error: message,
+                    }),
+                    _ => None,
+                };
+                (phase, end, hold)
+            }
+        };
+        store.append_message_idempotent(opts.conversation_id, &json!({
+            "id":turn,"turnId":turn,"turnKind":"user","kind":"agent_turn","role":"assistant","content":"",
+            "createdAt":at,"replyTo":[anchor],"runtimeIdentity":frozen,
+            "meta":{"diagnosticTiming":{"outcome":phase},"runtimeIdentity":frozen},
+            "rounds":[{"toolCalls":content.steps}],
+        }), &at, None)?;
+        self.set_activity_phase(opts.workspace_id, phase, Some(reply), true);
+        Ok(AgentTurnOutcome {
+            turn_id: turn.clone(),
+            end,
+            spawned_session_ids: vec![],
+            messaged_session_ids: vec![],
+            coordination_event_ids: vec![],
+            matter_wake_pending: false,
+            matter_changes: vec![],
+            tool_calls: content.visible_count,
+            evidenced_results: vec![],
+            question: None,
+            failure_hold: hold,
+            delivery_commit_failed: false,
+        })
+    }
+}
+
+fn is_codex_text_input(input: &ProjectInput) -> bool {
+    input.attachments.as_ref().is_none_or(Vec::is_empty) && input.attachment_refs.is_empty()
+}
+
+fn append_codex_summary(segments: &mut Vec<Value>, id: &str, delta: &str) {
+    if let Some(segment) = segments.iter_mut().find(|row| row["id"] == id) {
+        let mut text = segment["text"].as_str().unwrap_or("").to_owned();
+        text.push_str(clip_utf8_bytes(
+            delta,
+            8000_usize.saturating_sub(text.len()),
+        ));
+        segment["text"] = json!(text);
+    } else if segments.len() < 100 {
+        segments
+            .push(json!({"kind":"reasoning_summary","id":id,"text":clip_utf8_bytes(delta, 8000)}));
+    }
+}
+
+fn codex_failure(failure: Option<CodexTurnFailure>) -> ProjectError {
+    let (code, message) = match failure {
+        Some(CodexTurnFailure::Unauthorized) => (
+            "codex_unauthorized",
+            "Codex CLI 尚未登录或登录已过期，请在终端执行 codex login 后重试。 / Run codex login in your terminal, then retry.",
+        ),
+        Some(CodexTurnFailure::UsageLimit) => (
+            "codex_usage_limit",
+            "Codex CLI 用量已达上限。 / Codex CLI usage limit reached.",
+        ),
+        Some(CodexTurnFailure::RateLimit) => (
+            "codex_rate_limit",
+            "Codex CLI 请求过于频繁，请稍后重试。 / Codex CLI is rate limited. Try again shortly.",
+        ),
+        _ => (
+            "codex_turn_failed",
+            "Codex CLI 回合失败。 / Codex CLI reported a failed turn.",
+        ),
+    };
+    ProjectError::new(code, message)
+}
