@@ -1,18 +1,5 @@
-.usage-unified { display: grid; gap: 12px; color: var(--graphite-base); }
-.usage-unified-toolbar, .usage-window-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.usage-window-tabs { gap: 2px; }
-.usage-window-tabs button { background: var(--control-fill); color: var(--graphite-soft); border: 1px solid var(--chrome-glass-input-border); border-radius: var(--ui-radius-control); padding: 4px 8px; }
-.usage-window-tabs button[aria-pressed="true"], .usage-unified-toolbar [aria-checked="true"] { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); }
-.usage-layers-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(280px, calc(50% - 6px))), 1fr)); gap: 12px; }
-.usage-layer, .usage-interruptions { min-width: 0; padding: 12px 14px; border: 1px solid var(--graphite-hairline); border-radius: var(--ui-radius-panel); background: var(--paper-raised); overflow-wrap: anywhere; }
-.usage-layer h3, .usage-interruptions h3 { font-size: 14px; color: var(--graphite-base); margin: 0 0 8px; }
-.usage-layer p, .usage-interruptions p { font-size: 12px; margin: 4px 0; }
-.usage-layer small, .usage-interruptions small { display: block; color: var(--graphite-soft); }
-.usage-layer dl { margin: 8px 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.usage-layer dt { font-size: 11px; color: var(--graphite-soft); }
-.usage-layer dd { margin: 0; font-variant-numeric: tabular-nums; }
 .usage-official-window { display: grid; gap: 4px; font-size: 12px; }
-.usage-official-window progress, .usage-layer progress { width: 100%; height: 6px; appearance: none; }
-.usage-official-window progress::-webkit-progress-bar, .usage-layer progress::-webkit-progress-bar { background: var(--control-fill); border-radius: var(--ui-radius-pill); }
-.usage-official-window progress::-webkit-progress-value, .usage-layer progress::-webkit-progress-value { background: var(--graphite-soft); border-radius: var(--ui-radius-pill); }
-.usage-layer .usage-soft-warning, .usage-soft-warning { color: var(--state-warning); }
+.usage-official-window progress { width: 100%; height: 6px; appearance: none; }
+.usage-official-window progress::-webkit-progress-bar { background: var(--control-fill); border-radius: var(--ui-radius-pill); }
+.usage-official-window progress::-webkit-progress-value { background: var(--graphite-soft); border-radius: var(--ui-radius-pill); }
+.usage-soft-warning { color: var(--state-warning); }

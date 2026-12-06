@@ -157,6 +157,8 @@ export interface UnifiedUsageQuery {
   readonly localLogs?: readonly ('codex' | 'claude_code')[];
   readonly window?: '5h' | 'daily' | 'weekly' | 'monthly' | '7d' | '30d';
   readonly includeDaily?: boolean;
+  readonly includeActivity?: boolean;
+  readonly activityInterval?: UsageActivity['interval'];
   readonly timezone?: string;
   readonly refreshSubscription?: boolean;
   readonly refreshVendor?: boolean;
@@ -169,7 +171,7 @@ export interface UsageObservationPage {
   readonly missingReason?: string;
   readonly observedAt?: string;
   readonly unit?: 'tokens';
-  readonly coverage?: { files: number; scannedBytes: number; damagedLines: number; gaps: number; partial: boolean };
+  readonly coverage?: { files: number; scannedBytes: number; damagedLines: number; oversizedNonUsageLines?: number; gaps: number; partial: boolean };
   readonly page?: {
     readonly rows: readonly UsageObservationRow[];
     readonly totals: UsageObservationTotals;
@@ -218,12 +220,45 @@ export interface UsageDailyBucket extends UsageCostTotals {
   readonly bySource: Readonly<Partial<Record<'peer' | 'codex' | 'claude_code', UsageDailySourceBucket>>>;
 }
 
+export interface UsageActivityMetrics extends UsageAmounts, UsageCostTotals {
+  readonly observations: number;
+  readonly sessions: number;
+  readonly turns: number;
+  readonly providerRequestCount: number;
+  readonly unknownRequestCounts: number;
+  readonly missingPrices: number;
+}
+
+export interface UsageActivityRow extends UsageActivityMetrics {
+  readonly key: string | null;
+  readonly groupId: string | null;
+  readonly runtimeKind: string | null;
+  readonly subscription: boolean;
+}
+
+export interface UsageActivityBucket extends UsageActivityMetrics {
+  readonly period: string;
+}
+
+export interface UsageActivity {
+  readonly totals: UsageActivityMetrics;
+  readonly byModel: readonly UsageActivityRow[];
+  readonly byBot: readonly UsageActivityRow[];
+  readonly byRuntime: readonly UsageActivityRow[];
+  readonly byRole: readonly UsageActivityRow[];
+  readonly byChannel: readonly UsageActivityRow[];
+  readonly interval: 'hour' | 'day';
+  readonly trend: readonly UsageActivityBucket[];
+  readonly unverifiedLocal: Readonly<Partial<Record<'codex' | 'claude_code', UsageActivityMetrics>>>;
+}
+
 export interface UnifiedUsageSnapshot {
   readonly schemaVersion: 1;
   readonly observedAt: string;
   readonly account: { readonly accountScope: string; readonly accountUsageRevision: string } | null;
   readonly catalogVersion?: string;
   readonly daily?: readonly UsageDailyBucket[];
+  readonly activity?: UsageActivity;
   readonly l1: UsageObservationPage;
   readonly l2: readonly { readonly source: 'codex' | 'claude_code'; readonly observation: UsageObservationPage }[];
   readonly l3: {

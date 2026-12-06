@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 const MAX_ENTRIES: usize = 8192;
 
@@ -21,9 +22,12 @@ fn allowed(name: &str, source: Source, depth: usize, directory: bool) -> bool {
         _ => false,
     }
 }
-pub(super) fn discover(root: &Path, kind: Source) -> io::Result<Vec<PathBuf>> {
+pub(super) fn discover(
+    root: &Path,
+    kind: Source,
+) -> io::Result<Vec<(PathBuf, Option<SystemTime>)>> {
     if kind == Source::Peer {
-        return Ok(vec![PathBuf::from("requests.jsonl")]);
+        return Ok(vec![(PathBuf::from("requests.jsonl"), None)]);
     }
     let mut result = Vec::new();
     let mut stack = vec![(PathBuf::new(), 0)];
@@ -47,11 +51,15 @@ pub(super) fn discover(root: &Path, kind: Source) -> io::Result<Vec<PathBuf>> {
             if ty.is_dir() {
                 stack.push((path, depth + 1));
             } else if ty.is_file() {
-                result.push(path);
+                result.push((path, entry.metadata().and_then(|meta| meta.modified()).ok()));
             }
         }
     }
-    result.sort();
+    // Unknown mtimes are retained. A stat failure must not
+    // silently exclude a file from a bounded scan.
+    result.sort_unstable_by(|(left, ltime), (right, rtime)| {
+        rtime.cmp(ltime).then_with(|| left.cmp(right))
+    });
     Ok(result)
 }
 
