@@ -177,13 +177,13 @@ impl RuntimePool {
         &POOL
     }
 
-    pub(super) async fn acquire(
+    pub(super) async fn acquire<E>(
         &self,
         key: LaunchKey,
         revision: u64,
         ttl: Duration,
-        connect: impl AsyncFnOnce() -> Result<Process, &'static str>,
-    ) -> Result<Lease, &'static str> {
+        connect: impl AsyncFnOnce() -> Result<Process, E>,
+    ) -> Result<Lease, E> {
         let hit = {
             let mut state = self.0.state();
             let now = Instant::now();
@@ -382,27 +382,36 @@ impl CodexLease {
             version: None,
             blockers: vec![],
         };
-        let launch = resolve_instance(instance, None).await.map_err(denied)?;
+        let resolution_denied = |code| denied(code).with_probe_failure(Some(code), false);
+        let launch = resolve_instance(instance, None)
+            .await
+            .map_err(resolution_denied)?;
         let variant = serde_json::json!([access, binding.model, binding.effort]);
-        let fingerprint = launch_fingerprint(instance, &launch, variant.clone()).map_err(denied)?;
+        let fingerprint =
+            launch_fingerprint(instance, &launch, variant.clone()).map_err(resolution_denied)?;
         let key = LaunchKey::new(home, instance, cwd, fingerprint.clone());
         let ttl =
             Duration::from_secs(u64::from(instance.instance.settings.idle_release_minutes) * 60);
         let lease = RuntimePool::global()
             .acquire(key, instance.revision, ttl, async move || {
-                let admitted = super::admit_codex_instance(instance, binding)
-                    .await
-                    .map_err(|error| error.code)?;
-                if launch_fingerprint(instance, &admitted.0, variant)? != fingerprint {
-                    return Err("runtime_launch_changed");
+                let (admission, catalog_timeout) = super::process::observe_catalog_timeout(
+                    super::admit_codex_instance(instance, binding),
+                )
+                .await;
+                let admitted =
+                    admission.map_err(|error| error.with_configured_diagnostic(catalog_timeout))?;
+                if launch_fingerprint(instance, &admitted.0, variant).map_err(resolution_denied)?
+                    != fingerprint
+                {
+                    return Err(resolution_denied("runtime_launch_changed"));
                 }
                 let driver =
                     CodexAppServerHarness::connect_production(cwd, access, binding, admitted)
-                        .await?;
+                        .await
+                        .map_err(denied)?;
                 Ok(Process::Codex(Box::new(driver)))
             })
-            .await
-            .map_err(denied)?;
+            .await?;
         Ok(Self(lease))
     }
 
@@ -441,6 +450,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_lease_preserves_observed_diagnostics_and_does_not_park_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let pool = RuntimePool::default();
+        let ttl = Duration::from_secs(60);
+        for (code, stage) in [
+            ("runtime_stop_unconfirmed", "version_cleanup"),
+            ("runtime_probe_timeout", "version"),
+            ("runtime_spawn_failed", "version"),
+        ] {
+            let error = super::super::RuntimeDenied {
+                code,
+                role: super::super::HarnessRole::Direct,
+                kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
+                version: None,
+                blockers: vec![peer_protocol::runtime_harness::RuntimeAdmissionDiagnostic {
+                    code: "runtime_cancel_unavailable".into(),
+                    missing_capability: "cancel".into(),
+                    reason: "Cancellation must be supported.".into(),
+                }],
+            }
+            .with_configured_diagnostic(false);
+            let denied = pool
+                .acquire(key(&home, "cold"), 1, ttl, async move || Err(error))
+                .await
+                .err()
+                .expect("cold admission failure");
+            assert_eq!(denied.code, code);
+            assert_eq!(denied.blockers[0].missing_capability, "cancel");
+            let diagnostic = denied.diagnostic().unwrap();
+            assert_eq!(
+                (diagnostic.stage, diagnostic.diagnostic_code),
+                (stage, code)
+            );
+            assert!(pool.status(&home).slots.is_empty());
+        }
+        let recovered = pool
+            .acquire(key(&home, "cold"), 1, ttl, async || spawn(&home).await)
+            .await
+            .unwrap();
+        recovered.finish(false).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn leases_reuse_isolate_retire_and_release_only_idle() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
@@ -454,9 +507,12 @@ mod tests {
         let old_pid = pool.status(&home).slots[0].pid;
         old.finish(true).await.unwrap();
         let mut old = pool
-            .acquire(key(&home, "old"), 1, ttl, async || {
-                panic!("expected warm lease")
-            })
+            .acquire(
+                key(&home, "old"),
+                1,
+                ttl,
+                async || -> Result<Process, &'static str> { panic!("expected warm lease") },
+            )
             .await
             .unwrap();
         assert_eq!(old.process().pid(), old_pid);

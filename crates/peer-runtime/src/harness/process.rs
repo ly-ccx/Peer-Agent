@@ -2,7 +2,7 @@
 //! observes EOF even if Core is killed while the engine is between messages.
 use super::cli_resolve::ResolvedLaunch;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{cell::Cell, future::Future, io, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdout;
 
@@ -11,6 +11,30 @@ use tokio::process::ChildStdout;
 mod tree;
 
 pub(super) const PROBE_CLEANUP_BUDGET: Duration = Duration::from_millis(750);
+
+tokio::task_local! {
+    static PROBE_CATALOG_TIMEOUT: Cell<bool>;
+}
+
+pub(super) async fn observe_catalog_timeout<T>(probe: impl Future<Output = T>) -> (T, bool) {
+    PROBE_CATALOG_TIMEOUT
+        .scope(Cell::new(false), async {
+            (probe.await, PROBE_CATALOG_TIMEOUT.with(Cell::get))
+        })
+        .await
+}
+
+// The Codex probe's catalog deadline drops a pending wire operation and then
+// cleans up the process. Preserve that observation without changing live I/O.
+struct PendingCatalogIo(bool);
+
+impl Drop for PendingCatalogIo {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = PROBE_CATALOG_TIMEOUT.try_with(|timed_out| timed_out.set(true));
+        }
+    }
+}
 
 const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
 
@@ -28,6 +52,7 @@ pub(super) struct ManagedCli {
     input: tokio::process::ChildStdin,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    probing_catalog: bool,
     #[cfg(unix)]
     pid: u32,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -260,6 +285,7 @@ impl ManagedCli {
             input,
             output,
             partial: Vec::new(),
+            probing_catalog: false,
             #[cfg(unix)]
             pid,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -293,22 +319,34 @@ impl ManagedCli {
     }
 
     pub(super) async fn send(&mut self, value: &serde_json::Value) -> io::Result<()> {
+        if value["method"] == "model/list" {
+            self.probing_catalog = PROBE_CATALOG_TIMEOUT.try_with(|_| ()).is_ok();
+        }
         let mut bytes = serde_json::to_vec(value)?;
         if bytes.len() > 1024 * 1024 {
             return Err(io::Error::other("oversize runtime request"));
         }
         bytes.push(b'\n');
-        self.input.write_all(&bytes).await?;
-        self.input.flush().await
+        let mut pending = PendingCatalogIo(self.probing_catalog);
+        let result = async {
+            self.input.write_all(&bytes).await?;
+            self.input.flush().await
+        }
+        .await;
+        pending.0 = false;
+        result
     }
     pub(super) async fn line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         if self.partial.len() > limit {
             return Err(io::Error::other("oversize runtime frame"));
         }
-        (&mut self.output)
+        let mut pending = PendingCatalogIo(self.probing_catalog);
+        let read = (&mut self.output)
             .take((limit - self.partial.len()) as u64 + 1)
             .read_until(b'\n', &mut self.partial)
-            .await?;
+            .await;
+        pending.0 = false;
+        read?;
         if self.partial.len() > limit || self.partial.pop() != Some(b'\n') {
             return Err(io::Error::other("incomplete runtime frame"));
         }

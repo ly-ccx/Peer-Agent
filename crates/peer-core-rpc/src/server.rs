@@ -44,6 +44,67 @@ const MAX_INBOUND_STRING_BYTES: usize = MAX_FRAME_BYTES;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MULTI_CLIENT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(250);
 
+fn external_binding_targets_global(ctx: &ServerContext, params: &Value) -> bool {
+    let binding = &params["runtimeBinding"];
+    let external = binding["kind"].as_str().is_some_and(|kind| {
+        kind != "peer"
+            || binding["instanceId"].as_str().is_some_and(|id| {
+                id != peer_protocol::runtime_manifest::BUILTIN_RUNTIME_INSTANCE_ID
+            })
+    });
+    external
+        && params["workspaceId"]
+            .as_str()
+            .is_some_and(|workspace| ctx.project_host.host().is_protected_global_bot(workspace))
+}
+
+fn handle_profile_update(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    // Recheck host identity at the write entrance, after async admission.
+    if external_binding_targets_global(ctx, &params) {
+        return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
+    }
+    crate::project_bot::handle_profile_update(ctx, params)
+}
+
+fn profile_admission_denial(denied: peer_runtime::harness::RuntimeDenied) -> Value {
+    let mut receipt = json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers});
+    if let Some(diagnostic) = denied.diagnostic() {
+        receipt["diagnostic"] = json!(diagnostic);
+    }
+    receipt
+}
+
+#[cfg(test)]
+mod probe_receipt_tests {
+    use super::*;
+    use peer_protocol::runtime_harness::{RuntimeAdmissionDiagnostic, RuntimeKind};
+    use peer_runtime::harness::{HarnessRole, RuntimeDenied};
+
+    #[test]
+    fn profile_denial_projects_unconfirmed_stop_with_its_original_code_and_phase() {
+        let receipt = profile_admission_denial(RuntimeDenied {
+            code: "runtime_stop_unconfirmed",
+            role: HarnessRole::Direct,
+            kind: RuntimeKind::Codex,
+            version: None,
+            blockers: vec![RuntimeAdmissionDiagnostic {
+                code: "runtime_stop_unconfirmed".into(),
+                missing_capability: "probe_version_cleanup".into(),
+                reason: "Runtime probe failed during version_cleanup.".into(),
+            }],
+        });
+        assert_eq!(receipt["code"], "runtime_stop_unconfirmed");
+        assert_eq!(
+            receipt["diagnostics"][0]["code"],
+            "runtime_stop_unconfirmed"
+        );
+        assert_eq!(
+            receipt["diagnostic"],
+            json!({"stage":"version_cleanup","diagnosticCode":"runtime_stop_unconfirmed"})
+        );
+    }
+}
+
 fn classic_domains() -> Vec<String> {
     vec![
         "core".into(),
@@ -1376,6 +1437,9 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
+            if external_binding_targets_global(self, &params) {
+                return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
+            }
             if matches!(
                 binding.kind,
                 RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
@@ -1386,27 +1450,20 @@ impl ServerContext {
                     Ok(instance) => instance,
                     Err(error) => return Ok(json!({"ok":false,"code":error.code})),
                 };
-                let admission = match binding.kind {
-                    RuntimeKind::Codex => {
-                        peer_runtime::harness::admit_codex_instance(&instance, &binding)
-                            .await
-                            .map(drop)
-                    }
-                    RuntimeKind::Acp => {
-                        peer_runtime::harness::admit_acp_instance(&instance, &binding).await
-                    }
-                    _ => peer_runtime::harness::admit_claude_instance(&instance, &binding)
-                        .await
-                        .map(drop),
-                };
+                let admission =
+                    peer_runtime::harness::RuntimeCatalog::admit_configured(&instance, &binding)
+                        .await;
                 if let Err(denied) = admission {
-                    return Ok(
-                        json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers}),
-                    );
+                    return Ok(profile_admission_denial(denied));
                 }
             }
         }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
+            let handle = if method == "project.profile.update" {
+                handle_profile_update
+            } else {
+                handle
+            };
             return self
                 .engine
                 .project_io
