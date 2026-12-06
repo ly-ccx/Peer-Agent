@@ -1,13 +1,15 @@
 //! ACP votes use the same staged provider/Grant/settlement mechanism as Codex.
 //! Only a complete file proposal enters the host approval surface.
-use super::{
-    AcpEvent, AcpPermission, AcpPermissions, GenericAcpClientDriver, RuntimePermissionDecision,
-    RuntimeToolAccess, permissions::protected_runtime_path, runtime_file_target,
-};
+use super::{AcpEvent, AcpPermission, GenericAcpClientDriver};
 use crate::{
     CancellationToken,
     conversation_host::DirectTurnToolExecutor,
-    harness::codex_approval::{ACP_FILE_ALIAS, CodexApprovalBridge},
+    harness::{
+        AcpPermissions, RuntimePermissionDecision, RuntimeToolAccess,
+        codex_approval::{ACP_FILE_ALIAS, CodexApprovalBridge},
+        permissions::protected_runtime_path,
+        runtime_file_target,
+    },
     model::ModelToolCall,
     providers::{CapabilityProvider, EffectOutcome},
 };
@@ -132,15 +134,23 @@ impl AcpApprovalBridge {
             .await
             .unwrap_or(Err("runtime_approval_expired"));
         self.0.clear();
-        if result.is_err() || !allowed && !finished {
-            // Cancels only this approval projection, not the caller's token.
+        let stop = result.is_err();
+        if stop || !allowed && !finished {
             cancel.cancel();
         }
-        if !finished {
-            let settled = effect.await;
-            if allowed && let Err(error) = settled {
-                result = Err(error.0);
-            }
+        let (cleanup, settled) = tokio::join!(
+            async { if stop { driver.cancel().await } else { Ok(()) } },
+            async {
+                if finished {
+                    Ok(())
+                } else {
+                    effect.await.map(|_| ()).map_err(|error| error.0)
+                }
+            },
+        );
+        cleanup?;
+        if allowed && let Err(error) = settled {
+            result = Err(error);
         }
         result
     }
@@ -179,8 +189,11 @@ fn proposal(
     let target = runtime_file_target(workspace, Path::new(path))?;
     let relative = target.strip_prefix(workspace).ok()?;
     if relative.as_os_str().is_empty()
-        || permissions.decide(RuntimeToolAccess::Write, true, protected_runtime_path(relative))
-            == RuntimePermissionDecision::Deny
+        || permissions.decide(
+            RuntimeToolAccess::Write,
+            true,
+            protected_runtime_path(&target),
+        ) == RuntimePermissionDecision::Deny
     {
         return None;
     }
@@ -195,4 +208,50 @@ fn proposal(
     let path = target.to_str()?;
     let item = json!({"id":id,"type":"fileChange","changes":[{"path":path,"kind":{"type":kind},"oldText":old_text,"newText":new_text}]});
     Some((id, item))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::RuntimePermissionTranslator;
+
+    #[test]
+    fn proposals_use_shared_runtime_policy_and_workspace_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let edit = |path: &Path| AcpPermission {
+            rpc_id: json!(1),
+            allowed_once: Some("allow".into()),
+            denied: Some("deny".into()),
+            tool: json!({"toolCallId":"edit-1","kind":"edit","locations":[{"path":path}],
+                "content":[{"type":"diff","path":path,"newText":"reviewed"}]}),
+        };
+        for (policy, allowed) in [
+            (RuntimePermissionTranslator::ReadOnly, false),
+            (RuntimePermissionTranslator::Ask, true),
+            (RuntimePermissionTranslator::AutoWorkspace, true),
+            (RuntimePermissionTranslator::FullAccess, true),
+        ] {
+            let permissions = policy.generic_acp();
+            assert_eq!(
+                proposal(
+                    &workspace,
+                    &edit(&workspace.join("review.txt")),
+                    permissions
+                )
+                .is_some(),
+                allowed
+            );
+            assert!(proposal(&workspace, &edit(&workspace.join(".env")), permissions).is_none());
+            assert!(
+                proposal(
+                    &workspace,
+                    &edit(&workspace.parent().unwrap().join("outside.txt")),
+                    permissions,
+                )
+                .is_none()
+            );
+        }
+    }
 }

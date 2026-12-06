@@ -2001,7 +2001,10 @@ impl ProjectHostRuntime {
             .as_ref()
             .and_then(|profile| profile.runtime_binding.as_ref())
             .is_some_and(|binding| {
-                matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp)
+                matches!(
+                    binding.kind,
+                    RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+                )
             })
         {
             return Ok(None);

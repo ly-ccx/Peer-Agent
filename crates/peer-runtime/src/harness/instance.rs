@@ -1,6 +1,7 @@
 //! Host-side discovery, probing, and launch inputs for a frozen instance.
 use super::{
-    GenericAcpClientDriver, HarnessRole, RuntimeCatalog, RuntimeDenied, VERSION_PROBE_BUDGET, claude,
+    GenericAcpClientDriver, HarnessRole, RuntimeCatalog, RuntimeDenied, VERSION_PROBE_BUDGET,
+    claude,
     cli_resolve::{self, ResolvedLaunch},
     codex,
     process::{CliEnvironment, ManagedCli},
@@ -203,7 +204,7 @@ async fn observe_instance(
         }
         match kind {
             RuntimeKind::ClaudeCode => {
-                claude::verify_version(version)?;
+                claude::verify_version(&version)?;
                 claude::handshake(&launch, dir.path()).await?;
                 observed.protocol = Some("claude_stream_json".into());
                 observed.capabilities = Some(claude::capabilities());

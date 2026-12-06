@@ -374,6 +374,7 @@ impl ProjectAgentRunner {
         let store = ConversationStore::new(&self.data_home);
         let engine = match frozen.run_runtime_kind {
             RuntimeKind::ClaudeCode => "Claude Code",
+            RuntimeKind::Acp => "ACP",
             _ => "Codex CLI",
         };
         let turn = &frozen.turn_id;
@@ -382,10 +383,6 @@ impl ProjectAgentRunner {
             &content.streamed
         } else {
             &content.reply
-        };
-        let engine = match frozen.run_runtime_kind {
-            RuntimeKind::Acp => "ACP",
-            _ => "Codex CLI",
         };
         let result = result.and_then(|()| {
             if reply.trim().is_empty() {

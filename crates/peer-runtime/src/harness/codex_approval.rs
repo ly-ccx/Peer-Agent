@@ -162,23 +162,28 @@ impl CodexApprovalBridge {
             let _ = outcome.send(result);
             Ok(Some(settled))
         }.await;
-        let cleanup = if wire.is_err() {
-            // Close the provider's settlement receiver on loss of the wire.
-            // Its journal will retain the unknown effect of any sent approval.
-            if let Ok(mut call) = self.0.lock() {
-                call.take();
-            }
+        let stop = wire.is_err();
+        if stop {
+            // An already-sent approval keeps its journaled unknown outcome
+            // when the wire disappears before a settlement.
+            self.clear();
             cancel.cancel();
-            harness.cancel_turn().await
-        } else {
-            Ok(())
-        };
-        if !effect_ended {
-            let _ = effect.await;
         }
-        if let Ok(mut call) = self.0.lock() {
-            call.take();
-        }
+        let (cleanup, ()) = tokio::join!(
+            async {
+                if stop {
+                    harness.cancel_turn().await
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if !effect_ended {
+                    let _ = effect.await;
+                }
+            },
+        );
+        self.clear();
         cleanup?;
         wire
     }

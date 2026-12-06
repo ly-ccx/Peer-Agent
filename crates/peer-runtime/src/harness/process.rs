@@ -98,7 +98,15 @@ impl ManagedCli {
         home: Option<&Path>,
         environment: &[(&str, &str)],
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, home, false, CliEnvironment::Extra(environment)).await
+        Self::start(
+            launch,
+            args,
+            cwd,
+            home,
+            false,
+            CliEnvironment::Extra(environment),
+        )
+        .await
     }
 
     async fn start(

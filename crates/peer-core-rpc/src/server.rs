@@ -1376,7 +1376,10 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
-            if matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp) {
+            if matches!(
+                binding.kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+            ) {
                 let store =
                     peer_runtime::manifest::RuntimeInstanceStore::new(&self.config.data_home);
                 let instance = match store.freeze(Some(&binding)) {
@@ -1392,7 +1395,9 @@ impl ServerContext {
                     RuntimeKind::Acp => {
                         let probe = peer_runtime::harness::probe_instance(&instance).await;
                         if !probe.admitted {
-                            return Ok(json!({"ok":false,"code":probe.admission_code,"diagnostics":probe.observed.admission_blockers}));
+                            return Ok(
+                                json!({"ok":false,"code":probe.admission_code,"diagnostics":probe.observed.admission_blockers}),
+                            );
                         }
                         Ok(())
                     }
