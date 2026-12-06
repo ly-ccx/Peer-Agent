@@ -1643,6 +1643,23 @@ export function createClassicCoreBridge({
     return requireClient().request('core.daemon.status', {});
   }
 
+  async function remoteAccess(method, params = {}) {
+    try {
+      return await requireClient().request(method, params);
+    } catch (error) {
+      const code = error?.data?.code;
+      const knownCodes = [
+        'REMOTE_ACCESS_DISABLED', 'REMOTE_ACCESS_CONFLICT', 'REMOTE_PAIRING_REJECTED',
+        'REMOTE_ACCESS_DENIED', 'REMOTE_ACCESS_UNAVAILABLE',
+      ];
+      return {
+        ok: false,
+        code: error?.code === -32602 ? 'INVALID_INPUT'
+          : knownCodes.includes(code) ? code : 'REMOTE_ACCESS_UNAVAILABLE',
+      };
+    }
+  }
+
   return Object.freeze({
     isAvailable,
     isProjectBotHostActive,
@@ -1695,6 +1712,13 @@ export function createClassicCoreBridge({
       ? requireClient().request('runtime.list', {})
       : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },
     runtimeManifestsList: async () => requireClient().request('runtime.manifests.list', {}),
+    remoteAccessStatus: () => remoteAccess('remoteAccess.status'),
+    remoteAccessSetConfig: params => remoteAccess('remoteAccess.setConfig', params),
+    remoteAccessCreatePairing: () => remoteAccess('remoteAccess.createPairing'),
+    remoteAccessConfirmPairing: params => remoteAccess('remoteAccess.confirmPairing', params),
+    remoteAccessListDevices: () => remoteAccess('remoteAccess.listDevices'),
+    remoteAccessRevokeDevice: params => remoteAccess('remoteAccess.revokeDevice', params),
+
     runtimeInstancesList: async () => requireClient().request('runtime.instances.list', {}),
     runtimeInstancesUpsert: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.upsert', params),
     runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),

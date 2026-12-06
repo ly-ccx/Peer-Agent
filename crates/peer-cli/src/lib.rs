@@ -5,6 +5,7 @@ pub mod bot_exec;
 pub mod bots;
 mod cancellation;
 pub mod core_rpc;
+pub mod daemon_pair;
 pub mod doctor;
 pub mod export;
 pub mod interactive_result;
@@ -45,6 +46,8 @@ pub enum Command {
         json: bool,
     },
     CoreStop,
+    Daemon(daemon_pair::Options),
+    DaemonHelp,
     Help,
     Doctor,
     BotsJson {
@@ -112,6 +115,17 @@ pub fn command(argv: &[String]) -> Command {
     }
     if argv.first().is_some_and(|arg| arg == "core") {
         return parse_core_command(&argv[1..]);
+    }
+    if let [family, args @ ..] = argv
+        && family == "daemon"
+    {
+        if args.is_empty() || matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+            return Command::DaemonHelp;
+        }
+        return daemon_pair::parse(args).map_or_else(
+            || Command::Usage(daemon_pair::USAGE.into()),
+            Command::Daemon,
+        );
     }
     if argv.first().is_some_and(|s| {
         matches!(

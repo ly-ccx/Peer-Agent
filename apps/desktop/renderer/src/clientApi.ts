@@ -248,6 +248,13 @@ const unavailableApi: ClientApi = {
   workspaceInfo: unavailableMethod('workspaceInfo'),
   conversationsList: unavailableMethod('conversationsList'),
   runtimeManifestsList: unavailableMethod('runtimeManifestsList'),
+  remoteAccessStatus: unavailableMethod('remoteAccessStatus'),
+  remoteAccessSetConfig: unavailableMethod('remoteAccessSetConfig'),
+  remoteAccessCreatePairing: unavailableMethod('remoteAccessCreatePairing'),
+  remoteAccessConfirmPairing: unavailableMethod('remoteAccessConfirmPairing'),
+  remoteAccessListDevices: unavailableMethod('remoteAccessListDevices'),
+  remoteAccessRevokeDevice: unavailableMethod('remoteAccessRevokeDevice'),
+
   runtimeInstancesList: unavailableMethod('runtimeInstancesList'),
   runtimeInstancesUpsert: unavailableMethod('runtimeInstancesUpsert'),
   runtimeInstancesDelete: unavailableMethod('runtimeInstancesDelete'),

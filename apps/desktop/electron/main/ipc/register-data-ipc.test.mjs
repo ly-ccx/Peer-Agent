@@ -54,6 +54,12 @@ function createHarness() {
       computerUseActionExecute: port('computerUse.action.execute'),
       runtimePoolStatus: port('runtime.poolStatus'),
       runtimePoolRelease: port('runtime.poolRelease'),
+      remoteAccessStatus: port('remoteAccess.status'),
+      remoteAccessSetConfig: port('remoteAccess.setConfig'),
+      remoteAccessCreatePairing: port('remoteAccess.createPairing'),
+      remoteAccessConfirmPairing: port('remoteAccess.confirmPairing'),
+      remoteAccessListDevices: port('remoteAccess.listDevices'),
+      remoteAccessRevokeDevice: port('remoteAccess.revokeDevice'),
     },
     usage: {
       snapshot: port('usage.snapshot'),
@@ -108,6 +114,7 @@ test('data owners register the catalogued invoke channels', () => {
     'prompt-context-epochs-ipc',
     'computer-use-ipc',
     'runtime-ipc',
+    'daemon-remote-access-ipc',
     'usage-ipc',
   ]);
   assert.deepEqual([...handlers.keys()].sort(), [
@@ -132,6 +139,12 @@ test('data owners register the catalogued invoke channels', () => {
     'runtime:probe',
     'runtime:pool:status',
     'runtime:pool:release',
+    'daemon-remote-access:status',
+    'daemon-remote-access:set-config',
+    'daemon-remote-access:create-pairing',
+    'daemon-remote-access:confirm-pairing',
+    'daemon-remote-access:list-devices',
+    'daemon-remote-access:revoke-device',
     'usage:snapshot',
     'usage:daily',
     'usage:day',
@@ -234,4 +247,18 @@ test('Computer Use routes explicit controls through Core', () => {
     ['computerUse.action.execute', action],
     ['computerUse.emergencyStop'],
   ]);
+});
+
+test('daemon remote access only forwards calls to the local Core bridge', () => {
+  const { calls, handlers } = createHarness();
+  const config = { expectedRevision: 4, enabled: true };
+  const confirmation = { confirmationId: 'confirmation', fingerprint: '012345' };
+  const device = { deviceId: 'device' };
+  assert.equal(handlers.get('daemon-remote-access:status')({}), 'remoteAccess.status');
+  assert.equal(handlers.get('daemon-remote-access:set-config')({}, config), 'remoteAccess.setConfig');
+  assert.equal(handlers.get('daemon-remote-access:create-pairing')({}), 'remoteAccess.createPairing');
+  assert.equal(handlers.get('daemon-remote-access:confirm-pairing')({}, confirmation), 'remoteAccess.confirmPairing');
+  assert.equal(handlers.get('daemon-remote-access:list-devices')({}), 'remoteAccess.listDevices');
+  assert.equal(handlers.get('daemon-remote-access:revoke-device')({}, device), 'remoteAccess.revokeDevice');
+  assert.deepEqual(calls.map(([, ...args]) => args), [[], [config], [], [confirmation], [], [device]]);
 });

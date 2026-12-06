@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const expected = readFileSync(resolve(root, 'VERSION'), 'utf8').trim();
 const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1'], { cwd: root, encoding: 'utf8' }));
-const names = ['peer-browser', 'peer-computer-use', 'peer-protocol', 'peer-tui', 'peer-cli', 'peer-store', 'peer-runtime', 'peer-sandbox', 'peer-project-agent', 'peer-core-rpc'];
+const names = ['peer-browser', 'peer-client-core', 'peer-computer-use', 'peer-relay', 'peer-protocol', 'peer-tui', 'peer-cli', 'peer-store', 'peer-runtime', 'peer-sandbox', 'peer-project-agent', 'peer-core-rpc'];
 for (const name of names) {
   const pkg = metadata.packages.find(p => p.name === name);
   if (!pkg || pkg.version !== expected || pkg.publish?.length !== 0) throw Error(`${name}: version/publish contract mismatch`);
@@ -20,9 +20,9 @@ if (ui.dependencies.some(d => /^peer-(?:cli|store|runtime|providers|project-agen
 const sandbox = metadata.packages.find(p => p.name === 'peer-sandbox');
 if (sandbox.dependencies.some(d => d.name.startsWith('peer-'))) throw Error('peer-sandbox depends on a Peer host or feature crate');
 const coreRpc = metadata.packages.find(p => p.name === 'peer-core-rpc');
-if (coreRpc.dependencies.some(d => /^peer-(?:tui|cli)/.test(d.name))) throw Error('peer-core-rpc depends on a concrete UI/CLI crate');
+if (coreRpc.dependencies.some(d => /^peer-(?:tui|cli)(?:-|$)/.test(d.name))) throw Error('peer-core-rpc depends on a concrete UI/CLI crate');
 const computerUseHelper = resolve(root, 'scripts/computer-use/helper.rs');
-const zeroUnsafe = new Set(['peer-sandbox', 'peer-computer-use']);
+const zeroUnsafe = new Set(['peer-sandbox', 'peer-computer-use', 'peer-client-core', 'peer-relay']);
 const unsafeRust = /\bunsafe\s*(?:\{|fn\b|extern\b|impl\b|trait\b|static\b)/;
 if (!/^#!\[forbid\(unsafe_code\)\]/m.test(readFileSync(computerUseHelper, 'utf8'))) {
   throw Error(`${computerUseHelper}: missing crate-level unsafe prohibition`);
