@@ -259,7 +259,10 @@ impl ManagedCli {
             stopped: false,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             stop_budget: match environment {
-                CliEnvironment::Native | CliEnvironment::Extra(_) => Duration::from_millis(275),
+                // Keep the native stop deadline below the 500 ms regression
+                // gate while allowing two process snapshots under contention.
+                CliEnvironment::Native => Duration::from_millis(400),
+                CliEnvironment::Extra(_) => Duration::from_millis(275),
                 CliEnvironment::Acp(_) => Duration::from_millis(700),
             },
         })
