@@ -28,6 +28,7 @@ pub mod hook_policy;
 mod hook_process;
 pub mod http_fetch;
 pub mod live_execution;
+pub mod manifest;
 pub mod model;
 pub mod model_auth;
 pub mod model_catalog;

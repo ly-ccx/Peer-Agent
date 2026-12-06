@@ -124,6 +124,7 @@ export type RuntimeKind = 'peer' | 'codex' | 'claude_code' | 'acp';
 
 export interface RuntimeBinding {
   readonly kind: RuntimeKind;
+  readonly instanceId?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly profileOverride?: string;
@@ -163,6 +164,7 @@ export interface RuntimeFrozenIdentity {
   readonly runRuntimeKind: RuntimeKind;
   readonly modelProviderId?: string;
   readonly runtimeInstanceId: string;
+  readonly instanceConfigFingerprint?: string;
   readonly model: string | null;
   readonly effort: string | null;
   readonly profileRevision: string | null;

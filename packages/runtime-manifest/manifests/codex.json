@@ -1,0 +1,109 @@
+{
+  "manifestVersion": 1,
+  "id": "codex",
+  "displayName": "Codex",
+  "shortDescription": "OpenAI Codex CLI",
+  "icon": "codex",
+  "category": "native_cli",
+  "transport": "codex_app_server",
+  "discovery": {
+    "binaryNames": [
+      "codex"
+    ],
+    "staticDirsUnix": [
+      "~/.local/bin",
+      "~/bin",
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin",
+      "~/.volta/bin",
+      "~/.bun/bin",
+      "~/Library/pnpm",
+      "~/.local/share/pnpm",
+      "~/.npm-global/bin",
+      "~/.cargo/bin",
+      "~/.asdf/shims",
+      "~/.local/share/mise/shims",
+      "~/.fnm/aliases/default/bin",
+      "~/.local/share/fnm/aliases/default/bin",
+      "/usr/bin",
+      "/bin"
+    ],
+    "staticDirsWin": [
+      "%APPDATA%\\npm",
+      "%LOCALAPPDATA%\\Programs",
+      "%LOCALAPPDATA%\\Programs\\nodejs",
+      "%LOCALAPPDATA%\\Volta\\bin",
+      "%LOCALAPPDATA%\\pnpm",
+      "%USERPROFILE%\\.volta\\bin",
+      "%USERPROFILE%\\.bun\\bin",
+      "%USERPROFILE%\\.cargo\\bin",
+      "%USERPROFILE%\\.local\\bin",
+      "%ProgramFiles%\\nodejs",
+      "%ProgramFiles(x86)%\\nodejs",
+      "%SystemRoot%\\System32"
+    ],
+    "versionArgs": [
+      "--version"
+    ],
+    "defaultAcpArgs": [],
+    "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
+    "installHint": "Install Codex from its official distribution.",
+    "loginHint": "Use the agent’s native sign-in flow.",
+    "windowsNpmEntry": "node_modules/@openai/codex/bin/codex.js"
+  },
+  "authModes": [
+    {
+      "id": "byos",
+      "label": "Native account",
+      "configDirEnv": "CODEX_HOME",
+      "defaultConfigDir": "~/.codex"
+    }
+  ],
+  "permissionMapping": {
+    "readonly": "Read-only sandbox with on-request approval and write denial.",
+    "ask": "Verified workspace-write sandbox and Core approval callbacks.",
+    "auto_workspace": "Verified sandbox and workspace grants with approval outside scope.",
+    "full_access": "Verified sandbox and Core approval callbacks with Vault exclusions and high-risk gates.",
+    "legacy": {
+      "approve_edits": "ask",
+      "workspace_write": "auto_workspace"
+    }
+  },
+  "capabilities": {
+    "directChat": true,
+    "workerEpisode": true,
+    "persistentThread": true,
+    "midTurnCancel": true,
+    "approvalBridge": true,
+    "modelCatalog": true,
+    "usageAccounting": true,
+    "mcpInjection": true,
+    "nativeBrowser": false
+  },
+  "settingsSchema": [
+    {
+      "key": "binaryPath",
+      "type": "path",
+      "section": "overview",
+      "hotReload": true,
+      "sensitive": false
+    },
+    {
+      "key": "configDir",
+      "type": "path",
+      "section": "overview",
+      "hotReload": true,
+      "sensitive": false,
+      "envVar": "CODEX_HOME"
+    },
+    {
+      "key": "idleReleaseMinutes",
+      "type": "number",
+      "section": "diagnostics",
+      "hotReload": true,
+      "sensitive": false,
+      "default": 60
+    }
+  ]
+}

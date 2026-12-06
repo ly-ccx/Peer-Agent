@@ -42,7 +42,7 @@ impl RuntimeCatalog {
         (probe, admission)
     }
 
-    fn admit_observed(
+    pub(super) fn admit_observed(
         binding: &RuntimeBinding,
         role: HarnessRole,
         probe: Option<&RuntimeProbeResult>,

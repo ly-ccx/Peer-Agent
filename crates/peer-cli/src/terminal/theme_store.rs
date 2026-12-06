@@ -136,14 +136,8 @@ fn update_settings_key(home: &Path, key: &str, value: Value) -> io::Result<()> {
 
     map.insert(key.to_owned(), value);
     let encoded = serde_json::to_string_pretty(&Value::Object(map)).map_err(io::Error::other)?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".settings-")
-        .suffix(".tmp")
-        .tempfile_in(home)?;
-    fs::write(tmp.path(), format!("{encoded}\n"))?;
-    lock.check_owned().map_err(io::Error::other)?;
-    tmp.persist(&path).map_err(|e| e.error)?;
-    Ok(())
+    lock.replace_file(&path, format!("{encoded}\n").as_bytes())
+        .map_err(io::Error::other)
 }
 
 pub(in crate::terminal) fn save_theme_mode(
@@ -194,8 +188,16 @@ mod tests {
         let (entry, _) = host.bind_workspace(&folder, None).unwrap();
         fs::write(home.join("settings.json"), r#"{"future":{"value":3}}"#).unwrap();
         let before = host.memory_policy(&entry.workspace_id);
-        let barrier = std::sync::Barrier::new(3);
+        let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..200 {
+                    let raw = fs::read(settings_path(&home)).unwrap();
+                    let settings: Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(settings["future"]["value"], 3);
+                }
+            });
             let theme = scope.spawn(|| {
                 barrier.wait();
                 for _ in 0..10 {
@@ -248,6 +250,7 @@ mod tests {
                 }
                 panic!("memory CAS did not settle");
             });
+            reader.join().unwrap();
             theme.join().unwrap();
             prefs.join().unwrap();
             memory.join().unwrap();

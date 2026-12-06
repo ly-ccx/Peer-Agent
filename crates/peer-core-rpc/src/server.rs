@@ -1373,14 +1373,20 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
-            if binding.kind == RuntimeKind::Codex
-                && let Err(denied) = peer_runtime::harness::RuntimeCatalog::admit(
-                    &binding,
-                    peer_runtime::harness::HarnessRole::Direct,
-                )
-                .await
-            {
-                return Ok(json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers}));
+            if binding.kind == RuntimeKind::Codex {
+                let store =
+                    peer_runtime::manifest::RuntimeInstanceStore::new(&self.config.data_home);
+                let instance = match store.freeze(Some(&binding)) {
+                    Ok(instance) => instance,
+                    Err(error) => return Ok(json!({"ok":false,"code":error.code})),
+                };
+                if let Err(denied) =
+                    peer_runtime::harness::admit_codex_instance(&instance, &binding).await
+                {
+                    return Ok(
+                        json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers}),
+                    );
+                }
             }
         }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
@@ -1389,6 +1395,9 @@ impl ServerContext {
                 .project_io
                 .run(Arc::clone(self), method.into(), lane, params, handle)
                 .await;
+        }
+        if let Some(operation) = method.strip_prefix("runtime.instances.") {
+            return crate::runtime_rpc::instances(self, operation, params).await;
         }
         match method {
             "core.ping" => {
@@ -1486,6 +1495,7 @@ impl ServerContext {
                 classic_conversations::handle_add_usage(self, params)
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
+            "runtime.manifests.list" => crate::runtime_rpc::manifests(params),
             "runtime.list" => crate::runtime_rpc::list(params),
             "runtime.probe" => crate::runtime_rpc::probe(self, params).await,
             "classic.usage.stats" => classic_usage::handle_stats(self, params).await,

@@ -98,9 +98,23 @@ impl Fixture {
         BotMailHub(&self.bus).send(&self.ids[a],"run",None,serde_json::from_value(json!({"mailKind":kind,"idempotencyKey":key,"recipientBotId":self.ids[b],"title":"Build","summary":"Build ETA","correlationId":correlation})).unwrap())
     }
     fn publish(&self, issuer: usize, correlation: &str, key: &str, wake: bool) -> Result<Value> {
-        let r:BroadcastPublishRequest=serde_json::from_value(json!({"topic":"host.gpu.exclusive","severity":if wake{"urgent"}else{"advisory"},"correlationId":correlation,"idempotencyKey":key,"targetFilter":{"activityStates":["running_heavy_worker"]},"requestedAction":"report_eta","title":"Build","summary":"Build ETA","expectsReply":wake})).unwrap();
-        HostBroadcastBus(&self.bus).publish(&self.ids[issuer], "run", None, r)
+        HostBroadcastBus(&self.bus).publish(
+            &self.ids[issuer],
+            "run",
+            None,
+            broadcast(correlation, key, wake),
+        )
     }
+}
+
+fn broadcast(correlation: &str, key: &str, wake: bool) -> BroadcastPublishRequest {
+    serde_json::from_value(json!({
+        "topic":"host.gpu.exclusive", "severity":if wake {"urgent"} else {"advisory"},
+        "correlationId":correlation, "idempotencyKey":key,
+        "targetFilter":{"activityStates":["running_heavy_worker"]},
+        "requestedAction":"report_eta", "title":"Build", "summary":"Build ETA", "expectsReply":wake,
+    }))
+    .unwrap()
 }
 fn plan(bot: &str, session: &str) -> Value {
     json!({"planId":session,"title":"cargo build","status":"accepted","createdAt":"2026-12-01T00:00:00.000Z","delegationOrigin":{"workspaceId":bot,"sessionId":session,"phase":"queued","requiredCapabilities":["local.shell.exec"]}})
@@ -277,12 +291,15 @@ fn adr151_p01_p02() {
     let mut paired = Vec::new();
     for i in 0..45 {
         let id = wire::new_id().unwrap();
+        let request = broadcast(&id, &format!("measure-{i}"), false);
+        // P02 begins with a decoded request at the real broadcast entry.
+        // The fixture's synthetic JSON construction is outside that boundary.
         let start = Instant::now();
-        assert_eq!(
-            f.publish(0, &id, &format!("measure-{i}"), false).unwrap()["recipients"],
-            10
-        );
+        let receipt = HostBroadcastBus(&f.bus)
+            .publish(&f.ids[0], "run", None, request)
+            .unwrap();
         let elapsed = start.elapsed();
+        assert_eq!(receipt["recipients"], 10);
         let timing = f.bus.last_commit.lock().unwrap().unwrap();
         let commit = timing.finished.duration_since(timing.started);
         filtering.push(elapsed);

@@ -1,6 +1,6 @@
 //! Project conversation adapter for the admitted Codex App Server.
 use super::*;
-use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind};
+use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
     CodexAppServerHarness, CodexApprovalBridge, CodexObservation, CodexOperation, CodexTurnFailure,
     HarnessRole, HarnessRuntime, HarnessTranscript,
@@ -16,14 +16,30 @@ struct TurnContent {
     visible_count: usize,
 }
 
+fn same_instance(
+    identity: &RuntimeFrozenIdentity,
+    runtime_id: &str,
+    fingerprint: &str,
+    legacy_account: bool,
+) -> bool {
+    identity.run_runtime_kind == RuntimeKind::Codex
+        && identity.runtime_instance_id == runtime_id
+        && identity
+            .instance_config_fingerprint
+            .as_deref()
+            .map_or(legacy_account, |previous| previous == fingerprint)
+}
+
 impl ProjectAgentRunner {
     pub(super) async fn run_codex_turn(
         &self,
         opts: &RunTurnOptions<'_>,
-        binding: &RuntimeBinding,
+        selection: &crate::host::DirectRuntimeSelection,
         retry: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
+        let binding = &selection.binding;
+        let instance = &selection.instance;
         let input = opts
             .user_inputs
             .first()
@@ -101,9 +117,30 @@ impl ProjectAgentRunner {
             model_spans: Vec::new(),
         });
 
+        // Bind recovery and thread resume to the executable and account
+        // selection. Changes to labels, idle policy or other instances do
+        // not invalidate a previously opened Codex thread.
+        let settings = &instance.instance.settings;
+        let config_fingerprint = crate::sha256_json(&json!([
+            settings.manifest_id,
+            settings.auth_mode,
+            settings.binary_path,
+            settings.config_dir,
+            settings.launch_args,
+        ]));
+        let instance_id = &settings.instance_id;
+        let legacy_account = instance_id == "codex-default"
+            && settings.binary_path.is_none()
+            && settings.config_dir.is_none();
+        let runtime_id = if legacy_account {
+            "local:codex"
+        } else {
+            instance_id.as_str()
+        };
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Codex,
-            runtime_instance_id: "local:codex".into(),
+            runtime_instance_id: runtime_id.into(),
+            instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: binding.model.clone(),
             effort: binding.effort.clone(),
             profile_revision: Some(crate::sha256_json(&json!(profile))),
@@ -128,9 +165,18 @@ impl ProjectAgentRunner {
             if !is_codex_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
-            crate::runtime_binding::admit(binding, HarnessRole::Direct).await?;
+            if previous.as_ref().is_some_and(|identity| !same_instance(
+                identity, runtime_id, &config_fingerprint, legacy_account,
+            )) {
+                return Err(ProjectError::code("frozen_runtime_unavailable"));
+            }
+            // Keep the probe and production launch on this frozen instance.
+            let admitted = peer_runtime::harness::admit_codex_instance(instance, binding).await
+                .map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
             let (resume, _) = store.fold_committed(opts.conversation_id, || None, |latest, row, _| {
-                if row["runtimeIdentity"]["runRuntimeKind"] == "codex"
+                if row.get("runtimeIdentity").and_then(|identity| {
+                    serde_json::from_value::<RuntimeFrozenIdentity>(identity.clone()).ok()
+                }).is_some_and(|identity| same_instance(&identity, runtime_id, &config_fingerprint, legacy_account))
                     && row["runtimeProtocol"]["phase"] == "dispatch"
                     && let Some(session) = row["runtimeProtocol"]["sessionId"].as_str()
                 {
@@ -138,7 +184,7 @@ impl ProjectAgentRunner {
                 }
                 Ok(())
             })?;
-            let mut harness = CodexAppServerHarness::connect_production(&workspace, policy.0, binding)
+            let mut harness = CodexAppServerHarness::connect_production(&workspace, policy.0, binding, admitted)
                 .await.map_err(ProjectError::code)?;
             let bridge = CodexApprovalBridge::default();
             let allowlist = CodexApprovalBridge::capabilities();

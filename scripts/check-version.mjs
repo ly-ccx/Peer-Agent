@@ -13,6 +13,7 @@ const packageJsonFiles = [
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
   'packages/protocol/package.json',
+  'packages/runtime-manifest/package.json',
   'packages/runtime-core/package.json',
   'packages/runtime-sdk/package.json',
   'packages/runtime-node/package.json',

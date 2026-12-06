@@ -7,6 +7,47 @@ use peer_store::usage_accounts::UsageAccounts;
 use serde_json::json;
 use std::path::Path;
 
+use peer_protocol::runtime_harness::RuntimeBinding;
+use peer_runtime::manifest::{FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore};
+
+#[derive(Debug)]
+pub struct DirectRuntimeSelection {
+    pub binding: RuntimeBinding,
+    pub instance: FrozenRuntimeInstance,
+}
+
+impl DirectRuntimeSelection {
+    pub(crate) fn resolve(
+        home: &Path,
+        requested: Option<&RuntimeBinding>,
+        recovered: Option<&RuntimeFrozenIdentity>,
+        use_global_default: bool,
+    ) -> Result<Self, InstanceStoreError> {
+        let previous = recovered.map(|identity| RuntimeBinding {
+            kind: identity.run_runtime_kind,
+            instance_id: (!matches!(
+                identity.runtime_instance_id.as_str(),
+                "local:codex" | "local:peer"
+            ))
+            .then(|| identity.runtime_instance_id.clone()),
+            model: identity.model.clone(),
+            effort: identity.effort.clone(),
+            ..RuntimeBinding::default()
+        });
+        let peer = RuntimeBinding::default();
+        let requested = previous
+            .as_ref()
+            .or(requested)
+            .or_else(|| (!use_global_default).then_some(&peer));
+        let instance = RuntimeInstanceStore::new(home).freeze(requested)?;
+        let binding = requested.cloned().unwrap_or_else(|| RuntimeBinding {
+            kind: instance.kind(),
+            ..RuntimeBinding::default()
+        });
+        Ok(Self { binding, instance })
+    }
+}
+
 pub(crate) fn freeze_direct(
     home: &Path,
     profile: Option<&BotProfile>,
@@ -27,6 +68,7 @@ pub(crate) fn freeze_direct(
     Ok(RuntimeFrozenIdentity {
         run_runtime_kind: RuntimeKind::Peer,
         runtime_instance_id: "local:peer".into(),
+        instance_config_fingerprint: None,
         model_provider_id: Some(model.provider_id().into()),
         model: Some(model.model_id().into()),
         effort: model.reasoning_effort().map(str::to_owned),

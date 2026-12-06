@@ -207,10 +207,15 @@ type MatterChangedListener = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 
 pub type InputsConsumedListener = Arc<dyn Fn(&str, &str, usize) + Send + Sync>;
 
+pub use crate::runtime_binding::DirectRuntimeSelection;
+
 /// Delivered under a specific, recovered lease epoch before model preparation.
 pub struct PreparedInputDelivery {
     epoch: String,
     inputs: ConsumeOutcome,
+    selected_runtime: std::sync::OnceLock<
+        Result<DirectRuntimeSelection, peer_runtime::manifest::InstanceStoreError>,
+    >,
 }
 
 impl PreparedInputDelivery {
@@ -222,6 +227,33 @@ impl PreparedInputDelivery {
             .first()
             .and_then(|i| i.runtime_override.as_ref())
     }
+    pub fn first_runtime_selection(
+        &self,
+        home: &Path,
+        profile: &BotProfile,
+        recovered: Option<&peer_protocol::runtime_harness::RuntimeFrozenIdentity>,
+    ) -> Result<Option<&DirectRuntimeSelection>, peer_runtime::manifest::InstanceStoreError> {
+        let Some(input) = self.inputs.pending_execution.first() else {
+            return Ok(None);
+        };
+        let parent = profile.agent_conversation_id.as_deref().unwrap_or_default();
+        self.selected_runtime
+            .get_or_init(|| {
+                DirectRuntimeSelection::resolve(
+                    home,
+                    input
+                        .runtime_override
+                        .as_ref()
+                        .or(profile.runtime_binding.as_ref()),
+                    recovered,
+                    !profile.is_global() && input.thread_target.conversation(parent) == parent,
+                )
+            })
+            .as_ref()
+            .map(Some)
+            .map_err(|error| *error)
+    }
+
     pub fn frozen_input_runtime(
         &self,
         store: &ConversationStore,
@@ -975,7 +1007,11 @@ impl NativeProjectHost {
                 listener(workspace_id, thread, 1);
             }
         }
-        Ok(PreparedInputDelivery { epoch, inputs })
+        Ok(PreparedInputDelivery {
+            epoch,
+            inputs,
+            selected_runtime: Default::default(),
+        })
     }
 
     async fn run_user_input_phase(
@@ -1034,23 +1070,17 @@ impl NativeProjectHost {
             self.prepare_input_delivery(workspace_id)?
         };
         let frozen = delivery.frozen_input_runtime(&self.conversations, &conv_id)?;
-        let recovered_binding = frozen
-            .filter(|runtime| {
-                runtime.run_runtime_kind == peer_protocol::runtime_harness::RuntimeKind::Codex
-            })
-            .map(|_| peer_protocol::runtime_harness::RuntimeBinding {
-                kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
-                ..Default::default()
-            });
-        let recovering_input = delivery
-            .inputs
-            .pending_execution
-            .first()
-            .map(|input| input.input_id.clone());
+        let _ = delivery.first_runtime_selection(&self.data_home, &profile, frozen.as_ref());
         let PreparedInputDelivery {
             epoch,
             inputs: consumed,
+            selected_runtime,
         } = delivery;
+        let first_selection = selected_runtime.into_inner();
+        let first_input_id = consumed
+            .pending_execution
+            .first()
+            .map(|input| input.input_id.clone());
         report.held_lease = true;
         report.inputs_consumed = consumed.consumed.len();
 
@@ -1160,15 +1190,28 @@ impl NativeProjectHost {
                 continue;
             };
             let timed_trial = self.begin_timed_failure_trial(&hold_key);
-            let runtime_binding = recovered_binding
-                .as_ref()
-                .filter(|_| recovering_input.as_deref() == Some(input.input_id.as_str()))
-                .or(input.runtime_override.as_ref())
-                .or(profile.runtime_binding.as_ref());
+            let next_selection;
+            let selection = if first_input_id.as_deref() == Some(input.input_id.as_str()) {
+                first_selection
+                    .as_ref()
+                    .expect("pending first input")
+                    .as_ref()
+                    .map_err(|error| ProjectError::code(error.code))?
+            } else {
+                next_selection = DirectRuntimeSelection::resolve(
+                    &self.data_home,
+                    input
+                        .runtime_override
+                        .as_ref()
+                        .or(profile.runtime_binding.as_ref()),
+                    None,
+                    !profile.is_global() && input_conversation == conv_id,
+                )
+                .map_err(|error| ProjectError::code(error.code))?;
+                &next_selection
+            };
             if model.is_none()
-                && !runtime_binding.is_some_and(|binding| {
-                    binding.kind == peer_protocol::runtime_harness::RuntimeKind::Codex
-                })
+                && selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Codex
                 && report.bot_turns_run > 0
             {
                 report.continue_user_inputs = true;
@@ -1197,7 +1240,7 @@ impl NativeProjectHost {
                     deferred_user_inputs: &deferred,
                     ..Default::default()
                 },
-                runtime_binding,
+                selection,
                 cancel,
             ))
             .await?;

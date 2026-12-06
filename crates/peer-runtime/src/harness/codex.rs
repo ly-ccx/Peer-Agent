@@ -48,6 +48,20 @@ pub(super) async fn handshake(
     Ok(models)
 }
 
+pub(super) async fn inspect(
+    launch: &ResolvedLaunch,
+    dir: &Path,
+) -> Result<
+    (
+        CodexModels,
+        peer_protocol::runtime_harness::RuntimeCapabilities,
+    ),
+    &'static str,
+> {
+    let (handshake, schema) = tokio::join!(handshake(launch, dir), schema(launch, dir));
+    Ok((handshake?, schema?))
+}
+
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
     let result = tokio::time::timeout(std::time::Duration::from_millis(2_500), async {
         cli.send(&json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{
@@ -401,9 +415,9 @@ impl CodexAppServerHarness {
         cwd: &Path,
         access: LocalAccessLevel,
         binding: &peer_protocol::runtime_harness::RuntimeBinding,
+        admitted: super::AdmittedCodexLaunch,
     ) -> Result<Self, &'static str> {
-        use super::cli_resolve::{self, EngineCli};
-        let launch = cli_resolve::resolve(EngineCli::Codex).await?;
+        let launch = admitted.0;
         let mut cli = ManagedCli::spawn_production(&launch, &["app-server", "--stdio"], cwd)
             .await
             .map_err(|_| "runtime_spawn_failed")?;

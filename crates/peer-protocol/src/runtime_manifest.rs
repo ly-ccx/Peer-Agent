@@ -1,0 +1,342 @@
+//! Host-neutral Manifest and instance-management wire contracts.
+use crate::runtime_harness::RuntimeProbeResult;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeCategory {
+    Builtin,
+    NativeCli,
+    Acp,
+    CustomAcp,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeTransport {
+    PeerNative,
+    CodexAppServer,
+    ClaudeStreamJson,
+    AcpStdio,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeManifest {
+    pub manifest_version: u32,
+    pub id: String,
+    pub display_name: String,
+    pub short_description: String,
+    pub icon: String,
+    pub category: RuntimeCategory,
+    pub transport: RuntimeTransport,
+    pub discovery: RuntimeDiscoverySpec,
+    pub auth_modes: Vec<RuntimeAuthModeSpec>,
+    pub permission_mapping: RuntimePermissionProjection,
+    pub capabilities: RuntimeDeclaredCapabilities,
+    pub settings_schema: Vec<RuntimeSettingFieldSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeDiscoverySpec {
+    pub binary_names: Vec<String>,
+    pub static_dirs_unix: Vec<String>,
+    pub static_dirs_win: Vec<String>,
+    pub version_args: Vec<String>,
+    pub default_acp_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_regex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_npm_entry: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeAuthMode {
+    BuiltinProvider,
+    Byos,
+    PeerGateway,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeAuthModeSpec {
+    pub id: RuntimeAuthMode,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_dir_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_config_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_protocol: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePermissionLevel {
+    Readonly,
+    Ask,
+    AutoWorkspace,
+    FullAccess,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeLegacyPermissionMapping {
+    pub approve_edits: RuntimePermissionLevel,
+    pub workspace_write: RuntimePermissionLevel,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePermissionProjection {
+    pub readonly: String,
+    pub ask: String,
+    pub auto_workspace: String,
+    pub full_access: String,
+    pub legacy: RuntimeLegacyPermissionMapping,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeDeclaredCapabilities {
+    pub direct_chat: bool,
+    pub worker_episode: bool,
+    pub persistent_thread: bool,
+    pub mid_turn_cancel: bool,
+    pub approval_bridge: bool,
+    pub model_catalog: bool,
+    pub usage_accounting: bool,
+    pub mcp_injection: bool,
+    pub native_browser: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuntimeSettingKey {
+    BinaryPath,
+    ConfigDir,
+    LaunchArgs,
+    IdleReleaseMinutes,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuntimeSettingType {
+    Path,
+    String,
+    StringArray,
+    Number,
+    Boolean,
+    Select,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSettingSection {
+    Overview,
+    Permissions,
+    Diagnostics,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RuntimeSettingDefault {
+    String(String),
+    StringArray(Vec<String>),
+    Number(serde_json::Number),
+    Boolean(bool),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeSettingFieldSpec {
+    pub key: RuntimeSettingKey,
+    #[serde(rename = "type")]
+    pub field_type: RuntimeSettingType,
+    pub section: RuntimeSettingSection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<RuntimeSettingDefault>,
+    pub hot_reload: bool,
+    pub sensitive: bool,
+}
+
+pub const RUNTIME_INSTANCE_SCHEMA_VERSION: u32 = 1;
+pub const BUILTIN_RUNTIME_INSTANCE_ID: &str = "peer-builtin";
+pub const IDLE_RELEASE_MINUTES: u32 = 60;
+
+const fn default_idle_release() -> u32 {
+    IDLE_RELEASE_MINUTES
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstanceSettings {
+    pub instance_id: String,
+    pub manifest_id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub auth_mode: RuntimeAuthMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub launch_args: Vec<String>,
+    #[serde(default = "default_idle_release")]
+    pub idle_release_minutes: u32,
+}
+
+// Serde flatten and deny_unknown_fields cannot be used together. Keep the
+// ownership fields in the same closed wire shape as the settings.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "RuntimeInstanceConfigWire", into = "RuntimeInstanceConfigWire")]
+pub struct RuntimeInstanceConfig {
+    pub settings: RuntimeInstanceSettings,
+    pub builtin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RuntimeInstanceConfigWire {
+    instance_id: String,
+    manifest_id: String,
+    display_name: String,
+    enabled: bool,
+    auth_mode: RuntimeAuthMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binary_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+    #[serde(default)]
+    launch_args: Vec<String>,
+    #[serde(default = "default_idle_release")]
+    idle_release_minutes: u32,
+    builtin: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<RuntimeInstanceConfigWire> for RuntimeInstanceConfig {
+    fn from(wire: RuntimeInstanceConfigWire) -> Self {
+        Self {
+            settings: RuntimeInstanceSettings {
+                instance_id: wire.instance_id,
+                manifest_id: wire.manifest_id,
+                display_name: wire.display_name,
+                enabled: wire.enabled,
+                auth_mode: wire.auth_mode,
+                binary_path: wire.binary_path,
+                config_dir: wire.config_dir,
+                launch_args: wire.launch_args,
+                idle_release_minutes: wire.idle_release_minutes,
+            },
+            builtin: wire.builtin,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+        }
+    }
+}
+
+impl From<RuntimeInstanceConfig> for RuntimeInstanceConfigWire {
+    fn from(config: RuntimeInstanceConfig) -> Self {
+        let settings = config.settings;
+        Self {
+            instance_id: settings.instance_id,
+            manifest_id: settings.manifest_id,
+            display_name: settings.display_name,
+            enabled: settings.enabled,
+            auth_mode: settings.auth_mode,
+            binary_path: settings.binary_path,
+            config_dir: settings.config_dir,
+            launch_args: settings.launch_args,
+            idle_release_minutes: settings.idle_release_minutes,
+            builtin: config.builtin,
+            created_at: config.created_at,
+            updated_at: config.updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstanceStoreSnapshot {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub default_instance_id: String,
+    pub instances: Vec<RuntimeInstanceConfig>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstanceUpsertInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    pub instance: RuntimeInstanceSettings,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstanceUpsertResult {
+    pub revision: u64,
+    pub default_instance_id: String,
+    pub instance: RuntimeInstanceConfig,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstanceMutationInput {
+    pub instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstanceMutationResult {
+    pub revision: u64,
+    pub default_instance_id: String,
+    pub default_changed: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, untagged)]
+pub enum RuntimeInstancesProbeInput {
+    Instance {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+    },
+    All {
+        all: bool,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInstanceProbeResult {
+    #[serde(flatten)]
+    pub observed: RuntimeProbeResult,
+    pub manifest_id: String,
+    pub transport: RuntimeTransport,
+    pub installation_path: Option<String>,
+    pub admitted: bool,
+    pub admission_code: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeInstancesProbeResult {
+    pub revision: u64,
+    pub probes: Vec<RuntimeInstanceProbeResult>,
+}

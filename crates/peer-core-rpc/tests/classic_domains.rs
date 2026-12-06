@@ -847,3 +847,169 @@ async fn channel_budget_write_is_immediately_observable_and_revision_fenced() {
     shutdown.cancel();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn runtime_instances_rpc_enforces_cas_and_preserves_read_only_discovery() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut client, shutdown, handle) = spawn_server(data.path(), None).await;
+    let catalog = client.call("runtime.manifests.list", json!({})).await;
+    assert_eq!(catalog["result"]["manifests"].as_array().unwrap().len(), 11);
+    let initial = client.call("runtime.instances.list", json!({})).await;
+    assert_eq!(initial["result"]["revision"], 0);
+    assert_eq!(initial["result"]["defaultInstanceId"], "peer-builtin");
+    assert_eq!(initial["result"]["instances"].as_array().unwrap().len(), 1);
+    assert!(!data.path().join("runtime-instances.json").exists());
+    let peer = client
+        .call(
+            "runtime.instances.probe",
+            json!({"instanceId":"peer-builtin"}),
+        )
+        .await;
+    assert_eq!(peer["result"]["probes"][0]["transport"], "peer_native");
+    assert_eq!(peer["result"]["probes"][0]["admitted"], true);
+    let bad_query = client
+        .call(
+            "runtime.instances.probe",
+            json!({"instanceId":"peer-builtin","all":true}),
+        )
+        .await;
+    assert_eq!(bad_query["error"]["code"], -32602);
+    let instance = json!({"instanceId":"codex-work","manifestId":"codex","authMode":"byos","displayName":"Work","enabled":false});
+    let mut secret = instance.clone();
+    secret["apiKey"] = json!("synthetic-value");
+    let error = client
+        .call(
+            "runtime.instances.upsert",
+            json!({"expectedRevision":0,"instance":secret}),
+        )
+        .await;
+    assert_eq!(error["error"]["code"], -32602);
+    assert!(!error.to_string().contains("synthetic-value"));
+    let stored = client
+        .call(
+            "runtime.instances.upsert",
+            json!({"expectedRevision":0,"instance":instance}),
+        )
+        .await;
+    assert_eq!(stored["result"]["revision"], 1);
+    assert_eq!(stored["result"]["instance"]["idleReleaseMinutes"], 60);
+    let conflict = client
+        .call(
+            "runtime.instances.delete",
+            json!({"instanceId":"codex-work","expectedRevision":0}),
+        )
+        .await;
+    assert_eq!(
+        conflict["error"]["message"],
+        "RUNTIME_INSTANCE_REVISION_CONFLICT"
+    );
+    assert_eq!(conflict["error"]["data"]["currentRevision"], 1);
+    let disabled = client
+        .call(
+            "runtime.instances.setDefault",
+            json!({"instanceId":"codex-work","expectedRevision":1}),
+        )
+        .await;
+    assert_eq!(disabled["error"]["message"], "RUNTIME_INSTANCE_DISABLED");
+    let status = client
+        .call(
+            "runtime.instances.probe",
+            json!({"instanceId":"codex-work"}),
+        )
+        .await;
+    assert_eq!(
+        status["result"]["probes"][0]["admissionCode"],
+        "runtime_instance_disabled"
+    );
+    let deleted = client
+        .call(
+            "runtime.instances.delete",
+            json!({"instanceId":"codex-work","expectedRevision":1}),
+        )
+        .await;
+    assert_eq!(deleted["result"]["revision"], 2);
+    assert_eq!(deleted["result"]["defaultInstanceId"], "peer-builtin");
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_probe_uses_the_selected_executable_account_directory_and_args() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = tempfile::tempdir().unwrap();
+    let account = data.path().join("work-account");
+    fs::create_dir(&account).unwrap();
+    fs::write(account.join("fixture"), b"marker").unwrap();
+    let codex = data.path().join("codex-fixture");
+    // The fixture checks the selected account while the probe's HOME and cwd
+    // remain temporary. Its deliberate lack of a handshake blocks admission.
+    fs::write(
+        &codex,
+        br#"#!/bin/sh
+[ "$1" = --version ] || exit 1
+[ -f "$CODEX_HOME/fixture" ] && [ "$HOME" != "$CODEX_HOME" ] || exit 2
+printf 'codex-cli 0.174.0\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let acp = data.path().join("custom-fixture");
+    fs::write(
+        &acp,
+        br#"#!/bin/sh
+[ "$1" = --version ] && [ "$2" = --acp ] || exit 1
+printf 'custom v2.4.5\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&acp, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (mut client, shutdown, handle) = spawn_server(data.path(), None).await;
+    for (id, manifest, command, config, args, version) in [
+        (
+            "codex-work",
+            "codex",
+            codex,
+            Some(account),
+            vec![],
+            "0.174.0",
+        ),
+        (
+            "acp-custom-1",
+            "custom_acp",
+            acp,
+            None,
+            vec!["--acp"],
+            "2.4.5",
+        ),
+    ] {
+        let saved = client
+            .call(
+                "runtime.instances.upsert",
+                json!({"instance":{
+                    "instanceId":id,"manifestId":manifest,"authMode":"byos","displayName":id,
+                    "enabled":true,"binaryPath":command,"configDir":config,"launchArgs":args
+                }}),
+            )
+            .await;
+        assert!(saved["error"].is_null(), "{saved}");
+        let response = client
+            .call("runtime.instances.probe", json!({"instanceId":id}))
+            .await;
+        let probe = &response["result"]["probes"][0];
+        assert_eq!(probe["version"], version, "{response}");
+        assert_eq!(probe["manifestId"], manifest);
+        assert_eq!(probe["admitted"], false);
+        assert_eq!(
+            probe["installationPath"],
+            json!(command.canonicalize().unwrap())
+        );
+        let refusal = client
+            .call("runtime.instances.setDefault", json!({"instanceId":id}))
+            .await;
+        assert_eq!(refusal["error"]["message"], "RUNTIME_INSTANCE_NOT_ADMITTED");
+    }
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}

@@ -403,6 +403,15 @@ impl DirectoryLock {
         }
     }
 
+    /// Atomically replace the file guarded by this lock, rechecking ownership
+    /// before each publication attempt, including Windows sharing retries.
+    pub fn replace_file(&self, file: &Path, contents: &[u8]) -> Result<(), StoreError> {
+        if lock_path(file) != self.path {
+            return Err(StoreError::InvalidInput);
+        }
+        crate::durable_jsonl::replace_checked(file, contents, None, || self.check_owned())
+    }
+
     pub fn acquire(
         file: &Path,
         timeout: Duration,
@@ -576,3 +585,35 @@ mod tests;
 
 #[cfg(test)]
 mod property_ownership;
+
+#[cfg(all(test, windows))]
+#[test]
+fn atomic_settings_replace_retries_a_reader_without_delete_sharing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("settings.json");
+    fs::write(&target, b"old").unwrap();
+    let lock = DirectoryLock::acquire(&target, Duration::from_millis(750), None).unwrap();
+    // Keep a reader open without FILE_SHARE_DELETE while the replacement
+    // starts. A plain tempfile persist fails under this sharing mode.
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&target)
+        .unwrap();
+    let first_attempt = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    let sharing_error = first_attempt.persist(&target).unwrap_err();
+    assert!(windows_lock_conflict(&sharing_error.error));
+    drop(sharing_error);
+    let (started, wait) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            wait.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            drop(reader);
+        });
+        started.send(()).unwrap();
+        lock.replace_file(&target, b"new").unwrap();
+    });
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+}
