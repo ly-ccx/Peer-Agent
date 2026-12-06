@@ -41,6 +41,9 @@ import uuid
 message = json.loads(line)
 assert message["type"] == "user" and message["session_id"] == session
 scenario = message["message"]["content"]
+worker = "worktrees" in Path.cwd().parts and "goal-plans" in Path.cwd().parts
+if worker:
+    scenario = "worker"
 settings = Path(arg("--settings"))
 token = os.environ["PEER_CLAUDE_HOOK_TOKEN"]
 port = int(os.environ["PEER_CLAUDE_HOOK_PORT"])
@@ -60,14 +63,15 @@ else:
     assert cached.exists(), "the resumed session must belong to this config dir"
 
 descendant = subprocess.Popen(["/bin/sleep", "60"]) if scenario == "stop" else None
-Path(f"trace-{scenario}.json").write_text(json.dumps({
-    "pid": os.getpid(),
-    "descendant": descendant.pid if descendant else None,
-    "config": str(config),
-    "mode": mode,
-    "session": session,
-    "settings": str(settings),
-}))
+if not worker:
+    Path(f"trace-{scenario}.json").write_text(json.dumps({
+        "pid": os.getpid(),
+        "descendant": descendant.pid if descendant else None,
+        "config": str(config),
+        "mode": mode,
+        "session": session,
+        "settings": str(settings),
+    }))
 send("system", subtype="init", model="claude-fixture")
 send("stream_event", event={"type": "message_start", "message": {"id": "m1"}})
 send("stream_event", event={

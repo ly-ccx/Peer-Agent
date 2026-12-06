@@ -248,6 +248,7 @@ pub(super) fn context_extension_sections(raw_extensions: &[Value]) -> Vec<Value>
         let layer = match obj.get("layer").and_then(Value::as_str) {
             Some("L3_INSTRUCTIONS") => "L3_INSTRUCTIONS",
             Some("L5_TOOL_RULES") => "L5_TOOL_RULES",
+            Some("L7_CONTINUITY") if raw_id == "cross-runtime-handoff" => "L7_CONTINUITY",
             _ => "L4_CAPABILITIES",
         };
         let priority = obj
@@ -265,19 +266,24 @@ pub(super) fn context_extension_sections(raw_extensions: &[Value]) -> Vec<Value>
             .filter(|s| !s.is_empty())
             .unwrap_or("extension");
 
+        let max_chars = if raw_id == "cross-runtime-handoff" {
+            peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES * 6 + 512
+        } else {
+            MAX_EXTENSION_CHARS
+        };
         let original_chars = raw_content.chars().count();
-        let (content, truncated, included_chars) = if original_chars <= MAX_EXTENSION_CHARS {
+        let (content, truncated, included_chars) = if original_chars <= max_chars {
             (
                 super::continuity::neutralize(peer_protocol::javascript_trim(raw_content)),
                 false,
                 original_chars,
             )
         } else {
-            let sliced: String = raw_content.chars().take(MAX_EXTENSION_CHARS).collect();
+            let sliced: String = raw_content.chars().take(max_chars).collect();
             (
                 super::continuity::neutralize(sliced.trim_end()),
                 true,
-                MAX_EXTENSION_CHARS,
+                max_chars,
             )
         };
 

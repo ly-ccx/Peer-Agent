@@ -923,6 +923,9 @@ impl MatterWrite<'_> {
             | "matter_thread_message"
             | "matter_reviewed"
             | "run_accepted"
+            | "external_linked"
+            | "matter_force_closed"
+            | "runtime_handoff"
             | "deliverable_linked" => Some(activity.kind.as_str()),
             _ => None,
         };

@@ -844,7 +844,7 @@ impl CodexAppServerHarness {
                             && item["changes"].as_array().is_some_and(|v| !v.is_empty())
                     }
                 });
-                let unique = self.seen.len() < 512 && self.seen.insert(id.to_string());
+                let unique = self.seen.insert(id.to_string());
                 if !matches
                     || !observed
                     || !unique

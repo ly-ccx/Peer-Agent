@@ -244,6 +244,7 @@ impl SessionSupervisor {
             base_ref: old["deliveryBinding"]["baseRef"]
                 .as_str()
                 .map(str::to_owned),
+            runtime_spec: None,
             worker_model_selection: origin["modelSelection"]["worker"].clone(),
         };
         let summary = self.spawn_session_impl(

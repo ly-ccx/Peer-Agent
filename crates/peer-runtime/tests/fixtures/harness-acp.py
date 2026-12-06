@@ -11,6 +11,7 @@ if sys.argv[1:] == ["--version"]:
     sys.exit(0)
 assert sys.argv[1:] in (["acp"], ["acp-v2"])
 v2 = sys.argv[1] == "acp-v2"
+worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
 assert "OPENAI_API_KEY" not in os.environ
 assert "OPENCODE_CONFIG_CONTENT" in os.environ
 child = None
@@ -31,6 +32,10 @@ def update(variant, **fields):
 def finish(reason):
     if v2:
         update("state_update", state="idle", stopReason=reason)
+    elif worker:
+        reply(prompt, stopReason=reason, _meta={"usage": {
+            "inputTokens": 11, "outputTokens": 3, "providerRequestCount": 1,
+        }})
     else:
         reply(prompt, stopReason=reason)
 
@@ -47,7 +52,7 @@ for line in sys.stdin:
             reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
     elif method in ("session/new", "session/load", "session/resume"):
         assert not params["mcpServers"] and pathlib.Path(params["cwd"]) == pathlib.Path.cwd()
-        if child is None:
+        if child is None and not worker:
             child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             pathlib.Path("acp-descendant").write_text(str(child.pid))
         if method == "session/new":
@@ -61,6 +66,8 @@ for line in sys.stdin:
         assert params["sessionId"] == session and prompt is None
         prompt = rpc_id
         mode = params["prompt"][0]["text"]
+        if worker and "write the fixture" in mode:
+            mode = "allow"
         if v2:
             assert params["idempotencyKey"]
             reply(prompt, messageId="user-message")

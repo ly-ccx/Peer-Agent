@@ -112,7 +112,7 @@ impl SessionSupervisor {
         self.has_unsettled_write(plan)
     }
 
-    fn has_unsettled_write(&self, plan: &Value) -> Result<bool, ProjectError> {
+    pub(super) fn has_unsettled_write(&self, plan: &Value) -> Result<bool, ProjectError> {
         if matches!(
             plan["runner"]["blockedReason"].as_str(),
             Some(

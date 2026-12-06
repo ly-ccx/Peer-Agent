@@ -105,6 +105,7 @@ impl ProjectAgentRunner {
         let frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: runtime_id.into(),
+            manifest_id: Some(selection.instance.manifest().id.clone()),
             instance_config_fingerprint: Some(fingerprint.clone()),
             model: None,
             effort: None,

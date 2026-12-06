@@ -1612,6 +1612,15 @@ impl ProjectHostRuntime {
                 }
             }
             Err(err) => {
+                if self.host.holds_lease(workspace_id) {
+                    for session in self
+                        .host
+                        .supervisor()
+                        .pending_external_worker_launches(workspace_id)
+                    {
+                        self.spawn_worker_session(workspace_id, &session);
+                    }
+                }
                 if account_admission_code(err.code).is_some() {
                     // The input host owns backoff and the single thread-scoped receipt.
                     self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Execution]);
@@ -1809,10 +1818,18 @@ impl ProjectHostRuntime {
         else {
             return;
         };
-        match self
-            .load_worker_model(workspace_id, &plan["delegationOrigin"], cancel)
-            .await
-        {
+        let external = matches!(
+            plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["kind"].as_str(),
+            Some("codex" | "claude_code" | "acp"),
+        );
+        let loaded = if external {
+            Ok(None)
+        } else {
+            self.load_worker_model(workspace_id, &plan["delegationOrigin"], cancel)
+                .await
+                .map(Some)
+        };
+        match loaded {
             Ok(worker_model) => {
                 let verifier_model = self
                     .load_model_for_role(workspace_id, "verifier", cancel)
@@ -1855,16 +1872,34 @@ impl ProjectHostRuntime {
                     live_approvals: Arc::clone(&self.live_approvals),
                     shutdown: cancel.clone(),
                 };
-                if let Err(err) = Box::pin(self.host.run_promoted_session(
-                    workspace_id,
-                    session_id,
-                    &worker_model,
-                    verifier_model.as_ref(),
-                    &mut permission,
-                    peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
-                    cancel,
-                ))
-                .await
+                let result = if let Some(worker_model) = worker_model {
+                    Box::pin(self.host.run_promoted_session(
+                        workspace_id,
+                        session_id,
+                        &worker_model,
+                        verifier_model.as_ref(),
+                        &mut permission,
+                        peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
+                        cancel,
+                    ))
+                    .await
+                } else {
+                    let mut permission = DirectApprovalPermissionInput {
+                        data_home: self.data_home.clone(),
+                        workspace_id: workspace_id.to_owned(),
+                        approvals: Arc::clone(&self.live_approvals),
+                        peer: self.peer.clone(),
+                    };
+                    Box::pin(self.host.run_promoted_external_worker(
+                        workspace_id,
+                        session_id,
+                        verifier_model.as_ref(),
+                        &mut permission,
+                        cancel,
+                    ))
+                    .await
+                };
+                if let Err(err) = result
                     && !cancel.is_cancelled()
                     && !matches!(
                         err.code,
@@ -2058,7 +2093,7 @@ impl ProjectHostRuntime {
         } else {
             saved
         };
-        if !legacy && !has_identity {
+        if !legacy && !has_identity && !origin["workerRuntimeSelection"].is_object() {
             let profile = self
                 .host
                 .profiles()

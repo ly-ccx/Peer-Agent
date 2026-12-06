@@ -72,6 +72,10 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
     let patch = json!({"type":"object","additionalProperties":false,"properties":{
         "brief":{"type":"object","description":"Revised title, goal, constraints and doneMeans. User receipt is required for relaxed criteria."},
         "waiting":{"type":"object"},"status":{"enum":["pending","in_progress","waiting","delivered"]},
+        "waitingOn":{"type":["object","null"],"additionalProperties":false,"required":["reason"],
+            "properties":{"reason":text,"wakeSource":text,"externalRef":text}},
+        "externalLink":{"type":"object","additionalProperties":false,"required":["kind","label","url","state"],
+            "properties":{"kind":{"enum":["pr","ci","wait","issue","deliverable","url"]},"label":text,"url":text,"state":text}},
         "decision":{"type":"object"},"userReceiptRef":text,
         "review":review,"linkPr":{"type":"object","additionalProperties":false,
             "required":["reviewId","evidenceRef"],"properties":{"reviewId":text,"evidenceRef":text},
@@ -88,7 +92,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "update_matter",
-            "Update the frozen Matter. Submit patch.review alone with the current briefRevision, exact result candidate, and evidenced criterion dispositions. Once the candidate is accepted, submit status delivered and delivery summary/reviewId.",
+            "Update the frozen Matter. Submit patch.review alone with the current briefRevision, exact result candidate, and evidenced criterion dispositions. Once the candidate is accepted, submit status delivered and delivery summary/reviewId. Submit waitingOn alone to wait for an external event or null to resume. Submit externalLink alone to record an unverified reference.",
             json!({"matterId":text,"revision":revision,"briefRevision":revision,"patch":patch}),
             &["matterId", "revision", "patch"],
         ),
@@ -111,6 +115,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
                     "sessionId":text,"expectedEpoch":{"type":"integer","minimum":0},
                     "reviewCommit":text,
                     "requireIndependentVerifier":{"type":"boolean"},
+                    "runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),
                     "isolation":{"type":"string","enum":["auto","none","worktree"],"default":"auto"},
                     "targetRepo":{"type":"string","description":"Host-authorized checkout key from the candidate list."},
                     "baseRef":{"type":"string","description":"Locally available named Git ref for a write run. Defaults to the selected checkout HEAD."}
@@ -180,60 +185,83 @@ impl MatterService {
             actor: Actor::MainBot(source),
             memory_refs: &authorization.memory_refs,
         };
-        let result =
-            if capability == "local.matter.create_matter" {
-                if authorization.allow_untracked_dispatch {
-                    return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
-                }
-                if !authorization.can_create || authorization.target.is_some() {
-                    return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
-                }
-                let origin = authorization
-                    .origin_chat_id
-                    .as_deref()
-                    .filter(|chat| *chat == state.conversation_id)
-                    .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
-                let group_origin = authorization.group_origin.as_ref();
-                if let Some(group) = group_origin
-                    && !crate::group_chat::GroupChatOrchestrator::new(&self.home)
-                        .admits_matter_source(&group.group_id, &group.message_id, &workspace)
-                {
-                    return Err(MatterError::Rejected("GROUP_ORIGIN_UNAVAILABLE"));
-                }
-                self.create_with_origin(&op, parse(args["brief"].clone())?, origin, group_origin)?
-            } else {
-                let id = string("matterId")?;
-                let revision = args["revision"].as_u64().ok_or_else(invalid)?;
-                if !authorization
-                    .target
-                    .as_ref()
-                    .is_some_and(|(target, frozen)| target == id && *frozen == revision)
-                {
-                    return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
-                }
-                let versions = MatterVersions {
-                    revision,
-                    brief_revision: args["briefRevision"].as_u64(),
-                };
-                match capability {
-                    "local.matter.update_matter" => {
-                        self.update(supervisor, op, id, versions, parse(args["patch"].clone())?)?
-                    }
-                    "local.matter.comment_matter" => {
-                        self.comment(op, id, Some(versions), string("body")?)?
-                    }
-                    "local.matter.dispatch_matter_run" => {
-                        let mut request: execution::Dispatch = parse(args["run"].clone())?;
-                        request.handoff = state
-                            .pending_handoff
-                            .take()
-                            .filter(|(id, _)| id == call_id)
-                            .map(|(_, handoff)| handoff);
-                        self.dispatch_run(supervisor, state, &op, id, versions, request)?
-                    }
-                    _ => return Err(invalid()),
-                }
+        let result = if capability == "local.matter.create_matter" {
+            if authorization.allow_untracked_dispatch {
+                return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
+            }
+            if !authorization.can_create || authorization.target.is_some() {
+                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+            }
+            let origin = authorization
+                .origin_chat_id
+                .as_deref()
+                .filter(|chat| *chat == state.conversation_id)
+                .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
+            let group_origin = authorization.group_origin.as_ref();
+            if let Some(group) = group_origin
+                && !crate::group_chat::GroupChatOrchestrator::new(&self.home).admits_matter_source(
+                    &group.group_id,
+                    &group.message_id,
+                    &workspace,
+                )
+            {
+                return Err(MatterError::Rejected("GROUP_ORIGIN_UNAVAILABLE"));
+            }
+            self.create_with_origin(&op, parse(args["brief"].clone())?, origin, group_origin)?
+        } else {
+            let id = string("matterId")?;
+            let revision = args["revision"].as_u64().ok_or_else(invalid)?;
+            if !authorization
+                .target
+                .as_ref()
+                .is_some_and(|(target, frozen)| target == id && *frozen == revision)
+            {
+                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+            }
+            let versions = MatterVersions {
+                revision,
+                brief_revision: args["briefRevision"].as_u64(),
             };
+            match capability {
+                "local.matter.update_matter" => {
+                    let patch = &args["patch"];
+                    match patch.as_object() {
+                        Some(fields) if fields.get("waitingOn").is_some() && fields.len() == 1 => {
+                            self.set_external_wait(
+                                &op,
+                                id,
+                                versions,
+                                parse(patch["waitingOn"].clone())?,
+                            )?
+                        }
+                        Some(fields)
+                            if fields.get("externalLink").is_some() && fields.len() == 1 =>
+                        {
+                            self.link_external(
+                                &op,
+                                id,
+                                versions,
+                                parse(patch["externalLink"].clone())?,
+                            )?
+                        }
+                        _ => self.update(supervisor, op, id, versions, parse(patch.clone())?)?,
+                    }
+                }
+                "local.matter.comment_matter" => {
+                    self.comment(op, id, Some(versions), string("body")?)?
+                }
+                "local.matter.dispatch_matter_run" => {
+                    let mut request: execution::Dispatch = parse(args["run"].clone())?;
+                    request.handoff = state
+                        .pending_handoff
+                        .take()
+                        .filter(|(id, _)| id == call_id)
+                        .map(|(_, handoff)| handoff);
+                    self.dispatch_run(supervisor, state, &op, id, versions, request)?
+                }
+                _ => return Err(invalid()),
+            }
+        };
         let id = result.receipt["matterId"]
             .as_str()
             .ok_or_else(invalid)?

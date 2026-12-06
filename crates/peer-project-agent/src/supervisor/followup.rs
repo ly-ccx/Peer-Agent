@@ -525,6 +525,7 @@ impl SessionSupervisor {
                 base_ref: (prior_git["readOnlyReview"] != true)
                     .then(|| prior_git["baseRef"].as_str().map(str::to_owned))
                     .flatten(),
+                runtime_spec: None,
                 worker_model_selection: req
                     .worker_model_selection
                     .unwrap_or_else(|| origin["modelSelection"]["worker"].clone()),

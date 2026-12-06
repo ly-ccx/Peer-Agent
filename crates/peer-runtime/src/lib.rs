@@ -16,6 +16,7 @@ mod turn_loop;
 pub mod access_policy;
 pub mod canonical_history;
 pub mod context_accounting;
+pub mod context_handoff;
 pub mod coordination;
 pub mod credentials;
 pub mod diagnostics;

@@ -226,6 +226,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "isolation": {"type": "string", "enum": ["auto", "none", "worktree"], "default": "auto"},
                         "targetRepo": {"type":"string", "description":"Authorized checkout key from the host candidate list. Use a direct child key, or . for the workspace checkout."},
                         "baseRef": {"type":"string", "description":"Locally available named Git ref. Defaults to the selected checkout HEAD."},
+                        "runtimeSpec": peer_protocol::runtime_harness::worker_runtime_spec_schema(),
                         "successCriteria": {
                             "type": "array",
                             "minItems": 1,
@@ -2571,6 +2572,12 @@ fn spawn_from_args(
         isolation,
         target_repo,
         base_ref,
+        runtime_spec: args
+            .get("runtimeSpec")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| ProjectError::code("invalid_runtime_binding"))?,
         worker_model_selection: state.worker_model_selection.clone(),
     };
     let spawned = match dispatch {
@@ -3183,6 +3190,20 @@ fn execute_project_capability(
                 .execute_tool(supervisor, &mut state, cap, tool_call_id, args)
                 .map_err(|error| {
                     let code = match error {
+                        crate::matter::MatterError::RuntimeRejected(error) => {
+                            let admission = serde_json::from_str::<Value>(&error.detail).ok();
+                            return CapFailure {
+                                err: error,
+                                extra: admission.map(|value| json!({"runtimeAdmission":value})),
+                            };
+                        }
+                        crate::matter::MatterError::ClosingBlocked(blockers) => {
+                            return ProjectError::new(
+                                "MATTER_CLOSING_BLOCKED",
+                                json!({"closingBlockers":blockers}).to_string(),
+                            )
+                            .into();
+                        }
                         crate::matter::MatterError::Rejected(code) => code,
                         crate::matter::MatterError::Store(
                             peer_store::matter::MatterStoreError::RevisionConflict { .. },
