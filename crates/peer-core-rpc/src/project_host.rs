@@ -1920,7 +1920,10 @@ impl ProjectHostRuntime {
             None
         };
         if let Some(frozen) = &frozen {
-            if frozen.run_runtime_kind == RuntimeKind::Codex {
+            if matches!(
+                frozen.run_runtime_kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode
+            ) {
                 return Ok(None);
             }
             if frozen.run_runtime_kind != RuntimeKind::Peer {
@@ -1951,7 +1954,12 @@ impl ProjectHostRuntime {
         }
         if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref()) {
             match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
-                Ok(Some(selected)) if selected.binding.kind == RuntimeKind::Codex => {
+                Ok(Some(selected))
+                    if matches!(
+                        selected.binding.kind,
+                        RuntimeKind::Codex | RuntimeKind::ClaudeCode
+                    ) =>
+                {
                     return Ok(None);
                 }
                 Ok(Some(selected)) if selected.binding.kind != RuntimeKind::Peer => {
@@ -1984,7 +1992,9 @@ impl ProjectHostRuntime {
         } else if profile
             .as_ref()
             .and_then(|profile| profile.runtime_binding.as_ref())
-            .is_some_and(|binding| binding.kind == RuntimeKind::Codex)
+            .is_some_and(|binding| {
+                matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode)
+            })
         {
             return Ok(None);
         }

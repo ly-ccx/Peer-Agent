@@ -139,6 +139,62 @@ impl HarnessTranscript {
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
 
+    pub(super) fn claude_hook_decision(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        id: &str,
+        tool: &str,
+        allowed: bool,
+    ) -> Result<(), &'static str> {
+        let at = crate::capability::now();
+        let receipt = Self::id(f, "claude-hook")?;
+        let message = json!({
+            "id":format!("{receipt}-{id}"),"kind":"direct_tool_step","role":"assistant","content":"",
+            "turnId":f.turn_id,"runtimeIdentity":f,"runtimeProtocol":{
+                "phase":"permission","toolCallId":id,"tool":tool,"status":if allowed { "allowed" } else { "denied" },
+            },
+        });
+        self.store
+            .append_message_idempotent(&self.conversation, &message, &at, None)
+            .map(|_| ())
+            .map_err(|_| "runtime_receipt_unconfirmed")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle_claude_usage(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+        event: &str,
+        provider_request_count: u64,
+        amounts: peer_protocol::UsageAmounts,
+        reference: Option<f64>,
+        model: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let role = match self.role {
+            super::HarnessRole::Direct => "project_agent",
+            super::HarnessRole::Worker => "work_session",
+        };
+        let mut attrs = json!({
+            "id":Self::id(f,"usage")?,"streamId":f.turn_id,"role":role,"workspaceId":self.bot,
+            "model":model,"modelProviderId":f.runtime_instance_id,"providerName":f.runtime_instance_id,
+            "upstreamSessionId":session,"upstreamEventId":event,
+            "costBasis":peer_protocol::model_pricing::CostBasis::SubscriptionEquivalent,
+            "estimatedCostUsd":reference,"pricingSource":reference.map(|_| "claude_code_result"),
+        });
+        f.attribute(&mut attrs, &self.bot, self.matter.as_deref());
+        let usage = peer_protocol::RuntimeTurnUsage {
+            provider_request_count,
+            amounts,
+            request_breakdown: vec![],
+        };
+        self.store
+            .record_runtime_turn_usage(&self.conversation, &usage, &attrs, None)
+            .map_err(|_| "runtime_usage_unsettled")?
+            .ok_or("runtime_usage_unsettled")
+            .map(|_| ())
+    }
+
     pub(super) fn settle_usage(
         &self,
         f: &RuntimeFrozenIdentity,

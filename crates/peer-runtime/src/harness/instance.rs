@@ -1,6 +1,6 @@
 //! Host-side discovery, probing, and launch inputs for a frozen instance.
 use super::{
-    HarnessRole, RuntimeCatalog, RuntimeDenied, VERSION_PROBE_BUDGET,
+    HarnessRole, RuntimeCatalog, RuntimeDenied, VERSION_PROBE_BUDGET, claude,
     cli_resolve::{self, ResolvedLaunch},
     codex,
     process::ManagedCli,
@@ -99,6 +99,27 @@ pub async fn admit_codex_instance(
     })
 }
 
+pub async fn admit_claude_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<claude::AdmittedClaudeLaunch, RuntimeDenied> {
+    let mismatch = || RuntimeDenied {
+        code: "runtime_instance_manifest_mismatch",
+        role: HarnessRole::Direct,
+        kind: instance.kind(),
+        version: None,
+        blockers: vec![],
+    };
+    if instance.kind() != RuntimeKind::ClaudeCode || binding.kind != RuntimeKind::ClaudeCode {
+        return Err(mismatch());
+    }
+    let (_, admission, launch) = observe_instance(instance, Some(binding)).await;
+    admission?;
+    launch
+        .map(claude::AdmittedClaudeLaunch)
+        .ok_or_else(mismatch)
+}
+
 pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
     observe_instance(instance, None).await.0
 }
@@ -136,6 +157,14 @@ async fn observe_instance(
         }
         let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
         let mut launch = resolve_instance(instance, dir.path()).await?;
+        let claude_config = if kind == RuntimeKind::ClaudeCode {
+            let config = launch.config_override.take();
+            // The installed binary is checked with an empty account rather
+            // than loading the instance's live credentials or settings.
+            config
+        } else {
+            None
+        };
         #[cfg(windows)]
         let executable_path = launch.script.as_ref().unwrap_or(&launch.program);
         #[cfg(unix)]
@@ -175,22 +204,31 @@ async fn observe_instance(
         {
             return Err("runtime_version_unsupported");
         }
-        if kind != RuntimeKind::Codex {
-            return Err("runtime_execution_driver_pending");
+        match kind {
+            RuntimeKind::ClaudeCode => {
+                claude::verify_version(version)?;
+                claude::handshake(&launch, dir.path()).await?;
+                observed.protocol = Some("claude_stream_json".into());
+                observed.capabilities = Some(claude::capabilities());
+                launch.config_override = claude_config;
+            }
+            RuntimeKind::Codex => {
+                let (catalog, mut capabilities) = codex::inspect(&launch, dir.path()).await?;
+                capabilities.models = catalog
+                    .models
+                    .into_iter()
+                    .filter(|model| safe_catalog_id(model))
+                    .collect();
+                capabilities.efforts = catalog
+                    .shared_efforts
+                    .into_iter()
+                    .filter(|effort| safe_catalog_id(effort))
+                    .collect();
+                observed.protocol = Some("codex_app_server".into());
+                observed.capabilities = Some(capabilities);
+            }
+            _ => return Err("runtime_execution_driver_pending"),
         }
-        let (catalog, mut capabilities) = codex::inspect(&launch, dir.path()).await?;
-        capabilities.models = catalog
-            .models
-            .into_iter()
-            .filter(|model| safe_catalog_id(model))
-            .collect();
-        capabilities.efforts = catalog
-            .shared_efforts
-            .into_iter()
-            .filter(|effort| safe_catalog_id(effort))
-            .collect();
-        observed.protocol = Some("codex_app_server".into());
-        observed.capabilities = Some(capabilities);
         // The temporary probe home never travels into production. Explicit
         // account directories are retained for both the probe and the turn.
         if instance.instance.settings.config_dir.is_none() {
@@ -241,7 +279,7 @@ fn safe_catalog_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
 }
 
-fn version_core(version: &str) -> Option<(u64, u64, u64)> {
+pub(super) fn version_core(version: &str) -> Option<(u64, u64, u64)> {
     let mut segments = version.split(['-', '+']).next()?.split('.');
     Some((
         segments.next()?.parse().ok()?,

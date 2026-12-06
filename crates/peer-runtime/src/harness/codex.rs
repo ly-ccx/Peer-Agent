@@ -1,4 +1,7 @@
-use super::{cli_resolve::ResolvedLaunch, process::ManagedCli};
+use super::{
+    cli_resolve::ResolvedLaunch,
+    process::{ManagedCli, PROBE_CLEANUP_BUDGET},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -42,7 +45,7 @@ pub(super) async fn handshake(
         .unwrap_or_default();
     driver
         .cli
-        .stop()
+        .stop_with_budget(PROBE_CLEANUP_BUDGET)
         .await
         .map_err(|_| "runtime_stop_unconfirmed")?;
     Ok(models)
@@ -427,11 +430,12 @@ impl CodexAppServerHarness {
             model: binding.model.clone(),
             effort: binding.effort.clone(),
         });
-        harness.sandbox = match access {
-            LocalAccessLevel::RestrictedLocal | LocalAccessLevel::AskBeforeLocal => {
-                Sandbox::ReadOnly
-            }
-            LocalAccessLevel::SessionLocal | LocalAccessLevel::FullLocal => Sandbox::WorkspaceWrite,
+        harness.sandbox = match super::RuntimePermissionTranslator::from(access)
+            .codex()
+            .sandbox
+        {
+            "workspace-write" => Sandbox::WorkspaceWrite,
+            _ => Sandbox::ReadOnly,
         };
         Ok(harness)
     }

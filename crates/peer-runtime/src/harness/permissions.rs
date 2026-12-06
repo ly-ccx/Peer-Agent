@@ -1,0 +1,369 @@
+//! Translate the host's access policy. A translation never issues a grant.
+use peer_protocol::{BotAccessPolicy, LocalAccessLevel};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimePermissionTranslator {
+    ReadOnly,
+    #[default]
+    Ask,
+    AutoWorkspace,
+    FullAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeToolAccess {
+    Read,
+    Write,
+    Execute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimePermissionDecision {
+    Deny,
+    Ask,
+    /// The host must still issue and recheck a grant before returning allow.
+    CheckGrant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodexPermissions {
+    pub sandbox: &'static str,
+    pub approval_policy: &'static str,
+    pub approvals_reviewer: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaudePermissions {
+    pub permission_mode: &'static str,
+    pub tools: &'static str,
+    pub allowed_tools: &'static str,
+    pub disallowed_tools: &'static str,
+    policy: RuntimePermissionTranslator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpPermissions(RuntimePermissionTranslator);
+
+impl From<LocalAccessLevel> for RuntimePermissionTranslator {
+    fn from(value: LocalAccessLevel) -> Self {
+        match value {
+            LocalAccessLevel::RestrictedLocal => Self::ReadOnly,
+            LocalAccessLevel::AskBeforeLocal => Self::Ask,
+            LocalAccessLevel::SessionLocal => Self::AutoWorkspace,
+            LocalAccessLevel::FullLocal => Self::FullAccess,
+        }
+    }
+}
+
+impl RuntimePermissionTranslator {
+    pub fn from_label(label: Option<&str>) -> Self {
+        match label {
+            Some("readonly" | "restricted_local") => Self::ReadOnly,
+            Some("auto_workspace" | "workspace_write" | "session_local") => Self::AutoWorkspace,
+            Some("full_access" | "full_local") => Self::FullAccess,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn from_policy(policy: &BotAccessPolicy) -> Self {
+        policy.access_level.into()
+    }
+
+    pub fn peer_native(self) -> LocalAccessLevel {
+        match self {
+            Self::ReadOnly => LocalAccessLevel::RestrictedLocal,
+            Self::Ask => LocalAccessLevel::AskBeforeLocal,
+            Self::AutoWorkspace => LocalAccessLevel::SessionLocal,
+            Self::FullAccess => LocalAccessLevel::FullLocal,
+        }
+    }
+
+    pub fn codex(self) -> CodexPermissions {
+        CodexPermissions {
+            sandbox: match self {
+                Self::ReadOnly | Self::Ask => "read-only",
+                Self::AutoWorkspace | Self::FullAccess => "workspace-write",
+            },
+            approval_policy: "on-request",
+            approvals_reviewer: "user",
+        }
+    }
+
+    pub fn claude(self) -> ClaudePermissions {
+        ClaudePermissions {
+            // A failed or absent hook must not auto-approve a sensitive tool.
+            permission_mode: "dontAsk",
+            allowed_tools: "",
+            tools: if self == Self::ReadOnly {
+                "Read"
+            } else {
+                "Read,Write,Edit"
+            },
+            // Shell cannot be admitted until its filesystem and environment
+            // constraints are enforced independently of the CLI's classifier.
+            disallowed_tools: if self == Self::ReadOnly {
+                "Write,Edit,NotebookEdit,Bash,PowerShell"
+            } else {
+                "NotebookEdit,Bash,PowerShell"
+            },
+            policy: self,
+        }
+    }
+
+    pub fn generic_acp(self) -> AcpPermissions {
+        AcpPermissions(self)
+    }
+
+    fn decide(
+        self,
+        access: RuntimeToolAccess,
+        in_workspace: bool,
+        protected: bool,
+    ) -> RuntimePermissionDecision {
+        use RuntimePermissionDecision::*;
+        use RuntimeToolAccess::*;
+        if protected {
+            return Deny;
+        }
+        match (self, access, in_workspace) {
+            (Self::ReadOnly, Read, true) => CheckGrant,
+            (Self::ReadOnly, _, _) => Deny,
+            (_, Read, true) => CheckGrant,
+            (Self::AutoWorkspace | Self::FullAccess, Write, true) => CheckGrant,
+            _ => Ask,
+        }
+    }
+}
+
+impl ClaudePermissions {
+    pub fn decide(
+        self,
+        access: RuntimeToolAccess,
+        in_workspace: bool,
+        protected: bool,
+    ) -> RuntimePermissionDecision {
+        self.policy.decide(access, in_workspace, protected)
+    }
+}
+
+impl AcpPermissions {
+    pub fn decide(
+        self,
+        access: RuntimeToolAccess,
+        in_workspace: bool,
+        protected: bool,
+    ) -> RuntimePermissionDecision {
+        self.0.decide(access, in_workspace, protected)
+    }
+}
+
+/// Reject aliases before approval. An absent file is supported when its
+/// existing parent has the same canonical spelling.
+pub fn runtime_file_target(workspace: &Path, raw: &Path) -> Option<PathBuf> {
+    if raw.components().any(|c| matches!(c, Component::ParentDir))
+        || raw.to_str()?.contains(['\r', '\n'])
+    {
+        return None;
+    }
+    let target = workspace.join(raw);
+    #[cfg(windows)]
+    if target
+        .components()
+        .any(|c| matches!(c, Component::Normal(name) if { let name = name.to_string_lossy(); name.contains(':') || name.ends_with(['.', ' ']) }))
+    {
+        return None;
+    }
+    let parent = target.parent()?;
+    let canonical_parent = parent.canonicalize().ok()?;
+    if !same_spelling(&canonical_parent, parent) {
+        return None;
+    }
+    let canonical_target = canonical_parent.join(target.file_name()?);
+    match target.symlink_metadata() {
+        Ok(meta) if meta.is_file() && target.canonicalize().ok()? == canonical_target => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return None;
+                }
+            }
+            #[cfg(windows)]
+            if !is_single_link(&canonical_target) {
+                return None;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    Some(canonical_target)
+}
+
+#[cfg(unix)]
+fn same_spelling(canonical: &Path, input: &Path) -> bool {
+    canonical == input
+}
+
+#[cfg(windows)]
+fn same_spelling(canonical: &Path, input: &Path) -> bool {
+    fn drive_path(path: &Path) -> Option<&str> {
+        let text = path.to_str()?;
+        let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+        // Only local Windows drives are admitted.
+        (text.as_bytes().get(1) == Some(&b':')).then_some(text)
+    }
+    drive_path(canonical)
+        .zip(drive_path(input))
+        .is_some_and(|(canonical, input)| canonical.eq_ignore_ascii_case(&input.replace('/', "\\")))
+}
+
+#[cfg(windows)]
+fn is_single_link(path: &Path) -> bool {
+    use winsafe::{HFILE, co};
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    HFILE::CreateFile(
+        path,
+        co::GENERIC::default(),
+        Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE),
+        None,
+        co::DISPOSITION::OPEN_EXISTING,
+        co::FILE_ATTRIBUTE::NORMAL,
+        Some(co::FILE_FLAG::OPEN_REPARSE_POINT),
+        None,
+        None,
+    )
+    .and_then(|(file, _)| file.GetFileInformationByHandle())
+    .is_ok_and(|info| {
+        info.nNumberOfLinks == 1 && !info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT)
+    })
+}
+
+pub(super) fn protected_runtime_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            ".git"
+                | ".claude"
+                | ".peer-agent"
+                | ".ssh"
+                | "credentials"
+                | "credentials.json"
+                | "credentials.vault.json"
+                | ".git-credentials"
+                | ".netrc"
+                | ".aws"
+        ) || name.starts_with(".env")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_access_levels_for_four_engines() {
+        use RuntimePermissionDecision::{CheckGrant, Deny};
+        use RuntimePermissionTranslator::*;
+        use RuntimeToolAccess::*;
+        for (level, native, sandbox, tools, expected) in [
+            (
+                ReadOnly,
+                LocalAccessLevel::RestrictedLocal,
+                "read-only",
+                "Read",
+                Deny,
+            ),
+            (
+                Ask,
+                LocalAccessLevel::AskBeforeLocal,
+                "read-only",
+                "Read,Write,Edit",
+                RuntimePermissionDecision::Ask,
+            ),
+            (
+                AutoWorkspace,
+                LocalAccessLevel::SessionLocal,
+                "workspace-write",
+                "Read,Write,Edit",
+                CheckGrant,
+            ),
+            (
+                FullAccess,
+                LocalAccessLevel::FullLocal,
+                "workspace-write",
+                "Read,Write,Edit",
+                CheckGrant,
+            ),
+        ] {
+            assert_eq!(level.peer_native(), native);
+            assert_eq!(RuntimePermissionTranslator::from(native), level);
+            assert_eq!(
+                level.codex(),
+                CodexPermissions {
+                    sandbox,
+                    approval_policy: "on-request",
+                    approvals_reviewer: "user",
+                }
+            );
+            let claude = level.claude();
+            assert_eq!(claude.permission_mode, "dontAsk");
+            assert_eq!(claude.tools, tools);
+            assert_eq!(claude.decide(Write, true, false), expected);
+            let acp = level.generic_acp();
+            assert_eq!(acp.decide(Write, true, false), expected);
+            for (access, inside, protected) in [
+                (Read, true, false),
+                (Write, false, false),
+                (Execute, true, false),
+                (Read, true, true),
+            ] {
+                assert_eq!(
+                    claude.decide(access, inside, protected),
+                    acp.decide(access, inside, protected)
+                );
+            }
+            assert_ne!(acp.decide(Write, false, false), CheckGrant);
+            assert_ne!(acp.decide(Execute, true, false), CheckGrant);
+            assert_eq!(acp.decide(Read, true, true), Deny);
+        }
+        assert_eq!(
+            RuntimePermissionTranslator::from_label(Some("full_access ")),
+            Ask
+        );
+        assert_eq!(RuntimePermissionTranslator::from_label(None), Ask);
+    }
+
+    #[test]
+    fn refuses_traversal_and_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        assert_eq!(
+            runtime_file_target(&workspace, Path::new("new")),
+            Some(workspace.join("new"))
+        );
+        assert_eq!(runtime_file_target(&workspace, Path::new("../other")), None);
+        assert!(
+            !runtime_file_target(&workspace, &root.join("other"))
+                .unwrap()
+                .starts_with(&workspace)
+        );
+        let outside = root.join("outside");
+        std::fs::write(&outside, "").unwrap();
+        std::fs::hard_link(&outside, workspace.join("hardlink")).unwrap();
+        assert_eq!(runtime_file_target(&workspace, Path::new("hardlink")), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, workspace.join("symlink")).unwrap();
+            assert_eq!(runtime_file_target(&workspace, Path::new("symlink")), None);
+        }
+    }
+}

@@ -25,6 +25,7 @@ time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 uuid = { version = "=1.18.1", features = ["v4"] }
 reqwest = { version = "=0.12.24", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "brotli", "deflate"] }
 sha2.workspace = true
+subtle = "=2.6.1"
 sha1 = "=0.10.7"
 rustls = { version = "=0.23.46", default-features = false, features = ["std"] }
 base64 = "=0.22.1"
@@ -50,6 +51,7 @@ rustix = { version = "1.1.4", features = ["process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+winsafe = { version = "=0.0.25", features = ["kernel"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "=0.14.11"
