@@ -126,7 +126,7 @@
   }
 
   .markdown-content code.markdown-file-path:focus-visible {
-    outline: 2px solid var(--azure-seal);
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: 1px;
   }
 
@@ -165,7 +165,7 @@
     transition: opacity 0.15s;
     color: var(--graphite-fade);
     background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
     cursor: pointer;
     z-index: 1;
   }

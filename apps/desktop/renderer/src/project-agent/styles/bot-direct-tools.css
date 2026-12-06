@@ -77,7 +77,7 @@
 .bot-direct-process-toggle[aria-expanded="true"] { color: var(--graphite-base); }
 
 .bot-direct-process-toggle:focus-visible {
-  outline: 2px solid var(--ui-focus-glow);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
 }
 

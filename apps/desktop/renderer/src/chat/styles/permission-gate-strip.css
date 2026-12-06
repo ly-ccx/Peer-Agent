@@ -17,7 +17,7 @@
   .permission-gate-strip .badge {
     flex-shrink: 0;
     padding: 1px 8px;
-    border: 1px solid var(--ui-border-subtle);
+    border: 1px solid transparent;
     border-radius: var(--ui-radius-pill);
     background: transparent;
     color: var(--graphite-soft);
@@ -48,7 +48,6 @@
   .permission-gate-strip--goal-scope .badge,
   .permission-gate-strip--goal-irreversible .badge,
   .permission-gate-strip--goal-high-risk .badge {
-    border-color: var(--ui-border-strong);
     color: var(--graphite-base);
   }
 

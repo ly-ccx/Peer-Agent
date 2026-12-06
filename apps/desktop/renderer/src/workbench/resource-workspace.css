@@ -64,7 +64,7 @@ html[data-vibrancy='true'] .bot-resource-layout {
 .resource-workspace-header .resource-tab:hover { background: var(--ui-surface-hover); color: var(--graphite-base); }
 .resource-workspace-header .resource-tab--active { flex-shrink: 0; background: var(--ui-surface-elevated); color: var(--graphite-base); }
 .resource-workspace-header .resource-tab-select { padding: 0 28px 0 var(--space-2); gap: 5px; }
-.resource-workspace-header .resource-tab-select:focus-visible { box-shadow: inset 0 0 0 2px var(--ui-focus-ring); }
+.resource-workspace-header .resource-tab-select:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: calc(-1 * var(--ui-focus-width)); }
 .resource-workspace-header .resource-tab-icon svg { width: 13px; height: 13px; stroke-width: 1.5; }
 .resource-workspace-header .resource-tab-label { font-size: var(--ui-font-meta); font-weight: 500; }
 .resource-workspace-header .resource-tab-close {

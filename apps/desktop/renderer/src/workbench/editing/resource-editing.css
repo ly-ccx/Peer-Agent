@@ -7,7 +7,7 @@
 :is(.resource-editor, .resource-edit-library, .resource-edit-recovery) details > summary > svg { flex: none; }
 :is(.resource-editor, .resource-edit-library, .resource-edit-recovery) details[open] > summary > svg { transform: rotate(90deg); }
 .resource-editor-input { flex: 1; width: 100%; min-height: var(--space-16, 64px); min-width: 0; resize: none; box-sizing: border-box; padding: var(--space-3); border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control); color: var(--graphite-base); background: var(--paper-sheet); font: var(--ui-font-body)/1.6 var(--font-mono); tab-size: 2; }
-.resource-editor-input:focus-visible { outline: 2px solid var(--ui-focus-ring); outline-offset: -2px; }
+.resource-editor-input:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: -2px; }
 .resource-editor-input[readonly] { background: var(--ui-surface-muted, var(--paper-sheet)); }
 .resource-editor-reading { flex: 1; overflow: auto; min-height: 0; padding: var(--space-3); }
 .resource-editor-notice { margin: var(--space-2); font-size: var(--ui-font-control); overflow-wrap: anywhere; }
@@ -33,10 +33,10 @@
 .resource-submission-scope code { font-family: var(--font-mono); font-size: var(--ui-font-control); }
 .resource-submission-error { margin-block: var(--space-2); overflow-wrap: anywhere; }
 .resource-submission details > summary { padding-block: var(--space-2); cursor: pointer; }
-.resource-submission details > summary:focus-visible { outline: 2px solid var(--ui-focus-ring); outline-offset: 2px; }
+.resource-submission details > summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
 .resource-submission-body { padding-block: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
 .resource-submission-body h3 { font-size: var(--ui-font-body); margin-block: var(--space-2); }
 .resource-submission-record-label { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 .resource-submission-record-label select { min-width: 0; max-width: 100%; min-block-size: var(--space-8); background: var(--control-fill); color: var(--graphite-base); font: inherit; padding: var(--space-1) var(--space-2); border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control-compact); }
-.resource-submission-record-label select:focus-visible { outline: 2px solid var(--ui-focus-ring); outline-offset: 2px; }
+.resource-submission-record-label select:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
 .resource-submission-facts { white-space: pre-wrap; overflow-wrap: anywhere; font: var(--ui-font-meta)/var(--ui-line-body) var(--font-mono); }

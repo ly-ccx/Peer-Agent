@@ -48,3 +48,77 @@ test('message/composer and their insets have explicit role relationships', () =>
       assert.match(match[1], /^var\(--ui-radius-/);
   }
 });
+
+test('rejects blue focus outlines, borders and shadows in CSS rules', () => {
+  for (const [selector, declaration] of [
+    ['button:focus-visible', 'outline: 2px solid var(--azure-seal)'],
+    ['label:focus-within', 'border-color: var(--state-info)'],
+    ['summary:focus', 'outline-color: var(--state-confirm)'],
+    ['.trigger:is(:hover, :focus-visible)', 'box-shadow: 0 0 0 2px var(--ink, var(--ui-accent))'],
+    ['.field:focus', 'border: 1px solid #48c9'],
+    ['.field:focus', 'border-inline-color: rgb(25% 65% 85% / 0.5)'],
+    ['.field:focus', 'box-shadow: 0 0 0 2px rgba(78, 163, 217, 0.3)'],
+    ['.field:focus', 'outline-color: hsl(200 45% 65%)'],
+  ]) {
+    assert.match(checkUiSource('view.css', `@media (width > 20px) { ${selector} { ${declaration}; } }`)[0],
+      /neutral --ui-focus/);
+  }
+});
+
+test('keeps neutral focus and preserves independent status and selection marks', () => {
+  const source = `
+    .button:focus-visible { outline: 2px solid var(--ui-focus-color); box-shadow: 0 0 0 3px var(--ui-focus-glow); }
+    .field:focus-within { border-color: rgba(26, 27, 30, .56); }
+    .button:focus-visible .status-dot { background: var(--state-info); }
+    input:checked + .peer-checkbox-box { border: 1px solid var(--azure-seal); }
+    @media (forced-colors: active) { .button:focus-visible { outline-color: Highlight; } }
+  `;
+  assert.deepEqual(checkUiSource('view.css', source), []);
+});
+
+test('pending rc.53 focus rules cannot allow new selectors, values or declarations', () => {
+  const file = 'apps/desktop/renderer/src/styles/settings-page.css';
+  const known = '.settings-btn:focus-visible { outline: 2px solid var(--azure-seal); }';
+  assert.deepEqual(checkUiSource(file, known), []);
+  assert.equal(checkUiSource(file, known + known).length, 1);
+  assert.equal(checkUiSource(file, known.replace('2px', '1px')).length, 1);
+  assert.equal(checkUiSource(file, known.replace('settings-btn', 'new-control')).length, 1);
+});
+
+test('rejects visible borders on menu items, quiet actions and audited badges', () => {
+  for (const [selector, declaration] of [
+    ['.llm-catalog-item.is-selected', 'border-color: var(--chrome-hairline)'],
+    ['.pa-dropdown-item:hover', 'border: 1px solid currentColor'],
+    ['.custom[role="menuitem"]', 'border-inline: 1px solid'],
+    ['.pa-overflow-menu > button', 'border: solid 1px'],
+    ['.toolbar :is(.other, button.bot-new)', 'border-width: 1px'],
+    ['.settings .mcp-row__remove', 'border-style: solid'],
+    ['.matter-badge[data-status="failed"]', 'border-color: var(--state-danger)'],
+    ['.llm-metadata-state.is-partial', 'border: 1px solid var(--chrome-hairline)'],
+  ]) {
+    assert.match(checkUiSource('view.css', `${selector} { ${declaration}; }`)[0], /borderless/);
+  }
+});
+
+test('allows layout reservation, independent child marks, focus and system borders', () => {
+  const source = `
+    .bot-new { border: 0; }
+    .matter-badge { border: 1px solid transparent; }
+    .llm-catalog-item .peer-checkbox-box { border: 1px solid var(--chrome-hairline); }
+    .llm-catalog-item:focus-visible { outline: 2px solid var(--ui-focus-color); }
+    .pa-dropdown-item:focus-visible { border-color: var(--ui-focus-color); }
+    @media (forced-colors: active) { .matter-badge { border: 1px solid CanvasText; } }
+  `;
+  assert.deepEqual(checkUiSource('view.css', source), []);
+});
+
+test('prevents focus token overrides from bypassing neutral focus rules', () => {
+  const file = 'apps/desktop/renderer/src/styles/tokens.css';
+  const source = ':root { --ui-focus-color: rgba(26, 27, 30, .56); }';
+  assert.deepEqual(checkUiSource(file, source), []);
+  assert.match(checkUiSource('component.css', source)[0], /styles\/tokens\.css/);
+  for (const token of ['--ui-focus-color', '--ui-focus-glow', '--ui-focus-ring', '--za-focus']) {
+    assert.match(checkUiSource(file, `[data-theme="dark"] { ${token}: var(--azure-seal); }`)[0],
+      /must stay neutral/);
+  }
+});

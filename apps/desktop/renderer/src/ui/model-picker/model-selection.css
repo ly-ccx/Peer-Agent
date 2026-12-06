@@ -219,7 +219,7 @@
 }
 
 .reasoning-effort-slider:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--azure-seal) 50%, transparent);
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
   border-radius: var(--ui-radius-pill);
 }

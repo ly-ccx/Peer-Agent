@@ -239,7 +239,7 @@
   font-weight: 550;
 }
 .bot-access-options input:checked + span { background: var(--paper-raised); color: var(--graphite-base); }
-.bot-access-options input:focus-visible + span { outline: 2px solid var(--azure-seal); outline-offset: -2px; }
+.bot-access-options input:focus-visible + span { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: -2px; }
 .bot-access-options:disabled label { cursor: default; }
 .bot-permissions-tab .ws-bot-rules {
   display: grid;

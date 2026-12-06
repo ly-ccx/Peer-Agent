@@ -280,7 +280,7 @@
 .llm-provider-chip {
   max-width: 100%;
   padding: 2px 7px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-chip);
   background: var(--chrome-sunken);
   color: var(--graphite-soft);
@@ -299,24 +299,9 @@
   color: var(--azure-seal);
   font-size: 0.62rem;
   padding: 1px 6px;
-  border: 1px solid color-mix(in srgb, var(--azure-seal) 28%, transparent);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-chip);
-  box-shadow:
-    0 0 0 1px rgba(104, 201, 255, 0.08),
-    0 0 12px rgba(104, 201, 255, 0.14);
   font-weight: 600;
-}
-.llm-badge-default::after {
-  content: '';
-  position: absolute;
-  top: -60%;
-  bottom: -60%;
-  left: -70%;
-  width: 54%;
-  background: linear-gradient(105deg, transparent 0%, rgba(255, 255, 255, 0.78) 46%, rgba(104, 201, 255, 0.42) 58%, transparent 100%);
-  transform: translateX(-120%) rotate(10deg);
-  pointer-events: none;
-  animation: llm-active-badge-sheen 3.2s ease-in-out infinite;
 }
 .llm-provider-specs {
   color: var(--graphite-mute);
@@ -771,12 +756,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .llm-provider-card.is-default::before,
-  .llm-provider-card.is-default::after,
-  .llm-badge-default::after {
+  .llm-provider-card.is-default::after {
     animation: none;
-  }
-  .llm-badge-default::after {
-    opacity: 0;
   }
   .llm-configured-model-chevron {
     transition: none;
@@ -904,7 +885,7 @@
   gap: var(--space-3);
   margin-top: var(--space-2);
   padding: var(--space-3);
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-panel);
   background: color-mix(in srgb, var(--paper-sheet) 88%, var(--graphite-base) 4%);
 }
@@ -1202,15 +1183,12 @@
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-row);
   background: var(--chrome-sunken);
 }
 .llm-model-row.is-default {
-  border-color: rgba(78, 163, 217, 0.62);
-  box-shadow:
-    0 0 0 1px rgba(78, 163, 217, 0.14),
-    inset 0 0 18px rgba(78, 163, 217, 0.06);
+  background: var(--paper-hover);
 }
 
 .llm-model-row-info {
@@ -1262,7 +1240,7 @@
 /* ── Provider model catalog and stable model rows ── */
 .llm-configured-model-row {
   overflow: hidden;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-row);
   background: var(--chrome-sunken);
   transition: border-color var(--za-motion-fast), background var(--za-motion-fast);
@@ -1274,7 +1252,7 @@
 }
 
 .llm-configured-model-row.is-default {
-  border-color: rgba(78, 163, 217, 0.62);
+  background: var(--paper-hover);
 }
 
 .llm-configured-model-summary {
@@ -1428,7 +1406,7 @@
   width: fit-content;
   min-height: 20px;
   padding: 1px 7px;
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-pill);
   background: var(--paper-sheet);
   color: var(--graphite-soft);
@@ -1438,37 +1416,31 @@
 }
 
 .llm-badge-default {
-  border-color: color-mix(in srgb, var(--azure-seal) 38%, transparent);
   background: color-mix(in srgb, var(--azure-seal) 12%, transparent);
   color: var(--azure-seal);
 }
 
 .llm-model-connection-badge.tone-good,
 .llm-metadata-state.is-complete {
-  border-color: color-mix(in srgb, var(--state-success) 36%, transparent);
   background: var(--state-success-soft);
   color: var(--state-success);
 }
 
 .llm-metadata-state.is-partial {
-  border-color: color-mix(in srgb, var(--state-warn) 40%, transparent);
   background: var(--state-warn-soft);
   color: var(--state-warn);
 }
 
 .llm-metadata-state.is-missing {
-  border-color: var(--chrome-hairline);
   color: var(--graphite-mute);
 }
 
 .llm-model-connection-badge.tone-bad {
-  border-color: color-mix(in srgb, var(--state-danger) 36%, transparent);
   background: var(--state-danger-soft);
   color: var(--state-danger);
 }
 
 .llm-model-connection-badge.tone-warn {
-  border-color: color-mix(in srgb, var(--state-warn) 40%, transparent);
   background: var(--state-warn-soft);
   color: var(--state-warn);
 }
@@ -1604,8 +1576,8 @@
 .llm-catalog-manual input:focus,
 .llm-model-settings-body input:focus,
 .llm-model-settings-body textarea:focus {
-  border-color: rgba(78, 163, 217, 0.62);
-  box-shadow: 0 0 0 2px rgba(78, 163, 217, 0.1);
+  border-color: var(--ui-focus-color);
+  box-shadow: 0 0 0 2px var(--ui-focus-glow);
 }
 
 .llm-catalog-toolbar button {
@@ -1784,18 +1756,17 @@
   grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-3);
-  border: 1px solid var(--chrome-hairline);
+  padding: calc(var(--space-3) + 1px);
+  border: 0;
   border-radius: var(--ui-radius-control);
   background: var(--paper-sheet);
   cursor: pointer;
-  transition: border-color var(--za-motion-fast), background var(--za-motion-fast);
+  transition: background var(--za-motion-fast);
 }
 
 .llm-catalog-item:hover:not(.is-configured),
 .llm-catalog-item.is-selected {
-  border-color: rgba(78, 163, 217, 0.55);
-  background: rgba(78, 163, 217, 0.06);
+  background: var(--paper-hover);
 }
 
 /* Catalog rows: paper surface for resting/hover; checked = azure + white tick (light & dark). */
@@ -1862,7 +1833,7 @@
   gap: var(--space-4);
   margin: 0 var(--space-5) var(--space-3);
   padding: var(--space-3);
-  border: 1px dashed var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control);
   background: var(--chrome-sunken);
 }
@@ -1986,7 +1957,7 @@
   display: grid;
   gap: var(--space-3);
   padding: var(--space-4);
-  border: 1px solid var(--chrome-hairline);
+  border: 1px solid transparent;
   border-radius: var(--ui-radius-control);
   background: var(--chrome-sunken);
 }
@@ -2261,8 +2232,8 @@
 
 .llm-service-catalog-search input:focus-visible {
   outline: none;
-  border-color: var(--azure-seal);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--azure-seal) 18%, transparent);
+  border-color: var(--ui-focus-color);
+  box-shadow: 0 0 0 3px var(--ui-focus-glow);
 }
 
 .llm-service-catalog-group h4 {
@@ -2297,8 +2268,8 @@
 
 .llm-service-template-card:focus-visible {
   outline: none;
-  border-color: var(--azure-seal);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--azure-seal) 18%, transparent);
+  border-color: var(--ui-focus-color);
+  box-shadow: 0 0 0 3px var(--ui-focus-glow);
 }
 
 .llm-service-template-card-title {
