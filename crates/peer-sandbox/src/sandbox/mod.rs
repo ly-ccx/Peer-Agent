@@ -10,7 +10,8 @@ mod macos_seatbelt;
 mod runner;
 mod windows;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SandboxAvailability {
     /// Reserved for a platform adapter with evidence for the full Run contract.
     VerifiedFull,
@@ -22,7 +23,8 @@ pub enum SandboxAvailability {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SandboxLimitation {
     SeatbeltSingleProcessOnly,
     BubblewrapNetworkRelayAndSeccompUnverified,
@@ -150,7 +152,8 @@ pub struct SandboxRunReceipt {
     pub output_truncated: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProbeCase {
     WritableRoots,
     OutsideWrite,
@@ -163,10 +166,12 @@ pub enum ProbeCase {
     Cancel,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct SandboxProbe {
     pub availability: SandboxAvailability,
     pub passed: BTreeSet<ProbeCase>,
+    /// Measured only for a confirmed stopped workload in a sealed process.
+    pub cancel_stop_micros: Option<u128>,
 }
 
 /// The public adapter currently exposes fixed synthetic probes. Giving it a
@@ -183,6 +188,7 @@ impl OsExecutionSandbox {
         return SandboxProbe {
             availability: windows::availability(),
             passed: BTreeSet::new(),
+            cancel_stop_micros: None,
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         SandboxProbe {
@@ -190,6 +196,7 @@ impl OsExecutionSandbox {
                 reason: SandboxLimitation::UnsupportedPlatform,
             },
             passed: BTreeSet::new(),
+            cancel_stop_micros: None,
         }
     }
 }

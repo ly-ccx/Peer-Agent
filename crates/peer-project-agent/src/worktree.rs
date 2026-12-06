@@ -12,8 +12,10 @@ use peer_store::{
     WorktreeReconciliation,
 };
 mod commit_provider;
+mod hook_scan;
 mod lifecycle;
 pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
+pub(crate) use hook_scan::scan_handoff;
 pub(crate) use lifecycle::{CleanupIntent, DeliverySnapshot, MergeIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,7 +72,21 @@ fn safe_segment(value: &str, fallback: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct GitEnvironment<'a> {
+    index: Option<&'a Path>,
+    object_overlay: Option<(&'a Path, &'a Path)>,
+}
+
 fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
+    git_output_with_environment(cwd, args, GitEnvironment::default())
+}
+
+fn git_output_with_environment(
+    cwd: &Path,
+    args: &[&str],
+    environment: GitEnvironment<'_>,
+) -> io::Result<Output> {
     let mut command = Command::new("git");
     for (key, _) in env::vars_os() {
         if key
@@ -80,6 +96,14 @@ fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
         {
             command.env_remove(key);
         }
+    }
+    if let Some(index) = environment.index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    if let Some((private, shared)) = environment.object_overlay {
+        let alternate = env::join_paths([shared]).map_err(io::Error::other)?;
+        command.env("GIT_OBJECT_DIRECTORY", private);
+        command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
     }
     command
         .args([
@@ -117,9 +141,22 @@ fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError>
 }
 
 fn local_checkout_output(cwd: &Path, args: &[&str]) -> Result<Output, ProjectError> {
+    local_checkout_output_with_environment(cwd, args, GitEnvironment::default())
+}
+
+fn local_checkout_output_with_environment(
+    cwd: &Path,
+    args: &[&str],
+    environment: GitEnvironment<'_>,
+) -> Result<Output, ProjectError> {
     let overrides = local_checkout_overrides(cwd, args)?;
     let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
-    git_output(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>()).map_err(git_io_error)
+    git_output_with_environment(
+        cwd,
+        &prefix.chain(args.iter().copied()).collect::<Vec<_>>(),
+        environment,
+    )
+    .map_err(git_io_error)
 }
 
 fn local_checkout_overrides(cwd: &Path, args: &[&str]) -> Result<Vec<String>, ProjectError> {

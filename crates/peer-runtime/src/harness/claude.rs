@@ -15,6 +15,7 @@ use crate::{
     CancellationToken,
     manifest::FrozenRuntimeInstance,
     progress::{ProgressFact, STALLED, StallDetector},
+    sandbox_runtime::RuntimeSandboxFacade,
 };
 use peer_protocol::{
     UsageAmounts,
@@ -177,6 +178,7 @@ pub struct ClaudeStreamJsonDriver {
     scope: PathBuf,
     protected: Vec<PathBuf>,
     permissions: ClaudePermissions,
+    shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
     session: String,
     attempt: Option<(RuntimeFrozenIdentity, HarnessTranscript)>,
     requests: BTreeSet<String>,
@@ -309,6 +311,12 @@ impl ClaudeStreamJsonDriver {
             .to_str()
             .ok_or("runtime_private_hook_unavailable")?;
         let session = resume.unwrap_or_else(Uuid::new_v4).to_string();
+        let probe = peer_sandbox::sandbox::OsExecutionSandbox::probe().await;
+        // CLI startup has no claimed Shell action. A directory spelling
+        // alone cannot attest the Worktree condition.
+        let shell_facts =
+            RuntimeSandboxFacade::claude_shell_facts(permission, &probe.availability, false);
+        let shell_denial = permission.claude_shell_denial(&shell_facts);
         let permissions = permission.claude();
         let args = [
             FLAGS,
@@ -378,6 +386,7 @@ impl ClaudeStreamJsonDriver {
             scope,
             protected,
             permissions,
+            shell_denial,
             session,
             attempt: None,
             requests: BTreeSet::new(),
@@ -398,6 +407,10 @@ impl ClaudeStreamJsonDriver {
             return Err(error);
         }
         Ok(driver)
+    }
+
+    pub fn shell_denial_reason(&self) -> &'static str {
+        self.shell_denial.code()
     }
 
     pub async fn start(
@@ -485,6 +498,34 @@ impl ClaudeStreamJsonDriver {
             && request.hook_event_name == "PreToolUse"
             && wire_id(&Value::String(request.tool_use_id.clone())).is_some();
         let fresh = valid && self.requests.insert(request.tool_use_id.clone());
+        if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+            if fresh {
+                let tool = request.tool_name.as_str();
+                self.denied.insert(request.tool_use_id.clone());
+                let param_hash = if let Some(hash) = approval::shell_param_hash(&request) {
+                    self.wire_proposal_matches(&request.tool_use_id, tool, &hash, cancel)
+                        .await?
+                        .then_some(hash)
+                } else {
+                    None
+                };
+                let (identity, transcript) =
+                    self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
+                transcript.claude_hook_decision(
+                    identity,
+                    &request.tool_use_id,
+                    tool,
+                    false,
+                    Some((self.shell_denial_reason(), param_hash.as_deref())),
+                )?;
+            }
+            // No native launch consumer exists in this candidate. Even a
+            // valid private callback cannot confer execution authority.
+            hook::reply_denied(stream, self.shell_denial_reason())
+                .await
+                .map_err(|_| "runtime_private_hook_unavailable")?;
+            return Ok(None);
+        }
         if fresh && let Some((tool, target, access)) = self.tool_target(&request) {
             let decision = self
                 .permissions
@@ -615,7 +656,7 @@ impl ClaudeStreamJsonDriver {
 
     fn audit(&self, id: &str, tool: &str, allowed: bool) -> Result<(), &'static str> {
         let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
-        transcript.claude_hook_decision(identity, id, tool, allowed)
+        transcript.claude_hook_decision(identity, id, tool, allowed, None)
     }
 
     async fn wait_during_review(&mut self) -> &'static str {
@@ -743,6 +784,8 @@ impl ClaudeStreamJsonDriver {
                         Some("Read") => "Read",
                         Some("Write") => "Write",
                         Some("Edit") => "Edit",
+                        Some("Bash") => "Bash",
+                        Some("PowerShell") => "PowerShell",
                         _ => "unsupported",
                     };
                     if self.proposals.contains_key(id) {

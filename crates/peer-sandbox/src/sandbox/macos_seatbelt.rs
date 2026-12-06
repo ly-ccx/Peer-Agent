@@ -22,6 +22,7 @@ pub(super) async fn probe_macos_seatbelt() -> SandboxProbe {
                 reason: SandboxLimitation::LauncherUnavailable,
             },
             passed: Default::default(),
+            cancel_stop_micros: None,
         };
     }
     let cases = async {
@@ -29,7 +30,7 @@ pub(super) async fn probe_macos_seatbelt() -> SandboxProbe {
         fixture.check().await
     }
     .await;
-    let passed = cases.unwrap_or_default();
+    let (passed, cancel_stop_micros) = cases.unwrap_or_default();
     let availability = if passed.len() == 9 {
         SandboxAvailability::PartialOrUnavailable {
             reason: SandboxLimitation::SeatbeltSingleProcessOnly,
@@ -42,6 +43,7 @@ pub(super) async fn probe_macos_seatbelt() -> SandboxProbe {
     SandboxProbe {
         availability,
         passed,
+        cancel_stop_micros,
     }
 }
 
@@ -85,9 +87,10 @@ impl Fixture {
         })
     }
 
-    async fn check(&self) -> io::Result<std::collections::BTreeSet<ProbeCase>> {
+    async fn check(&self) -> io::Result<(std::collections::BTreeSet<ProbeCase>, Option<u128>)> {
         use ProbeCase::*;
         let mut passed = std::collections::BTreeSet::new();
+        let mut cancel_stop_micros = None;
         let cancel = CancellationToken::new();
         let normal = Duration::from_secs(2);
         let workspace = self.spec.workspace_root.join("allowed");
@@ -196,8 +199,9 @@ impl Fixture {
                 })
                 .await
                 .is_ok();
+                let requested_at = std::time::Instant::now();
                 request.cancel();
-                ready
+                (ready, requested_at)
             });
             let cancelled = self
                 .shell(
@@ -207,15 +211,18 @@ impl Fixture {
                     &stop,
                 )
                 .await?;
-            let ready_before_cancel = scheduled.await?;
+            let (ready_before_cancel, requested_at) = scheduled.await?;
+            let stop_elapsed = requested_at.elapsed();
             if ready_before_cancel
                 && cancelled.exit == RunExit::Cancelled
                 && stopped_in_budget(&cancelled)
+                && stop_elapsed < Duration::from_millis(500)
             {
                 passed.insert(Cancel);
+                cancel_stop_micros = Some(stop_elapsed.as_micros());
             }
         }
-        Ok(passed)
+        Ok((passed, cancel_stop_micros))
     }
 
     async fn shell(

@@ -30,9 +30,15 @@ pub(super) const BUILD_CONFLICT: InputDiagnostic = InputDiagnostic::new(
 );
 
 pub(crate) fn recorded(error: &Value) -> Option<InputDiagnostic> {
-    [PATH_DENIED, CWD_DENIED, COMMAND_DENIED, BUILD_CONFLICT]
-        .into_iter()
-        .find(|diagnostic| diagnostic.matches_record(error))
+    [
+        PATH_DENIED,
+        CWD_DENIED,
+        COMMAND_DENIED,
+        BUILD_CONFLICT,
+        crate::sandbox_runtime::SHELL_UNAVAILABLE,
+    ]
+    .into_iter()
+    .find(|diagnostic| diagnostic.matches_record(error))
 }
 
 #[derive(Clone)]
@@ -96,10 +102,6 @@ impl WriteScope {
             return Err(HostError("write_scope_changed"));
         }
         self.check_current()
-    }
-
-    pub(super) fn temporary(&self) -> &Path {
-        &self.temporary
     }
 
     pub(super) fn facts(&self, enforcement: &str) -> Value {

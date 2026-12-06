@@ -216,6 +216,7 @@ impl NativeSessionHost {
             .await
             .ok_or(HostError("native_recorder_unavailable"))?;
         let native_recorder = json!({"schemaVersion":1,"runtime":"peer-native","execution":facts["execution"],"recorder":recorder});
+        let protected = raw["deliveryBinding"]["executionIsolation"] == "worktree";
         let mut providers = ProviderRegistry::with_extensions(
             &mcp_inventory,
             &native_recorder,
@@ -224,6 +225,17 @@ impl NativeSessionHost {
             skills.clone(),
             crate::providers::ShellHostMode::Work,
         )?;
+        if protected {
+            let bound = raw["deliveryBinding"]["worktreePath"]
+                .as_str()
+                .map(Path::new);
+            if bound != Some(workspace.as_path()) {
+                return Err(HostError("runtime_scope_unverified"));
+            }
+            providers.confine_writes(crate::providers::WriteScope::open(
+                &self.home, &workspace, plan_id,
+            )?);
+        }
         let projection = if current.resource.read_only {
             providers.project_read_only()?
         } else {

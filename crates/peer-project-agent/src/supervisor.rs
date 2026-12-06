@@ -3337,6 +3337,32 @@ impl SessionSupervisor {
                 context_accounting: json!({}),
             });
         };
+        if !owns_lease() {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        use peer_runtime::sandbox_runtime::{
+            Action, HookPhase, LifecycleIdentity, RuntimeSandboxFacade, digest,
+        };
+        let generation = plan["executionGeneration"].to_string();
+        let dispatch_digest = digest(plan["deliveryBinding"].to_string().as_bytes());
+        let pre_dispatch = RuntimeSandboxFacade::check_hook(
+            &self.data_home,
+            LifecycleIdentity {
+                run: &plan_id,
+                attempt: session_id,
+                lease: &generation,
+                effect: session_id,
+            },
+            HookPhase::PreDispatch,
+            dispatch_digest,
+            Action::Dispatch,
+            cancel,
+        );
+        if let Err(error) = pre_dispatch {
+            let error = peer_runtime::capability::CapabilityError(error);
+            self.record_episode_error(&plan_id, &plan, &owns_lease, cancel.is_cancelled(), error)?;
+            return Err(error.into());
+        }
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
         let (outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
@@ -3585,6 +3611,7 @@ impl SessionSupervisor {
                 extra_providers.push(Box::new(worktree::TaskCommitProvider::new(
                     self.worktrees.clone(),
                     plan["deliveryBinding"].clone(),
+                    &frozen_runtime,
                 )));
             }
             let mut context_extensions: Vec<Value> = Vec::new();

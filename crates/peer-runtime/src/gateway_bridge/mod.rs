@@ -59,6 +59,10 @@ impl SessionLaunchGrant {
         &self.state.spec.identity
     }
 
+    pub fn is_live_for(&self, identity: &GrantIdentity, protocol: GatewayProtocol) -> bool {
+        self.identity() == identity && self.state.spec.protocol == protocol && self.state.active()
+    }
+
     pub fn build_child_env(&self) -> Vec<(String, String)> {
         let base = format!("http://{}", self.address);
         let token = self.state.token.expose();

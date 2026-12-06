@@ -90,6 +90,22 @@ impl RuntimePermissionTranslator {
         }
     }
 
+    pub(crate) fn claude_shell_denial(
+        self,
+        observed: &peer_sandbox::claude_shell_gate::ClaudeShellAdmissionInput<'_>,
+    ) -> peer_sandbox::claude_shell_gate::DenialReason {
+        use peer_sandbox::claude_shell_gate::{
+            ClaudeShellAdmission, DenialReason, evaluate_claude_shell_admission,
+        };
+        if matches!(self, Self::ReadOnly | Self::FullAccess) {
+            return DenialReason::PermissionTier;
+        }
+        match evaluate_claude_shell_admission(observed) {
+            ClaudeShellAdmission::Denied(reason) => reason,
+            ClaudeShellAdmission::Allowed => DenialReason::LaunchTicketUnverified,
+        }
+    }
+
     pub fn claude(self) -> ClaudePermissions {
         ClaudePermissions {
             // A failed or absent hook must not auto-approve a sensitive tool.

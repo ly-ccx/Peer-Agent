@@ -1724,6 +1724,9 @@ impl ServerContext {
             "project.bot.takeoverHost" => project_bot_live::handle_takeover_host(self, params),
             "project.bot.recovery" => project_bot_live::handle_recovery(self, params).await,
             "project.bot.wake" => project_bot_live::handle_wake(self, params),
+            "sandbox.status" | "sandbox.hooks.list" => {
+                crate::sandbox_rpc::handle(method, params).await
+            }
             _ => Err(RpcError::method_not_found(method)),
         }
     }

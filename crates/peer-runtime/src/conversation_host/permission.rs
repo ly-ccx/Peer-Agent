@@ -404,11 +404,8 @@ impl Host<'_> {
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
             && !matches!(capability, "local.web.search" | "local.web.fetch");
-        let full_worktree_shell = level == LocalAccessLevel::FullLocal
-            && capability == "local.shell.exec"
-            && operation.write_scope.is_some();
         let permitted = self.direct_reissue.is_none()
-            && (!operation.requires_process_approval || full_worktree_shell)
+            && !operation.requires_process_approval
             && !operation.requires_once_approval
             && !operation.requires_scoped_approval
             && !global_local_read
@@ -513,8 +510,6 @@ impl Host<'_> {
                     "host_policy_conversation_goal"
                 } else if permission == ProviderPermission::WorkingPlan {
                     "host_policy_working_plan"
-                } else if full_worktree_shell {
-                    "local_access_level_full_worktree_unboxed"
                 } else if level == LocalAccessLevel::FullLocal {
                     "local_access_level_full"
                 } else if permission == ProviderPermission::Read {
@@ -672,9 +667,6 @@ impl Host<'_> {
             related_browser_origins: Vec::new(),
             read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
-        if reason == "local_access_level_full_worktree_unboxed" {
-            grant.facts["scope"]["enforcement"] = json!("provider_path_checks_no_os_sandbox");
-        }
         if let Some(admission) = &grant.admission {
             grant.facts["capabilityId"] = json!(capability);
             grant.facts["metadata"]["admission"] = json!(admission);

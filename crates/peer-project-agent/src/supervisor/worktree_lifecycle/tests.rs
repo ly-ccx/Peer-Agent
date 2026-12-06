@@ -402,7 +402,7 @@ impl PermissionInput for CaptureApproval {
 }
 
 #[tokio::test]
-async fn adr144_bound_worker_records_cross_root_rejections_and_isolates_child_temp() {
+async fn adr156_bound_worker_denies_unboxed_shell_and_preserves_structured_work() {
     for level in [
         LocalAccessLevel::AskBeforeLocal,
         LocalAccessLevel::SessionLocal,
@@ -423,7 +423,6 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
     policies
         .update_existing(&f.scope, initial.revision, level, &now_iso())
         .unwrap();
-    let full = level == LocalAccessLevel::FullLocal;
 
     let spawn = || {
         let mut request = f.request("auto", None, None);
@@ -577,77 +576,38 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
         results[5]["error"]["reasonCode"],
         "command_outside_execution_scope"
     );
-    let temp_probe = results[denied];
-    assert_eq!(
-        temp_probe["status"], "success",
-        "printenv TMPDIR: {temp_probe}"
-    );
-    let temporary = PathBuf::from(
-        temp_probe["output"]["stdout"]
-            .as_str()
-            .unwrap_or_else(|| panic!("printenv TMPDIR did not return stdout: {temp_probe}"))
-            .trim(),
-    );
-    assert!(
-        temporary.is_dir(),
-        "TMPDIR is not a directory: {temporary:?}"
-    );
-    assert_eq!(temp_file.parent(), Some(temporary.as_path()));
-    let cwd_probe = results[denied + 1];
-    assert_eq!(cwd_probe["status"], "success", "pwd: {cwd_probe}");
+    for result in &results[denied..denied + 2] {
+        assert_eq!(result["status"], "denied", "{result}");
+        assert_eq!(result["error"]["code"], "runtime_sandbox_unavailable");
+        assert_eq!(result["evidence"]["dispatchOutcome"], "not_dispatched");
+        assert!(result["evidence"]["nativeProcess"].is_null());
+    }
+    assert_eq!(results[denied + 2]["status"], "success");
+    assert_eq!(results[denied + 2]["output"]["stdout"], "approved\n");
+    assert!(results[denied + 2]["evidence"]["nativeProcess"].is_null());
     assert_eq!(
         results[denied + 4]["output"]["commitSha"],
         git(worktree, &["rev-parse", "HEAD"])
     );
     assert_eq!(results[denied + 5]["status"], "success");
-    assert_eq!(fs::read(temp_file).unwrap(), b"task temporary file");
+    assert_eq!(fs::read(&temp_file).unwrap(), b"task temporary file");
     assert_eq!(git(worktree, &["show", "HEAD:isolated.txt"]), "worker-only");
     let approvals: Vec<_> = permission
         .0
         .iter()
         .filter(|p| p["capabilityId"] == "local.shell.exec")
         .collect();
-    let process_reviews: Vec<_> = approvals
-        .iter()
-        .copied()
-        .filter(|p| p["reasonCode"] == "approval_required_no_os_sandbox")
-        .collect();
-    assert_eq!(process_reviews.len(), if full { 0 } else { 2 }, "{level:?}");
-    if level == LocalAccessLevel::AskBeforeLocal {
-        let echo = approvals
+    assert!(
+        approvals
             .iter()
-            .find(|p| p["arguments"]["command"] == "echo approved")
-            .unwrap();
-        assert_eq!(echo["scopes"][0]["enforcement"], "provider_path_checks");
+            .all(|p| p["arguments"]["command"] == "echo approved")
+    );
+    if level == LocalAccessLevel::AskBeforeLocal {
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["scopes"][0]["enforcement"], "in_process_echo");
     } else {
-        assert_eq!(approvals.len(), process_reviews.len());
+        assert!(approvals.is_empty());
     }
-    if full {
-        for result in &results[denied..denied + 3] {
-            let grant = messages
-                .iter()
-                .flat_map(|message| message["permissionGrants"].as_array().into_iter().flatten())
-                .find(|grant| grant["toolCallId"] == result["toolCallId"])
-                .expect("persisted shell grant");
-            assert_eq!(grant["reason"], "local_access_level_full_worktree_unboxed");
-            assert_eq!(grant["scope"]["executionRoot"], json!(worktree));
-            assert_eq!(grant["duration"], "once");
-        }
-    } else {
-        for prompt in process_reviews {
-            assert_eq!(prompt["allowedDecisions"], json!(["allow_once", "deny"]));
-            assert_eq!(prompt["reasonCode"], "approval_required_no_os_sandbox");
-            assert_eq!(
-                prompt["scopes"][0]["enforcement"],
-                "approval_required_no_os_sandbox"
-            );
-            assert_eq!(prompt["scopes"][0]["temporaryRoot"], json!(temporary));
-            let review: Value =
-                serde_json::from_str(prompt["approvalReview"].as_str().unwrap()).unwrap();
-            assert_eq!(review["arguments"]["cwd"], json!(worktree));
-        }
-    }
-    assert_eq!(results[denied + 2]["status"], "success");
     let evidence = peer_store::ToolProvenance::new(&supervisor.data_home)
         .list_for_conversation(cid, None)
         .unwrap();
@@ -664,8 +624,14 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
 
     supervisor.promote_queued(&f.scope, true).unwrap();
     let other_server = start_mock_server(vec![
-        Box::new(|_| sse_tool_call("other-temp", "bash", &json!({"command":"printenv TMPDIR"}))),
-        Box::new(|_| sse_text("This task has its own temporary directory.")),
+        Box::new(|_| {
+            sse_tool_call(
+                "other-temp",
+                "bash",
+                &json!({"command":"touch shell-sentinel"}),
+            )
+        }),
+        Box::new(|_| sse_text("The host refused to start the command.")),
     ]);
     let mut other_permission = CaptureApproval::default();
     let run = f
@@ -682,18 +648,8 @@ async fn check_worktree_shell_policy(level: LocalAccessLevel) {
         .await
         .unwrap();
     assert_eq!(run.status, "completed");
-    if full {
-        assert!(other_permission.0.is_empty());
-    } else {
-        assert_eq!(
-            other_permission.0[0]["scopes"][0]["executionRoot"],
-            json!(other_tree)
-        );
-        assert_ne!(
-            other_permission.0[0]["scopes"][0]["temporaryRoot"],
-            json!(temporary)
-        );
-    }
+    assert!(other_permission.0.is_empty());
+    assert!(!other_tree.join("shell-sentinel").exists());
 }
 
 #[cfg(unix)]
@@ -748,7 +704,7 @@ async fn adr144_full_worktree_shell_does_not_bypass_hook_isolation() {
 }
 
 #[tokio::test]
-async fn adr144_policy_change_invalidates_pending_worktree_shell() {
+async fn adr156_policy_change_invalidates_pending_worktree_echo() {
     struct ChangeAccess<'a> {
         store: PolicyStore,
         scope: &'a str,
@@ -788,7 +744,7 @@ async fn adr144_policy_change_invalidates_pending_worktree_shell() {
     let session = supervisor.spawn_session(request, true).unwrap();
     supervisor.promote_queued(&f.scope, true).unwrap();
     let server = start_mock_server(vec![Box::new(|_| {
-        sse_tool_call("pending", "bash", &json!({"command":"pwd"}))
+        sse_tool_call("pending", "bash", &json!({"command":"echo pending"}))
     })]);
     let mut permission = ChangeAccess {
         store: PolicyStore::new(&supervisor.data_home),
@@ -1208,4 +1164,154 @@ async fn repaired_handoff(tip_changed: bool) {
             b"new target content"
         );
     }
+}
+
+#[tokio::test]
+async fn adr156_precommit_rejects_secret_without_changing_index_or_ref() {
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (summary, plan) = f.spawn("auto", None, None);
+    let supervisor = f.host.supervisor();
+    let worktree = tree(&plan["deliveryBinding"]);
+    let head = git(worktree, &["rev-parse", "HEAD"]);
+    let git_dir = git(worktree, &["rev-parse", "--absolute-git-dir"]);
+    let index = Path::new(&git_dir).join("index");
+    let original_index = fs::read(&index).unwrap();
+    let synthetic_secret = "-----BEGIN PRIVATE KEY-----\nfixture\n";
+    fs::write(worktree.join("file"), synthetic_secret).unwrap();
+    let secret_oid = git(worktree, &["hash-object", "file"]);
+    supervisor.promote_queued(&f.scope, true).unwrap();
+    let server = start_mock_server(vec![
+        Box::new(|_| {
+            sse_tool_call(
+                "commit-secret",
+                "commit_task_changes",
+                &json!({"paths":["file"],"message":"fixture commit"}),
+            )
+        }),
+        Box::new(|_| sse_text("The rejected commit left the working tree available for repair.")),
+    ]);
+    let run = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &summary.session_id,
+            &mock_model(&server.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            6,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, "completed", "{:?}", run.stop);
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    let published = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["cat-file", "-e", &secret_oid])
+        .output()
+        .unwrap();
+    assert!(
+        !published.status.success(),
+        "rejected secret escaped private Git objects"
+    );
+    assert!(!index.with_extension("lock").exists());
+    assert_eq!(
+        fs::read_to_string(worktree.join("file")).unwrap(),
+        synthetic_secret
+    );
+    let worker = supervisor.read_plan(&summary.plan_id).unwrap();
+    let cid = worker["delegationOrigin"]["workerConversationId"]
+        .as_str()
+        .unwrap();
+    let messages = crate::read_full_conversation_messages(f.host.conversations(), cid).unwrap();
+    let result = messages
+        .iter()
+        .flat_map(|row| row["segments"].as_array().into_iter().flatten())
+        .find(|segment| segment["tool"] == "commit_task_changes")
+        .map(|segment| &segment["result"])
+        .unwrap();
+    assert_eq!(result["error"]["code"], "lifecycle_hook_denied");
+    assert_eq!(result["evidence"]["dispatchOutcome"], "not_dispatched");
+}
+
+#[test]
+fn adr156_prehandoff_denies_reviewed_secret_and_keeps_the_task_worktree() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let base = init(repo);
+    let (summary, mut plan) = f.spawn("auto", None, None);
+    let worktree = tree(&plan["deliveryBinding"]).to_owned();
+    fs::write(
+        worktree.join("file"),
+        "worker\n-----BEGIN PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    git(&worktree, &["add", "file"]);
+    let task = commit(&worktree, "worker change");
+    reviewed(&f, &mut plan);
+    let supervisor = f.host.supervisor();
+    let outcome = supervisor
+        .handoff_worktree(&f.scope, &summary.session_id, true)
+        .unwrap();
+    assert_eq!(stopped_reason(outcome), "lifecycle_hook_denied");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), task);
+    assert!(worktree.is_dir());
+    let plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert!(plan["worktreeOperation"].is_null());
+    assert_ne!(plan["deliveryHandoff"]["status"], "delivered");
+}
+
+#[tokio::test]
+async fn adr156_post_tool_blocks_output_and_preserves_observed_result() {
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (summary, plan) = f.spawn("auto", None, None);
+    let supervisor = f.host.supervisor();
+    let worktree = tree(&plan["deliveryBinding"]);
+    let marker = "-----BEGIN PRIVATE KEY-----";
+    fs::write(worktree.join("file"), marker).unwrap();
+    supervisor.promote_queued(&f.scope, true).unwrap();
+    let server = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call("read-secret", "read_file", &json!({"path":"file"}))
+    })]);
+    let outcome = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &summary.session_id,
+            &mock_model(&server.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            6,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "failed", "{:?}", outcome.stop);
+    assert_eq!(outcome.stop["error"], "post_hook_blocked");
+    let worker = supervisor.read_plan(&summary.plan_id).unwrap();
+    let cid = worker["delegationOrigin"]["workerConversationId"]
+        .as_str()
+        .unwrap();
+    let messages = crate::read_full_conversation_messages(f.host.conversations(), cid).unwrap();
+    assert!(!json!(messages).to_string().contains(marker));
+    let result = messages
+        .iter()
+        .flat_map(|row| row["segments"].as_array().into_iter().flatten())
+        .find(|segment| segment["tool"] == "read_file")
+        .map(|segment| &segment["result"])
+        .unwrap();
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["output"]["kind"], "post_hook_blocked");
+    let root = supervisor.data_home.join("runtime-sandbox-receipts");
+    let contains_settlement = fs::read_dir(root).unwrap().flatten().any(|run| {
+        fs::read_dir(run.path()).unwrap().flatten().any(|file| {
+            file.file_name().to_string_lossy().starts_with("settled-")
+                && fs::read_to_string(file.path()).unwrap().contains(marker)
+        })
+    });
+    assert!(contains_settlement);
 }

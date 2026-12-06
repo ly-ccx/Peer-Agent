@@ -259,6 +259,24 @@ impl NativeConversationRuntime {
         } else {
             store.read_execution_history(options.conversation_id)?
         };
+        use crate::sandbox_runtime::{Action, HookPhase, LifecycleIdentity, RuntimeSandboxFacade};
+        RuntimeSandboxFacade::check_hook(
+            &self.home,
+            LifecycleIdentity {
+                run: options.conversation_id,
+                attempt: options.turn_id,
+                lease: options.host_epoch,
+                effect: options.turn_id,
+            },
+            HookPhase::PreDispatch,
+            crate::sandbox_runtime::digest(workspace.as_os_str().as_encoded_bytes()),
+            Action::Dispatch,
+            cancel,
+        )
+        .map_err(HostError)?;
+        if !(options.holds_lease)() {
+            return Err(HostError("project_host_lease_changed"));
+        }
         let attempt = self
             .live
             .begin(&identity)

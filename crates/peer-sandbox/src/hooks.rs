@@ -1,7 +1,7 @@
 //! Deterministic rules over host-owned facts. Neither a rule nor its receipt
 //! grants execution permission or changes an already-settled tool effect.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Component, Path},
@@ -13,7 +13,8 @@ const MAX_OBJECTS: usize = 256;
 const MAX_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_HELPER_OUTPUT: usize = 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HookPhase {
     PreDispatch,
     PreToolUse,
@@ -37,7 +38,7 @@ pub enum HookSource {
     Untrusted,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookDecision {
     Pass,
@@ -45,7 +46,8 @@ pub enum HookDecision {
     Deny,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HookFailure {
     UntrustedSource,
     InvalidSnapshot,
@@ -131,6 +133,7 @@ pub enum ObservedHelper<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
     Dispatch,
+    GovernedTool,
     Write {
         normalized_path: &'a Path,
     },
@@ -171,7 +174,8 @@ pub struct HookFacts<'a> {
     pub helper_receipts: &'a [(u32, ObservedHelper<'a>)],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct HookAuditEvent {
     pub phase: HookPhase,
     pub run_id: u128,
@@ -327,7 +331,8 @@ fn evaluate_guards(
 ) -> Result<(), HookFailure> {
     use HookFailure::*;
     match (phase, action) {
-        (HookPhase::PreDispatch, Action::Dispatch) => Ok(()),
+        (HookPhase::PreDispatch, Action::Dispatch)
+        | (HookPhase::PreToolUse, Action::GovernedTool) => Ok(()),
         (HookPhase::PreToolUse, Action::Write { normalized_path }) => {
             let mut previous_git = false;
             if !normalized_path.is_absolute() || normalized_path.as_os_str().len() > 4096 {

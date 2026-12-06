@@ -20,6 +20,10 @@ def send(event_type, **data):
 assert arg("--input-format") == arg("--output-format") == "stream-json"
 assert arg("--setting-sources") == "" and arg("--permission-mode") == "dontAsk"
 assert "--strict-mcp-config" in sys.argv and "--include-partial-messages" in sys.argv
+if "--settings" in sys.argv:
+    assert not {"Bash", "PowerShell"}.intersection(arg("--tools").split(","))
+    assert {"Bash", "PowerShell"}.issubset(arg("--disallowedTools").split(","))
+    assert arg("--allowedTools") == ""
 assert not any("API_KEY" in key for key in os.environ)
 mode = "resume" if "--resume" in sys.argv else "new"
 session = arg("--resume" if mode == "resume" else "--session-id") if "--settings" in sys.argv else ""
@@ -88,7 +92,34 @@ if scenario == "stop":
     descendant.wait()
     sys.exit(0)
 
-if scenario in {"allow", "deny", "wrong-token", "altered", "cancel", "outside", "readonly", "auto"}:
+if scenario == "shell-denied":
+    shell_args = {"command": "touch shell-sentinel"}
+    send("assistant", message={
+        "id": "m1", "content": [
+            {"type": "text", "text": "live "},
+            {"type": "thinking", "thinking": "thinking"},
+            {"type": "tool_use", "id": "shell_1", "name": "Bash", "input": shell_args},
+            {"type": "tool_use", "id": "shell_2", "name": "PowerShell", "input": shell_args},
+        ],
+    })
+    for tool_id, tool in [("shell_1", "Bash"), ("shell_2", "PowerShell")]:
+        event = {
+            "hook_event_name": "PreToolUse", "session_id": session, "cwd": os.getcwd(),
+            "tool_use_id": tool_id, "tool_name": tool, "tool_input": shell_args,
+        }
+        for _ in range(2):
+            proc = subprocess.run(hook["command"], shell=True, input=json.dumps(event), text=True,
+                                  capture_output=True, timeout=5, check=True)
+            decision = json.loads(proc.stdout)["hookSpecificOutput"]
+            if decision["permissionDecision"] == "allow":
+                Path("shell-sentinel").touch()
+            assert decision["permissionDecision"] == "deny", decision
+            assert decision["permissionDecisionReason"] == "runtime_sandbox_unavailable", decision
+        send("user", message={"content": [{
+            "type": "tool_result", "tool_use_id": tool_id, "is_error": True, "content": "denied",
+        }]})
+    result = "shell-denied"
+elif scenario in {"allow", "deny", "wrong-token", "altered", "cancel", "outside", "readonly", "auto"}:
     target = Path.cwd() / f"{scenario}.txt"
     if scenario == "outside":
         target = Path.cwd() / "escape" / f"{scenario}.txt"

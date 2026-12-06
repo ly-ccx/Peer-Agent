@@ -1,4 +1,5 @@
 use crate::sandbox::SandboxAvailability;
+use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionTier {
@@ -28,7 +29,8 @@ pub enum CredentialIsolation {
     VerifiedWithoutPlaintext,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DenialReason {
     PermissionTier,
     SandboxUnavailable,
@@ -48,36 +50,56 @@ pub enum ClaudeShellAdmission {
 pub fn evaluate_claude_shell_admission(
     input: &ClaudeShellAdmissionInput<'_>,
 ) -> ClaudeShellAdmission {
-    use DenialReason::*;
-    let checks = [
-        (
-            matches!(
-                input.permission,
-                self::PermissionTier::Ask | self::PermissionTier::AutoWorkspace
-            ),
-            PermissionTier,
-        ),
-        (
-            matches!(input.sandbox, SandboxAvailability::VerifiedFull),
-            SandboxUnavailable,
-        ),
-        (input.worktree_verified, WorktreeUnverified),
-        (
-            input.private_approval_bridge_verified,
-            PrivateApprovalBridgeUnavailable,
-        ),
-        (input.egress_binding_verified, EgressUnverified),
-        (
-            input.credentials != CredentialIsolation::Unverified,
-            CredentialIsolationUnverified,
-        ),
-        (
-            input.single_use_launch_ticket_verified,
-            LaunchTicketUnverified,
-        ),
-    ];
-    checks
+    input
+        .checks()
         .into_iter()
-        .find_map(|(passed, reason)| (!passed).then_some(ClaudeShellAdmission::Denied(reason)))
+        .find_map(|(reason, verified)| (!verified).then_some(ClaudeShellAdmission::Denied(reason)))
         .unwrap_or(ClaudeShellAdmission::Allowed)
+}
+
+impl ClaudeShellAdmissionInput<'_> {
+    pub fn checks(&self) -> [(DenialReason, bool); 7] {
+        use DenialReason::*;
+        [
+            (
+                PermissionTier,
+                matches!(
+                    self.permission,
+                    self::PermissionTier::Ask | self::PermissionTier::AutoWorkspace
+                ),
+            ),
+            (
+                SandboxUnavailable,
+                matches!(self.sandbox, SandboxAvailability::VerifiedFull),
+            ),
+            (WorktreeUnverified, self.worktree_verified),
+            (
+                PrivateApprovalBridgeUnavailable,
+                self.private_approval_bridge_verified,
+            ),
+            (EgressUnverified, self.egress_binding_verified),
+            (
+                CredentialIsolationUnverified,
+                self.credentials != CredentialIsolation::Unverified,
+            ),
+            (
+                LaunchTicketUnverified,
+                self.single_use_launch_ticket_verified,
+            ),
+        ]
+    }
+}
+
+impl DenialReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::PermissionTier => "runtime_shell_permission_tier_denied",
+            Self::SandboxUnavailable => "runtime_sandbox_unavailable",
+            Self::WorktreeUnverified => "runtime_scope_unverified",
+            Self::PrivateApprovalBridgeUnavailable => "runtime_private_hook_unavailable",
+            Self::EgressUnverified => "runtime_egress_unverified",
+            Self::CredentialIsolationUnverified => "runtime_gateway_isolation_unverified",
+            Self::LaunchTicketUnverified => "runtime_shell_entry_unverified",
+        }
+    }
 }

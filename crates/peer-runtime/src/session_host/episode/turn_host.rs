@@ -5,6 +5,9 @@ use super::*;
 use crate::cognition::ContextPipeline;
 use crate::input_diagnostic::{InputDiagnostic, PrepareError};
 use crate::model::{ModelContinuation, ModelToolCall, ModelTurn};
+use crate::sandbox_runtime::{
+    HookPhase as LifecyclePhase, LifecycleIdentity, RuntimeSandboxFacade,
+};
 use crate::session_host::cognition_host::GoalRequestFrame;
 use crate::turn_loop::{ToolStep, TurnError, TurnHost};
 use crate::{hook_policy::HookDecision, hook_process::decision_name};
@@ -252,7 +255,8 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             shell_risk: effect.risk(),
         };
         let identity = identity();
-        let selected = if unowned_stop {
+        let protected = providers.write_scope().is_some();
+        let selected = if unowned_stop || protected {
             SelectedHooks::default()
         } else {
             SelectedHooks::select(frame.hooks, &capability, &args)?
@@ -310,6 +314,34 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         } else {
             HookResults::default()
         };
+        let hook_identity = || LifecycleIdentity {
+            run: plan_id,
+            attempt: &budget.attempt,
+            lease: epoch,
+            effect: &call_id,
+        };
+        if protected
+            && !unowned_stop
+            && crate::sandbox_runtime::check_tool_inputs(
+                &args,
+                effect.permission(),
+                &scopes,
+                |digest, action| {
+                    RuntimeSandboxFacade::check_hook(
+                        &host.home,
+                        hook_identity(),
+                        LifecyclePhase::PreToolUse,
+                        digest,
+                        action,
+                        cancel,
+                    )
+                    .map_err(HostError)
+                },
+            )
+            .is_err()
+        {
+            hooks.decision = HookDecision::Deny;
+        }
         let mut authorization = if unowned_stop {
             crate::session_host::tool_authorization::ToolAuthorization::not_dispatched(HostError(
                 "shell_task_not_found",
@@ -508,6 +540,24 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         };
         let mut archived = None;
         let mut post_error = None;
+        if protected
+            && authorization.grant.is_some()
+            && outcome.ended
+            && !background_started
+            && !outcome.not_dispatched
+            && outcome.error != Some("execution_outcome_unknown")
+            && let Err(error) = RuntimeSandboxFacade::settle_tool_output(
+                &host.home,
+                hook_identity(),
+                &result,
+                &result["output"],
+                cancel,
+            )
+        {
+            result["output"] = json!({"kind":"post_hook_blocked"});
+            result["evidence"]["postHook"] = json!({"decision":"deny","code":error});
+            post_error = Some(HostError(error));
+        }
         let mut post_unknown = None;
         if !selected.post.is_empty()
             && authorization.grant.is_some()

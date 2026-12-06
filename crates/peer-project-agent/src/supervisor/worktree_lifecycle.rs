@@ -371,11 +371,30 @@ impl SessionSupervisor {
                 merge: merge.clone(),
             },
         )?;
-        let outcome = if self.admit_worktree_operation(
-            &mut plan,
-            &[&handle.worktree_path, &handle.repository_root],
-        )? {
-            self.worktrees.merge(&handle, &merge)
+        let outcome = if self
+            .reserve_worktree_operation(&plan, &[&handle.worktree_path, &handle.repository_root])?
+        {
+            let operation_id = plan["worktreeOperation"]["operationId"]
+                .as_str()
+                .unwrap_or_default();
+            let scanned = crate::worktree::scan_handoff(
+                &self.data_home,
+                &handle,
+                &merge,
+                peer_runtime::sandbox_runtime::LifecycleIdentity {
+                    run: plan["planId"].as_str().unwrap_or_default(),
+                    attempt: &merge.incoming,
+                    lease: operation_id,
+                    effect: operation_id,
+                },
+            );
+            match scanned {
+                Ok(()) => self.worktrees.merge(&handle, &merge),
+                Err(reason) => stop(
+                    reason,
+                    "The handoff policy rejected the frozen Git objects.",
+                ),
+            }
         } else {
             stop(
                 "worktree_resource_busy",

@@ -178,6 +178,12 @@ pub(super) async fn reply(mut stream: TcpStream, allowed: bool) -> io::Result<()
     .await
 }
 
+pub(super) async fn reply_denied(mut stream: TcpStream, code: &'static str) -> io::Result<()> {
+    let mut value = decision(false);
+    value["hookSpecificOutput"]["permissionDecisionReason"] = json!(code);
+    respond(&mut stream, "200 OK", value.to_string().as_bytes()).await
+}
+
 async fn respond(stream: &mut TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
     tokio::time::timeout(IO_TIMEOUT, async {
         stream.write_all(format!(
@@ -190,10 +196,30 @@ async fn respond(stream: &mut TcpStream, status: &str, body: &[u8]) -> io::Resul
 }
 
 pub fn run_claude_hook(input: impl Read) -> Value {
-    let result = call_peer(input)
-        .ok()
-        .filter(|response| response == &decision(true));
-    decision(result.is_some())
+    let Ok(response) = call_peer(input) else {
+        return decision(false);
+    };
+    if response == decision(true) {
+        return response;
+    }
+    let reason = response["hookSpecificOutput"]["permissionDecisionReason"].as_str();
+    if reason.is_some_and(|reason| {
+        matches!(
+            reason,
+            "runtime_shell_permission_tier_denied"
+                | "runtime_sandbox_unavailable"
+                | "runtime_scope_unverified"
+                | "runtime_private_hook_unavailable"
+                | "runtime_egress_unverified"
+                | "runtime_gateway_isolation_unverified"
+                | "runtime_shell_entry_unverified"
+        )
+    }) {
+        let mut deny = decision(false);
+        deny["hookSpecificOutput"]["permissionDecisionReason"] = json!(reason);
+        return deny;
+    }
+    decision(false)
 }
 
 fn call_peer(input: impl Read) -> io::Result<Value> {
