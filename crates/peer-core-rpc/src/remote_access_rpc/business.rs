@@ -559,7 +559,7 @@ async fn stop(core: &Arc<CoreEngine>, target: StopTarget) -> Result<RemoteRespon
             }
             // Worker's cancel transaction acknowledges the request. Its
             // process tree settlement follows the existing reconciliation path.
-            return Ok(false);
+            return Ok(None);
         };
         let result = crate::project_bot_live::handle_stop_response(
             &ctx,
@@ -571,20 +571,37 @@ async fn stop(core: &Arc<CoreEngine>, target: StopTarget) -> Result<RemoteRespon
         if result["ok"] != true {
             return Err(core_rejected(&result));
         }
-        Ok(true)
+        Ok(Some(active.conversation_id))
     };
     let (run, computer) = tokio::join!(stop_run, core.remote_computer_use_stop());
     let direct = run?;
     let computer_stopped = computer.is_ok_and(|reply| reply["quiesced"] == true);
-    let stopped = direct
-        && computer_stopped
-        && tokio::time::timeout(Duration::from_millis(300), async {
-            while active().is_some() {
+    let stopped = if let Some(conversation) = direct.filter(|_| computer_stopped) {
+        let store = peer_store::ConversationStore::new(&ctx.config.data_home);
+        tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                if let Ok(Some(execution)) = store.read_conversation_execution(&conversation) {
+                    if execution.identity.stream_id != target.attempt_id {
+                        return false;
+                    }
+                    match execution.phase {
+                        peer_protocol::ConversationExecutionPhase::Stopped => {
+                            return execution.stop.is_some();
+                        }
+                        peer_protocol::ConversationExecutionPhase::RecoveryRequired => {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .is_ok();
+        .unwrap_or(false)
+    } else {
+        false
+    };
     let request_id = target.request_id;
     Ok(RemoteResponse::Stop(if stopped {
         StopReceipt::Stopped { request_id }
