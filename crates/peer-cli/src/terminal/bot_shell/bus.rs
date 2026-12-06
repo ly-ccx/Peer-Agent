@@ -35,6 +35,8 @@ fn resource(kind: HostResourceKind, zh: bool) -> (String, String) {
         (HostResourceKind::HeavyBuildSlots, false) => ("Heavy build", "Build"),
         (HostResourceKind::AudioRealtime, true) => ("实时音频", "Audio"),
         (HostResourceKind::AudioRealtime, false) => ("Realtime audio", "Audio"),
+        (HostResourceKind::DesktopForeground, true) => ("桌面前台", "前台"),
+        (HostResourceKind::DesktopForeground, false) => ("Desktop foreground", "Desktop"),
         (HostResourceKind::LocalPort(port), true) => {
             return (format!("端口 {port}"), format!(":{port}"));
         }
