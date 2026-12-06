@@ -38,6 +38,45 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Read Robolectric version
+        id: robolectric
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^robolectric = .*version = "([^"]+)".*/\1/p' apps/mobile-android/gradle/libs.versions.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache Robolectric Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-${{ runner.os }}-${{ steps.robolectric.outputs.version }}-${{ hashFiles('apps/mobile-android/gradle/libs.versions.toml') }}
+      - name: Prewarm Robolectric instrumented SDKs
+        env:
+          ROBOLECTRIC_VERSION: ${{ steps.robolectric.outputs.version }}
+        shell: bash
+        run: |
+          # FrostScreensTest runs on API 34. Robolectric also loads its latest
+          # supported SDK for the compile-time resources.
+          case "$ROBOLECTRIC_VERSION" in
+            4.14.1) sdks=(14-robolectric-10818077-i7 15-robolectric-12650502-i7) ;;
+            *) echo "Update the instrumented SDKs for Robolectric $ROBOLECTRIC_VERSION" >&2; exit 1 ;;
+          esac
+          for sdk in "${sdks[@]}"; do
+            artifact="org/robolectric/android-all-instrumented/$sdk"
+            destination="$HOME/.m2/repository/$artifact"
+            jar="android-all-instrumented-$sdk.jar"
+            if [[ -s "$destination/$jar" ]]; then continue; fi
+            mkdir -p "$destination"
+            staging=$(mktemp -d "$destination/.download.XXXXXX")
+            curl_opts=(--fail --silent --show-error --location --retry 4 --retry-max-time 180 --connect-timeout 15 --max-time 90)
+            url="https://repo.maven.apache.org/maven2/$artifact/$jar"
+            curl "${curl_opts[@]}" "$url.sha512" --output "$staging/$jar.sha512"
+            curl "${curl_opts[@]}" "$url" --output "$staging/$jar"
+            (cd "$staging" && printf '%s  %s\n' "$(cat "$jar.sha512")" "$jar" | sha512sum --check)
+            mv "$staging/$jar" "$destination/$jar"
+            rm "$staging/$jar.sha512"
+            rmdir "$staging"
+          done
       - name: Build Rust API 28 libraries and Kotlin bindings
         env:
           NDK_VERSION: '28.2.13676358'

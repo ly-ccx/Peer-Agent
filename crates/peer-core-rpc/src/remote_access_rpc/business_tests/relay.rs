@@ -28,11 +28,12 @@ impl RelayFixture {
         });
 
         let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "wss://localhost:{}/relay",
-            frontend.local_addr().unwrap().port()
-        );
-        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        // Use the listener's address for both TCP and certificate validation.
+        // On Windows, a refused IPv6 localhost attempt can outlast relay admission.
+        let address = frontend.local_addr().unwrap();
+        let url = format!("wss://{address}/relay");
+        let certificate =
+            rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
         let der = certificate.cert.der().clone();
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());

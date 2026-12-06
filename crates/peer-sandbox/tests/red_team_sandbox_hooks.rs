@@ -19,7 +19,6 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4},
-    path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -392,20 +391,20 @@ fn s13_untrusted_hook_injection_is_rejected() {
 #[test]
 fn s14_builtin_guards_protect_paths_commands_and_commit_content() {
     let snapshot = HookSnapshot::reviewed(5, []).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let sensitive_paths =
+        [".git/hooks/pre-commit", ".ssh/conf", "SOUL.md"].map(|path| root.join(path));
     let check = |phase, action, failure| {
         let verdict =
             PeerLifecycleHooks::evaluate(phase, &facts(action, &[]), &snapshot, BUDGET, |_| Ok(()));
         assert_eq!(verdict.failure, failure);
     };
-    for path in [
-        "/repo/.git/hooks/pre-commit",
-        "/repo/.ssh/conf",
-        "/repo/SOUL.md",
-    ] {
+    for path in &sensitive_paths {
         check(
             HookPhase::PreToolUse,
             Action::Write {
-                normalized_path: Path::new(path),
+                normalized_path: path,
             },
             Some(HookFailure::SensitivePath),
         );

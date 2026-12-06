@@ -48,8 +48,8 @@ async fn local(client: &mut DaemonClient, method: &str, params: Value) -> Value 
     client
         .request_with_timeout(method, params, DEADLINE)
         .await
-        .unwrap()
-        .unwrap()
+        .unwrap_or_else(|error| panic!("{method} transport failed: {error:?}"))
+        .unwrap_or_else(|error| panic!("{method} failed: {error:?}"))
 }
 
 async fn pair(
@@ -100,7 +100,7 @@ async fn remote(
 
 #[tokio::test]
 async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_revoked_device() {
-    let home = tempfile::tempdir().unwrap();
+    let home = store::private_test_home();
     let shutdown = CancellationToken::new();
     let (ready, waiting) = oneshot::channel();
     let daemon = tokio::spawn(serve_daemon(
@@ -487,7 +487,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
 
 #[tokio::test]
 async fn tls_relay_transports_real_d3_without_exposing_business_frames() {
-    let home = tempfile::tempdir().unwrap();
+    let home = store::private_test_home();
     let (_, host, _) = store::Store::open(home.path()).unwrap();
     let relay = relay::RelayFixture::start(home.path(), &host).await;
     let shutdown = CancellationToken::new();
@@ -630,7 +630,7 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
         ApprovalDecision, RemoteErrorCode as Code, ResolveApproval, StopReceipt, StopTarget,
         decrypt_push_envelope, sign_approval_proof,
     };
-    let home = tempfile::tempdir().unwrap();
+    let home = store::private_test_home();
     let workspace_path = tempfile::tempdir().unwrap();
     let model = model::FixtureModel::start().await;
     let mut config = CoreServerConfig::new("d3-approval", home.path().to_owned());
