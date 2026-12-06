@@ -274,6 +274,7 @@ function MainApp() {
                       automationRunTarget={automationRunTarget}
                       onOpenSettings={trigger => openSettings('general', undefined, trigger)}
                       onOpenUsageSettings={trigger => openSettings('usage', undefined, trigger)}
+                      usageProviders={providers}
                       historyOpen={botHistoryOpen}
                       onCloseHistory={() => setBotHistoryOpen(false)}
                       onOpenRules={ruleId => openSettings('rules', ruleId)}

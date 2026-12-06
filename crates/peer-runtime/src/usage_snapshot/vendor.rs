@@ -1,12 +1,10 @@
 //! Optional read-only API-key observations. The channel's configured origin
 //! must match the provider registry before the credential helper is consulted.
+use super::transport;
 use crate::{
-    CancellationToken,
-    credentials::HelperClient,
-    network::Network,
-    subscription_quota::{decode_bounded_json, request_bytes},
+    CancellationToken, credentials::HelperClient, subscription_quota::decode_bounded_json,
 };
-use peer_store::usage_accounts::UsageAccounts;
+use peer_store::{ModelConfigStore, StoreError, usage_accounts::UsageAccounts};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -22,7 +20,24 @@ struct Endpoint {
     origin: &'static str,
     url: &'static str,
 }
+const GO_ORIGIN: &str = "https://opencode.ai";
+const GO_USAGE: &str = "https://opencode.ai/zen/go/v1/usage";
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint {
+        channel: "opencode-go",
+        origin: GO_ORIGIN,
+        url: GO_USAGE,
+    },
+    Endpoint {
+        channel: "opencode-go-openai",
+        origin: GO_ORIGIN,
+        url: GO_USAGE,
+    },
+    Endpoint {
+        channel: "opencode-go-anthropic",
+        origin: GO_ORIGIN,
+        url: GO_USAGE,
+    },
     Endpoint {
         channel: "deepseek",
         origin: "https://api.deepseek.com",
@@ -80,9 +95,17 @@ pub(super) struct RemoteFacts {
     pub balances: Vec<Value>,
     pub spend: Vec<Value>,
 }
+fn reset_time(value: &Value) -> Option<String> {
+    match value {
+        Value::String(raw) => crate::subscription_quota::normalized_reset(raw),
+        Value::Number(raw) => crate::subscription_quota::normalized_reset(&raw.to_string()),
+        _ => None,
+    }
+}
+
 fn window(id: String, unit: &str, used: u64, limit: u64, reset: Option<&str>) -> Value {
     json!({"id":id,"unit":unit,"used":used,"limit":limit,"remaining":limit.saturating_sub(used),
-        "remainingPercent":(limit>0).then(||100.0*limit.saturating_sub(used) as f64/limit as f64),"reset":reset})
+        "remainingPercent":(limit>0).then(||100.0*limit.saturating_sub(used) as f64/limit as f64),"reset":reset.and_then(|at|reset_time(&json!(at)))})
 }
 fn number(v: &Value) -> Option<u64> {
     v.as_u64()
@@ -92,6 +115,54 @@ fn number(v: &Value) -> Option<u64> {
 fn parse(channel: &str, p: &Value) -> Option<RemoteFacts> {
     let mut f = RemoteFacts::default();
     match channel {
+        "opencode-go" | "opencode-go-openai" | "opencode-go-anthropic" => {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            for (field, id) in [
+                ("rolling", "5h"),
+                ("weekly", "weekly"),
+                ("monthly", "monthly"),
+            ] {
+                let row = &p["usage"][field];
+                let Some(used) = [
+                    "usagePercent",
+                    "usedPercent",
+                    "percentUsed",
+                    "percent",
+                    "usage_percent",
+                    "used_percent",
+                    "utilization",
+                    "utilizationPercent",
+                    "utilization_percent",
+                    "usage",
+                ]
+                .iter()
+                .find_map(|key| {
+                    row[*key]
+                        .as_f64()
+                        .or_else(|| row[*key].as_str()?.parse().ok())
+                })
+                .filter(|used| used.is_finite() && *used >= 0.0) else {
+                    continue;
+                };
+                let reset = ["resetAt", "resetsAt", "reset_at", "resets_at"]
+                    .iter()
+                    .find_map(|key| reset_time(&row[*key]))
+                    .or_else(|| {
+                        let seconds = [
+                            "resetInSec",
+                            "resetInSeconds",
+                            "resetSeconds",
+                            "reset_in_sec",
+                        ]
+                        .iter()
+                        .find_map(|key| number(&row[*key]))?;
+                        reset_time(&json!(now.checked_add(i64::try_from(seconds).ok()?)?))
+                    });
+                f.windows
+                    .push(json!({"id":id,"unit":"percent","usedPercent":used,
+                    "remainingPercent":(100.0-used).max(0.0),"reset":reset}));
+            }
+        }
         "deepseek" => {
             let mut totals: BTreeMap<String, peer_protocol::Usd> = BTreeMap::new();
             for row in p["balance_infos"].as_array()? {
@@ -212,35 +283,44 @@ fn parse(channel: &str, p: &Value) -> Option<RemoteFacts> {
     }
     (!f.windows.is_empty() || !f.balances.is_empty() || !f.spend.is_empty()).then_some(f)
 }
-pub(super) async fn fetch(
-    home: &Path,
-    group: &str,
-    cancel: &CancellationToken,
-) -> Result<RemoteFacts, &'static str> {
-    let stamp = UsageAccounts::source_revision(home).map_err(|_| "account_state_unavailable")?;
-    let current = || UsageAccounts::source_revision(home).is_ok_and(|s| s == stamp);
-    let config = crate::model_config::read(&home.join("llm-providers.json"))
-        .map_err(|_| "configuration_unavailable")?;
-    let row = config["channels"]
-        .as_array()
-        .and_then(|c| c.iter().find(|v| v["id"] == group || v["groupId"] == group))
-        .ok_or("channel_unavailable")?;
-    if row["authMethod"] != "api_key" || row["apiKeyConfigured"] != true {
-        return Err("credential_unavailable");
-    }
-    let origin = row["baseUrl"]
-        .as_str()
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .ok_or("endpoint_not_supported")?;
-    if !origin.username().is_empty() || origin.password().is_some() {
+fn endpoint(row: &Value) -> Result<&'static Endpoint, &'static str> {
+    if row["authMethod"] != "api_key" {
         return Err("endpoint_not_supported");
     }
-    let endpoint = ENDPOINTS
+    let raw = row["baseUrl"].as_str().ok_or("endpoint_not_supported")?;
+    let origin = reqwest::Url::parse(raw).map_err(|_| "endpoint_not_supported")?;
+    let userinfo = raw.split_once("://").is_some_and(|(_, address)| {
+        address
+            .split(['/', '?', '#', '\\'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    });
+    if userinfo || !origin.username().is_empty() || origin.password().is_some() {
+        return Err("endpoint_not_supported");
+    }
+    ENDPOINTS
         .iter()
         .find(|e| {
             row["channelId"] == e.channel && origin.origin().ascii_serialization() == e.origin
         })
-        .ok_or("endpoint_not_supported")?;
+        .ok_or("endpoint_not_supported")
+}
+
+fn channel(home: &Path, group: &str) -> Result<(&'static Endpoint, String), &'static str> {
+    let config = ModelConfigStore::new(home)
+        .read()
+        .map_err(|_| "account_state_unavailable")?
+        .value;
+    let row = config["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["id"] == group || v["groupId"] == group)
+        .ok_or("channel_unavailable")?;
+    let endpoint = endpoint(row)?;
+    if row["apiKeyConfigured"] != true {
+        return Err("auth_expired");
+    }
     let group = row["groupId"]
         .as_str()
         .or(row["id"].as_str())
@@ -253,16 +333,26 @@ pub(super) async fn fetch(
     {
         return Err("invalid_channel");
     }
-    let client = HelperClient::for_home(home).map_err(|_| "credential_unavailable")?;
-    let key = client
+    Ok((endpoint, group.into()))
+}
+
+pub(super) async fn fetch(
+    home: &Path,
+    group: &str,
+    stamp: &str,
+    cancel: &CancellationToken,
+) -> Result<RemoteFacts, &'static str> {
+    let (endpoint, group) = channel(home, group)?;
+    let helper = HelperClient::for_home(home).map_err(|_| "account_state_unavailable")?;
+    // Confirm stable configuration at both sides of the helper read. Neither
+    // the helper nor the official endpoint is awaited under a directory lock.
+    check_binding(home, stamp).await?;
+    let key = helper
         .get(&format!("model/{group}/api-key"), cancel)
         .await
-        .map_err(|_| "credential_unavailable")?
-        .ok_or("credential_unavailable")?;
-    let network = Network::new().map_err(|_| "network_unavailable")?;
-    if !current() {
-        return Err("account_changed");
-    }
+        .map_err(super::credential_failure)?
+        .ok_or("auth_expired")?;
+    check_binding(home, stamp).await?;
     let (method, headers, body) = if endpoint.channel == "aliyun-bailian" {
         (reqwest::Method::POST,vec![("x-api-key".into(),key.expose().to_owned()),("X-DashScope-API-Key".into(),key.expose().to_owned()),("Content-Type".into(),"application/json".into())],
             Some(serde_json::to_vec(&json!({"queryCodingPlanInstanceInfoRequest":{"commodityCode":"sfm_codingplan_public_cn"}})).unwrap()))
@@ -273,12 +363,7 @@ pub(super) async fn fetch(
             None,
         )
     };
-    let bytes = request_bytes(&network, method, endpoint.url, &headers, body, cancel)
-        .await
-        .ok_or("vendor_fetch_failed")?;
-    if !current() {
-        return Err("account_changed");
-    }
+    let bytes = transport::request(method, endpoint.url, &headers, body, cancel).await?;
     parse(
         endpoint.channel,
         &decode_bounded_json(&bytes).ok_or("invalid_vendor_response")?,
@@ -286,9 +371,90 @@ pub(super) async fn fetch(
     .ok_or("unsupported_vendor_observation")
 }
 
+async fn check_binding(home: &Path, stamp: &str) -> Result<(), &'static str> {
+    let home = home.to_owned();
+    let stamp = stamp.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let guard = ModelConfigStore::new(&home)
+            .begin(std::time::Duration::from_millis(250), None)
+            .map_err(|error| {
+                if matches!(error, StoreError::LockBusy) {
+                    "lock_busy"
+                } else {
+                    "account_state_unavailable"
+                }
+            })?;
+        if UsageAccounts::source_revision(&home).map_err(|_| "account_state_unavailable")? != stamp
+        {
+            return Err("account_changed");
+        }
+        guard.finish().map_err(|_| "account_changed")
+    })
+    .await
+    .map_err(|_| "account_state_unavailable")?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn go_observations_have_distinct_windows_and_only_normalized_fields() {
+        let payload = json!({"usage":{
+            "rolling":{"usagePercent":16,"resetAt":"2026-12-06T13:07:00Z","account":"must not persist"},
+            "weekly":{"used_percent":"63","resetsAt":1796568000000u64},
+            "monthly":{"utilization":34,"resetInSec":120}
+        }});
+        for id in ["opencode-go", "opencode-go-openai", "opencode-go-anthropic"] {
+            let facts = parse(id, &payload).unwrap();
+            assert_eq!(facts.windows.len(), 3);
+            assert_eq!(facts.windows[0]["id"], "5h");
+            assert_eq!(facts.windows[1]["id"], "weekly");
+            assert_eq!(facts.windows[2]["id"], "monthly");
+            for (window, remaining) in facts.windows.iter().zip([84.0, 37.0, 66.0]) {
+                assert_eq!(window["remainingPercent"], remaining);
+                assert!(window["reset"].as_str().is_some());
+                assert!(window.get("account").is_none());
+            }
+            assert!(facts.balances.is_empty());
+            assert!(facts.spend.is_empty());
+        }
+        let partial = parse(
+            "opencode-go",
+            &json!({"usage":{
+              "rolling":{"resetAt":"2026-12-06T13:07:00Z"},
+              "weekly":{"usagePercent":0,"resetAt":"not a timestamp"}
+            }}),
+        )
+        .unwrap();
+        assert_eq!(partial.windows.len(), 1);
+        assert_eq!(partial.windows[0]["remainingPercent"], 100.0);
+        assert!(partial.windows[0]["reset"].is_null());
+        assert!(parse("opencode-go", &json!({"usage":{}})).is_none());
+    }
+
+    #[test]
+    fn go_registry_requires_the_fixed_origin_and_recognized_channel() {
+        for id in ["opencode-go", "opencode-go-openai", "opencode-go-anthropic"] {
+            let selected =
+                |url: &str| endpoint(&json!({"authMethod":"api_key","channelId":id,"baseUrl":url}));
+            assert_eq!(
+                selected("https://opencode.ai/zen/go/v1").unwrap().url,
+                GO_USAGE
+            );
+            for untrusted in [
+                "http://opencode.ai",
+                "https://opencode.ai:8443/",
+                "https://opencode.ai.example.test",
+                "https://name:secret@opencode.ai",
+                "https://@opencode.ai",
+                "https://opencode.ai@example.test",
+            ] {
+                assert!(selected(untrusted).is_err());
+            }
+        }
+        assert!(endpoint(&json!({"authMethod":"api_key","channelId":"custom","baseUrl":"https://opencode.ai"})).is_err());
+    }
+
     #[test]
     fn separate_currencies_and_zero_observation() {
         let obs=parse("deepseek",&json!({"balance_infos":[{"currency":"USD","total_balance":"0.10"},{"currency":"CNY","total_balance":"0"},{"currency":"USD","total_balance":"0.2"}]})).unwrap();

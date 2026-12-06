@@ -26,6 +26,7 @@ export type QuotaItem = {
   readonly currency?: string;
   readonly metadata?: string;
   readonly observedAt?: string | number;
+  readonly stale?: boolean;
   readonly partial?: boolean;
   readonly unavailable?: boolean;
 };
@@ -66,7 +67,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
   for (const { groupId, provider, snapshot } of channels) {
     const { l3, l4 } = snapshot;
     const channel = provider.name;
-    const appendWindows = (windows: NonNullable<typeof l3.windows>, observedAt: typeof l3.observedAt) => {
+    const appendWindows = (windows: NonNullable<typeof l3.windows>, observedAt: typeof l3.observedAt, stale: boolean) => {
       for (const [index, item] of windows.entries()) {
         const window = typeof item.window === 'object' ? asFields(item.window) : item;
         const name = string(window.window) ?? string(window.id);
@@ -82,15 +83,15 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
         const remainingUnits = numeric(window.remaining);
         const unit = string(window.unit);
         result.push({
-          id: JSON.stringify([groupId, 'window', name, index, observedAt]),
-          scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt, fast,
+          id: JSON.stringify([groupId, 'window', name, index]),
+          scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt, stale, fast: fast && !stale,
           metadata: remainingUnits === undefined || !unit ? undefined : `${remainingUnits.toLocaleString()} ${unit}`,
         });
       }
     };
     if (l3.status === 'observed') {
-      appendWindows(l3.windows ?? [], l3.observedAt);
-      if (l3.vendor) appendWindows(l3.vendor.windows, l3.vendor.observedAt);
+      appendWindows(l3.windows ?? [], l3.observedAt, l3.freshness === 'stale');
+      if (l3.vendor) appendWindows(l3.vendor.windows, l3.vendor.observedAt, l3.freshness === 'stale');
     }
     const budget = l4.budget?.localBudget;
     const budgetUnavailable = provider.spendBudget?.enabled === true && !l4.budget;
@@ -111,6 +112,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
         const amount = numeric(balance.total);
         if (amount !== undefined) result.push({
           id: JSON.stringify([groupId, 'balance', index]), scope: 'vendor', channel, kind: 'balance', amount,
+          observedAt: l4.vendor.observedAt, stale: l4.vendor.freshness === 'stale',
           currency: balance.currency ?? undefined,
         });
       }
@@ -118,6 +120,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
         const amount = numeric(spend.amount);
         if (amount !== undefined) result.push({
           id: JSON.stringify([groupId, 'spend', index]), scope: 'vendor', channel, kind: 'spend', amount,
+          observedAt: l4.vendor.observedAt, stale: l4.vendor.freshness === 'stale',
           currency: spend.currency, metadata: spend.period,
         });
       }

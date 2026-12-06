@@ -6,7 +6,7 @@ import { GroupEditor } from './workspace/GroupEditor';
 import { GroupThread } from './workspace/GroupThread';
 import { OpenVault } from './workspace/VaultApproval';
 import { MatterSplit } from './workspace/MatterSplit';
-import type { PageMatterRef, GroupChatView } from '@peer-agent/protocol';
+import type { PageMatterRef, GroupChatView, LlmProviderConfigView } from '@peer-agent/protocol';
 import './styles/persistent-workspace.css';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -109,6 +109,7 @@ export interface BotListShellProps {
   readonly activePage: BotPage;
   readonly workspacePath: string;
   readonly automationRunTarget: { automationId: string; runId: string } | null;
+  readonly usageProviders?: readonly LlmProviderConfigView[];
   readonly onOpenUsageSettings: (trigger?: HTMLButtonElement) => void;
   readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
   readonly historyOpen: boolean;
@@ -149,6 +150,7 @@ export function BotListShell({
   automationRunTarget,
   onOpenSettings,
   onOpenUsageSettings,
+  usageProviders,
   historyOpen,
   onCloseHistory,
   onOpenRules,
@@ -1250,7 +1252,7 @@ export function BotListShell({
             openBotView(item.workspaceId);
           }
         }} /> : null}
-      {usageModalOpen && <UsageQuotaModal i18n={i18n} isZh={isZh} trigger={usageButton}
+      {usageModalOpen && <UsageQuotaModal i18n={i18n} isZh={isZh} trigger={usageButton} providers={usageProviders}
         onClose={() => setUsageModalOpen(false)} onAlertChange={setUsageAlert} onOpenUsageSettings={onOpenUsageSettings} />}
       <HistorySheet
         open={historyOpen}

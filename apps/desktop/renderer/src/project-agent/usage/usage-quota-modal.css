@@ -689,3 +689,84 @@
   .usage-quota-modal { width: calc(100vw - 24px); }
   .usage-quota-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.usage-quota-refresh > span { display: inline-flex; }
+
+.usage-quota-grid-wrap { position: relative; }
+
+.usage-quota-grid-wrap[data-more]::after {
+  content: '';
+  position: absolute;
+  inset: auto var(--space-2) 0 0;
+  height: var(--space-5);
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--usage-surface));
+}
+
+.usage-quota-scroll-hint {
+  position: absolute;
+  inset: auto 0 0;
+  margin-inline: auto;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-4);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--usage-surface);
+  color: var(--graphite-soft);
+  pointer-events: none;
+}
+
+.usage-quota-grid:focus-visible {
+  outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);
+  outline-offset: calc(-1 * var(--ui-focus-width));
+}
+
+.usage-quota-errors {
+  color: var(--graphite-soft);
+  margin-top: var(--space-2);
+  font-size: 11.5px;
+}
+
+.usage-quota-errors summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  cursor: pointer;
+  list-style: none;
+}
+
+.usage-quota-errors summary::-webkit-details-marker { display: none; }
+.usage-quota-errors:not([open]) summary svg { transform: rotate(-90deg); }
+
+.usage-quota-errors summary:focus-visible {
+  outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);
+}
+
+.usage-quota-errors ul {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+}
+
+.usage-quota-errors li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  border-top: 1px solid var(--chrome-hairline);
+  padding-block: var(--space-1);
+}
+
+.usage-quota-errors small { display: block; }
+
+.usage-quota-errors button {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--control-fill);
+  white-space: nowrap;
+}

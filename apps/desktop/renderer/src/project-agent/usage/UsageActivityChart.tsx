@@ -19,9 +19,12 @@ type Props = {
   readonly sources: readonly ActivitySource[];
   readonly names: Readonly<Record<ActivitySource, string>>;
   readonly methodology: string;
+  readonly loading: boolean;
+  readonly unavailable: boolean;
+  readonly periodLabel: string;
 };
 
-export function UsageActivityChart({ i18n, locale, days, totals, sources, names, methodology, metric, onMetricChange }: Props) {
+export function UsageActivityChart({ i18n, locale, days, totals, sources, names, methodology, metric, onMetricChange, loading, unavailable, periodLabel }: Props) {
   const [highlight, setHighlight] = useState<ActivitySource | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
   const [focused, setFocused] = useState<number | null>(null);
@@ -117,8 +120,10 @@ export function UsageActivityChart({ i18n, locale, days, totals, sources, names,
       </div>
       <div className="usage-quota-plot">
         {sources.length > 0 && <div className="usage-quota-grid-lines" aria-hidden="true"><i /><i /><i /></div>}
-        {(!totals.observations || (cost && currencies.length === 0)) && <p className="usage-quota-plot-empty">
-          {t(cost && totals.observations ? 'projectAgent.usageQuota.noDailyCost' : 'projectAgent.usageQuota.noActivity')}
+        {(loading || unavailable || !totals.observations || (cost && currencies.length === 0)) && <p className="usage-quota-plot-empty" role="status">
+          {loading ? t('projectAgent.usageQuota.readingActivity', { period: periodLabel }) : t(unavailable
+            ? 'projectAgent.usageQuota.unavailable' : cost && totals.observations
+              ? 'projectAgent.usageQuota.noDailyCost' : 'projectAgent.usageQuota.noActivity')}
         </p>}
         <div className="usage-quota-bars" data-length={days.length}>
           {sources.length > 0 && days.map((value, index) => {

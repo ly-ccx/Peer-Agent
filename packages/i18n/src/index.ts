@@ -301,7 +301,20 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.stale'
   | 'projectAgent.usageQuota.close'
   | 'projectAgent.usageQuota.unavailable'
-  | 'projectAgent.usageQuota.accountsPartial'
+  | 'projectAgent.usageQuota.monthly'
+  | 'projectAgent.usageQuota.readingActivity'
+  | 'projectAgent.usageQuota.observedEarlier'
+  | 'projectAgent.usageQuota.channelFailures'
+  | 'projectAgent.usageQuota.retryChannel'
+  | 'projectAgent.usageQuota.directoryFailed'
+  | 'projectAgent.usageQuota.status.ok'
+  | 'projectAgent.usageQuota.status.unsupported'
+  | 'projectAgent.usageQuota.status.auth_expired'
+  | 'projectAgent.usageQuota.status.timeout'
+  | 'projectAgent.usageQuota.status.lock_busy'
+  | 'projectAgent.usageQuota.status.network_error'
+  | 'projectAgent.usageQuota.status.identity_changed'
+  | 'projectAgent.usageQuota.status.rate_limited'
   | 'projectAgent.usageQuota.interruptions'
   | 'projectAgent.usageQuota.budget'
   | 'projectAgent.usageQuota.balance'
@@ -2461,13 +2474,26 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.stale': '上次读取的数据，请刷新',
     'projectAgent.usageQuota.close': '关闭',
     'projectAgent.usageQuota.unavailable': '用量暂不可读，请刷新重试。',
-    'projectAgent.usageQuota.accountsPartial': '部分渠道暂不可用',
+    'projectAgent.usageQuota.monthly': '每月窗口',
+    'projectAgent.usageQuota.readingActivity': '正在读取{period}用量…',
+    'projectAgent.usageQuota.observedEarlier': '上次读取 {at}',
+    'projectAgent.usageQuota.channelFailures': '{count} 个渠道暂不可用（查看详情）',
+    'projectAgent.usageQuota.retryChannel': '重试',
+    'projectAgent.usageQuota.directoryFailed': '无法读取渠道列表',
+    'projectAgent.usageQuota.status.ok': '已读取',
+    'projectAgent.usageQuota.status.unsupported': '无官方额度接口',
+    'projectAgent.usageQuota.status.auth_expired': '凭据已失效，请检查渠道连接',
+    'projectAgent.usageQuota.status.timeout': '服务商响应超时',
+    'projectAgent.usageQuota.status.lock_busy': '渠道资料正在更新',
+    'projectAgent.usageQuota.status.network_error': '暂时无法读取官方额度',
+    'projectAgent.usageQuota.status.identity_changed': '渠道账号或凭据已变更',
+    'projectAgent.usageQuota.status.rate_limited': '服务商限制了查询频率',
     'projectAgent.usageQuota.interruptions': '{count} 次额度中断待复核',
     'projectAgent.usageQuota.budget': '月度预算',
     'projectAgent.usageQuota.balance': '官方余额',
     'projectAgent.usageQuota.spend': '官方消费',
     'projectAgent.usageQuota.window': '订阅窗口',
-    'projectAgent.usageQuota.weekly': 'Weekly',
+    'projectAgent.usageQuota.weekly': '每周窗口',
     'projectAgent.usageQuota.fiveHours': '5h 窗口',
     'projectAgent.usageQuota.session': 'Session',
     'projectAgent.usageQuota.steady': '节奏平稳',
@@ -4360,7 +4386,20 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.stale': 'Showing the last read. Refresh for updates.',
     'projectAgent.usageQuota.close': 'Close',
     'projectAgent.usageQuota.unavailable': 'Usage is unavailable. Refresh to try again.',
-    'projectAgent.usageQuota.accountsPartial': 'Some channels are unavailable',
+    'projectAgent.usageQuota.monthly': 'Monthly window',
+    'projectAgent.usageQuota.readingActivity': 'Reading usage for {period}…',
+    'projectAgent.usageQuota.observedEarlier': 'Last read at {at}',
+    'projectAgent.usageQuota.channelFailures': 'Unavailable channels ({count}) · View details',
+    'projectAgent.usageQuota.retryChannel': 'Retry',
+    'projectAgent.usageQuota.directoryFailed': 'Could not read the channel list',
+    'projectAgent.usageQuota.status.ok': 'Read',
+    'projectAgent.usageQuota.status.unsupported': 'No official quota endpoint',
+    'projectAgent.usageQuota.status.auth_expired': 'Credentials expired. Check the channel connection.',
+    'projectAgent.usageQuota.status.timeout': 'The provider took too long to respond.',
+    'projectAgent.usageQuota.status.lock_busy': 'Channel configuration is being updated.',
+    'projectAgent.usageQuota.status.network_error': 'Could not read the official quota.',
+    'projectAgent.usageQuota.status.identity_changed': 'The channel account or credentials changed.',
+    'projectAgent.usageQuota.status.rate_limited': 'The provider is limiting request frequency.',
     'projectAgent.usageQuota.interruptions': '{count} quota interruptions to reconcile',
     'projectAgent.usageQuota.budget': 'Monthly budget',
     'projectAgent.usageQuota.balance': 'Official balance',
