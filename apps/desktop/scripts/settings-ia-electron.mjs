@@ -183,7 +183,16 @@ try {
   const memory = page.getByRole('switch', { name: '启用个人长期记忆' });
   await legacy.waitFor();
   await memory.waitFor();
+  await resize(1920, 1200, 1.5);
+  assert.equal(await page.locator('.settings-user-memory [role="switch"]').evaluateAll(nodes => {
+    const paper = document.querySelector('.settings-content').getBoundingClientRect();
+    return nodes.length === 3 && nodes.every(node => {
+      const bounds = node.getBoundingClientRect();
+      return bounds.top >= paper.top && bounds.bottom <= paper.bottom;
+    });
+  }), true);
   await shot('obsidian-personalization.png');
+  await resize(1440, 900, 2);
   await memory.click();
   await page.waitForFunction(() => document.querySelector('.settings-user-memory [role="switch"]')?.getAttribute('aria-checked') === 'false');
   await memory.click();
@@ -224,7 +233,8 @@ try {
   await page.getByText('从这个历史背景继续。', { exact: true }).waitFor();
   await page.getByRole('button', { name: '返回历史列表' }).click();
   await page.getByRole('tab', { name: '已归档会话' }).click();
-  await page.getByRole('button', { name: '恢复', exact: true }).click();
+  await page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: '设置中心设计讨论' }) })
+    .getByRole('button', { name: '恢复', exact: true }).click();
   await page.getByRole('heading', { name: '设置中心设计讨论' }).waitFor({ state: 'detached' });
   const restored = await page.evaluate(id => window.peerAgent.conversationsGet({ id }), archived.id);
   assert.equal(restored.meta.archivedAt ?? null, null);

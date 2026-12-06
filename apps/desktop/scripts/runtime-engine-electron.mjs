@@ -2,7 +2,7 @@
 // This exercises the production preload, IPC, daemon and execution-engine components.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -15,6 +15,17 @@ const binary = path.resolve(process.env.PEER_SMOKE_CORE_PATH ?? path.join(source
 const vault = path.resolve(process.env.PEER_CREDENTIAL_HELPER_PATH ?? path.join(source, 'target/debug/examples/vault-fixture'));
 const osPath = '/usr/bin:/bin:/usr/sbin:/sbin';
 const fixture = path.join(source, 'crates/peer-core-rpc/tests/fixtures/runtime-probe-codex.sh');
+const fixtureTemplate = await readFile(fixture, 'utf8');
+// Keep the protocol process alive until the real Core terminates it. Reply to the
+// model-list request so the handshake does not race a premature script exit.
+const fixtureScript = fixtureTemplate.replace('    read -r initialized\n', [
+  '    read -r initialized',
+  '    read -r models',
+  `    printf '%s\\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'`,
+  '    while read -r request; do :; done',
+  '',
+].join('\n'));
+assert.notEqual(fixtureTemplate, fixtureScript);
 const output = path.resolve(process.argv[2] ?? await mkdtemp('/tmp/peer-engine-evidence-'));
 await mkdir(output, { recursive: true });
 const report = [];
@@ -94,7 +105,7 @@ for (const [theme, locale, copy] of [
     await probe.click();
     await card.getByText(copy.timeout, { exact: true }).waitFor();
 
-    await copyFile(fixture, codex);
+    await writeFile(codex, fixtureScript);
     await chmod(codex, 0o700);
     await probe.click();
     await card.getByText(copy.gated, { exact: true }).waitFor();

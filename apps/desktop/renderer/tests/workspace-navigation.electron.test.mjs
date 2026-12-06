@@ -105,7 +105,8 @@ test('work directories and permissions settings are available through the curren
   const footer = page.locator('.bot-column-footer');
   assert.equal(await footer.locator('.bot-settings-button').count(), 1);
   assert.equal(await footer.locator('.ws-footer-version').count(), 1);
-  assert.equal(await footer.getByRole('button').count(), 1, 'the idle footer exposes only Settings');
+  assert.equal(await footer.locator('.bot-usage-button').count(), 1);
+  assert.equal(await footer.getByRole('button').count(), 2, 'the footer actions are Settings and the usage indicator');
   const docEntry = work.getByRole('button', { name: '产出与文档', exact: true });
   const automationEntry = work.getByRole('button', { name: '自动任务与事件提醒', exact: true });
   await docEntry.waitFor();
