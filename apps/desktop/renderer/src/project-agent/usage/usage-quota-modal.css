@@ -630,6 +630,11 @@
   gap: 5px;
 }
 
+.usage-quota-tooltip-row[data-series] > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .usage-quota-tooltip-total {
   margin-top: var(--space-1);
   padding-top: var(--space-1);

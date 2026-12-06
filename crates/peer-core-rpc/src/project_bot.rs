@@ -976,7 +976,9 @@ pub fn handle_bot_list_history(ctx: &ServerContext, params_val: Value) -> Result
         }
         let conv_folder = meta["workspacePath"].as_str().filter(|s| !s.is_empty());
         if unscoped {
-            if conv_folder.is_some() {
+            let has_thread_owner = !meta["parentConversationId"].is_null()
+                || meta["runtimeExecution"]["attribution"]["role"] == "matter_thread";
+            if conv_folder.is_some() || has_thread_owner {
                 continue;
             }
         } else if conv_folder != Some(folder.as_str()) {

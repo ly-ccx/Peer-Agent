@@ -2,6 +2,28 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.53 - 2026-12-06
+
+### 新增、改进与修复
+
+- #528、#530、#531。macOS、Windows 和 Linux 自动查找并启动已安装的本机引擎，即使从桌面图标打开 Peer 也能找到。Codex CLI 可用于 Bot 直聊，模型选项随本机 Codex 联动，恢复对话前会核对线程。需批准的写入或命令通过 Peer 审批。Unix 停止操作通过进程组和会话标记回收同轮子进程，收容门槛为 500 毫秒。
+- #529、#532。修复重度历史数据下的输入卡顿及 Core 空闲占用。`batch_search` 在授权时用常数时间信号校验同一搜索范围。5 MiB 会话、2,112 文件的对照中，耗时由 102 秒降至不足 1 秒，历史扫描由 3,111 次降至 1 次，提速约 111 倍。发版候选须满足主进程无 100 毫秒或更长卡顿，Core 60 秒热空闲内存低于 200 MiB、单核 CPU 低于 1%。重度样本中的空闲内存较旧版下降超过 80%。
+- #527、#535。「设置 → 使用统计」采用单行筛选、无框四列总览、趋势与热力图、五个归因标签页、数据源弹层和页尾技术诊断。多币种用量明细使用紧凑行。
+- #534。侧栏「额度与用量」采用双列环形额度卡、柔和堆叠活动柱图与三行汇总。每日活动悬停时，Peer 内置引擎等来源名称保持单行。
+- #535。Codex 本机日志按修改时间从近到远扫描，跳过超长的非用量事件。设置侧栏搜索框与 34 px 行高对齐，消息复制反馈准确显示。
+- #536、#537。Paper 与 Obsidian 使用中性焦点并移除重点界面的多余边框。升级后的 `pnpm ui:check` 覆盖 106 份 CSS，焦点检查零豁免。macOS 毛玻璃侧栏的上下留白各为 10 px。
+- #533。ADR 154 D6 将五道真包门禁纳入发版流程。`pnpm release:precheck:realworld` 核验真实 macOS 包、Finder 最小 PATH、重度存量与热空闲、双主题像素及十项机审。官网指南和站点更新日志已同步。
+
+### Highlights (English)
+
+- #528, #530, #531. Desktop finds and launches installed local engines on macOS, Windows and Linux, including when launched from a desktop icon. Use Codex CLI in direct Bot conversations with model choices from local Codex and a thread check before resuming. Writes and commands that require approval surface in Peer. On Unix, Stop uses the process group and a session marker to collect child processes within a 500 ms containment budget.
+- #529, #532. Fix typing stalls and high idle Core usage with large histories. Batch search validates that the search scope still matches at approval time using a constant-time check. With a 5 MiB conversation and 2,112 files, it ran about 111 times faster, from 102 seconds to under one second, with one history scan instead of 3,111. Release gates require zero main-process stalls of 100 ms or more and under 200 MiB RSS and 1% of one CPU core across 60 seconds of warm idle. The heavy fixture used over 80% less idle memory than before.
+- #527, #535. Settings → Usage brings filters into one row and adds a borderless four-column overview, trends and a heatmap, five attribution tabs, a data-source popover and technical diagnostics at the foot of the page. Multicurrency breakdowns use compact rows.
+- #534. The sidebar’s Usage & Quotas dialog uses two columns of ring cards, a softly colored stacked activity chart and a three-line summary. Daily activity tooltips keep engine names on one line.
+- #535. Scan local Codex logs from most to least recently modified and skip oversized non-usage events. Align the Settings search field to 34 px and correct message copy feedback.
+- #536, #537. Paper and Obsidian use neutral focus indicators and remove redundant borders on key surfaces. The updated `pnpm ui:check` covers 106 CSS files with zero focus exemptions. The macOS translucent sidebar uses matching 10 px top and bottom insets.
+- #533. ADR 154 D6 adds five shipping-bundle gates through `pnpm release:precheck:realworld`. They cover the macOS package, Finder’s minimal PATH, heavy legacy data and warm idle, two-theme captures, and ten machine checks. The website guide and changelog are updated.
+
 ## 0.1.0-rc.52 - 2026-12-06
 
 ### 新增、改进与修复
