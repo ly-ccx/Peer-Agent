@@ -1989,13 +1989,6 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
     agentConversationId: botConv.id,
   });
 
-  const inputQueue = createInputQueue({ rootDir: runtimeRoot });
-  inputQueue.submitInput({
-    workspaceId,
-    inputId: 'queued-e2e-1',
-    surface: 'desktop',
-    text: 'Check queue',
-  });
   const inbox = createProjectInbox({ rootDir: runtimeRoot });
   inbox.append(workspaceId, [{ eventId: 'ev-e2e-1', kind: 'needs_user', at: '2026-11-21T09:01:00.000Z' }]);
 
@@ -2171,6 +2164,15 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
 
   try {
     await client.start();
+
+    const queued = await bridge.projectBotSubmitInput({
+      workspaceId,
+      inputId: 'queued-e2e-1',
+      surface: 'desktop',
+      text: 'Check queue',
+    });
+    assert.equal(queued.ok, true, JSON.stringify(queued));
+    assert.equal(queued.input.lockedRuntime.instanceId, 'peer-builtin');
 
     // 1. Diagnostics read + atomic export
     const diagRead = await diagnosticsExporter.execute({ action: 'read' });
