@@ -2279,6 +2279,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "peer-sandbox"
+version = "0.1.0-rc.54"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "httparse",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "zeroize",
+]
+
+[[package]]
 name = "peer-store"
 version = "0.1.0-rc.54"
 dependencies = [

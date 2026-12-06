@@ -31,6 +31,7 @@ const cargoPackages = [
   ['peer-protocol', 'crates/peer-protocol/Cargo.toml'],
   ['peer-store', 'crates/peer-store/Cargo.toml'],
   ['peer-runtime', 'crates/peer-runtime/Cargo.toml'],
+  ['peer-sandbox', 'crates/peer-sandbox/Cargo.toml'],
   ['peer-project-agent', 'crates/peer-project-agent/Cargo.toml'],
   ['peer-core-rpc', 'crates/peer-core-rpc/Cargo.toml'],
   ['peer-tui', 'crates/peer-tui/Cargo.toml'],
