@@ -1922,41 +1922,61 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
-        type PlanEntry = (PathBuf, String, u64, Arc<Value>);
+        self.read_cached_plan(plan_id, false)
+    }
+
+    fn read_cached_plan(
+        &self,
+        plan_id: &str,
+        lifecycle_only: bool,
+    ) -> Result<Arc<Value>, ProjectError> {
+        type PlanEntry = (PathBuf, String, bool, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(Mutex::default);
         let path = self.plan_file(plan_id);
         let meta = fs::symlink_metadata(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
-        let prepare = || self.read_plan(plan_id).map(Arc::new);
-        if !meta.is_file() || meta.len() > LARGE_PLAN_THRESHOLD {
-            return prepare();
+        if !lifecycle_only && (!meta.is_file() || meta.len() > LARGE_PLAN_THRESHOLD) {
+            return self.read_plan(plan_id).map(Arc::new);
         }
         let stamp = peer_store::file_stat_token(&meta);
         {
             let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(index) = entries
-                .iter()
-                .position(|(p, v, _, _)| p == &path && v == &stamp)
-            {
+            if let Some(index) = entries.iter().position(|(p, v, lifecycle, _, _)| {
+                p == &path && v == &stamp && *lifecycle == lifecycle_only
+            }) {
                 let entry = entries.remove(index).expect("cached plan position");
-                let value = Arc::clone(&entry.3);
+                let value = Arc::clone(&entry.4);
                 entries.push_front(entry);
                 return Ok(value);
             }
         }
-        let value = prepare()?;
-        if fs::symlink_metadata(&path)
-            .ok()
-            .is_some_and(|after| peer_store::file_stat_token(&after) == stamp)
+        let value = if lifecycle_only {
+            let plan = crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&path)
+                .map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
+            serde_json::to_value(plan).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?
+        } else {
+            self.read_plan(plan_id)?
+        };
+        let cache_bytes = if lifecycle_only {
+            // A legacy plan can also have large tasks or runner fields.
+            serde_json::to_vec(&value).map_or(u64::MAX, |bytes| bytes.len() as u64)
+        } else {
+            meta.len()
+        };
+        let value = Arc::new(value);
+        if cache_bytes <= LARGE_PLAN_THRESHOLD
+            && fs::symlink_metadata(&path)
+                .ok()
+                .is_some_and(|after| peer_store::file_stat_token(&after) == stamp)
         {
             let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|(p, _, _, _)| p != &path);
-            entries.push_front((path, stamp, meta.len(), Arc::clone(&value)));
+            entries.retain(|(p, _, lifecycle, _, _)| p != &path || *lifecycle != lifecycle_only);
+            entries.push_front((path, stamp, lifecycle_only, cache_bytes, Arc::clone(&value)));
             let mut bytes = 0u64;
             let keep = entries
                 .iter()
                 .take(2048)
-                .take_while(|(_, _, size, _)| {
+                .take_while(|(_, _, _, size, _)| {
                     bytes += size;
                     bytes <= 12 * 1024 * 1024
                 })
@@ -1973,15 +1993,15 @@ impl SessionSupervisor {
         {
             return None;
         }
-        let plan =
-            crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&path).ok()?;
-        let accepted = plan.result_acceptance["acceptedAt"].as_str()?.trim();
+        let plan = self.read_cached_plan(&summary.plan_id, true).ok()?;
+        let accepted = plan["resultAcceptance"]["acceptedAt"].as_str()?.trim();
         // Manual completion cards still need the full verification source.
-        if accepted.is_empty() || plan.runner["blockedReason"] == "manual_dod_confirmation_required"
+        if accepted.is_empty()
+            || plan["runner"]["blockedReason"] == "manual_dod_confirmation_required"
         {
             return None;
         }
-        serde_json::to_value(plan).ok().map(Arc::new)
+        Some(plan)
     }
 
     pub fn list_workspace_plans(&self, workspace_id: &str) -> Vec<Value> {
@@ -2023,17 +2043,13 @@ impl SessionSupervisor {
         self.list_sessions(workspace_id)
             .into_iter()
             .filter_map(|summary| {
-                let path = self.plan_file(&summary.plan_id);
-                if fs::symlink_metadata(&path).ok()?.len() <= LARGE_PLAN_THRESHOLD {
-                    return self
-                        .read_projection_plan(&summary.plan_id)
-                        .ok()
-                        .map(|plan| (*plan).clone());
-                }
-                let plan =
-                    crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&path)
-                        .ok()?;
-                serde_json::to_value(plan).ok()
+                let large = fs::symlink_metadata(self.plan_file(&summary.plan_id))
+                    .ok()?
+                    .len()
+                    > LARGE_PLAN_THRESHOLD;
+                self.read_cached_plan(&summary.plan_id, large)
+                    .ok()
+                    .map(|plan| (*plan).clone())
             })
             .filter(|plan| plan["delegationOrigin"]["workspaceId"] == workspace_id)
             .collect()
@@ -5307,8 +5323,10 @@ mod tests {
     #[test]
     fn maintenance_projection_keeps_large_plan_watch_facts_without_loading_goal() {
         let directory = tempdir().unwrap();
-        let path = directory.path().join("plan-large.json");
-        let plan = json!({
+        let supervisor = SessionSupervisor::new(directory.path(), None);
+        let path = supervisor.plan_file("plan-large");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut plan = json!({
             "planId": "plan-large", "status": "completed", "updatedAt": "2026-12-06T00:01:00Z",
             "goal": "x".repeat(LARGE_PLAN_THRESHOLD as usize + 1),
             "delegationOrigin": { "workspaceId": "w", "sessionId": "s", "phase": "completed",
@@ -5318,13 +5336,27 @@ mod tests {
             "verificationReport": { "passed": false, "evidenceRefs": ["evidence-ref"] },
         });
         fs::write(&path, plan.to_string()).unwrap();
-        let projected = crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&path)
-            .and_then(|plan| serde_json::to_value(plan).map_err(io::Error::other))
-            .unwrap();
+        let projected = supervisor.read_cached_plan("plan-large", true).unwrap();
         assert!(projected.get("goal").is_none());
         assert_eq!(
             crate::watchdog::watch_facts_from_plan(&projected),
             crate::watchdog::watch_facts_from_plan(&plan)
+        );
+        assert!(Arc::ptr_eq(
+            &projected,
+            &supervisor.read_cached_plan("plan-large", true).unwrap()
+        ));
+        assert_eq!(
+            supervisor.read_projection_plan("plan-large").unwrap()["goal"],
+            plan["goal"]
+        );
+        let replacement = path.with_extension("tmp");
+        plan["runner"]["status"] = json!("stopped");
+        fs::write(&replacement, plan.to_string()).unwrap();
+        fs::rename(replacement, path).unwrap();
+        assert_eq!(
+            supervisor.read_cached_plan("plan-large", true).unwrap()["runner"]["status"],
+            "stopped"
         );
     }
 

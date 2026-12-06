@@ -104,6 +104,29 @@ const RUNNER_ACTIVE_STATUSES = new Set([
   'exploring',
 ]);
 
+function* mayContainWorkspacePath(file, size) {
+  const names = ['originWorkspacePath', 'targetWorkspacePath'].map(name => Buffer.from(name));
+  const overlap = Math.max(...names.map(name => name.length)) - 1;
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const fd = openSync(file, 'r');
+  try {
+    let carried = 0;
+    for (let offset = 0; offset < size;) {
+      const count = readSync(fd, buffer, carried, Math.min(buffer.length - carried, size - offset), offset);
+      if (!count) return true;
+      const chunk = buffer.subarray(0, carried + count);
+      if (chunk.includes(0x5c) || names.some(name => chunk.includes(name))) return true;
+      carried = Math.min(chunk.length, overlap);
+      buffer.copy(buffer, 0, chunk.length - carried, chunk.length);
+      offset += count;
+      yield;
+    }
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * 按最终 Runner 状态校正 executing Goal 的 active segment。
  *
@@ -1191,7 +1214,7 @@ export function createGoalPlanStore({
     let indexChanged = false;
     const indexedMatches = [];
     const details = [];
-    const discover = (rawMeta) => {
+    const discover = function* (rawMeta) {
       const meta = normalizePlan(rawMeta);
       if (!meta || !activeMeta(meta)) return rawMeta;
 
@@ -1215,6 +1238,21 @@ export function createGoalPlanStore({
       }
 
       // 旧索引没有工作区字段时才回退读详情，用来补齐并判断归属。
+      // For oversized legacy files, an unescaped document with neither binding
+      // key cannot belong to this workspace. Check in chunks before parsing it.
+      if (!runnerProgressOverlay.has(meta.planId)) {
+        const file = planFile(meta.planId);
+        const version = fileVersion(file);
+        try {
+          const size = statSync(file).size;
+          if (size > 256 * 1024 && !(yield* mayContainWorkspacePath(file, size))
+            && fileVersion(file) === version && !runnerProgressOverlay.has(meta.planId)) {
+            return rawMeta;
+          }
+        } catch {
+          // Preserve the full read when the optimization cannot inspect a file.
+        }
+      }
       const plan = hydratePlanMeta(meta);
       if (!plan) return rawMeta;
       const planWorkspacePath = normalizePath(
@@ -1230,7 +1268,7 @@ export function createGoalPlanStore({
     };
     const nextIndex = [];
     for (const rawMeta of index) {
-      nextIndex.push(discover(rawMeta));
+      nextIndex.push(yield* discover(rawMeta));
       yield;
     }
 

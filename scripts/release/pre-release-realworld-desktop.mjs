@@ -414,7 +414,9 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
   record.usage = {};
   record.runtime = {};
   record.composer = {};
-  await closeSettings(page);
+  await chooseBot(page, name, { verifyHistory: true });
+  const editor = page.locator(composer);
+  if (input && (await editor.inputValue()) !== input) await editor.fill(input);
   await check(4, theme, () => usageModal(page, capture, record.usage));
   if (await page.locator('.usage-quota-modal').isVisible()) await page.locator('.usage-quota-modal .pa-overlay-close').click();
   await check(3, theme, async () => {
