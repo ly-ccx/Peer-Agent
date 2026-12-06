@@ -90,8 +90,7 @@ import {
   type DrawerMemory,
 } from './state/drawerState';
 import { BotOnboarding } from './onboarding/BotOnboarding';
-import { UpgradeBanner } from './onboarding/UpgradeBanner';
-import { botOnboardingStep } from './onboarding/botShell';
+import { botOnboardingStep } from './onboarding/onboardingStep';
 import { displayShortcut, useDesktopShortcuts, useDesktopShortcutHandler } from '../app/state/desktopShortcuts';
 import { FIXED_SHORTCUTS } from '../../../electron/shared/desktop-shortcuts.mjs';
 import { isImeKey } from '../chat/state/compositionGuard';
@@ -730,7 +729,6 @@ export function BotListShell({
       >
         <div className="bot-sidebar-utilbar">{!sidebarHidden ? sidebarTools : null}</div>
 
-        <UpgradeBanner i18n={i18n} />
         {showSearchInput ? <div className="bot-search-frame">
           <PeerIcon name="search" size={13} className="bot-search-icon" />
           <input

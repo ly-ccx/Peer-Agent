@@ -9,7 +9,7 @@ import { checkBotAccessPolicy } from './bot-access-policy-checks.mjs';
 import { checkBotUserReceipt } from './bot-user-receipt-checks.mjs';
 import { checkBotAttention } from './bot-attention-checks.mjs';
 import { checkBotShellAccessibility, checkQuickChatShortcutSettingsAbsent } from './bot-shell-accessibility-checks.mjs';
-import { seedUiAutomation, seedClassicUiFixture, checkSharedUiConventions } from './shared-ui-convention-checks.mjs';
+import { seedUiAutomation, seedSharedUiFixture, checkSharedUiConventions } from './shared-ui-convention-checks.mjs';
 import { checkBotShellDiagnostics } from './bot-shell-diagnostics-checks.mjs';
 import { checkBotShellUpdater } from './bot-shell-updater-checks.mjs';
 import { checkBotShellReply } from './bot-shell-reply-checks.mjs';
@@ -110,7 +110,7 @@ const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
 const windowMaterialOnly = args.includes('--window-material-only') || args.includes('--flat-window-material-only');
 const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly || windowMaterialOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
-  : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
+  : sharedUiOnly || historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace || focusedTypography ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : workPanelAudit || replyTraceAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
@@ -149,7 +149,6 @@ if (focusedInterruptedQueue) {
 }
 const recoveryHistories = recoveryOnly ? await Promise.all(fixture.bots.map(bot => seedHistoryRecovery({ home, bot }))) : [];
 if (sharedUiOnly) seedUiAutomation({ home, workspacePath: fixture.bots[0].path });
-const classicUiFixture = sharedUiOnly || adr152RendererAudit ? seedClassicUiFixture({ home }) : null;
 const historyFixtures = workSurfaces ? seedHistoryFixtures({ home }) : [];
 const model = await startBotShellModelFixture();
 const fixtureVault = process.env.PEER_SMOKE_VAULT_PATH ?? path.join(source, 'target/debug/examples/vault-fixture');
@@ -301,13 +300,13 @@ if (workPanelAudit) {
   lastReply.resourceReferences = [{ path: '验收记录.md', tool: 'write_file' }];
   writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
 }
+const uiFixture = sharedUiOnly || adr152RendererAudit ? seedSharedUiFixture({ home, bot: sharedUiOnly ? fixture.bots[0] : undefined }) : null;
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
 if (adr152AuditTheme) settings.appearance = { ...settings.appearance, mode: adr152AuditTheme };
 settings.memory = { enabled: false };
 if (focusedQuickChat) {
   settings.shortcuts = { ...settings.shortcuts, quickChat: legacyQuickChatAccelerator, newTask: 'CommandOrControl+T' };
 }
-if (sharedUiOnly && classicUiFixture) settings.workspaces.push({ id: 'rc-ui-classic-workspace', path: classicUiFixture.workspacePath, name: 'UI 规范回归' });
 if (botModelFixtures.length) settings.fallbackVision = { providerId: botModelFixtures[0].id };
 const isolation = prepareLabIsolation({ sourceRoot: source, labHome: home });
 cpSync(path.join(source, 'apps/desktop/dist'), isolation.launch.distDir, { recursive: true });
@@ -937,30 +936,11 @@ const fullSuites = [
     await page.locator('.bot-settings-button').click();
     if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
     await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
-    await page.getByRole('button', { name: '界面', exact: true }).click();
-    await page.getByRole('option', { name: '经典界面', exact: true }).click();
-    await page.locator('.bot-shell').waitFor({ state: 'detached' });
-    await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
-    await page.locator('.app-sidebar').waitFor();
-    assert.equal(await page.locator('.app-sidebar .sidebar-version-badge').count(), 1);
-    assert.equal(await page.locator('.app-sidebar .sidebar-version-channel').count(), 0);
-    assert.equal(await page.locator('.app-sidebar .sidebar-version-stage').count(), 0);
-    const classicUpdater = await page.evaluate(() => window.peerAgent.updaterGetStatus());
-    assert.equal(await page.locator('.app-sidebar .sidebar-version-text').textContent(), `v${classicUpdater.currentVersion}`);
-    assert.equal((await page.evaluate(() => window.peerAgent.updaterGetStatus())).preference, 'auto');
-    assert.equal(await classicStylesLoaded(), true);
-    assert.equal(await page.locator('.classic-shell-root').evaluate(node => getComputedStyle(node).display), 'grid');
-    assert.ok(await page.locator('.app-sidebar').evaluate(node => node.getBoundingClientRect().width >= 180));
-    await captureShell('light', 'classic-shell-isolated-light.png');
-    report.checks.push('classic shell opens through settings');
-    if (workSurfaces) await checkNativeClassicImage({ app, page, model, until, report, bot: fixture.bots[0], home });
-    // Return through the same settings control, retaining persisted conversations.
-    await page.locator('.app-sidebar').getByRole('button', { name: '设置', exact: true }).click();
-    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
-    await page.getByRole('button', { name: '界面', exact: true }).click();
-    await page.getByRole('option', { name: '机器人列表', exact: true }).click();
+    assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
     await page.locator('.bot-shell').waitFor();
+    assert.equal(await classicStylesLoaded(), false);
+    if (workSurfaces) await checkNativeClassicImage({ app, page, model, until, report, bot: fixture.bots[0], home });
     // Shell mount precedes its asynchronous visible-list projection after settings.
     // Keyboard checks must target the complete real rows, not the loading shell.
     await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
@@ -1173,7 +1153,7 @@ try {
     await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '刷新诊断', exact: true }).click();
     await page.locator('.project-diagnostics__summary').waitFor();
-    await checkSharedUiConventions({ page, app, report, captureDirectory: root, classicFixture: classicUiFixture });
+    await checkSharedUiConventions({ page, app, report, captureDirectory: root, uiFixture });
   } else if (focusedTaskWorkspace) {
     await selectBotByName(page, 'project-000');
     await checkBotTaskWorkspace({ page, until, report, captureDirectory: artifactDirectory ?? root, home,
@@ -1214,7 +1194,7 @@ try {
     await checkLongHistoryRender({ page, until, report, model });
     if (adr152RendererAudit) {
       const { auditAdr152Renderer } = await import('./adr-152-renderer-audit.mjs');
-      await auditAdr152Renderer({ app, page, report, directory: artifactDirectory, classicFixture: classicUiFixture,
+      await auditAdr152Renderer({ app, page, report, directory: artifactDirectory, uiFixture,
         themes: adr152AuditTheme ? [adr152AuditTheme] : undefined });
     }
   } else if (args.includes('--message-colors-only')) {

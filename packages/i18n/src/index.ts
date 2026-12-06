@@ -147,8 +147,6 @@ export type TranslationKey =
   | 'projectAgent.host.notOwnerAction'
   | 'developer.projectAgent.nav'
   | 'developer.projectAgent.title'
-  | 'developer.projectAgent.description'
-  | 'developer.projectAgent.switch'
   | 'developer.projectAgent.diagnostics'
   | 'developer.projectAgent.inactive'
   | 'developer.diagnostics.description'
@@ -213,13 +211,6 @@ export type TranslationKey =
   | 'projectAgent.history.attachmentOnly'
   | 'projectAgent.history.continueFailed'
   | 'projectAgent.history.submitting'
-  | 'projectAgent.shell.classicNotice'
-  | 'projectAgent.shell.banner'
-  | 'projectAgent.shell.bannerTitle'
-  | 'projectAgent.shell.bannerWhere'
-  | 'projectAgent.shell.bannerPath'
-  | 'projectAgent.shell.bannerSwitch'
-  | 'projectAgent.shell.bannerDismiss'
   | 'projectAgent.onboarding.connectTitle'
   | 'projectAgent.onboarding.connectBody'
   | 'projectAgent.onboarding.connectAction'
@@ -1263,10 +1254,6 @@ export type TranslationKey =
   | 'settings.search'
   | 'settings.searchEmpty'
   | 'settings.general'
-  | 'settings.shell.title'
-  | 'settings.shell.description'
-  | 'settings.shell.bots'
-  | 'settings.shell.classic'
   | 'settings.archived'
   | 'settings.archived.description'
   | 'settings.archived.loading'
@@ -2081,10 +2068,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.search': '搜索设置…',
     'settings.searchEmpty': '无匹配的设置项',
     'settings.general': '通用',
-    'settings.shell.title': '界面',
-    'settings.shell.description': '切换后立刻生效，不改动已有会话。',
-    'settings.shell.bots': '机器人列表',
-    'settings.shell.classic': '经典界面',
     'settings.archived': '已归档会话',
     'settings.archived.description': '查看和管理当前工作区中已归档的会话。',
     'settings.archived.loading': '正在加载已归档会话…',
@@ -2324,8 +2307,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.host.failed': "未能接手。请查看机器人状态，以及原来的一端是否仍在运行。",
     'developer.projectAgent.nav': '开发者',
     'developer.projectAgent.title': '开发者',
-    'developer.projectAgent.description': '界面在设置 → 通用里切换。这里不再读取旧的项目代理开关，原来的值会留着。',
-    'developer.projectAgent.switch': '界面在设置 → 通用里切换。项目代理会继续推进已有任务。',
     'developer.projectAgent.diagnostics': '项目代理诊断',
     'developer.projectAgent.inactive': '未启用',
     'developer.diagnostics.description': '查看本机运行记录。标识和正文仅保留长度和哈希，项目路径已匿名处理。每个机器人保留最近 200 条事件和 20 轮处理记录，更早的耗时无法确定。',
@@ -2390,13 +2371,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.attachmentOnly': '附件消息',
     'projectAgent.history.continueFailed': '暂时无法继续这段对话，请重试。',
     'projectAgent.history.submitting': '正在提交…',
-    'projectAgent.shell.classicNotice': '切换到机器人界面查看',
-    'projectAgent.shell.banner': '这是新的机器人列表；原来的会话在各机器人的档案 → 任务 → 历史对话；可以在 设置 → 通用 切回经典界面',
-    'projectAgent.shell.bannerTitle': '新的机器人列表',
-    'projectAgent.shell.bannerWhere': '旧会话在各机器人的档案里',
-    'projectAgent.shell.bannerPath': '任务 → 历史对话',
-    'projectAgent.shell.bannerSwitch': '设置 → 通用 可切回经典界面',
-    'projectAgent.shell.bannerDismiss': '知道了',
     'projectAgent.onboarding.connectTitle': '先接入模型',
     'projectAgent.onboarding.connectBody': '接入之后才能新建机器人。',
     'projectAgent.onboarding.connectAction': '接入模型',
@@ -3993,10 +3967,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.search': 'Search settings…',
     'settings.searchEmpty': 'No matching settings',
     'settings.general': 'General',
-    'settings.shell.title': 'Interface',
-    'settings.shell.description': 'Switching takes effect immediately and leaves existing chats in place.',
-    'settings.shell.bots': 'Bot list',
-    'settings.shell.classic': 'Classic',
     'settings.archived': 'Archived chats',
     'settings.archived.description': 'View and manage archived chats in the current workspace.',
     'settings.archived.loading': 'Loading archived chats…',
@@ -4236,8 +4206,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.host.failed': "Takeover failed. Check the bot and its host.",
     'developer.projectAgent.nav': 'Developer',
     'developer.projectAgent.title': 'Developer',
-    'developer.projectAgent.description': 'Choose the interface in Settings → General. The old project-agent switch is no longer read, and its stored value stays.',
-    'developer.projectAgent.switch': 'Choose the interface in Settings → General. The project agent keeps working on existing tasks.',
     'developer.projectAgent.diagnostics': 'Project agent diagnostics',
     'developer.projectAgent.inactive': 'Not enabled',
     'developer.diagnostics.description': 'Read-only runtime snapshot. Identifiers and text retain only length and hash; project paths are anonymized. Keeps the latest 200 events and 20 turns per bot. Older turn timing is unknown.',
@@ -4302,13 +4270,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.attachmentOnly': 'Attachment message',
     'projectAgent.history.continueFailed': 'Could not continue this conversation. Please try again.',
     'projectAgent.history.submitting': 'Submitting…',
-    'projectAgent.shell.classicNotice': 'Switch to the bot list to view this',
-    'projectAgent.shell.banner': 'This is the new bot list. Older chats are in each bot’s profile → tasks → history. Switch back from Settings → General.',
-    'projectAgent.shell.bannerTitle': 'New bot list',
-    'projectAgent.shell.bannerWhere': 'Older chats are in each bot’s profile',
-    'projectAgent.shell.bannerPath': 'Tasks → History',
-    'projectAgent.shell.bannerSwitch': 'Settings → General switches back',
-    'projectAgent.shell.bannerDismiss': 'Got it',
     'projectAgent.onboarding.connectTitle': 'Connect a model first',
     'projectAgent.onboarding.connectBody': 'A bot needs a model before it can start.',
     'projectAgent.onboarding.connectAction': 'Connect a model',

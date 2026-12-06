@@ -107,7 +107,7 @@ import { createPendingTaskApplicationService } from './pending-task-application-
 import { createProviderConfigurationApplicationService } from './provider-configuration-application-service.mjs';
 import { createProviderAccessApplicationService } from './provider-access-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
-import { createTrayController, TRAY_RECENT_EXPANDED_LIMIT, TRAY_RECENT_LIMIT } from './tray-controller.mjs';
+import { createTrayController } from './tray-controller.mjs';
 import { clearPendingTask, peekPendingTask, readAndClearPendingTask, writePendingTask } from './pending-task-store.mjs';
 import {
   buildAnthropicToolsFromModelProjection,
@@ -365,21 +365,15 @@ const dataHome = getDataHome();
 
 let peerCoreStartupPending = true;
 let peerCoreDisposing = false;
-let lastProjectAgentShell = null;
 const settingsStore = createSettingsStore({
-  onChange: (partial, next) => {
+  onChange: (partial) => {
     if (partial?.shortcuts && app.isReady()) rebuildAppMenu();
-    if (!partial || !Object.hasOwn(partial, 'projectAgent')) return;
-    const nextShell = next?.projectAgent?.shell === 'classic' ? 'classic' : 'bots';
-    const switchedFromClassic = lastProjectAgentShell === 'classic' && nextShell !== 'classic';
-    lastProjectAgentShell = nextShell;
-    if (classicCoreBridge.isAvailable()) {
-      void syncProjectBotHostConfig({ includeWorkspaces: switchedFromClassic });
+    if (partial && Object.hasOwn(partial, 'projectAgent') && classicCoreBridge.isAvailable()) {
+      void syncProjectBotHostConfig();
     }
   },
 });
 const initialSettings = settingsStore.getAll();
-lastProjectAgentShell = initialSettings?.projectAgent?.shell === 'classic' ? 'classic' : 'bots';
 
 const capabilityRegistry = createCapabilityRegistry({ workspaceRoot: resourcesRoot });
 const sessionStore = createSessionStore({
@@ -458,24 +452,23 @@ let peerCoreClient = null;
 let installingAppUpdate = false;
 function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
   const policy = settingsStore.getRuntimePolicy();
-  const enabled = policy?.projectAgent?.shell !== 'classic';
-  const settings = includeWorkspaces && enabled ? settingsStore.getAll() : null;
+  const settings = includeWorkspaces ? settingsStore.getAll() : null;
   return {
-    enabled,
+    enabled: true,
     ...(typeof policy?.projectAgent?.proactivity === 'string' ? { proactivity: policy.projectAgent.proactivity } : {}),
     interactiveResults: policy?.projectAgent?.interactiveResults === true,
     interactiveContext: INTERACTIVE_CONTEXT.content,
     ...(Number.isInteger(policy?.projectAgent?.concurrency) && policy.projectAgent.concurrency > 0
       ? { concurrency: policy.projectAgent.concurrency }
       : {}),
-    ...(includeWorkspaces && enabled && Array.isArray(settings?.workspaces)
+    ...(includeWorkspaces && Array.isArray(settings?.workspaces)
       ? { workspaces: settings.workspaces }
       : {}),
   };
 }
-function syncProjectBotHostConfig({ includeWorkspaces = false } = {}) {
+function syncProjectBotHostConfig() {
   if (!classicCoreBridge.isAvailable()) return Promise.resolve(null);
-  const config = buildProjectBotHostConfig({ includeWorkspaces });
+  const config = buildProjectBotHostConfig();
   return classicCoreBridge.configureProjectBotHost(config).catch((error) => {
     console.warn('[peer-core] project bot host configure failed:', error?.message || error);
     return null;
@@ -683,7 +676,7 @@ let lastViewedBotWorkspaceId = null;
 const skillInstallTargets = createSkillInstallTargetDirectory({
   dataHome,
   getSettings: () => settingsStore.getAll(),
-  getViewingBotId: () => settingsStore.getAll().projectAgent?.shell === 'classic' ? null : lastViewedBotWorkspaceId,
+  getViewingBotId: () => lastViewedBotWorkspaceId,
 });
 let projectAgentDirectory = {
   listItems: () => [],
@@ -879,30 +872,7 @@ function sendMainWindowChannel(channel, payload) {
 }
 
 function openTrayNewChat() {
-  sendMainWindowChannel('tray:new-chat', { source: 'tray' });
-}
-
-function openTrayMore() {
-  sendMainWindowChannel('tray:more', { source: 'tray' });
-}
-
-async function listTrayRecentConversations({ limit = TRAY_RECENT_LIMIT } = {}) {
-  const requested = Math.max(1, Number(limit) || TRAY_RECENT_LIMIT);
-  // 允许「更多」展开到 TRAY_RECENT_EXPANDED_LIMIT，不再硬钳在 5。
-  const listed = conversationStore.listConversations({
-    status: 'active',
-    limit: Math.min(requested, TRAY_RECENT_EXPANDED_LIMIT),
-  });
-  return (Array.isArray(listed) ? listed : [])
-    // 过滤 workspacePath 目录已不存在（工作区已移除/临时目录已清理）的会话，
-    // 与侧栏「只显示手动添加且存在的工作区」保持同一语义。
-    .filter((item) => !item.workspacePath || existsSync(item.workspacePath))
-    .map((item) => ({
-      id: item.id,
-      title: item.title,
-      workspacePath: item.workspacePath,
-      updatedAt: item.updatedAt,
-    }));
+  sendMainWindowChannel('shortcuts:action', 'newConversation');
 }
 
 function createAppTrayController() {
@@ -914,7 +884,6 @@ function createAppTrayController() {
     isPackaged,
     workspaceRoot: workspaceRoot || path.join(__dirname, '../../..'),
     resourcesRoot: process.resourcesPath,
-    listRecentConversations: listTrayRecentConversations,
     listRecentAutomationRuns: async ({ limit = 3 } = {}) => automationRuntimeOwner.overview.listRuns({ limit })
       .filter((run) => run.receipt?.summary || run.failureReason || run.blockedReason)
       .map((run) => ({
@@ -929,14 +898,6 @@ function createAppTrayController() {
       activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
     }),
     handlers: {
-      onOpenConversation: (payload) => {
-        openConversationFromTaskNotification({
-          conversationId: payload?.conversationId,
-          workspacePath: payload?.workspacePath,
-          source: payload?.source || 'tray-recent',
-        });
-      },
-      onMore: () => openTrayMore(),
       onNewChat: () => openTrayNewChat(),
       onOpenApp: () => {
         showOrCreateMainWindow();
@@ -954,7 +915,6 @@ function createAppTrayController() {
       },
     },
     isProjectAgentEnabled: () => true,
-    shellMode: () => settingsStore.getRuntimePolicy()?.projectAgent?.shell,
     listNeedsYouBots: () => projectAgentDirectory.listNeedsYouBots?.(),
     getNeedsYouCount: () => projectAgentDirectory.readNeedsYouCount?.() ?? 0,
   });
@@ -1060,7 +1020,6 @@ const hostLeases = createHostLease({
     !peerCoreDisposing
     && !peerCoreStartupPending
     && !classicCoreBridge.isProjectBotHostOwnedOrPending()
-    && settingsStore.getAll()?.projectAgent?.shell !== 'classic'
   ),
   botWorkspaceIds: listBotWorkspaceIds,
 });
@@ -1360,12 +1319,8 @@ async function handleAppshotHotkey(source = 'hotkey') {
     }
     const delivery = deliverAppshot({
       payload: result.payload,
-      shell: settingsStore.getAll()?.projectAgent?.shell === 'classic' ? 'classic' : 'bots',
       listBots: () => projectAgentDirectory.listItems?.() || [],
       submitInput: (input) => projectAgentDirectory.submitInput?.(input),
-      listConversations: () => conversationStore.listConversations({ includeMessageCount: false }),
-      createConversation: (input) => conversationStore.createConversation(input),
-      appendMessage: (id, message) => conversationStore.appendMessage(id, message),
       options: { thumbnailDataUrl },
     });
     return completeAppshotHotkey(source, result, delivery, notifyAppshotOutcome, console.log);
@@ -1911,7 +1866,6 @@ const workspaceApplicationService = createWorkspaceApplicationService({
   pathExists: (candidate) => existsSync(candidate),
   basename: (candidate) => path.basename(candidate),
   getDefaultWorkspacePath: () => path.join(app.getPath('home'), 'PeerAgent'),
-  ensureDirectory: (candidate) => mkdirSync(candidate, { recursive: true }),
   chooseDirectory: async (sender) => {
     const { canceled, filePaths } = await dialog.showOpenDialog(
       BrowserWindow.fromWebContents(sender),

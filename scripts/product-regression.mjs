@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { recoveryShots } from '../apps/desktop/scripts/bot-history-recovery-checks.mjs';
 
-const sharedUiShots = ['diagnostics', 'appearance', 'automation-list', 'automation-receipt', 'automation-editor', 'classic-chat', 'classic-image-lightbox', 'classic-artifacts', 'classic-diff']
+const sharedUiShots = ['diagnostics', 'appearance', 'automation-list', 'automation-receipt', 'automation-editor', 'bot-chat', 'bot-image-lightbox', 'evidence-deliveries', 'resource-diff']
   .flatMap(scene => [`ui-${scene}-1280-dark.png`, `ui-${scene}-760-light.png`]);
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');

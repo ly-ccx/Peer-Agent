@@ -15,13 +15,11 @@ const settingsFiles = [
 const remainingFiles = [
   '../../chat/components/thread/ChatFindBar.tsx',
   '../../chat/components/ChatSurface.tsx',
-  '../../chat/components/EditProjectDialog.tsx',
   '../../capabilities/components/CapabilityWorkbench.tsx',
   '../../capabilities/components/SkillUploadDialog.tsx',
   '../../capabilities/components/CapabilityDetailPanel.tsx',
   '../../settings/UsageStatsPanel.tsx',
   '../../workbench/views/FilesView.tsx',
-  '../pages/TaskOverviewPage.tsx',
 ] as const;
 
 const decorativeGlyph = /[＋✕←‹›↑↓]/;
@@ -48,12 +46,7 @@ test('settings dialogs and remaining decorative icon buttons do not use characte
   for (const [index, source] of sources.entries()) {
     const path = index < settingsFiles.length ? settingsFiles[index] : remainingFiles[index - settingsFiles.length];
     assert.equal(decorativeGlyph.test(source), false, `${path} still contains a decorative character icon`);
-    if (path === '../pages/TaskOverviewPage.tsx') {
-      // The section-link control uses the shared chevron; it still must not use a glyph.
-      assert.match(source, /className="task-overview-section-link__arrow" aria-hidden="true">\s*<PeerIcon name="chevronRight"/);
-    } else {
-      assert.match(source, /<PeerIcon /, `${path} should use PeerIcon`);
-    }
+    assert.match(source, /<PeerIcon /, `${path} should use PeerIcon`);
   }
 });
 

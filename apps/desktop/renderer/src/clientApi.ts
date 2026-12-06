@@ -399,8 +399,6 @@ const unavailableApi: ClientApi = {
   onUpdaterEvent: unavailableMethod('onUpdaterEvent'),
   onWorkspacesChanged: unavailableMethod('onWorkspacesChanged'),
   onOpenConversationFromNotification: unavailableMethod('onOpenConversationFromNotification'),
-  onTrayNewChat: unavailableMethod('onTrayNewChat'),
-  onTrayMore: unavailableMethod('onTrayMore'),
   setActiveConversation: unavailableMethod('setActiveConversation'),
   onRuntimeEvent: unavailableMethod('onRuntimeEvent'),
 };

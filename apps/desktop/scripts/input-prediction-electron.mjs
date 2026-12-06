@@ -266,40 +266,14 @@ try {
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
   });
   }
-  await check('classic shell uses the same empty draft, Enter, Tab and undo contract', async () => {
-    await page.locator('.bot-settings-button').click();
-    await page.getByRole('button', { name: '界面', exact: true }).click();
-    await page.getByRole('option', { name: '经典界面', exact: true }).click();
-    await page.locator('.bot-shell').waitFor({ state: 'detached' });
-    await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
-    await page.locator('.sidebar-workspace-node.is-collapsed').filter({ hasText: 'project-000' }).locator('.sidebar-workspace-row').click();
-    await page.locator('.app-sidebar').getByText('输入建议验收', { exact: true }).click();
-    const editor = page.locator('.chat-composer textarea'); await editor.waitFor();
-    await settleRate(); await editor.focus(); await suggestion();
-    assert.equal(await editor.inputValue(), ''); await editor.press('Enter'); assert.equal(await editor.inputValue(), '');
-    await settleRate(); await editor.blur(); await editor.focus(); await suggestion();
-    await capture('classic-next-turn-light'); await editor.press('Tab');
-    await until(() => editor.inputValue(), value => value === '请再检查一下过渡。');
-    await editor.press(process.platform === 'darwin' ? 'Meta+z' : 'Control+z'); assert.equal(await editor.inputValue(), '');
-  });
-  await check('classic continuation preserves slash and mention priority and uses the ordinary draft', async () => {
-    const editor = page.locator('.chat-composer textarea');
-    await settleRate(); await editor.fill('/'); await editor.focus();
-    await page.locator('.slash-command-menu').waitFor(); const calls = serverState.calls.length;
-    await new Promise(resolve => setTimeout(resolve, 800)); assert.equal(serverState.calls.length, calls);
-    await editor.press('Tab'); assert.equal(await editor.inputValue(), '/compact');
-    await settleRate(); await editor.fill('请继续'); await editor.focus(); await suggestion();
-    await editor.press('ArrowRight'); await until(() => editor.inputValue(), value => value === '请继续检查一下过渡。');
-    await capture('classic-accepted-light');
-  });
   await check('reduced motion and large text retain a fully visible actionable suggestion', async () => {
-    const editor = page.locator('.chat-composer textarea');
+    const editor = page.locator('.bot-composer textarea');
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.setViewportSize({ width: 1040, height: 860 });
-    await page.addStyleTag({ content: '.chat-composer textarea {font-size:28px !important;line-height:1.5 !important;}' });
+    await page.addStyleTag({ content: '.bot-composer textarea {font-size:28px !important;line-height:1.5 !important;}' });
     await settleRate(); await editor.fill('再'); await editor.focus(); await suggestion();
     const box = await page.locator('.input-prediction-accept').boundingBox(); assert.ok(box && box.x >= 0 && box.x + box.width <= 1040);
-    await capture('classic-large-text-reduced-motion');
+    await capture('bot-large-text-reduced-motion');
     const client = await page.context().newCDPSession(page);
     await client.send('Accessibility.enable');
     const tree = await client.send('Accessibility.getFullAXTree');
@@ -310,7 +284,7 @@ try {
   });
   await check('unaccepted suggestions stay outside persistent drafts and provider traces', async () => {
     serverState.insertion = '尚未采纳的唯一建议文本';
-    const editor = page.locator('.chat-composer textarea'); await settleRate(); await editor.fill('持久草稿'); await editor.focus(); await suggestion();
+    const editor = page.locator('.bot-composer textarea'); await settleRate(); await editor.fill('持久草稿'); await editor.focus(); await suggestion();
     await new Promise(resolve => setTimeout(resolve, 600));
     function files(directory) { return readdirSync(directory, { withFileTypes: true }).flatMap(row => row.isDirectory() ? files(path.join(directory, row.name)) : row.isFile() ? [path.join(directory, row.name)] : []); }
     for (const file of files(home).filter(file => !file.includes('/isolated-workspace/'))) {
@@ -322,13 +296,6 @@ try {
     serverState.insertion = null;
   });
   await check('accepted draft is submitted exactly once through the original Bot input chain', async () => {
-    if (await page.locator('.app-sidebar').isVisible()) {
-      await page.locator('.app-sidebar').getByRole('button', { name: '设置', exact: true }).click();
-      await page.getByRole('button', { name: '界面', exact: true }).click();
-      await page.getByRole('option', { name: '机器人列表', exact: true }).click();
-      await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
-      await page.locator('.bot-row').filter({ hasText: 'project-000' }).first().click();
-    }
     const editor = await newDraft('提交前缀'); await suggestion(); await editor.press('Tab');
     await until(() => editor.inputValue(), value => value === '提交前缀检查一下过渡。');
     const before = conversations.getPersistedConversationHistory(bot.conversationId).messages.filter(row => row.kind === 'user_input').length;
