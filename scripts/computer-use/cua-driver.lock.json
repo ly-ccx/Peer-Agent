@@ -1,0 +1,16 @@
+{
+  "sourceUrl": "https://codeload.github.com/trycua/cua/tar.gz/ae2bd1d0ffc2eedb327f4169e220c1bdb059bbc1",
+  "tag": "cua-driver-rs-v0.73.1",
+  "commit": "ae2bd1d0ffc2eedb327f4169e220c1bdb059bbc1",
+  "archiveSha256": "d2a3d62d629a12750e42ff1a1bf46f4773dab51eba985f24f55dc2307117a351",
+  "cargoLockSha256": "e2c6fc844be88870c2659ca556e054dd9e6fbb7358df619c8bfa923e1e70f64b",
+  "target": "aarch64-apple-darwin",
+  "package": "cua-driver-sdk",
+  "license": "MIT",
+  "allowedLicenses": [
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0",
+    "LLVM-exception", "MIT", "MIT-0", "MPL-2.0",
+    "Unicode-3.0", "Unlicense", "Zlib"
+  ],
+  "excludedComponents": ["cua-perception", "perception-worker", "omniparser", "cua-spaces", "cua-driver-bench"]
+}

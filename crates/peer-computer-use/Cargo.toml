@@ -1,0 +1,19 @@
+[package]
+name = "peer-computer-use"
+version = "0.1.0-rc.54"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+test-fixtures = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+getrandom = "0.2"
+png = "0.18"
