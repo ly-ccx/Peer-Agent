@@ -38,17 +38,21 @@ final class SimulatorTests: XCTestCase {
             _ = try await core.sendMessage(hostId: "studio", workspaceId: "workspace", conversationId: "thread",
                                            clientMutationId: UUID().uuidString.lowercased(), text: "draft", engine: nil)
             XCTFail("An unpaired host cannot acknowledge a draft.")
+        } catch RemoteOperationError.HostUnreachable {
+            // The test bundle owns its own generated module. Catch the error at the call boundary.
         } catch {
-            XCTAssertEqual(presentationError(error) as? MobileFailure, .offline)
+            XCTFail("Expected HostUnreachable, got \(error)")
         }
         XCTAssertTrue(try core.snapshot(hostId: nil).conversation.outbox.isEmpty)
     }
 
     func testD3ErrorsAndHandoffRevisionMapFromGeneratedTypes() throws {
-        XCTAssertEqual(presentationError(RemoteOperationError.ConversationRuntimeLocked(instanceId: "codex")) as? MobileFailure,
+        XCTAssertEqual(RemoteOperationError.ConversationRuntimeLocked(instanceId: "codex").mobileFailure,
                        .conversationRuntimeLocked)
-        XCTAssertEqual(presentationError(RemoteOperationError.ApprovalStaleRevision) as? MobileFailure, .approvalStaleRevision)
-        XCTAssertEqual(presentationError(RemoteOperationError.DeviceRevoked) as? MobileFailure, .deviceRevoked)
+        XCTAssertEqual(RemoteOperationError.ApprovalStaleRevision.mobileFailure, .approvalStaleRevision)
+        XCTAssertEqual(RemoteOperationError.BiometricAttestationRequired.mobileFailure, .biometricAttestationRequired)
+        XCTAssertEqual(RemoteOperationError.DeviceRevoked.mobileFailure, .deviceRevoked)
+        XCTAssertEqual(RemoteOperationError.HostUnreachable.mobileFailure, .offline)
         let content = RemoteContextHandoffPack(
             packVersion: 1, sourceRuntimeInstanceId: "codex", sourceRuntimeKind: .codex,
             sourceAttemptId: "attempt", matterId: nil, currentGoal: "目标", decisions: ["决定"],

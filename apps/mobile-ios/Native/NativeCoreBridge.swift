@@ -518,21 +518,25 @@ private extension Endpoint {
     }
 }
 
-func presentationError(_ error: Error) -> Error {
-    if let remote = error as? RemoteOperationError {
-        return switch remote {
-        case .ConversationRuntimeLocked: MobileFailure.conversationRuntimeLocked
-        case .ApprovalStaleRevision: MobileFailure.approvalStaleRevision
-        case .BiometricAttestationRequired: MobileFailure.biometricAttestationRequired
-        case .BiometricAttestationReplayed: MobileFailure.biometricAttestationReplayed
-        case .DeviceRevoked: MobileFailure.deviceRevoked
-        case .HostUnreachable: MobileFailure.offline
-        case .Conflict, .NotFound: MobileFailure.stale
-        case .InvalidInput: MobileFailure.invalidInput
-        case .Denied, .CoreRejected: MobileFailure.denied
-        case .OutcomeUnknown: MobileFailure.outcomeUnknown
+extension RemoteOperationError {
+    var mobileFailure: MobileFailure {
+        switch self {
+        case .ConversationRuntimeLocked: .conversationRuntimeLocked
+        case .ApprovalStaleRevision: .approvalStaleRevision
+        case .BiometricAttestationRequired: .biometricAttestationRequired
+        case .BiometricAttestationReplayed: .biometricAttestationReplayed
+        case .DeviceRevoked: .deviceRevoked
+        case .HostUnreachable: .offline
+        case .Conflict, .NotFound: .stale
+        case .InvalidInput: .invalidInput
+        case .Denied, .CoreRejected: .denied
+        case .OutcomeUnknown: .outcomeUnknown
         }
     }
+}
+
+private func presentationError(_ error: Error) -> Error {
+    if let remote = error as? RemoteOperationError { return remote.mobileFailure }
     return switch error {
     case MobileError.Expired, MobileError.PairingUnavailable: MobileFailure.expired
     case MobileError.Offline, is URLError: MobileFailure.offline
