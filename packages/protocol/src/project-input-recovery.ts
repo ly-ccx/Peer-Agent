@@ -41,9 +41,12 @@ export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBin
   const record = value as Record<string, unknown>;
   const kind = record.kind;
   if (typeof kind !== 'string' || !RUNTIME_KINDS.has(kind)) throw invalid;
+  const { instanceId } = record;
+  if (instanceId != null && (typeof instanceId !== 'string' || !/^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(instanceId)
+    || instanceId.includes('--'))) throw invalid;
   const fields: Partial<Record<typeof RUNTIME_BINDING_FIELDS[number], string>> = {};
   for (const key of Object.keys(record)) {
-    if (key !== 'kind' && !RUNTIME_BINDING_FIELDS.some(field => field === key)) throw invalid;
+    if (key !== 'kind' && key !== 'instanceId' && !RUNTIME_BINDING_FIELDS.some(field => field === key)) throw invalid;
   }
   for (const field of RUNTIME_BINDING_FIELDS) {
     const id = record[field];
@@ -54,7 +57,7 @@ export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBin
     fields[field] = id;
   }
   if ((kind === 'acp') !== (fields.acpProductId !== undefined)) throw invalid;
-  return { kind: kind as RuntimeKind, ...fields };
+  return { kind: kind as RuntimeKind, ...(typeof instanceId === 'string' ? { instanceId } : {}), ...fields };
 }
 
 export interface ProjectInputDraftSnapshot {

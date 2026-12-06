@@ -250,7 +250,15 @@ async fn probe_instances(
         completed.push(result.map_err(|_| RpcError::internal_error("runtime probe task failed"))?);
     }
     completed.sort_unstable_by_key(|(index, _)| *index);
-    let probes = completed.into_iter().map(|(_, result)| result).collect();
+    let probes = completed
+        .into_iter()
+        .map(|(_, mut result)| {
+            if result.observed.kind == RuntimeKind::Peer {
+                result.observed.version = Some(ctx.config.version.clone());
+            }
+            result
+        })
+        .collect();
     Ok(json!(RuntimeInstancesProbeResult { revision, probes }))
 }
 

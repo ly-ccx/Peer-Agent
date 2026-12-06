@@ -53,6 +53,7 @@ export function BotConversation({
   wideWorkPanelPreference,
   onWideWorkPanelPreference,
   onOpenProviders,
+  onOpenRuntimes,
   hasModel = false,
   onModelConnected,
   onOpenProjectBot,
@@ -97,6 +98,7 @@ export function BotConversation({
   readonly wideWorkPanelPreference?: boolean;
   readonly onWideWorkPanelPreference?: (open: boolean) => void;
   readonly onOpenProviders?: () => void;
+  readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
   readonly hasModel?: boolean;
   readonly onModelConnected?: () => Promise<void>;
   readonly onOpenProjectBot?: (workspaceId: string, toolCallId: string) => Promise<boolean>;
@@ -368,7 +370,7 @@ export function BotConversation({
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />
       <BotConversationComposer key={`composer:${workspaceId}`} workspaceId={workspaceId}
         conversation={conversation} profile={profile} waitingForModel={waitingForModel} modelControls={modelControls} label={label} i18n={i18n} taskRequest={taskRequest}
-        activeTasks={activeTasks} historyTotal={historyTotal} citeRequest={citeRequest} onOpenTask={onLocateSession}
+        activeTasks={activeTasks} historyTotal={historyTotal} citeRequest={citeRequest} onOpenTask={onLocateSession} onOpenRuntimes={onOpenRuntimes}
         onJump={messageId => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }} />
     </div>
     {matterPane}

@@ -210,9 +210,14 @@ try {
   report.checks.push('Nonempty legacy rules shown, revision-checked clear hides the editor, preference text preserved and memory switches use persisted receipts');
 
   await select('runtimes');
-  await page.locator('.llm-runtime-card').first().waitFor();
+  await page.locator('[data-runtime-instance="peer-builtin"] .llm-runtime-status[data-state="ready"]').waitFor();
   await page.getByRole('button', { name: '检测全部', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.llm-runtime-status[data-state="checking"]'));
+  await page.getByRole('button', { name: '添加引擎' }).click();
+  const runtimeCatalog = page.getByRole('dialog', { name: 'ACP 扩展目录' });
+  assert.equal(await runtimeCatalog.locator('[data-manifest-id]').count(), 11);
+  await page.keyboard.press('Escape');
+  await runtimeCatalog.waitFor({ state: 'hidden' });
   await shot('obsidian-runtimes-split.png');
   await page.getByRole('button', { name: '查看模型提供商' }).click();
   await page.getByText('本机测试服务', { exact: true }).waitFor();

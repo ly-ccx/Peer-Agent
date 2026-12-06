@@ -1,3 +1,4 @@
+import type { RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
 import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
 import type {
@@ -1249,6 +1250,12 @@ export interface BootstrapPreloadApi {
     folderPath: string;
   }) => Promise<{ ok: boolean; reason?: string; workspace?: unknown }>;
   readonly workspaceInfo: (params: { path: string }) => Promise<{ name: string; absolutePath: string; git?: { branch?: string; isDirty?: boolean } } | null>;
+  readonly runtimeManifestsList: () => Promise<RuntimeManifestRpc['runtime.manifests.list']['result']>;
+  readonly runtimeInstancesList: () => Promise<RuntimeManifestRpc['runtime.instances.list']['result']>;
+  readonly runtimeInstancesUpsert: (params: RuntimeManifestRpc['runtime.instances.upsert']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.upsert']['result']>>;
+  readonly runtimeInstancesDelete: (params: RuntimeManifestRpc['runtime.instances.delete']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.delete']['result']>>;
+  readonly runtimeInstancesSetDefault: (params: RuntimeManifestRpc['runtime.instances.setDefault']['params']) => Promise<RuntimeInstanceWriteReceipt<RuntimeManifestRpc['runtime.instances.setDefault']['result']>>;
+  readonly runtimeInstancesProbe: (params: RuntimeManifestRpc['runtime.instances.probe']['params']) => Promise<RuntimeManifestRpc['runtime.instances.probe']['result']>;
   readonly runtimeList: () => Promise<{
     schemaVersion: 1;
     kinds: readonly import('@peer-agent/protocol').RuntimeKind[];

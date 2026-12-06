@@ -118,10 +118,16 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, run
         }));
     }),
     owner('runtime-ipc', (ipc) => {
-      ipc.handle('runtime:list', () => runtime.list());
-      ipc.handle('runtime:probe', (_event, params) => runtime.probe(params));
-      ipc.handle('runtime:pool:status', () => runtime.poolStatus());
-      ipc.handle('runtime:pool:release', (_event, params) => runtime.poolRelease(params));
+      ipc.handle('runtime:list', () => runtime.runtimeList());
+      ipc.handle('runtime:manifests:list', () => runtime.runtimeManifestsList());
+      ipc.handle('runtime:instances:list', () => runtime.runtimeInstancesList());
+      ipc.handle('runtime:instances:upsert', (_event, params) => runtime.runtimeInstancesUpsert(params));
+      ipc.handle('runtime:instances:delete', (_event, params) => runtime.runtimeInstancesDelete(params));
+      ipc.handle('runtime:instances:set-default', (_event, params) => runtime.runtimeInstancesSetDefault(params));
+      ipc.handle('runtime:instances:probe', (_event, params) => runtime.runtimeInstancesProbe(params));
+      ipc.handle('runtime:probe', (_event, params) => runtime.runtimeProbe(params));
+      ipc.handle('runtime:pool:status', () => runtime.runtimePoolStatus());
+      ipc.handle('runtime:pool:release', (_event, params) => runtime.runtimePoolRelease(params));
     }),
     owner('usage-ipc', (ipc) => {
       ipc.handle('usage:snapshot', (_event, query = {}) => usagePorts.snapshot(query));

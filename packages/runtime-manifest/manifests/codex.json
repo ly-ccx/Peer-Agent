@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "id": "codex",
-  "displayName": "Codex",
+  "displayName": "Codex CLI",
   "shortDescription": "OpenAI Codex CLI",
   "icon": "codex",
   "category": "native_cli",

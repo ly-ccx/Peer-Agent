@@ -325,26 +325,52 @@ async function runtimeSettings(page, capture, record, codexVersion) {
   await page.locator('[data-settings-section="runtimes"]').click();
   const engines = page.locator('.llm-runtime-engines');
   await engines.getByRole('button', { name: '检测全部', exact: true }).click();
-  const codex = engines.locator('.llm-runtime-card').filter({ hasText: 'Codex CLI' });
+  const codex = engines.locator('[data-runtime-instance="codex-default"]');
+  const openCode = engines.locator('[data-runtime-instance="opencode-default"]');
   await codex.locator('.llm-runtime-status[data-state="ready"]').waitFor();
-  // The action and all resulting statuses come from the packaged preload and Core.
-  await engines.getByRole('button', { name: '检测全部', exact: true }).waitFor();
-  await page.waitForFunction(() => !document.querySelector('.llm-runtime-engines .llm-runtime-status[data-state="checking"]'));
+  await openCode.locator('.llm-runtime-status[data-state="ready"]').waitFor();
+  await codex.click();
   record.text = await engines.innerText();
   record.contrast = await engines.locator('.llm-runtime-status[data-state="ready"]').evaluateAll(readContrast);
-  await capture('settings-runtime-finder-path');
   assert.match(await codex.innerText(), /就绪\s*·\s*v[\d.]+/);
   assert.ok((await codex.innerText()).includes(codexVersion));
   assert.match(await codex.innerText(), /订阅与账本/);
   assert.doesNotMatch(record.text, /额度来源\s*·\s*(combined|api_ledger|subscription|log)\b/);
   validateContrast(record.contrast);
+  record.manifests = await page.evaluate(() => window.peerAgent.runtimeManifestsList());
+  assert.ok(record.manifests.manifests.length >= 11);
+  record.openCode = await page.evaluate(() => window.peerAgent.runtimeInstancesProbe({ instanceId: 'opencode-default' }));
+  assert.equal(record.openCode.probes[0]?.admitted, true, JSON.stringify(record.openCode));
+  assert.ok(record.openCode.probes[0].installationPath);
+  await capture('settings-runtime-finder-path');
+
+  const receipt = await page.evaluate(async () => {
+    const api = window.peerAgent;
+    const snapshot = await api.runtimeInstancesList();
+    const seed = [...snapshot.instances, ...snapshot.discoveredInstances].find(row => row.instanceId === 'opencode-default');
+    if (!seed) throw Error('OpenCode was not discovered through the Desktop runtime API');
+    const { instanceId: _, builtin: _builtin, createdAt: _createdAt, updatedAt: _updatedAt, ...settings } = seed;
+    const instance = { ...settings, instanceId: 'opencode-release-clone', displayName: 'OpenCode release smoke clone' };
+    const saved = await api.runtimeInstancesUpsert({ instance, expectedRevision: snapshot.revision });
+    if (!saved.ok) return { saved };
+    const conflict = await api.runtimeInstancesUpsert({ instance, expectedRevision: snapshot.revision });
+    const deletion = await api.runtimeInstancesDelete({ instanceId: instance.instanceId, expectedRevision: saved.value.revision });
+    const release = await api.runtimePoolRelease({ all: true });
+    return { saved, conflict, deletion, release };
+  });
+  assert.equal(receipt.saved.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.conflict?.code, 'RUNTIME_INSTANCE_REVISION_CONFLICT');
+  assert.equal(receipt.deletion?.ok, true, JSON.stringify(receipt));
+  assert.deepEqual(receipt.release, { releasedCount: 0, skippedBusyCount: 0 });
+  record.instances = { clone: receipt.saved.value.instance.instanceId, conflict: receipt.conflict.code,
+    deleted: receipt.deletion.ok, pool: receipt.release };
 }
 
 async function selectCodex(page) {
   const trigger = page.locator('.bot-composer-runtime-picker button').first();
   await trigger.click();
   const menu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
-  await menu.getByRole('option', { name: /Codex CLI.*就绪/ }).click();
+  await menu.getByRole('option', { name: /^Codex CLI/ }).click();
   await page.locator('.bot-composer-runtime.has-override').waitFor();
 }
 
@@ -365,13 +391,13 @@ async function composerSurface(page, name, input, capture, record) {
   const picker = page.locator('.bot-composer-runtime-picker button').first();
   await picker.click();
   const menu = page.locator('.bot-composer-runtime-picker .pa-dropdown-list:visible, .bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
-  const codex = menu.getByRole('option', { name: /Codex CLI.*就绪/ });
+  const codex = menu.getByRole('option', { name: /^Codex CLI/ });
   const claude = menu.getByRole('option', { name: /Claude Code/ });
   await codex.waitFor();
   record.claude = await claude.innerText();
   record.claudeDisabled = await claude.getAttribute('aria-disabled');
   assert.equal(record.claudeDisabled, 'true');
-  assert.match(record.claude, /未.*检测到 CLI|尚未验证|仅探针|不可用/);
+  assert.match(record.claude, /未.*检测到 CLI|尚未检测|尚未验证|仅探测|不可用/);
   await codex.click();
   await page.locator('.bot-composer-runtime.has-override').waitFor();
   assert.match(await picker.innerText(), /Codex CLI/);

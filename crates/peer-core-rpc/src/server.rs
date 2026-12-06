@@ -1393,13 +1393,7 @@ impl ServerContext {
                             .map(drop)
                     }
                     RuntimeKind::Acp => {
-                        let probe = peer_runtime::harness::probe_instance(&instance).await;
-                        if !probe.admitted {
-                            return Ok(
-                                json!({"ok":false,"code":probe.admission_code,"diagnostics":probe.observed.admission_blockers}),
-                            );
-                        }
-                        Ok(())
+                        peer_runtime::harness::admit_acp_instance(&instance, &binding).await
                     }
                     _ => peer_runtime::harness::admit_claude_instance(&instance, &binding)
                         .await

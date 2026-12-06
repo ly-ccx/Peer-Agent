@@ -2417,12 +2417,7 @@ function registerDesktopIpcHost() {
         listContextEpochEvents: (params) => promptSnapshotStore.listContextEpochEvents(params),
         getContextEpochChain: (params) => promptSnapshotStore.getContextEpochChain(params),
       },
-      runtime: {
-        list: classicCoreBridge.runtimeList,
-        probe: classicCoreBridge.runtimeProbe,
-        poolStatus: classicCoreBridge.runtimePoolStatus,
-        poolRelease: classicCoreBridge.runtimePoolRelease,
-      },
+      runtime: classicCoreBridge,
       usage: {
         snapshot: classicCoreBridge.usageGetSnapshot,
         stats: () => (

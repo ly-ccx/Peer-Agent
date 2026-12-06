@@ -39,10 +39,16 @@ function createHarness() {
       getContextEpochChain: port('prompt.getContextEpochChain'),
     },
     runtime: {
-      list: port('runtime.list'),
-      probe: port('runtime.probe'),
-      poolStatus: port('runtime.poolStatus'),
-      poolRelease: port('runtime.poolRelease'),
+      runtimeList: port('runtime.list'),
+      runtimeManifestsList: port('runtime.manifests.list'),
+      runtimeInstancesList: port('runtime.instances.list'),
+      runtimeInstancesUpsert: port('runtime.instances.upsert'),
+      runtimeInstancesDelete: port('runtime.instances.delete'),
+      runtimeInstancesSetDefault: port('runtime.instances.setDefault'),
+      runtimeInstancesProbe: port('runtime.instances.probe'),
+      runtimeProbe: port('runtime.probe'),
+      runtimePoolStatus: port('runtime.poolStatus'),
+      runtimePoolRelease: port('runtime.poolRelease'),
     },
     usage: {
       snapshot: port('usage.snapshot'),
@@ -106,6 +112,12 @@ test('data owners register the catalogued invoke channels', () => {
     'prompt-snapshots:get',
     'prompt-snapshots:list',
     'runtime:list',
+    'runtime:manifests:list',
+    'runtime:instances:list',
+    'runtime:instances:upsert',
+    'runtime:instances:delete',
+    'runtime:instances:set-default',
+    'runtime:instances:probe',
     'runtime:probe',
     'runtime:pool:status',
     'runtime:pool:release',
@@ -185,4 +197,12 @@ test('prompt and usage handlers preserve legacy parameter projection', () => {
     ['usage.day', { date: '2026-07-19' }],
     ['usage.cacheHitRate'],
   ]);
+});
+
+test('instance mutations forward their CAS revision intact to Core', () => {
+  const { calls, handlers } = createHarness();
+  const params = { instanceId: 'opencode-work', expectedRevision: 9 };
+  handlers.get('runtime:instances:delete')({}, params);
+  handlers.get('runtime:instances:set-default')({}, params);
+  assert.deepEqual(calls, [['runtime.instances.delete', params], ['runtime.instances.setDefault', params]]);
 });

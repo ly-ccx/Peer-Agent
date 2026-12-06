@@ -64,6 +64,7 @@ export function Dropdown({
   selectedValues,
   options,
   onChange,
+  onOpen,
   disabled = false,
   placeholder,
   ariaLabel,
@@ -85,6 +86,7 @@ export function Dropdown({
   readonly selectedValues?: readonly string[];
   readonly options: readonly DropdownOption[];
   readonly onChange: (value: string) => void;
+  readonly onOpen?: () => void;
   readonly disabled?: boolean;
   readonly placeholder?: string;
   readonly ariaLabel?: string;
@@ -264,6 +266,7 @@ export function Dropdown({
       if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         setOpen(true);
+        onOpen?.();
       }
       return;
     }
@@ -409,7 +412,11 @@ export function Dropdown({
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
         aria-label={ariaLabel}
-        onClick={() => !disabled && setOpen((v) => !v)}
+        onClick={() => {
+          if (disabled) return;
+          setOpen(!open);
+          if (!open) onOpen?.();
+        }}
         onKeyDown={onTriggerKeyDown}
       >
         {prefix ? <span className="pa-dropdown-prefix" aria-hidden>{prefix}</span> : null}
