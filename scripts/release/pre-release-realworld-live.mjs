@@ -41,13 +41,14 @@ const absent = async path => {
 
 export async function exerciseLiveCodex({ client, bot, models, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
   const workspaceId = bot.workspaceId;
-  const conversationId = bot.profile.agentConversationId;
+  let conversationId;
   const recent = async () => (await client.request('classic.conversations.get', { id: conversationId, limit: 12 }))?.window ?? [];
   const model = models.find(name => name === 'gpt-6.2-sol') ?? models[0];
   const submit = async (text, chosenModel) => {
     const id = randomUUID();
-    const runtimeOverride = { kind: 'codex', model: chosenModel };
-    const result = await client.request('project.bot.submitInput', { workspaceId, inputId: id, text, runtimeOverride });
+    assert.ok(conversationId, 'The live Codex chat has not been created');
+    const runtimeOverride = { kind: 'codex', instanceId: 'codex-default', model: chosenModel };
+    const result = await client.request('project.bot.submitInput', { workspaceId, conversationId, inputId: id, text, runtimeOverride });
     assert.equal(result.ok, true, JSON.stringify(result));
     return 'input-' + id;
   };
@@ -55,7 +56,7 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
   await check(5, 'authenticated production Codex turn', async () => {
     const proof = 'PEER_REALWORLD_CODEX_OK';
     const text = 'Reply with exactly this text and no tools: ' + proof;
-    await submitFromComposer(model, text);
+    conversationId = await submitFromComposer(model, text);
     const message = await until(async () => (await recent()).find(row => row.role === 'user' && row.content === text),
       'UI input committed to real conversation');
     const result = await finish(message.id);
@@ -63,7 +64,7 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
     const response = rows.find(row => row.kind === 'agent_reply' && row.replyTo?.includes(message.id));
     const error = rows.find(row => row.card === 'agent_unavailable' && row.replyTo?.includes(message.id));
     const identity = response?.runtimeIdentity ?? response?.meta?.runtimeIdentity;
-    receipt.liveCodex = { phase: result.phase, chosenModel: model, error: error?.meta?.errorCode,
+    receipt.liveCodex = { conversationId, phase: result.phase, chosenModel: model, error: error?.meta?.errorCode,
       runtime: identity?.runRuntimeKind, turnId: result.turnId, proofReceived: response?.content?.trim() === proof };
     assert.equal(result.phase, 'done', 'Codex did not produce a completed live reply: ' + (receipt.liveCodex.error ?? result.phase));
     assert.equal(receipt.liveCodex.proofReceived, true, 'The completed reply did not contain the acceptance sentinel');
@@ -122,20 +123,15 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
     'matching live UsageLedger runtime and model', 5000);
     const wrong = 'MiniMax-M2.1';
     const id = randomUUID();
-    const result = await client.request('project.bot.submitInput', {
-      workspaceId, inputId: id, text: 'Do not dispatch this regression sentinel.',
-      runtimeOverride: { kind: 'codex', model: wrong },
+    const denial = await client.request('project.bot.submitInput', {
+      workspaceId, conversationId, inputId: id, text: 'Do not dispatch this regression sentinel.',
+      runtimeOverride: { kind: 'codex', instanceId: 'codex-default', model: wrong },
     });
-    const denial = result.ok ? await until(async () => (await recent())
-      .find(row => row.card === 'agent_unavailable' && row.replyTo?.includes('input-' + id))?.meta,
-    'Core model-admission refusal') : result;
     receipt.crossEngine = { requested: wrong, refusal: denial, actualModel: live.model, actualRuntime: live.runtimeKind };
-    assert.equal(denial.errorCode ?? denial.code, 'runtime_capability_mismatch');
-    const identity = denial.runtimeIdentity;
-    assert.equal(identity.runRuntimeKind, 'codex');
-    assert.equal(identity.model, wrong);
-    assert.ok(!(await recent()).some(row => row.runtimeIdentity?.attemptId === identity.attemptId
-      && row.runtimeProtocol?.phase === 'dispatch'), 'The cross-engine request reached the Codex harness');
+    assert.deepEqual(denial, { ok: false, code: 'HANDOFF_TARGET_UNAVAILABLE', message: 'runtime_capability_mismatch' });
+    assert.ok(!activity.find('input-' + id, ['thinking', 'responding', 'done', 'error', 'stopped']));
+    assert.ok(!(await recent()).some(row => row.id === 'input-' + id || row.replyTo?.includes('input-' + id)),
+      'The rejected input entered the conversation');
     assert.ok(!observations(await readFile(ledger, 'utf8')).some(row => row.model === wrong && row.runtimeKind === 'codex'));
   });
 }

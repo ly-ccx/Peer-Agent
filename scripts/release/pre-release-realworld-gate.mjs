@@ -543,7 +543,7 @@ async function main() {
         await writeFile(file, bytes, { flag: 'wx' });
         receipt.screenshots[name] = { sha256: await digest(file), width: viewport.width * 2, height: viewport.height * 2 };
       };
-      const capture = theme => captureDesktopTheme({ desktop, theme, name: botName, input,
+      const capture = theme => captureDesktopTheme({ desktop, theme, name: botName, workspaceId: bot.workspaceId, input,
         codexVersion: receipt.probes.codex?.result.version, screenshot, record: receipt.themes[theme] = {}, check });
       await capture('light');
       await desktop.page.evaluate(() => window.peerAgent.updateSettings({ appearance: { mode: 'dark' } }));
@@ -553,7 +553,7 @@ async function main() {
       if (codexHome && client && codexModels.length) {
         await exerciseLiveCodex({ client, bot, models: codexModels, work: project, dataHome,
           approvalFile: join(project, 'deny-sentinel.txt'), activity, until, check, receipt,
-          submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, botName, model, text),
+          submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, botName, bot.workspaceId, model, text),
           inspectOwned: async () => descendants(await processes(), receipt.desktop.nativePid),
           inspectProcesses: processes });
       } else {
