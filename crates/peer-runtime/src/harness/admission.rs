@@ -2,7 +2,7 @@
 //! proves confinement of an external process or that approvals are enforced.
 use super::RuntimeCatalog;
 use peer_protocol::runtime_harness::*;
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,8 +11,7 @@ pub enum HarnessRole {
     Worker,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct RuntimeDenied {
     pub code: &'static str,
     pub role: HarnessRole,
@@ -20,12 +19,97 @@ pub struct RuntimeDenied {
     pub version: Option<String>,
     pub blockers: Vec<RuntimeAdmissionDiagnostic>,
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeProbeDiagnostic<'a> {
+    pub stage: &'a str,
+    pub diagnostic_code: &'a str,
+}
+
+impl RuntimeDenied {
+    pub fn diagnostic(&self) -> Option<RuntimeProbeDiagnostic<'_>> {
+        self.blockers.iter().find_map(|blocker| {
+            let stage = blocker.missing_capability.strip_prefix("probe_")?;
+            Some(RuntimeProbeDiagnostic {
+                stage,
+                diagnostic_code: &blocker.code,
+            })
+        })
+    }
+
+    pub(super) fn with_probe_failure(mut self, code: Option<&str>, catalog_timeout: bool) -> Self {
+        if let Some(failure) = probe_failure(code, self.version.is_some(), catalog_timeout) {
+            self.blockers.push(failure);
+        }
+        self
+    }
+
+    pub(super) fn with_configured_diagnostic(self, catalog_timeout: bool) -> Self {
+        // Instance observation returns a probe error verbatim. Capability
+        // errors already have their own blockers and may also have a catalog timeout.
+        let code = match self.code {
+            "runtime_capability_mismatch" | "runtime_host_admission_unverified" => None,
+            code => Some(code),
+        };
+        self.with_probe_failure(code, catalog_timeout)
+    }
+}
+
+impl Serialize for RuntimeDenied {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let diagnostic = self.diagnostic();
+        let mut state =
+            serializer.serialize_struct("RuntimeDenied", 5 + usize::from(diagnostic.is_some()))?;
+        state.serialize_field("code", self.code)?;
+        state.serialize_field("role", &self.role)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("version", &self.version)?;
+        state.serialize_field("blockers", &self.blockers)?;
+        if let Some(diagnostic) = diagnostic {
+            state.serialize_field("diagnostic", &diagnostic)?;
+        }
+        state.end()
+    }
+}
+
+fn probe_failure(
+    code: Option<&str>,
+    version_observed: bool,
+    catalog_timeout: bool,
+) -> Option<RuntimeAdmissionDiagnostic> {
+    let (stage, code) = match code {
+        Some("runtime_stop_unconfirmed") if version_observed => {
+            ("cleanup", "runtime_stop_unconfirmed")
+        }
+        Some("runtime_stop_unconfirmed") => ("version_cleanup", "runtime_stop_unconfirmed"),
+        Some("runtime_invalid_version") => ("version", "runtime_version_unparseable"),
+        Some(code @ "runtime_version_unsupported") => ("version", code),
+        Some(code @ ("runtime_spawn_failed" | "runtime_probe_timeout")) if !version_observed => {
+            ("version", code)
+        }
+        Some(code) if version_observed => ("handshake", code),
+        Some(code) => ("resolve", code),
+        None if catalog_timeout => ("model_catalog", "runtime_model_catalog_timeout"),
+        None => return None,
+    };
+    Some(RuntimeAdmissionDiagnostic {
+        code: code.into(),
+        missing_capability: format!("probe_{stage}"),
+        reason: format!("Runtime probe failed during {stage}."),
+    })
+}
+
 impl RuntimeCatalog {
     pub async fn admit(binding: &RuntimeBinding, role: HarnessRole) -> Result<(), RuntimeDenied> {
         if binding.validate().is_err() || binding.kind == RuntimeKind::Peer {
             return Self::admit_observed(binding, role, None);
         }
-        Self::admit_observed(binding, role, Some(&Self::probe(binding.kind).await))
+        let (probe, catalog_timeout) =
+            super::process::observe_catalog_timeout(Self::probe(binding.kind)).await;
+        Self::admit_observed(binding, role, Some(&probe)).map_err(|denied| {
+            denied.with_probe_failure(None, catalog_timeout && probe.diagnostic.is_none())
+        })
     }
 
     /// Observe the same installation once for diagnostics and default-binding admission.
@@ -33,13 +117,52 @@ impl RuntimeCatalog {
         kind: RuntimeKind,
         role: HarnessRole,
     ) -> (RuntimeProbeResult, Result<(), RuntimeDenied>) {
-        let probe = Self::probe(kind).await;
+        let (probe, catalog_timeout) =
+            super::process::observe_catalog_timeout(Self::probe(kind)).await;
         let binding = RuntimeBinding {
             kind,
             ..RuntimeBinding::default()
         };
-        let admission = Self::admit_observed(&binding, role, Some(&probe));
+        let admission = Self::admit_observed(&binding, role, Some(&probe)).map_err(|denied| {
+            denied.with_probe_failure(None, catalog_timeout && probe.diagnostic.is_none())
+        });
         (probe, admission)
+    }
+
+    pub async fn probe_configured(
+        instance: &crate::manifest::FrozenRuntimeInstance,
+    ) -> (
+        peer_protocol::runtime_manifest::RuntimeInstanceProbeResult,
+        Option<RuntimeAdmissionDiagnostic>,
+    ) {
+        let (probe, catalog_timeout) =
+            super::process::observe_catalog_timeout(super::probe_instance(instance)).await;
+        let failure = probe_failure(
+            probe.observed.diagnostic.as_deref(),
+            probe.observed.version.is_some(),
+            catalog_timeout,
+        );
+        (probe, failure)
+    }
+
+    pub async fn admit_configured(
+        instance: &crate::manifest::FrozenRuntimeInstance,
+        binding: &RuntimeBinding,
+    ) -> Result<(), RuntimeDenied> {
+        let (admission, catalog_timeout) = super::process::observe_catalog_timeout(async {
+            match binding.kind {
+                RuntimeKind::Codex => super::admit_codex_instance(instance, binding)
+                    .await
+                    .map(drop),
+                RuntimeKind::ClaudeCode => super::admit_claude_instance(instance, binding)
+                    .await
+                    .map(drop),
+                RuntimeKind::Acp => super::admit_acp_instance(instance, binding).await,
+                RuntimeKind::Peer => Self::admit_observed(binding, HarnessRole::Direct, None),
+            }
+        })
+        .await;
+        admission.map_err(|denied| denied.with_configured_diagnostic(catalog_timeout))
     }
 
     pub(super) fn admit_observed(
@@ -156,19 +279,54 @@ impl RuntimeCatalog {
             None if !probe.admission_blockers.is_empty() => "runtime_capability_mismatch",
             None => "runtime_host_admission_unverified",
         };
+        let diagnostic = probe.diagnostic.as_deref();
         Err(RuntimeDenied {
             code,
             role,
             kind: binding.kind,
             version: probe.version,
             blockers: probe.admission_blockers,
-        })
+        }
+        .with_probe_failure(diagnostic, false))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_probe_failures_retain_phase_and_code_under_compatible_denial() {
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let mut probe = super::super::PeerBuiltinHarness::probe();
+        probe.kind = binding.kind;
+        probe.capabilities = None;
+        for (version, code, stage) in [
+            (None, "runtime_stop_unconfirmed", "version_cleanup"),
+            (Some("0.174.0"), "runtime_stop_unconfirmed", "cleanup"),
+            (None, "runtime_probe_timeout", "version"),
+            (Some("0.174.0"), "runtime_probe_timeout", "handshake"),
+            (None, "runtime_spawn_failed", "version"),
+            (None, "runtime_probe_unavailable", "resolve"),
+        ] {
+            probe.version = version.map(str::to_owned);
+            probe.diagnostic = Some(code.to_owned());
+            let denied =
+                RuntimeCatalog::admit_observed(&binding, HarnessRole::Direct, Some(&probe))
+                    .unwrap_err();
+            assert_eq!(denied.code, "runtime_probe_failed");
+            assert_eq!(denied.blockers[0].code, code);
+            let receipt = serde_json::json!(denied);
+            assert_eq!(
+                receipt["diagnostic"],
+                serde_json::json!({"stage":stage,"diagnosticCode":code})
+            );
+            assert_eq!(receipt["version"], serde_json::json!(version));
+        }
+    }
 
     #[test]
     fn codex_direct_requires_containment_even_with_a_verified_protocol() {
