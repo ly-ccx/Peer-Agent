@@ -2094,11 +2094,10 @@ pub(crate) fn compute_bot_list_session_lifecycle(
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
         && !matches!(opt_str(&plan["status"]), Some("failed" | "cancelled"))
         && opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_none();
-    let human_gate = if verification_active {
-        false
-    } else {
-        supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors)
-    };
+    let accepted = opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_some();
+    let human_gate = !verification_active
+        && !accepted
+        && supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors);
     let coord_facts = buckets.and_then(|b| coordination_facts_for_session(b, session_id));
     let coord_phase = coord_facts.as_ref().and_then(|cf| opt_str(&cf["phase"]));
     let obl_disp = buckets.and_then(|b| obligation_disposition_for_session(b, session_id));

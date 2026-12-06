@@ -201,16 +201,26 @@ async function usageModal(page, capture, record) {
     await period.selectOption(value);
     await page.waitForFunction(days => document.querySelectorAll('.usage-quota-modal .usage-quota-day').length === days, days);
   }
-  await modal.locator('.usage-quota-chart-headline strong').filter({ hasText: /≈/ }).waitFor();
-  record.overview = await modal.locator('.usage-quota-chart-headline strong').innerText();
-  const currencies = await modal.locator('.usage-quota-metric select option').allTextContents();
+  const headline = modal.locator('.usage-quota-chart-headline');
+  await headline.getByText(/订阅参考\s*≈/).waitFor();
+  record.overview = await headline.innerText();
+  assert.match(record.overview, /\$/);
+  assert.match(record.overview, /[¥￥]/);
+  const currency = modal.getByRole('combobox', { name: '图表币种' });
+  const currencies = await currency.locator('option').allTextContents();
   assert.deepEqual(currencies.sort(), ['CNY', 'USD']);
+  await currency.selectOption('CNY');
+  assert.ok(await modal.locator('[data-cost-basis="apiActualByCurrency"] [data-series]').count() > 0);
+  assert.equal(await modal.locator('[data-cost-basis="subscriptionEquivalentByCurrency"]').count(), 0);
+  await currency.selectOption('USD');
   const detailedDay = modal.locator('.usage-quota-day').filter({ has: page.locator('[data-cost-basis="subscriptionEquivalentByCurrency"] [data-series="codex"]') });
   await detailedDay.hover();
   const tooltip = modal.getByRole('tooltip');
   await tooltip.waitFor();
   record.tooltip = await tooltip.innerText();
   assert.match(record.tooltip, /Codex/);
+  assert.match(record.tooltip, /API 实耗/);
+  assert.match(record.tooltip, /订阅折算参考/);
   assert.match(record.tooltip, /≈/);
   record.modalGeometry = await modal.evaluate(el => ({
     overflow: [el, el.querySelector('.usage-quota-content'), el.querySelector('.usage-quota-nav')]
@@ -246,43 +256,51 @@ async function settingsTabs(page, record) {
 }
 
 async function usageBreakdown(page, record, { narrow = false } = {}) {
-  const table = page.locator('.usage-stats-panel .usage-stats-table').first();
+  const usage = page.locator('.usage-settings');
+  await usage.getByRole('tab', { name: '按模型', exact: true }).click();
+  const table = usage.getByRole('tabpanel').locator('.usage-stats-table');
   const row = table.locator('tbody tr').filter({ hasText: /gpt-5\.4/ }).first();
   const trigger = row.locator('.usage-breakdown__trigger');
   await trigger.waitFor();
   const readRow = () => row.evaluate(el => {
     const button = el.querySelector('.usage-breakdown__trigger');
-    const panel = document.getElementById(button.getAttribute('aria-controls'));
-    const css = getComputedStyle(panel);
-    const grid = panel.querySelector('dl');
-    const nested = [...panel.querySelectorAll('dl, .usage-breakdown__item')];
+    const content = document.getElementById(button.getAttribute('aria-controls'));
+    const panel = content.querySelector('.usage-breakdown__panel');
+    const css = panel && getComputedStyle(panel);
+    const grid = panel?.querySelector('dl');
+    const nested = [...(panel?.querySelectorAll('dl, .usage-breakdown__item') ?? [])];
     return {
       height: el.getBoundingClientRect().height,
-      expanded: button.getAttribute('aria-expanded') === 'true' && !panel.hidden,
+      expanded: button.getAttribute('aria-expanded') === 'true' && content.getAttribute('aria-hidden') === 'false',
       overflow: [el.closest('.usage-stats-table-wrap'), el.querySelector('.usage-stats-name'), panel, grid]
         .filter(Boolean).map(node => node.scrollWidth - node.clientWidth),
-      frame: [css.borderTopWidth, css.borderRightWidth, css.borderBottomWidth, css.borderLeftWidth],
+      frame: css && [css.borderTopWidth, css.borderRightWidth, css.borderBottomWidth, css.borderLeftWidth],
       nestedBorders: nested.filter(node => ['Top', 'Right', 'Bottom', 'Left'].some(side =>
         parseFloat(getComputedStyle(node)[`border${side}Width`]) > 0)).length,
-      text: panel.innerText,
+      text: panel?.innerText,
+      shadow: css?.boxShadow,
     };
   });
   if (narrow) {
     await trigger.click();
+    await row.locator('.llm-settings-disclosure[data-settled="true"]').waitFor();
     record.narrow = await readRow();
     assert.ok(record.narrow.expanded && record.narrow.height <= 156);
     assert.ok(record.narrow.overflow.every(px => px <= 0));
     assert.equal(record.narrow.nestedBorders, 0);
     await trigger.click();
+    await row.locator('.usage-breakdown__panel').waitFor({ state: 'detached' });
     assert.ok((await readRow()).height <= 68);
     return;
   }
   record.collapsed = await readRow();
   await trigger.click();
+  await row.locator('.llm-settings-disclosure[data-settled="true"]').waitFor();
   record.expanded = await readRow();
-  record.modelRows = await table.locator('tbody tr strong').allTextContents();
+  record.modelRows = await table.locator('.usage-model-name strong').allTextContents();
   record.contrast = await row.locator('strong, .usage-breakdown__trigger, dt, dd').evaluateAll(readContrast);
   await trigger.click();
+  await row.locator('.usage-breakdown__panel').waitFor({ state: 'detached' });
   record.restored = await readRow();
   assert.equal(record.collapsed.expanded, false);
   assert.ok(record.collapsed.height > 0 && record.collapsed.height <= 68, JSON.stringify(record));
@@ -292,6 +310,7 @@ async function usageBreakdown(page, record, { narrow = false } = {}) {
   assert.ok(record.expanded.overflow.every(px => px <= 0), JSON.stringify(record));
   assert.deepEqual(record.expanded.frame.slice(0, 3), ['0px', '0px', '0px']);
   assert.equal(record.expanded.nestedBorders, 0);
+  assert.equal(record.expanded.shadow, 'none');
   for (const model of [/gpt-5\.4/i, /deepseek/i, /codex/i]) {
     assert.ok(record.modelRows.some(name => model.test(name)), JSON.stringify(record));
   }

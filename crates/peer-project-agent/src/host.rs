@@ -2956,9 +2956,7 @@ impl NativeProjectHost {
                                         .recover_workspace(workspace_id, cancel, true),
                                 )
                                 .await?;
-                                let plans = self.supervisor.list_workspace_plans(workspace_id);
-                                let _ =
-                                    self.obligation_service().suspend_live(workspace_id, &plans);
+                                let _ = self.obligation_service().suspend_live(workspace_id);
                                 if let Some(ref conv_id) = conv_id_opt {
                                     self.pump_matter(workspace_id, conv_id);
                                     self.reconcile_deliveries(

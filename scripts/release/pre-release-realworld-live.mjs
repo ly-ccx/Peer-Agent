@@ -130,7 +130,12 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
       .find(row => row.card === 'agent_unavailable' && row.replyTo?.includes('input-' + id))?.meta,
     'Core model-admission refusal') : result;
     receipt.crossEngine = { requested: wrong, refusal: denial, actualModel: live.model, actualRuntime: live.runtimeKind };
-    assert.match(denial.errorCode ?? denial.code ?? '', /runtime_model_unavailable|MODEL_UNAVAILABLE/i);
+    assert.equal(denial.errorCode ?? denial.code, 'runtime_capability_mismatch');
+    const identity = denial.runtimeIdentity;
+    assert.equal(identity.runRuntimeKind, 'codex');
+    assert.equal(identity.model, wrong);
+    assert.ok(!(await recent()).some(row => row.runtimeIdentity?.attemptId === identity.attemptId
+      && row.runtimeProtocol?.phase === 'dispatch'), 'The cross-engine request reached the Codex harness');
     assert.ok(!observations(await readFile(ledger, 'utf8')).some(row => row.model === wrong && row.runtimeKind === 'codex'));
   });
 }

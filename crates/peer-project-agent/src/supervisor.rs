@@ -176,6 +176,9 @@ struct MaintenancePlanProjection {
     failure_log: Value,
     run_trace: Value,
     verification_report: Value,
+    delivery_handoff: Value,
+    worktree_cleanup: Value,
+    session_execution: Value,
 }
 
 #[derive(Debug, Default)]
@@ -1414,7 +1417,22 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        let plan = self.read_projection_plan(&summary.plan_id).ok();
+        let plan_path = self.plan_file(&summary.plan_id);
+        let settled = summary.status == "accepted"
+            && fs::symlink_metadata(&plan_path).is_ok_and(|meta| meta.len() > LARGE_PLAN_THRESHOLD);
+        let plan = settled
+            .then(|| {
+                crate::bot_search::read_plan_projection::<MaintenancePlanProjection>(&plan_path)
+                    .ok()
+            })
+            .flatten()
+            .filter(|plan| {
+                plan.result_acceptance["acceptedAt"]
+                    .as_str()
+                    .is_some_and(|at| !at.trim().is_empty())
+            })
+            .and_then(|plan| serde_json::to_value(plan).ok().map(Arc::new))
+            .or_else(|| self.read_projection_plan(&summary.plan_id).ok());
         if let Some(plan) = plan.as_ref() {
             started_at = plan["sessionExecution"]["startedAt"]
                 .as_str()
