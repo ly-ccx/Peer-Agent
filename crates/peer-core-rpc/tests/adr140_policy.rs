@@ -956,31 +956,33 @@ async fn adr140_g02_memory_off_can_compact_user_history_without_replaying_memory
         })
         .ok
     );
-    let at = now_iso();
-    for (id, role, kind, text) in [
-        (
-            "input-old",
-            "user",
-            "user_input",
+    f.host
+        .submit_user_input(
+            &f.workspace,
+            "old",
             "Earlier safe subject from the user",
-        ),
-        (
-            "reply-old",
-            "assistant",
-            "agent_reply",
-            "Old assistant text using alloy-sentinel",
-        ),
-    ] {
-        f.host
-            .conversations()
-            .append_message_idempotent(
-                &f.conversation,
-                &json!({"id": id, "role": role, "kind": kind, "content": text, "createdAt": at}),
-                &at,
-                None,
-            )
-            .unwrap();
-    }
+            None,
+        )
+        .unwrap();
+    f.host
+        .inputs()
+        .consume(&f.workspace, &f.conversation, f.host.conversations(), true)
+        .unwrap();
+    f.host
+        .inputs()
+        .mark_executed(&f.workspace, &["old".into()], &[], true)
+        .unwrap();
+    let at = now_iso();
+    f.host
+        .conversations()
+        .append_message_idempotent(
+            &f.conversation,
+            &json!({"id": "reply-old", "role": "assistant", "kind": "agent_reply",
+            "content": "Old assistant text using alloy-sentinel", "createdAt": at}),
+            &at,
+            None,
+        )
+        .unwrap();
     let server = start_http_mock_server(vec![
         Box::new(|_| {
             (

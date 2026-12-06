@@ -182,6 +182,7 @@ pub struct InteractionPage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadConversationOptions {
+    pub conversation_id: Option<String>,
     pub limit: Option<usize>,
     pub before: Option<String>,
     pub kinds: Option<Vec<String>>,
@@ -1441,9 +1442,28 @@ impl BotDirectory {
         verify_on_miss: bool,
     ) -> Result<InteractionPage, ProjectError> {
         retry_version_changed(|| {
-            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            let mut snapshot = self.active_profile_snapshot(workspace_id)?;
+            if let Some(id) = opts.conversation_id.as_deref() {
+                self.scope_direct_snapshot(&mut snapshot, id)?;
+            }
             self.read_interaction_window_once(&snapshot, limit, before, opts, verify_on_miss)
         })
+    }
+
+    fn scope_direct_snapshot(
+        &self,
+        snapshot: &mut ProfileSnapshot,
+        id: &str,
+    ) -> Result<(), ProjectError> {
+        self.conversations
+            .read_metadata(id)?
+            .metadata
+            .filter(|meta| {
+                crate::runtime_binding::direct_conversation_owned(&snapshot.profile, id, meta)
+            })
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        snapshot.profile.agent_conversation_id = Some(id.to_owned());
+        Ok(())
     }
 
     fn read_interaction_window_once(
@@ -1583,8 +1603,30 @@ impl BotDirectory {
         field: Option<&str>,
         offset: usize,
     ) -> Result<Value, ProjectError> {
+        self.read_scoped_interaction_fragment(
+            workspace_id,
+            None,
+            message,
+            attachment,
+            field,
+            offset,
+        )
+    }
+
+    pub fn read_scoped_interaction_fragment(
+        &self,
+        workspace_id: &str,
+        conversation: Option<&str>,
+        message: &str,
+        attachment: Option<&str>,
+        field: Option<&str>,
+        offset: usize,
+    ) -> Result<Value, ProjectError> {
         retry_version_changed(|| {
-            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            let mut snapshot = self.active_profile_snapshot(workspace_id)?;
+            if let Some(id) = conversation {
+                self.scope_direct_snapshot(&mut snapshot, id)?;
+            }
             let id = snapshot
                 .profile
                 .agent_conversation_id
@@ -1943,13 +1985,18 @@ impl BotDirectory {
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {
             let size = opts.limit.filter(|&l| l > 0).unwrap_or(50).min(100);
-            let pending = before.is_none().then(|| {
-                self.project_pending_inputs(
-                    workspace_id,
-                    &ConversationThreadTarget::MainChat,
-                    false,
-                )
-            });
+            let thread = opts
+                .conversation_id
+                .as_deref()
+                .and_then(|id| {
+                    self.profiles.read(workspace_id).map(|profile| {
+                        crate::host::conversation_runtime::thread_target(&profile, id)
+                    })
+                })
+                .unwrap_or(ConversationThreadTarget::MainChat);
+            let pending = before
+                .is_none()
+                .then(|| self.project_pending_inputs(workspace_id, &thread, false));
             let mut result = match self.read_interaction_window(
                 workspace_id,
                 size,
@@ -2041,11 +2088,24 @@ impl BotDirectory {
             return json!({ "ok": false, "code": "INVALID_INPUT" });
         }
 
-        let parent_messages =
-            match self.read_parent_messages(profile.agent_conversation_id.as_deref()) {
-                Ok(msgs) => msgs,
-                Err(err) => return json!({ "ok": false, "code": err.code }),
-            };
+        let conversation = if let Some(id) = opts.conversation_id.as_deref() {
+            match self.conversations.read_metadata(id) {
+                Ok(snapshot)
+                    if snapshot.metadata.as_ref().is_some_and(|meta| {
+                        crate::runtime_binding::direct_conversation_owned(&profile, id, meta)
+                    }) =>
+                {
+                    Some(id)
+                }
+                _ => return json!({"ok":false,"code":"NOT_FOUND"}),
+            }
+        } else {
+            profile.agent_conversation_id.as_deref()
+        };
+        let parent_messages = match self.read_parent_messages(conversation) {
+            Ok(msgs) => msgs,
+            Err(err) => return json!({ "ok": false, "code": err.code }),
+        };
 
         let projected_cards = match cards::project_workspace_cards(
             &self.data_home,

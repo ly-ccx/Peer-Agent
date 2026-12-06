@@ -54,7 +54,8 @@ export interface BotPendingInput {
   readonly inputId: string;
   readonly createdAt: string;
   readonly text: string;
-  readonly threadTarget: { readonly kind: 'main_chat' } | { readonly kind: 'matter'; readonly matterId: string };
+  readonly threadTarget: { readonly kind: 'main_chat' } | { readonly kind: 'matter'; readonly matterId: string }
+    | { readonly kind: 'direct'; readonly conversationId: string };
   readonly surface: 'desktop' | 'quick_chat' | 'tui' | 'remote';
 }
 

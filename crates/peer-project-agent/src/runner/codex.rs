@@ -60,10 +60,12 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if meta["workspaceId"] != opts.workspace_id
-            || profile.is_global()
-            || meta["role"] != "project_agent"
-            || profile.agent_conversation_id.as_deref() != Some(opts.conversation_id)
+        if profile.is_global()
+            || !crate::runtime_binding::direct_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            )
         {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
@@ -124,13 +126,8 @@ impl ProjectAgentRunner {
         // selection. Changes to labels, idle policy or other instances do
         // not invalidate a previously opened Codex thread.
         let settings = &instance.instance.settings;
-        let config_fingerprint = crate::sha256_json(&json!([
-            settings.manifest_id,
-            settings.auth_mode,
-            settings.binary_path,
-            settings.config_dir,
-            settings.launch_args,
-        ]));
+        let config_fingerprint =
+            crate::runtime_binding::instance_account_fingerprint(instance, &workspace);
         let instance_id = &settings.instance_id;
         let legacy_account = instance_id == "codex-default"
             && settings.binary_path.is_none()
@@ -169,6 +166,7 @@ impl ProjectAgentRunner {
             if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
+            let prompt = crate::runtime_binding::external_direct_prompt(&store, opts.conversation_id, input)?;
             if previous.as_ref().is_some_and(|identity| !same_instance(
                 identity, runtime_id, &config_fingerprint, legacy_account,
             )) {
@@ -227,7 +225,7 @@ impl ProjectAgentRunner {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
                     result = harness.drive(CodexOperation::Start {
-                        identity: Box::new(frozen.clone()), transcript: Box::new(transcript), input: input.text.clone(),
+                        identity: Box::new(frozen.clone()), transcript: Box::new(transcript), input: prompt,
                     }) => result.map_err(ProjectError::code)?,
                 };
                 let mut guard = tokio::time::interval(std::time::Duration::from_millis(100));

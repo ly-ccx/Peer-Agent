@@ -90,7 +90,7 @@ pub use conversation_execution::{
     ConversationClaimFailure, ConversationExecutionToken, ConversationHookRecord,
     ConversationMetadataPublication, ConversationRecovery, ConversationUsageReceipt,
     EmptyConversationClaim, NewConversationExecution, conversation_hook_observation,
-    conversation_hook_process,
+    conversation_hook_process, is_project_direct_conversation,
 };
 mod goal;
 mod goal_source;

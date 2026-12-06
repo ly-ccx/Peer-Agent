@@ -55,11 +55,44 @@ impl From<MatterStoreError> for MatterError {
 pub type Result<T> = std::result::Result<T, MatterError>;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", content = "matterId", rename_all = "snake_case")]
+#[serde(from = "ConversationThreadWire", into = "ConversationThreadWire")]
 pub enum ConversationThreadTarget {
     #[default]
     MainChat,
     Matter(String),
+    Direct(String),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum ConversationThreadWire {
+    MainChat,
+    Matter { matter_id: String },
+    Direct { conversation_id: String },
+}
+
+impl From<ConversationThreadWire> for ConversationThreadTarget {
+    fn from(wire: ConversationThreadWire) -> Self {
+        match wire {
+            ConversationThreadWire::MainChat => Self::MainChat,
+            ConversationThreadWire::Matter { matter_id } => Self::Matter(matter_id),
+            ConversationThreadWire::Direct { conversation_id } => Self::Direct(conversation_id),
+        }
+    }
+}
+
+impl From<ConversationThreadTarget> for ConversationThreadWire {
+    fn from(target: ConversationThreadTarget) -> Self {
+        match target {
+            ConversationThreadTarget::MainChat => Self::MainChat,
+            ConversationThreadTarget::Matter(matter_id) => Self::Matter { matter_id },
+            ConversationThreadTarget::Direct(conversation_id) => Self::Direct { conversation_id },
+        }
+    }
 }
 
 impl ConversationThreadTarget {
@@ -67,10 +100,14 @@ impl ConversationThreadTarget {
         matches!(self, Self::MainChat)
     }
 
+    pub(crate) fn is_direct(&self) -> bool {
+        !matches!(self, Self::Matter(_))
+    }
+
     pub(crate) fn conversation<'a>(&'a self, main: &'a str) -> &'a str {
         match self {
             Self::MainChat => main,
-            Self::Matter(id) => id,
+            Self::Matter(id) | Self::Direct(id) => id,
         }
     }
 }

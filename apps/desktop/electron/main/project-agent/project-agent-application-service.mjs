@@ -628,6 +628,7 @@ export function createProjectAgentApplicationService({
       const rpc = operation === 'read'
         ? classicCoreBridge.projectBotReadInputDraft(payload)
         : classicCoreBridge.projectBotWriteInputDraft(payload);
+      if (payload.conversationId !== undefined) return rpc;
       return rpc.then(res => (
         res?.code === 'RESOURCE_FEEDBACK_HOST_REQUIRED'
           || (operation === 'read' && res?.code === 'DRAFT_TOO_LARGE_FOR_RPC')
@@ -635,6 +636,7 @@ export function createProjectAgentApplicationService({
           : res
       ));
     }
+    if (payload?.conversationId !== undefined) return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
     if (!['desktop', 'quick_chat', 'tui'].includes(payload?.surface) || !directory.hasActiveBot(payload?.workspaceId)) return { ok: false, code: 'NOT_FOUND' };
     return inputDrafts[operation](payload);
   }
@@ -647,7 +649,7 @@ export function createProjectAgentApplicationService({
 
   async function submitInput(payload = {}) {
     if (!open()) return disabled();
-    if (payload.runtimeOverride !== undefined && !rustBotHostActive()) return { ok: false, code: 'peer_core_not_ready' };
+    if ((payload.runtimeOverride !== undefined || payload.conversationId !== undefined) && !rustBotHostActive()) return { ok: false, code: 'peer_core_not_ready' };
     const override = payload.runtimeOverride === undefined ? {} : { runtimeOverride: payload.runtimeOverride };
     try {
       if (Array.isArray(payload.resourceFeedback) && payload.resourceFeedback.some(row => row?.selection?.kind === 'design')) {
@@ -670,6 +672,7 @@ export function createProjectAgentApplicationService({
       if (rustBotHostActive()) {
         if (
           payload.matterId === undefined
+          && payload.conversationId === undefined
           && Array.isArray(payload.resourceFeedback)
           && payload.resourceFeedback.length > 0
           && typeof inputQueue?.submitInput === 'function'
@@ -736,6 +739,7 @@ export function createProjectAgentApplicationService({
           workspaceId: payload.workspaceId,
           ...(payload.inputId ? { inputId: payload.inputId } : {}),
           ...(payload.matterId === undefined ? {} : { matterId: payload.matterId }),
+          ...(payload.conversationId === undefined ? {} : { conversationId: payload.conversationId }),
           surface: rpcSurface,
           text: payload.text,
           ...(payload.anchorRefs ? { anchorRefs: payload.anchorRefs } : {}),
@@ -815,6 +819,9 @@ export function createProjectAgentApplicationService({
 
   function readConversation(payload = {}) {
     if (!open()) return disabled();
+    if (payload.conversationId !== undefined && !classicCoreBridge?.isAvailable?.()) {
+      return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
+    }
     if (payload.matterId !== undefined) {
       if (typeof payload.matterId !== 'string' || !payload.matterId.trim()) return { ok: false, code: 'INVALID_INPUT' };
       if (!classicCoreBridge?.isAvailable?.()) return { ok: false, code: 'MATTER_UNAVAILABLE' };
@@ -854,8 +861,11 @@ export function createProjectAgentApplicationService({
       const recovery = status?.status === 'failed' ? projectBotRecoveryStatus(status.error, status.phase)
         : !page?.ok && page?.code?.startsWith('coordination_') ? projectBotRecoveryStatus(page.code) : null;
       if (!page?.ok) return { ...page, recovery };
-      try { return { ...page, recovery, activity: readActivity(payload.workspaceId) }; }
-      catch { return { ...page, recovery, activity: null }; }
+      try {
+        const activity = readActivity(payload.workspaceId);
+        const conversationId = page.threadRuntime?.conversationId ?? payload.conversationId;
+        return { ...page, recovery, activity: !conversationId || activity?.conversationId === conversationId ? activity : null };
+      } catch { return { ...page, recovery, activity: null }; }
     };
     return result && typeof result.then === 'function' ? result.then(decorate) : decorate(result);
   }
@@ -1651,6 +1661,8 @@ export function createProjectAgentApplicationService({
       if (!rustBotHostActive()) return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
       return globalBotRpc('projectBotNewConversation', payload);
     },
+    conversationHandoffPreview: payload => open() ? globalBotRpc('projectConversationHandoffPreview', payload) : disabled(),
+    conversationHandoffCommit: payload => open() ? globalBotRpc('projectConversationHandoffCommit', payload) : disabled(),
     ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),
     globalPreferencesGet: () => globalBotRpc('projectBotGlobalPreferencesGet'),
     globalPreferencesUpdate: payload => globalBotRpc('projectBotGlobalPreferencesUpdate', payload),

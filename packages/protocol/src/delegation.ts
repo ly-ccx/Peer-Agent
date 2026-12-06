@@ -470,6 +470,7 @@ export type ProjectInputAttachment = {
 );
 
 export interface ProjectInput {
+  readonly lockedRuntime?: import('./project.js').LockedConversationRuntime;
   readonly runtimeOverride?: import('./project.ts').RuntimeBinding;
   readonly inputId: string;
   readonly workspaceId: string;
@@ -485,6 +486,9 @@ export interface ProjectInput {
 
 /** Existing durable input receipt. A later handoff can fail after input was saved. */
 export interface ProjectAgentSubmitInputResult {
+  readonly lockedInstanceId?: string;
+  readonly lockedKind?: import('./project.js').RuntimeKind;
+  readonly recovery?: string;
   readonly ok: boolean;
   readonly code?: string;
   readonly message?: string;

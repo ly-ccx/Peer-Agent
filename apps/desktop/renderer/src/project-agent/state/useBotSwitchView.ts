@@ -1,17 +1,18 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
-import { botSwitchViewCache, type BotSwitchSections, type BotSwitchSlot } from './botSwitchViewCache';
+import { botSwitchViewCache, directConversationViewCache, type BotSwitchSections, type BotSwitchSlot } from './botSwitchViewCache';
 
 export const BotSwitchScope = createContext<BotSwitchSlot | null>(null);
 const emptySubscribe = () => () => {};
 const emptyGeneration = () => 0;
 
-export function useSelectedBotSwitchView(workspaceId: string | null, conversationId: string | undefined) {
+export function useSelectedBotSwitchView(workspaceId: string | null, conversationId: string | undefined, separateThread = false) {
+  const cache = separateThread ? directConversationViewCache : botSwitchViewCache;
   const slot = useMemo(() => {
     if (!workspaceId) return null;
     const identity = { workspaceId, conversationId };
-    return botSwitchViewCache.lookup(identity) ?? botSwitchViewCache.create(identity);
-  }, [workspaceId, conversationId]);
-  useLayoutEffect(() => { if (slot) botSwitchViewCache.visit(slot); }, [slot]);
+    return cache.lookup(identity) ?? cache.create(identity);
+  }, [cache, workspaceId, conversationId]);
+  useLayoutEffect(() => { if (slot) cache.visit(slot); }, [cache, slot]);
   const generation = useSyncExternalStore(slot?.subscribe ?? emptySubscribe, slot?.generation ?? emptyGeneration);
   return { slot, generation };
 }

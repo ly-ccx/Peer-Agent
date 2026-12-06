@@ -177,13 +177,15 @@ export interface PendingBotInput {
 export function mergePendingInputs(
   host: readonly import('@peer-agent/protocol').BotPendingInput[],
   local: readonly PendingBotInput[],
-  matterId?: string,
+  thread: import('@peer-agent/protocol').BotPendingInput['threadTarget'] = { kind: 'main_chat' },
 ): PendingBotInput[] {
   const localById = new Map(local.map(item => [item.inputId, item]));
   const merged = new Map<string, PendingBotInput>();
   for (const item of host) {
     const target = item.threadTarget;
-    if (matterId === undefined ? target.kind !== 'main_chat' : target.kind !== 'matter' || target.matterId !== matterId) continue;
+    if (target.kind !== thread.kind
+      || (thread.kind === 'matter' && target.kind === 'matter' && thread.matterId !== target.matterId)
+      || (thread.kind === 'direct' && target.kind === 'direct' && thread.conversationId !== target.conversationId)) continue;
     const optimistic = localById.get(item.inputId);
     merged.set(item.inputId, {
       quoteRefs: [],

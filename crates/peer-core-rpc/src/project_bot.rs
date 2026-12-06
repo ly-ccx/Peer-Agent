@@ -676,7 +676,13 @@ pub fn handle_access_read(ctx: &ServerContext, params_val: Value) -> Result<Valu
     let (Some(ws), Some(prof)) = (ws_opt, profile.as_ref()) else {
         return Ok(ok_fail("OUT_OF_SCOPE"));
     };
-    if root {
+    if root
+        || meta.is_some_and(|meta| {
+            prof.agent_conversation_id
+                .as_deref()
+                .is_some_and(|root| peer_store::is_project_direct_conversation(meta, ws, root))
+        })
+    {
         return Ok(read_workspace_access_policy(data_home, ws));
     }
 

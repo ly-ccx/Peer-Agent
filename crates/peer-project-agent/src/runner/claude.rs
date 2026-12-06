@@ -36,10 +36,12 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if meta["workspaceId"] != opts.workspace_id
-            || meta["role"] != "project_agent"
-            || profile.is_global()
-            || profile.agent_conversation_id.as_deref() != Some(opts.conversation_id)
+        if profile.is_global()
+            || !crate::runtime_binding::direct_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            )
         {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
@@ -79,13 +81,8 @@ impl ProjectAgentRunner {
         } else {
             &settings.instance_id
         };
-        let fingerprint = crate::sha256_json(&json!([
-            settings.manifest_id,
-            settings.auth_mode,
-            settings.binary_path,
-            settings.config_dir,
-            settings.launch_args,
-        ]));
+        let fingerprint =
+            crate::runtime_binding::instance_account_fingerprint(&selection.instance, &workspace);
         let same_instance = |identity: &RuntimeFrozenIdentity| {
             identity.run_runtime_kind == RuntimeKind::ClaudeCode
                 && identity.runtime_instance_id == runtime_id
@@ -156,6 +153,11 @@ impl ProjectAgentRunner {
             if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
+            let prompt = crate::runtime_binding::external_direct_prompt(
+                &store,
+                opts.conversation_id,
+                input,
+            )?;
             if !same_instance(&frozen) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
@@ -241,7 +243,7 @@ impl ProjectAgentRunner {
                         .map_err(|err| ProjectError::code(err.0))?,
                 );
                 driver
-                    .start(frozen.clone(), transcript(), &input.text)
+                    .start(frozen.clone(), transcript(), &prompt)
                     .await
                     .map_err(ProjectError::code)?;
                 loop {

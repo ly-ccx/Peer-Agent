@@ -199,16 +199,73 @@ export interface DelegatedTaskContract {
 export interface ContextHandoffPack {
   readonly packVersion: number;
   readonly sourceRuntimeInstanceId: string;
-  readonly sourceRuntimeKind: RuntimeKind;
+  readonly sourceRuntimeKind: RuntimeKind | null;
   readonly sourceAttemptId: string | null;
   readonly matterId: string | null;
   readonly currentGoal: string;
   readonly decisions: readonly string[];
   readonly touchedFiles: readonly string[];
+  readonly fileRevisions?: Readonly<Record<string, string>>;
   readonly recentTurnsSummary: string;
   readonly openQuestions: readonly string[];
   readonly sourceLinks: readonly string[];
 }
+
+export interface ConversationHandoffOrigin {
+  readonly sourceConversationId: string;
+  readonly sourceTitle: string;
+  readonly sourceInstanceId: string;
+  readonly sourceKind: RuntimeKind | null;
+  readonly packBytes: number;
+  readonly createdAt: string;
+}
+
+export interface LockedConversationRuntime {
+  readonly kind: RuntimeKind;
+  readonly instanceId: string;
+  readonly manifestId: string;
+  readonly accountScopeFingerprint: string;
+  readonly lockedAt: string;
+  readonly handoffOrigin?: ConversationHandoffOrigin;
+}
+
+export interface DirectConversationRuntime {
+  readonly conversationId?: string;
+  readonly runtimeState: 'empty' | 'locked' | 'unavailable' | 'legacy_mixed_readonly';
+  readonly lockedRuntime?: LockedConversationRuntime;
+  readonly runtimeCandidate?: RuntimeBinding | null;
+  readonly runtimeDiagnostic?: string;
+  readonly handoffDestinationId?: string | null;
+}
+
+export interface ConversationHandoffPreviewRequest {
+  readonly workspaceId: string;
+  readonly sourceConversationId: string;
+  readonly targetInstanceId: string;
+  readonly targetModel?: string;
+  readonly targetEffort?: string;
+}
+
+export interface ConversationHandoffCommitRequest extends ConversationHandoffPreviewRequest {
+  readonly operationId: string;
+  readonly sourceRevision: string;
+  readonly targetRevision?: number;
+}
+
+export type ConversationHandoffPreviewResult =
+  | { readonly ok: true; readonly version: 1; readonly sourceRevision: string;
+    readonly settled: boolean; readonly blockers: readonly string[];
+    readonly pack: ContextHandoffPack | null; readonly byteLength: number | null; readonly truncated: boolean;
+    readonly targetAdmission: { readonly admitted: boolean; readonly revision?: number; readonly code?: string; readonly diagnostic?: string } }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+export type ConversationHandoffCommitResult =
+  | { readonly ok: true; readonly version: 1; readonly conversationId: string; readonly lockedRuntime: LockedConversationRuntime }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
+
+export type CreateDirectConversationResult =
+  | { readonly ok: true; readonly created: true; readonly conversationId: string }
+  | { readonly ok: false; readonly code: string; readonly message?: string };
 
 export interface BotProfile {
   readonly runtimeBinding?: RuntimeBinding;

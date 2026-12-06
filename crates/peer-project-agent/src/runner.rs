@@ -3671,6 +3671,14 @@ impl ProjectAgentRunner {
             )}));
             committed_message_ids.push(None);
         }
+        if let Some(context) = crate::runtime_binding::first_handoff_context(
+            &conv_store,
+            opts.conversation_id,
+            opts.user_inputs.first(),
+        )? {
+            live_messages.push(json!({"role":"user","content":context}));
+            committed_message_ids.push(None);
+        }
         if opts.kind == "user" && !opts.user_inputs.is_empty() {
             for inp in opts.user_inputs {
                 let anchor_id = format!("input-{}", inp.input_id);

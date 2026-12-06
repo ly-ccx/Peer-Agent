@@ -38,8 +38,8 @@ export function RuntimeEnginePicker({ entries, selected, defaultId, zh, compact,
     });
   if (followDefault) options.unshift({ value: inherited, label });
   return <Dropdown className="bot-composer-runtime-picker" menuPlacement={compact ? 'up' : 'down'}
-    menuLabel={compact ? (zh ? '本轮执行引擎' : 'Engine for this turn') : undefined}
-    ariaLabel={compact ? (zh ? '本轮执行引擎' : 'Engine for this turn') : (zh ? '执行引擎' : 'Execution engine')}
+    menuLabel={compact ? (zh ? '首发后锁定本对话引擎' : 'Sending the first message locks the engine') : undefined}
+    ariaLabel={compact ? (zh ? '对话引擎' : 'Conversation engine') : (zh ? '新对话默认引擎' : 'Default engine for new chats')}
     prefix={prefix}
     triggerLabel={followDefault?.selected ? label : selected ? runtimeDisplayName(selected, zh) : (zh ? '执行引擎' : 'Execution engine')}
     value={followDefault?.selected ? inherited : selected?.instance.instanceId ?? ''}
