@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { prepareCodexHome } from './pre-release-realworld-live.mjs';
+import { codexStopSnapshot, prepareCodexHome } from './pre-release-realworld-live.mjs';
 import {
   finderEnvironment, finishReceipt, longMainStalls, newReceipt, parseOptions, processRows, recordCheck, rejectOverrides, releaseSized,
 } from './pre-release-realworld-gate.mjs';
@@ -57,6 +57,20 @@ test('ps metrics parse elapsed CPU time, RSS and a bundle path containing spaces
   assert.deepEqual(processRows(' 222  111  222  6100  1:14.20 /tmp/Peer Agent.app/peer-native core --daemon\n'), [
     { pid: 222, ppid: 111, pgid: 222, rssKiB: 6100, cpuSeconds: 74.2, command: '/tmp/Peer Agent.app/peer-native core --daemon' },
   ]);
+});
+
+test('Stop timing requires the real sleep descendant of the verified Codex app-server', () => {
+  const executable = { target: '/test/bin/codex', isolatedPath: '/isolation/bin/codex' };
+  const rows = processRows([
+    '10 1 10 1 0.01 /bin/sh -c trap TERM; /bin/sleep 0.05; peer-runtime-guardian /test/bin/codex app-server --stdio',
+    '11 10 10 1 0.01 /test/bin/codex app-server --stdio',
+    '12 10 10 1 0.01 /bin/sleep 12',
+    '13 1 13 1 0.01 /test/bin/codex --version',
+    '14 11 14 1 0.01 /bin/zsh -lc /bin/sleep 12',
+  ].join('\n'));
+  assert.equal(codexStopSnapshot(rows, executable), null);
+  const sleep = processRows('15 14 14 1 0.01 /bin/sleep 12')[0];
+  assert.deepEqual(codexStopSnapshot([...rows, sleep], executable).map(row => row.pid), [10, 11, 12, 14, 15]);
 });
 
 test('main diagnostics use the shipped slow timer and event-loop formats', () => {

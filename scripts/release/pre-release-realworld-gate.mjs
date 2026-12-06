@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { releaseScale, seedDirtyData } from './pre-release-realworld-data.mjs';
-import { botActivityFeed, exerciseLiveCodex, prepareCodexHome } from './pre-release-realworld-live.mjs';
+import { botActivityFeed, descendants, exerciseLiveCodex, prepareCodexHome } from './pre-release-realworld-live.mjs';
 
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -253,15 +253,6 @@ export function processRows(text) {
       .reduce((total, unit, index) => total + Number(unit) * [1, 60, 3600, 86400][index], 0);
     return [{ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), rssKiB: Number(rss), cpuSeconds, command }];
   });
-}
-function descendants(rows, parent) {
-  const owned = new Set([parent]);
-  let count;
-  do {
-    count = owned.size;
-    for (const row of rows) if (owned.has(row.ppid)) owned.add(row.pid);
-  } while (owned.size !== count);
-  return rows.filter(row => row.pid !== parent && owned.has(row.pid));
 }
 const processes = async () => processRows((await run('/bin/ps', ['-axww', '-o', 'pid=,ppid=,pgid=,rss=,time=,command='])).stdout);
 
@@ -552,7 +543,7 @@ async function main() {
       const codexModels = receipt.probes.codex?.result.capabilities?.models ?? [];
       if (codexHome && client && codexModels.length) {
         await exerciseLiveCodex({ client, bot, conversationId: receipt.themes.dark.composer.conversationId,
-          models: codexModels, work: project, dataHome,
+          models: codexModels, codexExecutable: receipt.environment.externalCliLinks.codex, work: project, dataHome,
           approvalFile: join(project, 'deny-sentinel.txt'), activity, until, check, receipt,
           submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, model, text),
           inspectOwned: async () => descendants(await processes(), receipt.desktop.nativePid),
