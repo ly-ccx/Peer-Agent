@@ -1,5 +1,5 @@
 use crate::{
-    ApprovalReceipt, ApprovalTicket, Error, Result,
+    ApprovalReceipt, ApprovalTicket, D3Change, D3Delta, D3Entity, D3Snapshot, Error, Result,
     pairing::{decode, encode},
     valid_id,
 };
@@ -286,6 +286,91 @@ impl OfflineMirror {
         Ok(cursor)
     }
 
+    pub fn structured_projection(&self, host: Option<&str>) -> Result<Vec<Hosted<D3Entity>>> {
+        if host.is_some_and(|host| !valid_id(host)) {
+            return Err(Error::Invalid);
+        }
+        let db = self.db.lock().map_err(|_| Error::Offline)?;
+        projections(&db, host, "d3")
+    }
+
+    pub(crate) fn apply_d3_snapshot(
+        &self,
+        host: &str,
+        snapshot: D3Snapshot,
+        now: u64,
+    ) -> Result<SyncCursor> {
+        self.apply_d3(host, now, |tx, cursor| {
+            if snapshot.event_seq < cursor.last_seen_seq {
+                return Err(Error::Conflict);
+            }
+            let stored = projections::<D3Entity>(tx, Some(host), "d3")?;
+            for row in stored {
+                remove_entity(tx, host, &row.value.key())?;
+            }
+            for entity in snapshot.entities {
+                store_entity(tx, host, &entity)?;
+            }
+            Ok(snapshot.event_seq)
+        })
+    }
+
+    pub(crate) fn apply_d3_delta(
+        &self,
+        host: &str,
+        delta: D3Delta,
+        now: u64,
+    ) -> Result<SyncCursor> {
+        self.apply_d3(host, now, |tx, cursor| {
+            let mut seq = cursor.last_seen_seq;
+            if delta.since_event_seq > seq || delta.events.len() > MAX_BATCH_EVENTS {
+                return Err(Error::SyncGap { expected: seq + 1 });
+            }
+            for event in delta.events {
+                if event.event_seq <= seq {
+                    continue;
+                }
+                if event.event_seq != seq + 1 {
+                    return Err(Error::SyncGap { expected: seq + 1 });
+                }
+                match event.change {
+                    D3Change::Upsert(entity) => store_entity(tx, host, &entity)?,
+                    D3Change::Remove(key) => remove_entity(tx, host, &key)?,
+                }
+                seq = event.event_seq;
+            }
+            if delta.event_seq > seq {
+                return Err(Error::SyncGap { expected: seq + 1 });
+            }
+            Ok(seq)
+        })
+    }
+
+    fn apply_d3(
+        &self,
+        host: &str,
+        now: u64,
+        edit: impl FnOnce(&Transaction<'_>, &SyncCursor) -> Result<u64>,
+    ) -> Result<SyncCursor> {
+        if !valid_id(host) {
+            return Err(Error::Invalid);
+        }
+        let mut db = self.db.lock().map_err(|_| Error::Offline)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut cursor = cursor(&tx, host)?;
+        cursor.last_seen_seq = edit(&tx, &cursor)?;
+        cursor.last_synced_at_ms = Some(now.max(cursor.last_synced_at_ms.unwrap_or_default()));
+        tx.execute(
+            "INSERT INTO remote_hosts VALUES (?1,?2,?3)
+             ON CONFLICT(host_id) DO UPDATE SET last_seen_seq=excluded.last_seen_seq,
+               last_synced_at_ms=excluded.last_synced_at_ms",
+            params![host, cursor.last_seen_seq, cursor.last_synced_at_ms],
+        )?;
+        tx.commit()?;
+        self.changed();
+        Ok(cursor)
+    }
+
     pub fn archive_approval(
         &self,
         host_id: &str,
@@ -517,6 +602,71 @@ fn cursor(db: &Connection, host: &str) -> Result<SyncCursor> {
         last_seen_seq,
         last_synced_at_ms,
     })
+}
+
+fn legacy_projection(entity: &D3Entity) -> (&str, &str, &str, &str) {
+    match entity {
+        D3Entity::Bot(row) => ("colleague", &row.workspace_id, &row.name, &row.status),
+        D3Entity::Conversation(row) => (
+            "conversation",
+            &row.conversation_id,
+            &row.title,
+            &row.runtime_state,
+        ),
+        D3Entity::Matter(row) => ("matter", &row.matter_id, &row.title, &row.status),
+        D3Entity::Message(row) => ("message", &row.message.message_id, "", ""),
+        D3Entity::Runtime(row) => (
+            "runtime",
+            &row.instance_id,
+            &row.instance_id,
+            &row.manifest_id,
+        ),
+        D3Entity::Approval(row) => ("pending", &row.ticket.approval_ticket_id, "", ""),
+        D3Entity::Ledger(_) => ("ledger", "ledger", "", ""),
+    }
+}
+
+fn store_entity(tx: &Transaction<'_>, host: &str, entity: &D3Entity) -> Result<()> {
+    let (kind, id, title, detail) = legacy_projection(entity);
+    match entity {
+        D3Entity::Message(row) => {
+            tx.execute(
+                "INSERT INTO remote_messages VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(host_id,bot_id,message_id) DO UPDATE SET body=excluded.body,seq=excluded.seq",
+                params![host, row.message.bot_id, row.message.message_id, row.created_at_ms, bounded(&row.message)?],
+            )?;
+        }
+        D3Entity::Approval(row) => cache(tx, host, kind, id, &row.ticket)?,
+        D3Entity::Ledger(row) => cache(tx, host, kind, id, row)?,
+        _ => cache(
+            tx,
+            host,
+            kind,
+            id,
+            &Projection {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+            },
+        )?,
+    }
+    cache(tx, host, "d3", &entity.key(), entity)
+}
+
+fn remove_entity(tx: &Transaction<'_>, host: &str, key: &str) -> Result<()> {
+    if let Some(entity) = cached::<D3Entity>(tx, host, "d3", key)? {
+        let (kind, id, _, _) = legacy_projection(&entity);
+        if let D3Entity::Message(row) = entity {
+            tx.execute(
+                "DELETE FROM remote_messages WHERE host_id=?1 AND bot_id=?2 AND message_id=?3",
+                params![host, row.message.bot_id, row.message.message_id],
+            )?;
+        } else {
+            remove(tx, host, kind, id)?;
+        }
+        remove(tx, host, "d3", key)?;
+    }
+    Ok(())
 }
 
 fn project(tx: &Transaction<'_>, host: &str, event: &Event) -> Result<()> {

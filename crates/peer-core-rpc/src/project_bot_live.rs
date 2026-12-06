@@ -1468,7 +1468,19 @@ pub async fn handle_decide_approval(
         .await
 }
 
-async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub(crate) async fn handle_remote_approval(
+    ctx: &ServerContext,
+    params: Value,
+    authorize: impl FnOnce(&Value) -> Result<Value, &'static str>,
+) -> Result<Value, RpcError> {
+    vault_approval::decide_remote(ctx, params, authorize).await
+}
+
+async fn decide_approval_legacy(
+    ctx: &ServerContext,
+    params: Value,
+    expected: Option<&Value>,
+) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -1500,6 +1512,10 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
         Some(row) => row,
         None => return Ok(ok_fail("NOT_FOUND")),
     };
+
+    if expected.is_some_and(|expected| expected != &current) {
+        return Ok(ok_fail("APPROVAL_STALE_REVISION"));
+    }
 
     if decision == "approved"
         && upload_approval(&current)

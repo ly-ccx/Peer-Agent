@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Native binding with typed snapshots and transport/secure-hardware callbacks.
+mod d3;
 mod view;
 
 use peer_client_core as core;
@@ -11,6 +12,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub use d3::*;
 pub use view::*;
 
 uniffi::setup_scaffolding!();
@@ -50,7 +52,7 @@ impl From<core::Error> for MobileError {
             core::Error::PairingUnavailable => Self::PairingUnavailable,
             core::Error::Revoked => Self::Revoked,
             core::Error::Offline => Self::Offline,
-            core::Error::Conflict => Self::Conflict,
+            core::Error::Conflict | core::Error::Rejected(_) => Self::Conflict,
             core::Error::SyncGap { expected } => Self::SyncGap { expected },
             core::Error::Storage(_) => Self::Storage,
             core::Error::Random => Self::Random,

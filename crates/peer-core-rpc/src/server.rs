@@ -911,7 +911,7 @@ impl CoreEngine {
         let remote_access = daemon_meta.as_ref().and_then(|_| {
             crate::remote_access_rpc::RemoteAccess::open(&config.data_home, shutdown.clone()).ok()
         });
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             config,
             started_at: Instant::now(),
             hub,
@@ -933,7 +933,45 @@ impl CoreEngine {
             active_background,
             background_done,
             local_thread: Mutex::new(Some(local_thread)),
-        }))
+        });
+        if let Some(access) = &engine.remote_access {
+            access.bind_core(Arc::downgrade(&engine));
+        }
+        Ok(engine)
+    }
+
+    /// The Noise adapter can reuse Core project operations without becoming a local RPC client.
+    pub(crate) async fn remote_project_operation(
+        self: &Arc<Self>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let (lane, handler) = project_io::operation(method, &params)
+            .ok_or_else(|| RpcError::method_not_found(method))?;
+        self.project_io
+            .run(
+                self.context_for_client(0),
+                method.into(),
+                lane,
+                params,
+                handler,
+            )
+            .await
+    }
+
+    pub(crate) async fn remote_computer_use_stop(self: &Arc<Self>) -> Result<Value, RpcError> {
+        let service = Arc::clone(&self.computer_use);
+        let shutdown = self.shutdown.clone();
+        tokio::task::spawn_blocking(move || {
+            service.handle(
+                "computerUse.emergencyStop",
+                json!({"version": 1}),
+                0,
+                &shutdown,
+            )
+        })
+        .await
+        .map_err(|_| RpcError::internal_error("Computer Use host unavailable"))?
     }
 
     pub fn is_draining(&self) -> bool {

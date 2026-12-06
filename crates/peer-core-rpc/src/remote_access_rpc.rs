@@ -1,10 +1,15 @@
 //! Daemon-owned administration and consent for the mobile Noise transport.
 //! Remote sockets never enter the privileged local JSON-RPC dispatcher.
 
+mod business;
+mod projection;
 mod relay;
 mod session;
 mod store;
 mod transport;
+
+#[cfg(test)]
+mod business_tests;
 
 use crate::RpcError;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -19,7 +24,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use store::{GrantStore, RouteRecord, Store};
@@ -190,6 +195,8 @@ struct Network {
 /// against a transport generation change without holding a lock across I/O.
 pub(crate) struct RemoteAccess {
     store: Arc<Store>,
+    core: OnceLock<Weak<crate::server::CoreEngine>>,
+    projection: AsyncMutex<projection::Journal>,
     registry: HostPairingRegistry,
     host_id: String,
     public_key: String,
@@ -231,6 +238,8 @@ impl RemoteAccess {
             .map_err(io::Error::other)?;
         Ok(Arc::new(Self {
             store,
+            core: OnceLock::new(),
+            projection: AsyncMutex::new(projection::Journal::open(home)),
             registry,
             host_id,
             public_key,
@@ -244,6 +253,10 @@ impl RemoteAccess {
             started_at: Instant::now(),
             unix_ms_at_start: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
         }))
+    }
+
+    pub(crate) fn bind_core(&self, core: Weak<crate::server::CoreEngine>) {
+        let _ = self.core.set(core);
     }
 
     fn now(&self) -> u64 {
@@ -264,7 +277,7 @@ impl RemoteAccess {
         let access = self.clone();
         tokio::spawn(async move {
             loop {
-                let delay = if access.has_relay_work() {
+                let delay = if access.has_relay_work() || access.has_push_subscriptions() {
                     tokio::time::sleep(MAINTENANCE_INTERVAL)
                 } else {
                     tokio::time::sleep(Duration::from_secs(3600))
@@ -282,6 +295,13 @@ impl RemoteAccess {
                         let mut network = access.network.lock().await;
                         let _ = access.maintain_relay(&mut network).await;
                     } => {}
+                }
+                if access.has_push_subscriptions() {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = access.refresh_projection(false) => {}
+                    }
                 }
             }
             if let Ok(token) = access.admission.lock() {
@@ -551,7 +571,7 @@ impl RemoteAccess {
         )
     }
 
-    async fn revoke(&self, input: RevokeDevice) -> Result<Value> {
+    fn revoke_local(&self, input: &RevokeDevice) -> Result<bool> {
         if input.device_id.is_empty()
             || input.device_id.len() > 128
             || !input
@@ -561,24 +581,28 @@ impl RemoteAccess {
         {
             return Err(Error::Invalid);
         }
-        let changed = self.registry.revoke_device(&input.device_id)?;
-        // The local credential and its route tombstones commit in one write.
-        // Its session lease fires before the independent relay control request.
-        let affects_device = |route: &RouteRecord| {
-            route.id == input.device_id
-                || route.paired_device_id.as_deref() == Some(&input.device_id)
-        };
-        self.retire_routes(affects_device).await?;
-        self.wake.notify_one();
+        self.registry.revoke_device(&input.device_id)
+    }
+
+    fn revoke_receipt(&self, input: &RevokeDevice, changed: bool) -> Result<Value> {
         let pending = self
             .store
             .read()?
             .routes
             .iter()
-            .any(|route| route.retired && affects_device(route));
-        Ok(
-            json!({ "ok": true, "deviceId": input.device_id, "revoked": changed, "relayCleanupPending": pending }),
-        )
+            .any(|route| route.retired && route_belongs_to(route, &input.device_id));
+        Ok(json!({
+            "ok":true, "deviceId":input.device_id, "revoked":changed, "relayCleanupPending":pending,
+        }))
+    }
+
+    async fn revoke(&self, input: RevokeDevice) -> Result<Value> {
+        // Publish the durable device fence before contacting the relay.
+        let changed = self.revoke_local(&input)?;
+        self.wake.notify_one();
+        self.retire_routes(|route| route_belongs_to(route, &input.device_id))
+            .await?;
+        self.revoke_receipt(&input, changed)
     }
 
     pub(crate) async fn request(
@@ -613,6 +637,10 @@ impl RemoteAccess {
         }
         .map_err(rpc_error)
     }
+}
+
+fn route_belongs_to(route: &RouteRecord, device_id: &str) -> bool {
+    route.id == device_id || route.paired_device_id.as_deref() == Some(device_id)
 }
 
 fn decode<T: DeserializeOwned>(params: Value) -> std::result::Result<T, RpcError> {
