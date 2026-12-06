@@ -1,8 +1,8 @@
 use peer_core_rpc::{CoreServerConfig, PROTOCOL_VERSION, serve_io};
 use peer_project_agent::{
-    BotProfileStore, CreateBotProfile, CreateObjectiveRequest, InputQueue, MemoryStore,
-    ObjectiveBudget, ObjectiveMilestone, ObjectiveStore, ProjectInbox, ProjectRegistry,
-    SubmitInputRequest, WriteMemoryRequest, now_iso, sha256_hex,
+    BotProfileStore, CreateBotProfile, CreateObjectiveRequest, MemoryStore, ObjectiveBudget,
+    ObjectiveMilestone, ObjectiveStore, ProjectInbox, ProjectRegistry, SubmitInputRequest,
+    WriteMemoryRequest, now_iso, sha256_hex,
 };
 use peer_runtime::CancellationToken;
 use peer_store::{
@@ -1430,9 +1430,9 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
         .acquire(&ws_id, &host_ident, 1_700_000_000_000)
         .unwrap();
 
-    let queue = InputQueue::new(&home);
-    queue
-        .submit_input(&SubmitInputRequest {
+    let input_host = peer_project_agent::NativeProjectHost::new(&home, "test", Some(1)).unwrap();
+    input_host
+        .submit_user_input_full(&SubmitInputRequest {
             workspace_id: &ws_id,
             input_id: "in-diag-1",
             surface: "desktop",
@@ -1448,6 +1448,8 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
             history_confirmed: None,
         })
         .unwrap();
+
+    drop(input_host);
 
     ProjectInbox::new(&home)
         .append(

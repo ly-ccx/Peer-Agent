@@ -325,7 +325,7 @@ export function BotConversationComposer({
 
   const modelControlsNode = useMemo(() => (
     <div className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
-      <div ref={engineControl} className="bot-composer-runtime">
+      <div ref={engineControl} className={threadRuntime?.runtimeState !== 'empty' ? 'bot-composer-runtime' : undefined}>
         {threadRuntime && threadRuntime.runtimeState !== 'empty'
           ? <LockedConversationMenu thread={threadRuntime} row={lockedRuntime ? row : undefined} global={global} zh={zh} onAction={openThreadAction} />
           : <EmptyConversationEngine session={session} directory={directory} shown={row} i18n={i18n}

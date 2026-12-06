@@ -33,6 +33,13 @@ enum RuntimeState {
     LegacyReadonly,
 }
 
+fn is_user_conversation_input(row: &Value) -> bool {
+    row["role"] == "user"
+        && !row["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("lifecycle-readme-") || id.starts_with("resume:"))
+}
+
 #[derive(Default)]
 struct HistoricalRuntime {
     user_inputs: usize,
@@ -44,7 +51,7 @@ struct HistoricalRuntime {
 
 impl HistoricalRuntime {
     fn observe(&mut self, row: &Value) {
-        if row["role"] == "user" {
+        if is_user_conversation_input(row) {
             self.user_inputs += 1;
             if let Some(anchor) = row["id"].as_str().filter(|id| id.starts_with("input-")) {
                 if self.unmatched_inputs.len() < 4096 {
@@ -145,6 +152,15 @@ impl NativeProjectHost {
                 .flatten()
         }) {
             return Ok(RuntimeState::Locked(Box::new(lock.clone())));
+        }
+        // The canonical index establishes that a freshly created thread has
+        // no committed body. If an uncommitted tail is damaged, preserve its
+        // input queue receipt and let the delivery/recovery path diagnose it.
+        if meta["messageCount"] == 0
+            && meta["contentRevision"] == 0
+            && !queued.iter().any(|row| row.thread_target == *target)
+        {
+            return Ok(RuntimeState::Empty);
         }
         let (facts, _) = self.conversations.fold_committed(
             id,
@@ -535,8 +551,12 @@ impl HandoffFacts {
         };
         // Only authored public message bodies enter the handoff. Never copy
         // attachments, raw tool results, session IDs or approval metadata.
-        if row["role"] == "user" && row["kind"] == "user_input" {
-            self.goal = text.to_owned();
+        if is_user_conversation_input(row) && row["kind"] == "user_input" {
+            self.goal = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or(text)
+                .to_owned();
             self.push_recent("User", text);
         } else if row["role"] == "assistant" && row["kind"] == "agent_reply" {
             self.push_recent("Assistant", text);
@@ -827,7 +847,7 @@ impl NativeProjectHost {
         let thread = thread_target(&profile, &id);
         // Slow runtime probes run outside the source's input and turn fences.
         // Commit samples both again once the probed target is ready.
-        let source = self
+        let preflight = self
             .inputs
             .with_thread_snapshot(workspace, &thread, |pending, queued| {
                 let (_, _, meta) = self.direct_scope(workspace, Some(&id))?;
@@ -841,7 +861,16 @@ impl NativeProjectHost {
                 )?;
                 source.require_settled(revision)?;
                 Ok(source)
-            })?;
+            });
+        let source = match preflight {
+            Ok(source) => source,
+            Err(error) => {
+                if let Some(committed) = receipt()? {
+                    return Ok(committed);
+                }
+                return Err(error);
+            }
+        };
         let target = self.handoff_target(&profile, request, &source.source_instance_id)?;
         let at = now_iso();
         let path = self.direct_workspace_path(workspace)?;
@@ -855,7 +884,11 @@ impl NativeProjectHost {
                 let admission = self.admit_conversation(
                     workspace,
                     &id,
-                    profile.is_global() && thread.is_main(),
+                    Some(if profile.is_global() && thread.is_main() {
+                        workspace
+                    } else {
+                        &id
+                    }),
                 )?;
                 let source = self.inspect_handoff(
                     &profile,
@@ -1091,6 +1124,48 @@ mod tests {
                 .unwrap_err()
                 .code,
             "CONVERSATION_LEGACY_READONLY"
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_dispatch_blocks_handoff_before_any_target_admission() {
+        let (_data, _directory, host, profile) = bind();
+        let source = profile.agent_conversation_id.as_deref().unwrap();
+        let at = now_iso();
+        host.conversations
+            .append_message_idempotent(
+                source,
+                &json!({
+                    "id":"uncertain-dispatch", "kind":"direct_tool_step", "role":"assistant",
+                    "content":"", "createdAt":at,
+                    "runtimeProtocol":{"phase":"dispatch","status":"dispatched"},
+                    "runtimeIdentity":{"attemptId":"still-unconfirmed"},
+                }),
+                &at,
+                None,
+            )
+            .unwrap();
+        let request = ConversationHandoffRequest {
+            workspace_id: profile.workspace_id,
+            source_conversation_id: source.into(),
+            target_instance_id: "not-configured".into(),
+            target_model: None,
+            target_effort: None,
+            source_revision: None,
+            target_revision: None,
+            operation_id: None,
+        };
+        let preview = host.preview_conversation_handoff(&request).unwrap();
+        assert_eq!(preview["settled"], false);
+        assert_eq!(preview["blockers"], json!(["unknown_outcome"]));
+        let commit = ConversationHandoffRequest {
+            operation_id: Some("unknown-effect".into()),
+            source_revision: preview["sourceRevision"].as_str().map(str::to_owned),
+            ..request
+        };
+        assert_eq!(
+            host.commit_conversation_handoff(&commit).unwrap_err().code,
+            "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
         );
     }
 

@@ -437,7 +437,7 @@ async function planBCases({ page, bot, root, invoke, desktopShot }) {
   const binding = page.locator('.bot-runtime-binding-row');
   await binding.getByText('仅用于后续新建的对话与缺省派单，不影响已开始的对话。').waitFor();
   await picture('paper-bot-drawer-new-chat-default.png', binding, 'p, button .pa-dropdown-value');
-  report.checks.push('First input froze Codex, a different RPC override was rejected, and handoff created a locked OpenCode thread with a reversible source link and separate drafts.');
+  report.checks.push('First input froze Codex, a different RPC override was rejected, and handoff created a locked OpenCode thread with a reversible source link and separate drafts. The target driver received the admitted pack on its first turn.');
 }
 
 try {

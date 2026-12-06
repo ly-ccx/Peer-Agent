@@ -384,7 +384,11 @@ impl NativeProjectHost {
             Box::pin(self.recover_workspace_barrier(workspace, cancel)).await?;
         }
         let _admitted = self
-            .admit_conversation(workspace, conversation, profile.is_global())?
+            .admit_conversation(
+                workspace,
+                conversation,
+                profile.is_global().then_some(workspace),
+            )?
             .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
         let registered = self
             .registry
@@ -787,7 +791,7 @@ impl NativeProjectHost {
         &'a self,
         workspace: &str,
         conversation: &'a str,
-        global_main: bool,
+        process_scope: Option<&str>,
     ) -> Result<Option<ConversationAdmission<'a>>, ProjectError> {
         let mut active = self
             .active_conversations
@@ -798,21 +802,23 @@ impl NativeProjectHost {
         else {
             return Ok(None);
         };
-        // Desktop Core and Native TUI have separate in-memory admission
-        // maps. Global main-chat turns and context boundaries share this
-        // recoverable lock even when the other process owns the host lease.
-        let lock_id = if global_main { workspace } else { conversation };
-        if !crate::is_valid_workspace_id(lock_id) {
-            return Err(ProjectError::code("INVALID_WORKSPACE"));
-        }
-        let path = self
-            .data_home
-            .join("conversations")
-            .join(format!("{lock_id}.bot-turn"));
-        let process_lock = match DirectoryLock::acquire_recoverable(&path, Duration::ZERO, None) {
-            Ok(lock) => Some(lock),
-            Err(StoreError::LockBusy) => return Ok(None),
-            Err(error) => return Err(error.into()),
+        // Desktop and TUI use separate in-memory maps. Direct threads also
+        // hold a recoverable process fence shared by execution and handoff.
+        let process_lock = if let Some(lock_id) = process_scope {
+            if !crate::is_valid_workspace_id(lock_id) {
+                return Err(ProjectError::code("INVALID_WORKSPACE"));
+            }
+            let path = self
+                .data_home
+                .join("conversations")
+                .join(format!("{lock_id}.bot-turn"));
+            match DirectoryLock::acquire_recoverable(&path, Duration::ZERO, None) {
+                Ok(lock) => Some(lock),
+                Err(StoreError::LockBusy) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
         };
         entry.insert(workspace.to_owned());
         Ok(Some(ConversationAdmission {
@@ -836,7 +842,7 @@ impl NativeProjectHost {
             .as_deref()
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
         let admission = self
-            .admit_conversation(workspace, conversation, true)?
+            .admit_conversation(workspace, conversation, Some(workspace))?
             .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
         self.inputs.with_idle_main(workspace, || {
             if self
@@ -1211,7 +1217,13 @@ impl NativeProjectHost {
             let Some(_conversation) = self.admit_conversation(
                 workspace_id,
                 input_conversation,
-                profile.is_global() && input_conversation == conv_id,
+                input.thread_target.is_direct().then_some(
+                    if profile.is_global() && input_conversation == conv_id {
+                        workspace_id
+                    } else {
+                        input_conversation
+                    },
+                ),
             )?
             else {
                 continue;
@@ -2003,8 +2015,8 @@ impl NativeProjectHost {
                 .profiles
                 .read(workspace_id)
                 .is_some_and(|p| p.is_global());
-        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id, global_main)?
-        else {
+        let scope = (!matter_thread).then_some(if global_main { workspace_id } else { conv_id });
+        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id, scope)? else {
             return Ok(None);
         };
         let mut coordination_events: Vec<_> = pending
@@ -3302,8 +3314,15 @@ impl NativeProjectHost {
                     .profiles
                     .read(workspace)
                     .is_some_and(|profile| profile.is_global());
-            let Some(_admission) = self.admit_conversation(workspace, conversation, global_main)?
-            else {
+            let direct = self
+                .conversations
+                .read_metadata(conversation)?
+                .metadata
+                .is_some_and(|meta| {
+                    peer_store::is_project_direct_conversation(&meta, workspace, parent)
+                });
+            let scope = direct.then_some(if global_main { workspace } else { conversation });
+            let Some(_admission) = self.admit_conversation(workspace, conversation, scope)? else {
                 continue;
             };
             // A still-live owner or unresolved effect fences its original thread;
@@ -4163,6 +4182,16 @@ impl NativeProjectHost {
     ) -> Result<ProjectInput, ProjectError> {
         let answer_to = req.answer_to.as_deref().map(str::trim).unwrap_or("");
         if let Some(qid) = answer_to.strip_prefix("card:question:reply:") {
+            if let Some(conversation) = conversation
+                && self
+                    .profiles
+                    .read(req.workspace_id)
+                    .and_then(|profile| profile.agent_conversation_id)
+                    .as_deref()
+                    != Some(conversation)
+            {
+                return Err(ProjectError::code("INVALID_INPUT"));
+            }
             let existing = self.inputs.list(req.workspace_id)?;
             if existing.iter().any(|i| i.input_id == req.input_id) {
                 return self.submit_locked_conversation_input(

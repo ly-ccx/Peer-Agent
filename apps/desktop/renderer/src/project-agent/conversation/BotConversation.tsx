@@ -209,7 +209,7 @@ function BotConversationContent({
 
   const detailsRow = useMemo(() => replyDetailsRow(replyDetailsId, conversation.rows, conversation.messages),
     [replyDetailsId, conversation.rows, conversation.messages]);
-  const details = useReplyDetailsRow(workspaceId, replyDetailsId, detailsRow);
+  const details = useReplyDetailsRow(workspaceId, replyDetailsId, detailsRow, activeConversationId);
   const detailsKey = detailsRow?.type === 'activity' ? detailsRow.activity.turnId
     : detailsRow?.type === 'message' ? detailsRow.message.turnId ?? detailsRow.message.id : replyDetailsId ?? '';
   const relatedReply = conversation.viewRows.find(row => row.type === 'reply' && replyRowContains(row, replyDetailsId));
