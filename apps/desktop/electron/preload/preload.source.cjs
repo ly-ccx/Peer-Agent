@@ -461,6 +461,8 @@ contextBridge.exposeInMainWorld('peerAgent', {
   conversationsList: (params) => ipcRenderer.invoke('conversations:list', params),
   runtimeList: () => ipcRenderer.invoke('runtime:list'),
   runtimeProbe: params => ipcRenderer.invoke('runtime:probe', params),
+  runtimePoolStatus: () => ipcRenderer.invoke('runtime:pool:status'),
+  runtimePoolRelease: params => ipcRenderer.invoke('runtime:pool:release', params),
   usageGetSnapshot: query => ipcRenderer.invoke('usage:snapshot', query),
   usageGetStats: () => ipcRenderer.invoke('usage:stats'),
   modelRoutingGet: () => ipcRenderer.invoke('model-routing:get'),

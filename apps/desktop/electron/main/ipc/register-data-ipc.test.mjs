@@ -38,7 +38,12 @@ function createHarness() {
       listContextEpochEvents: port('prompt.listContextEpochEvents'),
       getContextEpochChain: port('prompt.getContextEpochChain'),
     },
-    runtime: { list: port('runtime.list'), probe: port('runtime.probe') },
+    runtime: {
+      list: port('runtime.list'),
+      probe: port('runtime.probe'),
+      poolStatus: port('runtime.poolStatus'),
+      poolRelease: port('runtime.poolRelease'),
+    },
     usage: {
       snapshot: port('usage.snapshot'),
       stats: port('usage.stats'),
@@ -102,6 +107,8 @@ test('data owners register the catalogued invoke channels', () => {
     'prompt-snapshots:list',
     'runtime:list',
     'runtime:probe',
+    'runtime:pool:status',
+    'runtime:pool:release',
     'usage:snapshot',
     'usage:daily',
     'usage:day',

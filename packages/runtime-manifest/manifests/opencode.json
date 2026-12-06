@@ -54,6 +54,14 @@
     "installHint": "Install OpenCode from its official distribution.",
     "loginHint": "Use the agent’s native sign-in flow."
   },
+  "acpPolicy": {
+    "verifiedVersion": "2.4.5",
+    "environment": {
+      "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+      "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+      "OPENCODE_CONFIG_CONTENT": "{\"policies\":[{\"action\":\"tool.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"edit:*\",\"effect\":\"allow\"},{\"action\":\"experimental.tool.auto\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"experimental.permission.save\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"plugin.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"mcp.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"skill.use\",\"resource\":\"*\",\"effect\":\"deny\"}]}"
+    }
+  },
   "authModes": [
     {
       "id": "byos",

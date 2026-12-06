@@ -674,3 +674,25 @@ export function toggleBotMcpOverride(
     disabledMcpIds,
   });
 }
+
+
+export interface RuntimePoolSlot {
+  readonly instanceId: string;
+  readonly manifestId: string;
+  readonly state: 'busy' | 'idle';
+  readonly pid: number;
+  readonly idleSinceMs: number | null;
+  readonly expiresAtMs: number | null;
+  readonly activeTurns: number;
+}
+
+export interface RuntimePoolStatus {
+  readonly slots: readonly RuntimePoolSlot[];
+}
+
+export type RuntimePoolReleaseInput = { readonly instanceId: string } | { readonly all: true };
+
+export interface RuntimePoolReleaseResult {
+  readonly releasedCount: number;
+  readonly skippedBusyCount: number;
+}

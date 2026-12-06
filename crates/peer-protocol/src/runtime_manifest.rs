@@ -32,9 +32,19 @@ pub struct RuntimeManifest {
     pub transport: RuntimeTransport,
     pub discovery: RuntimeDiscoverySpec,
     pub auth_modes: Vec<RuntimeAuthModeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_policy: Option<RuntimeAcpPolicy>,
     pub permission_mapping: RuntimePermissionProjection,
     pub capabilities: RuntimeDeclaredCapabilities,
     pub settings_schema: Vec<RuntimeSettingFieldSpec>,
+}
+
+/// Transport negotiation alone does not attest that actions require a callback.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeAcpPolicy {
+    pub verified_version: String,
+    pub environment: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -339,4 +349,48 @@ pub struct RuntimeInstanceProbeResult {
 pub struct RuntimeInstancesProbeResult {
     pub revision: u64,
     pub probes: Vec<RuntimeInstanceProbeResult>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePoolState {
+    Busy,
+    Idle,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimePoolSlot {
+    pub instance_id: String,
+    pub manifest_id: String,
+    pub state: RuntimePoolState,
+    pub pid: u32,
+    pub idle_since_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub active_turns: u8,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimePoolStatus {
+    pub slots: Vec<RuntimePoolSlot>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, untagged)]
+pub enum RuntimePoolReleaseInput {
+    Instance {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+    },
+    All {
+        all: bool,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimePoolReleaseResult {
+    pub released_count: usize,
+    pub skipped_busy_count: usize,
 }

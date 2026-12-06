@@ -1,5 +1,9 @@
 //! Engine discovery is local and non-billable. A successful initialization
 //! describes the transport independently of authorization to run a turn.
+mod acp;
+mod pool;
+pub use acp::{AcpApprovalBridge, AcpEvent, AcpLease, AcpOpened, GenericAcpClientDriver};
+pub use pool::{CodexLease, RuntimePool};
 mod approval;
 pub use approval::HarnessApproval;
 mod admission;
@@ -66,7 +70,12 @@ impl RuntimeCatalog {
         match binding.kind {
             RuntimeKind::Peer if binding.profile_override.is_none() => Ok(()),
             RuntimeKind::Peer => Err("runtime_profile_unavailable"),
-            RuntimeKind::Acp => Err("runtime_kind_reserved"),
+            RuntimeKind::Acp
+                if binding.instance_id.is_some() && binding.profile_override.is_none() =>
+            {
+                Ok(())
+            }
+            RuntimeKind::Acp => Err("runtime_instance_required"),
             RuntimeKind::Codex if binding.profile_override.is_none() => Ok(()),
             RuntimeKind::Codex => Err("runtime_profile_unavailable"),
             RuntimeKind::ClaudeCode if binding.profile_override.is_none() => Ok(()),
@@ -116,6 +125,7 @@ impl RuntimeCatalog {
                 VERSION_PROBE_BUDGET,
                 256,
                 "runtime_invalid_version",
+                process::CliEnvironment::Native,
             )
             .await?;
             let line = std::str::from_utf8(&bytes).map_err(|_| "runtime_invalid_version")?;

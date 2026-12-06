@@ -1,7 +1,7 @@
 use crate::protocol::RpcError;
 use peer_protocol::runtime_harness::RuntimeKind;
 use peer_protocol::runtime_manifest::*;
-use peer_runtime::harness::{HarnessRole, RuntimeCatalog};
+use peer_runtime::harness::{HarnessRole, RuntimeCatalog, RuntimePool};
 use peer_runtime::{
     harness::{discovered_instances, probe_instance},
     manifest::{
@@ -111,16 +111,55 @@ pub(super) async fn instances(
             .await
         }
         "upsert" => {
-            let input = decode(params)?;
-            on_store(ctx, move |store| store.upsert(input)).await
+            let input: RuntimeInstanceUpsertInput = decode(params)?;
+            let id = input.instance.instance_id.clone();
+            let result = read_store(ctx, move |store| store.upsert(input)).await?;
+            RuntimePool::global()
+                .retire(&ctx.config.data_home, id, result.revision)
+                .await;
+            Ok(json!(result))
         }
         "delete" => {
-            let input = decode(params)?;
-            on_store(ctx, move |store| store.delete(input)).await
+            let input: RuntimeInstanceMutationInput = decode(params)?;
+            let id = input.instance_id.clone();
+            let result = read_store(ctx, move |store| store.delete(input)).await?;
+            RuntimePool::global()
+                .retire(&ctx.config.data_home, id, result.revision)
+                .await;
+            Ok(json!(result))
         }
         "setDefault" => set_default(ctx, decode(params)?).await,
         "probe" => probe_instances(ctx, decode(params)?).await,
         _ => Err(RpcError::method_not_found("runtime.instances")),
+    }
+}
+
+pub(super) async fn pool(
+    ctx: &crate::server::ServerContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let pool = RuntimePool::global();
+    let home = &ctx.config.data_home;
+    match method {
+        "status" => {
+            no_params(params)?;
+            Ok(json!(pool.status(home)))
+        }
+        "release" => {
+            let instance_id = match decode(params)? {
+                RuntimePoolReleaseInput::All { all: true } => None,
+                RuntimePoolReleaseInput::Instance { instance_id } if !instance_id.is_empty() => {
+                    Some(instance_id)
+                }
+                _ => return Err(RpcError::invalid_params("expected instanceId or all: true")),
+            };
+            pool.release(home, instance_id.as_deref())
+                .await
+                .map(|receipt| json!(receipt))
+                .map_err(RpcError::internal_error)
+        }
+        _ => Err(RpcError::method_not_found("runtime.pool")),
     }
 }
 

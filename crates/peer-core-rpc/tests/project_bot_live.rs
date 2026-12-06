@@ -5018,3 +5018,182 @@ mod matter_dossier;
 
 #[path = "project_bot_live/persistent_workspace.rs"]
 mod persistent_workspace;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("data");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let executable = temp.path().join("acp-fixture");
+    fs::write(
+        &executable,
+        include_bytes!("../../peer-runtime/tests/fixtures/harness-acp.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    let saved = client
+        .call(
+            "runtime.instances.upsert",
+            json!({"instance": {
+                "instanceId":"acp-test","manifestId":"opencode","displayName":"Fixture ACP",
+                "enabled":true,"authMode":"byos","binaryPath":executable,
+            }}),
+        )
+        .await;
+    let probe = client
+        .call("runtime.instances.probe", json!({"instanceId":"acp-test"}))
+        .await;
+    assert_eq!(probe["probes"][0]["admitted"], true, "{probe}");
+    let default = client
+        .call(
+            "runtime.instances.setDefault",
+            json!({
+                "instanceId":"acp-test","expectedRevision":saved["revision"],
+            }),
+        )
+        .await;
+    assert_eq!(default["defaultInstanceId"], "acp-test", "{default}");
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace,"name":"ACP direct","startFamiliarize":false,
+            }),
+        )
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let ws = created["profile"]["workspaceId"].as_str().unwrap();
+    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+
+    let mut warm_pid = None;
+    for (mode, decision) in [("deny", "reject"), ("allow", "approve"), ("stop", "")] {
+        let submitted = client
+            .call(
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":ws,"inputId":mode,"surface":"desktop","text":mode,
+                }),
+            )
+            .await;
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        if mode == "stop" {
+            let active = client
+                .wait_for_notification(Duration::from_secs(10), "ACP responding", |n| {
+                    n["method"] == "project.bot.activity"
+                        && n["params"]["activity"]["replyText"] == "Working"
+                })
+                .await;
+            let stopped = client
+                .call(
+                    "project.bot.stopResponse",
+                    json!({"workspaceId": ws, "turnId":active["params"]["activity"]["turnId"]}),
+                )
+                .await;
+            assert_eq!(stopped["ok"], true, "{stopped}");
+        } else {
+            let card =
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let pending = client.call("project.bot.listApprovals", json!({
+                        "workspaceId":ws,"conversationId":conversation,"directTurn":true,
+                    })).await;
+                        if let Some(card) = pending["directCards"].as_array().and_then(|cards| {
+                            cards.iter().find(|card| card["resolvedState"] == "open")
+                        }) {
+                            break card.clone();
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("ACP must mount the Core direct approval card");
+            assert!(!workspace.join("fixture-effect.txt").exists());
+            let status = client.call("runtime.pool.status", json!({})).await;
+            let slot = &status["slots"][0];
+            assert_eq!(slot["state"], "busy", "{status}");
+            let pid = slot["pid"].as_u64().unwrap();
+            assert_eq!(*warm_pid.get_or_insert(pid), pid);
+            let busy = client
+                .call("runtime.pool.release", json!({"all":true}))
+                .await;
+            assert_eq!(busy, json!({"releasedCount":0,"skippedBusyCount":1}));
+            let decided = client.call("project.bot.decideApproval", json!({
+                "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once",
+            })).await;
+            assert_eq!(decided["ok"], true, "{decided}");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let page = client
+                    .call("project.bot.readConversation", json!({"workspaceId":ws}))
+                    .await;
+                let found = page["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|row| {
+                        row["replyTo"] == json!([format!("input-{mode}")])
+                            && if mode == "stop" {
+                                row["card"] == "agent_stopped"
+                            } else {
+                                row["kind"] == "agent_reply" && row["content"] == "Fixture reply"
+                            }
+                    })
+                });
+                if found {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if mode != "stop" {
+            assert_eq!(
+                workspace.join("fixture-effect.txt").exists(),
+                mode == "allow"
+            );
+        }
+    }
+    assert!(workspace.join("acp-cancelled").exists());
+    let released = client
+        .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
+        .await;
+    assert_eq!(released, json!({"releasedCount":1,"skippedBusyCount":0}));
+    assert_eq!(
+        client.call("runtime.pool.status", json!({})).await,
+        json!({"slots":[]})
+    );
+    let child = fs::read_to_string(workspace.join("acp-descendant")).unwrap();
+    assert!(
+        !Command::new("/bin/ps")
+            .args(["-p", child.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let submitted = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId":ws,"inputId":"cold","surface":"desktop","text":"cold",
+            }),
+        )
+        .await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !workspace.join("acp-resumed").exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("next prompt must cold-start and load the persisted external session");
+    client.shutdown(handle).await;
+}

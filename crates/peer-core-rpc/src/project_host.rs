@@ -1930,7 +1930,7 @@ impl ProjectHostRuntime {
         if let Some(frozen) = &frozen {
             if matches!(
                 frozen.run_runtime_kind,
-                RuntimeKind::Codex | RuntimeKind::ClaudeCode
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
             ) {
                 return Ok(None);
             }
@@ -1965,7 +1965,7 @@ impl ProjectHostRuntime {
                 Ok(Some(selected))
                     if matches!(
                         selected.binding.kind,
-                        RuntimeKind::Codex | RuntimeKind::ClaudeCode
+                        RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
                     ) =>
                 {
                     return Ok(None);
@@ -2001,7 +2001,7 @@ impl ProjectHostRuntime {
             .as_ref()
             .and_then(|profile| profile.runtime_binding.as_ref())
             .is_some_and(|binding| {
-                matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode)
+                matches!(binding.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp)
             })
         {
             return Ok(None);

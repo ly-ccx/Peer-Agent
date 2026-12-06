@@ -2,7 +2,7 @@
 use super::*;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
-    CodexAppServerHarness, CodexApprovalBridge, CodexObservation, CodexOperation, CodexTurnFailure,
+    CodexApprovalBridge, CodexLease, CodexObservation, CodexOperation, CodexTurnFailure,
     HarnessRole, HarnessRuntime, HarnessTranscript,
 };
 
@@ -14,6 +14,8 @@ pub(super) struct TurnContent {
     pub(super) streamed: String,
     pub(super) steps: Vec<Value>,
     pub(super) visible_count: usize,
+    pub(super) resume_diagnostic: Option<&'static str>,
+    pub(super) context_usage: Option<Value>,
 }
 
 fn same_instance(
@@ -171,9 +173,6 @@ impl ProjectAgentRunner {
             )) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
-            // Keep the probe and production launch on this frozen instance.
-            let admitted = peer_runtime::harness::admit_codex_instance(instance, binding).await
-                .map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
             let (resume, _) = store.fold_committed(opts.conversation_id, || None, |latest, row, _| {
                 if row.get("runtimeIdentity").and_then(|identity| {
                     serde_json::from_value::<RuntimeFrozenIdentity>(identity.clone()).ok()
@@ -185,8 +184,12 @@ impl ProjectAgentRunner {
                 }
                 Ok(())
             })?;
-            let mut harness = CodexAppServerHarness::connect_production(&workspace, policy.0, binding, admitted)
-                .await.map_err(ProjectError::code)?;
+            let mut lease = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, policy.0) => result,
+            }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
+            let harness = lease.driver();
             let bridge = CodexApprovalBridge::default();
             let allowlist = CodexApprovalBridge::capabilities();
             let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
@@ -250,7 +253,7 @@ impl ProjectAgentRunner {
                         CodexObservation::Approval { ticket, item, .. } => {
                             if let Some(host) = direct.as_mut()
                                 && let Some(observed) = bridge.review(
-                                    &mut harness, host, ticket, item, &approval_cancel,
+                                    harness, host, ticket, item, &approval_cancel,
                                 ).await.map_err(ProjectError::code)?
                             {
                                 self.project_codex_observation(opts.workspace_id, &mut content, observed);
@@ -260,12 +263,10 @@ impl ProjectAgentRunner {
                     }
                 }
             }.await;
-            let close = if run.as_ref().is_err_and(|e| matches!(e.code, "CANCELLED" | "runtime_authority_changed")) {
-                harness.cancel_turn().await
-            } else {
-                harness.drive(CodexOperation::Close).await.map(|_| ())
-            };
-            close.map_err(ProjectError::code)?;
+            if run.as_ref().is_err_and(|e| matches!(e.code, "CANCELLED" | "runtime_authority_changed")) {
+                harness.cancel_turn().await.map_err(ProjectError::code)?;
+            }
+            lease.finish(run.is_ok()).await.map_err(ProjectError::code)?;
             if let Some(host) = direct {
                 host.finish().await.map_err(|err| ProjectError::code(err.0))?;
             }
@@ -382,6 +383,10 @@ impl ProjectAgentRunner {
         } else {
             &content.reply
         };
+        let engine = match frozen.run_runtime_kind {
+            RuntimeKind::Acp => "ACP",
+            _ => "Codex CLI",
+        };
         let result = result.and_then(|()| {
             if reply.trim().is_empty() {
                 Err(ProjectError::code("empty_model_response"))
@@ -396,7 +401,7 @@ impl ProjectAgentRunner {
                     &json!({
                         "id":reply_id,"role":"assistant","kind":"agent_reply","content":reply,"replyTo":[anchor],
                         "turnId":turn,"turnKind":"user","createdAt":at,"runtimeIdentity":frozen,
-                        "meta":{"model":frozen.model,"runtimeIdentity":frozen},
+                        "meta":{"model":frozen.model,"runtimeIdentity":frozen,"runtimeResumeDiagnostic":content.resume_diagnostic,"runtimeContextUsage":content.context_usage},
                     }),
                     &at,
                     None,
@@ -453,7 +458,7 @@ impl ProjectAgentRunner {
         store.append_message_idempotent(opts.conversation_id, &json!({
             "id":turn,"turnId":turn,"turnKind":"user","kind":"agent_turn","role":"assistant","content":"",
             "createdAt":at,"replyTo":[anchor],"runtimeIdentity":frozen,
-            "meta":{"diagnosticTiming":{"outcome":phase},"runtimeIdentity":frozen},
+            "meta":{"diagnosticTiming":{"outcome":phase},"runtimeIdentity":frozen,"runtimeResumeDiagnostic":content.resume_diagnostic,"runtimeContextUsage":content.context_usage},
             "rounds":[{"toolCalls":content.steps}],
         }), &at, None)?;
         self.set_activity_phase(opts.workspace_id, phase, Some(reply), true);

@@ -26,8 +26,23 @@ impl DirectRuntimeSelection {
         recovered: Option<&RuntimeFrozenIdentity>,
         use_global_default: bool,
     ) -> Result<Self, InstanceStoreError> {
+        let store = RuntimeInstanceStore::new(home);
+        let recovered_acp = if let Some(identity) =
+            recovered.filter(|identity| identity.run_runtime_kind == RuntimeKind::Acp)
+        {
+            let snapshot = store.list()?;
+            Some(
+                peer_runtime::manifest::find_enabled(&snapshot, &identity.runtime_instance_id)?
+                    .settings
+                    .manifest_id
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let previous = recovered.map(|identity| RuntimeBinding {
             kind: identity.run_runtime_kind,
+            acp_product_id: recovered_acp,
             instance_id: (!matches!(
                 identity.runtime_instance_id.as_str(),
                 "local:codex" | "local:claude" | "local:peer"
@@ -42,9 +57,13 @@ impl DirectRuntimeSelection {
             .as_ref()
             .or(requested)
             .or_else(|| (!use_global_default).then_some(&peer));
-        let instance = RuntimeInstanceStore::new(home).freeze(requested)?;
+        let instance = store.freeze(requested)?;
         let binding = requested.cloned().unwrap_or_else(|| RuntimeBinding {
             kind: instance.kind(),
+            instance_id: (instance.kind() == RuntimeKind::Acp)
+                .then(|| instance.instance.settings.instance_id.clone()),
+            acp_product_id: (instance.kind() == RuntimeKind::Acp)
+                .then(|| instance.manifest().id.clone()),
             ..RuntimeBinding::default()
         });
         Ok(Self { binding, instance })

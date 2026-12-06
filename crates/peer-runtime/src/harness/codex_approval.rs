@@ -24,9 +24,12 @@ const COMMAND: &str = "local.shell.exec";
 const FILE: &str = "local.file.edit";
 const COMMAND_ALIAS: &str = "codex_review_command";
 const FILE_ALIAS: &str = "codex_review_file_change";
+pub(super) const ACP_FILE_ALIAS: &str = "acp_review_file_change";
 
 #[derive(Clone, Default)]
-pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>);
+pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>, bool);
+
+type ApprovalChannels = (oneshot::Receiver<()>, oneshot::Sender<EffectOutcome>);
 
 struct Call {
     item: Value,
@@ -37,6 +40,31 @@ struct Call {
 impl CodexApprovalBridge {
     pub fn capabilities() -> [String; 2] {
         [COMMAND.into(), FILE.into()]
+    }
+
+    pub(super) fn for_acp() -> Self {
+        Self(Arc::default(), true)
+    }
+
+    pub(super) fn stage(&self, item: Value) -> Result<ApprovalChannels, &'static str> {
+        let (allowed, admission) = oneshot::channel();
+        let (outcome, settlement) = oneshot::channel();
+        let mut staged = self.0.lock().map_err(|_| "runtime_approval_unavailable")?;
+        if staged.is_some() {
+            return Err("runtime_approval_interleaved");
+        }
+        *staged = Some(Call {
+            item,
+            admitted: allowed,
+            settlement,
+        });
+        Ok((admission, outcome))
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut staged) = self.0.lock() {
+            staged.take();
+        }
     }
 
     pub async fn review(
@@ -60,13 +88,7 @@ impl CodexApprovalBridge {
             harness.resolve_direct_ticket(ticket, false).await?;
             return Ok(None);
         }
-        let (allowed, mut admission) = oneshot::channel();
-        let (outcome, settlement) = oneshot::channel();
-        *self.0.lock().map_err(|_| "runtime_approval_unavailable")? = Some(Call {
-            item: item.clone(),
-            admitted: allowed,
-            settlement,
-        });
+        let (mut admission, outcome) = self.stage(item.clone())?;
         let projection = host.projection_guard().map_err(|err| err.0)?;
         let effect = host.execute_with_id(
             id.clone(),
@@ -164,8 +186,15 @@ impl CodexApprovalBridge {
 
 impl CapabilityProvider for CodexApprovalBridge {
     fn manifests(&self) -> Vec<(String, Value)> {
-        [(COMMAND_ALIAS, COMMAND, "Review Codex command"), (FILE_ALIAS, FILE, "Review Codex file change")]
-            .into_iter().map(|(alias, capability, label)| (alias.into(), json!({
+        let entries: &[_] = if self.1 {
+            &[(ACP_FILE_ALIAS, FILE, "Review ACP file change")]
+        } else {
+            &[
+                (COMMAND_ALIAS, COMMAND, "Review Codex command"),
+                (FILE_ALIAS, FILE, "Review Codex file change"),
+            ]
+        };
+        entries.iter().copied().map(|(alias, capability, label)| (alias.into(), json!({
                 "capabilityId":capability,"displayName":label,"description":label,
                 "riskLevel":"L2_local_write","modeScopes":["chat"],"inputSchema":{"type":"object"},
             }))).collect()

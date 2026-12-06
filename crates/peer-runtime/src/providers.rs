@@ -17,6 +17,7 @@ pub mod browser;
 mod file;
 #[cfg(test)]
 pub(crate) use file::SCANNED_DIRECTORIES;
+pub(crate) use file::matches_reviewed_file;
 mod git;
 pub(crate) mod goal;
 mod mcp;
