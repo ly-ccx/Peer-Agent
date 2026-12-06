@@ -9,7 +9,8 @@ import { clientApi } from '../../clientApi';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatCard, BotChatCardAction } from '../state/botConversationState';
-import { readBotCards, agentFailurePresentation } from '../state/botConversationState';
+import { readBotCards } from '../state/botConversationState';
+import { agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
 import { budgetFailureDetail } from '../state/replyRecoveryState';
 import { cardActionErrorKey } from '../state/cardActionError';
 import { CompletionReview } from './CompletionReview';
@@ -279,8 +280,10 @@ function CardItem({
           : <div className="bot-plan-approval-heading">{planHeading}</div>
       ) : projectCreation ? <ProjectCreationReview review={creationReview} status={creationStatus} workspaceId={workspaceId} i18n={i18n} />
         : card.completionReview ? <CompletionReview title={card.content} review={card.completionReview} i18n={i18n} /> : card.kind === 'agent_stopped' ? <>
-        {card.content ? <div className="bot-reply-body"><MarkdownMessage content={card.content} /></div> : null}
-        <p className="bot-live-status"><PeerIcon name="stop" size={13} />{i18n.t('projectAgent.chat.stopped')}</p>
+        {card.content && !['已停止当前回复；可点击重试继续。', '已停止当前回复'].includes(card.content.trim())
+          ? <div className="bot-reply-body"><MarkdownMessage content={card.content} /></div> : null}
+        <p className="bot-live-status"><PeerIcon name="stop" size={13} />
+          {i18n.t(stoppedReplyMessage(card, actionsReady && !busy && !waitingForFacts))}</p>
       </> : failure ? <><p className="bot-reply-body" role={failure.recovering ? 'status' : undefined}>{i18n.t(failure.messageKey)}</p>
         {budgetDetail ? <p className="bot-live-status">{i18n.t(budgetDetail.key, budgetDetail.params)} {i18n.t(budgetDetail.sourceKey)}</p> : null}
         {card.failureStatus?.activeSessionIds.length ? <p className="bot-live-status">{i18n.t('projectAgent.chat.childWorkContinues', { count: card.failureStatus.activeSessionIds.length })}</p> : null}</>
@@ -382,7 +385,7 @@ function actionLabel(action: BotChatCardAction, i18n: I18nRuntime, cardId: strin
   if (action.id === 'confirm_completion') return i18n.t('projectAgent.chat.confirmCompletion');
   if (action.id === 'retry_completion') return i18n.t('projectAgent.chat.retryCompletion');
   if (action.id === 'accept_readme') return i18n.t('projectAgent.chat.acceptReadme');
-  if (action.id === 'retry') return i18n.t('projectAgent.chat.continueRetry');
+  if (action.id === 'retry') return i18n.t(cardId.startsWith('card:agent_stopped:') ? 'projectAgent.history.retry' : 'projectAgent.chat.continueRetry');
   return action.id;
 }
 

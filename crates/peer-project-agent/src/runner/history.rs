@@ -1,7 +1,10 @@
 //! Project only the committed history needed by a Bot turn.
 use super::{MAX_BOT_HISTORY_MESSAGES, UserAnchorCandidate, compaction_marker};
 use crate::{ProjectInput, quote_scope::QuotedMessages};
-use peer_protocol::CONTEXT_BOUNDARY_KIND;
+use peer_protocol::{
+    CONTEXT_BOUNDARY_KIND,
+    reply_trace::{ReplyTraceSummary, WorkReplyTrace},
+};
 use peer_store::{ConversationStore, StoreError};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -19,6 +22,7 @@ pub(super) struct TurnHistory {
     pub model_rows: Vec<Value>,
     pub retry_rows: Vec<Value>,
     pub yield_row: Option<Value>,
+    pub yielded_trace: Option<WorkReplyTrace>,
     pub progress: Option<peer_runtime::progress::StallDetector>,
     boundary: Option<(usize, Value)>,
     segment_start: usize,
@@ -65,6 +69,32 @@ impl TurnHistory {
             quoted_messages: QuotedMessages::new(inputs),
             ..Self::default()
         }
+    }
+
+    fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
+        let meta = &row["meta"];
+        if let Ok(trace) = serde_json::from_value(meta["workTrace"].clone()) {
+            return Some(trace);
+        }
+        let summary: ReplyTraceSummary =
+            serde_json::from_value(meta["traceSummary"].clone()).ok()?;
+        let predecessor = meta["providerCheckpointResumedFrom"].as_str();
+        let prior = self
+            .yield_row
+            .as_ref()
+            .filter(|last| {
+                predecessor.is_some()
+                    && last["turnId"].as_str() == predecessor
+                    && last["meta"]["workId"] == meta["workId"]
+            })
+            .and(self.yielded_trace.as_ref());
+        Some(super::reply_trace::settle_work_slice(
+            prior,
+            summary,
+            meta["diagnosticTiming"]["startedAt"].as_str()?,
+            row["createdAt"].as_str()?,
+            predecessor.filter(|_| prior.is_some()).map(str::to_owned),
+        ))
     }
 
     fn observe_reply(&mut self, row: &Value) {
@@ -154,6 +184,7 @@ impl TurnHistory {
             self.live_bytes = 0;
             self.retry_rows.clear();
             self.yield_row = None;
+            self.yielded_trace = None;
             return;
         }
         if compaction_marker(&row).is_some() {
@@ -189,6 +220,7 @@ impl TurnHistory {
             self.observe_reply(&row);
             if anchored(&row, "replyTo", anchors) {
                 self.yield_row = None;
+                self.yielded_trace = None;
                 self.retry_rows.clear();
             }
         }
@@ -204,13 +236,21 @@ impl TurnHistory {
                         && ids.iter().zip(anchors).all(|(id, anchor)| id == anchor)
                 })
             {
+                if outcome == "yielded" {
+                    if self.yield_row.as_ref().is_some_and(|last| last["id"] == id) {
+                        return;
+                    }
+                    self.yielded_trace = self.project_yielded_trace(&row);
+                } else {
+                    self.yielded_trace = None;
+                }
                 self.yield_row = (outcome == "yielded").then(|| serde_json::json!({
                     "id": id,
                     "kind": "agent_turn",
                     "turnKind": "user",
                     "turnId": row["turnId"],
                     "userInputs": row["userInputs"],
-                    "meta": {"yieldCount": row["meta"]["yieldCount"], "diagnosticTiming": {"outcome": "yielded"}}
+                    "meta": {"workId": row["meta"]["workId"], "yieldCount": row["meta"]["yieldCount"], "diagnosticTiming": {"outcome": "yielded"}}
                 }));
             }
             let anchor_key = if row["userInputs"].is_array() {

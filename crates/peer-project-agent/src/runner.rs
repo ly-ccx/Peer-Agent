@@ -15,7 +15,7 @@ mod global_tools;
 mod history;
 mod provider_checkpoint;
 mod reply_trace;
-use peer_protocol::reply_trace::{ReplyTraceModelSpan, ReplyTraceTool};
+use peer_protocol::reply_trace::{ReplyTraceModelSpan, ReplyTraceTool, WorkReplyTrace};
 use reply_trace::ModelTrace;
 pub(crate) mod tool_preview;
 use provider_checkpoint::ProviderCheckpoint;
@@ -97,6 +97,8 @@ pub struct ProjectAgentActivity {
     pub work_id: Option<String>,
     pub revision: u64,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_work_trace: Option<WorkReplyTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
     pub reply_to: Vec<String>,
@@ -2996,12 +2998,14 @@ impl ProjectAgentRunner {
             }
         }
         let model = selected.as_ref().unwrap_or(model);
-        let frozen_runtime = if direct_reissue.is_some() {
+        let admission = if cancel.is_cancelled() {
+            Ok(None)
+        } else if direct_reissue.is_some() {
             let snapshot = conv_store.read_committed_message(
                 opts.conversation_id,
                 &direct_recovery::intake_id(&turn_id),
             )?;
-            snapshot
+            let identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity> = snapshot
                 .history
                 .messages
                 .iter()
@@ -3009,29 +3013,38 @@ impl ProjectAgentRunner {
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|_| ProjectError::code("invalid_runtime_identity"))
-                .and_then(
-                    |identity: Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity>| {
-                        if let Some(snapshot) = &identity {
-                            if snapshot.turn_id != turn_id {
-                                return Err(ProjectError::code("frozen_runtime_unavailable"));
-                            }
-                            crate::runtime_binding::validate_frozen(
-                                &self.data_home,
-                                snapshot,
-                                model,
-                            )?;
-                        }
-                        Ok(identity)
-                    },
-                )?
+                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+            if let Some(snapshot) = identity {
+                if snapshot.turn_id != turn_id {
+                    return Err(ProjectError::code("frozen_runtime_unavailable"));
+                }
+                crate::runtime_binding::direct_admission(
+                    &self.data_home,
+                    profile.as_ref(),
+                    model,
+                    &turn_id,
+                    Some(snapshot),
+                )
+                .await
+                .map(Some)
+            } else {
+                Ok(None)
+            }
         } else {
-            Some(crate::runtime_binding::freeze_direct(
+            crate::runtime_binding::direct_admission(
                 &self.data_home,
                 profile.as_ref(),
                 model,
                 &turn_id,
-            )?)
+                None,
+            )
+            .await
+            .map(Some)
+        };
+        let frozen_runtime = if cancel.is_cancelled() {
+            None
+        } else {
+            admission?
         };
         if direct_reissue.is_none() && !cancel.is_cancelled() {
             direct_recovery::record_intake(
@@ -3266,6 +3279,26 @@ impl ProjectAgentRunner {
             )
         };
 
+        // An explicit retry and a cooperative continuation have different durable
+        // predecessors. A retry marker can still be on the queue when that retry yields.
+        let yielded = if opts.kind == "user" {
+            yielded_user_slice(selected.yield_row.as_slice(), &current_input_anchors)
+        } else {
+            None
+        };
+        let prior_work_trace = yielded
+            .filter(|_| {
+                selected
+                    .yield_row
+                    .as_ref()
+                    .is_some_and(|row| row["meta"]["workId"] == work_id)
+            })
+            .and(selected.yielded_trace)
+            .map(|trace| WorkReplyTrace {
+                previous_turn_id: yielded.map(|(turn, _)| turn.to_owned()),
+                ..trace
+            });
+
         let supervisor = Arc::clone(&self.supervisor);
         let workspace = opts.workspace_id.to_owned();
         let sessions = read_context("roster", move || supervisor.list_sessions(&workspace))
@@ -3316,6 +3349,7 @@ impl ProjectAgentRunner {
                 work_id: Some(work_id.clone()),
                 revision: 1,
                 started_at: now_str.clone(),
+                prior_work_trace: prior_work_trace.clone(),
                 finished_at: None,
                 reply_to: activity_reply_to,
                 phase: "thinking".into(),
@@ -3396,13 +3430,6 @@ impl ProjectAgentRunner {
             Some(&turn_id),
         );
 
-        // An explicit retry and a cooperative continuation have different durable
-        // predecessors. A retry marker can still be on the queue when that retry yields.
-        let yielded = if opts.kind == "user" {
-            yielded_user_slice(selected.yield_row.as_slice(), &current_input_anchors)
-        } else {
-            None
-        };
         let has_yielded_slice = yielded.is_some();
         let yield_count = yielded.map_or(0, |(_, count)| count);
         let resumed = (|| {
@@ -5709,7 +5736,7 @@ impl ProjectAgentRunner {
             let partial_reply = strip_literal_tool_call_blocks(&raw_partial);
             let preview: String = partial_reply.chars().take(200).collect();
             let content = if preview.is_empty() {
-                "已停止当前回复；可点击重试继续。".to_owned()
+                "已停止当前回复".to_owned()
             } else {
                 format!("已停止当前回复（保留片段）：{preview}")
             };
@@ -5855,6 +5882,15 @@ impl ProjectAgentRunner {
             "diagnosticTiming": diagnostic_timing,
             "runtimeIdentity": frozen_runtime,
         });
+        if let Some(prior) = prior_work_trace.as_ref() {
+            meta["workTrace"] = json!(reply_trace::settle_work_slice(
+                Some(prior),
+                trace_summary,
+                &now_str,
+                &finished_at,
+                prior.previous_turn_id.clone(),
+            ));
+        }
         if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield {
             meta["yieldCount"] = json!(yield_count + 1);
         }
@@ -6137,6 +6173,7 @@ mod tests {
             work_id: Some("work-a".into()),
             revision: 1,
             started_at: "2026-11-22T00:00:00.000Z".into(),
+            prior_work_trace: None,
             finished_at: None,
             reply_to: vec![],
             phase: "thinking".into(),
@@ -6155,6 +6192,7 @@ mod tests {
             work_id: None,
             revision: 1,
             started_at: "2026-11-22T00:00:00.000Z".into(),
+            prior_work_trace: None,
             finished_at: None,
             reply_to: vec![],
             phase: "waiting".into(),
@@ -6257,6 +6295,7 @@ mod tests {
             work_id: Some("work-d".into()),
             revision: 1,
             started_at: "2026-11-22T00:00:00.000Z".into(),
+            prior_work_trace: None,
             finished_at: None,
             reply_to: vec![],
             phase: "responding".into(),

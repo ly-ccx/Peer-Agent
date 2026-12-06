@@ -328,3 +328,154 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
     connection.await.unwrap().unwrap();
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input() {
+    use crate::ResolvedTurnModel;
+    use peer_runtime::model::{ModelConfig, wire::Wire};
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("llm-providers.json"),
+        json!({"version": 2, "channels": [], "models": []}).to_string(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model_loader: ModelLoader = Arc::new(move |_, _, _, _, _| {
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            Ok(ResolvedTurnModel {
+                model: NativeModel::new(
+                    ModelConfig {
+                        endpoint,
+                        model: "loopback".into(),
+                        provider: "openai".into(),
+                        wire: Wire::Chat,
+                        generation: Default::default(),
+                    },
+                    None,
+                    Duration::from_secs(3),
+                )
+                .unwrap(),
+                provider_id: "loopback".into(),
+                effort: "default".into(),
+            })
+        })
+    });
+    let engine = start_engine(home.path(), Some(model_loader));
+    let runtime = &engine.project_host;
+    let (project, profile) = runtime
+        .host
+        .bind_workspace(project.path(), Some("Hold"))
+        .unwrap();
+    let workspace = &project.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    let lock = peer_store::ModelConfigStore::new(home.path())
+        .begin(Duration::ZERO, None)
+        .unwrap();
+    submit(runtime, workspace, "input-under-lock");
+
+    // Run ten real heartbeat passes. Only advance the wall clock across
+    // backoff deadlines, with the original lock held by this live PID.
+    for index in 0..10 {
+        runtime.heartbeat_and_check_takeovers().await;
+        wait_for_pump_exit(runtime, workspace).await;
+        let delay = [1100, 3100, 8100].get(index).copied().unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    let read_history = || {
+        runtime
+            .host
+            .conversations()
+            .read_committed(&conversation, None, 1024 * 1024)
+            .unwrap()
+            .history
+            .messages
+    };
+    let blocked = read_history();
+    assert_eq!(
+        blocked
+            .iter()
+            .filter(|row| row["card"] == "agent_unavailable")
+            .count(),
+        1
+    );
+    assert!(!blocked.iter().any(|row| row["kind"] == "agent_turn"));
+    let blocker = runtime
+        .input_delivery_blocker_for(
+            workspace,
+            &peer_project_agent::matter::ConversationThreadTarget::MainChat,
+        )
+        .unwrap();
+    assert_eq!(blocker.error_code, "config_lock_busy");
+
+    lock.finish().unwrap();
+    let serve = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["content"] == "test")
+        );
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        listener
+    });
+    runtime.heartbeat_and_check_takeovers().await;
+    wait_for_pump_exit(runtime, workspace).await;
+    let listener = timeout(DEADLINE, serve).await.unwrap().unwrap();
+    assert!(!runtime.host.inputs().has_pending(workspace));
+    assert_eq!(
+        runtime
+            .host
+            .find_reply_for_input(workspace, "input-under-lock")
+            .unwrap()
+            .unwrap()["content"],
+        "Recovered"
+    );
+    runtime.heartbeat_and_check_takeovers().await;
+    wait_for_pump_exit(runtime, workspace).await;
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_history()
+            .iter()
+            .filter(|row| row["kind"] == "agent_turn")
+            .count(),
+        1
+    );
+    engine.shutdown_and_drain().await;
+}

@@ -3,7 +3,10 @@
 use crate::{BotProfile, ProjectError};
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::model::NativeModel;
-use peer_store::usage_accounts::UsageAccounts;
+use peer_store::{
+    StoreError,
+    usage_accounts::{AccountGeneration, UsageAccounts},
+};
 use serde_json::json;
 use std::path::Path;
 
@@ -48,23 +51,73 @@ impl DirectRuntimeSelection {
     }
 }
 
+fn account_error(error: Box<dyn std::error::Error + Send + Sync>) -> ProjectError {
+    use rusqlite::{Error, ErrorCode};
+    let code = match error.downcast_ref::<StoreError>() {
+        Some(StoreError::LockBusy) => "config_lock_busy",
+        Some(StoreError::VersionChanged | StoreError::LockOwnershipChanged) => {
+            "account_version_changed"
+        }
+        _ if matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::SqliteFailure(err, _))
+                if matches!(err.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        ) =>
+        {
+            "account_db_busy"
+        }
+        _ => "account_state_unavailable",
+    };
+    ProjectError::code(code)
+}
+
+fn read_account_generation(
+    home: &Path,
+    provider: &str,
+) -> Result<Option<AccountGeneration>, ProjectError> {
+    if !home.join("llm-providers.json").exists() {
+        return Ok(None);
+    }
+    let channel = provider.split_once("::").map_or(provider, |(id, _)| id);
+    UsageAccounts::open(home)
+        .and_then(|mut db| db.peer_channel(home, channel))
+        .map_err(account_error)
+}
+
+/// The direct Bot runs on the Core's local event loop. SQLite and config lock
+/// busy windows must leave its lease and unrelated workspace RPCs responsive.
+pub(crate) async fn direct_admission(
+    home: &Path,
+    profile: Option<&BotProfile>,
+    model: &NativeModel,
+    turn: &str,
+    recovered: Option<RuntimeFrozenIdentity>,
+) -> Result<RuntimeFrozenIdentity, ProjectError> {
+    let (home, profile, model, turn) = (
+        home.to_owned(),
+        profile.cloned(),
+        model.clone(),
+        turn.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        if let Some(identity) = recovered {
+            validate_frozen(&home, &identity, &model)?;
+            Ok(identity)
+        } else {
+            freeze_direct(&home, profile.as_ref(), &model, &turn)
+        }
+    })
+    .await
+    .map_err(|_| ProjectError::code("account_state_unavailable"))?
+}
+
 pub(crate) fn freeze_direct(
     home: &Path,
     profile: Option<&BotProfile>,
     model: &NativeModel,
     turn: &str,
 ) -> Result<RuntimeFrozenIdentity, ProjectError> {
-    let channel = model
-        .provider_id()
-        .split_once("::")
-        .map_or(model.provider_id(), |(c, _)| c);
-    let account = if home.join("llm-providers.json").exists() {
-        UsageAccounts::open(home)
-            .and_then(|mut db| db.peer_channel(home, channel))
-            .map_err(|_| ProjectError::code("account_state_unavailable"))?
-    } else {
-        None
-    };
+    let account = read_account_generation(home, model.provider_id())?;
     Ok(RuntimeFrozenIdentity {
         run_runtime_kind: RuntimeKind::Peer,
         runtime_instance_id: "local:peer".into(),
@@ -138,18 +191,12 @@ pub(crate) fn validate_frozen(
         return Err(ProjectError::code("frozen_runtime_unavailable"));
     }
     if frozen.account_usage_revision.is_some() {
-        let channel = model
-            .provider_id()
-            .split_once("::")
-            .map_or(model.provider_id(), |(id, _)| id);
-        let current = UsageAccounts::open(home)
-            .and_then(|mut db| db.peer_channel(home, channel))
-            .map_err(|_| ProjectError::code("account_state_unavailable"))?;
+        let current = read_account_generation(home, model.provider_id())?;
         if !current.is_some_and(|g| {
             Some(&g.account_scope) == frozen.account_scope.as_ref()
                 && Some(&g.account_usage_revision) == frozen.account_usage_revision.as_ref()
         }) {
-            return Err(ProjectError::code("frozen_account_changed"));
+            return Err(ProjectError::code("account_version_changed"));
         }
     }
     Ok(())

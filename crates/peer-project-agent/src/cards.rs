@@ -1702,6 +1702,14 @@ fn build_objective_proposal_cards(
     }
 }
 
+fn stopped_turn_anchors(row: &Value) -> impl Iterator<Item = &str> {
+    ["replyTo", "userInputs"]
+        .into_iter()
+        .flat_map(|key| row[key].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
 fn build_stopped_cards(parent_messages: &[Value], out: &mut Vec<DraftCard>) {
     for (idx, msg) in parent_messages.iter().enumerate() {
         if msg["card"].as_str() != Some("agent_stopped") {
@@ -1719,9 +1727,32 @@ fn build_stopped_cards(parent_messages: &[Value], out: &mut Vec<DraftCard>) {
             .as_str()
             .map(|s| utf16_slice(s, 32_000).to_owned())
             .unwrap_or_default();
-        let superseded = parent_messages[idx + 1..]
-            .iter()
-            .any(|later| later["kind"].as_str() == Some("agent_turn"));
+        let later_messages = &parent_messages[idx + 1..];
+        let own_turn = later_messages.iter().find(|row| {
+            row["kind"] == "agent_turn" && row["turnId"].as_str() == Some(turn_id.as_str())
+        });
+        let work = msg["meta"]["workId"]
+            .as_str()
+            .or_else(|| own_turn.and_then(|row| row["meta"]["workId"].as_str()))
+            .filter(|id| !id.is_empty());
+        let anchors: HashSet<_> = std::iter::once(msg)
+            .chain(own_turn)
+            .flat_map(stopped_turn_anchors)
+            .collect();
+        let superseded = later_messages.iter().any(|later| {
+            if later["kind"] == "user_input" {
+                return later["id"].as_str().is_some_and(|id| !anchors.contains(id));
+            }
+            if later["kind"] != "agent_turn" {
+                return false;
+            }
+            let Some(next_turn) = later["turnId"].as_str().or_else(|| later["id"].as_str()) else {
+                return false;
+            };
+            next_turn != turn_id
+                && (work.is_some_and(|id| later["meta"]["workId"].as_str() == Some(id))
+                    || stopped_turn_anchors(later).any(|anchor| anchors.contains(anchor)))
+        });
         let actions = if superseded {
             Vec::new()
         } else {
@@ -1747,6 +1778,33 @@ fn build_stopped_cards(parent_messages: &[Value], out: &mut Vec<DraftCard>) {
             refs,
         ));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_card_keeps_retry_until_a_new_attempt_advances_its_input() {
+    let home = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        json!({"id":"stop","kind":"system_card","card":"agent_stopped","turnId":"turn-1","replyTo":["input-1"]}),
+        json!({"id":"turn-1","kind":"agent_turn","turnId":"turn-1","userInputs":["input-1"],
+            "meta":{"workId":"work-1","diagnosticTiming":{"outcome":"stopped"}}}),
+        json!({"id":"other","kind":"agent_turn","turnId":"unrelated","replyTo":["input-other"],
+            "meta":{"workId":"other-work"}}),
+    ];
+    let project = |rows: &[Value]| {
+        project_workspace_cards(home.path(), "workspace", rows, "2026-12-06T00:00:00Z")
+            .unwrap()
+            .into_iter()
+            .find(|card| card["kind"] == "agent_stopped")
+            .unwrap()
+    };
+    let stopped = project(&rows);
+    assert_eq!(stopped["resolvedState"], "open");
+    assert_eq!(stopped["actions"][0]["payload"]["turnId"], "turn-1");
+    rows.push(json!({"id":"turn-2","kind":"agent_turn","turnId":"turn-2","replyTo":["input-1"]}));
+    let superseded = project(&rows);
+    assert_eq!(superseded["resolution"]["state"], "superseded");
+    assert_eq!(superseded["actions"], json!([]));
 }
 
 fn read_recovery_checkpoint(data_home: &Path, workspace_id: &str, ref_str: &str) -> Option<Value> {
@@ -2296,6 +2354,33 @@ fn build_unavailable_cards(
         }
         let card_id = card_id_of("agent_unavailable", &turn_id);
         if card_id.is_empty() {
+            continue;
+        }
+        if let Some(code) = msg["meta"]["errorCode"]
+            .as_str()
+            .and_then(crate::input_delivery::account_admission_code)
+        {
+            let anchors: HashSet<_> = stopped_turn_anchors(msg).collect();
+            let resolved = parent_messages[idx + 1..].iter().any(|row| {
+                matches!(row["kind"].as_str(), Some("agent_reply" | "agent_turn"))
+                    && row["turnId"].as_str() != Some(&turn_id)
+                    && row["meta"]["diagnosticTiming"]["outcome"] != "error"
+                    && stopped_turn_anchors(row).any(|id| anchors.contains(id))
+            });
+            // Legacy host failure cards are still historical facts. The durable
+            // pending input and its live blocker own retry while upgrading.
+            let admission_receipt = msg["meta"]["inputAdmissionHeld"] == true;
+            let mut refs = Map::new();
+            insert_bounded_ref(&mut refs, "turnId", None, Some(&turn_id));
+            insert_bounded_ref(&mut refs, "errorCode", None, Some(code));
+            out.push(DraftCard::basic(
+                card_id.clone(), "agent_unavailable", code.to_owned(), resolved,
+                if resolved { "recovered".into() } else { String::new() },
+                if !resolved && admission_receipt {
+                    vec![json!({"id":"retry", "channel":"project-agent:retry", "payload":{"turnId":turn_id,"cardId":card_id}})]
+                } else { Vec::new() },
+                refs,
+            ));
             continue;
         }
         let (failure_status, work) = reply_failure_status(

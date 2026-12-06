@@ -1508,10 +1508,12 @@ impl BotDirectory {
             let turn = message["turnId"].as_str().and_then(|id| turns.get(id));
             if let Some(turn) = turn {
                 crate::bot_interactions::attach_direct_steps(&mut presentation, turn);
-                if turn["meta"]["traceSummary"].is_object()
-                    && (presentation["meta"].is_null() || presentation["meta"].is_object())
-                {
-                    presentation["meta"]["traceSummary"] = turn["meta"]["traceSummary"].clone();
+                for key in ["traceSummary", "workTrace"] {
+                    if turn["meta"][key].is_object()
+                        && (presentation["meta"].is_null() || presentation["meta"].is_object())
+                    {
+                        presentation["meta"][key] = turn["meta"][key].clone();
+                    }
                 }
                 if let Some(kind) = turn["turnKind"].as_str() {
                     presentation["turnKind"] = json!(kind);

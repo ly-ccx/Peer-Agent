@@ -6435,13 +6435,22 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     handlers.push(Box::new(|_| sse_text("All 43 directories were inspected.")));
     let server = start_mock_server(handlers);
     let model = mock_model(&server.endpoint);
-    for _ in 0..3 {
+    for slice_index in 0..3 {
         let slice = host
             .tick_foreground(workspace, &model, json!({}), &cancel)
             .await
             .unwrap();
         assert_eq!(slice.last_turn.unwrap().end, TurnEndKind::Yielded);
         assert!(host.inputs().has_pending(workspace));
+        let activity = host.runner().activity_for(workspace).unwrap();
+        assert_eq!(
+            activity
+                .prior_work_trace
+                .as_ref()
+                .map_or(0, |prior| prior.summary.steps),
+            slice_index * 14,
+            "the live slice exposes only its settled predecessors",
+        );
     }
     let report = host
         .tick_foreground(workspace, &model, json!({}), &cancel)
@@ -6466,6 +6475,30 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
             8 * 1024 * 1024,
         )
         .unwrap();
+    let turns: Vec<_> = history
+        .history
+        .messages
+        .iter()
+        .filter(|row| row["kind"] == "agent_turn")
+        .collect();
+    assert_eq!(turns.len(), 4);
+    let work = &turns[3]["meta"]["workTrace"];
+    assert_eq!(work["summary"]["steps"], 43);
+    assert_eq!(work["summary"]["failures"], 0);
+    assert_eq!(
+        work["startedAt"],
+        turns[0]["meta"]["diagnosticTiming"]["startedAt"]
+    );
+    for pair in turns.windows(2) {
+        assert_eq!(
+            pair[1]["meta"]["workTrace"]["previousTurnId"],
+            pair[0]["turnId"]
+        );
+    }
+    let start = peer_project_agent::parse_iso_ms(work["startedAt"].as_str().unwrap()).unwrap();
+    let end = peer_project_agent::parse_iso_ms(turns[3]["createdAt"].as_str().unwrap()).unwrap();
+    assert_eq!(work["summary"]["totalDurationMs"], end - start);
+
     let observations = history
         .history
         .messages

@@ -216,10 +216,20 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
   };
 }
 
+export function liveReplyElapsed(activity: ProjectAgentActivity | undefined, now: number): number | undefined {
+  const prior = activity?.priorWorkTrace;
+  const started = traceClock(prior?.startedAt ?? activity?.startedAt);
+  if (started === undefined) return undefined;
+  return Math.max(now - started, prior?.summary.totalDurationMs ?? 0);
+}
+
 export function traceFooter(reply: BotReplyRow): ReplyTraceSummary | undefined {
   const current = reply.message;
   if (!current) return undefined;
-  const summary = current.meta.traceSummary ?? reply.messages.find(message => message.id === current.turnId)?.meta.traceSummary;
+  const turn = reply.messages.find(message => message.kind === 'agent_turn' && (message.turnId ?? message.id) === current.turnId);
+  const aggregate = current.meta.workTrace ?? turn?.meta.workTrace;
+  if (aggregate) return aggregate.summary;
+  const summary = current.meta.traceSummary ?? turn?.meta.traceSummary;
   if (summary?.steps || summary?.failures) return summary;
   // The interaction window carries legacy direct steps, not full tool I/O.
   const steps = current.directSteps ?? [];

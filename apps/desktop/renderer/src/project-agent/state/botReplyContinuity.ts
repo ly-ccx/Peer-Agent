@@ -79,6 +79,9 @@ export function relatedReplyDetailIds(reply: BotReplyRow, currentTurnId: string)
       targets.set(turnId, message.kind === 'agent_turn' ? turnId : message.id);
     }
   }
+  for (const id of [reply.message?.meta.workTrace?.previousTurnId, reply.activity?.priorWorkTrace?.previousTurnId]) {
+    if (id && !targets.has(id)) targets.set(id, id);
+  }
   const live = reply.activity?.turnId;
   if (live && !targets.has(live)) targets.set(live, live);
   targets.delete(currentTurnId);

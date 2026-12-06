@@ -3,10 +3,10 @@ import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
 import type { ProjectAgentActivity } from '@peer-agent/protocol';
 import { normalizeBotMessage } from './botConversationState.ts';
-import type { BotReplyRow } from './botReplyContinuity';
+import { relatedReplyDetailIds, type BotReplyRow } from './botReplyContinuity.ts';
 import { replyDetailsFromPage } from './botActivityState.ts';
-import { replyActivityLabel } from './replyActivityLabel.ts';
-import { type TraceStep, replyTrace, traceDuration, traceFooter, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { activityToolProgress, replyActivityLabel } from './replyActivityLabel.ts';
+import { type TraceStep, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
 
 const start = Date.parse('2026-12-04T00:00:00Z');
 const active: ProjectAgentActivity = {
@@ -88,4 +88,40 @@ test('old rounds without timing expose no guessed offset, duration, or model att
   assert.equal(trace.toolTime, undefined);
   assert.equal(traceOffset(trace.started, trace.steps[0].started), undefined);
   assert.equal(trace.steps[0].name, 'mcp__linear__get_issue');
+});
+
+test('three work slices preserve progress across reconnect and expose a stopped predecessor chain', () => {
+  const startedAt = new Date(start).toISOString();
+  const first = { ...active, turnId: 'slice-1', workId: 'work', phase: 'thinking' as const,
+    segments: [{ kind: 'tool' as const, name: 'read_file', id: 'repeat', status: 'done' as const }] };
+  const second: ProjectAgentActivity = { ...first, turnId: 'slice-2', startedAt: new Date(start + 1100).toISOString(),
+    priorWorkTrace: { startedAt, previousTurnId: first.turnId, summary: { steps: 1, failures: 0, totalDurationMs: 1000 } },
+    // A repeated tool ID can belong to a distinct turn. Duplicate snapshots of this slice count once.
+    segments: Array(2).fill({ kind: 'tool', name: 'read_file', id: 'repeat', status: 'error' }) };
+  const third: ProjectAgentActivity = { ...second, turnId: 'slice-3', startedAt: new Date(start + 2400).toISOString(), segments: [],
+    priorWorkTrace: { startedAt, previousTurnId: second.turnId, summary: { steps: 2, failures: 1, totalDurationMs: 2200 } } };
+  const zh = createI18n('zh-CN');
+  assert.deepEqual([first, second, third].map(activity => activityToolProgress(activity)),
+    [{ steps: 1, failures: 0 }, { steps: 2, failures: 1 }, { steps: 2, failures: 1 }]);
+  assert.equal(replyActivityLabel(third, zh, { includeProgress: true }), '正在整理思路 · 已推进 2 步');
+  assert.equal(liveReplyElapsed(third, start + 2500), 2500);
+  assert.equal(liveReplyElapsed(third, start + 2000), 2200);
+
+  const workTrace = { ...third.priorWorkTrace!, summary: { steps: 2, failures: 1, totalDurationMs: 2700 } };
+  const stopped = normalizeBotMessage({ id: 'stop-3', kind: 'system_card', turnId: third.turnId,
+    cards: [{ cardId: 'card:agent_stopped:slice-3', kind: 'agent_stopped', resolvedState: 'open' }],
+    meta: { workTrace, traceSummary: { steps: 0, failures: 0, totalDurationMs: 300 } } })!;
+  assert.equal(traceFooter(reply(stopped))?.steps, 2);
+  assert.equal(traceFooter(reply(stopped))?.failures, 1);
+  assert.equal(traceFooter(reply(stopped))?.totalDurationMs, 2700);
+  assert.deepEqual(relatedReplyDetailIds(reply(stopped), third.turnId), ['slice-2']);
+
+  const details = replyDetailsFromPage(second.turnId, { ok: true, processMessageId: second.turnId, messages: [{
+    id: second.turnId, turnId: second.turnId, kind: 'agent_turn',
+    meta: { workTrace: { ...workTrace, previousTurnId: first.turnId } },
+    rounds: [{ toolCalls: [{ name: 'read_file', toolCallId: 'repeat', result: { ok: false } }] }],
+  }] });
+  assert.ok(details?.type === 'message');
+  assert.equal(details.processTurn?.meta.workTrace?.previousTurnId, first.turnId);
+  assert.equal(replyTrace(details, start + 2500).steps[0]?.id, 'tool:repeat');
 });
