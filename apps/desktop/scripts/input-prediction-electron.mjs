@@ -29,10 +29,6 @@ conversations.replaceMessages(other.conversationId, [
   { id: 'other-user', role: 'user', kind: 'user_input', content: '核对另一份文档。', createdAt: new Date().toISOString() },
   { id: 'other-reply', role: 'assistant', kind: 'agent_reply', content: '另一份文档已核对。', createdAt: new Date().toISOString() },
 ]);
-const classic = conversations.createConversation({ title: '输入建议验收', workspacePath: bot.path });
-conversations.appendMessage(classic.id, { id: 'classic-user', role: 'user', content: '修改文章，先不发布。' });
-conversations.appendMessage(classic.id, { id: 'classic-reply', role: 'assistant', content: '文章已修改，技术说明已保留。' });
-
 const serverState = { delay: 0, fail: false, none: false, insertion: null, calls: [] };
 const server = createServer(async (request, response) => {
   if (request.method !== 'POST') { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"data":[]}'); return; }
@@ -113,12 +109,11 @@ try {
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 60000);
   page.on('pageerror', error => report.pageErrors.push(error.message)); page.setDefaultTimeout(15000);
-  await page.locator('.bot-shell').waitFor({ timeout: 60000 }); await page.bringToFront();
+  await page.locator('.bot-shell').waitFor({ timeout: 60000 });
   await page.setViewportSize({ width: 1280, height: 860 });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await page.locator('.bot-row').filter({ hasText: 'project-000' }).first().click();
   const field = page.locator('.bot-composer textarea'); await field.waitFor(); await field.focus();
-  if (!process.argv.includes('--classic-only')) {
   await check('next-turn ghost is separate from real draft and cannot be sent with empty Enter', async () => {
     await suggestion(); assert.equal(await field.inputValue(), '');
     const count = await page.locator('.bot-thread [id^="bot-msg-"]').count();
@@ -265,7 +260,6 @@ try {
     await page.evaluate(() => window.peerAgent.updateSettings({ inputPrediction: { schemaVersion: 1, enabled: true, continuationEnabled: true,
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
   });
-  }
   await check('reduced motion and large text retain a fully visible actionable suggestion', async () => {
     const editor = page.locator('.bot-composer textarea');
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -313,7 +307,7 @@ try {
   report.error = error.stack || String(error);
   if (page) { await page.screenshot({ path: path.join(root, 'failure.png') }).catch(() => {});
     report.dom = (await page.locator('body').innerText().catch(() => '')).slice(-12000);
-    report.debug = await page.evaluate(() => [...document.querySelectorAll('.input-prediction-mirror, .chat-composer textarea')].map(node => ({
+    report.debug = await page.evaluate(() => [...document.querySelectorAll('.input-prediction-mirror, .bot-composer textarea')].map(node => ({
       className: node.className, text: node.textContent, value: node.value, rect: node.getBoundingClientRect().toJSON(),
       computed: { font: getComputedStyle(node).font, lineHeight: getComputedStyle(node).lineHeight, visibility: getComputedStyle(node).visibility },
       suffix: node.lastElementChild?.getBoundingClientRect().toJSON() }))).catch(() => []); }
