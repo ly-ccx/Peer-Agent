@@ -124,7 +124,19 @@ impl ProjectAgentRunner {
             prior_work_trace: None,
         });
 
-        let run = async {
+        let (launch, control) = external_launch::ExternalTurn {
+            home: &self.data_home,
+            workspace: opts.workspace_id,
+            root: &workspace,
+            permission: policy.0.into(),
+            conversation: opts.conversation_id,
+            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            role: HarnessRole::Direct,
+        }
+        .launch_resources(&selection.instance, &frozen, cancel)
+        .await?;
+        let gateway_model = launch.model().map(str::to_owned);
+        let run = launch.run(async {
             if let Some(previous) = previous.as_ref()
                 && transcript.receipt(previous).map_err(ProjectError::code)?.is_some()
             {
@@ -159,7 +171,9 @@ impl ProjectAgentRunner {
             }.map_err(ProjectError::code)?;
             let driver = lease.driver();
             let bridge = AcpApprovalBridge::default();
-            let allowlist = AcpApprovalBridge::capabilities();
+            let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
+            let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
+            external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
             let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
             let approval_cancel = cancel.child_token();
             let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
@@ -171,7 +185,7 @@ impl ProjectAgentRunner {
                 let opened = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("CANCELLED"),
-                    opened = driver.open(resume.as_deref(), frozen.model.as_deref()) => opened,
+                    opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref())) => opened,
                 }?;
                 content.resume_diagnostic = opened.resume_diagnostic;
                 frozen.model = opened.model;
@@ -186,7 +200,7 @@ impl ProjectAgentRunner {
                         workspace_id: opts.workspace_id, workspace: &workspace, conversation_id: opts.conversation_id,
                         turn_id: &turn_id, host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
                     },
-                    port.as_mut(), None, &approval_cancel, vec![bridge.provider()],
+                    port.as_mut(), None, &approval_cancel, providers,
                 ).await.map_err(|error| error.0)?);
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
                 let revoked = async {
@@ -208,7 +222,7 @@ impl ProjectAgentRunner {
                         biased;
                         _ = cancel.cancelled() => return Err("CANCELLED"),
                         _ = &mut revoked => return Err("runtime_authority_changed"),
-                        event = driver.next() => event?,
+                        event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
                     };
                     match event {
                         AcpEvent::Completed { reason } => return match reason.as_str() {
@@ -234,6 +248,7 @@ impl ProjectAgentRunner {
                     }
                 }
             }.await;
+            peer_runtime::harness::revoke_managed_launch();
             let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
             let stopped = if explicitly_stopped || matches!(turn, Err("runtime_approval_cancelled" | "runtime_approval_expired")) {
                 driver.cancel().await
@@ -245,7 +260,8 @@ impl ProjectAgentRunner {
                 host.finish().await.map_err(|error| ProjectError::code(error.0))?;
             }
             stopped.and(closed).and(turn).map_err(ProjectError::code)
-        }.await;
+        }).await;
+
         let end = self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, run);
         if end.is_err() {
             self.set_activity_phase(opts.workspace_id, "error", None, true);

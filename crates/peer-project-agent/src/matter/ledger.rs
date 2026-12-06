@@ -175,6 +175,55 @@ impl MatterService {
         )
     }
 
+    pub(crate) fn record_external_progress(
+        &self,
+        scope: &str,
+        id: &str,
+        operation_id: &str,
+        args: &Value,
+        cancel: &peer_runtime::CancellationToken,
+    ) -> Result<Value> {
+        let op = Operation {
+            scope,
+            id: operation_id,
+            actor: Actor::Host,
+            memory_refs: &[],
+        };
+        let body = args["summary"].as_str().unwrap_or_default();
+        let links = args["candidateLinks"].as_array().ok_or_else(invalid)?;
+        let payload = json!({"source":"untrusted_external_agent","candidateLinks":links});
+        let commit = self.mutate(
+            &op,
+            &json!(["external_progress", id, body, payload]),
+            |tx| {
+                if cancel.is_cancelled() {
+                    return Err(MatterError::Rejected("CANCELLED"));
+                }
+                let mut doc = tx.get(id)?;
+                require_active(&doc)?;
+                let version = current_versions(&doc);
+                let entry = op.record(tx, &doc, "external_progress", body, payload)?;
+                bump(&mut doc, true);
+                tx.replace(id, version, &doc)?;
+                Ok(receipt(&doc, &entry))
+            },
+        )?;
+        Ok(commit.receipt)
+    }
+
+    pub fn preview_close(&self, scope: &str, id: &str) -> Result<Value> {
+        self.read(scope, |tx| {
+            let tx = tx.ok_or(MatterStoreError::NotFound)?;
+            let doc = tx.get(id)?;
+            require_active(&doc)?;
+            let blockers = self.closing_blockers(tx, &doc, true)?;
+            Ok(json!({
+                "ok": true, "version": 1, "matterId": id, "revision": doc["revision"],
+                "briefRevision": doc["briefRevision"], "closingBlockers": blockers,
+            }))
+        })
+    }
+
     pub fn close_user(
         &self,
         supervisor: &SessionSupervisor,
@@ -192,7 +241,7 @@ impl MatterService {
         if *force
             && force_reason
                 .as_ref()
-                .is_none_or(|reason| reason.trim().is_empty())
+                .is_none_or(|reason| reason.trim().chars().count() < 6)
         {
             return Err(MatterError::Rejected("FORCE_CLOSE_REASON_REQUIRED"));
         }
@@ -269,6 +318,15 @@ impl MatterService {
     ) -> Result<Vec<MatterClosingBlocker>> {
         let id = matter_id(doc)?;
         let mut blockers = Vec::new();
+        if doc["status"] == "waiting"
+            && let Some(reason) = doc["waitingOn"]["reason"]
+                .as_str()
+                .or_else(|| doc["waiting"]["reason"].as_str())
+        {
+            blockers.push(MatterClosingBlocker::ExternalWait {
+                reason: reason.to_owned(),
+            });
+        }
         if tx.has_unsettled_execution(id)? {
             let mut offset = 0;
             loop {
@@ -286,7 +344,11 @@ impl MatterService {
                 }
                 offset += count;
             }
-            if blockers.is_empty() || tx.has_dispatch_intent(id)? {
+            if !blockers
+                .iter()
+                .any(|blocker| matches!(blocker, MatterClosingBlocker::ActiveRun { .. }))
+                || tx.has_dispatch_intent(id)?
+            {
                 blockers.push(MatterClosingBlocker::PendingSettlement);
             }
         }

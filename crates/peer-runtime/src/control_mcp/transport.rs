@@ -38,6 +38,12 @@ impl ControlHttpMount {
     }
 }
 
+impl Drop for ControlHttpMount {
+    fn drop(&mut self) {
+        self.control.scope.revoked.cancel();
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum Handshake {
     #[default]
@@ -57,9 +63,17 @@ impl Handshake {
 
 impl PeerControlMcpServer {
     pub async fn bind_http(&self) -> io::Result<ControlHttpMount> {
+        self.bind_http_scoped(&crate::CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn bind_http_scoped(
+        &self,
+        cancel: &crate::CancellationToken,
+    ) -> io::Result<ControlHttpMount> {
         let session = Arc::new(Mutex::new(Handshake::New));
         let control = self.clone();
-        let server = Loopback::bind(move |request| {
+        let server = Loopback::bind_scoped(cancel, move |request| {
             let (control, session) = (control.clone(), session.clone());
             async move { control.http(request, &session).await }
         })

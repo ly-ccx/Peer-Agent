@@ -202,6 +202,12 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.link_external" => (Write, |ctx, params| {
             project_matter::handle(ctx, "link_external", params)
         }),
+        "project.matter.close_preview" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "close_preview", params)
+        }),
+        "project.matter.handoff_runtime_preview" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "handoff_runtime_preview", params)
+        }),
         "project.matter.close" => (Write, |ctx, params| {
             project_matter::handle(ctx, "close", params)
         }),

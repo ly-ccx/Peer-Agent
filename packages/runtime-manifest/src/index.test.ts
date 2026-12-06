@@ -34,6 +34,19 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
   assert.equal(new RegExp(opencode?.discovery.versionRegex ?? '').exec('opencode v2.4.5\n')?.[1], '2.4.5');
 });
 
+test('only protocol-adapted engines opt in to the Peer gateway, with BYOS as default', () => {
+  const actual = loadManifestCatalog().flatMap(manifest => manifest.authModes
+    .filter(mode => mode.id === 'peer_gateway')
+    .map(mode => {
+      assert.equal(manifest.authModes[0].id, 'byos');
+      assert.equal(mode.configDirEnv, undefined);
+      return [manifest.id, mode.gatewayProtocol];
+    }));
+  assert.deepEqual(actual, [
+    ['claude_code', 'anthropic'], ['codex', 'openai'], ['opencode', 'openai'],
+  ]);
+});
+
 test('schema rejects unknown, unsafe, or mistyped inputs', () => {
   const [manifest] = loadManifestCatalog();
   assert.ok(!validateManifest({ ...manifest, token: 'sensitive' }));

@@ -68,6 +68,11 @@
       "label": "Native account",
       "configDirEnv": "OPENCODE_CONFIG_DIR",
       "defaultConfigDir": "~/.config/opencode"
+    },
+    {
+      "id": "peer_gateway",
+      "label": "Peer model gateway",
+      "gatewayProtocol": "openai"
     }
   ],
   "permissionMapping": {

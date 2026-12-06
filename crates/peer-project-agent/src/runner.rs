@@ -13,6 +13,8 @@ mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
+mod external_control;
+pub(crate) mod external_launch;
 mod global_tools;
 mod history;
 mod provider_checkpoint;

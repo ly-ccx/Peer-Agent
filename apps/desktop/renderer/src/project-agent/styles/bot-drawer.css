@@ -269,13 +269,13 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-drawer-tab button:focus-visible,
 .bot-drawer-tab input:focus-visible {
-  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline: var(--ui-focus-width) solid var(--graphite-soft);
   outline-offset: 2px;
 }
 
 .bot-drawer-tab button.is-selected {
-  border-color: var(--graphite-base);
-  background: var(--chrome-canvas);
+  border-color: transparent;
+  background: var(--control-fill-active);
 }
 
 .bot-settings-field {
@@ -816,7 +816,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 }
 .bot-settings-disclosure > summary::-webkit-details-marker { display: none; }
 .bot-settings-disclosure > summary:hover { color: var(--graphite-base); }
-.bot-settings-disclosure > summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; border-radius: var(--ui-radius-chip); }
+.bot-settings-disclosure > summary:focus-visible { outline: var(--ui-focus-width) solid var(--graphite-soft); outline-offset: 2px; border-radius: var(--ui-radius-chip); }
 .bot-settings-disclosure[open] > summary .peer-icon { transform: rotate(180deg); }
 .bot-settings-disclosure-body { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; }
 .bot-runtime-settings { padding-bottom: 20px; border-bottom: 1px solid var(--chrome-hairline); }

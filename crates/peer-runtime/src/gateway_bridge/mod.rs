@@ -143,6 +143,14 @@ pub struct GatewayAuditEvent<'a> {
 pub trait GatewayObserver: Send + Sync {
     fn audit(&self, event: GatewayAuditEvent<'_>);
     fn usage(&self, event: GatewayUsageEvent);
+
+    fn usage_with_provider_cost(
+        &self,
+        event: GatewayUsageEvent,
+        _: Option<peer_protocol::model_pricing::Quote>,
+    ) {
+        self.usage(event);
+    }
 }
 
 pub struct LoopbackGatewayBridge {
@@ -183,6 +191,14 @@ impl LoopbackGatewayBridge {
         vault: Arc<dyn UpstreamKeyVault>,
         observer: Arc<dyn GatewayObserver>,
     ) -> io::Result<Self> {
+        Self::bind_scoped(vault, observer, &CancellationToken::new()).await
+    }
+
+    pub(crate) async fn bind_scoped(
+        vault: Arc<dyn UpstreamKeyVault>,
+        observer: Arc<dyn GatewayObserver>,
+        cancel: &CancellationToken,
+    ) -> io::Result<Self> {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -197,7 +213,7 @@ impl LoopbackGatewayBridge {
             vault,
             observer,
         });
-        let server = Loopback::bind({
+        let server = Loopback::bind_scoped(cancel, {
             let state = state.clone();
             move |request| state.clone().dispatch(request)
         })

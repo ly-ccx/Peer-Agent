@@ -67,6 +67,9 @@ pub struct MatterExternalLink {
     rename_all_fields = "camelCase"
 )]
 pub enum MatterClosingBlocker {
+    ExternalWait {
+        reason: String,
+    },
     ActiveRun {
         session_id: String,
         follow_up_epoch: u64,

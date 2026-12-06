@@ -76,6 +76,7 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
     onToggle={event => { if (event.target === event.currentTarget) onToggle(event.currentTarget.open); }}>
     <summary ref={headingRef} className="bot-work-panel-group-heading">
       <PeerIcon name="chevronDown" size={13} />{i18n.t('projectAgent.workPanel.archive')}
+      {!open && <span>{i18n.locale.startsWith('zh') ? '（已折叠）' : '(collapsed)'}</span>}
       <span className="bot-work-panel-group-count">{rows.length}{onMore ? '+' : ''}</span>
     </summary>
     {open && <div className="bot-work-panel-rows">

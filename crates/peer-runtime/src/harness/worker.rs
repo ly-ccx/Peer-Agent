@@ -145,7 +145,7 @@ impl WorkerTransport<'_> {
                         driver.cancel_turn().await?;
                         return Ok(WorkerCompletion::Cancelled);
                     },
-                    event = driver.drive(CodexOperation::Next) => event?,
+                    event = drive_managed_engine(episode.tools, driver.drive(CodexOperation::Next)) => event?,
                 };
                 match event {
                     CodexObservation::Completed { status, .. } => {
@@ -174,6 +174,7 @@ impl WorkerTransport<'_> {
             }
         }
         .await;
+        revoke_managed_launch();
         lease.finish(false).await?;
         run
     }
@@ -235,7 +236,7 @@ impl WorkerTransport<'_> {
                 .start(episode.identity, episode.transcript, episode.prompt)
                 .await?;
             loop {
-                match driver.next(episode.cancel).await? {
+                match drive_managed_engine(episode.tools, driver.next(episode.cancel)).await? {
                     ClaudeObservation::Completed { success, result } => {
                         if let Some(text) = result {
                             observe(ClaudeObservation::Text(text));
@@ -263,6 +264,7 @@ impl WorkerTransport<'_> {
             }
         }
         .await;
+        revoke_managed_launch();
         driver.stop().await?;
         run
     }
@@ -293,7 +295,7 @@ impl WorkerTransport<'_> {
                         driver.cancel().await?;
                         return Ok(WorkerCompletion::Cancelled);
                     },
-                    event = driver.next() => event?,
+                    event = drive_managed_engine(episode.tools, driver.next()) => event?,
                 };
                 match event {
                     AcpEvent::Completed { reason } => {
@@ -322,6 +324,7 @@ impl WorkerTransport<'_> {
             }
         }
         .await;
+        revoke_managed_launch();
         lease.finish(false).await?;
         run
     }

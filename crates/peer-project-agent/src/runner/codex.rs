@@ -153,7 +153,19 @@ impl ProjectAgentRunner {
             turn_id: turn_id.clone(),
             attempt_id: turn_id.clone(),
         });
-        let turn = async {
+        let (launch, control) = external_launch::ExternalTurn {
+            home: &self.data_home,
+            workspace: opts.workspace_id,
+            root: &workspace,
+            permission: policy.0.into(),
+            conversation: opts.conversation_id,
+            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            role: HarnessRole::Direct,
+        }
+        .launch_resources(&selection.instance, &frozen, cancel)
+        .await?;
+        let gateway_model = launch.model().map(str::to_owned);
+        let turn = launch.run(async {
             if let Some(previous) = previous.as_ref()
                 && transcript.receipt(previous).map_err(ProjectError::code)?.is_some() {
                     let saved = store.read_committed_message(opts.conversation_id, &reply_id)?;
@@ -190,7 +202,9 @@ impl ProjectAgentRunner {
             }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
             let harness = lease.driver();
             let bridge = CodexApprovalBridge::default();
-            let allowlist = CodexApprovalBridge::capabilities();
+            let mut allowlist: Vec<String> = CodexApprovalBridge::capabilities().into();
+            let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(bridge.clone())];
+            external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
             let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
             let approval_cancel = cancel.child_token();
             let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
@@ -201,7 +215,7 @@ impl ProjectAgentRunner {
                 let opened = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                    result = harness.drive(CodexOperation::Open { model: binding.model.clone(), resume }) => result,
+                    result = harness.drive(CodexOperation::Open { model: gateway_model.or_else(|| binding.model.clone()), resume }) => result,
                 }.map_err(ProjectError::code)?;
                 let CodexObservation::Thread { model, effort, .. } = opened else {
                     return Err(ProjectError::code("runtime_invalid_frame"));
@@ -219,7 +233,7 @@ impl ProjectAgentRunner {
                         conversation_id: opts.conversation_id, turn_id: &turn_id,
                         host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
                     },
-                    port.as_mut(), None, &approval_cancel, vec![Box::new(bridge.clone())],
+                    port.as_mut(), None, &approval_cancel, providers,
                 ).await.map_err(|err| ProjectError::code(err.0))?);
                 tokio::select! {
                     biased;
@@ -241,7 +255,7 @@ impl ProjectAgentRunner {
                         biased;
                         _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
                         _ = &mut revoked => return Err(ProjectError::code("runtime_authority_changed")),
-                        observation = harness.drive(CodexOperation::Next) => observation.map_err(ProjectError::code)?,
+                        observation = peer_runtime::harness::drive_managed_engine(direct.as_mut().expect("direct host opened"), harness.drive(CodexOperation::Next)) => observation.map_err(ProjectError::code)?,
                     };
                     match observation {
                         CodexObservation::Completed { status, failure, .. } => match status.as_str() {
@@ -262,6 +276,7 @@ impl ProjectAgentRunner {
                     }
                 }
             }.await;
+            peer_runtime::harness::revoke_managed_launch();
             if run.as_ref().is_err_and(|e| matches!(e.code, "CANCELLED" | "runtime_authority_changed")) {
                 harness.cancel_turn().await.map_err(ProjectError::code)?;
             }
@@ -270,7 +285,7 @@ impl ProjectAgentRunner {
                 host.finish().await.map_err(|err| ProjectError::code(err.0))?;
             }
             run
-        }.await;
+        }).await;
 
         let end = self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn);
         if end.is_err() {

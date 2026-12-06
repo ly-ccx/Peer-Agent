@@ -422,7 +422,37 @@ impl CodexAppServerHarness {
         admitted: super::AdmittedCodexLaunch,
     ) -> Result<Self, &'static str> {
         let launch = admitted.0;
-        let mut cli = ManagedCli::spawn_production(&launch, &["app-server", "--stdio"], cwd)
+        let gateway = super::launch_resources::gateway_environment();
+        let mut args = vec!["app-server", "--stdio"];
+        let base = gateway
+            .iter()
+            .find(|(key, _)| key == "OPENAI_BASE_URL")
+            .map(|(_, url)| format!("model_providers.peer_gateway.base_url={url:?}"));
+        if let Some(base) = base.as_deref() {
+            args.extend([
+                "-c",
+                "model_provider=\"peer_gateway\"",
+                "-c",
+                "model_providers.peer_gateway.name=\"Peer gateway\"",
+                "-c",
+                base,
+                "-c",
+                "model_providers.peer_gateway.env_key=\"OPENAI_API_KEY\"",
+                "-c",
+                "model_providers.peer_gateway.wire_api=\"responses\"",
+            ]);
+        }
+        let control_url = super::launch_resources::control_endpoint()
+            .map(|url| format!("mcp_servers.peer_control.url={url:?}"));
+        if let Some(control_url) = control_url.as_deref() {
+            args.extend([
+                "-c",
+                control_url,
+                "-c",
+                "mcp_servers.peer_control.bearer_token_env_var=\"PEER_CONTROL_MCP_TOKEN\"",
+            ]);
+        }
+        let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         Self::initialize(&mut cli).await?;

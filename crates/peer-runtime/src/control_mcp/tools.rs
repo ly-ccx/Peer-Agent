@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlTool {
+    WorkspaceRead,
     MemoryRead,
     MemoryPropose,
     MatterUpdate,
@@ -22,6 +23,7 @@ pub enum ControlTool {
 impl ControlTool {
     fn description(self) -> &'static str {
         match self {
+            Self::WorkspaceRead => "Read a file within the current workspace.",
             Self::MemoryRead => "Search memory admitted for this run.",
             Self::MemoryPropose => "Submit an external memory candidate for review.",
             Self::MatterUpdate => {
@@ -42,6 +44,10 @@ impl ControlTool {
             json!({"type":"string","enum":domains})
         };
         let (properties, required) = match self {
+            Self::WorkspaceRead => (
+                json!({"path":{"type":"string","maxLength":2048}}),
+                json!(["path"]),
+            ),
             Self::MemoryRead => (
                 json!({"domain":scope_schema(),"query":{"type":"string","maxLength":2048}}),
                 json!(["domain", "query"]),
@@ -85,6 +91,9 @@ pub enum ExternalMemorySource {
 /// All fields carrying authority are constructed from the mounted scope.
 #[derive(Debug)]
 pub enum ControlCall {
+    WorkspaceRead {
+        path: String,
+    },
     MemoryRead {
         scope: MemoryScopeKey,
         query: String,
@@ -123,6 +132,12 @@ pub enum ControlCall {
 enum MemoryDomain {
     Project,
     Global,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceRead {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +213,13 @@ fn link_valid(link: &str) -> bool {
                 && url.host_str().is_some()
                 && url.username().is_empty()
                 && url.password().is_none()
+                && !url.query_pairs().any(|(name, _)| {
+                    let name = name.to_ascii_lowercase();
+                    name.contains("token")
+                        || name.contains("secret")
+                        || name.contains("signature")
+                        || matches!(name.as_str(), "key" | "auth" | "password" | "code")
+                })
         })
 }
 
@@ -285,6 +307,19 @@ pub(super) fn call(
     input: Value,
 ) -> Result<ControlCall, ControlError> {
     Ok(match tool {
+        ControlTool::WorkspaceRead => {
+            let req: WorkspaceRead = decode(input)?;
+            if !valid_text(&req.path, 2048)
+                || req.path.contains(['\\', ':'])
+                || req
+                    .path
+                    .split('/')
+                    .any(|part| part.is_empty() || part.starts_with('.'))
+            {
+                return Err(ControlError::ResourceDenied);
+            }
+            ControlCall::WorkspaceRead { path: req.path }
+        }
         ControlTool::MemoryRead => {
             let req: MemoryRead = decode(input)?;
             if !valid_text(&req.query, 2048) {

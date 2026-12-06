@@ -58,6 +58,11 @@
       "label": "Native account",
       "configDirEnv": "CODEX_HOME",
       "defaultConfigDir": "~/.codex"
+    },
+    {
+      "id": "peer_gateway",
+      "label": "Peer model gateway",
+      "gatewayProtocol": "openai"
     }
   ],
   "permissionMapping": {

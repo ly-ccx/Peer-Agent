@@ -171,6 +171,20 @@ impl ProviderUsage {
         }
     }
 
+    pub(super) fn provider_cost(&self) -> Option<peer_protocol::model_pricing::Quote> {
+        let cost = self.usage.get("cost")?;
+        let currency = self
+            .usage
+            .get("currency")
+            .or_else(|| self.usage.get("cost_currency"))?
+            .as_str()?;
+        let amount = cost
+            .as_number()
+            .and_then(peer_protocol::DecimalAmount::from_number)
+            .or_else(|| cost.as_str().and_then(peer_protocol::DecimalAmount::parse))?;
+        peer_protocol::model_pricing::Quote::provider_actual(amount, currency)
+    }
+
     pub(super) fn event(
         self,
         route: Route,

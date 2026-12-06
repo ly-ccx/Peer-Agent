@@ -24,7 +24,10 @@ pub(crate) struct Loopback {
 }
 
 impl Loopback {
-    pub(crate) async fn bind<F, Fut>(dispatch: F) -> io::Result<Self>
+    pub(crate) async fn bind_scoped<F, Fut>(
+        cancel: &CancellationToken,
+        dispatch: F,
+    ) -> io::Result<Self>
     where
         F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HttpResponse> + Send + 'static,
@@ -32,7 +35,7 @@ impl Loopback {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let authority = address.to_string();
-        let closing = CancellationToken::new();
+        let closing = cancel.child_token();
         let closed = closing.clone();
         let dispatch = Arc::new(dispatch);
         tokio::spawn(async move {

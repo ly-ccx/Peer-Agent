@@ -145,8 +145,9 @@ pub(super) async fn relay(
         (Endpoint::Inference(route), Some(model)) => {
             let mut usage = ProviderUsage::default();
             usage.observe(route, &value);
+            let cost = usage.provider_cost();
             if let Some(event) = usage.event(route, &lease.spec.identity, &model, &id) {
-                observer.usage(event);
+                observer.usage_with_provider_cost(event, cost);
             }
             bytes
         }
@@ -282,15 +283,17 @@ impl SseRelay {
     }
 
     fn settle(&mut self) {
-        if let Some(event) = self.usage.take().and_then(|usage| {
-            usage.event(
-                self.route,
-                &self.lease.spec.identity,
-                &self.model,
-                &self.request_id,
-            )
-        }) {
-            self.observer.usage(event);
+        let Some(usage) = self.usage.take() else {
+            return;
+        };
+        let cost = usage.provider_cost();
+        if let Some(event) = usage.event(
+            self.route,
+            &self.lease.spec.identity,
+            &self.model,
+            &self.request_id,
+        ) {
+            self.observer.usage_with_provider_cost(event, cost);
         }
     }
 }

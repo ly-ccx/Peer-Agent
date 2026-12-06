@@ -159,6 +159,26 @@ impl SessionSupervisor {
             .with_verified_delivery_scope(cwd, plan_id)?;
         let authority = || owns() && access.snapshot().ok() == Some(policy);
         let local_cancel = cancel.child_token();
+        let (launch, control) = crate::runner::external_launch::ExternalTurn {
+            home: &self.data_home,
+            workspace,
+            root: cwd,
+            permission: permissions,
+            conversation: session,
+            matter: origin["matterId"].as_str(),
+            role: HarnessRole::Worker,
+        }
+        .launch_resources(&instance, &frozen, &local_cancel)
+        .await?;
+        if let Some(model) = launch.model() {
+            selection.binding.model = Some(model.to_owned());
+        }
+        let mut providers = vec![provider];
+        crate::runner::external_launch::ControlProjection::include(
+            control.as_ref(),
+            &mut allowed,
+            &mut providers,
+        );
         let tool_host = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -173,7 +193,7 @@ impl SessionSupervisor {
                 permission,
                 None,
                 &local_cancel,
-                vec![provider],
+                providers,
             )
             .await;
         let mut tools = tool_host?;
@@ -267,27 +287,28 @@ impl SessionSupervisor {
             WorkerObservation::Thinking(_) => {}
         };
         selection.binding.instance_id = Some(frozen.runtime_instance_id.clone());
-        let result = WorkerTransport {
+        let transport = WorkerTransport {
             home: &self.data_home,
             cwd,
             instance: &instance,
             binding: &selection.binding,
             permissions,
-        }
-        .run(
-            &bridge,
-            WorkerEpisode {
-                tools: &mut tools,
-                identity: frozen.clone(),
-                transcript: transcript(),
-                prompt: &prompt,
-                cancel: &local_cancel,
-                authority: &authority,
-                freeze: &mut freeze,
-                observe: &mut observe,
-            },
-        )
-        .await;
+        };
+        let result = launch
+            .run(transport.run(
+                &bridge,
+                WorkerEpisode {
+                    tools: &mut tools,
+                    identity: frozen.clone(),
+                    transcript: transcript(),
+                    prompt: &prompt,
+                    cancel: &local_cancel,
+                    authority: &authority,
+                    freeze: &mut freeze,
+                    observe: &mut observe,
+                },
+            ))
+            .await;
         let receipt = last_frozen
             .as_ref()
             .map(|identity| transcript().receipt(identity))

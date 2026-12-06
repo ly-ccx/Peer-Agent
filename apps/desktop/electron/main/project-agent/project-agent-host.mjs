@@ -606,6 +606,8 @@ export function registerDesktopProjectAgent({
     changed: workspaceId => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }) });
   const projectAgent = createProjectAgentApplicationService({
     validateDesignFeedback,
+    validateInteractiveFeedback,
+    resolveConversationId,
     inputDrafts,
     recoveryControl,
     accessAuthority,

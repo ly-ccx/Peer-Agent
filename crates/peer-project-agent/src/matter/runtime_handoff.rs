@@ -25,13 +25,183 @@ fn guard_runs(runs: &[Value]) -> Result<()> {
     Ok(())
 }
 
+struct PreparedHandoff {
+    pack: ContextHandoffPack,
+    source_session: String,
+    execution_mode: &'static str,
+    read_only: bool,
+    target_repo: Option<String>,
+    handoff_commit: Option<String>,
+    criteria: Vec<crate::SpawnCriterion>,
+    target_fingerprint: String,
+}
+
+impl PreparedHandoff {
+    fn preview(&self, doc: &Value) -> Result<Value> {
+        let pack_bytes = serde_json::to_vec(&self.pack).map_err(|_| invalid())?.len();
+        let token = crate::sha256_json(&json!([
+            doc["revision"],
+            self.pack,
+            self.source_session,
+            self.handoff_commit,
+            self.target_fingerprint,
+        ]));
+        Ok(json!({
+            "ok": true, "version": 1, "matterId":doc["matterId"], "revision":doc["revision"],
+            "previewToken": token, "pack": self.pack, "handoffPackBytes":pack_bytes,
+        }))
+    }
+}
+
 impl MatterService {
+    pub fn preview_runtime_handoff(
+        &self,
+        host: &NativeProjectHost,
+        scope: &str,
+        id: &str,
+        target_runtime: &WorkerRuntimeSpec,
+    ) -> Result<Value> {
+        let supervisor = host.supervisor();
+        let _transition = supervisor.transition_lock_for_matter()?;
+        if !host.holds_lease(scope) {
+            return Err(MatterError::Rejected("LEASE_REQUIRED"));
+        }
+        self.read(scope, |tx| {
+            let tx = tx.ok_or(MatterStoreError::NotFound)?;
+            let doc = tx.get(id)?;
+            self.prepare_handoff(supervisor, tx, scope, id, &doc, target_runtime)?
+                .preview(&doc)
+        })
+    }
+
+    fn prepare_handoff(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        tx: &MatterRead<'_>,
+        scope: &str,
+        id: &str,
+        doc: &Value,
+        target_runtime: &WorkerRuntimeSpec,
+    ) -> Result<PreparedHandoff> {
+        require_active(doc)?;
+        let latest = tx.runs(id, 0, 1, false)?.pop();
+        let runs = tx.runs(id, 0, 101, true)?;
+        guard_runs(&runs)?;
+        if tx.has_unsettled_execution(id)? || unresolved_decision(doc) || doc["needsYou"] == true {
+            return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
+        }
+        let source = latest.ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
+        let source_session = source["sessionId"].as_str().ok_or_else(invalid)?;
+        let source_plan = supervisor
+            .find_plan_by_session(scope, source_session)
+            .filter(|plan| {
+                plan["delegationOrigin"]["matterId"] == id
+                    && plan["delegationOrigin"]["followUpEpoch"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        == source["followUpEpoch"].as_u64().unwrap_or_default()
+            })
+            .ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
+        for plan in supervisor
+            .workspace_matter_plans(scope)
+            .into_iter()
+            .filter(|plan| plan["delegationOrigin"]["matterId"] == id)
+        {
+            supervisor
+                .guard_handoff_plan(&plan)
+                .map_err(|error| MatterError::Rejected(error.code))?;
+        }
+        supervisor
+            .guard_handoff_plan(&source_plan)
+            .map_err(|error| MatterError::Rejected(error.code))?;
+        self.guard_handoff_thread(id)?;
+        let criteria = execution::criteria_from_brief(doc)?;
+        let source_identity = crate::session_projection::frozen_runtime_identity(&source_plan)
+            .ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
+        if source_identity["runtimeInstanceId"] == target_runtime.instance_id {
+            return Err(MatterError::Rejected("HANDOFF_RUNTIME_UNCHANGED"));
+        }
+        let attempt = source_identity["attemptId"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .to_owned();
+        let mode = source["executionMode"].as_str().ok_or_else(invalid)?;
+        let (execution_mode, read_only) = match mode {
+            "write" => ("write", false),
+            "read_only_review" => ("read_only_review", true),
+            "read_only_research" => ("read_only_research", true),
+            _ => return Err(invalid()),
+        };
+        let target = supervisor
+            .resolve_worker_selection(scope, Some(target_runtime), read_only)
+            .map_err(MatterError::RuntimeRejected)?;
+        let old_binding = &source_plan["deliveryBinding"];
+        let target_repo = old_binding["repoKey"].as_str().map(str::to_owned);
+        let handoff_commit = if old_binding["executionIsolation"] == "worktree" {
+            let snapshot = crate::worktree::candidate_worktree_revision(old_binding)
+                .filter(|revision| revision["clean"] == true)
+                .ok_or(MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED"))?;
+            Some(snapshot["commit"].as_str().ok_or_else(invalid)?.to_owned())
+        } else if execution_mode == "write" {
+            return Err(MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED"));
+        } else {
+            None
+        };
+        let report = supervisor
+            .read_report(scope, source_session)
+            .map_err(|error| MatterError::Rejected(error.code))?;
+        let decisions = tx
+            .recent_activities(id, 32)?
+            .into_iter()
+            .filter(|item| item.kind == "decision_answered" && item.actor_kind == "user")
+            .map(|item| item.body)
+            .collect();
+        let mut links = vec![
+            format!("peer-matter://{id}"),
+            format!("peer-run://{source_session}/{attempt}"),
+        ];
+        if let Some(revision) = source["resultRevision"].as_str() {
+            links.push(format!("peer-run://{source_session}/{revision}"));
+        }
+        let pack = build_context_handoff(ContextHandoffPack {
+            pack_version: 0,
+            source_runtime_instance_id: source_identity["runtimeInstanceId"].as_str()
+                .ok_or_else(invalid)?.to_owned(),
+            source_runtime_kind: Some(parse::<RuntimeKind>(source_identity["runRuntimeKind"].clone())?),
+            source_attempt_id: Some(attempt),
+            matter_id: Some(id.to_owned()),
+            current_goal: doc["goal"].as_str().ok_or_else(invalid)?.to_owned(),
+            decisions,
+            touched_files: report.changed_files,
+            file_revisions: Default::default(),
+            recent_turns_summary: format!(
+                "Last Run finished as {}. Independent verification: {}. Its original report and result remain in Peer.",
+                report.summary.status, report.independent_verifier,
+            ),
+            open_questions: doc["doneMeans"].as_array().into_iter().flatten()
+                .filter(|criterion| criterion["status"].as_str().is_none_or(|status| status == "open"))
+                .filter_map(|criterion| criterion["text"].as_str().map(str::to_owned)).collect(),
+            source_links: links,
+        }).map_err(MatterError::Rejected)?;
+        Ok(PreparedHandoff {
+            pack,
+            source_session: source_session.to_owned(),
+            execution_mode,
+            read_only,
+            target_repo,
+            handoff_commit,
+            criteria,
+            target_fingerprint: crate::sha256_json(&json!(target)),
+        })
+    }
+
     pub fn handoff_runtime(
         &self,
         host: &NativeProjectHost,
         scope: &str,
         id: &str,
         input: RuntimeHandoffInput,
+        preview_token: Option<&str>,
     ) -> Result<MatterCommit> {
         let instruction = input.instruction.as_deref().unwrap_or(
             "Continue the Matter using the settled handoff facts. Preserve existing effects and carry out the remaining work.",
@@ -40,12 +210,18 @@ impl MatterService {
         if !peer_runtime::context_handoff::admits_handoff_text(instruction) {
             return Err(MatterError::Rejected("HANDOFF_INSTRUCTION_UNAVAILABLE"));
         }
-        let fingerprint = json!([
+        let mut fingerprint = json!([
             "handoff_runtime",
             id,
             input.target_runtime,
             input.instruction
         ]);
+        if let Some(token) = preview_token {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!(token));
+        }
         let operation = input
             .operation_id
             .clone()
@@ -79,91 +255,34 @@ impl MatterService {
                     return Err(MatterError::Rejected("LEASE_REQUIRED"));
                 }
                 let mut doc = tx.get(id)?;
-                require_active(&doc)?;
+                self.admits_memory(&tx.memory_refs()?)?;
                 let expected = current_versions(&doc);
-                let latest = tx.runs(id, 0, 1, false)?.pop();
-                let runs = tx.runs(id, 0, 101, true)?;
-                guard_runs(&runs)?;
-                if tx.has_unsettled_execution(id)? || unresolved_decision(&doc) || doc["needsYou"] == true {
-                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
+                let prepared_handoff =
+                    self.prepare_handoff(supervisor, tx, scope, id, &doc, &input.target_runtime)?;
+                let preview = prepared_handoff.preview(&doc)?;
+                if preview_token.is_some_and(|token| preview["previewToken"] != token) {
+                    return Err(MatterError::Rejected("HANDOFF_PREVIEW_STALE"));
                 }
-                let source = latest.ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
-                let source_session = source["sessionId"].as_str().ok_or_else(invalid)?;
-                let source_plan = supervisor.find_plan_by_session(scope, source_session)
-                    .filter(|plan| plan["delegationOrigin"]["matterId"] == id
-                        && plan["delegationOrigin"]["followUpEpoch"].as_u64().unwrap_or_default()
-                            == source["followUpEpoch"].as_u64().unwrap_or_default())
-                    .ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
-                for plan in supervisor.workspace_matter_plans(scope).into_iter()
-                    .filter(|plan| plan["delegationOrigin"]["matterId"] == id)
-                {
-                    supervisor.guard_handoff_plan(&plan)
-                        .map_err(|error| MatterError::Rejected(error.code))?;
-                }
-                supervisor.guard_handoff_plan(&source_plan)
-                    .map_err(|error| MatterError::Rejected(error.code))?;
-                self.guard_handoff_thread(id)?;
-                let criteria = execution::criteria_from_brief(&doc)?;
-                let source_identity = crate::session_projection::frozen_runtime_identity(&source_plan)
-                    .ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
-                if source_identity["runtimeInstanceId"] == input.target_runtime.instance_id {
-                    return Err(MatterError::Rejected("HANDOFF_RUNTIME_UNCHANGED"));
-                }
-                let attempt = source_identity["attemptId"].as_str().ok_or_else(invalid)?.to_owned();
-                let mode = source["executionMode"].as_str().ok_or_else(invalid)?;
-                let (execution_mode, read_only) = match mode {
-                    "write" => ("write", false),
-                    "read_only_review" => ("read_only_review", true),
-                    "read_only_research" => ("read_only_research", true),
-                    _ => return Err(invalid()),
-                };
-                supervisor.resolve_worker_selection(scope, Some(&input.target_runtime), read_only)
-                    .map_err(MatterError::RuntimeRejected)?;
-                let old_binding = &source_plan["deliveryBinding"];
-                let target_repo = old_binding["repoKey"].as_str().map(str::to_owned);
-                let handoff_commit = if old_binding["executionIsolation"] == "worktree" {
-                    let snapshot = crate::worktree::candidate_worktree_revision(old_binding)
-                        .filter(|revision| revision["clean"] == true)
-                        .ok_or(MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED"))?;
-                    Some(snapshot["commit"].as_str().ok_or_else(invalid)?.to_owned())
-                } else if execution_mode == "write" {
-                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_WORKTREE_UNSETTLED"));
-                } else {
-                    None
-                };
-                let report = supervisor.read_report(scope, source_session)
-                    .map_err(|error| MatterError::Rejected(error.code))?;
-                let decisions = tx.recent_activities(id, 32)?.into_iter()
-                    .filter(|item| item.kind == "decision_answered" && item.actor_kind == "user")
-                    .map(|item| item.body).collect();
-                let mut links = vec![format!("peer-matter://{id}"), format!("peer-run://{source_session}/{attempt}")];
-                if let Some(revision) = source["resultRevision"].as_str() {
-                    links.push(format!("peer-run://{source_session}/{revision}"));
-                }
-                let pack = build_context_handoff(ContextHandoffPack {
-                    pack_version: 0,
-                    source_runtime_instance_id: source_identity["runtimeInstanceId"].as_str()
-                        .ok_or_else(invalid)?.to_owned(),
-                    source_runtime_kind: Some(parse::<RuntimeKind>(source_identity["runRuntimeKind"].clone())?),
-                    source_attempt_id: Some(attempt),
-                    matter_id: Some(id.to_owned()),
-                    current_goal: doc["goal"].as_str().ok_or_else(invalid)?.to_owned(),
-                    decisions,
-                    touched_files: report.changed_files,
-                    file_revisions: Default::default(),
-                    recent_turns_summary: format!(
-                        "Last Run finished as {}. Independent verification: {}. Its original report and result remain in Peer.",
-                        report.summary.status, report.independent_verifier,
-                    ),
-                    open_questions: doc["doneMeans"].as_array().into_iter().flatten()
-                        .filter(|criterion| criterion["status"].as_str().is_none_or(|status| status == "open"))
-                        .filter_map(|criterion| criterion["text"].as_str().map(str::to_owned)).collect(),
-                    source_links: links,
-                }).map_err(MatterError::Rejected)?;
-                let pack_bytes = serde_json::to_vec(&pack).map_err(|_| invalid())?.len();
-                let activity = op.record(tx, &doc, "run_dispatched", "", json!({
-                    "state":"requested", "targetRevision":expected.brief_revision,
-                }))?;
+                let PreparedHandoff {
+                    pack,
+                    source_session,
+                    execution_mode,
+                    read_only,
+                    target_repo,
+                    handoff_commit,
+                    criteria,
+                    ..
+                } = prepared_handoff;
+                let pack_bytes = preview["handoffPackBytes"].clone();
+                let activity = op.record(
+                    tx,
+                    &doc,
+                    "run_dispatched",
+                    "",
+                    json!({
+                        "state":"requested", "targetRevision":expected.brief_revision,
+                    }),
+                )?;
                 tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
                     "briefRevision":expected.brief_revision, "executionMode":execution_mode,
                     "operationId":operation,
@@ -175,7 +294,8 @@ impl MatterService {
                         "handoffPackBytes":pack_bytes,
                     },
                 }))?;
-                let intent = tx.dispatch_intent(id, &activity.activity_id)?
+                let intent = tx
+                    .dispatch_intent(id, &activity.activity_id)?
                     .ok_or(MatterStoreError::Unavailable)?;
                 if !tx.set_intent_state(intent.id, "pending", "dispatched")? {
                     return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
@@ -187,9 +307,16 @@ impl MatterService {
                     anchor_message_ids: vec![operation.clone()],
                     input_id: operation.clone(),
                     surface: supervisor.surface_str().to_owned(),
-                    title: doc["title"].as_str().ok_or_else(invalid)?.chars().take(60).collect(),
+                    title: doc["title"]
+                        .as_str()
+                        .ok_or_else(invalid)?
+                        .chars()
+                        .take(60)
+                        .collect(),
                     brief: format!("Matter goal: {}\n\n{instruction}", pack.current_goal)
-                        .chars().take(4000).collect(),
+                        .chars()
+                        .take(4000)
+                        .collect(),
                     kind: if read_only { "research" } else { "code" }.into(),
                     read_only,
                     resource_tags: Vec::new(),
@@ -199,14 +326,20 @@ impl MatterService {
                     depends_on: Vec::new(),
                     supersedes: None,
                     objective_id: None,
-                    isolation: if handoff_commit.is_some() { "worktree" } else { "auto" }.into(),
+                    isolation: if handoff_commit.is_some() {
+                        "worktree"
+                    } else {
+                        "auto"
+                    }
+                    .into(),
                     target_repo,
                     base_ref: None,
                     runtime_spec: Some(input.target_runtime.clone()),
                     worker_model_selection: Value::Null,
                 };
                 let binding = RunBinding {
-                    matter_id: id.to_owned(), operation_id: operation.clone(),
+                    matter_id: id.to_owned(),
+                    operation_id: operation.clone(),
                     brief_revision: expected.brief_revision.ok_or_else(invalid)?,
                     execution_mode,
                     review_commit: None,
