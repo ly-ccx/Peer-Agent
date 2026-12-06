@@ -37,7 +37,7 @@ impl ProjectHostRuntime {
                 let at = peer_project_agent::bot_bus::now();
                 if last_heartbeat.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(30)) {
                     let renewed = bus.store.transaction(|tx| {
-                        for l in tx.active_leases()? {
+                        for l in tx.coordination_leases()? {
                             if runtime
                                 .host
                                 .active_lease(&l.holder)

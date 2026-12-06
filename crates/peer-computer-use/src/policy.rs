@@ -27,7 +27,7 @@ impl ComputerUsePolicy {
             .unwrap_or_default()
     }
 
-    pub(crate) fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         let mut ids = BTreeSet::new();
         self.allowed_apps.iter().all(|app| {
             !app.bundle_id.is_empty()
@@ -118,6 +118,7 @@ pub enum PolicyConflict {
     Changed,
     Invalid,
     Exhausted,
+    StorageUnavailable,
 }
 
 /// This host-only reason is evaluated before permission or any content reads.

@@ -95,7 +95,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
         "lease.list" if params == json!({}) => bus
             .store
             .transaction(|tx| {
-                Ok(json!({"seq":tx.cursor()?,"leases":tx.active_leases()?,"mutes":tx.mutes()?}))
+                Ok(json!({"seq":tx.cursor()?,"leases":tx.coordination_leases()?,"mutes":tx.mutes()?}))
             })
             .map_err(Into::into),
         "lease.force_release" => {

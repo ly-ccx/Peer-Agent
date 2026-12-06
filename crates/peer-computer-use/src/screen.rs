@@ -20,6 +20,18 @@ pub enum SurfaceSafety {
 pub struct SensitiveSurfaceGuard;
 
 impl SensitiveSurfaceGuard {
+    pub const BLOCKED_BUNDLES: &[&str] = &[
+        "com.1password",
+        "com.agilebits",
+        "com.bitwarden",
+        "org.keepassxc",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.apple.systempreferences",
+        "com.apple.systemsettings",
+        "com.apple.securityagent",
+    ];
+
     pub fn check_app(app: &AppIdentity) -> Result<(), ReasonCode> {
         let bundle = app.bundle_id.to_ascii_lowercase();
         let executable = app
@@ -28,19 +40,9 @@ impl SensitiveSurfaceGuard {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let blocked_bundle = [
-            "com.1password",
-            "com.agilebits",
-            "com.bitwarden",
-            "org.keepassxc",
-            "com.apple.keychainaccess",
-            "com.apple.passwords",
-            "com.apple.systempreferences",
-            "com.apple.systemsettings",
-            "com.apple.securityagent",
-        ]
-        .iter()
-        .any(|prefix| bundle == *prefix || bundle.starts_with(&format!("{prefix}.")));
+        let blocked_bundle = Self::BLOCKED_BUNDLES
+            .iter()
+            .any(|prefix| bundle == *prefix || bundle.starts_with(&format!("{prefix}.")));
         let blocked_executable = matches!(
             executable.as_str(),
             "1password"

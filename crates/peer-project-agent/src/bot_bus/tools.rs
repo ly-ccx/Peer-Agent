@@ -178,7 +178,7 @@ pub(crate) fn execute(
         }
         "local.host.lease.status" => {
             let _: Empty = args(value, wire::PACKET_BYTES)?;
-            Ok(json!({"leases":bus.store.transaction(|tx|tx.active_leases())?}))
+            Ok(json!({"leases":bus.store.transaction(|tx|tx.coordination_leases())?}))
         }
         _ => Err(reject(wire::INVALID)),
     }

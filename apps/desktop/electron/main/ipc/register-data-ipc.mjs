@@ -117,6 +117,13 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, run
           limit: params?.limit,
         }));
     }),
+    owner('computer-use-ipc', (ipc) => {
+      ipc.handle('computer-use:policy:get', () => runtime.computerUsePolicyGet());
+      ipc.handle('computer-use:policy:update', (_event, request) => runtime.computerUsePolicyUpdate(request));
+      ipc.handle('computer-use:preflight', () => runtime.computerUsePreflight());
+      ipc.handle('computer-use:emergency-stop', () => runtime.computerUseEmergencyStop());
+      ipc.handle('computer-use:action:execute', (_event, request) => runtime.computerUseActionExecute(request));
+    }),
     owner('runtime-ipc', (ipc) => {
       ipc.handle('runtime:list', () => runtime.runtimeList());
       ipc.handle('runtime:manifests:list', () => runtime.runtimeManifestsList());

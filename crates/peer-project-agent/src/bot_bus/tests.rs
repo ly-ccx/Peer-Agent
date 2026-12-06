@@ -1057,3 +1057,41 @@ fn adr151_newly_registered_bot_is_immediately_routable() {
             .all(|bot| bot["botId"] != new.workspace_id)
     );
 }
+
+#[test]
+fn desktop_foreground_is_protected_from_bot_bus_coordination() {
+    let f = Fixture::new(1);
+    let bot = &f.ids[0];
+    let manager = HostResourceLease(&f.bus);
+    assert_eq!(
+        manager
+            .request(bot, "run", HostResourceKind::DesktopForeground, 100, true)
+            .unwrap_err()
+            .code,
+        "LEASE_DESKTOP_HOST_REQUIRED"
+    );
+    let foreground = f
+        .bus
+        .store
+        .acquire_desktop_foreground(bot, "run", "desktop", now(), 10_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        manager
+            .release(None, &foreground.id, foreground.token)
+            .unwrap_err()
+            .code,
+        "LEASE_DESKTOP_QUIESCENCE_REQUIRED"
+    );
+    let build = manager
+        .request(bot, "run", HostResourceKind::HeavyBuildSlots, 10_000, false)
+        .unwrap();
+    assert_eq!(build["lease"]["resource"], "heavy_build_slots");
+    let coordinated = f
+        .bus
+        .store
+        .transaction(|tx| tx.coordination_leases())
+        .unwrap();
+    assert_eq!(coordinated.len(), 1);
+    assert_eq!(coordinated[0].resource, HostResourceKind::HeavyBuildSlots);
+}

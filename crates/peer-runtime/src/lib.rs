@@ -2,6 +2,7 @@
 pub mod background_deadline;
 pub mod capability;
 mod cognition;
+pub mod computer_use_provider;
 pub mod conversation_host;
 mod effect_admission;
 pub mod input_diagnostic;

@@ -475,7 +475,7 @@ impl ForegroundLeases for ForegroundLeaseGate {
             .ok_or(ReasonCode::LeaseInvalid)?;
         slot.last_fence = next;
         let lease = ForegroundLease {
-            id: next,
+            id: next.to_string(),
             fence: next,
             epoch,
             owner: owner.clone(),
@@ -496,7 +496,7 @@ impl ForegroundLeases for ForegroundLeaseGate {
         Ok(())
     }
 
-    fn release_quiesced(&self, lease: &ForegroundLease) {
+    fn release_quiesced(&self, lease: &ForegroundLease) -> Result<(), ReasonCode> {
         let mut slot = self.0.lock().unwrap();
         if slot
             .current
@@ -505,5 +505,6 @@ impl ForegroundLeases for ForegroundLeaseGate {
         {
             slot.current = None;
         }
+        Ok(())
     }
 }

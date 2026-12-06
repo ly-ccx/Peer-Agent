@@ -1701,6 +1701,15 @@ export function createClassicCoreBridge({
     runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
     runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
+    computerUsePolicyGet: async () => requireClient().request('computerUse.policy.get', { version: 1 }),
+    computerUsePolicyUpdate: async ({ expectedRevision, policy }) => requireClient().request(
+      'computerUse.policy.update', { version: 1, expectedRevision, policy },
+    ),
+    computerUsePreflight: async () => requireClient().request('computerUse.preflight', { version: 1 }),
+    computerUseEmergencyStop: async () => requireClient().request('computerUse.emergencyStop', { version: 1 }),
+    computerUseActionExecute: async ({ callId, input }) => requireClient().request(
+      'computerUse.action.execute', { version: 1, callId, input },
+    ),
     runtimePoolStatus: async () => requireClient().request('runtime.pool.status', {}),
     runtimePoolRelease: async params => requireClient().request('runtime.pool.release', params),
     usageGetSnapshot: async query => requireClient().request('usage.snapshot', query, { timeoutMs: 60_000 }),
