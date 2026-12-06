@@ -70,6 +70,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   assert.equal(readTurns(), turnsBeforeReportRetry, 'reading or retrying task information never opens a model turn');
   const botName = (await parent.innerText()).trim();
   const dimensions = [];
+  const previewCases = [];
   const viewport = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   const theme = await page.evaluate(() => document.documentElement.dataset.theme);
   for (const status of states) {
@@ -78,7 +79,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     await until(() => detail.getAttribute('data-status'), value => value === status);
     await parent.click();
     await detail.waitFor({ state: 'hidden' });
-    const boardRow = await workPanelSessionEntry(page, task);
+    const boardRow = await workPanelSessionEntry(page, task, { source: historical ? 'history' : 'active' });
     assert.equal(await boardRow.getAttribute('data-status') === 'failed', status === 'failed');
     assert.equal(await boardRow.getAttribute('data-matter-row'), null);
     const row = await taskEntry(page, task, { source: historical ? 'history' : 'active' });
@@ -110,8 +111,23 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     }
     assert.ok(visible.includes(noteHeadline));
     const preview = inspector.locator('.bot-task-update-preview');
-    const previewSize = await preview.evaluate(node => ({ height: node.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(node).lineHeight) }));
-    assert.ok(previewSize.height <= previewSize.lineHeight * 3 + 1, 'a long multi-paragraph Markdown reply stays a three-line preview');
+    const readPreviewSize = () => preview.evaluate(node => ({
+      height: node.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(node).lineHeight),
+    }));
+    const previewSize = await readPreviewSize();
+    assert.ok(previewSize.height <= previewSize.lineHeight * 3 + 1,
+      `a long multi-paragraph Markdown reply stays a three-line preview: ${JSON.stringify(previewSize)}`);
+    if (status === 'running') {
+      try {
+        for (const appearance of ['light', 'dark']) {
+          await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
+          previewCases.push({ appearance, ...await readPreviewSize() });
+          await inspector.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `task-inspector-preview-${appearance}.png`) });
+        }
+      } finally {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      }
+    }
     assert.equal(await preview.locator('button').count(), 0, 'the preview never creates hidden Markdown actions');
     assert.equal(await scope.getAttribute('aria-selected'), 'false');
   }
@@ -125,7 +141,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await page.getByRole('button', { name: '取消引用', exact: true }).click();
   await open('history');
   // Establish that the panel has the authorized session before failing its refresh.
-  await workPanelSessionEntry(page, task);
+  await workPanelSessionEntry(page, task, { source: 'history' });
   await closeCompactWorkPanel(page);
   change('failed', true);
   await until(() => detail.getAttribute('data-status'), value => value === 'unavailable');
@@ -247,7 +263,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await until(() => detail.locator('.bot-task-question').count(), count => count === 0);
   await parent.click();
   writeFileSync(commandFile + '.next', JSON.stringify({ ...initial, seq: ++seq, conversationMessages })); renameSync(commandFile + '.next', commandFile);
-  report.taskDetails = { states: [...states, 'unavailable'], dimensions, reportFromDetail: true, metadataCollapsed: true,
+  report.taskDetails = { states: [...states, 'unavailable'], dimensions, previewCases, reportFromDetail: true, metadataCollapsed: true,
     reportReadFailureExplained: true, reportLoadingVisible: true, staleReportPreserved: true, reportRetryRecovers: true,
     nestedEscapeRetainsTask: true,
     primaryActionReturnsToBot: true, listClassification: true, internalInstructionsHidden: true, relatedNoteLocated: true,

@@ -135,8 +135,21 @@ async fn claude_default_direct_approval_isolation_resume_and_stop() {
     symlink(&home, workspace.join("escape")).unwrap();
     let bin = root.join("offline-claude");
     fs::write(
-        &bin,
+        root.join("offline-claude.py"),
         include_bytes!("../../peer-runtime/tests/fixtures/harness-claude.py"),
+    )
+    .unwrap();
+    // The version probe only needs a response and a clean exit. On macOS the
+    // Finder PATH can resolve python3 through the cold Apple developer-tools shim.
+    fs::write(
+        &bin,
+        br#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+    printf '%s\n' '2.1.335 (Claude Code)'
+    exit 0
+fi
+exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
+"#,
     )
     .unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
