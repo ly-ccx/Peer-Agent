@@ -128,7 +128,7 @@ export async function exerciseLiveCodex({ client, bot, conversationId, models, w
       runtimeOverride: { kind: 'codex', instanceId: 'codex-default', model: wrong },
     });
     receipt.crossEngine = { requested: wrong, refusal: denial, actualModel: live.model, actualRuntime: live.runtimeKind };
-    assert.deepEqual(denial, { ok: false, code: 'HANDOFF_TARGET_UNAVAILABLE', message: 'runtime_capability_mismatch' });
+    assert.deepEqual(denial, { ok: false, code: 'CONVERSATION_RUNTIME_REJECTED', message: 'runtime_capability_mismatch' });
     assert.ok(!activity.find('input-' + id, ['thinking', 'responding', 'done', 'error', 'stopped']));
     assert.ok(!(await recent()).some(row => row.id === 'input-' + id || row.replyTo?.includes('input-' + id)),
       'The rejected input entered the conversation');
