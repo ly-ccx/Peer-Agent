@@ -108,7 +108,8 @@ const focusedAttention = args.includes('--attention-only');
 const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
-const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
+const windowMaterialOnly = args.includes('--window-material-only') || args.includes('--flat-window-material-only');
+const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly || windowMaterialOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
   : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace || focusedTypography ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
@@ -176,7 +177,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const interactionFixtures = !l1Smoke && !updaterOnly && !longHistoryRender && !workPanelAudit && !replyTraceAudit;
+const interactionFixtures = !l1Smoke && !updaterOnly && !windowMaterialOnly && !longHistoryRender && !workPanelAudit && !replyTraceAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -1151,7 +1152,7 @@ try {
       failNext: () => writeFileSync(effortCommand, JSON.stringify({ failNext: true })) });
   } else if (focusedQuickChat) {
     await checkRetiredQuickChat({ legacySettings: true });
-  } else if (args.includes('--window-material-only') || args.includes('--flat-window-material-only')) {
+  } else if (windowMaterialOnly) {
     // Exercise the non-vibrancy layout on macOS without claiming native Linux coverage.
     if (args.includes('--flat-window-material-only')) await page.evaluate(() => { document.documentElement.dataset.vibrancy = 'false'; });
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();

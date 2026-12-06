@@ -1771,9 +1771,9 @@ html[data-vibrancy='true'] .bot-column:not(.is-collapsed) {
   border-right: 0;
 }
 
-/* 主面板：悬浮黑牌。实色纸面沿用 .bot-main 的 --paper-sheet。 */
-html[data-vibrancy='true'] .bot-main {
-  margin: 0 0 0 var(--bot-float-gap);
+/* 展开时左栏的右内边距就是玻璃缝。 */
+html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .bot-main {
+  margin: 0;
 }
 
 /* Conversation and resource views are peers in the same floating shell. */
@@ -1785,9 +1785,7 @@ html[data-vibrancy='true'] :is(.bot-main, .resource-workspace) {
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
 }
 
-/* 毛玻璃下可见分界线改由 .bot-main 的 1px 描边表达（在玻璃缝右侧），
- * .bot-column 的 border-right 被置 0。命中区要落在缝里并居中：
- * 缝 = [column 右缘, column 右缘 + gap)，6px 居中 → 右缘需再外扩 (gap+6)/2。 */
-html[data-vibrancy='true'] .bot-column-resizer {
-  right: calc(-1 * (var(--bot-float-gap) + 6px) / 2);
+/* 6px 命中区居中放在侧栏的右内边距内。 */
+html[data-vibrancy='true'] .bot-column:not(.is-collapsed) > .bot-column-resizer {
+  right: calc((var(--bot-column-gutter) - 6px) / 2);
 }
