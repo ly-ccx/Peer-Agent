@@ -337,7 +337,7 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   const tooltip = modal.getByRole('tooltip');
   await tooltip.getByText('API 实耗', { exact: true }).waitFor();
   await tooltip.getByText('订阅折算', { exact: true }).waitFor();
-  await tooltip.getByText(/不含 \d+ 条未定价记录/).waitFor();
+  await tooltip.getByText(/缺价计数 \d+/).waitFor();
   assert.match(await tooltip.innerText(), /¥/);
   await saveModal('03-modal-cost-tooltip-light.png', 6);
   await modal.getByRole('combobox', { name: '图表币种' }).selectOption('CNY');
