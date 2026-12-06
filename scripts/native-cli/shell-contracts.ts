@@ -41,6 +41,9 @@ try {
   add('core', ['--stdio', '--daemon', 'status', 'stop']);
   add('core --daemon', ['--socket', '--quiet']);
   add('core status', ['--json']);
+  const daemonUsage = [...help('daemon').matchAll(/^  peer daemon (\w+)(.*)$/gm)];
+  const daemonActions = [...new Set(daemonUsage.map(([, action]) => action))];
+  add('daemon', daemonActions);
   add('recover', ['--plan', '--session']);
   add('completions', ['bash', 'zsh', 'fish']);
   add('update', ['--check', '--help']);
@@ -75,6 +78,10 @@ try {
     }
   }
   const optionNames = (usage: string) => [...new Set(usage.match(/--[a-z][a-z0-9-]*/g) ?? [])];
+  for (const action of daemonActions) {
+    const usage = daemonUsage.filter(([, name]) => name === action).map(([, , options]) => options);
+    add('daemon ' + action, optionNames(usage.join('\n')));
+  }
   add('exec', [...optionNames(help('exec')), '--plan']);
   add('result', optionNames(help('result')));
   add('bots memory-policy', ['--workspace', '--set', '--json', '--standalone']);

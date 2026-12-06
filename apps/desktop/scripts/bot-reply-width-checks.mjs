@@ -35,7 +35,8 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
   const original = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette }));
   const samples = [];
   try {
-    await page.setViewportSize({ width: 1280, height: 1500 });
+    // Keep both ends of the fixture visible even with macOS CJK fallback fonts.
+    await page.setViewportSize({ width: 1280, height: 1600 });
     await selectBotByName(page, 'project-001');
     const workPanelToggle = page.locator('.bot-work-panel-toggle');
     if (await workPanelToggle.getAttribute('aria-expanded') === 'true') await workPanelToggle.click();

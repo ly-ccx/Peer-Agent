@@ -84,7 +84,7 @@ const chatDetailsOnly = replyDetailsOnly || args.includes('--chat-details-only')
 const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
 const hiddenWorkPanelAudit = workPanelAudit;
 const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
-const assertHidden = process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
+const assertHidden = l1Smoke || l2Shard || l2Focused || process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
 const inspectNativeWindow = assertHidden || hiddenReplyDetailsAudit || hiddenWorkPanelAudit;
 const checkConsole = assertHidden || workPanelAudit || l1Smoke || replyDetailsAudit;
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
@@ -307,7 +307,9 @@ const archiveBot = seededMessages.length > 4096 && !recoveryOnly ? fixture.bots[
 if (archiveBot) writeBotShellHistory(home, archiveBot.conversationId, seededMessages);
 const liveMessages = seededMessages.length > 4096 && !recoveryOnly
   ? [...seededMessages.slice(100, workSurfaces && !l1Smoke ? 102 : 101), ...seededMessages.slice(-3800)] : seededMessages;
-writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
+writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages, {
+  continueOnPeer: !l1Smoke && !recoveryOnly && liveMessages.length > 0,
+});
 if (workPanelAudit) {
   const lastReply = liveMessages.at(-1);
   lastReply.resourceReferences = [{ path: '验收记录.md', tool: 'write_file' }];
@@ -594,6 +596,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 delete env.PEER_MODEL_API_KEY;
 delete env.PEER_MODEL_ID;
 delete env.PEER_MODEL_BASE_URL;
+if (assertHidden) env.PEER_ELECTRON_SHOW_WINDOW = '0';
 const owned = createOwnedProcessRegistry();
 const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim(),
   sourceTree: execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: source, encoding: 'utf8' }).trim(),
@@ -846,7 +849,7 @@ const fullSuites = [
     await checkRetiredQuickChat();
   }},
   { id: 'archive-paging', run: async () => {
-    await page.bringToFront();
+    if (!inspectNativeWindow) await page.bringToFront();
     await selectBotByName(page, path.basename(archiveBot.path));
     await page.locator('.bot-thread').evaluate(node => { node.scrollTop = 0; });
     await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9900'));
@@ -913,7 +916,11 @@ const fullSuites = [
     await checkBotTaskDetails({ page, until, report, captureDirectory: root, commandFile: workCommand, readTurns: () => readObserved('turns').length });
     await checkBotLifecycleGates({page,until,report,captureDirectory:root,commandFile:workCommand});
     await checkBotCoordination({page,until,report,captureDirectory:root,commandFile:workCommand});
+    // The engine picker is available before first send. Keep the task checks'
+    // existing locked conversation separate from the composer keyboard checks.
+    await selectBotByName(page, 'project-001');
     await checkBotComposerLayout({ page, until, report, captureDirectory: root });
+    await selectBotByName(page, 'project-000');
     await checkBotAccessPolicy({ page, until, report, captureDirectory: root, home, bots: fixture.bots, commandFile: workCommand });
     await checkBotCompletionReview({ page, until, report, captureDirectory: root, commandFile: workCommand });
     await checkTypography();
@@ -1002,7 +1009,14 @@ async function runL1Smoke() {
   assert.equal(model.requests.length, 0, 'idle bots must not start a model turn');
   await checkBotReplyWidths({ page, report, captureDirectory: artifactDirectory ?? root });
   await selectBotByName(page, 'project-000');
+  await page.getByText('此对话保留为只读历史', { exact: true }).waitFor();
+
+  // The seeded history has no trustworthy engine provenance. Exercise the
+  // first-send lock on a fresh thread and leave those legacy records readable.
+  const streamBot = fixture.bots[2];
+  await selectBotByName(page, path.basename(streamBot.path));
   const composer = page.locator('.bot-composer textarea');
+  await page.locator('.bot-composer button').filter({ hasText: 'Peer 内置引擎' }).first().waitFor();
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);
@@ -1035,8 +1049,13 @@ async function runL1Smoke() {
   await reply.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
   assert.equal(await reply.count(), 1);
   assert.equal(model.requests.filter(request => request.scenario === STREAM_INPUT).length, 1);
+  const read = await page.evaluate(workspaceId => window.peerAgent.projectAgentReadConversation({
+    workspaceId, view: 'interactions',
+  }), streamBot.workspaceId);
+  assert.equal(read.threadRuntime?.runtimeState, 'locked', JSON.stringify(read.threadRuntime));
+  assert.equal(read.threadRuntime?.lockedRuntime?.instanceId, 'peer-builtin');
 
-  const workspaceId = fixture.bots[0].workspaceId;
+  const workspaceId = streamBot.workspaceId;
   const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({
     method: 'create', workspaceId, operationId: 'l1-matter-create',
     brief: { title: '核查历史任务完成情况', goal: '整理可核验的交付记录', doneMeans: '历史结果可追溯' },
@@ -1303,8 +1322,7 @@ try {
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotAgentActivity({page, until, report, captureDirectory: root, commandFile: workCommand});
   } else if (args.includes('--composer-layout-only')) {
-    await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await page.locator('.bot-composer textarea').waitFor();
+    await selectBotByName(page, 'project-001');
     await checkBotComposerLayout({ page, until, report, captureDirectory: root });
   } else if (args.includes('--model-switch-only')) {
     await checkModelSwitchOnly({ page, fixture, until, report, captureDirectory: root,

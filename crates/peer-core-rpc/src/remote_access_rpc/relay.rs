@@ -50,11 +50,22 @@ impl RemoteAccess {
         })
     }
 
+    fn final_relay_receipt_pending(&self, device_id: &str) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions
+                .active
+                .values()
+                .any(|session| session.device_id == device_id && session.sending_final_revocation)
+        })
+    }
+
     fn stop_retired(&self, network: &mut Network) -> Result<()> {
         let state = self.store.read()?;
         network.routes.retain(|id, running| {
             state.routes.iter().any(|route| {
-                &route.id == id && route.generation == running.generation && !route.retired
+                &route.id == id
+                    && route.generation == running.generation
+                    && (!route.retired || self.final_relay_receipt_pending(id))
             })
         });
         Ok(())
@@ -204,7 +215,8 @@ impl RemoteAccess {
             })?;
         }
         self.stop_retired(network)?;
-        self.retire_routes(|_| true).await?;
+        self.retire_routes(|route| !self.final_relay_receipt_pending(&route.id))
+            .await?;
 
         let (url, grants, routes) = {
             let state = self.store.read()?;

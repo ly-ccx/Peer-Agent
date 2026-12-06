@@ -1,6 +1,7 @@
 // Desktop launchers set this only on their isolated Electron child. CI keeps
 // the existing native window behavior, including its Xvfb compositor paths.
-const keepTestWindowsVisible = process.env.PEER_ELECTRON_SHOW_WINDOW === '1' || process.env.CI === 'true';
+const visibility = process.env.PEER_ELECTRON_SHOW_WINDOW;
+const keepTestWindowsVisible = visibility === '1' || (visibility !== '0' && process.env.CI === 'true');
 const electronTestWindowMode = keepTestWindowsVisible ? undefined : process.env.PEER_ELECTRON_TEST_WINDOW;
 const silentElectronTest = electronTestWindowMode === 'hidden' || electronTestWindowMode === 'inactive';
 

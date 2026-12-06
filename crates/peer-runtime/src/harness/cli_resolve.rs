@@ -736,7 +736,7 @@ test "${PEER_MODEL_API_KEY-unset}" = unset
 test "${OPENAI_API_KEY-unset}" = unset
 test "$(cd "$HOME"; pwd -P)" = "$(pwd -P)"
 case "$1:${2-}" in
-  --version:) /bin/sleep 0.65; printf '%s\n' 'codex-cli 0.174.0' ;;
+  --version:) printf '%s\n' 'codex-cli 0.174.0' ;;
   app-server:--stdio)
     read -r init
     printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'

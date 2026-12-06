@@ -283,8 +283,9 @@ impl DesktopOsDriver for SyntheticDesktopDriver {
         let mut state = self.state.lock().unwrap();
         state.stopped_epoch = state.stopped_epoch.max(epoch);
         if state.hang_on_stop {
-            drop(state);
-            std::thread::sleep(Duration::from_millis(150));
+            // A wedged stop must outlive the host deadline. Release it only
+            // when the host closes the adapter, regardless of scheduling.
+            drop(self.changed.wait_while(state, |state| state.ready).unwrap());
             return DriverCompletion::Unconfirmed;
         }
         if state.input_down {
