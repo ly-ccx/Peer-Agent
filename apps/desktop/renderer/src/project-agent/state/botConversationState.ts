@@ -1,6 +1,6 @@
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
-import { readTraceModelSpans, readTraceSummary, readTraceTool, traceNumber } from './replyTraceFacts.ts';
+import { readTraceModelSpans, readTraceSummary, readTraceTool, readWorkReplyTrace, traceNumber } from './replyTraceFacts.ts';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
@@ -63,7 +63,7 @@ export interface BotChatCard {
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
   readonly actions?: readonly BotChatCardAction[];
-  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly deadlineAt?: string };
+  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly errorCode?: string; readonly deadlineAt?: string };
   readonly resolution?: { readonly state: string };
   readonly recovery?: ProjectWorkRecovery;
   readonly recoveryWorkState?: ProjectWorkState;
@@ -78,6 +78,7 @@ export interface BotChatMeta {
   readonly workId?: string;
   readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
   readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
+  readonly workTrace?: import('@peer-agent/protocol').WorkReplyTrace;
   readonly modelLabel?: string;
   readonly modelId?: string;
   readonly sessionStates?: readonly ReplySessionState[];
@@ -748,6 +749,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
       ...(durationMs !== undefined ? { durationMs } : {}),
     } } : {}),
     ...(record.traceSummary ? { traceSummary: readTraceSummary(record.traceSummary) } : {}),
+    ...(record.workTrace ? { workTrace: readWorkReplyTrace(record.workTrace) } : {}),
     ...(modelLabel ? { modelLabel } : {}),
     ...(modelId ? { modelId } : {}),
     sources: readStringList(record.sources),
@@ -828,6 +830,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
         toolCallId: readString((record.refs as Record<string, unknown>).toolCallId),
         capabilityId: readString((record.refs as Record<string, unknown>).capabilityId),
         decisionReason: readString((record.refs as Record<string, unknown>).decisionReason),
+        errorCode: readString((record.refs as Record<string, unknown>).errorCode),
         deadlineAt: readString((record.refs as Record<string, unknown>).deadlineAt),
       } } : {}),
       ...(record.resolution && typeof record.resolution === 'object' ? { resolution: { state: readString((record.resolution as Record<string, unknown>).state) } } : {}),

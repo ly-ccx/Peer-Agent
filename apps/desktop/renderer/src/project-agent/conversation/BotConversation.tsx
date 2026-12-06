@@ -180,7 +180,11 @@ export function BotConversation({
   const detailsKey = detailsRow?.type === 'activity' ? detailsRow.activity.turnId
     : detailsRow?.type === 'message' ? detailsRow.message.turnId ?? detailsRow.message.id : replyDetailsId ?? '';
   const relatedReply = conversation.viewRows.find(row => row.type === 'reply' && replyRowContains(row, replyDetailsId));
-  const relatedTurns = relatedReply?.type === 'reply' ? relatedReplyDetailIds(relatedReply, detailsKey) : [];
+  const relatedTurns = new Set(relatedReply?.type === 'reply' ? relatedReplyDetailIds(relatedReply, detailsKey) : []);
+  const loadedDetail = details.row;
+  const previousSlice = loadedDetail?.type === 'activity' ? loadedDetail.activity.priorWorkTrace?.previousTurnId
+    : loadedDetail?.type === 'message' ? (loadedDetail.processTurn ?? loadedDetail.message).meta.workTrace?.previousTurnId : undefined;
+  if (previousSlice && previousSlice !== detailsKey) relatedTurns.add(previousSlice);
   const [detailsOpen, setDetailsOpen] = useState<Record<string, Record<string, boolean>>>({});
   const detailsDisclosure = { open: detailsOpen[detailsKey] ?? { main: true }, toggle: (key: string, value: boolean) => {
     setDetailsOpen(current => current[detailsKey]?.[key] === value ? current : {
@@ -268,7 +272,7 @@ export function BotConversation({
         fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
         workspaceId={workspaceId} botName={label} workspacePath={modelControls.path} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
-        relatedTurns={relatedTurns} onOpenRelatedReply={id => onInspect?.({ replyId: id, fromReplyId: replyDetailsId, evidence: null, rounds: null })}
+        relatedTurns={[...relatedTurns]} onOpenRelatedReply={id => onInspect?.({ replyId: id, fromReplyId: replyDetailsId, evidence: null, rounds: null })}
         onOpenEvidence={openEvidence} onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
       {!connectInline ? <BotInputDeliveryControl workspaceId={workspaceId} actionsReady={conversation.deliveryVerified} blocker={conversation.inputDelivery.deliveryBlocker ?? null}
         i18n={i18n} reload={conversation.reload} openSettings={onOpenProviders} /> : null}

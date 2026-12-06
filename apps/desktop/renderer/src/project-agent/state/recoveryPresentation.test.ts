@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentFailurePresentation, isRetiredRecovery } from './recoveryPresentation.ts';
+import { accountAdmissionMessage, agentFailurePresentation, isRetiredRecovery, stoppedReplyMessage } from './recoveryPresentation.ts';
 
 test('only explicit host retirement folds interruption records', () => {
   const retired = { cardId: 'old', kind: 'agent_unavailable', content: 'old error', resolvedState: 'resolved' as const };
@@ -39,4 +39,23 @@ test('a known host effort rejection names the configuration problem without expo
   assert.equal(agentFailurePresentation({ ...card, recoveryAction: { canContinue: false } }).retryAllowed, false);
   assert.equal(agentFailurePresentation({ ...card, resolvedState: 'resolved' }).messageKey, 'projectAgent.chat.recoveryEarlierReply');
   assert.equal(agentFailurePresentation({ ...card, content: 'PRIVATE_DIAGNOSTIC 所选模型不支持该推理强度' }).messageKey, 'projectAgent.chat.unavailable');
+});
+
+test('stopped copy offers retry only with a ready host action', () => {
+  const card = { cardId: 'card:agent_stopped:turn-1', kind: 'agent_stopped', content: '',
+    actions: [{ id: 'retry', channel: 'project-agent:retry', payload: { turnId: 'turn-1' } }] };
+  assert.equal(stoppedReplyMessage(card, true), 'projectAgent.chat.stoppedWithRetry');
+  assert.equal(stoppedReplyMessage(card, false), 'projectAgent.chat.stoppedReply');
+  assert.equal(stoppedReplyMessage({ ...card, resolvedState: 'resolved' }, true), 'projectAgent.chat.stoppedReply');
+  assert.equal(stoppedReplyMessage({ ...card, actions: [] }, true), 'projectAgent.chat.stoppedReply');
+});
+
+test('admission blockers expose only known reason-specific copy and use factual retry actions', () => {
+  const card = { cardId: 'held', kind: 'agent_unavailable', content: 'private diagnostic',
+    refs: { errorCode: 'config_lock_busy' } };
+  assert.equal(agentFailurePresentation(card).messageKey, 'projectAgent.delivery.configLockBusy');
+  assert.equal(agentFailurePresentation(card).retryAllowed, false);
+  assert.equal(accountAdmissionMessage('account_db_busy'), 'projectAgent.delivery.accountDbBusy');
+  assert.equal(accountAdmissionMessage('account_version_changed'), 'projectAgent.delivery.accountVersionChanged');
+  assert.equal(accountAdmissionMessage('private diagnostic'), undefined);
 });

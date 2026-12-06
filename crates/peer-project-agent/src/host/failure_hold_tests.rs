@@ -258,3 +258,101 @@ async fn delivery_requires_a_durable_recovery_barrier_for_the_current_lease() {
     host.recover_workspace_barrier(ws, &cancel).await.unwrap();
     assert!(host.prepare_input_delivery(ws).is_ok());
 }
+
+#[tokio::test(start_paused = true)]
+async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_input_once() {
+    let home = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    std::fs::write(
+        home.path().join("llm-providers.json"),
+        json!({"version":2,"channels":[],"models":[]}).to_string(),
+    )
+    .unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(project.path(), Some("Contention"))
+        .unwrap();
+    let workspace = &entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    host.submit_user_input(workspace, "saved-input", "Check the project", None)
+        .unwrap();
+    let lock = peer_store::ModelConfigStore::new(home.path())
+        .begin(Duration::ZERO, None)
+        .unwrap();
+    let server = start_mock_server(vec![Box::new(|_| sse_text("The saved input ran."))]);
+    let model = mock_model(&server.endpoint);
+    let cancel = CancellationToken::new();
+    let mut attempts = 0;
+    for _ in 0..10 {
+        if host.has_pending_work(workspace) {
+            let error = host
+                .tick_foreground(workspace, &model, json!({}), &cancel)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "config_lock_busy");
+            attempts += 1;
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    assert_eq!(attempts, 4, "initial attempt plus three bounded retries");
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        host.input_failure_hold(
+            workspace,
+            &crate::matter::ConversationThreadTarget::MainChat
+        )
+        .unwrap()
+        .error_code,
+        "config_lock_busy"
+    );
+    let read_history = || {
+        host.conversations()
+            .read_committed(&conversation, None, 1024 * 1024)
+            .unwrap()
+            .history
+            .messages
+    };
+    let blocked = read_history();
+    assert_eq!(
+        blocked
+            .iter()
+            .filter(|row| row["meta"]["inputAdmissionHeld"] == true)
+            .count(),
+        1
+    );
+    assert!(!blocked.iter().any(|row| row["kind"] == "agent_turn"));
+    assert!(host.inputs().has_pending(workspace));
+
+    lock.finish().unwrap();
+    assert!(host.has_pending_work(workspace));
+    // The loopback fixture owns network time. Restore the real clock before dispatching.
+    tokio::time::resume();
+    let report = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(report.bot_turns_run, 1);
+    assert!(!host.has_pending_work(workspace));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    let history = read_history();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row["kind"] == "user_input")
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row["meta"]["inputAdmissionHeld"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(
+        host.find_reply_for_input(workspace, "saved-input")
+            .unwrap()
+            .unwrap()["content"],
+        "The saved input ran."
+    );
+}

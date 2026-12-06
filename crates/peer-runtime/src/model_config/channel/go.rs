@@ -74,15 +74,24 @@ pub(super) fn reasoning(wire: &str, model: &str, flat: &Value) -> Result<Value, 
             }
         }
     }
+    let effort_style = if wire == "anthropic-messages" {
+        "anthropic-output-effort"
+    } else {
+        "openai-effort"
+    };
     if !levels.is_empty() {
         return Ok(
-            json!({"supported":true,"paramStyle":"openai-effort","defaultEffort":if levels.iter().any(|v|v=="default"){"default"}else{&levels[0]},"effortLevels":levels,"effortMap":map}),
+            json!({"supported":true,"paramStyle":effort_style,"defaultEffort":if levels.iter().any(|v|v=="default"){"default"}else{&levels[0]},"effortLevels":levels,"effortMap":map}),
         );
     }
-    Ok(data()["profiles"]
+    let mut profile = data()["profiles"]
         .get(model.trim().to_lowercase())
         .unwrap_or(&data()["defaults"][wire])
-        .clone())
+        .clone();
+    if profile["paramStyle"] == "openai-effort" {
+        profile["paramStyle"] = json!(effort_style);
+    }
+    Ok(profile)
 }
 pub(super) fn headers(
     wire: Wire,

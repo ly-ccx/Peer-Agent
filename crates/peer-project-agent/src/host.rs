@@ -17,7 +17,9 @@ use crate::{
     RecoveryDiagnostic, SessionSupervisor, SpawnCriterion, SpawnSessionRequest, SubmitInputRequest,
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
     get_session_projected, handoff_question_id,
-    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    input_delivery::{
+        AccountAdmissionHold, InputDeliveryBlocker, InputDeliveryStage, account_admission_code,
+    },
     input_queue::ConsumeOutcome,
     is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
     runner::{
@@ -321,6 +323,7 @@ pub struct NativeProjectHost {
     supervisor: Arc<SessionSupervisor>,
     runner: ProjectAgentRunner,
     failure_holds: Mutex<HashMap<String, FailureHold>>,
+    account_admission_holds: Mutex<HashMap<String, AccountAdmissionHold>>,
     active_wake_trials: Mutex<HashSet<String>>,
     active_wakes: Mutex<HashMap<String, ActiveWakeEntry>>,
     active_conversations: Mutex<HashMap<String, String>>,
@@ -489,6 +492,7 @@ impl NativeProjectHost {
             supervisor,
             runner,
             failure_holds: Mutex::new(HashMap::new()),
+            account_admission_holds: Mutex::new(HashMap::new()),
             active_wake_trials: Mutex::new(HashSet::new()),
             active_wakes: Mutex::new(HashMap::new()),
             active_conversations: Mutex::new(HashMap::new()),
@@ -990,7 +994,7 @@ impl NativeProjectHost {
             .filter(BotProfile::is_active)
             .and_then(|profile| profile.agent_conversation_id)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let inputs =
+        let mut inputs =
             self.inputs
                 .consume_with_route(workspace_id, &self.conversations, true, |input| {
                     if !self.holds_lease_generation(workspace_id, &epoch) {
@@ -1007,6 +1011,13 @@ impl NativeProjectHost {
                 listener(workspace_id, thread, 1);
             }
         }
+        let mut thread_ready = HashMap::new();
+        inputs.pending_execution.retain(|input| {
+            let thread = input.thread_target.conversation(&parent);
+            *thread_ready.entry(thread.to_owned()).or_insert_with(|| {
+                self.account_admission_ready(&Self::thread_hold_key(workspace_id, &parent, thread))
+            })
+        });
         Ok(PreparedInputDelivery {
             epoch,
             inputs,
@@ -1221,7 +1232,7 @@ impl NativeProjectHost {
                 report.continue_user_inputs = true;
                 break;
             }
-            let outcome = Box::pin(self.runner.run_foreground_user_turn(
+            let result = Box::pin(self.runner.run_foreground_user_turn(
                 &RunTurnOptions {
                     workspace_id,
                     workspace_path: &ws_path,
@@ -1247,10 +1258,34 @@ impl NativeProjectHost {
                 selection,
                 cancel,
             ))
-            .await?;
+            .await;
             if !self.holds_lease_generation(workspace_id, &epoch) {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
             }
+            let outcome = match result {
+                Ok(outcome) => {
+                    self.clear_account_admission_hold(&hold_key);
+                    outcome
+                }
+                Err(error) => {
+                    if !cancel.is_cancelled()
+                        && let Some(code) = account_admission_code(error.code)
+                        && let Err(record_error) = self.record_account_admission_failure(
+                            workspace_id,
+                            input_conversation,
+                            &hold_key,
+                            &input.input_id,
+                            code,
+                        )
+                    {
+                        peer_runtime::diagnostics::stderr_line(format_args!(
+                            "account admission receipt could not be persisted: {}",
+                            record_error.code
+                        ));
+                    }
+                    return Err(error);
+                }
+            };
             self.record_failure_hold(&hold_key, &outcome, parse_iso_ms(&now_iso()).unwrap_or(0));
             self.publish_matter_changes(workspace_id, &outcome.matter_changes);
             self.pump_matter(workspace_id, &conv_id);
@@ -1358,6 +1393,10 @@ impl NativeProjectHost {
             |(latest, failures), message, _| {
                 if message["kind"] == "system_card"
                     && message["card"] == "agent_unavailable"
+                    && message["meta"]["errorCode"]
+                        .as_str()
+                        .and_then(account_admission_code)
+                        .is_none()
                     && let Some(turn) = message["turnId"].as_str()
                 {
                     failures.insert(turn.to_owned());
@@ -1611,17 +1650,96 @@ impl NativeProjectHost {
         true
     }
 
+    fn account_admission_ready(&self, key: &str) -> bool {
+        self.account_admission_holds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .is_none_or(|hold| hold.ready(&self.data_home))
+    }
+
+    fn clear_account_admission_hold(&self, key: &str) {
+        self.account_admission_holds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(key);
+    }
+
+    fn record_account_admission_failure(
+        &self,
+        workspace: &str,
+        conversation: &str,
+        key: &str,
+        input_id: &str,
+        code: &'static str,
+    ) -> Result<(), ProjectError> {
+        let mut holds = self
+            .account_admission_holds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let hold = AccountAdmissionHold::failed(holds.get(key), input_id, code, &self.data_home);
+        let paused = hold.is_held();
+        holds.insert(key.to_owned(), hold);
+        drop(holds);
+        if !paused {
+            return Ok(());
+        }
+        // This is a receipt for an undispatched input, without a synthetic agent turn.
+        // One stable identity also prevents duplicate notices after host restart.
+        let turn = format!(
+            "admission-{}",
+            crate::sha256_json(&json!([workspace, conversation, input_id]))
+        );
+        let id = format!("{turn}-card");
+        if !self
+            .conversations
+            .read_committed_message(conversation, &id)?
+            .history
+            .messages
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let at = now_iso();
+        self.conversations.append_message_idempotent(
+            conversation,
+            &json!({
+                "id": id, "role": "assistant", "kind": "system_card",
+                "card": "agent_unavailable", "turnId": turn, "replyTo": [format!("input-{input_id}")],
+                "content": crate::cards::account_admission_notice(&self.data_home, code),
+                "meta": { "errorCode": code, "inputAdmissionHeld": true },
+                "createdAt": at,
+            }),
+            &at,
+            None,
+        )?;
+        Ok(())
+    }
+
     pub fn input_failure_hold(
         &self,
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Option<InputDeliveryBlocker> {
         let parent = self.profiles.read(workspace_id)?.agent_conversation_id?;
-        let hold = self.failure_hold(&Self::thread_hold_key(
-            workspace_id,
-            &parent,
-            thread.conversation(&parent),
-        ))?;
+        let key = Self::thread_hold_key(workspace_id, &parent, thread.conversation(&parent));
+        if let Some((code, at)) = self
+            .account_admission_holds
+            .lock()
+            .ok()?
+            .get(key.as_ref())
+            .filter(|hold| hold.is_held())
+            .map(|hold| (hold.code, hold.updated_at.clone()))
+        {
+            let mut blocker = InputDeliveryBlocker::new(
+                InputDeliveryStage::Execution,
+                code,
+                self.inputs.pending_probe(workspace_id).count(),
+            );
+            blocker.updated_at = at;
+            return Some(blocker);
+        }
+        let hold = self.failure_hold(&key)?;
         let code = match hold.reason.as_str() {
             "usage_limit" => "MODEL_USAGE_LIMIT",
             "circuit_open" => "MODEL_CIRCUIT_OPEN",
@@ -1734,12 +1852,16 @@ impl NativeProjectHost {
             .read(workspace_id)
             .and_then(|profile| profile.agent_conversation_id);
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let mut thread_ready = HashMap::new();
         self.inputs.has_runnable(workspace_id, |input| {
             parent.as_deref().is_some_and(|parent| {
                 let target = input.thread_target.conversation(parent);
+                let key = Self::thread_hold_key(workspace_id, parent, target);
                 !self.conversation_busy(target)
-                    && !self
-                        .is_wake_held(&Self::thread_hold_key(workspace_id, parent, target), now_ms)
+                    && !self.is_wake_held(&key, now_ms)
+                    && *thread_ready
+                        .entry(key)
+                        .or_insert_with_key(|key| self.account_admission_ready(key))
             })
         })
     }
@@ -4410,10 +4532,11 @@ impl NativeProjectHost {
         for thread in threads {
             let records = self.conversations.fold_committed(
                 thread,
-                || (false, Vec::new()),
-                |(found, anchors), row, _| {
+                || (false, false, Vec::new()),
+                |(found, admission_hold, anchors), row, _| {
                     if row["turnId"] == trimmed || row["id"] == trimmed {
                         *found = true;
+                        *admission_hold |= row["meta"]["inputAdmissionHeld"] == true;
                         anchors.extend(["userInputs", "replyTo"].iter().flat_map(|key| {
                             row[*key]
                                 .as_array()
@@ -4427,11 +4550,30 @@ impl NativeProjectHost {
                     Ok(())
                 },
             );
-            let ((matched, anchors), _) = match records {
+            let ((matched, admission_hold, anchors), _) = match records {
                 Ok(value) => value,
                 Err(StoreError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
+            if admission_hold {
+                let pending = self
+                    .inputs
+                    .pending_execution(workspace_id)?
+                    .iter()
+                    .any(|input| {
+                        input.thread_target.conversation(&parent) == thread
+                            && anchors.contains(&input.input_id)
+                    });
+                if pending {
+                    self.clear_account_admission_hold(&Self::thread_hold_key(
+                        workspace_id,
+                        &parent,
+                        thread,
+                    ));
+                    return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
+                }
+                return Err(ProjectError::code("STALE_TURN"));
+            }
             let mut requeued = 0;
             for input in inputs.iter().filter(|input| {
                 input.thread_target.conversation(&parent) == thread
@@ -4485,7 +4627,9 @@ impl NativeProjectHost {
             }
         }
         // Retry schedules work through the existing lease gate. It cannot take over.
-        self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, target));
+        let key = Self::thread_hold_key(workspace_id, &parent, target);
+        self.clear_failure_hold(&key);
+        self.clear_account_admission_hold(&key);
         if self.holds_lease(workspace_id) {
             self.runner.reset_circuit_breaker_for_thread(
                 workspace_id,

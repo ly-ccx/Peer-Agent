@@ -101,7 +101,8 @@ assert.ok(!adr152AuditTheme || (adr152RendererAudit && ['light', 'dark'].include
 const focusedNativeWork = args.includes('--native-work-only');
 const focusedInterruptedQueue = args.includes('--interrupted-queue-only');
 const focusedClassicImage = args.includes('--native-classic-image-only');
-const focusedStreaming = args.includes('--streaming-only') || args.includes('--stop-resume-only');
+const stopResumeOnly = args.includes('--stop-resume-only');
+const focusedStreaming = args.includes('--streaming-only') || stopResumeOnly;
 const focusedQuickChat = args.includes('--quick-chat-bots-only');
 const legacyQuickChatAccelerator = 'CommandOrControl+Shift+Y';
 const focusedAttention = args.includes('--attention-only');
@@ -1064,7 +1065,11 @@ try {
   assert.match(hostStartup, /botHost=active\(owned=[1-9]/, 'the isolated Electron must start the real owning Rust Bot Host');
   report.nativeHost = hostStartup;
   report.shellReadyMs = Date.now() - Date.parse(report.startedAt);
-  await page.bringToFront();
+  if (!stopResumeOnly) await page.bringToFront();
+  else if (process.env.CI !== 'true') {
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win => win.isVisible() || win.isFocused())), false,
+      'Stop evidence uses a hidden, unfocused Electron window');
+  }
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
   const nativeWindow = await app.browserWindow(page);
   report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
@@ -1185,7 +1190,7 @@ try {
       await checkNativeBotStreaming({ page, model, until, report, captureDirectory: root });
       await checkNativeBotRetry({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
     }
-    await checkNativeBotStop({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
+    await checkNativeBotStop({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: artifactDirectory ?? root });
   } else if (longHistoryRender) {
     assert.ok(args.includes('--streaming'), '--long-history-render-only requires --streaming');
     await page.setViewportSize({ width: 1280, height: 780 });

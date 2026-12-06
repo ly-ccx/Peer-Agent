@@ -162,19 +162,56 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   assert.equal(await stop.evaluate(node => getComputedStyle(node).outlineStyle), 'solid');
   await stop.press('Enter');
   const stopped = thread(page).locator('.bot-stopped-reply').last();
-  await stopped.getByText('生成已停止，以上内容未完成', { exact: true }).waitFor();
+  await stopped.getByText('已停止当前回复；可点击重试继续。', { exact: true }).waitFor();
   assert.equal(await composer.inputValue(), draft);
   assert.equal(await stop.count(), 0);
   await until(() => wireRequests(model, STOP_INPUT)[0]?.disconnected, Boolean);
   const original = await until(() => history(home, bot).findLast(row => row.card === 'agent_stopped'), Boolean);
   assert.ok(original.turnId);
-  await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'stream-stopped.png') });
   await selectBotByName(page, 'project-001');
   await selectBotByName(page, 'project-000');
   assert.equal(wireRequests(model, STOP_INPUT).length, 1);
   await stopped.waitFor();
   assert.equal(await composer.inputValue(), draft);
-  await retry(page, bot, original.turnId);
+  const retryButton = stopped.getByRole('button', { name: '重试', exact: true });
+  await retryButton.waitFor();
+  await until(() => retryButton.isEnabled(), Boolean);
+  // Start in the same reply after re-entry settles. Sidebar focus restoration
+  // can run while the Composer is mounting, independent of this tab order.
+  const process = stopped.locator('xpath=ancestor::article[1]').locator('.bot-trace-inline');
+  await process.focus();
+  assert.equal(await process.evaluate(node => document.activeElement === node), true);
+  for (let step = 0; step < 4 && !await retryButton.evaluate(node => document.activeElement === node); step++) {
+    await page.keyboard.press('Shift+Tab');
+  }
+  assert.equal(await retryButton.evaluate(node => document.activeElement === node && node.matches(':focus-visible')), true);
+  const metrics = {};
+  for (const theme of ['light', 'dark']) {
+    const originalTheme = await page.evaluate(theme => {
+      const originalTheme = document.documentElement.dataset.theme;
+      document.documentElement.dataset.theme = theme;
+      return originalTheme;
+    }, theme);
+    try {
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      metrics[theme] = await retryButton.evaluate(node => {
+        const style = getComputedStyle(node);
+        const { width, height } = node.getBoundingClientRect();
+        return { width, height, color: style.color, outlineStyle: style.outlineStyle,
+          fontSize: style.fontSize, focused: document.activeElement === node, enabled: !node.disabled };
+      });
+      assert.ok(metrics[theme].width > 0 && metrics[theme].height > 0 && metrics[theme].focused && metrics[theme].enabled);
+      assert.equal(metrics[theme].outlineStyle, 'solid');
+      const file = theme === 'light' ? 'stop-card-paper.png' : 'stop-card-obsidian.png';
+      await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, file) });
+    } finally {
+      await page.evaluate(originalTheme => {
+        if (originalTheme) document.documentElement.dataset.theme = originalTheme;
+        else delete document.documentElement.dataset.theme;
+      }, originalTheme);
+    }
+  }
+  await retryButton.press('Enter');
   const expected = 'RC scripted reply: ' + STOP_INPUT;
   await thread(page).getByText(expected, { exact: true }).waitFor();
   const rows = await until(() => history(home, bot), messages => messages.some(row => row.kind === 'agent_reply' && row.content === expected));
@@ -191,7 +228,7 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
     const draft = await window.peerAgent.projectAgentReadInputDraft({ workspaceId, surface: 'desktop' });
     return draft?.ok && draft.snapshot.draft.text === '' && draft.snapshot.pending.length === 0;
   }, bot.workspaceId), Boolean);
-  report.nativeStop = { originalTurnId: original.turnId, replyId: replies[0].id, stoppedOnWire: true, draftPreserved: true, dispatches: 2 };
+  report.nativeStop = { originalTurnId: original.turnId, replyId: replies[0].id, stoppedOnWire: true, draftPreserved: true, dispatches: 2, retryButton: metrics };
   report.checks.push('keyboard stop cancels the physical SSE request, preserves the draft and requires explicit retry of the original input');
 }
 
@@ -261,7 +298,7 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
   await selectBotByName(page, 'project-001');
   await selectBotByName(page, 'project-000');
   await thread(page).getByText('RC scripted reply: 啥情况?', { exact: true }).waitFor();
-  await assertThreadOrder([STOP_INPUT, '生成已停止，以上内容未完成', 'RC scripted reply: ?', 'RC scripted reply: 啥情况?']);
+  await assertThreadOrder([STOP_INPUT, '已停止当前回复', 'RC scripted reply: ?', 'RC scripted reply: 啥情况?']);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'followups-answered-after-stop.png') });
   report.checks.push('Native background delivery stays in timeline order on reopen and two queued receipts each receive one reply after stopping the preceding stream.');
 }

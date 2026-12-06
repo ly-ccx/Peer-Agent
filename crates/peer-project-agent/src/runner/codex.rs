@@ -109,6 +109,7 @@ impl ProjectAgentRunner {
             work_id: None,
             revision: 1,
             started_at: now_iso(),
+            prior_work_trace: None,
             finished_at: None,
             reply_to: vec![anchor.clone()],
             phase: "thinking".into(),

@@ -405,6 +405,8 @@ export type TranslationKey =
   | 'projectAgent.chat.stopHint'
   | 'projectAgent.chat.stopping'
   | 'projectAgent.chat.stopped'
+  | 'projectAgent.chat.stoppedWithRetry'
+  | 'projectAgent.chat.stoppedReply'
   | 'projectAgent.chat.stopFailed'
   | 'projectAgent.chat.latest'
   | 'projectAgent.chat.restoringReading'
@@ -417,6 +419,10 @@ export type TranslationKey =
   | 'projectAgent.delivery.otherHost'
   | 'projectAgent.delivery.model'
   | 'projectAgent.delivery.blocked'
+  | 'projectAgent.delivery.configLockBusy'
+  | 'projectAgent.delivery.accountDbBusy'
+  | 'projectAgent.delivery.accountVersionChanged'
+  | 'projectAgent.delivery.accountUnavailable'
   | 'projectAgent.delivery.openModelSettings'
   | 'projectAgent.delivery.exportDiagnostics'
   | 'projectAgent.delivery.actionFailed'
@@ -2578,6 +2584,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.stopHint': '停止当前回复生成，已派发的任务继续运行',
     'projectAgent.chat.stopping': '正在停止',
     'projectAgent.chat.stopped': '生成已停止，以上内容未完成',
+    'projectAgent.chat.stoppedWithRetry': '已停止当前回复；可点击重试继续。',
+    'projectAgent.chat.stoppedReply': '已停止当前回复',
     'projectAgent.chat.stopFailed': '停止失败，请再试一次。',
     'projectAgent.chat.latest': '回到最新消息',
     'projectAgent.chat.restoringReading': '正在恢复原阅读位置…',
@@ -2590,6 +2598,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.otherHost': '另一端正在处理这个机器人的任务，新消息已排队。',
     'projectAgent.delivery.model': '当前模型不可用，新消息已安全保存等待恢复。',
     'projectAgent.delivery.blocked': '消息暂时无法送达（{code}）。已经收到的消息仍会保留。',
+    'projectAgent.delivery.configLockBusy': '本机模型配置暂被占用。消息已保存，尚未发给模型。请稍后重试。若持续占用，请重启应用。',
+    'projectAgent.delivery.accountDbBusy': '本机账户数据库暂被占用。消息已保存，尚未发给模型。请稍后重试。',
+    'projectAgent.delivery.accountVersionChanged': '本机模型账户配置已变更。消息已保存，尚未发给模型。请核对当前账户后重试。',
+    'projectAgent.delivery.accountUnavailable': '暂时无法读取本机模型账户状态。消息已保存，尚未发给模型。请检查模型设置后重试。',
     'projectAgent.delivery.openModelSettings': '打开模型设置',
     'projectAgent.delivery.exportDiagnostics': '导出诊断',
     'projectAgent.delivery.actionFailed': '操作未完成，请重试。',
@@ -4490,6 +4502,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.stopHint': 'Stop this response; dispatched tasks keep running',
     'projectAgent.chat.stopping': 'Stopping',
     'projectAgent.chat.stopped': 'Generation stopped. The content above is incomplete.',
+    'projectAgent.chat.stoppedWithRetry': 'The reply stopped. Select Retry to continue.',
+    'projectAgent.chat.stoppedReply': 'The reply stopped.',
     'projectAgent.chat.stopFailed': 'Could not stop. Please try again.',
     'projectAgent.chat.latest': 'Jump to latest message',
     'projectAgent.chat.restoringReading': 'Restoring your reading position…',
@@ -4502,6 +4516,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.otherHost': 'Another host holds execution. New messages are waiting.',
     'projectAgent.delivery.model': 'The model is unavailable. Your messages are saved and waiting.',
     'projectAgent.delivery.blocked': 'Message delivery is blocked ({code}). Received messages are retained.',
+    'projectAgent.delivery.configLockBusy': 'The local model configuration is busy. Your message is saved and has not been sent to the model. Try again shortly. If it stays busy, restart the app.',
+    'projectAgent.delivery.accountDbBusy': 'The local account database is busy. Your message is saved and has not been sent to the model. Try again shortly.',
+    'projectAgent.delivery.accountVersionChanged': 'The local model account configuration changed. Your message is saved and has not been sent to the model. Check the current account and retry.',
+    'projectAgent.delivery.accountUnavailable': 'The local model account status is unavailable. Your message is saved and has not been sent to the model. Check your model settings and retry.',
     'projectAgent.delivery.openModelSettings': 'Open model settings',
     'projectAgent.delivery.exportDiagnostics': 'Export diagnostics',
     'projectAgent.delivery.actionFailed': 'The operation could not complete. Try again.',

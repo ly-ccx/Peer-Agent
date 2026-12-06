@@ -12,24 +12,24 @@ export interface ReplyActivityLabelOptions {
 
 const IMMEDIATE_ACTIVE_TOOLS = new Set(['post_reply', 'wait_for_sessions']);
 
-export function completedActivityToolSteps(activity: ProjectAgentActivity | undefined): number {
-  if (!activity?.segments?.length) return 0;
-  let count = 0;
-  for (const segment of activity.segments) {
-    if (
-      segment.kind === 'tool'
-      && segment.name !== 'post_reply'
-      && (segment.status === 'done' || segment.status === 'error' || segment.status === 'stopped')
-    ) {
-      count += 1;
+export function activityToolProgress(activity: ProjectAgentActivity | undefined): { steps: number; failures: number } {
+  let steps = activity?.priorWorkTrace?.summary.steps ?? 0;
+  let failures = activity?.priorWorkTrace?.summary.failures ?? 0;
+  const seen = new Set<string>();
+  for (const segment of activity?.segments ?? []) {
+    if (segment.kind !== 'tool' || segment.name === 'post_reply' || seen.has(segment.id)) continue;
+    if (segment.status === 'done' || segment.status === 'error' || segment.status === 'stopped') {
+      seen.add(segment.id);
+      steps += 1;
+      if (segment.status !== 'done') failures += 1;
     }
   }
-  return count;
+  return { steps, failures };
 }
 
 function thinkingLabel(activity: ProjectAgentActivity, i18n: I18nRuntime, includeProgress: boolean): string {
   if (!includeProgress) return i18n.t('projectAgent.chat.activity.thinking');
-  const steps = completedActivityToolSteps(activity);
+  const { steps } = activityToolProgress(activity);
   if (steps <= 0) return i18n.t('projectAgent.chat.activity.thinking');
   if (steps === 1) return i18n.t('projectAgent.chat.activity.thinkingWithOneStep');
   return i18n.t('projectAgent.chat.activity.thinkingWithSteps', { count: steps });

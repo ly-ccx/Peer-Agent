@@ -1228,7 +1228,8 @@ function openCodeGoReasoningFromDeclaration(declaration) {
  * 2. 渠道静态声明表（OPENCODE_GO_MODEL_REASONING，快照兜底）；
  * 3. wire 级默认（不命中任何声明时，保持 ['default'] 单档）。
  */
-function applyOpenCodeGoModelReasoningProfile(capabilities, model, config) {
+function applyOpenCodeGoModelReasoningProfile(capabilities, wire, model, config) {
+  const effortStyle = wire === 'anthropic-messages' ? 'anthropic-output-effort' : 'openai-effort';
   const name = String(model || '').trim().toLowerCase();
   const syncedValues = Array.isArray(config?.reasoningEffortValues)
     ? config.reasoningEffortValues.map((value) => String(value).trim().toLowerCase()).filter(Boolean)
@@ -1246,7 +1247,7 @@ function applyOpenCodeGoModelReasoningProfile(capabilities, model, config) {
     }
     capabilities.reasoning = {
       supported: true,
-      paramStyle: 'openai-effort',
+      paramStyle: effortStyle,
       effortLevels: levels,
       defaultEffort: levels.includes('default') ? 'default' : levels[0],
       effortMap,
@@ -1258,6 +1259,7 @@ function applyOpenCodeGoModelReasoningProfile(capabilities, model, config) {
   const reasoning = openCodeGoReasoningFromDeclaration(declaration);
   capabilities.reasoning = {
     ...reasoning,
+    paramStyle: reasoning.paramStyle === 'openai-effort' ? effortStyle : reasoning.paramStyle,
     effortMap: { ...reasoning.effortMap },
   };
 }
@@ -1460,7 +1462,7 @@ export function resolveChannel(config = {}) {
   // OpenCode Go 的模型声明优先于已保存的旧五档。
   // 未声明档位的模型保持协议默认（空映射 = 不发送思考强度）。
   if (isOpenCodeGo) {
-    applyOpenCodeGoModelReasoningProfile(capabilities, config.model, config);
+    applyOpenCodeGoModelReasoningProfile(capabilities, wire, config.model, config);
   }
   if (!isOpenCodeGo && config.supportsReasoning !== undefined) {
     capabilities.reasoning = {

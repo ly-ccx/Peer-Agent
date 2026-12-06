@@ -20572,7 +20572,7 @@
         "options": {
           "effort": "off",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "low": "low",
             "default": "medium",
@@ -20662,7 +20662,7 @@
         "options": {
           "effort": "default",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "low": "low",
             "default": "medium",
@@ -20714,7 +20714,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "medium"
+          }
         }
       }
     },
@@ -20752,7 +20759,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "low": "low",
             "default": "medium",
@@ -20804,7 +20811,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -20842,7 +20856,7 @@
         "options": {
           "effort": "off",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "low": "low",
             "default": "medium",
@@ -20932,7 +20946,7 @@
         "options": {
           "effort": "default",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "low": "low",
             "default": "medium",
@@ -20984,7 +20998,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "medium"
+          }
         }
       }
     },
@@ -21022,7 +21043,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "low": "low",
             "default": "medium",
@@ -21074,7 +21095,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -24003,7 +24031,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -24059,7 +24087,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -24116,7 +24151,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -24170,7 +24205,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -24217,7 +24259,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -24273,7 +24315,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -24323,7 +24372,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -24379,7 +24428,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -25276,7 +25332,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -25332,7 +25388,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -25389,7 +25452,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -25443,7 +25506,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -25490,7 +25560,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -25546,7 +25616,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -25596,7 +25673,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -25652,7 +25729,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -26549,7 +26633,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -26605,7 +26689,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -26662,7 +26753,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -26716,7 +26807,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -26763,7 +26861,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -26819,7 +26917,14 @@
                 ]
               }
             }
-          ]
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     },
@@ -26869,7 +26974,7 @@
         "options": {
           "effort": "max",
           "supportsReasoning": true,
-          "reasoningParamStyle": "openai-effort",
+          "reasoningParamStyle": "anthropic-output-effort",
           "reasoningEffortMap": {
             "off": "none",
             "low": "low",
@@ -26925,7 +27030,537 @@
                 ]
               }
             }
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
+        }
+      }
+    },
+    {
+      "name": "opencode-go/minimax-m4/declared/off",
+      "config": {
+        "version": 2,
+        "channels": [
+          {
+            "id": "group",
+            "provider": "openai",
+            "channelId": "opencode-go",
+            "authMethod": "api_key",
+            "sessionId": "fixture-go-session"
+          }
+        ],
+        "models": [
+          {
+            "id": "group::model",
+            "groupId": "group",
+            "model": "minimax-m4",
+            "reasoningEffortValues": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ]
+      },
+      "selected": {
+        "providerId": "group",
+        "modelProviderId": "group::model",
+        "modelId": "minimax-m4",
+        "family": "openai",
+        "reasoningEffort": "off"
+      },
+      "expected": {
+        "wire": "anthropic-messages",
+        "endpoint": "https://opencode.ai/zen/go/v1/messages",
+        "options": {
+          "effort": "off",
+          "supportsReasoning": true,
+          "reasoningParamStyle": "anthropic-output-effort",
+          "reasoningEffortMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "promptCaching": true
+        },
+        "headers": {
+          "anthropic-beta": "claude-code-20250219",
+          "anthropic-version": "2023-06-01",
+          "user-agent": "claude-cli/2.1.178 (external, cli)",
+          "x-app": "cli",
+          "x-opencode-session": "fixture-go-session"
+        },
+        "request": {
+          "model": "minimax-m4",
+          "system": [
+            {
+              "type": "text",
+              "text": "shared system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "hello"
+            }
+          ],
+          "max_tokens": 16384,
+          "stream": true,
+          "tools": [
+            {
+              "name": "read_file",
+              "description": "Read a file",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
           ]
+        }
+      }
+    },
+    {
+      "name": "opencode-go/minimax-m4/declared/low",
+      "config": {
+        "version": 2,
+        "channels": [
+          {
+            "id": "group",
+            "provider": "openai",
+            "channelId": "opencode-go",
+            "authMethod": "api_key",
+            "sessionId": "fixture-go-session"
+          }
+        ],
+        "models": [
+          {
+            "id": "group::model",
+            "groupId": "group",
+            "model": "minimax-m4",
+            "reasoningEffortValues": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ]
+      },
+      "selected": {
+        "providerId": "group",
+        "modelProviderId": "group::model",
+        "modelId": "minimax-m4",
+        "family": "openai",
+        "reasoningEffort": "low"
+      },
+      "expected": {
+        "wire": "anthropic-messages",
+        "endpoint": "https://opencode.ai/zen/go/v1/messages",
+        "options": {
+          "effort": "low",
+          "supportsReasoning": true,
+          "reasoningParamStyle": "anthropic-output-effort",
+          "reasoningEffortMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "promptCaching": true
+        },
+        "headers": {
+          "anthropic-beta": "claude-code-20250219",
+          "anthropic-version": "2023-06-01",
+          "user-agent": "claude-cli/2.1.178 (external, cli)",
+          "x-app": "cli",
+          "x-opencode-session": "fixture-go-session"
+        },
+        "request": {
+          "model": "minimax-m4",
+          "system": [
+            {
+              "type": "text",
+              "text": "shared system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "hello"
+            }
+          ],
+          "max_tokens": 16384,
+          "stream": true,
+          "tools": [
+            {
+              "name": "read_file",
+              "description": "Read a file",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "low"
+          }
+        }
+      }
+    },
+    {
+      "name": "opencode-go/minimax-m4/declared/high",
+      "config": {
+        "version": 2,
+        "channels": [
+          {
+            "id": "group",
+            "provider": "openai",
+            "channelId": "opencode-go",
+            "authMethod": "api_key",
+            "sessionId": "fixture-go-session"
+          }
+        ],
+        "models": [
+          {
+            "id": "group::model",
+            "groupId": "group",
+            "model": "minimax-m4",
+            "reasoningEffortValues": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ]
+      },
+      "selected": {
+        "providerId": "group",
+        "modelProviderId": "group::model",
+        "modelId": "minimax-m4",
+        "family": "openai",
+        "reasoningEffort": "high"
+      },
+      "expected": {
+        "wire": "anthropic-messages",
+        "endpoint": "https://opencode.ai/zen/go/v1/messages",
+        "options": {
+          "effort": "high",
+          "supportsReasoning": true,
+          "reasoningParamStyle": "anthropic-output-effort",
+          "reasoningEffortMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "promptCaching": true
+        },
+        "headers": {
+          "anthropic-beta": "claude-code-20250219",
+          "anthropic-version": "2023-06-01",
+          "user-agent": "claude-cli/2.1.178 (external, cli)",
+          "x-app": "cli",
+          "x-opencode-session": "fixture-go-session"
+        },
+        "request": {
+          "model": "minimax-m4",
+          "system": [
+            {
+              "type": "text",
+              "text": "shared system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "hello"
+            }
+          ],
+          "max_tokens": 16384,
+          "stream": true,
+          "tools": [
+            {
+              "name": "read_file",
+              "description": "Read a file",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "high"
+          }
+        }
+      }
+    },
+    {
+      "name": "opencode-go/minimax-m4/declared/xhigh",
+      "config": {
+        "version": 2,
+        "channels": [
+          {
+            "id": "group",
+            "provider": "openai",
+            "channelId": "opencode-go",
+            "authMethod": "api_key",
+            "sessionId": "fixture-go-session"
+          }
+        ],
+        "models": [
+          {
+            "id": "group::model",
+            "groupId": "group",
+            "model": "minimax-m4",
+            "reasoningEffortValues": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ]
+      },
+      "selected": {
+        "providerId": "group",
+        "modelProviderId": "group::model",
+        "modelId": "minimax-m4",
+        "family": "openai",
+        "reasoningEffort": "xhigh"
+      },
+      "expected": {
+        "wire": "anthropic-messages",
+        "endpoint": "https://opencode.ai/zen/go/v1/messages",
+        "options": {
+          "effort": "xhigh",
+          "supportsReasoning": true,
+          "reasoningParamStyle": "anthropic-output-effort",
+          "reasoningEffortMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "promptCaching": true
+        },
+        "headers": {
+          "anthropic-beta": "claude-code-20250219",
+          "anthropic-version": "2023-06-01",
+          "user-agent": "claude-cli/2.1.178 (external, cli)",
+          "x-app": "cli",
+          "x-opencode-session": "fixture-go-session"
+        },
+        "request": {
+          "model": "minimax-m4",
+          "system": [
+            {
+              "type": "text",
+              "text": "shared system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "hello"
+            }
+          ],
+          "max_tokens": 16384,
+          "stream": true,
+          "tools": [
+            {
+              "name": "read_file",
+              "description": "Read a file",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "xhigh"
+          }
+        }
+      }
+    },
+    {
+      "name": "opencode-go/minimax-m4/declared/max",
+      "config": {
+        "version": 2,
+        "channels": [
+          {
+            "id": "group",
+            "provider": "openai",
+            "channelId": "opencode-go",
+            "authMethod": "api_key",
+            "sessionId": "fixture-go-session"
+          }
+        ],
+        "models": [
+          {
+            "id": "group::model",
+            "groupId": "group",
+            "model": "minimax-m4",
+            "reasoningEffortValues": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          }
+        ]
+      },
+      "selected": {
+        "providerId": "group",
+        "modelProviderId": "group::model",
+        "modelId": "minimax-m4",
+        "family": "openai",
+        "reasoningEffort": "max"
+      },
+      "expected": {
+        "wire": "anthropic-messages",
+        "endpoint": "https://opencode.ai/zen/go/v1/messages",
+        "options": {
+          "effort": "max",
+          "supportsReasoning": true,
+          "reasoningParamStyle": "anthropic-output-effort",
+          "reasoningEffortMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "promptCaching": true
+        },
+        "headers": {
+          "anthropic-beta": "claude-code-20250219",
+          "anthropic-version": "2023-06-01",
+          "user-agent": "claude-cli/2.1.178 (external, cli)",
+          "x-app": "cli",
+          "x-opencode-session": "fixture-go-session"
+        },
+        "request": {
+          "model": "minimax-m4",
+          "system": [
+            {
+              "type": "text",
+              "text": "shared system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "hello"
+            }
+          ],
+          "max_tokens": 16384,
+          "stream": true,
+          "tools": [
+            {
+              "name": "read_file",
+              "description": "Read a file",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized"
+          },
+          "output_config": {
+            "effort": "max"
+          }
         }
       }
     }

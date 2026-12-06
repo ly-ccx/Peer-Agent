@@ -1,5 +1,5 @@
 use super::{memory_secret_reason, tool_preview};
-use peer_protocol::reply_trace::{ReplyTraceSummary, ReplyTraceTool};
+use peer_protocol::reply_trace::{ReplyTraceSummary, ReplyTraceTool, WorkReplyTrace};
 use serde_json::Value;
 use std::path::Path;
 
@@ -415,5 +415,46 @@ pub(super) fn totals(model: &ModelTrace, rounds: &[Value], duration: i64) -> Rep
         tool_duration_ms: tool_ms,
         model_duration_ms: (!model.spans.is_empty())
             .then(|| model.spans.iter().map(|span| span.duration_ms).sum()),
+    }
+}
+
+pub(super) fn settle_work_slice(
+    prior: Option<&WorkReplyTrace>,
+    summary: ReplyTraceSummary,
+    started_at: &str,
+    finished_at: &str,
+    previous_turn_id: Option<String>,
+) -> WorkReplyTrace {
+    let Some(prior) = prior else {
+        return WorkReplyTrace {
+            started_at: started_at.to_owned(),
+            summary,
+            previous_turn_id,
+        };
+    };
+    let previous = &prior.summary;
+    let total_duration_ms = crate::parse_iso_ms(&prior.started_at)
+        .zip(crate::parse_iso_ms(finished_at))
+        .map_or(
+            previous
+                .total_duration_ms
+                .saturating_add(summary.total_duration_ms),
+            |(start, end)| end.saturating_sub(start).max(previous.total_duration_ms),
+        );
+    WorkReplyTrace {
+        started_at: prior.started_at.clone(),
+        summary: ReplyTraceSummary {
+            steps: previous.steps.saturating_add(summary.steps),
+            failures: previous.failures.saturating_add(summary.failures),
+            total_duration_ms,
+            tool_duration_ms: previous
+                .tool_duration_ms
+                .saturating_add(summary.tool_duration_ms),
+            model_duration_ms: match (previous.model_duration_ms, summary.model_duration_ms) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or_default().saturating_add(b.unwrap_or_default())),
+            },
+        },
+        previous_turn_id,
     }
 }
