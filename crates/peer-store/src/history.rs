@@ -2,7 +2,10 @@ use crate::{StoreError, files, identity, valid_id};
 use peer_protocol::{JsonDecodeError, JsonLimits, PersistedHistory, decode_json_bounded};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_NODES: usize = 65_536;
@@ -24,8 +27,9 @@ pub struct HistorySnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutionSource {
     strict: String,
-    metadata: std::sync::Arc<Value>,
+    metadata: Arc<Value>,
     body_stream: String,
+    validated_files: Arc<Mutex<Option<ExecutionFileVersions>>>,
     #[cfg(windows)]
     windows_source_keys: Option<crate::conversation_records::WindowsSourceKeys>,
 }
@@ -48,8 +52,9 @@ impl ExecutionSource {
     ) -> Self {
         Self {
             strict: strict.into(),
-            metadata: std::sync::Arc::new(metadata.clone()),
+            metadata: Arc::new(metadata.clone()),
             body_stream: files::fingerprint(files),
+            validated_files: Arc::default(),
             #[cfg(windows)]
             windows_source_keys: None,
         }
@@ -127,6 +132,47 @@ impl ExecutionSource {
             && current["pinnedAt"] == current["updatedAt"]
             && instant(&current["pinnedAt"]).is_some_and(|at| renamed_at <= at)
             && instant(&before["updatedAt"]).is_some_and(|at| at <= renamed_at)
+    }
+}
+
+/// Files observed by a successful execution read. Writers' source receipts
+/// alone do not prove that a fresh reader can parse the full transcript.
+#[derive(Clone, Debug)]
+struct ExecutionFileVersions([Option<files::FileIdentity>; 3]);
+
+impl ExecutionFileVersions {
+    fn of(records: &crate::conversation_records::ConversationRecords<'_>) -> Self {
+        Self([
+            records.row.version.clone(),
+            records.body_version.clone(),
+            records.stream_version.clone(),
+        ])
+    }
+
+    fn unchanged(&self, directory: &Path, id: &str) -> bool {
+        // Coarse timestamps and missing physical identity cannot witness an
+        // unchanged file. On Windows FileIdentity.changed_ns is creation time,
+        // so the original full reader (including WindowsSourceKeys) is needed.
+        if !cfg!(unix)
+            || self.0[0].is_none()
+            || self.0.iter().flatten().any(|v| {
+                v.dev == 0 || v.ino == 0 || v.changed_ns <= 0 || v.changed_ns % 1_000_000_000 == 0
+            })
+        {
+            return false;
+        }
+        let paths = [
+            directory.join("index.jsonl"),
+            directory.join(format!("{id}.jsonl")),
+            directory.join(format!("{id}.stream.json")),
+        ];
+        let matches = || {
+            paths
+                .iter()
+                .zip(&self.0)
+                .all(|(path, expected)| identity(path).is_ok_and(|current| &current == expected))
+        };
+        matches() && matches()
     }
 }
 #[derive(Clone, Copy)]
@@ -415,9 +461,10 @@ impl ConversationStore {
         initial: impl Fn() -> T,
         mut visit: impl FnMut(&mut T, Value, usize) -> Result<(), StoreError>,
     ) -> Result<(T, HistorySnapshot), StoreError> {
-        self.fold_history(id, false, initial, |acc, row, line| {
+        let (result, snapshot, _) = self.fold_history(id, false, initial, |acc, row, line| {
             visit(acc, row, line.len())
-        })
+        })?;
+        Ok((result, snapshot))
     }
 
     fn fold_history<T>(
@@ -426,7 +473,7 @@ impl ConversationStore {
         locked: bool,
         initial: impl Fn() -> T,
         mut visit: impl FnMut(&mut T, Value, &[u8]) -> Result<(), StoreError>,
-    ) -> Result<(T, HistorySnapshot), StoreError> {
+    ) -> Result<(T, HistorySnapshot, ExecutionFileVersions), StoreError> {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
@@ -452,7 +499,11 @@ impl ConversationStore {
             if records.revision > 0 && records.body_version.is_none() {
                 return Err(StoreError::HistoryMissing);
             }
-            Ok((result, records.snapshot(Vec::new())))
+            Ok((
+                result,
+                records.snapshot(Vec::new()),
+                ExecutionFileVersions::of(&records),
+            ))
         })
     }
 
@@ -507,7 +558,7 @@ impl ConversationStore {
             if records.revision > 0 && records.body_version.is_none() {
                 return Err(StoreError::HistoryMissing);
             }
-            let source = records.snapshot(Vec::new());
+            let mut source = records.snapshot(Vec::new());
             if compacted && (rows > 4096 || bytes > MAX_HISTORY_BYTES - 2) {
                 // An out-of-window marker still needs the standard retained-origin validation.
                 if !self
@@ -523,6 +574,8 @@ impl ConversationStore {
             {
                 return Err(StoreError::VersionChanged);
             }
+            source.execution.validated_files =
+                Arc::new(Mutex::new(Some(ExecutionFileVersions::of(&records))));
             Ok((
                 source,
                 BrowserHistoryPrefix {
@@ -538,10 +591,16 @@ impl ConversationStore {
     /// Recheck a previously admitted Core snapshot for an in-flight browser Grant.
     /// Initial admission and recovery must obtain their snapshot from a full read.
     pub fn browser_source_matches(&self, expected: &HistorySnapshot) -> Result<bool, StoreError> {
-        self.check_browser_source(expected, cfg!(unix))
+        self.execution_source_matches(expected)
     }
 
-    fn check_browser_source(
+    /// Revalidate the exact admitted execution source. Unchanged, previously
+    /// validated files need only a fixed number of metadata observations.
+    pub fn execution_source_matches(&self, expected: &HistorySnapshot) -> Result<bool, StoreError> {
+        self.check_execution_source(expected, true)
+    }
+
+    fn check_execution_source(
         &self,
         expected: &HistorySnapshot,
         use_identity: bool,
@@ -550,34 +609,31 @@ impl ConversationStore {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let matches = |current: &HistorySnapshot| current.same_execution_source(expected);
-        if use_identity {
-            let result = read_stable_snapshot(|| {
-                let records =
-                    crate::conversation_records::ConversationRecords::open_execution_read(
-                        &self.directory,
-                        id,
-                    )?;
-                // Coarse timestamps or filesystems without physical file identity
-                // cannot attest that a previously parsed body is unchanged.
-                let strong = |v: &files::FileIdentity| {
-                    v.dev != 0
-                        && v.ino != 0
-                        && v.changed_ns > 0
-                        && v.changed_ns % 1_000_000_000 != 0
-                };
-                let sufficient = records.row.version.as_ref().is_some_and(strong)
-                    && records.body_version.as_ref().is_some_and(strong)
-                    && records.stream_version.as_ref().is_none_or(strong);
-                let snapshot = records.snapshot(Vec::new());
-                records.check()?;
-                Ok(sufficient.then(|| matches(&snapshot)))
-            })?;
-            if let Some(same) = result {
-                return Ok(same);
-            }
+        let source = &expected.execution;
+        if use_identity
+            && source.strict == expected.source_revision
+            && source.metadata["id"] == id.as_str()
+            && source.metadata["contentRevision"].as_u64().unwrap_or(0)
+                == expected.history.content_revision
+            && source
+                .validated_files
+                .lock()
+                .ok()
+                .and_then(|stamp| stamp.clone())
+                .is_some_and(|stamp| stamp.unchanged(&self.directory, id))
+        {
+            return Ok(true);
         }
-        Ok(matches(&self.read_execution_history(id)?))
+        let fresh = self.read_execution_history(id)?;
+        let same = fresh.same_execution_source(expected);
+        if use_identity
+            && same
+            && let Ok(mut stamp) = source.validated_files.lock()
+            && let Ok(fresh_stamp) = fresh.execution.validated_files.lock()
+        {
+            *stamp = fresh_stamp.clone();
+        }
+        Ok(same)
     }
 
     /// Read a bounded execution window. If the window crosses a compaction
@@ -594,7 +650,7 @@ impl ConversationStore {
         use crate::conversation_records::RecentRows;
         const WINDOW_ROWS: usize = 4096;
         const WINDOW_BYTES: usize = MAX_HISTORY_BYTES - 2;
-        let (window, mut snapshot) = self.fold_history(
+        let (window, mut snapshot, validated_files) = self.fold_history(
             id,
             locked,
             || (RecentRows::new(WINDOW_ROWS, WINDOW_BYTES), None, 0usize),
@@ -631,7 +687,7 @@ impl ConversationStore {
             if marker_bytes > WINDOW_BYTES {
                 return Err(StoreError::ContextInvalid);
             }
-            let ((mut retained, tail, total, reserved), observed) = self.fold_history(
+            let ((mut retained, tail, total, reserved), observed, _) = self.fold_history(
                 id,
                 locked,
                 || {
@@ -689,6 +745,7 @@ impl ConversationStore {
             remove_orphaned_tool_results(&mut messages);
         }
         snapshot.history.messages = messages;
+        snapshot.execution.validated_files = Arc::new(Mutex::new(Some(validated_files)));
         Ok(snapshot)
     }
 
@@ -721,7 +778,7 @@ impl ConversationStore {
         id: &str,
         message_id: &str,
     ) -> Result<(HistorySnapshot, [u8; 32]), StoreError> {
-        let ((target, digest), mut snapshot) = self.fold_history(
+        let ((target, digest), mut snapshot, _) = self.fold_history(
             id,
             false,
             || (None, Sha256::new()),
@@ -1023,20 +1080,66 @@ mod browser_source_tests {
         let committed = store.read_committed("turn", Some(1), 4096).unwrap();
         assert!(snapshot.same_execution_source(&committed));
         assert!(committed.same_execution_source(&snapshot));
+        let scans = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = scans.clone();
+        let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+            if id == "turn" && phase == "body_scan" {
+                observed.set(observed.get() + 1);
+            }
+        });
         assert!(store.browser_source_matches(&snapshot).unwrap());
-        assert!(store.check_browser_source(&snapshot, false).unwrap());
+        assert!(store.execution_source_matches(&snapshot).unwrap());
+        assert_eq!(scans.get(), if cfg!(unix) { 0 } else { 2 });
+        assert!(store.check_execution_source(&snapshot, false).unwrap());
+        assert_eq!(scans.replace(0), if cfg!(unix) { 1 } else { 3 });
+        let mut forged = snapshot.source_only();
+        forged.history.content_revision += 1;
+        assert!(!store.execution_source_matches(&forged).unwrap());
+        let appended = format!("{message}{{\"id\":\"two\",\"role\":\"user\"}}\n");
+        fs::write(&body, appended).unwrap();
+        assert!(matches!(
+            store.execution_source_matches(&snapshot),
+            Err(StoreError::CommitUncertain)
+        ));
+        fs::write(
+            &index,
+            json!({"id":"turn","messageCount":2,"contentRevision":2}).to_string() + "\n",
+        )
+        .unwrap();
+        assert!(!store.execution_source_matches(&snapshot).unwrap());
+        fs::write(&body, &message).unwrap();
+        fs::write(&index, format!("{row}\n")).unwrap();
+        let snapshot = store.read_execution_history("turn").unwrap();
         let stream = store.directory.join("turn.stream.json");
         let marker = json!({"version":1,"conversationId":"turn","messageId":"one","patch":{}});
         fs::write(&stream, marker.to_string()).unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
+        assert!(!store.execution_source_matches(&snapshot).unwrap());
         let streaming = store.read_execution_history("turn").unwrap();
         let committed = store.read_committed("turn", Some(1), 4096).unwrap();
         assert!(streaming.same_execution_source(&committed));
         assert!(store.browser_source_matches(&streaming).unwrap());
+        let mut edited_marker = marker;
+        edited_marker["patch"]["content"] = serde_json::json!("changed");
+        fs::write(&stream, edited_marker.to_string()).unwrap();
+        assert!(!store.execution_source_matches(&streaming).unwrap());
         fs::remove_file(&stream).unwrap();
         assert!(!store.browser_source_matches(&streaming).unwrap());
+        assert!(!store.execution_source_matches(&streaming).unwrap());
+        let initial_mtime = fs::metadata(&body).unwrap().modified().unwrap();
         fs::write(&body, message.replace("first", "other")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(if cfg!(unix) {
+                initial_mtime
+            } else {
+                initial_mtime + std::time::Duration::from_secs(1)
+            })
+            .unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
+        assert!(!store.execution_source_matches(&snapshot).unwrap());
         let snapshot = store.read_committed("turn", Some(1), 4096).unwrap();
         let modified = fs::metadata(&body).unwrap().modified().unwrap();
         fs::rename(&body, store.directory.join("old.jsonl")).unwrap();
@@ -1048,6 +1151,7 @@ mod browser_source_tests {
             .set_modified(modified)
             .unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
+        assert!(!store.execution_source_matches(&snapshot).unwrap());
         let replacement = store.read_execution_history("turn").unwrap();
         fs::write(
             &index,
@@ -1055,6 +1159,21 @@ mod browser_source_tests {
         )
         .unwrap();
         assert!(!store.browser_source_matches(&replacement).unwrap());
+        assert!(!store.execution_source_matches(&replacement).unwrap());
+        let before_truncation = store.read_execution_history("turn").unwrap();
+        let modified = fs::metadata(&body).unwrap().modified().unwrap();
+        fs::write(&body, format!("{}\n", "x".repeat(message.len() - 1))).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(matches!(
+            store.execution_source_matches(&before_truncation),
+            Err(StoreError::HistoryCorrupt)
+        ));
+        fs::write(&body, &message).unwrap();
         let before_truncation = store.read_execution_history("turn").unwrap();
         fs::write(&body, []).unwrap();
         assert!(!matches!(
@@ -1062,7 +1181,7 @@ mod browser_source_tests {
             Ok(true)
         ));
         fs::write(&body, "invalid record\n").unwrap();
-        assert!(store.check_browser_source(&replacement, false).is_err());
+        assert!(store.check_execution_source(&replacement, false).is_err());
         fs::remove_file(&body).unwrap();
         assert!(store.browser_source_matches(&replacement).is_err());
     }
