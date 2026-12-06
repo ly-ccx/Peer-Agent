@@ -1702,6 +1702,31 @@ fn build_objective_proposal_cards(
     }
 }
 
+pub(crate) fn account_admission_notice(data_home: &Path, code: &str) -> &'static str {
+    admission_notice(CardLanguage::read(data_home), code)
+}
+
+fn admission_notice(language: CardLanguage, code: &str) -> &'static str {
+    match code {
+        "config_lock_busy" => language.text(
+            "本机模型配置暂被占用，消息已保存。",
+            "The local model configuration is busy. Your message is saved.",
+        ),
+        "account_db_busy" => language.text(
+            "本机账户数据库暂被占用，消息已保存。",
+            "The local account database is busy. Your message is saved.",
+        ),
+        "account_version_changed" => language.text(
+            "本机模型账户配置已变更，消息已保存。",
+            "The model account configuration changed. Your message is saved.",
+        ),
+        _ => language.text(
+            "暂时无法读取本机模型账户状态，消息已保存。",
+            "The model account status is unavailable. Your message is saved.",
+        ),
+    }
+}
+
 fn stopped_turn_anchors(row: &Value) -> impl Iterator<Item = &str> {
     ["replyTo", "userInputs"]
         .into_iter()
@@ -2374,7 +2399,7 @@ fn build_unavailable_cards(
             insert_bounded_ref(&mut refs, "turnId", None, Some(&turn_id));
             insert_bounded_ref(&mut refs, "errorCode", None, Some(code));
             out.push(DraftCard::basic(
-                card_id.clone(), "agent_unavailable", code.to_owned(), resolved,
+                card_id.clone(), "agent_unavailable", admission_notice(language, code).to_owned(), resolved,
                 if resolved { "recovered".into() } else { String::new() },
                 if !resolved && admission_receipt {
                     vec![json!({"id":"retry", "channel":"project-agent:retry", "payload":{"turnId":turn_id,"cardId":card_id}})]

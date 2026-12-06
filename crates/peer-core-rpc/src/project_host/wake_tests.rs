@@ -412,6 +412,12 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
         1
     );
     assert!(!blocked.iter().any(|row| row["kind"] == "agent_turn"));
+    let receipt = blocked
+        .iter()
+        .find(|row| row["card"] == "agent_unavailable")
+        .unwrap();
+    assert_eq!(receipt["content"], "本机模型配置暂被占用，消息已保存。");
+    assert_eq!(receipt["meta"]["errorCode"], "config_lock_busy");
     let blocker = runtime
         .input_delivery_blocker_for(
             workspace,

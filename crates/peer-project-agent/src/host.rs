@@ -1702,7 +1702,8 @@ impl NativeProjectHost {
             &json!({
                 "id": id, "role": "assistant", "kind": "system_card",
                 "card": "agent_unavailable", "turnId": turn, "replyTo": [format!("input-{input_id}")],
-                "content": code, "meta": { "errorCode": code, "inputAdmissionHeld": true },
+                "content": crate::cards::account_admission_notice(&self.data_home, code),
+                "meta": { "errorCode": code, "inputAdmissionHeld": true },
                 "createdAt": at,
             }),
             &at,
