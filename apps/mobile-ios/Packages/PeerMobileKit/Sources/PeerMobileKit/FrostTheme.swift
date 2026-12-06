@@ -70,7 +70,7 @@ public struct FrostTheme: Sendable {
 }
 
 public struct FrostIcon: View {
-    public enum Kind { case arrowRight, arrowUp, chevron, stop, work, lock, scan, close, terminal, spark, plus }
+    public enum Kind { case arrowRight, arrowUp, chevron, stop, work, lock, scan, close, terminal, codex, plus }
     public var kind: Kind
     public var size: CGFloat
 
@@ -116,11 +116,16 @@ public struct FrostIcon: View {
             case .terminal:
                 points([.init(x: 5, y: 6), .init(x: 11, y: 12), .init(x: 5, y: 18)])
                 points([.init(x: 13, y: 18), .init(x: 20, y: 18)])
-            case .spark:
-                for index in 0..<6 {
-                    let angle = Double(index) * .pi / 3
-                    points([.init(x: 12, y: 12), .init(x: 12 + 9 * cos(angle), y: 12 + 9 * sin(angle))])
-                }
+            case .codex:
+                // Desktop ExecutorIcon uses two opposite 3-point SVG arcs.
+                context.scaleBy(x: 1.5, y: 1.5)
+                path.addArc(center: CGPoint(x: 5.894, y: 7.136), radius: 3,
+                            startAngle: .degrees(-45.405), endAngle: .degrees(107.334), clockwise: true)
+                path.addLine(to: CGPoint(x: 8, y: 10))
+                path.move(to: CGPoint(x: 8, y: 11))
+                path.addArc(center: CGPoint(x: 10.106, y: 8.864), radius: 3,
+                            startAngle: .degrees(134.595), endAngle: .degrees(287.334), clockwise: true)
+                path.addLine(to: CGPoint(x: 8, y: 6))
             case .plus:
                 points([.init(x: 12, y: 5), .init(x: 12, y: 19)])
                 points([.init(x: 5, y: 12), .init(x: 19, y: 12)])

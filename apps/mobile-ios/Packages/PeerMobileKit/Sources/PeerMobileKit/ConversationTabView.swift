@@ -270,7 +270,9 @@ public struct ConversationTabView: View {
                 .font(.caption).foregroundStyle(scheme.frost.soft.color)
                 if isWritable {
                     HStack(spacing: 8) {
-                        TextField("给 \(title) 发消息…", text: $model.draft, axis: .vertical)
+                        let placeholder = "给 \(title) 发消息…"
+                        TextField(placeholder, text: $model.draft,
+                                  prompt: Text(placeholder).foregroundStyle(scheme.frost.muted.color), axis: .vertical)
                             .focused($editing).lineLimit(1...5).font(.subheadline)
                             .frame(minHeight: 44)
                         Button { Task { await model.send() } } label: {
@@ -363,17 +365,19 @@ struct HandoffSheet: View {
             SheetHeading(title: "交接上下文…", close: close).disabled(model.handoffBusy)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("选择引擎并预览获准携带的上下文，确认后新开对话。")
-                        .font(.subheadline)
-                    let options = model.eligibleEngines.filter { model.engineBinding.engine?.matchesIdentity($0) != true }
-                    ForEach(options) { engine in
-                        Button(engine.label) { preview(engine) }.buttonStyle(FrostButton(role: .secondary))
-                            .disabled(loading || model.handoffBusy || model.handoff != nil)
+                    if model.handoff == nil {
+                        Text("选择引擎并预览获准携带的上下文，确认后新开对话。")
+                            .font(.subheadline)
+                        let options = model.eligibleEngines.filter { model.engineBinding.engine?.matchesIdentity($0) != true }
+                        ForEach(options) { engine in
+                            Button(engine.label) { preview(engine) }.buttonStyle(FrostButton(role: .secondary))
+                                .disabled(loading || model.handoffBusy)
+                        }
+                        if options.isEmpty {
+                            Text("当前宿主机尚未同步可交接的引擎。").font(.caption).foregroundStyle(scheme.frost.soft.color)
+                        }
+                        if loading { ProgressView("正在读取宿主机预览") }
                     }
-                    if options.isEmpty {
-                        Text("当前宿主机尚未同步可交接的引擎。").font(.caption).foregroundStyle(scheme.frost.soft.color)
-                    }
-                    if loading { ProgressView("正在读取宿主机预览") }
                     if let error { Text(error).font(.caption).foregroundStyle(scheme.frost.dangerInk.color) }
                     if let handoff = model.handoff {
                         Text(handoff.target.label).font(.headline)

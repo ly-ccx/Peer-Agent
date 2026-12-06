@@ -265,6 +265,7 @@ public struct ColleaguesTabView: View {
     }
 
     private func coat(_ id: HostedID) -> BotAvatar.Coat {
+        if let coat = model.state.colleagues.colleagues.first(where: { $0.id == id })?.coat { return coat }
         let index = id.value.utf8.reduce(0) { ($0 * 31 + Int($1)) % BotAvatar.Coat.allCases.count }
         return BotAvatar.Coat.allCases[index]
     }

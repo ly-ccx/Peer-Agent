@@ -36,6 +36,7 @@ public struct Projection: Identifiable, Sendable {
     public var executor: String?
     public var status: WorkStatus?
     public var groupMembers: [HostedID] = []
+    public var coat: BotAvatar.Coat?
 
     public init(id: HostedID, title: String, detail: String) {
         self.id = id

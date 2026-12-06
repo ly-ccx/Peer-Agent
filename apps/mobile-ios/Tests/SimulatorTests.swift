@@ -121,11 +121,14 @@ private actor MobileFixture: PeerCoreBridge {
         let thread = Self.thread
         var peer = PeerMobileKit.Projection(id: HostedID(studio, "peer"), title: "Peer", detail: "ADR 155 配对测试已通过")
         peer.status = .idle
+        peer.coat = .ragdoll
         var dev = PeerMobileKit.Projection(id: thread, title: "peer-dev", detail: "任务书 #14 待你拍板 · Codex CLI · 已锁定")
         dev.executor = "codex"
+        dev.coat = .ginger
         dev.status = .needsAttention
         var ios = PeerMobileKit.Projection(id: HostedID("macbook", "ios-core"), title: "ios-core", detail: "正在运行 UniFFI 绑定检查 · OpenCode")
         ios.executor = "acp"
+        ios.coat = .silver
         ios.status = .running
         var group = PeerMobileKit.Projection(id: HostedID(studio, "release-review"), title: "发版评审群（3）", detail: "Peer：ADR 155 配对测试已通过")
         group.groupMembers = [peer.id, dev.id, ios.id]

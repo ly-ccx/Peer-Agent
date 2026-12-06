@@ -17,6 +17,15 @@ public struct DiffDocument: Sendable {
         public fileprivate(set) var lines: [Line] = []
         public var path: String { newPath.isEmpty || newPath == "/dev/null" ? oldPath : newPath }
 
+        var visibleLines: [Line] {
+            guard !path.isEmpty else { return lines }
+            return lines.filter {
+                guard $0.kind == .header else { return true }
+                // The file header already exposes both jump and comment affordances.
+                return !$0.text.hasPrefix("diff --git ") && !$0.text.hasPrefix("--- ") && !$0.text.hasPrefix("+++ ")
+            }
+        }
+
         public var pairedLines: [Pair] {
             var result: [Pair] = []
             var deletes: [Line] = []
@@ -30,7 +39,7 @@ public struct DiffDocument: Sendable {
                 deletes.removeAll(keepingCapacity: true)
                 adds.removeAll(keepingCapacity: true)
             }
-            for line in lines {
+            for line in visibleLines {
                 switch line.kind {
                 case .deletion: deletes.append(line)
                 case .addition: adds.append(line)

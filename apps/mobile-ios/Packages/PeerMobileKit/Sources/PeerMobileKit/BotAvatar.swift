@@ -215,7 +215,7 @@ public struct ExecutorIcon: View {
     let theme: FrostTheme
 
     public var body: some View {
-        FrostIcon(executor == .codex ? .spark : .terminal, size: 11)
+        FrostIcon(executor == .codex ? .codex : .terminal, size: 11)
             .frame(width: 16, height: 16)
             .foregroundStyle(theme.ink.color)
             .background(theme.sheet.color, in: .rect(cornerRadius: 5))

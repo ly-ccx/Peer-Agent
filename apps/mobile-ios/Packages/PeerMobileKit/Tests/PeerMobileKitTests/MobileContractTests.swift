@@ -162,6 +162,7 @@ import Testing
             """)
         #expect(diff.files.map(\.path) == ["long path.swift", "new"])
         let file = try #require(diff.files.first)
+        #expect(file.visibleLines.first?.text == "@@ -8,2 +8,3 @@")
         let change = try #require(file.pairedLines.first { $0.old?.kind == .deletion })
         #expect(change.old?.oldNumber == 8)
         #expect(change.new?.newNumber == 8)

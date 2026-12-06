@@ -40,12 +40,14 @@ public struct NativeDiffViewer: View {
                                         ForEach(file.pairedLines) { pair in
                                             HStack(alignment: .top, spacing: 0) {
                                                 code(pair.old, side: .old)
-                                                Rectangle().fill(scheme.frost.stroke).frame(width: 0.5)
+                                                    .overlay(alignment: .trailing) {
+                                                        Rectangle().fill(scheme.frost.stroke).frame(width: FrostTheme.hairline)
+                                                    }
                                                 code(pair.new, side: .new)
                                             }
                                         }
                                     } else {
-                                        ForEach(file.lines) { line in code(line, side: .unified) }
+                                        ForEach(file.visibleLines) { line in code(line, side: .unified) }
                                     }
                                 }
                             }
