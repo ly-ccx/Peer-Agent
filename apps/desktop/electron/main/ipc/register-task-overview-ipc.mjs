@@ -22,11 +22,14 @@ function owner(ownerName, register) {
 
 /**
  * @param {object} deps
- * @param {{ listTaskOverview: (query?: object) => Array<import('@peer-agent/protocol').TaskOverviewItem> }} deps.taskOverview
+ * @param {{
+ *   listTaskOverview: (query?: object) => Array<import('@peer-agent/protocol').TaskOverviewItem>,
+ *   listTaskOverviewAsync?: (query?: object) => Promise<Array<import('@peer-agent/protocol').TaskOverviewItem>>,
+ * }} deps.taskOverview
  */
 export function createTaskOverviewIpcRegistrations({ taskOverview } = {}) {
   const listTaskOverview = assertFunction(
-    taskOverview?.listTaskOverview,
+    taskOverview?.listTaskOverviewAsync ?? taskOverview?.listTaskOverview,
     'taskOverview.listTaskOverview',
   );
   const markTasksRead = assertFunction(

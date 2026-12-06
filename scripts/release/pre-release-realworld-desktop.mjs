@@ -1,0 +1,415 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { realpath } from 'node:fs/promises';
+import { setTimeout as wait } from 'node:timers/promises';
+
+const require = createRequire(new URL('../../apps/desktop/package.json', import.meta.url));
+const { _electron: electron } = require('playwright-core');
+const composer = '.bot-composer textarea';
+
+export async function openDesktop(artifact, env, profile) {
+  const app = await electron.launch({
+    executablePath: artifact.executable,
+    args: [`--user-data-dir=${profile}`, '--force-device-scale-factor=2', '--force-color-profile=srgb'],
+    env: { ...env, PEER_ELECTRON_TEST_WINDOW: 'hidden' },
+    timeout: 30_000,
+  });
+  try {
+    const errors = [];
+    app.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    const page = await app.firstWindow({ timeout: 30_000 });
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    page.setDefaultTimeout(9_000);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const cdp = await page.context().newCDPSession(page);
+    const info = await app.evaluate(({ app }) => ({
+      packaged: app.isPackaged, appPath: app.getAppPath(), userData: app.getPath('userData'),
+      home: process.env.HOME, path: process.env.PATH, pid: process.pid,
+      renderer: app.getAppMetrics().filter(row => row.type === 'Tab').map(row => row.pid),
+      mockKeys: Object.keys(process.env).filter(key => /^PEER_MOCK/i.test(key)),
+    }));
+    const hidden = await app.evaluate(({ BrowserWindow }) => {
+      const windows = BrowserWindow.getAllWindows();
+      return windows.length > 0 && windows.every(win => !win.isVisible() && !win.isFocused());
+    });
+    assert.equal(info.packaged, true);
+    assert.equal(info.appPath, artifact.asar);
+    assert.equal(await realpath(info.userData), await realpath(profile));
+    assert.equal(info.home, env.HOME);
+    assert.equal(info.path, env.PATH);
+    assert.deepEqual(info.mockKeys, []);
+    assert.ok(hidden, 'The shipping window must remain hidden and unfocused');
+    await page.locator('.bot-usage-button').waitFor();
+    return { app, page, cdp, errors, info: { ...info, hidden } };
+  } catch (error) {
+    await closeDesktop(app);
+    throw error;
+  }
+}
+
+export async function closeDesktop(app) {
+  const child = app.process();
+  try {
+    await Promise.race([
+      app.close(),
+      wait(8_000, undefined, { ref: false }).then(() => { throw Error('Electron quit timed out'); }),
+    ]);
+  } catch (error) {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    await wait(300);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    throw error;
+  }
+}
+
+async function chooseBot(page, name, { verifyHistory = false } = {}) {
+  const anchor = page.getByText('已读取历史会话锚点', { exact: true }).filter({ visible: true }).first();
+  if (await page.locator(composer).isVisible() && await anchor.isVisible()) return;
+  const roster = page.locator('[data-entry]').filter({ has: page.getByText(name, { exact: true }) }).first();
+  await roster.click();
+  await page.locator(composer).waitFor();
+  if (verifyHistory) await anchor.waitFor();
+}
+
+export async function measureTyping(desktop, name) {
+  const { page, cdp } = desktop;
+  await chooseBot(page, name, { verifyHistory: true });
+  const editor = page.locator(composer);
+  await editor.focus();
+  const input = 'abcdefghij klmnopqr '.repeat(10);
+  assert.equal(input.length, 200);
+  await editor.evaluate(el => {
+    const frames = [], composition = [];
+    for (const event of ['compositionstart', 'compositionupdate', 'compositionend']) {
+      el.addEventListener(event, entry => composition.push([event, entry.data]));
+    }
+    el.addEventListener('input', ({ isComposing }) => {
+      const started = performance.now();
+      const frame = { value: el.value, isComposing, ms: null };
+      frames.push(frame);
+      requestAnimationFrame(() => { frame.ms = performance.now() - started; });
+    });
+    window.releaseGateTyping = { frames, composition };
+  });
+  let expected = '';
+  for (const character of input) {
+    expected += character;
+    await page.keyboard.press(character === ' ' ? 'Space' : character);
+    await page.waitForFunction(value => {
+      const frame = window.releaseGateTyping.frames.at(-1);
+      return frame?.value === value && frame.ms !== null;
+    }, expected, { polling: 'raf', timeout: 1500 });
+  }
+  assert.equal(await editor.inputValue(), input);
+  await cdp.send('Input.imeSetComposition', { text: 'zhongwen', selectionStart: 8, selectionEnd: 8 });
+  await cdp.send('Input.imeSetComposition', { text: '中文', selectionStart: 2, selectionEnd: 2 });
+  await cdp.send('Input.insertText', { text: '中文' });
+  assert.equal(await editor.inputValue(), input + '中文');
+  assert.equal(await editor.evaluate(el => el === document.activeElement), true);
+  const { frames, composition } = await page.evaluate(() => window.releaseGateTyping);
+  const values = frames.slice(0, 200).map(row => row.ms).sort((a, b) => a - b);
+  assert.equal(values.length, 200);
+  assert.ok(values.every(Number.isFinite));
+  assert.ok(composition.some(([event]) => event === 'compositionstart'));
+  assert.ok(composition.some(([event, text]) => event === 'compositionend' && text === '中文'));
+  return { input: input + '中文', samplesMs: frames.slice(0, 200).map(row => row.ms), composition,
+    p95Ms: values[Math.ceil(values.length * 0.95) - 1], maxMs: values.at(-1) };
+}
+
+export async function inspectSidebar(page, name) {
+  await chooseBot(page, name);
+  const sidebar = page.locator('.bot-column');
+  const bounds = locator => locator.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return { x: box.x, y: box.y, width: box.width, height: box.height, overflow: el.scrollWidth - el.clientWidth };
+  });
+  const pinned = sidebar.locator('.ws-pins');
+  const before = { pinArea: await bounds(pinned), toolbar: await bounds(sidebar.locator('.bot-sidebar-utilbar')) };
+  await page.keyboard.press('Meta+Backslash');
+  const rail = page.locator('.bot-collapsed-chrome-bar');
+  await rail.waitFor();
+  const collapsed = await bounds(rail);
+  assert.equal(collapsed.height, 38);
+  assert.equal(collapsed.overflow, 0);
+  await rail.getByRole('button', { name: '展开侧栏' }).click();
+  await rail.waitFor({ state: 'hidden' });
+  const after = { pinArea: await bounds(pinned), toolbar: await bounds(sidebar.locator('.bot-sidebar-utilbar')) };
+  assert.deepEqual(after, before);
+  assert.equal(after.pinArea.overflow, 0);
+  assert.equal(after.toolbar.overflow, 0);
+  return { expanded: before, collapsed, restored: after };
+}
+
+export function readContrast(elements) {
+  const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const paint = color => {
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, 1, 1);
+  };
+  const luminance = () => {
+    const rgb = Array.from(ctx.getImageData(0, 0, 1, 1).data).slice(0, 3).map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  };
+  return elements.filter(el => el.getClientRects().length).map(el => {
+    const ancestors = [];
+    for (let node = el; node; node = node.parentElement) ancestors.unshift(node);
+    ctx.clearRect(0, 0, 1, 1);
+    paint(getComputedStyle(document.documentElement).getPropertyValue('--paper-base'));
+    for (const node of ancestors) paint(getComputedStyle(node).backgroundColor);
+    const background = luminance();
+    paint(getComputedStyle(el).color);
+    const foreground = luminance();
+    return { text: el.textContent.trim(), ratio: (Math.max(background, foreground) + 0.05) /
+      (Math.min(background, foreground) + 0.05) };
+  });
+}
+
+function validateContrast(contrast) {
+  assert.ok(contrast.length > 0 && contrast.every(row => row.ratio >= 4.5), JSON.stringify(contrast));
+}
+
+async function usageModal(page, capture, record) {
+  const launch = page.locator('.bot-usage-button');
+  await launch.click();
+  const modal = page.locator('.usage-quota-modal');
+  // Opt in solely to the synthetic Codex log written under the isolated HOME.
+  await modal.locator('.usage-quota-nav-row').filter({ hasText: /Codex/ }).click();
+  const enable = modal.getByRole('button', { name: '开启本机统计' });
+  if (await enable.isVisible()) await enable.click();
+  await modal.locator('.usage-quota-nav-row').first().click();
+  await modal.getByRole('button', { name: '费用', exact: true }).click();
+  const period = modal.locator('.usage-quota-period select');
+  for (const [value, days] of [['7d', 7], ['30d', 30]]) {
+    await period.selectOption(value);
+    await page.waitForFunction(days => document.querySelectorAll('.usage-quota-modal .usage-quota-day').length === days, days);
+  }
+  await modal.locator('.usage-quota-chart-headline strong').filter({ hasText: /≈/ }).waitFor();
+  record.overview = await modal.locator('.usage-quota-chart-headline strong').innerText();
+  const currencies = await modal.locator('.usage-quota-metric select option').allTextContents();
+  assert.deepEqual(currencies.sort(), ['CNY', 'USD']);
+  const detailedDay = modal.locator('.usage-quota-day').filter({ has: page.locator('[data-cost-basis="subscriptionEquivalentByCurrency"] [data-series="codex"]') });
+  await detailedDay.hover();
+  const tooltip = modal.getByRole('tooltip');
+  await tooltip.waitFor();
+  record.tooltip = await tooltip.innerText();
+  assert.match(record.tooltip, /Codex/);
+  assert.match(record.tooltip, /≈/);
+  record.modalGeometry = await modal.evaluate(el => ({
+    overflow: [el, el.querySelector('.usage-quota-content'), el.querySelector('.usage-quota-nav')]
+      .map(node => node.scrollWidth - node.clientWidth),
+    navWidth: el.querySelector('.usage-quota-nav').getBoundingClientRect().width,
+    contentWidth: el.querySelector('.usage-quota-content').getBoundingClientRect().width,
+  }));
+  assert.ok(record.modalGeometry.overflow.every(px => px <= 0), JSON.stringify(record.modalGeometry));
+  await capture('usage-dialog-expanded');
+  await page.keyboard.press('Escape');
+  await modal.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('.bot-usage-button') === document.activeElement);
+}
+
+async function settingsTabs(page, record) {
+  await page.locator('.bot-settings-button').click();
+  const tabs = page.locator('.settings-nav-group:has(> h2) .settings-nav-item');
+  await tabs.first().waitFor();
+  const expected = await tabs.allTextContents();
+  assert.ok(expected.length >= 13, JSON.stringify(expected));
+  record.tabs = [];
+  for (const name of expected) {
+    const tab = page.locator('.settings-nav-item').getByText(name.trim(), { exact: true });
+    await tab.click();
+    await page.waitForFunction(label => [...document.querySelectorAll('.settings-nav-item[aria-current="page"]')]
+      .some(el => el.textContent.trim() === label), name.trim());
+    const content = page.locator('.settings-content');
+    await page.waitForFunction(() => document.querySelector('.settings-content')?.innerText.trim().length > 0);
+    record.tabs.push({ name: name.trim(), heading: (await content.locator('h1,h2,h3').allTextContents())[0] ?? null });
+
+  }
+  await page.locator('.settings-nav-item').getByText('使用统计', { exact: true }).click();
+}
+
+async function usageBreakdown(page, record, { narrow = false } = {}) {
+  const table = page.locator('.usage-stats-panel .usage-stats-table').first();
+  const row = table.locator('tbody tr').filter({ hasText: /gpt-5\.4/ }).first();
+  const trigger = row.locator('.usage-breakdown__trigger');
+  await trigger.waitFor();
+  const readRow = () => row.evaluate(el => {
+    const button = el.querySelector('.usage-breakdown__trigger');
+    const panel = document.getElementById(button.getAttribute('aria-controls'));
+    const css = getComputedStyle(panel);
+    const grid = panel.querySelector('dl');
+    const nested = [...panel.querySelectorAll('dl, .usage-breakdown__item')];
+    return {
+      height: el.getBoundingClientRect().height,
+      expanded: button.getAttribute('aria-expanded') === 'true' && !panel.hidden,
+      overflow: [el.closest('.usage-stats-table-wrap'), el.querySelector('.usage-stats-name'), panel, grid]
+        .filter(Boolean).map(node => node.scrollWidth - node.clientWidth),
+      frame: [css.borderTopWidth, css.borderRightWidth, css.borderBottomWidth, css.borderLeftWidth],
+      nestedBorders: nested.filter(node => ['Top', 'Right', 'Bottom', 'Left'].some(side =>
+        parseFloat(getComputedStyle(node)[`border${side}Width`]) > 0)).length,
+      text: panel.innerText,
+    };
+  });
+  if (narrow) {
+    await trigger.click();
+    record.narrow = await readRow();
+    assert.ok(record.narrow.expanded && record.narrow.height <= 156);
+    assert.ok(record.narrow.overflow.every(px => px <= 0));
+    assert.equal(record.narrow.nestedBorders, 0);
+    await trigger.click();
+    assert.ok((await readRow()).height <= 68);
+    return;
+  }
+  record.collapsed = await readRow();
+  await trigger.click();
+  record.expanded = await readRow();
+  record.modelRows = await table.locator('tbody tr strong').allTextContents();
+  record.contrast = await row.locator('strong, .usage-breakdown__trigger, dt, dd').evaluateAll(readContrast);
+  await trigger.click();
+  record.restored = await readRow();
+  assert.equal(record.collapsed.expanded, false);
+  assert.ok(record.collapsed.height > 0 && record.collapsed.height <= 68, JSON.stringify(record));
+  assert.equal(record.restored.height, record.collapsed.height);
+  assert.equal(record.restored.expanded, false);
+  assert.ok(record.expanded.expanded && record.expanded.height <= 156, JSON.stringify(record));
+  assert.ok(record.expanded.overflow.every(px => px <= 0), JSON.stringify(record));
+  assert.deepEqual(record.expanded.frame.slice(0, 3), ['0px', '0px', '0px']);
+  assert.equal(record.expanded.nestedBorders, 0);
+  for (const model of [/gpt-5\.4/i, /deepseek/i, /codex/i]) {
+    assert.ok(record.modelRows.some(name => model.test(name)), JSON.stringify(record));
+  }
+  validateContrast(record.contrast);
+}
+
+async function runtimeSettings(page, capture, record, codexVersion) {
+  await page.locator('.settings-nav-item').getByText('服务商', { exact: true }).click();
+  const engines = page.locator('.llm-runtime-engines');
+  await engines.getByRole('button', { name: '检测全部', exact: true }).click();
+  const codex = engines.locator('.llm-runtime-card').filter({ hasText: 'Codex CLI' });
+  await codex.locator('.llm-runtime-status[data-state]:not([data-state="checking"])').waitFor();
+  // The action and all resulting statuses come from the packaged preload and Core.
+  await engines.getByRole('button', { name: '检测全部', exact: true }).waitFor();
+  await page.waitForFunction(() => !document.querySelector('.llm-runtime-engines .llm-runtime-status[data-state="checking"]'));
+  record.text = await engines.innerText();
+  record.contrast = await engines.locator('.llm-runtime-status[data-state="ready"]').evaluateAll(readContrast);
+  await capture('settings-runtime-finder-path');
+  assert.match(await codex.innerText(), /就绪\s*·\s*v[\d.]+/);
+  assert.ok((await codex.innerText()).includes(codexVersion));
+  assert.match(await codex.innerText(), /订阅与账本/);
+  assert.doesNotMatch(record.text, /额度来源\s*·\s*(combined|api_ledger|subscription|log)\b/);
+  validateContrast(record.contrast);
+}
+
+async function selectCodex(page) {
+  const trigger = page.locator('.bot-composer-runtime-picker button').first();
+  await trigger.click();
+  const menu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
+  await menu.getByRole('option', { name: /Codex CLI.*就绪/ }).click();
+  await page.locator('.bot-composer-runtime.has-override').waitFor();
+}
+
+export async function submitCodexFromComposer(page, name, model, text) {
+  await chooseBot(page, name);
+  await selectCodex(page);
+  await page.getByRole('button', { name: /^引擎模型:/ }).click();
+  await page.locator('.model-selection-popover').getByRole('option', { name: model, exact: true }).click();
+  const editor = page.locator(composer);
+  await editor.fill(text);
+  await editor.press('Enter');
+}
+
+async function composerSurface(page, name, input, capture, record) {
+  if (await page.locator('.settings-nav-header button').isVisible()) {
+    await page.locator('.settings-nav-header button').click();
+    await page.locator('.settings-nav-header').waitFor({ state: 'hidden' });
+  }
+  await chooseBot(page, name);
+  const editor = page.locator(composer);
+  if ((await editor.inputValue()) !== input) await editor.fill(input);
+  const picker = page.locator('.bot-composer-runtime-picker button').first();
+  await picker.click();
+  const menu = page.locator('.bot-composer-runtime-picker .pa-dropdown-list:visible, .bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
+  const codex = menu.getByRole('option', { name: /Codex CLI.*就绪/ });
+  const claude = menu.getByRole('option', { name: /Claude Code/ });
+  await codex.waitFor();
+  record.claude = await claude.innerText();
+  record.claudeDisabled = await claude.getAttribute('aria-disabled');
+  assert.equal(record.claudeDisabled, 'true');
+  assert.match(record.claude, /未.*检测到 CLI|尚未验证|仅探针|不可用/);
+  await codex.click();
+  await page.locator('.bot-composer-runtime.has-override').waitFor();
+  assert.match(await picker.innerText(), /Codex CLI/);
+  assert.equal(await editor.inputValue(), input);
+  const model = page.getByRole('button', { name: /^引擎模型:/ });
+  record.hitTarget = await model.evaluate(el => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+    return { width, viewport: innerWidth, reachable: el.contains(hit), hit: hit?.closest('button')?.getAttribute('aria-label') };
+  });
+  assert.ok(record.hitTarget.reachable, JSON.stringify(record.hitTarget));
+  await model.click();
+  const models = page.locator('.model-selection-popover [role=option]');
+  await models.first().waitFor();
+  record.models = await models.allTextContents();
+  assert.ok(record.models.some(name => /gpt-/i.test(name)), JSON.stringify(record.models));
+  assert.ok(record.models.every(name => !/minimax/i.test(name)), JSON.stringify(record.models));
+  await page.keyboard.press('Escape');
+  await picker.click();
+  await menu.waitFor();
+  await capture('chat-composer-runtime');
+  await page.keyboard.press('Escape');
+  await page.locator('.bot-composer-runtime-clear').click();
+  assert.equal(await page.locator('.bot-composer-runtime.has-override').count(), 0);
+  assert.equal(await editor.inputValue(), input);
+}
+
+export async function captureDesktopTheme({ desktop, theme, name, input, codexVersion, screenshot, record, check }) {
+  const { app, page, cdp } = desktop;
+  await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+  const capture = async name => {
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win => win.isVisible())), false);
+    const viewport = await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { width: innerWidth, height: innerHeight, scale: devicePixelRatio };
+    });
+    const { data } = await cdp.send('Page.captureScreenshot', {
+      format: 'png', fromSurface: true, captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: viewport.width, height: viewport.height, scale: 1 },
+    });
+    await screenshot(`${name}-${theme}.png`, Buffer.from(data, 'base64'), viewport);
+  };
+  record.usage = {};
+  record.runtime = {};
+  record.composer = {};
+  if (await page.locator('.settings-nav-header').isVisible()) {
+    await page.locator('.settings-nav-header button').click();
+    await page.locator('.settings-nav-header').waitFor({ state: 'hidden' });
+  }
+  await check(4, theme, () => usageModal(page, capture, record.usage));
+  if (await page.locator('.usage-quota-modal').isVisible()) await page.locator('.usage-quota-modal .pa-overlay-close').click();
+  await check(3, theme, async () => {
+    await settingsTabs(page, record);
+    await usageBreakdown(page, record.usage);
+  });
+  await check(3, theme, () => runtimeSettings(page, capture, record.runtime, codexVersion));
+  await check(6, theme, () => composerSurface(page, name, input, capture, record.composer));
+  await check(3, theme, async () => {
+    await page.locator('.bot-settings-button').click();
+    await page.locator('.settings-nav-item').getByText('使用统计', { exact: true }).click();
+    const viewport = await page.evaluate(() => ({
+      width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, mobile: false,
+    }));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...viewport, width: 860 });
+    try {
+      await usageBreakdown(page, record.usage, { narrow: true });
+    } finally {
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+      await page.reload();
+      await page.waitForFunction(width => innerWidth === width, viewport.width);
+    }
+  });
+}

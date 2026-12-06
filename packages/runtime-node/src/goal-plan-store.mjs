@@ -1133,6 +1133,20 @@ export function createGoalPlanStore({
     return selectPlanMetas(listPlans(), options).map(hydratePlanMeta).filter(Boolean);
   }
 
+  async function listPlanDetailsAsync(options = {}) {
+    const details = [];
+    let deadline = performance.now() + 5;
+    for (const meta of selectPlanMetas(listPlans(), options)) {
+      if (performance.now() >= deadline) {
+        await yieldToEventLoop();
+        deadline = performance.now() + 5;
+      }
+      const plan = hydratePlanMeta(meta);
+      if (plan) details.push(plan);
+    }
+    return details;
+  }
+
   /**
    * 仅 hydrate 与指定工作区直接关联的计划。
    *
@@ -1140,6 +1154,26 @@ export function createGoalPlanStore({
    * 只回退读取这些 legacy 详情，避免升级后漏掉历史计划。
    */
   function listPlanDetailsByWorkspace(workspacePath, options = {}) {
+    const scan = scanPlanDetailsByWorkspace(workspacePath, options);
+    let result = scan.next();
+    while (!result.done) result = scan.next();
+    return result.value;
+  }
+
+  async function listPlanDetailsByWorkspaceAsync(workspacePath, options = {}) {
+    const scan = scanPlanDetailsByWorkspace(workspacePath, options);
+    let deadline = performance.now() + 5;
+    for (;;) {
+      const result = scan.next();
+      if (result.done) return result.value;
+      if (performance.now() >= deadline) {
+        await yieldToEventLoop();
+        deadline = performance.now() + 5;
+      }
+    }
+  }
+
+  function* scanPlanDetailsByWorkspace(workspacePath, options) {
     const normalizePath = (value) => typeof value === 'string'
       ? value.trim().replace(/[/\\]+$/, '').toLowerCase()
       : '';
@@ -1152,11 +1186,12 @@ export function createGoalPlanStore({
       ? Math.floor(options.limit)
       : 0;
 
+    const indexVersion = fileVersion(indexFile);
     const index = readIndex();
     let indexChanged = false;
     const indexedMatches = [];
     const details = [];
-    const nextIndex = index.map((rawMeta) => {
+    const discover = (rawMeta) => {
       const meta = normalizePlan(rawMeta);
       if (!meta || !activeMeta(meta)) return rawMeta;
 
@@ -1192,7 +1227,12 @@ export function createGoalPlanStore({
         originWorkspacePath: plan.originWorkspacePath ?? null,
         targetWorkspacePath: plan.targetWorkspacePath ?? null,
       };
-    });
+    };
+    const nextIndex = [];
+    for (const rawMeta of index) {
+      nextIndex.push(discover(rawMeta));
+      yield;
+    }
 
     indexedMatches.sort((a, b) =>
       String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')),
@@ -1201,6 +1241,7 @@ export function createGoalPlanStore({
     const selectedIndexed = limit > 0 ? indexedMatches.slice(0, remaining) : indexedMatches;
     for (const meta of selectedIndexed) {
       const plan = hydratePlanMeta(meta);
+      yield;
       if (!plan) continue;
       const planWorkspacePath = normalizePath(
         plan.originWorkspacePath ?? plan.targetWorkspacePath,
@@ -1209,7 +1250,11 @@ export function createGoalPlanStore({
     }
 
     // 旧索引只在首次按工作区读取时补齐一次，后续切换即可直接跳过无关详情文件。
-    if (indexChanged) writeIndex( nextIndex);
+    if (indexChanged) {
+      transactions.run(() => {
+        if (fileVersion(indexFile) === indexVersion) writeIndex(nextIndex);
+      });
+    }
     return details;
   }
 
@@ -2889,7 +2934,9 @@ export function createGoalPlanStore({
     listPlansByConversation,
     countAwaitingApprovalsByConversation,
     listPlanDetails,
+    listPlanDetailsAsync,
     listPlanDetailsByWorkspace,
+    listPlanDetailsByWorkspaceAsync,
     listPlanDetailsByConversation,
     getActivePlanByConversation,
     getUnacceptedCompletedPlanByConversation,

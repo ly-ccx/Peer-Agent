@@ -52,11 +52,6 @@ impl NativeProjectHost {
         let sessions: Vec<_> = sessions
             .into_iter()
             .filter(|session| {
-                self.supervisor
-                    .find_plan_by_session(workspace_id, &session.session_id)
-                    .is_none_or(|plan| plan["delegationOrigin"]["matterId"].is_null())
-            })
-            .filter(|session| {
                 discover_all
                     || previous.contains_key(&session.session_id)
                     || events
@@ -352,6 +347,12 @@ mod tests {
                 "parentConversationId": conv, "workspaceId": ws, "readOnly": true}
         });
         host.supervisor.save_plan_json(&plan).unwrap();
+        let mut matter = plan.clone();
+        matter["planId"] = json!("plan-matter");
+        matter["conversationId"] = json!("matter-child");
+        matter["delegationOrigin"]["sessionId"] = json!("matter-child");
+        matter["delegationOrigin"]["matterId"] = json!("owned-matter");
+        host.supervisor.save_plan_json(&matter).unwrap();
         let missing = AgentTurnOutcome {
             turn_id: "wake-placeholder".into(),
             end: TurnEndKind::Yielded,
@@ -372,6 +373,14 @@ mod tests {
             .unwrap()
             .due;
         assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].session_id, "child");
+        assert!(
+            !host
+                .inbox
+                .read_cursor_document(&ws)
+                .pending_deliveries
+                .contains_key("matter-child")
+        );
         host.inbox
             .append(
                 &ws,

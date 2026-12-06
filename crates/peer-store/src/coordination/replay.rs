@@ -43,6 +43,7 @@ impl<R: CoordinationReducer> Replay<'_, R> {
             };
         };
         let remaining = before.size.checked_sub(offset).ok_or(Error::Changed)?;
+        record_release_replay(remaining);
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| Error::Read)?;
         self.total = self
@@ -216,5 +217,19 @@ impl<R: CoordinationReducer> Replay<'_, R> {
             self.head_seen = true;
         }
         Ok(())
+    }
+}
+
+// Opt-in byte evidence for the packaged release runner. The runner creates the
+// log in its isolated data root. Missing or unwritable diagnostics never alter
+// the coordination result.
+fn record_release_replay(bytes: u64) {
+    use std::io::Write as _;
+
+    if bytes > 0
+        && let Some(path) = std::env::var_os("PEER_RELEASE_REALWORLD_COORDINATION_LOG")
+        && let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(path)
+    {
+        let _ = writeln!(log, "{bytes}");
     }
 }

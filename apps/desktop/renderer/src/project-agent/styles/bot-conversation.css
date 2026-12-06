@@ -1237,10 +1237,15 @@
   gap: 10px;
 }
 
+.bot-composer > .bot-composer-bar {
+  flex-wrap: wrap;
+}
+
 .bot-composer-actions {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
   align-items: center;

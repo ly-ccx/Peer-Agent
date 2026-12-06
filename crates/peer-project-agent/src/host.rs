@@ -1736,7 +1736,7 @@ impl NativeProjectHost {
         pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
         let matter_targets: HashMap<_, String> = self
             .supervisor
-            .list_workspace_plans(workspace_id)
+            .workspace_matter_plans(workspace_id)
             .into_iter()
             .filter_map(|plan| {
                 let origin = &plan["delegationOrigin"];
@@ -2976,7 +2976,8 @@ impl NativeProjectHost {
                                 }
                             }
                             "watch" => {
-                                let plans = self.supervisor.list_workspace_plans(workspace_id);
+                                let plans =
+                                    self.supervisor.workspace_maintenance_plans(workspace_id);
                                 let wd = self.filter_duplicate_watchdog_events(
                                     workspace_id,
                                     self.watch_publisher.publish(
@@ -3291,11 +3292,15 @@ impl NativeProjectHost {
         let epoch = self
             .lease_epoch(workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
-        report.recovered_verifications = self
-            .supervisor
-            .recover_orphan_verifications(workspace_id, || {
-                self.holds_lease_generation(workspace_id, &epoch)
-            })?;
+        let mut plans = self.supervisor.workspace_maintenance_plans(workspace_id);
+        report.recovered_verifications =
+            self.supervisor
+                .recover_orphan_verifications(workspace_id, &plans, || {
+                    self.holds_lease_generation(workspace_id, &epoch)
+                })?;
+        if report.recovered_verifications > 0 {
+            plans = self.supervisor.workspace_maintenance_plans(workspace_id);
+        }
 
         if let Some(conversation_id) = &profile.agent_conversation_id {
             self.pump_matter(workspace_id, conversation_id);
@@ -3311,7 +3316,6 @@ impl NativeProjectHost {
         }
 
         // 1. Watchdog & delegation facts -> inbox (deduped against supervisor terminal events)
-        let plans = self.supervisor.list_workspace_plans(workspace_id);
         let wd_events = self.filter_duplicate_watchdog_events(
             workspace_id,
             self.watch_publisher
@@ -5121,6 +5125,8 @@ mod tests {
             priority: "normal".to_owned(),
             updated_at: "2026-11-24T12:13:16.000Z".to_owned(),
             accepted: false,
+            result_accepted_at: None,
+            matter_id: None,
             accepted_by: None,
             worktree_path: None,
             approval_id: None,

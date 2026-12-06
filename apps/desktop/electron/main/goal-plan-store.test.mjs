@@ -944,7 +944,7 @@ test('listPlanDetails / listPlanDetailsByWorkspace 在 hydrate 前按索引截�
   assert.deepEqual(workspaceLimited.map((plan) => plan.planId), [newer.planId]);
 });
 
-test('listPlanDetailsByWorkspace 首次读取补齐旧索引的工作区字段', () => {
+test('listPlanDetailsByWorkspaceAsync 首次读取补齐旧索引的工作区字段', async () => {
   const alpha = store.createPlan({
     ...draftWithTasks(),
     originWorkspacePath: '/tmp/workspaces/legacy-alpha',
@@ -966,8 +966,9 @@ test('listPlanDetailsByWorkspace 首次读取补齐旧索引的工作区字段',
     .join('\n');
   writeFileSync(indexPath, `${legacyIndex}\n`, 'utf8');
 
-  const details = store.listPlanDetailsByWorkspace('/tmp/workspaces/legacy-alpha');
+  const details = await store.listPlanDetailsByWorkspaceAsync('/tmp/workspaces/legacy-alpha');
   assert.deepEqual(details.map((plan) => plan.planId), [alpha.planId]);
+  assert.deepEqual(details, store.listPlanDetailsByWorkspace('/tmp/workspaces/legacy-alpha'));
   const upgradedIndex = readFileSync(indexPath, 'utf8')
     .trim()
     .split('\n')
