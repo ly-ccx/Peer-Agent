@@ -118,7 +118,7 @@ pub struct CallResult {
 }
 
 impl CallResult {
-    fn bare(receipt: ActionReceipt) -> Self {
+    pub fn retained(receipt: ActionReceipt) -> Self {
         Self {
             receipt,
             observation: None,
@@ -202,7 +202,7 @@ impl DriverAuthorizationHost {
             unknown(&mut receipt);
             dependencies.journal.settle_once(receipt)?;
         }
-        let quarantined = !orphans.is_empty();
+        let quarantined = !orphans.is_empty() || dependencies.leases.cleanup_pending()?;
         Ok(Self {
             instance,
             native: dependencies.native,
@@ -255,6 +255,14 @@ impl DriverAuthorizationHost {
             })
     }
 
+    pub fn policy_enabled(&self) -> bool {
+        self.state.lock().unwrap().policy.enabled
+    }
+
+    pub fn helper_ready(&self) -> bool {
+        self.native.as_ref().is_some_and(|driver| driver.ready())
+    }
+
     pub fn preflight(&self) -> Preflight {
         self.state.lock().unwrap().preflight
     }
@@ -296,6 +304,14 @@ impl DriverAuthorizationHost {
 
     /// Host-only CAS edit. The caller keeps its draft on every conflict.
     pub fn user_save_policy(&self, draft: &PolicyDraft) -> Result<u64, PolicyConflict> {
+        self.commit_policy(draft, |_| Ok(()))
+    }
+
+    pub fn commit_policy(
+        &self,
+        draft: &PolicyDraft,
+        persist: impl FnOnce(u64) -> Result<(), PolicyConflict>,
+    ) -> Result<u64, PolicyConflict> {
         let mut state = self.state.lock().unwrap();
         if !state.trusted_interactive_desktop || !draft.policy.valid() {
             return Err(PolicyConflict::Invalid);
@@ -307,6 +323,7 @@ impl DriverAuthorizationHost {
             .policy_revision
             .checked_add(1)
             .ok_or(PolicyConflict::Exhausted)?;
+        persist(revision)?;
         state.policy_revision = revision;
         state.policy.clone_from(&draft.policy);
         state.snapshots.clear();
@@ -340,6 +357,11 @@ impl DriverAuthorizationHost {
         if active {
             self.emergency_stop();
         }
+    }
+
+    /// Read only the original settlement for an already verified owner.
+    pub fn retained_receipt(&self, call: &CallId) -> Result<Option<ActionReceipt>, ReasonCode> {
+        self.journal.settled(call)
     }
 
     pub fn prepare(&self, request: CallRequest) -> Result<PreparedCall, ReasonCode> {
@@ -411,7 +433,7 @@ impl DriverAuthorizationHost {
         }
         let result = self.journal.settled(&prepared.binding.call);
         match result {
-            Ok(Some(original)) => return CallResult::bare(original),
+            Ok(Some(original)) => return CallResult::retained(original),
             Err(reason) => return receipt.refuse(reason),
             _ => {}
         }
@@ -529,7 +551,7 @@ impl DriverAuthorizationHost {
                 || lease.fence == 0
                 || lease.expires > binding.deadline
             {
-                self.leases.release_quiesced(&lease);
+                self.leases.release_quiesced(&lease)?;
                 return Err(ReasonCode::LeaseInvalid);
             }
             Some(lease)
@@ -544,7 +566,7 @@ impl DriverAuthorizationHost {
         };
         if let Err(reason) = self.journal.reserve(&intent) {
             if let Some(lease) = &lease {
-                self.leases.release_quiesced(lease);
+                self.leases.release_quiesced(lease)?;
             }
             return Err(reason);
         }
@@ -707,10 +729,10 @@ impl DriverAuthorizationHost {
             .is_some_and(|active| active.intent.intent.call == binding.call);
         if !owns_slot {
             return match self.journal.settled(&binding.call) {
-                Ok(Some(original)) => CallResult::bare(original),
+                Ok(Some(original)) => CallResult::retained(original),
                 _ => {
                     unknown(&mut receipt);
-                    CallResult::bare(receipt)
+                    CallResult::retained(receipt)
                 }
             };
         }
@@ -819,13 +841,13 @@ impl DriverAuthorizationHost {
                 };
             }
             state.snapshots.remove(&binding.call.owner);
-            return CallResult::bare(original);
+            return CallResult::retained(original);
         }
         state.snapshots.clear();
         state.quarantined = true;
         state.cleaned_epoch = None;
         self.emergency.trip();
-        CallResult::bare(result.unwrap_or_else(|_| {
+        CallResult::retained(result.unwrap_or_else(|_| {
             receipt.reason_code = ReasonCode::JournalUnavailable;
             if finished.entered && binding.action.writes() {
                 unknown(&mut receipt);
@@ -844,7 +866,7 @@ impl DriverAuthorizationHost {
 
     fn cleanup(&self, intent: &IncompleteDispatch) -> Result<(), ReasonCode> {
         if let Some(lease) = &intent.lease {
-            self.leases.release_quiesced(lease);
+            self.leases.release_quiesced(lease)?;
         }
         self.journal.mark_quiesced(&intent.intent.call)
     }
@@ -867,6 +889,36 @@ impl DriverAuthorizationHost {
     pub fn emergency_stop(&self) -> StopReceipt {
         let start = Instant::now();
         let epoch = self.emergency.trip();
+        self.settle_stop(start, epoch)
+    }
+
+    /// Close the input gate synchronously. Journal IO and cleanup may take
+    /// longer than the stop budget, in which case the caller observes pending.
+    pub fn emergency_stop_bounded(self: &Arc<Self>) -> StopReceipt {
+        let start = Instant::now();
+        let epoch = self.emergency.trip();
+        let host = Arc::clone(self);
+        let (send, receive) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("computer-use-drain".into())
+            .spawn(move || {
+                let _ = send.send(host.settle_stop(start, epoch));
+            });
+        let deadline = start + Duration::from_millis(90);
+        if worker.is_ok()
+            && let Ok(receipt) =
+                receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            return receipt;
+        }
+        StopReceipt {
+            epoch,
+            quiesced: false,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    fn settle_stop(&self, start: Instant, epoch: u64) -> StopReceipt {
         let Ok(_stop) = self.stop_lock.try_lock() else {
             return StopReceipt {
                 epoch,
@@ -964,7 +1016,7 @@ impl DriverAuthorizationHost {
                 state.active = None;
             }
         }
-        if state.active.is_some() {
+        if state.active.is_some() || self.leases.cleanup_pending()? {
             return Err(ReasonCode::Quarantined);
         }
         state.quarantined = false;
@@ -1109,7 +1161,7 @@ impl ActionReceipt {
     fn refuse(mut self, reason: ReasonCode) -> CallResult {
         self.reason_code = reason;
         self.dispatch_unknown = false;
-        CallResult::bare(self)
+        CallResult::retained(self)
     }
 }
 

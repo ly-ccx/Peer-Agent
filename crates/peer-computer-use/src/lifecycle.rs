@@ -29,7 +29,7 @@ pub enum LeaseState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForegroundLease {
-    pub id: u64,
+    pub id: String,
     pub fence: u64,
     pub epoch: u64,
     pub owner: Owner,
@@ -40,6 +40,10 @@ pub struct ForegroundLease {
 /// Production implements this at the ADR 151 store seam. Expiry does not
 /// clear a lease which might still have input queued in the OS.
 pub trait ForegroundLeases: Send + Sync + 'static {
+    fn cleanup_pending(&self) -> Result<bool, ReasonCode> {
+        Ok(false)
+    }
+
     fn acquire(
         &self,
         owner: &Owner,
@@ -48,7 +52,7 @@ pub trait ForegroundLeases: Send + Sync + 'static {
         expires: Instant,
     ) -> Result<ForegroundLease, ReasonCode>;
     fn check(&self, lease: &ForegroundLease, now: Instant) -> Result<(), ReasonCode>;
-    fn release_quiesced(&self, lease: &ForegroundLease);
+    fn release_quiesced(&self, lease: &ForegroundLease) -> Result<(), ReasonCode>;
 }
 
 #[derive(Clone)]

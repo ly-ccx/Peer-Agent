@@ -126,6 +126,17 @@ const unavailableApi: ClientApi = {
   mcpReadResource: unavailableMethod('mcpReadResource'),
   mcpGetPrompt: unavailableMethod('mcpGetPrompt'),
   mcpConnectAndRegister: unavailableMethod('mcpConnectAndRegister'),
+  computerUse: {
+    policy: {
+      get: unavailableMethod('computerUse.policy.get'),
+      update: unavailableMethod('computerUse.policy.update'),
+    },
+    preflight: unavailableMethod('computerUse.preflight'),
+    emergencyStop: unavailableMethod('computerUse.emergencyStop'),
+    action: {
+      execute: unavailableMethod('computerUse.action.execute'),
+    },
+  },
   botBus: {
     list: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),
     forceRelease: async () => ({ ok: false, code: 'DAEMON_REQUIRED' }),

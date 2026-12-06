@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+peer-computer-use = { path = "../peer-computer-use" }
+tempfile = "3.23.0"
 peer-browser = { path = "../peer-browser" }
 chrono = "0.4.45"
 fs2 = "0.4.3"
@@ -23,5 +25,5 @@ socket2 = "0.6"
 
 [dev-dependencies]
 peer-project-agent = { path = "../peer-project-agent", features = ["test-fixtures"] }
-tempfile = "3.23.0"
+peer-computer-use = { path = "../peer-computer-use", features = ["test-fixtures"] }
 tokio = { version = "=1.48.0", features = ["test-util", "macros", "rt", "io-util", "net", "sync", "time"] }

@@ -92,6 +92,8 @@ impl EffectOutcome {
         }
     }
 }
+pub type ProviderProgress = Arc<std::sync::OnceLock<Option<crate::progress::ProgressFact>>>;
+
 pub type EffectFuture = Pin<Box<dyn Future<Output = EffectOutcome> + Send>>;
 /// Host-issued correlation facts, never an execution grant. All actual effects
 /// require a live response from the separately bound EffectAdmission port.
@@ -133,6 +135,9 @@ pub trait PreparedEffect {
     }
 
     fn admission(&mut self, _port: crate::effect_admission::EffectAdmission) {}
+    fn progress(&self) -> Option<ProviderProgress> {
+        None
+    }
     fn evidence(&self) -> Option<Value> {
         None
     }

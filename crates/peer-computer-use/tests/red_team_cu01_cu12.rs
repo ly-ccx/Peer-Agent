@@ -514,7 +514,7 @@ fn cu04_foreground_contention_draining_expiry_and_late_release() {
         .acquire(&owner("beta"), &target, first.epoch, deadline())
         .unwrap();
     assert!(grant.fence > first.fence);
-    h.leases.release_quiesced(&first);
+    h.leases.release_quiesced(&first).unwrap();
     assert_eq!(h.leases.current(), Some(grant.clone()));
     assert_eq!(
         h.leases.check(&grant, grant.expires),
@@ -530,7 +530,7 @@ fn cu04_foreground_contention_draining_expiry_and_late_release() {
         .reason_code,
         ReasonCode::ForegroundBusy
     );
-    h.leases.release_quiesced(&grant);
+    h.leases.release_quiesced(&grant).unwrap();
 
     let (call, permit) = h.prepare(request(
         "switched",

@@ -219,6 +219,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         let args = effect.args().clone();
         let scopes = effect.scopes()?;
         let provider_evidence = effect.evidence();
+        let provider_progress = effect.progress();
         let output_kind = effect.output_kind();
         let command_effect = effect.owned_command();
         let foreground_shell = effect.foreground_shell();
@@ -464,6 +465,8 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         }
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+        } else if outcome.error == Some("execution_outcome_unknown") {
+            result["evidence"]["dispatchOutcome"] = json!("unknown");
         }
         if !additional.is_empty() {
             result["evidence"]["readScopeDecisions"] = json!(additional);
@@ -607,9 +610,16 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             return Err(error);
         }
 
-        let fact = (!background_started)
-            .then(|| crate::progress::ProgressFact::settled(&call.name, &args, &result, &call_id))
-            .flatten();
+        let fact = if background_started {
+            None
+        } else {
+            match provider_progress.as_ref().and_then(|slot| slot.get()) {
+                Some(fact) => fact.clone(),
+                None => {
+                    crate::progress::ProgressFact::settled(&call.name, &args, &result, &call_id)
+                }
+            }
+        };
         Ok(match fact {
             Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
             None => ToolStep::Continue(call_id),

@@ -12,6 +12,7 @@ test-fixtures = ["peer-store/test-fixtures"]
 process-wrap = { version = "=9.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
 tempfile = "3.23.0"
 same-file = "1"
+peer-computer-use = { path = "../peer-computer-use" }
 peer-browser = { path = "../peer-browser" }
 async-trait = "0.1"
 peer-store = { path = "../peer-store" }

@@ -47,6 +47,11 @@ function createHarness() {
       runtimeInstancesSetDefault: port('runtime.instances.setDefault'),
       runtimeInstancesProbe: port('runtime.instances.probe'),
       runtimeProbe: port('runtime.probe'),
+      computerUsePolicyGet: port('computerUse.policy.get'),
+      computerUsePolicyUpdate: port('computerUse.policy.update'),
+      computerUsePreflight: port('computerUse.preflight'),
+      computerUseEmergencyStop: port('computerUse.emergencyStop'),
+      computerUseActionExecute: port('computerUse.action.execute'),
       runtimePoolStatus: port('runtime.poolStatus'),
       runtimePoolRelease: port('runtime.poolRelease'),
     },
@@ -101,11 +106,17 @@ test('data owners register the catalogued invoke channels', () => {
     'conversations-ipc',
     'prompt-snapshots-ipc',
     'prompt-context-epochs-ipc',
+    'computer-use-ipc',
     'runtime-ipc',
     'usage-ipc',
   ]);
   assert.deepEqual([...handlers.keys()].sort(), [
     ...CONVERSATION_CHANNELS,
+    'computer-use:action:execute',
+    'computer-use:emergency-stop',
+    'computer-use:policy:get',
+    'computer-use:policy:update',
+    'computer-use:preflight',
     'prompt-context-epochs:chain',
     'prompt-context-epochs:events',
     'prompt-context-epochs:list',
@@ -205,4 +216,22 @@ test('instance mutations forward their CAS revision intact to Core', () => {
   handlers.get('runtime:instances:delete')({}, params);
   handlers.get('runtime:instances:set-default')({}, params);
   assert.deepEqual(calls, [['runtime.instances.delete', params], ['runtime.instances.setDefault', params]]);
+});
+
+test('Computer Use routes explicit controls through Core', () => {
+  const { calls, handlers } = createHarness();
+  const update = { expectedRevision: 0, policy: { enabled: false, allowed_apps: [], bot_apps: {} } };
+  const action = { callId: 'call-1', input: { targetRef: 'selected-window', delivery: 'background', action: { action: 'inspect_tree' } } };
+  handlers.get('computer-use:policy:get')();
+  handlers.get('computer-use:policy:update')({}, update);
+  handlers.get('computer-use:preflight')();
+  handlers.get('computer-use:action:execute')({}, action);
+  handlers.get('computer-use:emergency-stop')();
+  assert.deepEqual(calls, [
+    ['computerUse.policy.get'],
+    ['computerUse.policy.update', update],
+    ['computerUse.preflight'],
+    ['computerUse.action.execute', action],
+    ['computerUse.emergencyStop'],
+  ]);
 });

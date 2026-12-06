@@ -790,6 +790,7 @@ pub struct CoreEngine {
     pub shutdown: CancellationToken,
     pub daemon_meta: Option<DaemonRuntimeMeta>,
     memory_root_at_startup: MemoryRootStatus,
+    computer_use: Arc<crate::computer_use_rpc::ComputerUseService>,
     draining: AtomicBool,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -811,6 +812,26 @@ impl CoreEngine {
         shutdown: CancellationToken,
         daemon_meta: Option<DaemonRuntimeMeta>,
     ) -> io::Result<Arc<Self>> {
+        Self::new_inner(config, shutdown, daemon_meta, None)
+    }
+
+    pub fn new_with_computer_use(
+        config: CoreServerConfig,
+        shutdown: CancellationToken,
+        daemon_meta: Option<DaemonRuntimeMeta>,
+        computer_use: crate::ComputerUseRuntimeConfig,
+    ) -> io::Result<Arc<Self>> {
+        Self::new_inner(config, shutdown, daemon_meta, Some(computer_use))
+    }
+
+    fn new_inner(
+        config: CoreServerConfig,
+        shutdown: CancellationToken,
+        daemon_meta: Option<DaemonRuntimeMeta>,
+        computer_use: Option<crate::ComputerUseRuntimeConfig>,
+    ) -> io::Result<Arc<Self>> {
+        let computer_use =
+            crate::computer_use_rpc::ComputerUseService::new(&config.data_home, computer_use)?;
         let memory_root_at_startup = memory_root_status(&config.data_home);
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalJob>();
         let local_stop = CancellationToken::new();
@@ -893,6 +914,7 @@ impl CoreEngine {
             shutdown,
             daemon_meta,
             memory_root_at_startup,
+            computer_use: Arc::new(computer_use),
             draining: AtomicBool::new(false),
             access,
             runtime,
@@ -920,6 +942,7 @@ impl CoreEngine {
             engine: Arc::clone(self),
             client_id,
             browser_discovery_stop: self.shutdown.child_token(),
+            computer_use_disconnect: self.shutdown.child_token(),
             peer: RpcPeer::new(
                 Arc::clone(&self.hub),
                 Some(client_id),
@@ -953,6 +976,8 @@ impl CoreEngine {
     pub async fn shutdown_and_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
+        let engine = Arc::clone(&self.computer_use);
+        let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
         self.project_host.begin_shutdown();
         self.goals.cancel_all();
         self.streams.cancel_all();
@@ -983,6 +1008,7 @@ pub struct ServerContext {
     engine: Arc<CoreEngine>,
     client_id: u64,
     pub(crate) browser_discovery_stop: CancellationToken,
+    computer_use_disconnect: CancellationToken,
     pub peer: RpcPeer,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -1055,6 +1081,8 @@ impl ServerContext {
         params.external_capabilities.retain(|cap| {
             !cap.capability_id.starts_with("local.web.external.")
                 && !cap.alias.starts_with("browser_external_")
+                && !cap.capability_id.starts_with("local.computer_use.")
+                && cap.alias != peer_runtime::computer_use_provider::ALIAS
         });
         let aliases: Vec<String> = params
             .external_capabilities
@@ -1174,6 +1202,32 @@ impl ServerContext {
         }
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::not_initialized());
+        }
+        if crate::computer_use_rpc::ComputerUseService::handles(method) {
+            let desktop = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|slot| slot.client_info.as_ref())
+                .is_some_and(|client| client.name == "peer-desktop");
+            if !desktop {
+                return Err(RpcError::unauthorized("Local Desktop host required"));
+            }
+            let ctx = self.clone();
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                ctx.engine.computer_use.handle(
+                    &method,
+                    params,
+                    ctx.client_id,
+                    &ctx.computer_use_disconnect,
+                )
+            })
+            .await
+            .map_err(|_| RpcError::internal_error("Computer Use host unavailable"))?;
         }
         if method == "browser.host.checkObservation" && params.get("artifactRef").is_some() {
             let image: peer_store::vault_rules::browser::GoalImagePresentation =
@@ -1911,6 +1965,9 @@ where
         engine.shutdown.cancel();
     }
     context.browser_discovery_stop.cancel();
+    context.computer_use_disconnect.cancel();
+    let computer_use = Arc::clone(&engine.computer_use);
+    let _ = tokio::task::spawn_blocking(move || computer_use.disconnect(client_id)).await;
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}

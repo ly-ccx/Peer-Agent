@@ -57,6 +57,7 @@ pub(super) struct ToolSettlement {
     grant: ToolGrant,
     hook: hooks::Hooks,
     evidence: Option<Value>,
+    progress: Option<crate::providers::ProviderProgress>,
     kind: crate::providers::ToolOutputKind,
     is_user_input: bool,
     input_unavailable: bool,
@@ -340,6 +341,7 @@ impl Host<'_> {
         let is_user_input = permission == ProviderPermission::UserInput;
         let input_unavailable = is_user_input && !self.interactive_user_input;
         let goal_intake = self.observe_goal_intake(permission).await?;
+        let progress = effect.progress();
         let risk = effect.risk();
         let read_path = if self.worker.is_some() {
             effect.confined_read_scope()?
@@ -519,6 +521,7 @@ impl Host<'_> {
             grant,
             hook,
             evidence,
+            progress,
             kind,
             is_user_input,
             input_unavailable,
@@ -560,6 +563,7 @@ impl Host<'_> {
             grant,
             mut hook,
             evidence,
+            progress,
             kind,
             is_user_input,
             input_unavailable,
@@ -638,6 +642,8 @@ impl Host<'_> {
         result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+        } else if outcome.error == Some("execution_outcome_unknown") {
+            result["evidence"]["dispatchOutcome"] = json!("unknown");
         }
         if let Some(error) = grant.read_path_error {
             result["evidence"]["summary"] =
@@ -846,12 +852,14 @@ impl Host<'_> {
         {
             return Err(HostError("permission_denied"));
         }
-        Ok(
-            match crate::progress::ProgressFact::settled(&name, &args, &result, &call_id) {
-                Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
-                None => ToolStep::Continue(call_id),
-            },
-        )
+        let fact = match progress.as_ref().and_then(|slot| slot.get()) {
+            Some(fact) => fact.clone(),
+            None => crate::progress::ProgressFact::settled(&name, &args, &result, &call_id),
+        };
+        Ok(match fact {
+            Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+            None => ToolStep::Continue(call_id),
+        })
     }
     #[allow(clippy::too_many_arguments)]
     fn tool_facts(

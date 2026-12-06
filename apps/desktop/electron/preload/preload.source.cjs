@@ -294,6 +294,17 @@ contextBridge.exposeInMainWorld('peerAgent', {
   installQoderSkill: (identity) => ipcRenderer.invoke('skills:qoder:install', identity || {}),
   listQoderTaxonomies: () => ipcRenderer.invoke('skills:qoder:list-taxonomies'),
   workspaceList: () => ipcRenderer.invoke('workspace:list'),
+  computerUse: {
+    policy: {
+      get: () => ipcRenderer.invoke('computer-use:policy:get'),
+      update: request => ipcRenderer.invoke('computer-use:policy:update', request),
+    },
+    preflight: () => ipcRenderer.invoke('computer-use:preflight'),
+    emergencyStop: () => ipcRenderer.invoke('computer-use:emergency-stop'),
+    action: {
+      execute: request => ipcRenderer.invoke('computer-use:action:execute', request),
+    },
+  },
   botBus: {
     list: () => ipcRenderer.invoke('bot-bus:list'),
     forceRelease: (input) => ipcRenderer.invoke('bot-bus:force-release', input),

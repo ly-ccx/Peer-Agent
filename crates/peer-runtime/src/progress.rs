@@ -100,6 +100,56 @@ impl ProgressFact {
         })
     }
 
+    pub(crate) fn computer_use(
+        receipt: &peer_computer_use::ActionReceipt,
+        target: &peer_computer_use::WindowStamp,
+        action: &peer_computer_use::DesktopAction,
+    ) -> Option<Self> {
+        use peer_computer_use::{DesktopAction, Outcome, ReasonCode};
+        if receipt.dispatch_unknown
+            || !receipt.quiesced
+            || matches!(
+                receipt.reason_code,
+                ReasonCode::Cancelled | ReasonCode::Stopped
+            )
+        {
+            return None;
+        }
+        let tool = crate::computer_use_provider::ALIAS;
+        let object = fingerprint(&json!([
+            target.app.bundle_id,
+            target.app.executable_sha256,
+            target.window
+        ]));
+        let intent = match action {
+            DesktopAction::TypeText { text, .. } => json!(fingerprint(&json!(text))),
+            DesktopAction::PressKey { key, .. } => json!(key),
+            DesktopAction::Scroll { lines, .. } => json!(lines.signum()),
+            _ => Value::Null,
+        };
+        let signature = fingerprint(&json!([tool, object, action.kind(), intent]));
+        let (failure, result) = match receipt.outcome {
+            Outcome::Confirmed if receipt.observed_change_hash.is_some() => {
+                (None, fingerprint(&json!(receipt.observed_change_hash)))
+            }
+            _ => {
+                let code = serde_json::to_value(receipt.reason_code)
+                    .ok()?
+                    .as_str()?
+                    .to_owned();
+                (Some(code.clone()), fingerprint(&json!(code)))
+            }
+        };
+        Some(Self {
+            tool: tool.into(),
+            call_id: receipt.call.id.clone(),
+            signature,
+            result,
+            object: Some(object),
+            failure,
+        })
+    }
+
     fn same_observation(&self, other: &Self) -> bool {
         self.signature == other.signature && self.result == other.result
     }
