@@ -32,6 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mobile-android-api28
+          cache-on-failure: true
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -72,6 +73,26 @@ jobs:
       - name: Run Android unit and interaction tests
         working-directory: apps/mobile-android
         run: ./gradlew :app:testDebugUnitTest
+      - name: Verify the test receipt
+        working-directory: apps/mobile-android
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
+          for report in sorted(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")):
+              suite = ElementTree.parse(report).getroot()
+              for key in totals:
+                  totals[key] += int(suite.get(key, 0))
+              print(f'{suite.get("name")}: {suite.get("tests")} tests')
+          print(totals)
+          assert totals["tests"] > 0 and not any(totals[k] for k in ("failures", "errors", "skipped"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f'Android test cases passed: {totals["tests"]}\n')
+          PYTHON
       - name: Render Paper and Obsidian snapshots
         working-directory: apps/mobile-android
         run: |
@@ -85,9 +106,17 @@ jobs:
         working-directory: apps/mobile-android
         run: |
           ./gradlew :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
           for abi in arm64-v8a x86_64; do
-            unzip -t app/build/outputs/apk/debug/app-debug.apk "lib/$abi/libpeer_mobile_ffi.so" "lib/$abi/libjnidispatch.so"
+            unzip -t "$apk" "lib/$abi/libpeer_mobile_ffi.so"
+            unzip -t "$apk" "lib/$abi/libjnidispatch.so"
           done
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peer-android-uniffi-aar
+          path: apps/mobile-android/app/libs/peer-mobile-ffi.aar
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: peer-android-debug

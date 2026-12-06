@@ -113,8 +113,9 @@ internal class AndroidTransport(context: Context) : ForeignHostConnector {
                 })
                 result.await()
             }
-            if (info.attributes["hostId"]?.toString(Charsets.UTF_8) != hostId ||
-                info.attributes["path"]?.toString(Charsets.UTF_8) != "/peer") throw MobileException.Authentication()
+            val record = info.attributes.entries.associate { (key, value) -> key.lowercase(java.util.Locale.ROOT) to value }
+            if (record["hostid"]?.toString(Charsets.UTF_8) != hostId ||
+                record["path"]?.toString(Charsets.UTF_8) != "/peer") throw MobileException.Authentication()
             val address = (info.host as? Inet4Address)?.hostAddress ?: throw MobileException.Offline()
             HttpUrl.Builder().scheme("http").host(address).port(info.port).addPathSegment("peer").build()
         } finally {

@@ -48,6 +48,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
     testImplementation(libs.compose.test)
-    testImplementation(libs.roborazzi.compose)
+    testImplementation(libs.roborazzi.core)
     debugImplementation(libs.compose.test.manifest)
 }

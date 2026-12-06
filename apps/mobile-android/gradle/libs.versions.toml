@@ -27,4 +27,4 @@ zxing = { module = "com.journeyapps:zxing-android-embedded", version = "4.3.0" }
 firebase = { module = "com.google.firebase:firebase-messaging", version = "24.1.1" }
 junit = { module = "junit:junit", version = "4.13.2" }
 robolectric = { module = "org.robolectric:robolectric", version = "4.14.1" }
-roborazzi-compose = { module = "io.github.takahirom.roborazzi:roborazzi-compose", version.ref = "roborazzi" }
+roborazzi-core = { module = "io.github.takahirom.roborazzi:roborazzi", version.ref = "roborazzi" }

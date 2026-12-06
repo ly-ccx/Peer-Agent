@@ -39,7 +39,7 @@ internal class FixtureBridge : PeerCoreBridge {
     override val state = MutableStateFlow(
         PeerSnapshot(
             colleagues = listOf(
-                Colleague(HostedId(mac, "peer"), "Peer", "项目助手", "Mac Studio", pinned = true, cats = listOf(pearl)),
+                Colleague(HostedId(mac, "peer"), "Peer", "", "Mac Studio", pinned = true, cats = listOf(pearl)),
                 Colleague(bot, "peer-dev", "任务书 #14 待你拍板 · Codex CLI · 已锁定", "Mac Studio", "刚刚", true, true, listOf(ginger)),
                 Colleague(HostedId(mac, "ios"), "ios-core", "正在运行 UniFFI 绑定检查 · OpenCode", "Mac Studio", "1m", true, cats = listOf(mint)),
                 Colleague(HostedId(mac, "release"), "发版评审群（3）", "Peer：ADR 155 配对测试已通过", "跨宿主机", "4m", cats = listOf(pearl, ginger, mint)),

@@ -38,6 +38,7 @@ fun ColleaguesScreen(
             }
         }
         val pinned = colleagues.filter { it.pinned }
+        val recent = colleagues.filter { !it.pinned || it.detail.isNotBlank() }
         LazyColumn(
             Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         ) {
@@ -74,7 +75,7 @@ fun ColleaguesScreen(
                 }
             }
             if (colleagues.isEmpty()) item { EmptyBody(if (snapshot.hosts.isEmpty()) "配对宿主机后查看同事" else "暂无已同步的同事") }
-            items(colleagues, key = { "${it.id.hostId}:${it.id.id}" }) { colleague ->
+            items(recent, key = { "${it.id.hostId}:${it.id.id}" }) { colleague ->
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { openConversation(colleague.id) }
                         .padding(vertical = 8.dp),
@@ -90,7 +91,7 @@ fun ColleaguesScreen(
                         Ink(colleague.detail, 12, frost.soft, lines = 1)
                     }
                 }
-                if (colleague != colleagues.last()) Hair()
+                if (colleague != recent.last()) Hair()
             }
         }
     }

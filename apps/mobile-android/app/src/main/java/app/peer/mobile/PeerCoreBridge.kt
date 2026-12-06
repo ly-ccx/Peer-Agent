@@ -29,6 +29,7 @@ data class Thread(
     val id: HostedId, val title: String, val host: String, val lock: Engine? = null, val model: String? = null,
     val messages: List<Message> = emptyList(), val tools: List<WorkItem> = emptyList(),
     val work: List<WorkItem> = emptyList(), val diffs: List<DiffArtifact> = emptyList(), val run: ActiveRun? = null,
+    val engineStateKnown: Boolean = true,
 )
 enum class Risk(val label: String) { Low("低危"), Medium("中危"), High("高危") }
 enum class Decision { Once, Workspace, Deny }
@@ -51,6 +52,7 @@ data class PeerSnapshot(
     val engines: List<Engine> = emptyList(), val threads: List<Thread> = emptyList(),
     val pending: List<Ticket> = emptyList(), val questions: List<Question> = emptyList(),
     val completed: List<ClosedTicket> = emptyList(), val ledgers: Map<String, List<LedgerLine>> = emptyMap(),
+    val hostWork: Map<String, List<WorkItem>> = emptyMap(), val hostDiffs: Map<String, List<DiffArtifact>> = emptyMap(),
     val outbox: List<PendingMessage> = emptyList(), val authenticatedHosts: Set<String> = emptySet(),
     val notice: String? = null,
 )
@@ -73,7 +75,7 @@ sealed interface EngineSelection {
     data class Handoff(val engine: Engine) : EngineSelection
 }
 fun selectEngine(thread: Thread, engine: Engine): EngineSelection? {
-    if (thread.id.hostId != engine.id.hostId) return null
+    if (!thread.engineStateKnown || thread.id.hostId != engine.id.hostId) return null
     val lock = thread.lock ?: return EngineSelection.Choose(engine)
     return if (engine.id == lock.id) EngineSelection.Models(engine) else EngineSelection.Handoff(engine)
 }

@@ -59,6 +59,7 @@ class MobileContractsTest {
         assertEquals(EngineSelection.Handoff(open), selectEngine(existing, open))
         assertEquals(EngineSelection.Choose(open), selectEngine(existing.copy(lock = null), open))
         assertNull(selectEngine(existing, open.copy(id = HostedId(cloud, "opencode"))))
+        assertNull(selectEngine(existing.copy(lock = null, engineStateKnown = false), open))
     }
 
     @Test fun handoffPackEnforcesUtf8AndSameHost() {

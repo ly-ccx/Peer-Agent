@@ -92,7 +92,9 @@ private fun ThreadContent(
         }
     }
 
-    val artifact = thread?.diffs?.firstOrNull { it.id == artifactId }
+    val hostDiffs = thread?.id?.hostId?.let { snapshot.hostDiffs[it] }.orEmpty()
+    val hostWork = thread?.id?.hostId?.let { snapshot.hostWork[it] }.orEmpty()
+    val artifact = (thread?.diffs.orEmpty() + hostDiffs).firstOrNull { it.id == artifactId }
     if (artifact != null) {
         NativeDiffScreen(artifact, { artifactId = null }) { file ->
             val text = (draft.text.takeIf(String::isNotBlank)?.plus("\n") ?: "") + "关于 `$file`："
@@ -182,13 +184,19 @@ private fun ThreadContent(
             if (thread != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Box(Modifier.weight(1f)) {
-                        val label = if (thread.lock != null) "${thread.lock.label} · 已锁定 · 交接上下文…" else (engine?.label ?: "选择引擎")
-                        ComposerControl(label) {
+                        val label = when {
+                            !thread.engineStateKnown -> "等待宿主机提供引擎状态"
+                            thread.lock != null -> "${thread.lock.label} · 已锁定 · 交接上下文…"
+                            else -> engine?.label ?: "选择引擎"
+                        }
+                        ComposerControl(label, enabled = thread.engineStateKnown) {
                             sheetFeedback = null
                             sheet = if (thread.lock != null) ConversationSheet.Handoff else ConversationSheet.Engines
                         }
                     }
-                    ComposerControl(model ?: "选择模型", Glyph.Down, enabled = engine != null) { sheet = ConversationSheet.Models }
+                    if (thread.engineStateKnown) {
+                        ComposerControl(model ?: "选择模型", Glyph.Down, enabled = engine != null) { sheet = ConversationSheet.Models }
+                    }
                 }
             }
             Row(
@@ -243,7 +251,15 @@ private fun ThreadContent(
                 thread?.diffs.orEmpty().forEach { item ->
                     Keycap(item.title, Modifier.fillMaxWidth()) { artifactId = item.id; dismissSheet() }
                 }
-                if (thread?.work.isNullOrEmpty() && thread?.diffs.isNullOrEmpty()) EmptyBody("暂无已同步的事项或产物")
+                if (hostWork.isNotEmpty() || hostDiffs.isNotEmpty()) {
+                    Ink("${thread?.host} · 宿主机产物", 12, frost.soft)
+                    hostWork.forEach { WorkRow(it) }
+                    hostDiffs.forEach { item ->
+                        Keycap(item.title, Modifier.fillMaxWidth()) { artifactId = item.id; dismissSheet() }
+                    }
+                } else if (thread?.work.isNullOrEmpty() && thread?.diffs.isNullOrEmpty()) {
+                    EmptyBody("暂无已同步的事项或产物")
+                }
             }
         }
         ConversationSheet.Engines -> FrostSheet("选择引擎", ::dismissSheet) {
@@ -340,7 +356,7 @@ private fun DiffPreview(artifact: DiffArtifact, open: () -> Unit) {
     val add = parsed.count { it.kind == DiffKind.Added }
     val remove = parsed.count { it.kind == DiffKind.Removed }
     Column(
-        Modifier.fillMaxWidth().background(frost.sunken, RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = open),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(frost.sunken, RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = open),
     ) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 34.dp).padding(horizontal = 10.dp, vertical = 6.dp),

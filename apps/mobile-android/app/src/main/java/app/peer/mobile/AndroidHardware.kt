@@ -21,14 +21,19 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.peer_mobile_ffi.ForeignHardwareKeyStore
 import uniffi.peer_mobile_ffi.HardwarePublicKey
 import uniffi.peer_mobile_ffi.MobileException
 
 internal class HardwareUnavailable : Exception()
+internal class BiometricCancelled : Exception()
 
 internal class AndroidHardware(private val context: Context) : ForeignHardwareKeyStore {
+    private val biometricOperation = Mutex()
+    @Volatile private var biometricCancelled = false
     @Volatile private var activity = WeakReference<FragmentActivity>(null)
     fun attach(next: FragmentActivity) { activity = WeakReference(next) }
     fun detach(previous: FragmentActivity) { if (activity.get() === previous) activity.clear() }
@@ -86,6 +91,16 @@ internal class AndroidHardware(private val context: Context) : ForeignHardwareKe
     override fun biometricPublicKey(): HardwarePublicKey? =
         if (!canUseBiometrics()) null else try { publicKey(provision(true)) } catch (_: Exception) { null }
 
+    suspend fun <T> attest(block: suspend () -> T): T = biometricOperation.withLock {
+        biometricCancelled = false
+        try {
+            block()
+        } catch (error: MobileException.Authentication) {
+            if (biometricCancelled) throw BiometricCancelled()
+            throw error
+        }
+    }
+
     override suspend fun signWithBiometrics(challenge: ByteArray): ByteArray {
         val signature = try {
             withContext(Dispatchers.IO) { signer(provision(true)) }
@@ -102,7 +117,10 @@ internal class AndroidHardware(private val context: Context) : ForeignHardwareKe
                 val executor = ContextCompat.getMainExecutor(owner)
                 val prompt = BiometricPrompt(owner, executor, object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        if (continuation.isActive) continuation.resumeWithException(MobileException.Authentication())
+                        if (!continuation.isActive) return
+                        biometricCancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON || errorCode == BiometricPrompt.ERROR_CANCELED
+                        continuation.resumeWithException(MobileException.Authentication())
                     }
 
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {

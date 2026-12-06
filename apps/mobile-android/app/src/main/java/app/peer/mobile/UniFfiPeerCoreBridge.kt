@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -47,6 +48,7 @@ internal class UniFfiPeerCoreBridge(
     private val wire = AndroidTransport(app)
     private val opening = Mutex()
     private val refresh = ConcurrentHashMap<String, Mutex>()
+    private val observers = ConcurrentHashMap<String, Job>()
     private val pairing = AtomicReference<Pairing?>(null)
     @Volatile private var core: MobileCoreHandle? = null
     private val projection = MutableStateFlow(PeerSnapshot())
@@ -84,8 +86,9 @@ internal class UniFfiPeerCoreBridge(
         core?.let { return@withLock it }
         val native = MobileCoreHandle.open(app.filesDir.resolve("peer-mobile.sqlite").path, hardware)
         val restored = mutableListOf<Host>()
+        val stored = credentials.loadAll()
         try {
-            credentials.load().forEach { record ->
+            stored.available.forEach { record ->
                 record.grant.use { grant ->
                     native.registerGrant(grant)
                     restored += Host(
@@ -99,7 +102,7 @@ internal class UniFfiPeerCoreBridge(
             throw error
         }
         core = native
-        projection.update { it.copy(hosts = restored, notice = null) }
+        projection.update { it.copy(hosts = restored, notice = if (stored.unreadable) Failure.Storage.text else null) }
         restored.forEach { observeHost(it.id) }
         native
     }
@@ -168,12 +171,20 @@ internal class UniFfiPeerCoreBridge(
                 check(grant.hostId() == pending.hostId)
                 // Once a grant arrives the host may already have consumed the offer.
                 withContext(NonCancellable) {
-                    credentials.save(grant.hostId(), challenge.host, challenge.fingerprint, grant.exportCredential())
-                    val host = Host(grant.hostId(), challenge.host, pending.endpoint.channel(), pending.latency, challenge.fingerprint, grant.deviceId())
-                    projection.update { it.copy(hosts = it.hosts.filterNot { row -> row.id == host.id } + host) }
-                    handle().registerGrant(grant)
-                    observeHost(host.id)
-                    host
+                    val hostId = grant.hostId()
+                    val native = handle()
+                    refresh.getOrPut(hostId) { Mutex() }.withLock {
+                        credentials.save(hostId, challenge.host, challenge.fingerprint, grant.exportCredential())
+                        if (state.value.hosts.any { it.id == hostId }) {
+                            native.forgetGrant(hostId)
+                            markDisconnected(hostId)
+                        }
+                        native.registerGrant(grant)
+                        val host = Host(hostId, challenge.host, pending.endpoint.channel(), pending.latency, challenge.fingerprint, grant.deviceId())
+                        projection.update { it.copy(hosts = it.hosts.filterNot { row -> row.id == host.id } + host) }
+                        observeHost(hostId)
+                        host
+                    }
                 }
             }
         } finally {
@@ -187,10 +198,12 @@ internal class UniFfiPeerCoreBridge(
     }
 
     private fun observeHost(hostId: String) {
-        scope.launch {
-            while (isActive) {
-                reconnect(hostId)
-                delay(15_000)
+        observers.compute(hostId) { _, existing ->
+            existing?.takeIf { it.isActive } ?: scope.launch {
+                while (isActive) {
+                    reconnect(hostId)
+                    delay(15_000)
+                }
             }
         }
     }
@@ -241,7 +254,7 @@ internal class UniFfiPeerCoreBridge(
                 ?: throw MobileException.Conflict()
             if (current.riskLevel.risk() != ticket.risk || current.expiresAtMs.toLong() != ticket.expiresAt) throw MobileException.Conflict()
             val attestation = if (current.riskLevel == RiskLevel.HIGH && decision == Decision.Once) {
-                native.attestApproval(ticket.id.hostId, ticket.id.id)
+                hardware.attest { native.attestApproval(ticket.id.hostId, ticket.id.id) }
             } else null
             if (!connected(ticket.id.hostId)) throw MobileException.Offline()
             val submission = ApprovalSubmission(
@@ -287,10 +300,7 @@ internal class UniFfiPeerCoreBridge(
             val conversations = snapshot.conversation.conversations.map { row ->
                 Thread(
                     HostedId(row.hostId, row.id), row.title, hosts[row.hostId]?.name.orEmpty(),
-                    work = (snapshot.colleagues.matters + snapshot.conversation.artifacts)
-                        .filter { it.hostId == row.hostId }.map { WorkItem(it.id, it.title, it.detail) },
-                    diffs = snapshot.conversation.diffs.filter { it.hostId == row.hostId }
-                        .map { DiffArtifact(it.id, it.title, it.detail) },
+                    engineStateKnown = false,
                     messages = snapshot.conversation.messages.filter { it.hostId == row.hostId && it.botId == row.id }
                         .map { Message(it.messageId, it.author, it.text, it.author == "user") },
                 )
@@ -322,6 +332,12 @@ internal class UniFfiPeerCoreBridge(
                 ledgers = snapshot.hostsEngines.hostLedgers.associate { row ->
                     row.hostId to row.ledger.today.map { LedgerLine(it.currency, it.amount.toBigDecimal(), it.subscriptionEquivalent) }
                 },
+                hostWork = (snapshot.colleagues.matters + snapshot.conversation.artifacts).groupBy(
+                    { it.hostId }, { WorkItem(it.id, it.title, it.detail) },
+                ),
+                hostDiffs = snapshot.conversation.diffs.groupBy(
+                    { it.hostId }, { DiffArtifact(it.id, it.title, it.detail) },
+                ),
                 outbox = snapshot.conversation.outbox.filter {
                     it.status is MutationStatus.PendingSend || it.status is MutationStatus.DispatchedUnknown
                 }.map { it.pending() },
@@ -332,7 +348,12 @@ internal class UniFfiPeerCoreBridge(
     private fun networkAvailable() = connectivity.activeNetwork != null
     private fun connected(hostId: String) = networkAvailable() && hostId in state.value.authenticatedHosts
     private fun markDisconnected(hostId: String) {
-        projection.update { it.copy(authenticatedHosts = it.authenticatedHosts - hostId) }
+        projection.update { state ->
+            state.copy(
+                authenticatedHosts = state.authenticatedHosts - hostId,
+                hosts = state.hosts.map { if (it.id == hostId) it.copy(channel = null, latencyMs = null) else it },
+            )
+        }
     }
 
     private suspend fun <T> operation(block: suspend () -> T): Reply<T> = try {
@@ -344,6 +365,7 @@ internal class UniFfiPeerCoreBridge(
     } catch (error: Exception) {
         val reason = when (error) {
             is HardwareUnavailable -> Failure.Hardware
+            is BiometricCancelled -> Failure.Cancelled
             is MobileException.Offline -> Failure.Offline
             is MobileException.Authentication, is MobileException.Revoked -> Failure.Authentication
             is MobileException.Conflict -> Failure.Denied

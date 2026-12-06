@@ -2,7 +2,6 @@ package app.peer.mobile
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -115,7 +114,6 @@ fun Chip(
 ) {
     Box(
         Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp)).clickable(
-            interactionSource = remember { MutableInteractionSource() }, indication = null,
             enabled = enabled, role = Role.Button, onClick = onClick,
         ), contentAlignment = Alignment.Center,
     ) {

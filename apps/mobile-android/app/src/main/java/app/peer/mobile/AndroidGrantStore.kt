@@ -14,6 +14,7 @@ import uniffi.peer_mobile_ffi.MobileGrant
 import uniffi.peer_mobile_ffi.importDeviceGrant
 
 internal data class StoredGrant(val grant: MobileGrant, val name: String, val fingerprint: String)
+internal data class StoredGrants(val available: List<StoredGrant>, val unreadable: Boolean)
 
 internal class AndroidGrantStore(context: Context) {
     private val application = context.applicationContext
@@ -34,19 +35,28 @@ internal class AndroidGrantStore(context: Context) {
         }
     }
 
-    @Synchronized fun load(): List<StoredGrant> = prefs.all.map { (host, value) ->
-        val data = Base64.decode(value as String, Base64.NO_WRAP)
+    @Synchronized fun loadAll(): StoredGrants {
+        val results = prefs.all.keys.map { host -> runCatching { load(host) } }
+        return StoredGrants(results.mapNotNull { it.getOrNull() }, results.any { it.isFailure })
+    }
+
+    @Synchronized fun load(host: String): StoredGrant? {
+        val value = prefs.getString(host, null) ?: return null
+        val data = Base64.decode(value, Base64.NO_WRAP)
         require(data.size > 28)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOfRange(0, 12)))
         cipher.updateAAD(host.toByteArray(Charsets.UTF_8))
         val plain = cipher.doFinal(data, 12, data.size - 12)
-        try {
+        return try {
             val entry = JSONObject(plain.toString(Charsets.UTF_8))
             val raw = Base64.decode(entry.getString("grant"), Base64.NO_WRAP)
             try {
                 val grant = importDeviceGrant(raw)
-                check(grant.hostId() == host)
+                if (grant.hostId() != host) {
+                    grant.close()
+                    error("Stored grant host mismatch")
+                }
                 StoredGrant(grant, entry.getString("name"), entry.getString("fingerprint"))
             } finally { raw.fill(0) }
         } finally { plain.fill(0) }
