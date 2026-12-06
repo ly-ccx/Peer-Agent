@@ -98,6 +98,7 @@ public struct ConversationTabView: View {
     private func transcript(target: HostedID, conversations: ConversationTabViewModel) -> some View {
         let messages = conversations.messages.filter { $0.target == target }
         let lastMessage = messages.last
+        let initialBotThread = model.state.colleagues.colleagues.first { $0.conversation == target }?.id
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -136,8 +137,7 @@ public struct ConversationTabView: View {
                     }
                     ForEach(conversations.diffs.filter { $0.id.host == target.host }) { row in diffPreview(row) }
                     ForEach(conversations.outbox.filter { entry in
-                        entry.status != .withdrawn && (entry.target == target ||
-                            (entry.target.host == target.host && entry.target.value == conversations.workspaces[target]))
+                        entry.status != .withdrawn && (entry.target == target || entry.target == initialBotThread)
                     }) { outbox in
                         outboxRow(outbox)
                     }

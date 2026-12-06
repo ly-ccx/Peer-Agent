@@ -108,6 +108,9 @@ private fun ThreadContent(
 
     val hostDiffs = thread?.id?.hostId?.let { snapshot.hostDiffs[it] }.orEmpty()
     val hostWork = thread?.id?.hostId?.let { snapshot.hostWork[it] }.orEmpty()
+    val initialBotThread = thread?.let { open ->
+        snapshot.colleagues.firstOrNull { it.conversation == open.id }?.id
+    }
     val artifact = (thread?.diffs.orEmpty() + hostDiffs).firstOrNull { it.id == artifactId }
     if (artifact != null) {
         NativeDiffScreen(artifact, { artifactId = null }) { file ->
@@ -162,7 +165,13 @@ private fun ThreadContent(
             items(thread?.diffs.orEmpty(), key = { "diff-${it.id}" }) { diff ->
                 DiffPreview(diff) { artifactId = diff.id }
             }
-            items(snapshot.outbox.filter { it.id.hostId == thread?.id?.hostId && (it.targetId == thread?.id?.id || it.targetId == thread?.workspaceId) }, key = { "outbox-${it.id.id}" }) { entry ->
+            items(
+                snapshot.outbox.filter { entry ->
+                    val target = HostedId(entry.id.hostId, entry.targetId)
+                    target == thread?.id || target == initialBotThread
+                },
+                key = { "outbox-${it.id.id}" },
+            ) { entry ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Ink("${if (entry.withdrawable) "待发送" else "等待宿主机回执"} · ${entry.text}", modifier = Modifier.weight(1f))
                     if (entry.withdrawable) Chip("撤回") {

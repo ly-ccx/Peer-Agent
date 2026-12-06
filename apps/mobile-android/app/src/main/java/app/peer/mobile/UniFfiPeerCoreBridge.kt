@@ -470,7 +470,7 @@ internal class UniFfiPeerCoreBridge(
         }
         if (hostId != null) when (reason) {
             Failure.Offline -> markDisconnected(hostId)
-            Failure.DeviceRevoked -> markRevoked(hostId)
+            Failure.DeviceRevoked -> withContext(Dispatchers.IO) { markRevoked(hostId) }
             else -> Unit
         }
         Reply.Failed(reason)
