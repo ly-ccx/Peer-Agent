@@ -34,7 +34,7 @@ function fixture(channel, payload, next) {
   if (channel === 'runtime:probe') {
     globalThis.probeCalls.push(payload.kind);
     const instance = instances.find(i => i.kind === payload.kind);
-    if (payload.kind === 'claude_code') return { ...instance, admitted: false, capabilities: null, diagnostic: 'runtime_not_installed', admissionBlockers: [] };
+    if (payload.kind === 'claude_code') return { kind: instance.kind, admitted: false, capabilities: null, diagnostic: 'runtime_not_installed', admissionBlockers: [] };
     if (payload.kind === 'peer') return { ...instance, admitted: true, capabilities: { models: [], efforts: [], quotaSource: 'api_ledger' }, diagnostic: null, admissionBlockers: [] };
     return { ...instance, admitted: false, version: '0.174.0', capabilities: { models: [], efforts: [], quotaSource: 'subscription' }, diagnostic: null,
       admissionBlockers: [{ code: 'runtime_hard_round_limit_unverified', missingCapability: 'pre_dispatch_round_limit', reason: 'Hard round limit unverified.' },

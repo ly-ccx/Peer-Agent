@@ -76,6 +76,8 @@ try {
   writeFileSync(path.join(vaultDirectory, 'GLOBAL_RULES.md'), '改动前请先概述影响范围和验证方案。\n');
   const ruleIds = [];
 
+  const { name, version } = JSON.parse(readFileSync(path.join(desktop, 'package.json')));
+  writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name, version, main: 'entry.mjs', type: 'module' }));
   const entry = path.join(root, 'entry.mjs');
   writeFileSync(entry, `
     import { app } from 'electron';
@@ -83,7 +85,8 @@ try {
     app.setPath('userData', ${JSON.stringify(path.join(root, 'chromium'))});
     await import(${JSON.stringify(pathToFileURL(path.join(desktop, 'electron/main/main.mjs')).href)});
   `);
-  app = await launchElectronTest({ args: [entry], cwd: desktop, env });
+  app = await launchElectronTest({ args: [root], cwd: desktop, env });
+  assert.equal(await app.evaluate(({ app }) => app.getVersion()), version);
   const page = await app.firstWindow();
   page.on('console', message => { if (message.type() === 'error') report.consoleErrors.push(message.text()); });
   page.on('pageerror', error => { report.pageErrors.push(error.message); });
