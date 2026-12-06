@@ -138,6 +138,14 @@ pub async fn admit_acp_instance(
     admission
 }
 
+pub async fn admit_direct_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<(), RuntimeDenied> {
+    let (_, admission, _) = observe_instance(instance, Some(binding)).await;
+    admission
+}
+
 pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
     observe_instance(instance, None).await.0
 }

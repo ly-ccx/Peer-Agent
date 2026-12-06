@@ -111,7 +111,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   async function setGlobalDefault(instanceId: string, expectedRevision: number) {
     const receipt = await mutation(await clientApi.runtimeInstancesSetDefault({ instanceId, expectedRevision }));
     if (!receipt) return;
-    setFeedback({ text: zh ? '已设为全局默认，下一回合生效。' : 'Global default saved for the next turn.' });
+    setFeedback({ text: zh ? '已保存新对话默认引擎。' : 'Default engine for new chats saved.' });
     await refreshAfterRuntimeWrite();
     await probeAvailableRuntimes();
   }
@@ -183,6 +183,8 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
           : `Process pool · ${slots.length} managed · ${idle} idle · ${activeTurns} running turns`}
       {poolError && <button type="button" className="ui-button is-ghost" onClick={() => void refreshPool()}>{zh ? '重试' : 'Retry'}</button>}
     </div>
+    {snapshot && <p className="runtime-default-hint">{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
+      : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p>}
     {!snapshot && <p role="status">{!error && i18n.t('forms.loading')}</p>}
     {error && <div role="alert" className="runtime-feedback">{runtimeReason(error, zh)}
       <button type="button" className="ui-button is-ghost" onClick={() => void probeAvailableRuntimes()}>{zh ? '重试' : 'Retry'}</button></div>}
@@ -204,7 +206,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
             aria-pressed={id === selected.instance.instanceId} onClick={() => setSelectedId(id)}>
             <span className="llm-runtime-tile"><ExecutorIcon size={16} kind={executorKindFromRuntime(binding.kind, row.manifest.icon)} /></span>
             <span className="llm-runtime-copy">
-              <span><strong>{runtimeDisplayName(row, zh)}</strong>{id === defaultId && <small className="runtime-default">{zh ? '默认' : 'Default'}</small>}</span>
+              <span><strong>{runtimeDisplayName(row, zh)}</strong>{id === defaultId && <small className="runtime-default">{zh ? '新对话默认引擎' : 'Default engine for new chats'}</small>}</span>
               <small>{runtimeProtocol[row.manifest.transport]} · <RuntimeStatus entry={row} zh={zh} checking={checking.has(id)} /></small>
               {summary && <small>{summary}</small>}
             </span>
@@ -217,7 +219,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
           title={engineDetails(selected, zh)}
           onClick={() => void action(() => selected.source === 'discovered'
             ? save(instanceSettings(selected.instance), snapshot.revision, true)
-            : setGlobalDefault(selected.instance.instanceId, snapshot.revision))}>{zh ? '设为全局默认' : 'Set as global default'}</button>}
+            : setGlobalDefault(selected.instance.instanceId, snapshot.revision))}>{zh ? '设为新对话默认引擎' : 'Set as default engine for new chats'}</button>}
         actions={<>
           <button type="button" className="ui-button is-ghost" disabled={checking.has(selected.instance.instanceId)}
             onClick={() => void Promise.all([probeRuntimeDirectory([selected.instance.instanceId]), refreshPool()])}>{zh ? '重新检测' : 'Probe again'}</button>

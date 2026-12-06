@@ -1897,6 +1897,8 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
     let (entry, profile) = host.bind_workspace(ws.path(), Some("CompactBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
 
+    host.submit_user_input(&entry.workspace_id, "old-1", "Earlier topic", None)
+        .unwrap();
     let metadata = host
         .conversations()
         .read_metadata(&conv_id)
@@ -1905,19 +1907,16 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
         .unwrap();
     kxt_history::seed_conversation(home.path(), &conv_id, metadata);
 
-    // Seed prior conversation history
-    host.conversations()
-        .append_message_idempotent(
+    assert!(matches!(
+        host.ensure_lease(&entry.workspace_id).unwrap(),
+        LeaseStatus::Acquired { .. }
+    ));
+    host.inputs()
+        .consume(
+            &entry.workspace_id,
             &conv_id,
-            &json!({
-                "id": "input-old-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "Earlier topic",
-                "createdAt": "2026-11-20T01:00:00.000Z"
-            }),
-            "2026-11-20T01:00:00.000Z",
-            None,
+            host.conversations(),
+            host.holds_lease(&entry.workspace_id),
         )
         .unwrap();
     host.conversations()
@@ -1933,6 +1932,9 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
             "2026-11-20T01:01:00.000Z",
             None,
         )
+        .unwrap();
+    host.inputs()
+        .mark_executed(&entry.workspace_id, &["old-1".into()], &[], true)
         .unwrap();
 
     let input_id = "in-compact-2";
@@ -5768,34 +5770,20 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
         LeaseStatus::Acquired { .. }
     ));
 
-    // Seed visible messages: Chinese text + secret-bearing message
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "input-zh-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "请检查支付网关的部署日志和超时配置",
-                "createdAt": "2026-11-20T09:00:00.000Z"
-            }),
-            "2026-11-20T09:00:00.000Z",
-            None,
-        )
+    for (id, text) in [
+        ("zh-1", "请检查支付网关的部署日志和超时配置"),
+        (
+            "sec-1",
+            "deploy token sk-live-secret1234567890abcdef for staging",
+        ),
+    ] {
+        host.submit_user_input(&ws_id, id, text, None).unwrap();
+    }
+    host.inputs()
+        .consume(&ws_id, &conv_id, host.conversations(), true)
         .unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "input-sec-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "deploy token sk-live-secret1234567890abcdef for staging",
-                "createdAt": "2026-11-20T09:01:00.000Z"
-            }),
-            "2026-11-20T09:01:00.000Z",
-            None,
-        )
+    host.inputs()
+        .mark_executed(&ws_id, &["zh-1".into(), "sec-1".into()], &[], true)
         .unwrap();
 
     // Topic conflict & supersession resolution via MemoryStore

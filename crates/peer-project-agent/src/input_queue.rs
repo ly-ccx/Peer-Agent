@@ -41,6 +41,8 @@ pub struct ProjectInput {
     pub input_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_override: Option<peer_protocol::runtime_harness::RuntimeBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) locked_runtime: Option<peer_protocol::runtime_harness::LockedConversationRuntime>,
     pub workspace_id: String,
     #[serde(default, skip_serializing_if = "ConversationThreadTarget::is_main")]
     pub thread_target: ConversationThreadTarget,
@@ -104,6 +106,9 @@ impl ProjectInput {
             "content": self.conversation_text(),
             "createdAt": self.created_at,
         });
+        if let Some(locked) = &self.locked_runtime {
+            msg["lockedRuntime"] = json!(locked);
+        }
         if !self.anchor_refs.is_empty() {
             msg["anchorRefs"] = json!(self.anchor_refs);
         }
@@ -392,6 +397,25 @@ impl InputQueue {
         target: ConversationThreadTarget,
         runtime_override: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
     ) -> Result<ProjectInput, ProjectError> {
+        self.submit_guarded(request, target, runtime_override, |_, _| Ok(None))
+    }
+
+    pub(crate) fn submit_guarded(
+        &self,
+        request: &SubmitInputRequest<'_>,
+        target: ConversationThreadTarget,
+        runtime_override: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+        admit: impl FnOnce(
+            &ProjectInput,
+            &[ProjectInput],
+        ) -> Result<
+            Option<(
+                peer_protocol::runtime_harness::LockedConversationRuntime,
+                peer_protocol::runtime_harness::RuntimeBinding,
+            )>,
+            ProjectError,
+        >,
+    ) -> Result<ProjectInput, ProjectError> {
         let ws = request.workspace_id.trim();
         let input_id = request.input_id.trim();
         if !is_valid_workspace_id(ws) {
@@ -406,15 +430,23 @@ impl InputQueue {
         let text = request.text.trim();
         self.with_lock(ws, |lock| {
             let existing = self.read_inputs_unlocked(ws)?;
-            if let Some(found) = existing.into_iter().find(|r| r.input_id == input_id) {
-                if runtime_override.is_some() && found.runtime_override.as_ref() != runtime_override
-                {
-                    return Err(ProjectError::code("input_runtime_conflict"));
-                }
+            if let Some(found) = existing.iter().find(|r| r.input_id == input_id) {
                 if found.thread_target != target {
                     return Err(ProjectError::code("INPUT_THREAD_CONFLICT"));
                 }
-                return Ok(found);
+                if let Some(requested) = runtime_override {
+                    if let Some(locked) = &found.locked_runtime {
+                        crate::runtime_binding::check_conversation_override(locked, requested)?;
+                        if found.runtime_override.as_ref().is_some_and(|stored| {
+                            stored.model != requested.model || stored.effort != requested.effort
+                        }) {
+                            return Err(ProjectError::code("input_runtime_conflict"));
+                        }
+                    } else if found.runtime_override.as_ref() != Some(requested) {
+                        return Err(ProjectError::code("input_runtime_conflict"));
+                    }
+                }
+                return Ok(found.clone());
             }
             if let Some(binding) = runtime_override {
                 binding.validate().map_err(ProjectError::code)?;
@@ -446,14 +478,15 @@ impl InputQueue {
                 .map_or(SourceAdmission::Blocked, |(_, policy)| {
                     SourceAdmission::from_policy(policy)
                 });
-            let row = ProjectInput {
+            let mut row = ProjectInput {
+                locked_runtime: None,
                 runtime_override: runtime_override.cloned(),
                 input_id: input_id.to_owned(),
                 workspace_id: ws.to_owned(),
                 memory_proposal_epoch: source_gate.as_ref().and_then(|(_, p)| {
                     crate::memory::proposal::available(p).then_some(p.policy_epoch)
                 }),
-                memory_source_origin: if target.is_main() {
+                memory_source_origin: if target.is_direct() {
                     peer_protocol::memory::MemorySourceOrigin::DirectUserChat
                 } else {
                     peer_protocol::memory::MemorySourceOrigin::MatterDelivery
@@ -475,6 +508,10 @@ impl InputQueue {
                 history_confirmed,
             };
             row.validate_for_delivery()?;
+            if let Some((locked, binding)) = admit(&row, &existing)? {
+                row.locked_runtime = Some(locked);
+                row.runtime_override = Some(binding);
+            }
             let file = self.queue_file(ws)?;
             let mut line = serde_json::to_string(&row)
                 .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
@@ -747,6 +784,22 @@ impl InputQueue {
             }
             lock.check_owned()?;
             run()
+        })
+    }
+
+    pub(crate) fn with_thread_snapshot<T>(
+        &self,
+        workspace: &str,
+        target: &ConversationThreadTarget,
+        read: impl FnOnce(bool, &[ProjectInput]) -> Result<T, ProjectError>,
+    ) -> Result<T, ProjectError> {
+        self.with_lock(workspace, |lock| {
+            let (rows, cursor, _, executed) = self.delivery_snapshot(workspace)?;
+            let pending = rows[executed..].iter().any(|row| {
+                row.thread_target == *target && !cursor.completed_input_ids.contains(&row.input_id)
+            });
+            lock.check_owned()?;
+            read(pending, &rows)
         })
     }
 

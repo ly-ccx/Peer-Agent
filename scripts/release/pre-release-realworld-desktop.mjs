@@ -386,7 +386,7 @@ async function selectCodex(page) {
   await trigger.click();
   const menu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
   await menu.getByRole('option', { name: /^Codex CLI/ }).click();
-  await page.locator('.bot-composer-runtime.has-override').waitFor();
+  await trigger.getByText('Codex CLI', { exact: true }).waitFor();
 }
 
 export async function submitCodexFromComposer(page, name, model, text) {
@@ -414,8 +414,7 @@ async function composerSurface(page, name, input, capture, record) {
   assert.equal(record.claudeDisabled, 'true');
   assert.match(record.claude, /未.*检测到 CLI|尚未检测|尚未验证|仅探测|不可用/);
   await codex.click();
-  await page.locator('.bot-composer-runtime.has-override').waitFor();
-  assert.match(await picker.innerText(), /Codex CLI/);
+  await picker.getByText('Codex CLI', { exact: true }).waitFor();
   assert.equal(await editor.inputValue(), input);
   const model = page.getByRole('button', { name: /^引擎模型:/ });
   record.hitTarget = await model.evaluate(el => {
@@ -435,8 +434,9 @@ async function composerSurface(page, name, input, capture, record) {
   await menu.waitFor();
   await capture('chat-composer-runtime');
   await page.keyboard.press('Escape');
-  await page.locator('.bot-composer-runtime-clear').click();
-  assert.equal(await page.locator('.bot-composer-runtime.has-override').count(), 0);
+  await picker.click();
+  await menu.getByRole('option', { name: /^Peer 内置引擎/ }).click();
+  assert.equal(await page.locator('.bot-composer-runtime-clear').count(), 0);
   assert.equal(await editor.inputValue(), input);
 }
 

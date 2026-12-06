@@ -235,6 +235,21 @@ impl RuntimeInstanceStore {
         })
     }
 
+    /// Fence a Core publication with the same generation lock used by
+    /// instance edits, without publishing an unrelated catalog revision.
+    pub fn with_revision<T>(
+        &self,
+        expected: u64,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, InstanceStoreError> {
+        let lock = DirectoryLock::acquire_recoverable(&self.path, Duration::from_millis(750), None)
+            .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_BUSY"))?;
+        check_revision(&self.list()?, Some(expected))?;
+        lock.check_owned()
+            .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_BUSY"))?;
+        Ok(publish())
+    }
+
     fn update<T>(
         &self,
         expected: Option<u64>,

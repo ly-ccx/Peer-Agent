@@ -137,12 +137,13 @@ impl SessionSupervisor {
         let pack = peer_runtime::context_handoff::build_context_handoff(ContextHandoffPack {
             pack_version: 0,
             source_runtime_instance_id: identity.runtime_instance_id,
-            source_runtime_kind: identity.run_runtime_kind,
+            source_runtime_kind: Some(identity.run_runtime_kind),
             source_attempt_id: Some(identity.attempt_id.clone()),
             matter_id: None,
             current_goal: plan["goal"].as_str().unwrap_or_default().to_owned(),
             decisions: Vec::new(),
             touched_files: report.changed_files,
+            file_revisions: Default::default(),
             recent_turns_summary: format!(
                 "Last Worker finished as {}. Original records remain in Peer.",
                 report.summary.status

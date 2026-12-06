@@ -645,22 +645,24 @@ pub fn handle_bot_continue_history(
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    let queue = InputQueue::new(data_home);
-    match queue.submit_input(&SubmitInputRequest {
-        workspace_id,
-        input_id: &input_id,
-        surface: "desktop",
-        text: &text,
-        anchor_refs: Vec::new(),
-        quote_refs: Vec::new(),
-        task_refs: Vec::new(),
-        attachment_refs: Vec::new(),
-        attachments: Vec::new(),
-        answer_to: None,
-        history_ref: Some(conversation_id.to_owned()),
-        history_snapshot_id: Some(captured.snapshot_id.clone()),
-        history_confirmed: captured.requires_missing_confirmation.then_some(true),
-    }) {
+    match ctx
+        .project_host
+        .host()
+        .submit_user_input_full(&SubmitInputRequest {
+            workspace_id,
+            input_id: &input_id,
+            surface: "desktop",
+            text: &text,
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: Vec::new(),
+            answer_to: None,
+            history_ref: Some(conversation_id.to_owned()),
+            history_snapshot_id: Some(captured.snapshot_id.clone()),
+            history_confirmed: captured.requires_missing_confirmation.then_some(true),
+        }) {
         Ok(input) => {
             if ctx.project_host.is_enabled() {
                 ctx.project_host.wake_workspace(workspace_id);
@@ -699,6 +701,18 @@ fn validate_draft_bot_and_surface<'a>(
     Some((ws, surface))
 }
 
+fn input_draft_store(
+    ctx: &ServerContext,
+    params: &Value,
+    workspace: &str,
+) -> Result<InputDraftStore, peer_project_agent::ProjectError> {
+    match params.get("conversationId") {
+        None | Some(Value::Null) => Ok(InputDraftStore::new(&ctx.config.data_home)),
+        Some(Value::String(id)) => ctx.project_host.host().direct_thread_drafts(workspace, id),
+        _ => Err(peer_project_agent::ProjectError::code("INVALID_DRAFT")),
+    }
+}
+
 pub fn handle_bot_read_input_draft(
     ctx: &ServerContext,
     params_val: Value,
@@ -707,7 +721,9 @@ pub fn handle_bot_read_input_draft(
     else {
         return Ok(ok_fail("NOT_FOUND"));
     };
-    match InputDraftStore::new(&ctx.config.data_home).read_hydrated(ws, surface, false) {
+    match input_draft_store(ctx, &params_val, ws)
+        .and_then(|store| store.read_hydrated(ws, surface, false))
+    {
         Ok(snapshot) => {
             let reply = json!({ "ok": true, "snapshot": snapshot });
             let approx_bytes = serde_json::to_vec(&reply).map(|v| v.len()).unwrap_or(0);
@@ -724,10 +740,13 @@ pub fn handle_bot_write_input_draft(
     ctx: &ServerContext,
     params_val: Value,
 ) -> Result<Value, RpcError> {
-    if validate_draft_bot_and_surface(&ctx.config.data_home, &params_val).is_none() {
+    let Some((workspace, _)) = validate_draft_bot_and_surface(&ctx.config.data_home, &params_val)
+    else {
         return Ok(ok_fail("NOT_FOUND"));
-    }
-    match InputDraftStore::new(&ctx.config.data_home).write_strict(&params_val) {
+    };
+    match input_draft_store(ctx, &params_val, workspace)
+        .and_then(|store| store.write_strict(&params_val))
+    {
         Ok(revision) => Ok(json!({ "ok": true, "revision": revision })),
         Err(err) => Ok(ok_fail(err.code)),
     }

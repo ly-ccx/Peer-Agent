@@ -288,6 +288,8 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:create',
   'project-agent:ensure-global',
   'project-agent:new-conversation',
+  'project-agent:conversation-handoff-preview',
+  'project-agent:conversation-handoff-commit',
   'project-agent:global-preferences-get',
   'project-agent:global-preferences-update',
   'project-agent:prepare-page-canvas',

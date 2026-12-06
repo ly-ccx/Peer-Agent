@@ -78,10 +78,9 @@
 @media (max-width: 420px) { .bot-settings-row.bot-model-settings-row { grid-template-columns: minmax(0, 1fr); } }
 
 .bot-composer-runtime { display: inline-flex; align-items: center; min-width: 0; flex: 0 0 auto; border-radius: var(--ui-radius-control); }
-.bot-composer-runtime.has-override { background: var(--control-fill); }
 .bot-composer-runtime-picker.pa-dropdown { min-width: 0; }
 .bot-composer-runtime-picker .pa-dropdown-prefix { gap: var(--space-1); white-space: nowrap; }
-.bot-composer-runtime :is(.pa-dropdown-trigger, .bot-composer-runtime-clear) {
+.bot-composer-runtime .pa-dropdown-trigger {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -96,10 +95,10 @@
   font-size: var(--ui-font-control);
   cursor: pointer;
 }
-.bot-composer-runtime :is(.pa-dropdown-trigger, .bot-composer-runtime-clear):hover,
+.bot-composer-runtime .pa-dropdown-trigger:hover,
 .bot-composer-runtime .pa-dropdown-trigger.open { background: var(--control-fill-hover); color: var(--graphite-base); }
 .bot-composer-runtime-picker .pa-dropdown-value:empty,
-.bot-composer-runtime:not(.has-override) .pa-dropdown-value:empty + .pa-dropdown-caret { display: none; }
+.bot-composer-runtime .pa-dropdown-value:empty + .pa-dropdown-caret { display: none; }
 .bot-composer-runtime-picker.pa-dropdown-menu { width: min(23rem, calc(100vw - var(--space-4))); }
 .bot-composer-runtime-picker .pa-dropdown-item {
   display: grid;
@@ -123,8 +122,7 @@
   background: var(--paper-sheet);
   color: var(--graphite-base);
 }
-.bot-composer-runtime-picker .pa-dropdown-trigger:focus-visible,
-.bot-composer-runtime .bot-composer-runtime-clear:focus-visible {
+.bot-composer-runtime-picker .pa-dropdown-trigger:focus-visible {
   outline: 2px solid var(--graphite-soft);
   outline-offset: 2px;
 }

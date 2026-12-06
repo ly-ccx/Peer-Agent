@@ -40,6 +40,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     './BrowserEvidenceLink': { BrowserEvidenceContext: { Provider: component('EvidenceProvider') } },
     './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
+    '../state/useBotSwitchView': { useSelectedBotSwitchView: () => ({ slot: null }) },
     '../state/useBotConversation': { useBotConversation: () => conversation },
     '../state/useObligationGrants': { useObligationGrants: () => ({ grants: [], error: null, submittingId: null, confirm() {}, reject() {}, retry() {} }) },
     '../state/botActivityState': { replyDetailsRow: () => null },
@@ -66,8 +67,10 @@ test('conversation siblings keep distinct identities while loading, recovering a
     projectMaterialsTarget?: object;
   } = {}) => {
     const { taskWorkspace, matterPane, projectMaterialsTarget } = surfaces;
-    const tree = exports.BotConversation({ workspaceId, ...surfaces, profile: {}, modelControls: { views: {} },
-      avatar: { kind: 'generated', color: 'lake' }, i18n: { t: (key: string) => key } });
+    const mounted = exports.BotConversation({ workspaceId, ...surfaces, profile: {}, modelControls: { views: {} },
+      avatar: { kind: 'generated', color: 'lake' }, i18n: { locale: 'zh-CN', t: (key: string) => key } });
+    assert.equal(mounted.key, workspaceId);
+    const tree = mounted.type(mounted.props);
     assert.equal(tree.type, component('EvidenceProvider'));
     const [materials, panel] = tree.props.children.props.children.props.children;
     if (projectMaterialsTarget) {

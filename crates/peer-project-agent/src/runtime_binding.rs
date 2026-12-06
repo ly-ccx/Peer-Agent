@@ -90,7 +90,7 @@ fn account_error(error: Box<dyn std::error::Error + Send + Sync>) -> ProjectErro
     ProjectError::code(code)
 }
 
-fn read_account_generation(
+pub(crate) fn read_account_generation(
     home: &Path,
     provider: &str,
 ) -> Result<Option<AccountGeneration>, ProjectError> {
@@ -220,4 +220,246 @@ pub(crate) fn validate_frozen(
         }
     }
     Ok(())
+}
+
+/// A direct conversation belongs either to the Bot's primary thread or to a
+/// Core-created sibling indexed under that primary thread.
+pub(crate) fn direct_conversation_owned(
+    profile: &BotProfile,
+    id: &str,
+    metadata: &serde_json::Value,
+) -> bool {
+    metadata["id"] == id
+        && profile
+            .agent_conversation_id
+            .as_deref()
+            .is_some_and(|root| {
+                peer_store::is_project_direct_conversation(metadata, &profile.workspace_id, root)
+            })
+}
+
+pub(crate) fn check_conversation_override(
+    locked: &peer_protocol::runtime_harness::LockedConversationRuntime,
+    requested: &RuntimeBinding,
+) -> Result<(), ProjectError> {
+    let requested_id = requested
+        .instance_id
+        .as_deref()
+        .unwrap_or(match requested.kind {
+            RuntimeKind::Peer => "peer-builtin",
+            RuntimeKind::Codex => "codex-default",
+            RuntimeKind::ClaudeCode => "claude-code-default",
+            _ => "",
+        });
+    if requested.kind == locked.kind
+        && requested_id == locked.instance_id
+        && requested
+            .acp_product_id
+            .as_ref()
+            .is_none_or(|id| id == &locked.manifest_id)
+    {
+        return Ok(());
+    }
+    Err(ProjectError::new(
+        "CONVERSATION_RUNTIME_LOCKED",
+        json!({
+            "lockedInstanceId": locked.instance_id,
+            "lockedKind": locked.kind,
+            "recovery": "project.conversation.handoff.preview",
+        })
+        .to_string(),
+    ))
+}
+
+impl DirectRuntimeSelection {
+    pub(crate) fn explicit(
+        home: &Path,
+        instance_id: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<Self, InstanceStoreError> {
+        let store = RuntimeInstanceStore::new(home);
+        let snapshot = store.list()?;
+        let instance = FrozenRuntimeInstance {
+            revision: snapshot.revision,
+            instance: peer_runtime::manifest::find_enabled(&snapshot, instance_id)?.clone(),
+        };
+        let binding = RuntimeBinding {
+            kind: instance.kind(),
+            instance_id: Some(instance_id.to_owned()),
+            acp_product_id: (instance.kind() == RuntimeKind::Acp)
+                .then(|| instance.manifest().id.clone()),
+            model,
+            effort,
+            ..Default::default()
+        };
+        binding.validate().map_err(InstanceStoreError::new)?;
+        Ok(Self { binding, instance })
+    }
+
+    pub(crate) fn persist_discovered(self, home: &Path) -> Result<Self, ProjectError> {
+        if self.instance.kind() == RuntimeKind::Peer || self.binding.instance_id.is_some() {
+            return Ok(self);
+        }
+        let store = RuntimeInstanceStore::new(home);
+        let snapshot = store
+            .list()
+            .map_err(|error| ProjectError::code(error.code))?;
+        let id = &self.instance.instance.settings.instance_id;
+        if snapshot
+            .instances
+            .iter()
+            .any(|row| row.settings.instance_id == *id)
+        {
+            return Ok(self);
+        }
+        if snapshot.revision != self.instance.revision {
+            return Err(ProjectError::code("CONVERSATION_RUNTIME_UNAVAILABLE"));
+        }
+        let saved = store
+            .upsert(
+                peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput {
+                    expected_revision: Some(snapshot.revision),
+                    instance: self.instance.instance.settings.clone(),
+                },
+            )
+            .map_err(|error| ProjectError::code(error.code))?;
+        Ok(Self {
+            binding: self.binding,
+            instance: FrozenRuntimeInstance {
+                revision: saved.revision,
+                instance: saved.instance,
+            },
+        })
+    }
+
+    pub(crate) fn exact_binding(&self) -> RuntimeBinding {
+        let mut binding = self.binding.clone();
+        binding.instance_id = Some(self.instance.instance.settings.instance_id.clone());
+        binding
+    }
+
+    pub(crate) fn conversation_lock(
+        &self,
+        workspace_path: &Path,
+        at: String,
+    ) -> peer_protocol::runtime_harness::LockedConversationRuntime {
+        let settings = &self.instance.instance.settings;
+        peer_protocol::runtime_harness::LockedConversationRuntime {
+            kind: self.instance.kind(),
+            instance_id: settings.instance_id.clone(),
+            manifest_id: settings.manifest_id.clone(),
+            account_scope_fingerprint: self.account_fingerprint(workspace_path),
+            locked_at: at,
+            handoff_origin: None,
+        }
+    }
+
+    pub(crate) fn account_fingerprint(&self, workspace_path: &Path) -> String {
+        if self.instance.kind() == RuntimeKind::Peer {
+            // Peer is the Core's own runtime. Provider accounts belong to
+            // individual models and are separately frozen by each direct Run.
+            return crate::sha256_json(&json!(["peer-builtin"]));
+        }
+        crate::sha256_json(&json!([
+            self.instance.instance.created_at,
+            instance_account_fingerprint(&self.instance, workspace_path),
+        ]))
+    }
+
+    pub(crate) fn for_locked(
+        home: &Path,
+        workspace_path: &Path,
+        locked: &peer_protocol::runtime_harness::LockedConversationRuntime,
+        preference: Option<&RuntimeBinding>,
+    ) -> Result<Self, ProjectError> {
+        let current = Self::explicit(
+            home,
+            &locked.instance_id,
+            preference.and_then(|b| b.model.clone()),
+            preference.and_then(|b| b.effort.clone()),
+        )
+        .map_err(|error| ProjectError::new("CONVERSATION_RUNTIME_UNAVAILABLE", error.code))?;
+        if current.instance.kind() != locked.kind
+            || current.instance.manifest().id != locked.manifest_id
+            || current.account_fingerprint(workspace_path) != locked.account_scope_fingerprint
+        {
+            return Err(ProjectError::new(
+                "CONVERSATION_RUNTIME_UNAVAILABLE",
+                "runtime_account_generation_changed",
+            ));
+        }
+        Ok(current)
+    }
+}
+
+pub(crate) fn instance_account_fingerprint(
+    instance: &FrozenRuntimeInstance,
+    workspace_path: &Path,
+) -> String {
+    let settings = &instance.instance.settings;
+    let mut scope = json!([
+        settings.manifest_id,
+        settings.auth_mode,
+        settings.binary_path,
+        settings.config_dir,
+        settings.launch_args,
+    ]);
+    if instance.kind() == RuntimeKind::Acp {
+        scope
+            .as_array_mut()
+            .expect("scope array")
+            .push(json!(workspace_path));
+    }
+    crate::sha256_json(&scope)
+}
+
+pub(crate) fn first_handoff_context(
+    store: &peer_store::ConversationStore,
+    conversation: &str,
+    first_input: Option<&crate::ProjectInput>,
+) -> Result<Option<String>, ProjectError> {
+    let Some(input) = first_input.filter(|input| {
+        input
+            .locked_runtime
+            .as_ref()
+            .is_some_and(|lock| lock.handoff_origin.is_some())
+    }) else {
+        return Ok(None);
+    };
+    let (first, _) = store.fold_committed(
+        conversation,
+        || None,
+        |first, row, _| {
+            if first.is_none() && row["kind"] == "user_input" {
+                *first = row["inputId"].as_str().map(str::to_owned);
+            }
+            Ok(())
+        },
+    )?;
+    if first.as_deref() != Some(&input.input_id) {
+        return Ok(None);
+    }
+    let metadata = store
+        .read_metadata(conversation)?
+        .metadata
+        .ok_or_else(|| ProjectError::code("HANDOFF_PACK_INVALID"))?;
+    let pack = serde_json::from_value(metadata["contextHandoffPack"].clone())
+        .map_err(|_| ProjectError::code("HANDOFF_PACK_INVALID"))?;
+    peer_runtime::context_handoff::context_handoff_prompt(&pack)
+        .map(Some)
+        .map_err(ProjectError::code)
+}
+
+pub(crate) fn external_direct_prompt(
+    store: &peer_store::ConversationStore,
+    conversation: &str,
+    input: &crate::ProjectInput,
+) -> Result<String, ProjectError> {
+    Ok(
+        match first_handoff_context(store, conversation, Some(input))? {
+            Some(context) => format!("{context}\n\n{}", input.text),
+            None => input.text.clone(),
+        },
+    )
 }

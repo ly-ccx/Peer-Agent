@@ -58,6 +58,9 @@ export function engineDetails(entry: RuntimeDirectoryEntry, zh: boolean) {
 const reasons: Record<string, [string, string]> = {
   RUNTIME_INSTANCE_REVISION_CONFLICT: ['配置已在别处更新。请重新载入最新配置后再保存。', 'The configuration changed elsewhere. Reload it before saving again.'],
   RUNTIME_INSTANCE_NOT_ADMITTED: ['Core 尚未准入此实例。请检查诊断并重新检测。', 'Core has not admitted this instance. Check diagnostics and probe again.'],
+  runtime_account_generation_changed: ['实例账号代次已变更。', 'The runtime account has changed.'],
+  CONVERSATION_RUNTIME_UNAVAILABLE: ['冻结的实例不可用。', 'The locked instance is unavailable.'],
+  CONVERSATION_RUNTIME_LOCKED: ['本对话已锁定引擎，可通过交接上下文开启新对话。', 'This chat has a locked engine. Hand off its context to start another chat.'],
   RUNTIME_INSTANCE_NOT_FOUND: ['此实例已不存在，请选择其他引擎。', 'This instance is missing. Choose another engine.'],
   RUNTIME_INSTANCE_INVALID_BINARY: ['请选择存在且可执行的本机文件。', 'Choose an existing executable file.'],
   RUNTIME_INSTANCE_INVALID_CONFIG_DIR: ['请填写存在的独立配置目录。', 'Enter an existing dedicated configuration directory.'],

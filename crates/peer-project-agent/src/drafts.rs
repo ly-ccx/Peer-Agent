@@ -189,6 +189,7 @@ pub struct DraftWriteRequest<'a> {
 
 pub struct InputDraftStore {
     runtime_root: PathBuf,
+    conversation_id: Option<String>,
 }
 
 fn validate_runtime_override(binding: Option<&RuntimeBinding>) -> Result<(), ProjectError> {
@@ -372,7 +373,16 @@ impl InputDraftStore {
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         Self {
             runtime_root: data_home.as_ref().join("project-runtime"),
+            conversation_id: None,
         }
+    }
+
+    pub fn for_conversation(mut self, id: &str) -> Result<Self, ProjectError> {
+        if !is_valid_workspace_id(id) {
+            return Err(ProjectError::code("INVALID_DRAFT"));
+        }
+        self.conversation_id = Some(id.to_owned());
+        Ok(self)
     }
 
     fn location(
@@ -384,7 +394,11 @@ impl InputDraftStore {
             return Err(ProjectError::code("INVALID_DRAFT"));
         }
         let root = self.runtime_root.join(workspace_id);
-        let file = root.join("input-drafts").join(format!("{surface}.json"));
+        let mut directory = root.join("input-drafts");
+        if let Some(id) = &self.conversation_id {
+            directory = directory.join("conversations").join(id);
+        }
+        let file = directory.join(format!("{surface}.json"));
         Ok((root, file))
     }
 

@@ -31,14 +31,14 @@ const report = {
 };
 await mkdir(output, { recursive: true });
 
-async function fixture(test) {
+async function fixture(test, messages = 0) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'peer-runtime-center-'));
   const home = path.join(root, 'home');
   const data = path.join(root, 'data');
   const settingsFile = path.join(data, 'settings.json');
   const entry = path.join(root, 'electron.mjs');
   await mkdir(home);
-  const { bots: [bot] } = seedBotShellHome({ home: data, scale: { bots: 1, messages: 2, inboxEvents: 0, memories: 0 } });
+  const { bots: [bot] } = seedBotShellHome({ home: data, scale: { bots: 1, messages, inboxEvents: 0, memories: 0 } });
   const settings = JSON.parse(await readFile(settingsFile, 'utf8'));
   await writeFile(settingsFile, JSON.stringify({ ...settings, locale: 'zh-CN', appearance: { mode: 'dark', windowMaterial: 'solid' } }));
   await writeFile(path.join(data, '.native-cli-fixture'), 'isolated');
@@ -81,13 +81,30 @@ async function fixture(test) {
     };
     const desktopShot = async (name, target) => {
       await target.waitFor({ state: 'visible' });
-      const bytes = Buffer.from((await cdp.send('Page.captureScreenshot', {
-        format: 'png', fromSurface: true, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1440, height: 900, scale: 1 },
-      })).data, 'base64');
+      let bytes;
+      let sampledColors = 0;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const frame = (await cdp.send('Page.captureScreenshot', {
+          format: 'png', fromSurface: true, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1440, height: 900, scale: 1 },
+        })).data;
+        sampledColors = await app.evaluate(({ nativeImage }, base64) => {
+          const bitmap = nativeImage.createFromBuffer(Buffer.from(base64, 'base64')).toBitmap();
+          const colors = new Set();
+          for (let offset = 0; offset < bitmap.length; offset += 4093 * 4) {
+            colors.add(bitmap.readUInt32LE(offset) & 0xffffff);
+          }
+          return colors.size;
+        }, frame);
+        if (sampledColors > 12) { bytes = Buffer.from(frame, 'base64'); break; }
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      }
+      assert.ok(bytes, `Hidden Electron returned blank frames for ${name}`);
       const [width, height] = [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
       assert.deepEqual([width, height], [2880, 1800]);
       await writeFile(path.join(output, name), bytes);
-      report.images[name] = { width, height, sha256: sha256(bytes) };
+      report.images[name] = { width, height, sampledColors, sha256: sha256(bytes) };
+      assert.deepEqual(await window.evaluate(window => ({ visible: window.isVisible(), focused: window.isFocused() })),
+        { visible: false, focused: false });
     };
     await test({ app, bot, data, home, root, page, invoke, settingsTab, desktopShot });
   } finally {
@@ -132,7 +149,7 @@ async function failureCases({ page, home, settingsTab }) {
   assert.match(receipt, /thread resume/);
   assert.match(receipt, /approval callbacks/);
   assert.match(receipt, /引擎模型列表/);
-  assert.equal(await page.getByRole('button', { name: '设为全局默认' }).isDisabled(), true);
+  assert.equal(await page.getByRole('button', { name: '设为新对话默认引擎' }).isDisabled(), true);
   report.checks.push('Codex missing, spawn failure, timeout, and handshake-only are distinct and fail closed.');
 }
 
@@ -180,10 +197,13 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   const warm = await submit('runtime-warm', 'warm');
   assert.ok(warm.ok, JSON.stringify(warm));
   await page.getByRole('log').getByText('Fixture reply', { exact: true }).waitFor();
-  const second = await invoke('projectAgentSubmitInput', { workspaceId: bot.workspaceId, inputId: 'runtime-busy', surface: 'desktop', text: 'stop',
-    runtimeOverride: { instanceId: 'open-qa-busy', kind: 'acp', acpProductId: 'opencode' } });
+  const thread = await invoke('projectAgentCreateDirectConversation', { workspaceId: bot.workspaceId, targetInstanceId: 'open-qa-busy' });
+  assert.ok(thread.ok, JSON.stringify(thread));
+  const second = await invoke('projectAgentSubmitInput', { workspaceId: bot.workspaceId,
+    conversationId: thread.conversationId, inputId: 'runtime-busy', surface: 'desktop', text: 'stop' });
   assert.ok(second.ok, JSON.stringify(second));
-  await page.getByRole('log').getByText('Working', { exact: true }).waitFor();
+  await page.waitForFunction(async () => (await window.peerAgent.runtimePoolStatus()).slots
+    .some(slot => slot.instanceId === 'open-qa-busy' && slot.state === 'busy'));
   const pool = await invoke('runtimePoolStatus');
   assert.equal(pool.slots.find(slot => slot.instanceId === 'open-qa-busy')?.state, 'busy', JSON.stringify(pool));
   assert.equal(pool.slots.find(slot => slot.instanceId === 'open-qa-idle')?.state, 'idle', JSON.stringify(pool));
@@ -257,43 +277,13 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await countReads(), readsAfter, 'Closing settings must unregister pool reads');
   report.checks.push('The mounted pool responds to conversation changes. After closing settings, the same event issues zero pool reads.');
-  const editor = page.locator('.bot-composer textarea');
-  await editor.fill('保留这条未发送的草稿。');
-  const trigger = page.getByRole('button', { name: '本轮执行引擎', exact: true });
-  const menu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu');
-  await trigger.click();
-  await menu.getByRole('option').filter({ has: page.locator('.pa-dropdown-item-label', { hasText: /^OpenCode$/ }) }).click();
-  await page.locator('.bot-composer-runtime.has-override svg[data-executor-kind="opencode"][width="14"]').waitFor();
-  const modelPicker = page.getByRole('button', { name: /^引擎模型:/ });
-  await modelPicker.click();
-  const models = page.locator('.model-selection-popover');
-  const model = report.probes['opencode-default'].capabilities.models[0];
-  assert.ok(model, 'OpenCode must advertise a selectable model');
-  await models.getByRole('option', { name: model, exact: true }).click();
-  await page.waitForFunction(async ({ workspaceId, model }) => {
-    const draft = await window.peerAgent.projectAgentReadInputDraft({ workspaceId, surface: 'desktop' });
-    return draft.snapshot?.draft.runtimeOverride?.instanceId === 'opencode-default' && draft.snapshot.draft.runtimeOverride.model === model;
-  }, { workspaceId: bot.workspaceId, model });
-  assert.equal(await editor.inputValue(), '保留这条未发送的草稿。');
-  await trigger.click();
-  for (const [mode, name] of [['dark', 'obsidian'], ['light', 'paper']]) {
-    await theme(page, mode);
-    const namePart = `${name}-composer-runtime-switcher.png`;
-    await menu.getByRole('option', { name: /Codex CLI/ }).waitFor();
-    report.contrast[namePart] = await menu.locator('.pa-dropdown-item-label, .pa-dropdown-item-hint, .pa-dropdown-footer-action').evaluateAll(readContrast);
-    report.geometry[namePart] = await menu.locator('[role=option]').evaluateAll(options => options.map(option => ({
-      label: option.textContent.trim(), border: getComputedStyle(option).borderTopWidth,
-    })));
-    assert.ok(report.geometry[namePart].every(row => row.border === '0px'));
-    await desktopShot(namePart, menu);
-  }
+  const locked = page.locator('.bot-locked-runtime .pa-dropdown-trigger');
+  await locked.click();
+  const lockedMenu = page.locator('.bot-locked-runtime.pa-dropdown-menu');
+  await lockedMenu.getByRole('option', { name: /交接上下文/ }).waitFor();
+  assert.equal(await lockedMenu.getByRole('option', { name: /^Codex CLI/ }).count(), 0);
   await page.keyboard.press('Escape');
-  assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
-  await trigger.click();
-  await menu.getByRole('button', { name: '管理执行引擎…' }).click();
-  await engines(page).waitFor();
-  await closeSettings(page);
-  assert.equal(await editor.inputValue(), '保留这条未发送的草稿。');
+  assert.equal(await locked.evaluate(element => element === document.activeElement), true);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
   await page.getByRole('tab', { name: '大脑与能力', exact: true }).click();
   const bindingPicker = page.locator('.bot-runtime-binding-row .pa-dropdown-trigger');
@@ -310,13 +300,149 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   assert.equal(await readBinding(), undefined);
   await page.locator('.bot-drawer-close:visible').click();
   // The dock keeps an inert, aria-hidden subtree for continuity.
-  await page.getByRole('button', { name: '执行引擎', exact: true }).waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '新对话默认引擎', exact: true }).waitFor({ state: 'hidden' });
   report.checks.push('The Bot drawer saved the exact cloned account ID and then restored global inheritance.');
   report.checks.push('Manifest catalog, native discovery, clone conflict, default deletion, idle release with a busy slot, composer switching, settings deep link and draft continuity.');
 }
 
+async function planBCases({ page, bot, root, invoke, desktopShot }) {
+  const codex = path.join(root, 'codex-fixture');
+  const opencode = path.join(root, 'opencode-fixture');
+  const fixtures = [
+    [codex, 'crates/peer-core-rpc/tests/fixtures/codex-direct.py', 'codex-default', 'codex', 'Codex CLI'],
+    [opencode, 'crates/peer-runtime/tests/fixtures/harness-acp.py', 'opencode-default', 'opencode', 'OpenCode'],
+  ];
+  for (const [destination, sourcePath, instanceId, manifestId, displayName] of fixtures) {
+    let script = await readFile(path.join(source, sourcePath), 'utf8');
+    if (manifestId === 'opencode') script = script.replace('        if worker and "write the fixture" in mode:', `
+        if "确认交接首轮" in mode:
+            assert '<peer_handoff_context' in mode and 'src/runtime.ts' in mode
+            pathlib.Path('handoff-delivered').write_text("confirmed")
+        if worker and "write the fixture" in mode:`);
+    await writeFile(destination, script, { mode: 0o700 });
+    const { revision } = await invoke('runtimeInstancesList');
+    const result = await invoke('runtimeInstancesUpsert', {
+      expectedRevision: revision, instance: { instanceId, manifestId, displayName,
+        binaryPath: destination, enabled: true, authMode: 'byos' },
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    const observed = await invoke('runtimeInstancesProbe', { instanceId });
+    assert.equal(observed.probes[0]?.admitted, true, JSON.stringify(observed));
+    report.probes[instanceId] = { version: observed.probes[0].version, admitted: true, fixture: true };
+  }
+
+  const picture = async (name, target, textSelector) => {
+    await target.waitFor({ state: 'visible' });
+    report.contrast[name] = await target.locator(textSelector).evaluateAll(readContrast);
+    report.geometry[name] = await target.evaluate(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      const { borderTopWidth, borderRadius, backgroundColor } = getComputedStyle(node);
+      return { x, y, width, height, borderTopWidth, borderRadius, backgroundColor };
+    });
+    await desktopShot(name, target);
+  };
+
+  await page.locator('.bot-row').filter({ hasText: 'project-000' }).click();
+  const picker = page.getByRole('button', { name: '对话引擎', exact: true });
+  const editor = page.locator('.bot-composer textarea');
+  await picker.click();
+  const engineMenu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu');
+  const codexRow = engineMenu.getByRole('option', { name: /^Codex CLI/ });
+  await codexRow.waitFor();
+  await page.waitForFunction(() => Array.from(document.querySelectorAll('.bot-composer-runtime-picker.pa-dropdown-menu [role=option]'))
+    .some(row => row.textContent.includes('Codex CLI') && row.getAttribute('aria-disabled') !== 'true'));
+  await picture('obsidian-empty-composer-engine-picker.png', engineMenu, '.pa-dropdown-heading, [role=option]:not([aria-disabled="true"]) .pa-dropdown-item-label');
+  await codexRow.click();
+
+  const goal = '整理引擎切换行为，保留原线程与已确认的执行记录。';
+  await mkdir(path.join(bot.path, 'src'), { recursive: true });
+  await writeFile(path.join(bot.path, 'src', 'runtime.ts'), 'export const runtime = "codex";\n');
+  await editor.fill([goal, '决定：同一对话只使用首次选择的执行引擎。', '文件：src/runtime.ts', '如何验证网络重传？'].join('\n'));
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.waitForFunction(async ({ workspaceId }) => {
+    const page = await window.peerAgent.projectAgentReadConversation({ workspaceId, view: 'interactions' });
+    return page.threadRuntime?.lockedRuntime?.instanceId === 'codex-default'
+      && page.messages?.some(message => message.kind === 'agent_reply');
+  }, bot, { timeout: 30_000 });
+  const locked = page.getByRole('button', { name: 'Codex CLI · 已锁定', exact: true });
+  await locked.waitFor();
+  assert.equal(await picker.count(), 0);
+  assert.equal(await page.locator('.bot-composer-runtime-clear').count(), 0);
+  const rejected = await invoke('projectAgentSubmitInput', {
+    workspaceId: bot.workspaceId, inputId: 'must-not-switch', text: 'another engine',
+    runtimeOverride: { kind: 'acp', instanceId: 'opencode-default', acpProductId: 'opencode' },
+  });
+  assert.equal(rejected.code, 'CONVERSATION_RUNTIME_LOCKED');
+  assert.equal(rejected.lockedInstanceId, 'codex-default');
+
+  const previewRequest = { workspaceId: bot.workspaceId, sourceConversationId: bot.conversationId, targetInstanceId: 'opencode-default' };
+  let sourcePreview;
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    sourcePreview = await invoke('projectConversationHandoffPreview', previewRequest);
+    if (sourcePreview.settled && sourcePreview.targetAdmission?.admitted) break;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  assert.ok(sourcePreview?.settled && sourcePreview.targetAdmission?.admitted, JSON.stringify(sourcePreview));
+  const draft = '未发送的源对话草稿';
+  await editor.fill(draft);
+  await locked.click();
+  const lockedMenu = page.locator('.bot-locked-runtime.pa-dropdown-menu');
+  await picture('obsidian-locked-thread-menu.png', lockedMenu, '.pa-dropdown-heading, .pa-dropdown-item-label, .pa-dropdown-item-hint');
+  assert.ok(await lockedMenu.locator('[role=option]').evaluateAll(options => options.every(option => getComputedStyle(option).borderTopWidth === '0px')));
+  await lockedMenu.getByRole('option', { name: /交接上下文到其他引擎/ }).click();
+  const dialog = page.getByRole('dialog', { name: '交接上下文到新对话' });
+  const target = dialog.getByRole('button', { name: '目标执行引擎' });
+  await target.click();
+  await page.locator('.bot-handoff-target-picker.pa-dropdown-menu').getByRole('option', { name: 'OpenCode' }).click();
+  const create = dialog.getByRole('button', { name: '创建新对话并交接' });
+  await page.waitForFunction(() => {
+    const modal = document.querySelector('.bot-handoff-modal');
+    return modal?.querySelector('.bot-handoff-confirm')?.disabled === false
+      && modal.textContent.includes('src/runtime.ts');
+  }).catch(async error => {
+    throw Error(`Modal did not show a committable pack: ${await dialog.innerText()}`, { cause: error });
+  });
+  assert.equal(await dialog.locator('.bot-handoff-pack-list dt').count(), 4);
+  assert.match(await dialog.locator('.bot-handoff-pack-head').innerText(), /\d+\.\d KB \/ 8\.0 KB/);
+  for (const [mode, name] of [['dark', 'obsidian'], ['light', 'paper']]) {
+    await theme(page, mode);
+    await picture(`${name}-handoff-preview-modal.png`, dialog,
+      'h2, header p, .bot-handoff-guard span, .bot-handoff-target > span, .bot-handoff-pack-head strong, .bot-handoff-pack-head span, dt, dd, code, .bot-handoff-safety, .bot-handoff-confirm');
+  }
+  await theme(page, 'dark');
+  await create.click();
+  const origin = page.locator('.bot-handoff-origin').filter({ hasText: '承接自' });
+  await origin.waitFor();
+  await page.getByRole('button', { name: 'OpenCode · 已锁定', exact: true }).waitFor();
+  await picture('obsidian-handoff-new-thread-origin.png', origin, 'strong, span, button');
+  assert.equal(await editor.inputValue(), '');
+  await origin.getByRole('button', { name: '查看原对话' }).click();
+  await page.waitForFunction(draft => document.querySelector('.bot-composer textarea')?.value === draft, draft);
+  await page.getByRole('button', { name: '打开承接对话' }).waitFor();
+  await page.getByRole('button', { name: '打开承接对话' }).click();
+  await editor.fill('确认交接首轮');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('log').getByText('Fixture reply', { exact: true }).waitFor().catch(async error => {
+    const source = await invoke('projectAgentReadConversation', { workspaceId: bot.workspaceId, view: 'interactions' });
+    const targetId = source.threadRuntime?.handoffDestinationId;
+    const target = await invoke('projectAgentReadConversation', { workspaceId: bot.workspaceId, conversationId: targetId, view: 'interactions' });
+    const draft = await invoke('projectAgentReadInputDraft', { workspaceId: bot.workspaceId, conversationId: targetId, surface: 'desktop' });
+    throw Error(`Handoff first turn did not finish: ${await page.locator('.bot-convo:visible').innerText()} ${JSON.stringify({ target, draft })}`, { cause: error });
+  });
+  assert.equal(await readFile(path.join(bot.path, 'handoff-delivered'), 'utf8'), 'confirmed');
+  await theme(page, 'light');
+  await page.getByRole('button', { name: '机器人设置', exact: true }).click();
+  await page.getByRole('tab', { name: '大脑与能力', exact: true }).click();
+  const binding = page.locator('.bot-runtime-binding-row');
+  await binding.getByText('仅用于后续新建的对话与缺省派单，不影响已开始的对话。').waitFor();
+  await picture('paper-bot-drawer-new-chat-default.png', binding, 'p, button .pa-dropdown-value');
+  report.checks.push('First input froze Codex, a different RPC override was rejected, and handoff created a locked OpenCode thread with a reversible source link and separate drafts. The target driver received the admitted pack on its first turn.');
+}
+
 try {
-  await fixture(failureCases);
+  if (process.env.PEER_PLAN_B_ONLY !== '1') await fixture(failureCases);
+  await fixture(planBCases);
   if (realBinaries.codex) await fixture(realCases);
   assert.deepEqual(report.consoleErrors, []);
   assert.deepEqual(report.pageErrors, []);

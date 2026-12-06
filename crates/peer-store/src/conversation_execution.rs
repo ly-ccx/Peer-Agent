@@ -182,6 +182,18 @@ pub(crate) fn decode(
     }
     Ok(Some(run))
 }
+/// Core-created sibling threads share the primary Bot's workspace policy.
+pub fn is_project_direct_conversation(metadata: &Value, workspace: &str, root: &str) -> bool {
+    metadata["role"] == "project_agent"
+        && metadata["workspaceId"] == workspace
+        && metadata["parentConversationId"].is_null()
+        && if metadata["id"] == root {
+            matches!(metadata["mode"].as_str(), Some("project_agent" | "chat"))
+        } else {
+            metadata["directConversationRoot"] == root && metadata["mode"] == "project_agent"
+        }
+}
+
 impl ConversationStore {
     pub fn read_conversation_execution(
         &self,
@@ -305,10 +317,7 @@ impl ConversationStore {
                         metadata["parentConversationId"] == bot && mode == Some("goal")
                     }
                     (false, Some("project_agent")) => {
-                        // Desktop's compatibility host created the same bound Bot as chat.
-                        id == bot
-                            && metadata["parentConversationId"].is_null()
-                            && matches!(mode, Some("project_agent" | "chat"))
+                        is_project_direct_conversation(&metadata, workspace, bot)
                     }
                     (
                         false,

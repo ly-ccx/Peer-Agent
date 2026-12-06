@@ -87,6 +87,29 @@ pub struct DelegatedTaskContract {
     pub runtime_spec: Option<WorkerRuntimeSpec>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LockedConversationRuntime {
+    pub kind: RuntimeKind,
+    pub instance_id: String,
+    pub manifest_id: String,
+    pub account_scope_fingerprint: String,
+    pub locked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_origin: Option<ConversationHandoffOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationHandoffOrigin {
+    pub source_conversation_id: String,
+    pub source_title: String,
+    pub source_instance_id: String,
+    pub source_kind: Option<RuntimeKind>,
+    pub pack_bytes: usize,
+    pub created_at: String,
+}
+
 pub const MAX_HANDOFF_PACK_BYTES: usize = 8_192;
 
 /// A Core-authored continuation. History and engine state remain at the source.
@@ -95,12 +118,14 @@ pub const MAX_HANDOFF_PACK_BYTES: usize = 8_192;
 pub struct ContextHandoffPack {
     pub pack_version: u32,
     pub source_runtime_instance_id: String,
-    pub source_runtime_kind: RuntimeKind,
+    pub source_runtime_kind: Option<RuntimeKind>,
     pub source_attempt_id: Option<String>,
     pub matter_id: Option<String>,
     pub current_goal: String,
     pub decisions: Vec<String>,
     pub touched_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub file_revisions: std::collections::BTreeMap<String, String>,
     pub recent_turns_summary: String,
     pub open_questions: Vec<String>,
     pub source_links: Vec<String>,

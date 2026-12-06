@@ -144,12 +144,13 @@ impl MatterService {
                     pack_version: 0,
                     source_runtime_instance_id: source_identity["runtimeInstanceId"].as_str()
                         .ok_or_else(invalid)?.to_owned(),
-                    source_runtime_kind: parse::<RuntimeKind>(source_identity["runRuntimeKind"].clone())?,
+                    source_runtime_kind: Some(parse::<RuntimeKind>(source_identity["runRuntimeKind"].clone())?),
                     source_attempt_id: Some(attempt),
                     matter_id: Some(id.to_owned()),
                     current_goal: doc["goal"].as_str().ok_or_else(invalid)?.to_owned(),
                     decisions,
                     touched_files: report.changed_files,
+                    file_revisions: Default::default(),
                     recent_turns_summary: format!(
                         "Last Run finished as {}. Independent verification: {}. Its original report and result remain in Peer.",
                         report.summary.status, report.independent_verifier,

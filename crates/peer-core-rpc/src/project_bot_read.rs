@@ -122,6 +122,13 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         .get("workspaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let conversation_id = match params.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if is_valid_workspace_id(id) && params["matterId"].is_null() => {
+            Some(id.as_str())
+        }
+        _ => return Ok(json!({"ok":false,"code":"INVALID_INPUT"})),
+    };
     if let Some(matter) = params.get("matterId").filter(|value| !value.is_null()) {
         let Some(id) = matter.as_str() else {
             return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
@@ -179,8 +186,9 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             return Ok(json!({"ok": false, "code":"INVALID_INPUT"}));
         }
         return Ok(
-            match BotDirectory::new(&ctx.config.data_home).read_interaction_fragment(
+            match BotDirectory::new(&ctx.config.data_home).read_scoped_interaction_fragment(
                 workspace_id,
+                conversation_id,
                 message.unwrap(),
                 params["fragmentAttachmentId"].as_str(),
                 params["fragmentField"].as_str(),
@@ -224,6 +232,7 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         }
     };
     let opts = ReadConversationOptions {
+        conversation_id: conversation_id.map(str::to_owned),
         source_version,
         delta_cursor,
         accept_fragments: params["acceptFragments"].as_bool() == Some(true),
@@ -254,10 +263,28 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         && opts.before.is_none()
         && page["code"] != "NOT_FOUND"
     {
-        page["deliveryBlocker"] = json!(ctx.project_host.input_delivery_blocker_for(
-            workspace_id,
-            &peer_project_agent::matter::ConversationThreadTarget::MainChat
-        ));
+        let host = ctx.project_host.host();
+        let thread = conversation_id
+            .and_then(|id| {
+                let profile = host.profiles().read(workspace_id)?;
+                (profile.agent_conversation_id.as_deref() != Some(id)).then(|| {
+                    peer_project_agent::matter::ConversationThreadTarget::Direct(id.to_owned())
+                })
+            })
+            .unwrap_or_default();
+        page["deliveryBlocker"] = json!(
+            ctx.project_host
+                .input_delivery_blocker_for(workspace_id, &thread)
+        );
+        if page["ok"] == true {
+            match host.direct_thread_projection(workspace_id, conversation_id) {
+                Ok(projection) => page["threadRuntime"] = projection,
+                Err(error) => {
+                    page["threadRuntime"] =
+                        json!({"runtimeState":"unavailable","runtimeDiagnostic":error.code})
+                }
+            }
+        }
     }
     remove_delivered_pending(&mut page);
     Ok(page)

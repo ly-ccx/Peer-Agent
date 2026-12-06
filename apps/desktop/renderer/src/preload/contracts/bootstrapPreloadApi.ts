@@ -1091,6 +1091,9 @@ export interface BootstrapPreloadApi {
   readonly computerUse: import('@peer-agent/protocol').ComputerUseApi;
   readonly botBus: import('@peer-agent/protocol').BotBusApi;
   readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;
+  readonly projectAgentCreateDirectConversation: (payload: { readonly workspaceId: string; readonly targetInstanceId?: string }) => Promise<import('@peer-agent/protocol').CreateDirectConversationResult>;
+  readonly projectConversationHandoffPreview: (payload: import('@peer-agent/protocol').ConversationHandoffPreviewRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffPreviewResult>;
+  readonly projectConversationHandoffCommit: (payload: import('@peer-agent/protocol').ConversationHandoffCommitRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffCommitResult>;
   readonly projectAgentNewConversation: (payload: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').NewBotConversationResult>;
   readonly projectAgentEnsureGlobal: () => Promise<import('@peer-agent/protocol').EnsureGlobalBotResult>;
   readonly projectAgentGlobalPreferencesGet: () => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
@@ -1123,6 +1126,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentSubmitInput: (params: {
     runtimeOverride?: import('@peer-agent/protocol').RuntimeBinding;
     workspaceId: string;
+    conversationId?: string;
     matterId?: string;
     runRef?: import('@peer-agent/protocol').MatterRunRef;
     inputId: string;
@@ -1137,7 +1141,7 @@ export interface BootstrapPreloadApi {
     createdAt?: string;
     answerTo?: string;
   }) => Promise<import('@peer-agent/protocol').ProjectAgentSubmitInputResult>;
-  readonly projectAgentReadConversation: (params: import('@peer-agent/protocol').BotConversationWindowCondition & { workspaceId: string; matterId?: string; limit?: number; before?: string | null; latest?: boolean; kinds?: readonly string[]; presentationOnly?: boolean; processFor?: string; view?: import('@peer-agent/protocol').BotConversationReadView }) => Promise<import('@peer-agent/protocol').BotConversationWindowVersion & import('@peer-agent/protocol').BotInputDeliveryRead & { ok: boolean; code?: string; cards?: readonly Record<string, unknown>[]; recovery?: import('@peer-agent/protocol').BotRecoveryStatus | null; recoveryAttention?: boolean; messages?: readonly Record<string, unknown>[]; nextCursor?: string | null; activeReplyQuestionId?: import('@peer-agent/protocol').BotDecisionSnapshot['activeReplyQuestionId']; processMessageId?: string | null; conciergeSteps?: readonly import('../../project-agent/state/globalConcierge').ConciergeStep[]; activity?: ProjectAgentActivity | null; familiarizeOffer?: { kind?: string; text?: string; action?: string } | null }>;
+  readonly projectAgentReadConversation: (params: import('@peer-agent/protocol').BotConversationWindowCondition & { workspaceId: string; conversationId?: string; matterId?: string; limit?: number; before?: string | null; latest?: boolean; kinds?: readonly string[]; presentationOnly?: boolean; processFor?: string; view?: import('@peer-agent/protocol').BotConversationReadView }) => Promise<import('@peer-agent/protocol').BotConversationWindowVersion & import('@peer-agent/protocol').BotInputDeliveryRead & { ok: boolean; code?: string; cards?: readonly Record<string, unknown>[]; recovery?: import('@peer-agent/protocol').BotRecoveryStatus | null; recoveryAttention?: boolean; messages?: readonly Record<string, unknown>[]; nextCursor?: string | null; activeReplyQuestionId?: import('@peer-agent/protocol').BotDecisionSnapshot['activeReplyQuestionId']; threadRuntime?: import('@peer-agent/protocol').DirectConversationRuntime; processMessageId?: string | null; conciergeSteps?: readonly import('../../project-agent/state/globalConcierge').ConciergeStep[]; activity?: ProjectAgentActivity | null; familiarizeOffer?: { kind?: string; text?: string; action?: string } | null }>;
   readonly projectAgentReadInputImage: (params: { workspaceId: string; blobDigest: string; mimeType: string }) => Promise<{ ok: true; dataUrl: string } | { ok: false; code?: string }>;
   readonly projectAgentReadEvidence: (params: ProjectAgentEvidenceReadRequest) => Promise<ProjectAgentEvidenceReadResult>;
   readonly projectAgentListSessions: (params?: { workspaceId?: string; includeMatterOwners?: boolean; foldMatterOwners?: boolean; status?: string; scope?: 'all' | 'active' | 'history'; category?: 'all' | 'settled' | 'canceled' | 'failed'; query?: string; cursor?: string; limit?: number }) => Promise<{ ok: boolean; code?: string; sessions?: readonly unknown[]; totalCount?: number; nextCursor?: string | null }>;

@@ -4,7 +4,7 @@ import { clientApi } from '../../clientApi';
 import { useInputRecoverySession, useInputRecoveryState } from './useInputRecovery';
 import { conversationInputKeys } from './inputRecoveryProjection';
 import { projectBotRecoveryStatus, projectInputWasReceived, type ProjectAgentSubmitInputResult } from '@peer-agent/protocol';
-import type { BotInputDeliveryRead, ProjectAgentActivity } from '@peer-agent/protocol';
+import type { BotInputDeliveryRead, DirectConversationRuntime, ProjectAgentActivity } from '@peer-agent/protocol';
 import { attachBotProcesses, isActivityRunning, mergeBotActivity, visibleBotActivity, activityFromConversationSnapshot } from './botActivityState';
 import { recoveryConversationRows } from './recoveryConversationRows.ts';
 import { awaitingInputAnswered, continuousReplyRows, type AwaitingBotInput } from './botReplyContinuity';
@@ -70,7 +70,7 @@ function familiarizeMessage(offer: FamiliarizeOffer, createdAt: string): BotChat
   };
 }
 
-export function useBotConversation(workspaceId: string, viewing = true, global = false) {
+export function useBotConversation(workspaceId: string, viewing = true, global = false, conversationId?: string) {
   const slot = useBotSwitchSlot(workspaceId);
   const generation = slot?.generation();
   const viewingRef = useRef(viewing);
@@ -80,13 +80,15 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     cards: slot?.read('cards')?.value,
     activity: slot?.read('activity')?.value,
     delivery: slot?.read('delivery')?.value,
+    threadRuntime: slot?.read('threadRuntime')?.value,
   }));
   const initial = warm.timeline?.anchor ?? warm.timeline?.latest;
   const initialMessages = () => warm.timeline?.anchor && warm.timeline.joinLatest
     ? [...warm.timeline.anchor.messages, ...warm.timeline.latest.messages] : initial?.messages ?? [];
   const [messages, setMessages] = useState<readonly BotChatMessage[]>(initialMessages);
   const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(() => readFamiliarizeOffer(warm.timeline?.latest.familiarizeOffer));
-  const session = useInputRecoverySession(workspaceId);
+  const session = useInputRecoverySession(workspaceId, 'desktop', conversationId);
+  const [threadRuntime, setThreadRuntime] = useState<DirectConversationRuntime | undefined>(warm.threadRuntime);
   useLayoutEffect(() => {
     if (!viewing && session.hasUnsavedChanges()) void session.flush();
   }, [session, viewing]);
@@ -107,8 +109,9 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     }),
     ...recovery.state.received.map(item => ({ ...item, state: 'received' as const })),
   ], [recovery.state.pending, recovery.state.received, recovery.state.sending, recovery.state.rejected, recovery.state.mutating]);
-  const pending = useMemo(() => mergePendingInputs(inputDelivery.pendingInputs ?? [], localPending),
-    [inputDelivery.pendingInputs, localPending]);
+  const pending = useMemo(() => mergePendingInputs(inputDelivery.pendingInputs ?? [], localPending,
+    conversationId ? { kind: 'direct', conversationId } : undefined),
+    [inputDelivery.pendingInputs, localPending, conversationId]);
   const [restoredNotice, setRestoredNotice] = useState<TranslationKey | null>(null);
   const [status, setStatus] = useState<BotConversationStatus>(initial ? 'ready' : 'loading');
   const [cards, setCards] = useState<readonly Record<string, unknown>[]>(() => warm.cards ?? []);
@@ -160,11 +163,11 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     let initializedRead = false;
     const pager = createConversationPager({
       seed: warm.timeline,
-      onHistoryReplaced: () => { if (slot?.generation() === generation) botSwitchViewCache.evict(workspaceId); },
+      onHistoryReplaced: () => { if (!conversationId && slot?.generation() === generation) botSwitchViewCache.evict(workspaceId); },
       read: async params => {
         const revision = activityEventRef.current;
         const delivery = !params.before ? slot?.begin('delivery') : undefined;
-        const result = await clientApi.projectAgentReadConversation({ workspaceId, ...params, presentationOnly: true, view: 'interactions' });
+        const result = await clientApi.projectAgentReadConversation({ workspaceId, conversationId, ...params, presentationOnly: true, view: 'interactions' });
         if (!result.ok) delivery?.fail(result.code);
         else if (delivery) delivery.commit({
           deliveryBlocker: result.deliveryBlocker, pendingInputs: result.pendingInputs,
@@ -177,6 +180,11 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
           timeline.commit({ latest: conversationDisplaySnapshot(result) });
         }
         if (active() && !params.before) {
+          if (result.threadRuntime) {
+            const next = result.threadRuntime;
+            slot?.begin('threadRuntime').commit(next);
+            setThreadRuntime(previous => conversationValuesEqual(previous, next) ? previous : next);
+          }
           setRuntimeRecovery(result.recovery ?? null);
           setRecoveryAttention(result.recoveryAttention === true);
           // Blockers are independent of transcript availability. Queue errors retain the last receipt list.
@@ -229,7 +237,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     const cardRefresh = createConversationRefresh(async () => {
       const cardTicket = slot?.begin('cards');
       try {
-        const result = await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
+        const result = conversationId ? { ok: true, cards: [] } : await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
         if (result.ok) cardTicket?.commit(result.cards ?? []);
         else cardTicket?.fail(result.code);
         if (!active()) return;
@@ -256,7 +264,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         setVerified(true);
         setCatchUpRequired(false);
         const tip = pager.latestMessageId();
-        if (viewingRef.current && initializedRead && tip && tip !== previousTip) {
+        if (!conversationId && viewingRef.current && initializedRead && tip && tip !== previousTip) {
           void clientApi.projectAgentMarkRead({ workspaceId }).catch(() => {});
         }
         previousTip = tip;
@@ -301,7 +309,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
       offFacts?.();
       offActivity?.();
     };
-  }, [dropEchoed, workspaceId, slot, generation, readingIdentity, warm.timeline]);
+  }, [dropEchoed, workspaceId, conversationId, slot, generation, readingIdentity, warm.timeline]);
 
   const loadOlder = useCallback(async () => {
     const pager = pagerRef.current;
@@ -324,12 +332,19 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
   const received = useCallback((result: ProjectAgentSubmitInputResult, ticket: number) => {
     const input = result.input;
     if (generationRef.current === ticket && input && projectInputWasReceived(result, workspaceId, input.inputId)) {
+      if (input.lockedRuntime) {
+        const locked = input.lockedRuntime;
+        setThreadRuntime(previous => ({
+          ...previous, conversationId: previous?.conversationId ?? conversationId,
+          runtimeState: 'locked', lockedRuntime: locked,
+        }));
+      }
       setAwaitingInputs(current => [...current.filter(item => item.inputId !== input.inputId), {
         inputId: input.inputId, ...(!result.ok ? { deliveryIssue: true } : {}),
       }]);
     }
     return result;
-  }, [workspaceId]);
+  }, [conversationId, workspaceId]);
   const clearRestoredNotice = useCallback(() => setRestoredNotice(null), []);
   const send = useCallback(async (_text?: string, quoteRefs: readonly string[] = []) => {
     const ticket = generationRef.current;
@@ -367,9 +382,10 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
 
   useEffect(() => { if (!isActivityRunning(activity)) setStopping(false); }, [activity]);
 
-  const offered = useMemo(() => !global && familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
+  const handedOff = Boolean(threadRuntime?.lockedRuntime?.handoffOrigin);
+  const offered = useMemo(() => !global && !handedOff && familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
     ? [...decorated, familiarizeMessage(familiarizeOffer, decorated[decorated.length - 1]?.createdAt || '')]
-    : decorated, [global, familiarizeOffer, decorated, pending.length]);
+    : decorated, [global, handedOff, familiarizeOffer, decorated, pending.length]);
   const shown = useMemo(() => hideAcknowledgedQuestions(applyOptimistic(offered, pending)), [offered, pending]);
   const historyRows = useMemo(() => {
     const projected = projectConversationRows(shown, projectionRef.current);
@@ -399,6 +415,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
 
   return {
     status,
+    threadRuntime,
     actionsReady: cardsVerified && verified,
     deliveryVerified: verified,
     readingIdentity, historyRevision,

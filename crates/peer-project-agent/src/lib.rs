@@ -122,6 +122,7 @@ pub use global_preferences::{
     GlobalBotPreferences, GlobalBotPreferencesPatch, global_bot_preferences,
     update_global_bot_preferences,
 };
+pub use host::ConversationHandoffRequest;
 pub use host::{
     FAMILIARIZE_READ_CAPABILITIES, FamiliarizeKind, ForegroundTickReport, HostTickReport,
     InputsConsumedListener, LeaseStatus, MaintenanceReport, NativeProjectHost,
