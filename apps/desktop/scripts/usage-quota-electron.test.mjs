@@ -12,6 +12,7 @@ function installUsageFixture() {
   const locale = params.get('lang') || 'zh-CN';
   const alert = view === 'alert';
   const unopted = view === 'unopted';
+  const noBudget = view === 'no-budget';
   const observedAt = new Date().toISOString();
   const reset = minutes => String(Math.floor(Date.now() / 1000 + minutes * 60));
   const fixture = { calls: [], maxChannels: 0, activeChannels: 0, timers: [], hold: false };
@@ -35,7 +36,7 @@ function installUsageFixture() {
   });
   const providers = [
     provider('Codex', 'codex', 'oauth_chatgpt'), provider('Claude Code', 'claude-code', 'api_key'),
-    { ...provider('Peer', 'peer', 'api_key'), spendBudget: { enabled: true } },
+    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: !noBudget } },
     provider('DeepSeek', 'deepseek', 'api_key'),
     provider('Test channel', 'empty', 'api_key'),
     { ...provider('DeepSeek', 'deepseek', 'api_key'), id: 'deepseek::second-model' },
@@ -45,12 +46,12 @@ function installUsageFixture() {
   };
   const l1 = {
     source: 'peer', status: 'observed', freshness: 'current', observedAt,
-    coverage: { files: 1, scannedBytes: 0, damagedLines: 0, gaps: 0, partial: false },
+    coverage: { files: 1, scannedBytes: 0, damagedLines: 918, gaps: 0, partial: true },
     page: { rows: [], totals: {}, nextOffset: null },
   };
   const unavailable = { status: 'unavailable', freshness: 'unavailable' };
   const bucket = (tokens, sessions, cost) => ({
-    inputTokens: tokens, totalTokens: tokens, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    inputTokens: tokens * 0.2, totalTokens: tokens, outputTokens: tokens * 0.15, cacheReadTokens: tokens * 0.65, cacheWriteTokens: 0,
     sessions, observations: sessions * 2, estimatedCostUsd: cost, missingPrices: cost === null ? sessions * 2 : 0,
   });
   const activity = [
@@ -60,12 +61,12 @@ function installUsageFixture() {
     [68,52,48], [92,76,54], [115,98,72], [188,164,95], [240,205,112], [135,118,66],
   ];
   const makeDays = logs => activity.map(([peer, codex, claude], i) => {
-    const bySource = { peer: bucket(peer * 8000, Math.max(1, Math.round(peer / 30)), peer * 0.021) };
-    if (logs.includes('codex')) bySource.codex = bucket(codex * 8000, Math.round(codex / 38), codex * 0.051);
+    const bySource = { peer: bucket(peer * 280000, Math.max(1, Math.round(peer / 30)), peer * 0.021) };
+    if (logs.includes('codex')) bySource.codex = bucket(codex * 420000, Math.round(codex / 38), codex * 0.051);
     if (logs.includes('claude_code')) {
       const cost = i % 4 !== 0 ? claude * 0.032 : null;
       bySource.claude_code = {
-        ...bucket(claude * 8000, Math.round(claude / 45), cost),
+        ...bucket(claude * 110000, Math.round(claude / 45), cost),
         estimatedCostUsd: null,
         subscriptionEquivalentByCurrency: cost === null ? {} : { USD: cost },
       };
@@ -82,7 +83,7 @@ function installUsageFixture() {
       ? { USD: subscriptionCosts.reduce((sum, amount) => sum + amount, 0) } : {};
     const all = Object.values(bySource);
     return {
-      date: new Date(Date.UTC(2026, 10, 6 + i)).toISOString().slice(0, 10),
+      date: new Date(Date.UTC(2026, 10, 7 + i)).toISOString().slice(0, 10),
       totalTokens: all.reduce((sum, item) => sum + item.totalTokens, 0),
       estimatedCostUsd: apiActualByCurrency.USD,
       apiActualByCurrency, subscriptionEquivalentByCurrency,
@@ -97,7 +98,7 @@ function installUsageFixture() {
       window: { window: name, remainingPercent, resetsAt: reset(minutes), runtimeKind },
     });
     if (groupId === 'codex') return unopted ? [] : [
-      window('weekly', alert ? 14 : 91, 7380, 'codex'), window('5h', alert ? 22 : 84, 138, 'codex'),
+      window('5h', alert ? 22 : 82, 194, 'codex'), window('weekly', alert ? 14 : 91, 7380, 'codex'),
     ];
     if (groupId === 'claude-code') return unopted ? [] : [
       window('session', alert ? 36 : 96, 184, 'claude_code'), window('weekly', alert ? 41 : 78, 5940, 'claude_code'),
@@ -136,6 +137,10 @@ function installUsageFixture() {
     usageGetSnapshot: async query => {
       fixture.calls.push(query);
       const group = query.filters?.groupId;
+      if (!group && fixture.failNextGlobal) {
+        fixture.failNextGlobal = false;
+        throw new Error('temporary usage read failure');
+      }
       if (group) {
         fixture.activeChannels++;
         fixture.maxChannels = Math.max(fixture.activeChannels, fixture.maxChannels);
@@ -144,10 +149,10 @@ function installUsageFixture() {
       }
       const { localLogs = [] } = query;
       const windows = quotas(group);
-      const l4 = group === 'peer' ? {
+      const l4 = group === 'peer' && !noBudget ? {
         status: 'observed', currency: 'USD',
         warning: alert ? 'local_budget_warning' : null,
-        budget: { localBudget: { estimatedSpendUsd: alert ? '86' : '43', effectiveLimitUsd: '100', percentUsed: alert ? 86 : 43, coverage: 'complete' } },
+        budget: { localBudget: { estimatedSpendUsd: alert ? '43' : '14.82', effectiveLimitUsd: '50', percentUsed: alert ? 86 : 29.64, coverage: 'complete' } },
       } : group === 'deepseek' ? {
         status: 'unavailable', vendor: { status: 'observed', balances: [{ currency: 'CNY', total: '186.20' }] },
       } : unavailable;
@@ -190,46 +195,67 @@ function modalMetrics() {
   const body = modal.querySelector('.usage-quota-content');
   const { x, y, width, height } = modal.getBoundingClientRect();
   const border = el => [...['Top', 'Right', 'Bottom', 'Left']].map(side => parseFloat(getComputedStyle(el)[`border${side}Width`]));
-  const cards = [...modal.querySelectorAll('.usage-quota-item, .usage-quota-nav-row, .usage-quota-nav-value, .usage-quota-activity, .usage-quota-opt-in')];
-  const bar = modal.querySelector('.usage-quota-day span');
   const grid = modal.querySelector('.usage-quota-grid');
-  const rim = modal.querySelector('.usage-quota-ring svg:not(.peer-icon)');
+  const chart = modal.querySelector('.usage-quota-bars');
+  const ring = modal.querySelector('.usage-quota-ring svg');
   const g = el => getComputedStyle(el);
   const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
   const draw = canvas.getContext('2d', { willReadFrequently: true });
-  function luminance(color) {
-    draw.fillStyle = color;
-    draw.fillRect(0, 0, 1, 1);
+  function luminance() {
     const linear = [...draw.getImageData(0, 0, 1, 1).data].slice(0, 3).map(channel => {
       const value = channel / 255;
       return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
   }
-  const contrast = (text, paper) => {
-    const pair = [luminance(text), luminance(paper)].sort((a, b) => b - a);
-    return (pair[0] + 0.05) / (pair[1] + 0.05);
-  };
-  const background = g(modal).backgroundColor;
-  const navBackground = g(modal.querySelector('.usage-quota-nav')).backgroundColor;
+  function contrast(el) {
+    const surfaces = [];
+    for (let node = el; node; node = node.parentElement) {
+      surfaces.unshift(g(node).backgroundColor);
+      if (node === modal) break;
+    }
+    draw.clearRect(0, 0, 1, 1);
+    for (const surface of surfaces) {
+      draw.fillStyle = surface;
+      draw.fillRect(0, 0, 1, 1);
+    }
+    const background = luminance();
+    draw.fillStyle = g(el).color;
+    draw.fillRect(0, 0, 1, 1);
+    const foreground = luminance();
+    return (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05);
+  }
+  const textContrast = [...modal.querySelectorAll('*')].filter(el => el instanceof HTMLElement
+    && el.getClientRects().length && g(el).visibility === 'visible'
+    && [...el.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim()))
+    .map(el => ({ text: el.textContent.trim().slice(0, 55), ratio: contrast(el) }));
+  const segment = chart.querySelector('.usage-quota-day span');
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:absolute;border-radius:var(--ui-radius-modal)';
+  modal.append(probe);
+  const modalRadiusToken = g(probe).borderRadius;
+  probe.remove();
   return {
     viewport: { width: innerWidth, height: innerHeight }, rect: { x, y, width, height },
-    shellBorder: border(modal), radius: g(modal).borderRadius, innerBorders: cards.map(border), paper: background,
-    divider: border(modal.querySelector('.usage-quota-divider')),
+    shellBorder: border(modal), radius: g(modal).borderRadius, modalRadiusToken,
+    paper: g(modal).backgroundColor,
     rail: modal.querySelector('.usage-quota-nav').getBoundingClientRect().width,
     bodyOverflow: body.scrollHeight - body.clientHeight,
-    barHeight: bar?.getBoundingClientRect().height,
+    plotHeight: chart.getBoundingClientRect().height,
     rows: modal.querySelectorAll('.usage-quota-item').length,
-    statusHeights: [...modal.querySelectorAll('.usage-quota-item-status')].map(node => node.getBoundingClientRect().height),
-    gridColumns: grid && g(grid).gridTemplateColumns,
-    ring: rim && { width: rim.getBoundingClientRect().width, height: rim.getBoundingClientRect().height },
+    gridColumns: g(grid).gridTemplateColumns,
+    ring: ring && { width: ring.getBoundingClientRect().width, height: ring.getBoundingClientRect().height },
     bars: modal.querySelectorAll('.usage-quota-day').length,
-    contrast: [
-      ...[...modal.querySelectorAll('.usage-quota-header h3, .usage-quota-sync span, .usage-quota-item-status strong, .usage-quota-provenance span')]
-        .map(el => contrast(g(el).color, background)),
-      ...[...modal.querySelectorAll('.usage-quota-nav-row small, .usage-quota-nav-value, .usage-quota-total > span')]
-        .map(el => contrast(g(el).color, navBackground)),
-    ],
+    xTicks: modal.querySelectorAll('.usage-quota-x-axis span').length,
+    gridLines: modal.querySelectorAll('.usage-quota-grid-lines i').length,
+    segmentRadius: segment && g(segment).borderRadius,
+    stackGap: g(segment?.parentElement ?? chart).gap,
+    titleOutline: g(modal.querySelector('[data-overlay-autofocus]')).outlineStyle,
+    minContrast: Math.min(...textContrast.map(item => item.ratio)),
+    lowContrast: textContrast.filter(item => item.ratio < 4.5),
+    debugOccurrences: [...modal.innerText.matchAll(/L1 账本|L2|损坏行|不含 .* 条未定价/g)].length,
+    percentageCapsules: [...modal.querySelectorAll('.usage-quota-nav-value')].map(el => el.innerText),
   };
 }
 
@@ -242,11 +268,20 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   );
   await page.setViewportSize({ width: 1280, height: 800 });
   const output = process.env.PEER_CRAFT_SCREENSHOTS;
-  if (output) await mkdir(output, { recursive: true });
+  const cdp = output ? await page.context().newCDPSession(page) : undefined;
+  if (output && cdp) {
+    await mkdir(output, { recursive: true });
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+  }
   const capture = async name => {
-    if (!output) return;
-    const png = await page.screenshot({ path: path.join(output, name), animations: 'disabled', scale: 'css' });
-    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1280, 800]);
+    if (!output || !cdp) return;
+    const { data } = await cdp.send('Page.captureScreenshot', {
+      format: 'png', fromSurface: true, captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 1280, height: 800, scale: 1 },
+    });
+    const png = Buffer.from(data, 'base64');
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2560, 1600]);
+    await writeFile(path.join(output, name), png);
   };
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const metrics = {};
@@ -272,56 +307,64 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   async function show() {
     await click(trigger);
     await modal.waitFor();
-    await modal.locator('.usage-quota-refresh:enabled').waitFor();
+    await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
   }
   async function saveModal(name, expectedRows) {
-    await capture(name);
     const dimensions = await page.evaluate(modalMetrics);
     metrics[name] = dimensions;
-    assert.equal(dimensions.rect.width, 786);
-    assert.equal(dimensions.rect.height, 548);
+    assert.equal(dimensions.rect.width, 824);
+    assert.ok(dimensions.rect.height >= 516 && dimensions.rect.height <= 580, JSON.stringify(dimensions));
     assert.equal(dimensions.rect.x + dimensions.rect.width / 2, dimensions.viewport.width / 2);
     assert.equal(dimensions.rect.y + dimensions.rect.height / 2, dimensions.viewport.height / 2);
     assert.deepEqual(dimensions.shellBorder, [1, 1, 1, 1]);
-    assert.deepEqual(dimensions.divider, [1, 0, 0, 0]);
-    assert.equal(dimensions.rail, 204);
-    assert.equal(dimensions.radius, '14px');
+    assert.equal(dimensions.rail, 218);
+    assert.equal(dimensions.radius, dimensions.modalRadiusToken);
     assert.equal(dimensions.rows, expectedRows);
-    assert.ok(dimensions.statusHeights.every(height => height <= 18));
     assert.equal(dimensions.bodyOverflow, 0);
-    assert.ok(dimensions.innerBorders.flat().every(width => width === 0));
-    assert.ok(dimensions.contrast.every(ratio => ratio >= 4.5), JSON.stringify(dimensions.contrast));
+    assert.deepEqual(dimensions.lowContrast, []);
+    assert.equal(dimensions.debugOccurrences, 0);
     assert.equal(dimensions.bars, 30);
-    if (expectedRows) {
-      assert.equal(dimensions.gridColumns.split(' ').length, 2);
-      assert.ok(dimensions.barHeight >= 2);
-      assert.deepEqual(dimensions.ring, { width: 44, height: 44 });
+    assert.equal(dimensions.xTicks, 3);
+    assert.equal(dimensions.gridLines, 3);
+    assert.equal(dimensions.gridColumns.split(' ').length, 2);
+    assert.equal(dimensions.titleOutline, 'none');
+    assert.deepEqual(dimensions.ring, { width: 44, height: 44 });
+    if (dimensions.segmentRadius) {
+      assert.equal(dimensions.segmentRadius, '2.5px');
+      assert.equal(dimensions.stackGap, '1.5px');
     }
+    await capture(name);
   }
 
-  for (const [theme, suffix] of [['light', 'light'], ['dark', 'dark']]) {
+  for (const theme of ['light', 'dark']) {
     await ready('overview', theme);
     const closed = await page.evaluate(footerMetrics);
-    const closedName = `${theme === 'light' ? '01' : '02'}-shell-footer-${suffix}.png`;
-    metrics[closedName] = closed;
     assert.equal(closed.shell.width, 240);
     assert.equal(closed.usage.width, 26);
     assert.equal(await page.locator('.bot-usage-alert').count(), 0);
     assert.equal(await page.evaluate(() => window.usageFixture.calls.length), 0);
-    await capture(closedName);
     await show();
-    await modal.locator('.usage-quota-balance-total').getByText(/¥186\.20/).waitFor();
-    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).getByText(/\$.*¥/).waitFor();
-    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }).getByText(/≈.*订阅折算/).waitFor();
-    await modal.getByText('定价目录 2026-12-05 · models.dev + genai-prices').waitFor();
-    await saveModal(`${theme === 'light' ? '01' : '02'}-modal-overview-multi-currency-${suffix}.png`, 6);
-    if (theme === 'dark') {
+    const rail = modal.locator('.usage-quota-total');
+    assert.match(await rail.innerText(), /\$.*\n\+ ¥.*订阅参考 ≈ \$/);
+    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).getByText('70%', { exact: true }).waitFor();
+    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }).getByText('82%', { exact: true }).waitFor();
+    await click(modal.getByRole('button', { name: 'Tokens', exact: true }));
+    await saveModal(`quota-modal-overview-${theme}.png`, 7);
+    if (theme === 'light') {
+      await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }));
+      await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+      await modal.getByText('Peer 内置引擎 · 渠道预算与余额').waitFor();
+      await modal.locator('.usage-quota-item').filter({ hasText: 'Prompt 缓存命中率' }).getByText('76%', { exact: true }).waitFor();
+      await modal.getByText('余 $35.18 / $50.00').waitFor();
+      await modal.locator('.usage-quota-item').getByText('¥186.20', { exact: true }).waitFor();
+      await saveModal('quota-modal-peer-light.png', 3);
+    } else {
       await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
-      await modal.getByText('按统一模型目录 API 标价折算（订阅制参考）', { exact: true }).waitFor();
       await click(modal.getByRole('button', { name: '费用', exact: true }));
+      await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+      await modal.getByText('Codex CLI · 官方订阅窗口与活动').waitFor();
       await modal.locator('.usage-quota-cost-stack span').first().waitFor();
-      await modal.locator('.usage-quota-refresh:enabled').waitFor();
-      await saveModal('04-modal-codex-equivalent-dark.png', 2);
+      await saveModal('quota-modal-codex-dark.png', 3);
     }
   }
   await ready('alert', 'light');
@@ -336,15 +379,39 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   assert.equal(await page.locator('.bot-usage-alert').count(), 1);
   const tooltip = modal.getByRole('tooltip');
   await tooltip.getByText('API 实耗', { exact: true }).waitFor();
-  await tooltip.getByText('订阅折算', { exact: true }).waitFor();
-  await tooltip.getByText(/缺价计数 \d+/).waitFor();
+  await tooltip.getByText('订阅折算参考', { exact: true }).waitFor();
   assert.match(await tooltip.innerText(), /¥/);
-  await saveModal('03-modal-cost-tooltip-light.png', 6);
+  assert.match(await modal.locator('.usage-quota-readout').innerText(), /Codex.*Claude Code/);
+  await modal.locator('.usage-quota-day').nth(20).dispatchEvent('pointerout', { pointerType: 'mouse', bubbles: true });
+  const methodology = modal.locator('.usage-quota-methodology');
+  await methodology.focus();
+  const explanation = page.getByRole('tooltip').filter({ hasText: '定价目录 2026-12-05' });
+  await explanation.waitFor();
+  assert.match(await explanation.innerText(), /暂?无价格.*部分覆盖.*设置 → 使用统计/);
+  const day = modal.locator('.usage-quota-day').nth(20);
+  await day.focus();
+  // Electron's macOS native key dispatch waits for an active window. The
+  // hidden fixture dispatches keyboard events through the real renderer.
+  await day.dispatchEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelectorAll('.usage-quota-day')[21]), true);
+  const focus = await modal.locator('.usage-quota-day').nth(21).evaluate(el => {
+    const { outlineColor, outlineStyle } = getComputedStyle(el);
+    const canvas = document.createElement('canvas').getContext('2d');
+    canvas.fillStyle = outlineColor;
+    canvas.fillRect(0, 0, 1, 1);
+    const rgb = [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    return { outlineStyle, chroma: Math.max(...rgb) - Math.min(...rgb) };
+  });
+  assert.deepEqual(focus, { outlineStyle: 'solid', chroma: 0 });
+  metrics.keyboardChartFocus = focus;
   await modal.getByRole('combobox', { name: '图表币种' }).selectOption('CNY');
   assert.equal(await modal.locator('[data-cost-basis="subscriptionEquivalentByCurrency"]').count(), 0);
-  await modal.evaluate(dialog => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  const close = modal.getByRole('button', { name: '关闭', exact: true });
+  await close.focus();
+  await close.dispatchEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
   await modal.waitFor({ state: 'detached' });
   assert.ok(await trigger.evaluate(button => document.activeElement === button));
+  metrics.escapeFocusRestored = true;
   // Let the shared Overlay's exit and focus-restoration work settle.
   await page.waitForTimeout(250);
   const idleStart = await page.evaluate(readIdle);
@@ -380,33 +447,62 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await click(trigger);
   await page.waitForFunction(() => window.usageFixture.activeChannels === 4);
   await page.evaluate(() => window.usageFixture.rotateCodex());
-  await modal.locator('.usage-quota-refresh:enabled').waitFor();
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
   assert.equal(await modal.locator('.usage-quota-item').filter({ hasText: 'Codex' }).count(), 0);
   assert.equal(await modal.locator('.usage-quota-item').filter({ hasText: 'Claude Code' }).count(), 2);
   metrics.changedAccount = { staleCodexWindows: 0, currentClaudeWindows: 2 };
+  await page.evaluate(() => { window.usageFixture.failNextGlobal = true; });
+  const refresh = modal.getByRole('button', { name: '刷新配额' });
+  await refresh.focus();
+  await click(refresh);
+  await modal.getByText('上次读取的数据，请刷新').waitFor();
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+  assert.ok(await refresh.evaluate(button => document.activeElement === button));
+  await click(refresh);
+  await modal.getByText('上次读取的数据，请刷新').waitFor({ state: 'hidden' });
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+  assert.ok(await refresh.evaluate(button => document.activeElement === button));
+  metrics.readFailure = { previousDataMarkedStale: true, refreshRecovered: true, focusRetained: true };
+  await click(close);
+  await modal.waitFor({ state: 'detached' });
 
   await ready('unopted', 'dark');
   await show();
   await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
   await modal.getByText('尚未开启 Codex 本机日志读取').waitFor();
-  await modal.locator('.usage-quota-refresh:enabled').waitFor();
-  await saveModal('06-modal-unoptin-dark.png', 0);
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+  assert.equal(await modal.locator('.usage-quota-ring').filter({ hasText: '—' }).count(), 2);
+  assert.equal(await modal.locator('.usage-quota-ring-arc').count(), 0);
   await click(modal.getByRole('button', { name: '开启本机统计' }));
   await modal.getByText('尚未开启 Codex 本机日志读取').waitFor({ state: 'hidden' });
   assert.equal(await page.evaluate(() => localStorage.getItem('peer.usage.local-logs')), '["codex"]');
-  await modal.getByRole('combobox').selectOption('7d');
+  await modal.locator('.usage-quota-period select').selectOption('7d');
   await page.waitForFunction(() => document.querySelectorAll('.usage-quota-day').length === 7);
-  await modal.getByRole('combobox').selectOption('daily');
+  await modal.locator('.usage-quota-period select').selectOption('daily');
   await page.waitForFunction(() => document.querySelectorAll('.usage-quota-day').length === 1);
-  await click(modal.locator('.usage-quota-refresh:enabled'));
+  await click(modal.locator('.usage-quota-refresh[aria-disabled="false"]'));
   await page.waitForFunction(() => window.usageFixture.calls.some(query => query.includeDaily && query.refreshSubscription && query.refreshVendor));
-  await click(modal.getByRole('button', { name: '预算与统计设置' }));
+  await click(modal.getByRole('button', { name: '完整统计与预算' }));
   await modal.waitFor({ state: 'detached' });
   await click(page.getByRole('button', { name: '数据源', exact: true }));
   await page.getByRole('switch', { name: 'Codex 本机日志' }).waitFor();
   assert.equal(await page.getByRole('switch', { name: 'Codex 本机日志' }).getAttribute('aria-checked'), 'true');
   await click(page.getByRole('switch', { name: 'Codex 本机日志' }));
   assert.equal(await page.evaluate(() => localStorage.getItem('peer.usage.local-logs')), '[]');
+
+  await ready('no-budget', 'light');
+  await show();
+  await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }));
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+  const setup = modal.getByRole('button', { name: '设置月度预算' });
+  await setup.waitFor();
+  await modal.locator('.usage-quota-item').filter({ hasText: 'Prompt 缓存命中率' }).getByText('76%', { exact: true }).waitFor();
+  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).locator('.usage-quota-nav-value').count(), 0);
+  await click(setup);
+  await modal.waitFor({ state: 'detached' });
+  await click(page.getByRole('button', { name: '数据源', exact: true }));
+  await page.getByRole('switch', { name: 'Codex 本机日志' }).waitFor();
+  metrics.budgetFallback = { percentFromCache: 76, budgetPillAbsent: true, settingsOpened: true };
 
   for (const locale of ['zh-CN', 'en-US']) {
     for (const [view, theme] of [['update', 'light'], ['install', 'light'], ['update', 'dark'], ['install', 'dark']]) {
@@ -420,7 +516,6 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
       assert.ok(footer.version.right <= footer.upgrade.x, details);
       assert.ok(footer.version.scrollWidth <= footer.version.clientWidth, details);
       assert.ok(footer.upgrade.right <= footer.footer.right, details);
-      await capture(`${name}.png`);
     }
   }
   metrics.pageErrors = errors;
