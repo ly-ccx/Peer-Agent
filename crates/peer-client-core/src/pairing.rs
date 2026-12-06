@@ -61,7 +61,7 @@ pub enum HostEndpoint {
 }
 
 impl HostEndpoint {
-    pub(crate) fn validate(&self) -> bool {
+    pub fn validate(&self) -> bool {
         match self {
             Self::LanMdns { service } => service == LAN_SERVICE,
             Self::DirectTls { uri } | Self::Relay { uri } => {
@@ -222,6 +222,8 @@ pub struct DeviceGrant {
     grant_id: Uuid,
     host_id: String,
     device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
     host_ed25519_pub_key: [u8; 32],
     host_noise_public_key: [u8; 32],
     device_key: HardwarePublicKey,
@@ -259,6 +261,9 @@ impl DeviceGrant {
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
+    pub fn device_name(&self) -> &str {
+        self.device_name.as_deref().unwrap_or(self.device_id())
+    }
     pub fn endpoints(&self) -> &[HostEndpoint] {
         &self.candidate_endpoints
     }
@@ -285,6 +290,10 @@ impl DeviceGrant {
         }
         if !valid_id(&grant.host_id)
             || !valid_device_id(&grant.device_id)
+            || grant
+                .device_name
+                .as_deref()
+                .is_some_and(|name| !valid_device_name(name))
             || !valid_endpoints(grant.endpoints())
         {
             return Err(Error::Invalid);
@@ -324,6 +333,8 @@ impl HandshakeRequest {
 #[serde(deny_unknown_fields)]
 struct DeviceProof {
     device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
     device_key: HardwarePublicKey,
     biometric_key: Option<HardwarePublicKey>,
     signature: Vec<u8>,
@@ -331,6 +342,16 @@ struct DeviceProof {
 
 impl DeviceProof {
     fn challenge(&self, hash: &[u8]) -> Result<Vec<u8>> {
+        if let Some(name) = &self.device_name {
+            return encode(&(
+                "peer.device-proof.v2",
+                hash,
+                &self.device_id,
+                name,
+                &self.device_key,
+                &self.biometric_key,
+            ));
+        }
         encode(&(
             "peer.device-proof.v1",
             hash,
@@ -342,6 +363,10 @@ impl DeviceProof {
 
     fn verify(&self, hash: &[u8]) -> Result<()> {
         if !valid_device_id(&self.device_id)
+            || self
+                .device_name
+                .as_deref()
+                .is_some_and(|name| !valid_device_name(name))
             || self.biometric_key.as_ref() == Some(&self.device_key)
         {
             return Err(Error::Authentication);
@@ -352,6 +377,10 @@ impl DeviceProof {
         self.device_key
             .verify(&self.challenge(hash)?, &self.signature)
     }
+}
+
+fn valid_device_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
 enum ClientAdmission {
@@ -474,9 +503,18 @@ impl ClientConfirmation {
 
     /// For initial pairing, the fingerprint must be confirmed by the mobile user.
     pub fn prove(
+        self,
+        key_store: &dyn HardwareKeyStore,
+        confirmation: Option<&str>,
+    ) -> Result<(ClientAwaitingGrant, Vec<u8>)> {
+        self.prove_with_name(key_store, confirmation, None)
+    }
+
+    pub fn prove_with_name(
         mut self,
         key_store: &dyn HardwareKeyStore,
         confirmation: Option<&str>,
+        device_name: Option<String>,
     ) -> Result<(ClientAwaitingGrant, Vec<u8>)> {
         if matches!(self.admission, ClientAdmission::Pairing(_))
             && confirmation != Some(self.fingerprint().as_str())
@@ -485,6 +523,7 @@ impl ClientConfirmation {
         }
         let mut proof = DeviceProof {
             device_id: self.device_id,
+            device_name,
             device_key: key_store.public_key()?,
             biometric_key: key_store.biometric_public_key()?,
             signature: Vec::new(),
@@ -557,6 +596,7 @@ fn new_grant(
         grant_id,
         host_id: offer.host_id.clone(),
         device_id: proof.device_id,
+        device_name: proof.device_name,
         host_ed25519_pub_key: offer.host_ed25519_pub_key,
         host_noise_public_key: offer.host_noise_public_key,
         device_key: proof.device_key,
@@ -653,8 +693,77 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> 
     serde_json::from_slice(bytes).map_err(|_| Error::Invalid)
 }
 
+/// Trusted host persistence. Insert must atomically reject reused pairing IDs
+/// and duplicate active devices. Reads must exclude revoked credentials.
+pub trait HostGrantStore: Send {
+    fn get_by_grant(&self, host_id: &str, grant_id: Uuid) -> Result<Option<DeviceGrant>>;
+    fn get_by_device(&self, host_id: &str, device_id: &str) -> Result<Option<DeviceGrant>>;
+    fn is_active(&self, host_id: &str, grant_id: Uuid) -> Result<bool> {
+        Ok(self.get_by_grant(host_id, grant_id)?.is_some())
+    }
+    fn insert(&mut self, pairing_id: Uuid, grant: &DeviceGrant, now_ms: u64) -> Result<()>;
+    fn revoke(&mut self, host_id: &str, device_id: &str) -> Result<Option<Uuid>>;
+}
+
+struct SqliteGrantStore(Connection);
+
+impl HostGrantStore for SqliteGrantStore {
+    fn get_by_grant(&self, host_id: &str, grant_id: Uuid) -> Result<Option<DeviceGrant>> {
+        let blob = self.0.query_row(
+            "SELECT credential FROM peer_device_grants WHERE grant_id=?1 AND host_id=?2 AND revoked=0",
+            params![grant_id.to_string(), host_id], |row| row.get::<_, Vec<u8>>(0),
+        ).optional()?;
+        blob.map(|bytes| DeviceGrant::import_credential(&Zeroizing::new(bytes)))
+            .transpose()
+    }
+
+    fn get_by_device(&self, host_id: &str, device_id: &str) -> Result<Option<DeviceGrant>> {
+        let blob = self.0.query_row(
+            "SELECT credential FROM peer_device_grants WHERE host_id=?1 AND device_id=?2 AND revoked=0",
+            params![host_id, device_id], |row| row.get::<_, Vec<u8>>(0),
+        ).optional()?;
+        blob.map(|bytes| DeviceGrant::import_credential(&Zeroizing::new(bytes)))
+            .transpose()
+    }
+
+    fn is_active(&self, host_id: &str, grant_id: Uuid) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_device_grants WHERE grant_id=?1 AND host_id=?2 AND revoked=0)",
+            params![grant_id.to_string(), host_id], |row| row.get(0),
+        )?)
+    }
+
+    fn insert(&mut self, pairing_id: Uuid, grant: &DeviceGrant, _now_ms: u64) -> Result<()> {
+        let credential = grant.export_credential()?;
+        if self.0.execute(
+            "INSERT INTO peer_device_grants(grant_id,host_id,device_id,pairing_id,credential)
+             VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            params![
+                grant.id().to_string(),
+                grant.host_id(),
+                grant.device_id(),
+                pairing_id.to_string(),
+                &*credential
+            ],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn revoke(&mut self, host_id: &str, device_id: &str) -> Result<Option<Uuid>> {
+        let id = self.0.query_row(
+            "UPDATE peer_device_grants SET revoked=1, credential=x'' WHERE host_id=?1 AND device_id=?2 AND revoked=0 RETURNING grant_id",
+            params![host_id, device_id], |row| row.get::<_, String>(0),
+        ).optional()?;
+        id.map(|value| Uuid::parse_str(&value).map_err(|_| Error::Invalid))
+            .transpose()
+    }
+}
+
 struct RegistryState {
-    db: Connection,
+    store: Box<dyn HostGrantStore>,
     offers: HashMap<Uuid, PairingPayload>,
     leases: HashMap<Uuid, watch::Sender<bool>>,
 }
@@ -681,11 +790,22 @@ impl HostPairingRegistry {
              CREATE UNIQUE INDEX IF NOT EXISTS peer_one_active_grant
                ON peer_device_grants(host_id, device_id) WHERE revoked=0;",
         )?;
+        Self::with_store(host_id, identity, Box::new(SqliteGrantStore(db)))
+    }
+
+    pub fn with_store(
+        host_id: String,
+        identity: HostIdentity,
+        store: Box<dyn HostGrantStore>,
+    ) -> Result<Self> {
+        if !valid_id(&host_id) {
+            return Err(Error::Invalid);
+        }
         Ok(Self {
             host_id,
             identity: Arc::new(identity),
             state: Arc::new(Mutex::new(RegistryState {
-                db,
+                store,
                 offers: HashMap::new(),
                 leases: HashMap::new(),
             })),
@@ -727,6 +847,27 @@ impl HostPairingRegistry {
         Ok(offer)
     }
 
+    pub fn offer_relay_access(&self, id: Uuid, now_ms: u64) -> Result<RelayAccess> {
+        let state = self.state.lock().map_err(|_| Error::Offline)?;
+        let offer = state.offers.get(&id).ok_or(Error::PairingUnavailable)?;
+        if now_ms >= offer.expires_at_ms {
+            return Err(Error::Expired);
+        }
+        offer.relay_access()
+    }
+
+    pub fn discard_offer(&self, id: Uuid) {
+        if let Ok(mut state) = self.state.lock() {
+            state.offers.remove(&id);
+        }
+    }
+
+    pub fn discard_offers(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.offers.clear();
+        }
+    }
+
     pub fn receive(
         &self,
         request: HandshakeRequest,
@@ -744,11 +885,10 @@ impl HostPairingRegistry {
                 ClientAdmission::Pairing(offer.clone())
             }
             HandshakeAdmission::Reconnect(id) => {
-                let bytes = Zeroizing::new(state.db.query_row(
-                    "SELECT credential FROM peer_device_grants WHERE grant_id=?1 AND host_id=?2 AND revoked=0",
-                    params![id.to_string(), self.host_id], |row| row.get::<_, Vec<u8>>(0),
-                ).optional()?.ok_or(Error::Revoked)?);
-                let grant = DeviceGrant::import_credential(&bytes)?;
+                let grant = state
+                    .store
+                    .get_by_grant(&self.host_id, id)?
+                    .ok_or(Error::Revoked)?;
                 if grant.host_ed25519_pub_key != ed
                     || grant.host_noise_public_key != self.identity.noise_public_key()
                 {
@@ -802,11 +942,11 @@ impl HostPairingRegistry {
                 return Err(Error::Invalid);
             }
             let state = self.state.lock().map_err(|_| Error::Offline)?;
-            let grant_id = state.db.query_row(
-                "SELECT grant_id FROM peer_device_grants WHERE host_id=?1 AND device_id=?2 AND revoked=0",
-                params![self.host_id, route_id], |row| row.get::<_, String>(0),
-            ).optional()?.ok_or(Error::Revoked)?;
-            HandshakeAdmission::Reconnect(Uuid::parse_str(&grant_id).map_err(|_| Error::Invalid)?)
+            let grant = state
+                .store
+                .get_by_device(&self.host_id, route_id)?
+                .ok_or(Error::Revoked)?;
+            HandshakeAdmission::Reconnect(grant.id())
         };
         self.receive(HandshakeRequest { admission, frame }, now_ms)
     }
@@ -815,14 +955,8 @@ impl HostPairingRegistry {
     /// Existing sessions receive a signal and subsequent operations also check the durable row.
     pub fn revoke_device(&self, device_id: &str) -> Result<bool> {
         let mut state = self.state.lock().map_err(|_| Error::Offline)?;
-        let grant_id = state.db.query_row(
-            "UPDATE peer_device_grants SET revoked=1, credential=x'' WHERE host_id=?1 AND device_id=?2 AND revoked=0 RETURNING grant_id",
-            params![self.host_id, device_id], |row| row.get::<_, String>(0),
-        ).optional()?;
-        if let Some(id) = grant_id {
-            if let Ok(id) = Uuid::parse_str(&id)
-                && let Some(signal) = state.leases.remove(&id)
-            {
+        if let Some(id) = state.store.revoke(&self.host_id, device_id)? {
+            if let Some(signal) = state.leases.remove(&id) {
                 signal.send_replace(true);
             }
             return Ok(true);
@@ -854,6 +988,20 @@ pub struct HostConfirmation {
 }
 
 impl HostConfirmation {
+    pub fn pairing_expires_at_ms(&self) -> Option<u64> {
+        match &self.admission {
+            ClientAdmission::Pairing(offer) => Some(offer.expires_at_ms),
+            ClientAdmission::Reconnect(_) => None,
+        }
+    }
+
+    pub fn pairing_id(&self) -> Option<Uuid> {
+        match &self.admission {
+            ClientAdmission::Pairing(offer) => Some(offer.pairing_id),
+            ClientAdmission::Reconnect(_) => None,
+        }
+    }
+
     pub fn fingerprint(&self) -> String {
         self.channel.fingerprint()
     }
@@ -887,14 +1035,7 @@ impl HostConfirmation {
                 }
                 let keys = derive_device_keys(&offer.one_time_pairing_secret, &self.channel.hash)?;
                 let grant = new_grant(Uuid::new_v4(), &offer, proof, keys);
-                let credential = grant.export_credential()?;
-                if state.db.execute(
-                    "INSERT INTO peer_device_grants(grant_id,host_id,device_id,pairing_id,credential)
-                     VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
-                    params![grant.grant_id.to_string(), grant.host_id, grant.device_id, offer.pairing_id.to_string(), &*credential],
-                )? != 1 {
-                    return Err(Error::Conflict);
-                }
+                state.store.insert(offer.pairing_id, &grant, now_ms)?;
                 state.offers.remove(&offer.pairing_id);
                 grant
             }
@@ -905,7 +1046,7 @@ impl HostConfirmation {
                 {
                     return Err(Error::Authentication);
                 }
-                ensure_active(&state.db, &grant)?;
+                ensure_active(&*state.store, &grant)?;
                 grant
             }
         };
@@ -928,12 +1069,12 @@ impl HostConfirmation {
     }
 }
 
-fn ensure_active(db: &Connection, grant: &DeviceGrant) -> Result<()> {
-    let active: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM peer_device_grants WHERE grant_id=?1 AND host_id=?2 AND device_id=?3 AND revoked=0)",
-        params![grant.grant_id.to_string(), grant.host_id, grant.device_id], |row| row.get(0),
-    )?;
-    if active { Ok(()) } else { Err(Error::Revoked) }
+fn ensure_active(store: &dyn HostGrantStore, grant: &DeviceGrant) -> Result<()> {
+    if store.is_active(grant.host_id(), grant.id())? {
+        Ok(())
+    } else {
+        Err(Error::Revoked)
+    }
 }
 
 pub struct HostSession {
@@ -953,7 +1094,7 @@ impl HostSession {
 
     pub(crate) fn with_authorization<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let state = self.registry.state.lock().map_err(|_| Error::Offline)?;
-        ensure_active(&state.db, &self.grant)?;
+        ensure_active(&*state.store, &self.grant)?;
         f()
     }
 

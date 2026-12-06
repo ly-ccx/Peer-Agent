@@ -136,6 +136,15 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, run
       ipc.handle('runtime:pool:status', () => runtime.runtimePoolStatus());
       ipc.handle('runtime:pool:release', (_event, params) => runtime.runtimePoolRelease(params));
     }),
+
+    owner('daemon-remote-access-ipc', (ipc) => {
+      ipc.handle('daemon-remote-access:status', () => runtime.remoteAccessStatus());
+      ipc.handle('daemon-remote-access:set-config', (_event, params) => runtime.remoteAccessSetConfig(params));
+      ipc.handle('daemon-remote-access:create-pairing', () => runtime.remoteAccessCreatePairing());
+      ipc.handle('daemon-remote-access:confirm-pairing', (_event, params) => runtime.remoteAccessConfirmPairing(params));
+      ipc.handle('daemon-remote-access:list-devices', () => runtime.remoteAccessListDevices());
+      ipc.handle('daemon-remote-access:revoke-device', (_event, params) => runtime.remoteAccessRevokeDevice(params));
+    }),
     owner('usage-ipc', (ipc) => {
       ipc.handle('usage:snapshot', (_event, query = {}) => usagePorts.snapshot(query));
       ipc.handle('usage:stats', () => usagePorts.stats());

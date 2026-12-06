@@ -37,6 +37,7 @@ const HOST: u8 = 3;
 const DEVICE: u8 = 4;
 const PROTOCOL_VERSION: u8 = 1;
 const ACCEPTED: &[u8] = &[PROTOCOL_VERSION];
+pub const STALE_GENERATION: &[u8] = &[2];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -44,6 +45,8 @@ pub enum Error {
     Invalid,
     #[error("relay authorization rejected")]
     Denied,
+    #[error("relay generation was superseded")]
+    StaleGeneration,
     #[error("relay route is busy")]
     Busy,
     #[error("relay capacity reached")]
@@ -370,7 +373,7 @@ impl Relay {
             };
         }
         if generation <= host.last_generation {
-            return Err(Error::Denied);
+            return Err(Error::StaleGeneration);
         }
         if host.devices.len() >= ROUTE_LIMIT_PER_HOST {
             return Err(Error::Capacity);
@@ -397,7 +400,12 @@ impl Relay {
                 host.devices.remove(header.device);
                 Ok(())
             }
-            None if generation != 0 && generation <= host.last_generation => Ok(()),
+            None if generation != 0 => {
+                // An authenticated tombstone also fences an authorization
+                // that reaches this relay after the revocation request.
+                host.last_generation = host.last_generation.max(generation);
+                Ok(())
+            }
             _ => Err(Error::Denied),
         }
     }
@@ -418,6 +426,15 @@ impl Relay {
             .endpoints
             .lock()
             .map_err(|_| Error::Unavailable)?;
+        // Device admission is tied to a live host socket. A stale routing
+        // token alone must never leave a phone waiting on an offline route.
+        if matches!(side, Side::Device)
+            && endpoints[Side::Host.index()]
+                .as_ref()
+                .is_none_or(|endpoint| *endpoint.close.borrow())
+        {
+            return Err(Error::Closed);
+        }
         let slot = &mut endpoints[side.index()];
         if slot.is_some() {
             return Err(Error::Busy);
@@ -484,17 +501,22 @@ impl Relay {
                     .try_into()
                     .map_err(|_| Error::Invalid)?;
                 let generation = u64::from_be_bytes(generation);
-                if operation == AUTHORIZE {
+                let receipt = if operation == AUTHORIZE {
                     let token = rest.try_into().map_err(|_| Error::Invalid)?;
-                    self.authorize(&header, generation, RoutingToken(token))?;
+                    match self.authorize(&header, generation, RoutingToken(token)) {
+                        Ok(()) => ACCEPTED,
+                        Err(Error::StaleGeneration) => STALE_GENERATION,
+                        Err(error) => return Err(error),
+                    }
                 } else if rest.is_empty() {
                     self.revoke(&header, generation)?;
+                    ACCEPTED
                 } else {
                     return Err(Error::Invalid);
-                }
+                };
                 timeout(
                     CLOSE_TIMEOUT,
-                    socket.write_frame(Frame::binary(ACCEPTED.into())),
+                    socket.write_frame(Frame::binary(receipt.into())),
                 )
                 .await
                 .map_err(|_| Error::Closed)?

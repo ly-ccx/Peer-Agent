@@ -471,6 +471,13 @@ contextBridge.exposeInMainWorld('peerAgent', {
   workspaceInfo: (params) => ipcRenderer.invoke('workspace:info', params),
   conversationsList: (params) => ipcRenderer.invoke('conversations:list', params),
   runtimeManifestsList: () => ipcRenderer.invoke('runtime:manifests:list'),
+  remoteAccessStatus: () => ipcRenderer.invoke('daemon-remote-access:status'),
+  remoteAccessSetConfig: params => ipcRenderer.invoke('daemon-remote-access:set-config', params),
+  remoteAccessCreatePairing: () => ipcRenderer.invoke('daemon-remote-access:create-pairing'),
+  remoteAccessConfirmPairing: params => ipcRenderer.invoke('daemon-remote-access:confirm-pairing', params),
+  remoteAccessListDevices: () => ipcRenderer.invoke('daemon-remote-access:list-devices'),
+  remoteAccessRevokeDevice: params => ipcRenderer.invoke('daemon-remote-access:revoke-device', params),
+
   runtimeInstancesList: () => ipcRenderer.invoke('runtime:instances:list'),
   runtimeInstancesUpsert: params => ipcRenderer.invoke('runtime:instances:upsert', params),
   runtimeInstancesDelete: params => ipcRenderer.invoke('runtime:instances:delete', params),

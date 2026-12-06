@@ -30,6 +30,7 @@ mod project_host;
 mod project_io;
 mod project_matter;
 pub mod protocol;
+mod remote_access_rpc;
 mod routines;
 mod runtime_rpc;
 mod sandbox_rpc;
