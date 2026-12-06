@@ -20,30 +20,34 @@ import { fileURLToPath } from 'node:url';
  * main.tsx 挂 :root[data-os]；本测试钉住相关 CSS 的平台门控。
  */
 
-// 设置导航矩阵：darwin（常态与全屏）52px；win32（常态与全屏）为 --space-4。
+// Settings reserves 42px for native controls on macOS and a token spacer on other platforms.
 const stylesDir = dirname(fileURLToPath(import.meta.url));
 const settingsCss = readFileSync(join(stylesDir, './settings-page.css'), 'utf8');
+const settingsPage = readFileSync(join(stylesDir, '../app/components/SettingsPage.tsx'), 'utf8');
 
 for (const os of ['darwin', 'win32']) {
   for (const fullscreen of [false, true]) {
     test(`settings navigation reservation: ${os} × ${fullscreen ? 'fullscreen' : 'windowed'}`, () => {
       const base = ruleBody(settingsCss, '.settings-nav');
-      assert.match(base, /padding:\s*var\(--space-4\) var\(--space-3\)/);
-      assert.doesNotMatch(base, /padding-top:/, 'base must not reserve traffic-light space');
+      assert.match(base, /flex-direction:\s*column/);
+      assert.doesNotMatch(base, /padding-top:/, 'only the dedicated spacer reserves native chrome');
+      const safeArea = ruleBody(settingsCss, '.settings-nav-safe-area');
+      assert.match(safeArea, /flex:\s*0 0 var\(--space-3\)/);
+      assert.match(safeArea, /-webkit-app-region:\s*drag/);
+      assert.match(settingsPage, /className="settings-nav-safe-area" aria-hidden="true"\s*\/>\s*<div className="settings-nav-fixed"/);
 
-      // Pin the complete selector, not just the value: both platform and window state
-      // must gate the only top-padding override. This is a source-level CSS check.
       const overrides = [...settingsCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-        .filter(([, selector, body]) => /\.settings-nav\s*$/.test(selector) && /padding-top:/.test(body));
+        .filter(([, selector, body]) => /\.settings-nav-safe-area\s*$/.test(selector) && /flex-basis:/.test(body));
       assert.equal(overrides.length, 1);
       const selector = overrides[0][1].replace(/\/\*[\s\S]*?\*\//g, '').trim();
-      assert.equal(selector, ":root[data-os='darwin'] .settings-nav");
-      assert.match(overrides[0][2], /padding-top:\s*52px/);
+      assert.equal(selector, ":root[data-os='darwin'] .settings-nav-safe-area");
+      assert.match(overrides[0][2], /flex-basis:\s*42px/);
       const reservedOs = selector.match(/data-os='([^']+)'/)?.[1];
       // 全屏不再参与门控：darwin 全屏同样要给交通灯留白。
       assert.doesNotMatch(selector, /is-fullscreen/);
       const applies = os === reservedOs;
       assert.equal(applies, os === 'darwin');
+      assert.match(ruleBody(settingsCss, '.settings-nav-fixed'), /-webkit-app-region:\s*no-drag/);
       assert.match(ruleBody(settingsCss, '.settings-nav-header button'), /-webkit-app-region:\s*no-drag/);
     });
   }

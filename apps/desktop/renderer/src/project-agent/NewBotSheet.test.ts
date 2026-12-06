@@ -9,7 +9,7 @@ function read(relativePath: string) {
 test('overlay dismiss buttons use the square control without generic button sizing', () => {
   const overlays = [
     './NewBotSheet.tsx',
-    './matter/MatterWorkList.tsx',
+    './matter/MatterObjects.tsx',
     './conversation/BotWorkMaterials.tsx',
     '../capabilities/components/SkillDetailDialog.tsx',
   ];
