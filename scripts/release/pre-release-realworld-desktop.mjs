@@ -63,7 +63,16 @@ export async function closeDesktop(app) {
   }
 }
 
+async function closeSettings(page) {
+  const header = page.locator('.settings-nav-header');
+  const close = header.locator('button');
+  if (!await close.isVisible()) return;
+  await close.click();
+  await header.waitFor({ state: 'hidden' });
+}
+
 async function chooseBot(page, name, { verifyHistory = false } = {}) {
+  await closeSettings(page);
   const anchor = page.getByText('已读取历史会话锚点', { exact: true }).filter({ visible: true }).first();
   if (await page.locator(composer).isVisible() && await anchor.isVisible()) return;
   const roster = page.locator('[data-entry]').filter({ has: page.getByText(name, { exact: true }) }).first();
@@ -327,10 +336,6 @@ export async function submitCodexFromComposer(page, name, model, text) {
 }
 
 async function composerSurface(page, name, input, capture, record) {
-  if (await page.locator('.settings-nav-header button').isVisible()) {
-    await page.locator('.settings-nav-header button').click();
-    await page.locator('.settings-nav-header').waitFor({ state: 'hidden' });
-  }
   await chooseBot(page, name);
   const editor = page.locator(composer);
   if ((await editor.inputValue()) !== input) await editor.fill(input);
@@ -390,10 +395,7 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
   record.usage = {};
   record.runtime = {};
   record.composer = {};
-  if (await page.locator('.settings-nav-header').isVisible()) {
-    await page.locator('.settings-nav-header button').click();
-    await page.locator('.settings-nav-header').waitFor({ state: 'hidden' });
-  }
+  await closeSettings(page);
   await check(4, theme, () => usageModal(page, capture, record.usage));
   if (await page.locator('.usage-quota-modal').isVisible()) await page.locator('.usage-quota-modal .pa-overlay-close').click();
   await check(3, theme, async () => {
