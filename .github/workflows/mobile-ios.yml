@@ -32,6 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mobile-ios
+          cache-on-failure: true
       - name: Install XcodeGen and identify the simulator
         id: simulator
         run: |
@@ -94,7 +95,7 @@ jobs:
             -parallel-testing-enabled NO -resultBundlePath "$output/PeerMobile.xcresult" \
             CODE_SIGNING_ALLOWED=NO test-without-building 2>&1 | tee "$output/xcodebuild-test.log"
           xcrun xcresulttool export attachments --path "$output/PeerMobile.xcresult" --output-path "$output/snapshots"
-          test "$(find "$output/snapshots" -type f -name '*.png' | wc -l | tr -d ' ')" -ge 12
+          test "$(find "$output/snapshots" -type f -name '*.png' | wc -l | tr -d ' ')" -ge 18
       - uses: actions/upload-artifact@v7
         if: always()
         with:

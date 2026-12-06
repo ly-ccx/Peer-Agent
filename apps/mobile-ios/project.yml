@@ -9,7 +9,6 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "54"
     TARGETED_DEVICE_FAMILY: "1,2"
-    HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated/Headers"
 packages:
   PeerMobileKit:
     path: Packages/PeerMobileKit
@@ -19,6 +18,9 @@ targets:
     platform: iOS
     sources:
       - Generated/Swift/peer_mobile_ffi.swift
+    dependencies:
+      - framework: Generated/PeerMobileFFI.xcframework
+        embed: false
     settings:
       base:
         # UniFFI 0.31 generated foreign futures predate Swift 6.4's stricter transfer checks.
@@ -37,6 +39,8 @@ targets:
       path: Generated/App-Info.plist
       properties:
         CFBundleDisplayName: Peer
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         NSCameraUsageDescription: 扫描宿主机出示的一次性 Peer 配对二维码。
         NSFaceIDUsageDescription: 为本次高危审批进行硬件验签。
@@ -71,6 +75,8 @@ targets:
     info:
       path: Generated/Notification-Info.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         PeerNotificationKeychainGroup: "$(AppIdentifierPrefix)com.peeragent.mobile.push"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
