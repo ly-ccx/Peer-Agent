@@ -3,11 +3,9 @@
 .settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); padding-inline: 16px; }
 .settings-nav-list { gap: 14px; }
 .settings-nav-group h2 { color: var(--graphite-fade); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; padding-bottom: 6px; }
-.settings-nav-item { min-height: 32px; padding-block: 6px; border: 1px solid transparent; border-radius: var(--ui-radius-row); font-size: var(--ui-font-control); color: var(--graphite-soft); }
+.settings-nav-item { min-height: 34px; padding-block: 6px; border: 1px solid transparent; border-radius: var(--ui-radius-row); font-size: var(--ui-font-control); color: var(--graphite-soft); }
 .settings-nav-item:hover:not(.active) { background: var(--chrome-glass-hover); color: var(--graphite-base); }
 .settings-nav-item.active { background: var(--chrome-keycap-bg); border-color: var(--chrome-keycap-border); color: var(--chrome-keycap-fg); font-weight: 600; box-shadow: var(--chrome-keycap-shadow); }
-.settings-nav-search { height: 32px; margin-inline: 4px; border-radius: var(--ui-radius-control); border: 1px solid var(--chrome-glass-input-border); background: var(--chrome-glass-input); box-shadow: none; }
-.settings-nav-search:focus-within { border-color: color-mix(in srgb, var(--graphite-base) 28%, var(--chrome-glass-input-border)); background: var(--chrome-glass-hover); }
 .settings-content { --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
 .settings-content > :is(.general-panel, .appearance-panel, .system-instructions-panel, .llm-settings-panel, .settings-panel, .remote-access-panel, .settings-provider-page) {
   width: 100%; max-width: var(--settings-panel-max-width); margin: 0 auto;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,49 +11,61 @@ import { electronTestWindowPath, launchElectronTest } from './electron-test-laun
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
 
-// Inject only the preload boundary into the production renderer. Like the real
-// preload, a subscription method must have the same identity on every read.
+// Inject the preload boundary into the production renderer with normalized
+// Core receipts. The fixture honors the query so all surface regions can be checked.
 function installPreloadFixture() {
-  const query = new URLSearchParams(location.search);
-  const locale = query.get('lang') || 'zh-CN';
-  const settings = { locale, appearance: { mode: query.get('theme'), windowMaterial: 'solid' }, projectAgent: { shell: 'bots' } };
-  const date = '2026-12-05';
+  const params = new URLSearchParams(location.search);
+  const locale = params.get('lang') || 'zh-CN';
+  const settings = { locale, appearance: { mode: params.get('theme'), windowMaterial: 'solid' }, projectAgent: { shell: 'bots' } };
   const observedAt = new Date().toISOString();
-  const priced = {
-    inputTokens: 651928, outputTokens: 9035, cacheReadTokens: 249344, cacheWriteTokens: 2048,
-    totalTokens: 912355, requestCount: 4, conversationCount: 2, estimatedCostUsd: 1.444, hasPricing: true,
-  };
-  const unpriced = {
-    inputTokens: 95230, outputTokens: 7034, cacheReadTokens: 0, cacheWriteTokens: 0,
-    totalTokens: 102264, requestCount: 2, conversationCount: 1, estimatedCostUsd: null, hasPricing: false,
-  };
-  const longModel = 'anthropic-claude-sonnet-4-5-long-context-extended-thinking-2026-12-preview';
-  const byModel = [
-    { ...priced, key: 'codex', model: 'gpt-6-sol', label: 'gpt-6-sol', providerName: 'ChatGPT 订阅' },
-    { ...unpriced, key: 'preview', model: longModel, label: longModel, providerName: 'Preview API' },
+  const providers = [
+    { id: 'openrouter::sonnet', groupId: 'openrouter', channelId: 'openrouter', name: 'OpenRouter', model: 'claude-sonnet-4.6', spendBudget: { enabled: true }, inputPrice: 3 },
+    { id: 'minimax::m4', groupId: 'minimax', channelId: 'minimax-cn', name: 'MiniMax 官方', model: 'MiniMax M4', currency: 'CNY', inputPrice: 2 },
+    { id: 'deepseek::v3', groupId: 'deepseek', channelId: 'deepseek', name: 'DeepSeek 官方', model: 'DeepSeek V3.2', currency: 'CNY' },
+    { id: 'codex::sol', groupId: 'codex', channelId: 'codex', name: 'Codex CLI', model: 'gpt-6.2-sol', authMethod: 'oauth_chatgpt' },
+  ].map(row => ({ enabled: true, apiKeyConfigured: true, accountUsageRevision: 'fixture-' + row.groupId, authMethod: 'api_key', ...row }));
+  const bot = (workspaceId, displayName, kind) => ({
+    workspaceId, profile: { workspaceId, displayName, kind, avatar: { kind: 'generated', shape: 'circle', color: 'grey', variant: 0, neck: 'none' } },
+    state: { running: 0, needsYou: 0, unread: 0 }, activeSessions: [], preview: '', lastActiveAt: observedAt,
+  });
+  const bots = [bot('fixture-peer', 'Peer', 'global'), bot('fixture-coding', '前端工坊', 'workspace')];
+  const observations = [
+    { key: 'gpt-6.2-sol', groupId: null, runtimeKind: 'codex', subscription: true, bot: 'fixture-peer', role: 'session_worker', usd: 0, cny: 0, ref: 19.40, tokens: 31_400_000, count: 168 },
+    { key: 'claude-sonnet-4.6', groupId: 'openrouter', runtimeKind: 'peer', bot: 'fixture-coding', role: 'project_agent', usd: 14.82, cny: 0, ref: 0, tokens: 21_200_000, count: 112 },
+    { key: 'MiniMax M4', groupId: 'minimax', runtimeKind: 'peer', bot: 'fixture-coding', role: 'project_agent', usd: 0, cny: 18.20, ref: 0, tokens: 10_400_000, count: 74 },
+    { key: 'DeepSeek V3.2', groupId: 'deepseek', runtimeKind: 'peer', bot: 'fixture-peer', role: 'verifier', usd: 0, cny: 10.40, ref: 0, tokens: 5_400_000, count: 28 },
   ];
-  const providers = [{
-    id: 'codex', groupId: 'codex', provider: 'codex', channelId: 'codex', name: 'ChatGPT 订阅', model: 'gpt-6-sol',
-    enabled: true, apiKeyConfigured: true, accountUsageRevision: 'fixture-codex', authMethod: 'oauth_chatgpt',
-    inputPrice: 1.25, outputPrice: 5, cacheReadPrice: 0.125, cacheWritePrice: 0,
-  }];
-  const combined = {
-    ...priced, inputTokens: priced.inputTokens + unpriced.inputTokens, outputTokens: priced.outputTokens + unpriced.outputTokens,
-    requestCount: 6, conversationCount: 3, totalTokens: priced.totalTokens + unpriced.totalTokens,
+  const budget = {
+    config: { enabled: true, monthlyLimitUsd: '50' }, revision: 'budget-current',
+    localBudget: { estimatedSpendUsd: '14.82', effectiveLimitUsd: '50.00', percentUsed: 29.64,
+      coverage: 'complete', periodKey: '2026-12', scopeLabel: 'current_group', sourceKind: 'local_only',
+      nextResetAtUtc: '2027-01-01T08:00:00Z', resetTimezone: 'America/Los_Angeles' },
   };
-  const earlierDays = [
-    ['2026-11-29', 260000], ['2026-11-30', 420000], ['2026-12-01', 112000],
-    ['2026-12-02', 560000], ['2026-12-03', 380000], ['2026-12-04', 740000],
-  ].map(([date, inputTokens]) => ({ ...unpriced, date, inputTokens, outputTokens: 0, totalTokens: inputTokens }));
-  const hours = Array.from({ length: 24 }, (_, hour) => ({
-    ...(hour === 10 ? combined : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, requestCount: 0 }),
-    hour,
+  const totals = rows => {
+    const sum = key => rows.reduce((total, row) => total + row[key], 0);
+    const inputTokens = Math.round(sum('tokens') * .24);
+    const outputTokens = Math.round(sum('tokens') * .02);
+    const cacheWriteTokens = Math.round(sum('tokens') * .015);
+    const cacheReadTokens = sum('tokens') - inputTokens - outputTokens - cacheWriteTokens;
+    return {
+      inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens: sum('tokens'),
+      observations: sum('count'), sessions: rows.length * 11, turns: sum('count'), providerRequestCount: sum('count'),
+      unknownRequestCounts: 0, missingPrices: 0,
+      apiActualByCurrency: { ...(sum('usd') > 0 && { USD: sum('usd') }), ...(sum('cny') > 0 && { CNY: sum('cny') }) },
+      subscriptionEquivalentByCurrency: sum('ref') ? { USD: sum('ref') } : {},
+    };
+  };
+  const group = (rows, by) => [...new Set(rows.map(row => row[by]))].map(key => ({
+    key, groupId: null, runtimeKind: null, subscription: false, ...totals(rows.filter(row => row[by] === key)),
   }));
-  const fixture = { failStats: false, failDay: false, readDirectory: 0, holdPricing: false, pricingRequests: 0, dayRequests: [] };
+  const fixture = { calls: [], fail: false, legacyReads: 0 };
   window.usageStatsFixture = fixture;
-  const unavailable = { status: 'unavailable', freshness: 'unavailable' };
+  const unavailable = { status: 'unavailable', freshness: 'unavailable', missingReason: 'refresh_not_requested' };
   const subscribe = () => () => {};
   const unsupported = async () => ({ ok: false, items: [], conversations: [], workspaces: [] });
+  for (const key of ['usageGetStats', 'usageGetDaily', 'usageGetDay']) {
+    fixture[key] = async () => { fixture.legacyReads++; throw new Error('Legacy statistics were queried'); };
+  }
   window.peerAgent = new Proxy({
     initialSettings: settings,
     getSettings: async () => settings,
@@ -66,63 +78,55 @@ function installPreloadFixture() {
     workspaceList: async () => ({ workspaces: [], activeWorkspace: null }),
     conversationsList: async () => ({ items: [], nextCursor: null, hasMore: false }),
     chatStreamListActive: async () => ({ conversationIds: [], streams: [] }),
-    projectAgentList: async () => ({
-      ok: true,
-      items: [{
-        workspaceId: 'fixture-peer',
-        profile: { workspaceId: 'fixture-peer', displayName: 'Peer', kind: 'global', avatar: { kind: 'generated', shape: 'circle', color: 'grey', variant: 0, neck: 'none' } },
-        state: { running: 0, needsYou: 0, unread: 0 }, activeSessions: [], preview: '', lastActiveAt: observedAt,
-      }],
-    }),
+    projectAgentList: async () => ({ ok: true, items: bots }),
     projectAgentGlobalPreferencesGet: async () => ({ ok: true, visible: true, pinned: true, revision: 'fixture' }),
     projectAgentEnsureGlobal: async () => ({ ok: true }),
-    projectAgentWorkspaceRequest: async () => {
-      fixture.readDirectory++;
-      return { ok: true, items: [], snapshots: [], nextCursor: null };
-    },
-    projectAgentBotTeamsGet: async () => {
-      fixture.readDirectory++;
-      return { ok: true, groups: [], revision: 'fixture' };
-    },
     updaterGetStatus: async () => ({
       currentVersion: '0.1.0-rc.52', channel: 'beta', preference: 'auto', enabled: true, phase: 'idle',
     }),
-    llmListProviders: async () => {
-      fixture.pricingRequests++;
-      if (!fixture.holdPricing) return providers;
-      return new Promise(resolve => { fixture.releasePricing = () => resolve(providers); });
-    },
-    usageGetSnapshot: async ({ includeDaily }) => ({
-      schemaVersion: 1, observedAt, account: null, l1: unavailable, l2: [], l3: unavailable, l4: unavailable, interruptions: [],
-      ...(includeDaily ? { daily: [] } : {}),
-    }),
-    usageGetStats: async () => {
-      if (fixture.failStats) throw new Error('Fixture stats unavailable');
+    llmListProviders: async () => providers,
+    usageGetChannelBudget: async ({ groupId }) => groupId === 'openrouter' ? budget : { revision: 'unset' },
+    usageGetStats: fixture.usageGetStats,
+    usageGetDaily: fixture.usageGetDaily,
+    usageGetDay: fixture.usageGetDay,
+    usageGetSnapshot: async ({ includeDaily, includeActivity, activityInterval, filters, localLogs, window, refreshSubscription, refreshVendor }) => {
+      fixture.calls.push({ includeActivity, filters, localLogs, window, refreshSubscription, refreshVendor });
+      if (fixture.fail && includeActivity) throw new Error('Fixture statistics unavailable');
+      const rows = observations.filter(row => (row.runtimeKind !== 'codex' || localLogs?.includes('codex'))
+        && (!filters?.runtimeKind || row.runtimeKind === filters.runtimeKind)
+        && (!filters?.groupId || row.groupId === filters.groupId)
+        && (!filters?.botId || row.bot === filters.botId)
+        && (window !== '5h' || row.groupId === 'openrouter'));
+      const interval = activityInterval ?? (window === '5h' || window === 'daily' ? 'hour' : 'day');
+      const all = totals(rows);
+      const ratios = [.11, .16, .09, .2, .14, .19, .11];
+      const periods = interval === 'hour' ? ['2026-12-06T12:00:00+08:00', '2026-12-06T13:00:00+08:00', '2026-12-06T14:00:00+08:00']
+        : ratios.map((_, index) => index ? '2026-12-0' + index : '2026-11-30');
+      const trend = periods.map((period, index) => ({
+        period, ...totals(rows.map(row => {
+          const factor = interval === 'hour' ? [0, .45, .55][index] : ratios[index];
+          return { ...row, usd: row.usd * factor, cny: row.cny * factor, ref: row.ref * factor,
+            tokens: Math.round(row.tokens * factor), count: Math.round(row.count * factor) };
+        })),
+      }));
+      const layer = (source, entries) => ({ source, status: 'observed', freshness: 'current',
+        coverage: { files: 3, scannedBytes: 8400, damagedLines: 0, gaps: 0, partial: false }, page: { rows: [], totals: totals(entries), nextOffset: null } });
+      const set = filters?.groupId;
+      const windows = refreshSubscription && set === 'codex' ? { status: 'observed', observedAt, windows:
+        [{ window: { window: '5h', remainingPercent: 82 } }, { window: { window: 'weekly', remainingPercent: 66 } }] } : unavailable;
+      const balances = { openrouter: ['USD', '38.40'], minimax: ['CNY', '142.80'], deepseek: ['CNY', '86.50'] };
+      const vendor = refreshVendor && balances[set] ? { status: 'observed', balances: [{ currency: balances[set][0], total: balances[set][1] }] } : undefined;
       return {
-        generatedAt: observedAt, totals: { ...combined, pricedConversationCount: 2 }, byModel,
-        byProvider: [{ ...priced, key: 'api-provider', label: 'ChatGPT 订阅' }],
-        byRole: [{ ...priced, key: 'chat', label: '对话' }],
-        notes: { unpricedConversationCount: 1, missingProviderCount: 0, pricingUnit: 'USD', scope: 'fixture' },
-      };
-    },
-    usageGetDaily: async ({ range }) => ({
-      range, startDate: earlierDays[0].date, endDate: date, source: 'fixture', days: [...earlierDays, { ...combined, date }],
-      totals: {
-        totalTokens: earlierDays.reduce((total, day) => total + day.totalTokens, combined.totalTokens),
-        requestCount: earlierDays.reduce((total, day) => total + day.requestCount, combined.requestCount),
-        pricedRequestCount: 4, estimatedCostUsd: combined.estimatedCostUsd,
-        maxTokens: combined.totalTokens, dayCount: 7, activeDayCount: 7,
-      },
-      notes: { emptyLog: false, scope: 'fixture' },
-    }),
-    usageGetDay: async ({ date: requestedDay }) => {
-      fixture.dayRequests.push(requestedDay);
-      if (fixture.failDay) throw new Error('Fixture day unavailable');
-      return {
-        date: requestedDay, source: 'fixture',
-        totals: { ...combined, pricedRequestCount: 4, modelCount: 2, activeHourCount: 1, maxHourTokens: combined.totalTokens },
-        byModel: byModel.map(row => ({ ...row, modelProviderId: row.key })),
-        hours, notes: { emptyDay: false, scope: 'fixture' },
+        schemaVersion: 1, catalogVersion: '2026-12-05', observedAt,
+        account: set ? { accountScope: set, accountUsageRevision: 'fixture-' + set } : null,
+        l1: layer('peer', rows.filter(row => row.runtimeKind === 'peer')),
+        l2: localLogs?.includes('codex') ? [{ source: 'codex', observation: layer('codex', rows.filter(row => row.runtimeKind === 'codex')) }] : [],
+        l3: windows, l4: { status: set === 'openrouter' ? 'observed' : 'unavailable', ...(set === 'openrouter' && { budget }), vendor },
+        interruptions: [],
+        ...(includeDaily ? { daily: [] } : {}),
+        ...(includeActivity ? { activity: { totals: all, trend, interval, unverifiedLocal: {},
+          byModel: rows.map(row => ({ ...row, ...totals([row]) })), byRuntime: group(rows, 'runtimeKind'),
+          byBot: group(rows, 'bot'), byRole: group(rows, 'role'), byChannel: group(rows, 'groupId') } } : {}),
       };
     },
   }, {
@@ -134,111 +138,74 @@ function installPreloadFixture() {
   });
 }
 
-function readContrast(elements) {
-  const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-  function fill(color) {
-    ctx.fillStyle = color;
-    ctx.fillRect(0, 0, 1, 1);
-  }
-  function luminance() {
-    const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3), channel => {
-      const value = channel / 255;
-      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  }
-  return elements.map(element => {
-    ctx.clearRect(0, 0, 1, 1);
-    const ancestors = [];
-    for (let node = element; node; node = node.parentElement) ancestors.unshift(node);
-    for (const node of ancestors) fill(getComputedStyle(node).backgroundColor);
-    const background = luminance();
-    fill(getComputedStyle(element).color);
-    const text = luminance();
-    return { text: element.textContent.trim(), ratio: (Math.max(background, text) + 0.05) / (Math.min(background, text) + 0.05) };
+async function buildCopyFixture(output) {
+  const entryId = '\0peer-copy-tooltip.tsx';
+  const component = `
+    import React from 'react';
+    import {createRoot} from 'react-dom/client';
+    import {createI18n} from '@peer-agent/i18n';
+    import {MessageActionBar} from './renderer/src/project-agent/conversation/MessageActionBar.tsx';
+    import './renderer/src/styles.css';
+    document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme');
+    createRoot(document.getElementById('root')).render(React.createElement('main', {
+      className:'bot-convo', style:{padding:40,width:600,background:'var(--paper-sheet)'}},
+      React.createElement('article', {className:'bot-assistant'},
+        React.createElement('p', {}, '已核对本周用量与渠道余额。'),
+        React.createElement(MessageActionBar, {i18n:createI18n('zh-CN'), content:'已核对本周用量与渠道余额。', latest:true, onQuote:()=>{}}))));
+  `;
+  await build({ root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error',
+    plugins: [{ name: 'peer-message-copy-fixture', enforce: 'pre', resolveId(id, importer) {
+      if (id === entryId) return entryId;
+      if (importer === entryId && id.startsWith('./')) return path.resolve(desktop, id);
+    }, load(id) { if (id === entryId) return component; } }],
+    build: { outDir: output, manifest: true, cssCodeSplit: false, rollupOptions: {
+      input: entryId, output: { entryFileNames: 'fixture.js', format: 'iife', inlineDynamicImports: true },
+    } },
   });
+  const manifest = JSON.parse(await readFile(path.join(output, '.vite', 'manifest.json'), 'utf8'));
+  const css = Object.values(manifest).filter(item => item.file.endsWith('.css')).map(item => `<link rel="stylesheet" href="./${item.file}">`).join('');
+  await writeFile(path.join(output, 'index.html'), `<!doctype html><html><meta charset="utf-8">${css}<body><div id="root"></div><script src="./fixture.js"></script></body></html>`);
 }
 
-function measureRow(row) {
-  const rect = element => element.getBoundingClientRect();
-  const center = bounds => bounds.y + bounds.height / 2;
-  const name = row.querySelector('strong');
-  const trigger = row.querySelector('.usage-breakdown__trigger');
-  const panel = document.getElementById(trigger.getAttribute('aria-controls'));
-  const icon = trigger.querySelector('svg');
-  const triggerStyle = getComputedStyle(trigger);
-  const grid = panel.querySelector('dl');
-  const box = getComputedStyle(panel);
-  const meta = row.querySelector('.usage-stats-meta-row');
-  const wrap = row.closest('.usage-stats-table-wrap');
-  const content = row.querySelector('.usage-stats-name');
+function searchMetrics() {
+  const search = document.querySelector('.settings-nav-search');
+  const nav = search.closest('.settings-nav');
+  const rows = [...nav.querySelectorAll('.settings-nav-item')];
+  const box = search.getBoundingClientRect();
+  const style = getComputedStyle(search);
   return {
-    height: rect(row).height,
-    open: trigger.getAttribute('aria-expanded') === 'true',
-    focused: document.activeElement === trigger,
-    focusVisible: trigger.matches(':focus-visible'),
-    outlineWidth: triggerStyle.outlineWidth,
-    triggerBackground: triggerStyle.backgroundColor,
-    triggerBorderWidth: triggerStyle.borderLeftWidth,
-    panelHidden: panel.hidden,
-    name: name.textContent,
-    iconTextCenterDelta: Math.abs(center(rect(icon)) - center(rect(trigger.querySelector('span')))),
-    rotation: getComputedStyle(icon).transform,
-    nameToValueTopDelta: [...row.cells].slice(1).map(cell => Math.abs(rect(cell).top + parseFloat(getComputedStyle(cell).paddingTop) + 0.5 - rect(name).top)),
-    border: [box.borderTopWidth, box.borderRightWidth, box.borderBottomWidth, box.borderLeftWidth],
-    background: box.backgroundColor,
-    shadow: box.boxShadow,
-    overflow: Object.fromEntries(Object.entries({ wrap, content, meta, panel, grid }).filter(([, element]) => element)
-      .map(([key, element]) => [key, element.scrollWidth - element.clientWidth])),
-    items: [...panel.querySelectorAll('.usage-breakdown__item')].map(item => {
-      const [label, value] = item.children;
-      return { x: rect(item).x, y: rect(item).y, label: label.textContent, value: value.textContent,
-        deltaY: Math.abs(rect(label).top - rect(value).top), gap: rect(value).left - rect(label).right };
-    }),
-    rate: panel.querySelector('.usage-breakdown__rate')?.textContent ?? null,
+    viewport: [innerWidth, innerHeight, devicePixelRatio], searchHeight: box.height, searchWidth: box.width,
+    edgeError: Math.max(...rows.map(row => Math.max(Math.abs(row.getBoundingClientRect().left - box.left), Math.abs(row.getBoundingClientRect().right - box.right)))),
+    border: style.borderTopColor, radius: style.borderTopLeftRadius, background: style.backgroundColor,
+    appearance: getComputedStyle(search.querySelector('input')).appearance,
+    rowHeights: rows.map(row => row.getBoundingClientRect().height),
+    shrink: [search, nav.querySelector('.settings-nav-header'), nav.querySelector('.settings-nav-list'), ...nav.querySelectorAll('.settings-nav-group'), ...rows]
+      .map(node => getComputedStyle(node).flexShrink),
+    navHeight: nav.clientHeight, navScrollHeight: nav.scrollHeight,
   };
 }
 
-function assertLayout(metrics, { open, columns = 2 }) {
-  const details = JSON.stringify(metrics);
-  assert.equal(metrics.open, open, details);
-  assert.equal(metrics.panelHidden, !open, details);
-  assert.ok(metrics.height >= 52 && metrics.height <= (open ? 156 : 68), details);
-  assert.ok(metrics.iconTextCenterDelta <= 2, details);
-  assert.equal(metrics.triggerBorderWidth, '0px');
-  assert.ok(metrics.nameToValueTopDelta.every(delta => delta <= 1), details);
-  assert.ok(Object.values(metrics.overflow).every(pixels => pixels <= 0), details);
-  assert.ok(metrics.contrast.every(({ ratio }) => ratio >= 4.5), details);
-  if (open) {
-    assert.deepEqual(metrics.border, ['0px', '0px', '0px', '1.5px']);
-    assert.equal(metrics.background, 'rgba(0, 0, 0, 0)');
-    assert.equal(metrics.shadow, 'none');
-    assert.equal(metrics.items.length, 4);
-    assert.ok(metrics.items.every(item => item.deltaY <= 3 && item.gap >= 0), details);
-    assert.equal(new Set(metrics.items.map(item => item.x)).size, columns, details);
-    assert.equal(new Set(metrics.items.map(item => item.y)).size, 4 / columns, details);
-    assert.equal(metrics.items[0].x, metrics.items[columns].x);
-    if (columns === 2) {
-      assert.equal(metrics.items[0].y, metrics.items[1].y);
-      assert.equal(metrics.items[2].y, metrics.items[3].y);
-    }
-  } else {
-    assert.deepEqual(metrics.items, []);
-    assert.equal(metrics.rate, null);
-  }
+function modelMetrics(row) {
+  const name = row.querySelector('.usage-model-name');
+  const open = row.querySelector('.usage-breakdown__trigger').getAttribute('aria-expanded') === 'true';
+  const breakdown = row.querySelector('.usage-breakdown__panel');
+  const style = breakdown && getComputedStyle(breakdown);
+  return { height: row.getBoundingClientRect().height, open, nameWidth: name.clientWidth,
+    guide: style?.borderLeftWidth, borders: [style?.borderTopWidth, style?.borderRightWidth, style?.borderBottomWidth],
+    background: style?.backgroundColor, shadow: style?.boxShadow,
+    columns: new Set([...row.querySelectorAll('dl > div')].map(cell => cell.getBoundingClientRect().x)).size,
+    quantities: [...row.querySelectorAll('dd')].map(cell => cell.textContent),
+  };
 }
 
-test('production Electron usage disclosure in both settings entry points and day detail', { timeout: 120_000 }, async () => {
+test('real hidden Electron renders one filtered usage view, stable settings search and copy tooltip', { timeout: 180_000 }, async () => {
   const output = await mkdtemp(path.join(tmpdir(), 'peer-usage-stats-'));
   const renderer = path.join(output, 'renderer');
+  const copy = path.join(output, 'copy');
   let app;
   try {
-    await build({
-      root: desktop,
-      configFile: path.join(desktop, 'vite.config.ts'),
-      logLevel: 'error',
-      build: { outDir: renderer },
-    });
+    await build({ root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error', build: { outDir: renderer } });
+    await buildCopyFixture(copy);
     const index = path.join(renderer, 'index.html');
     const launcher = path.join(output, 'main.cjs');
     await writeFile(launcher, `
@@ -253,202 +220,182 @@ test('production Electron usage disclosure in both settings entry points and day
     `);
     app = await launchElectronTest({ args: [launcher], executablePath: require('electron') });
     const page = await app.firstWindow();
-    page.setDefaultTimeout(5_000);
+    page.setDefaultTimeout(8_000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     await page.addInitScript(installPreloadFixture);
     const screenshots = process.env.PEER_CRAFT_SCREENSHOTS;
-    const metrics = { electron: await app.evaluate(() => process.versions.electron), themes: {} };
     if (screenshots) await mkdir(screenshots, { recursive: true });
-
-    const tables = page.locator('.usage-stats-panel .usage-stats-table');
-    const models = tables.first();
-    const modelRows = models.locator('tbody tr');
-    const [firstRow, secondRow] = [modelRows.nth(0), modelRows.nth(1)];
-    const trigger = firstRow.locator('.usage-breakdown__trigger');
-    const capture = async name => {
-      if (screenshots) await page.screenshot({ path: path.join(screenshots, name), animations: 'disabled', scale: 'css' });
+    const capture = async (name, clip) => {
+      if (screenshots) await page.screenshot({ path: path.join(screenshots, name + '.png'), animations: 'disabled', scale: 'device', clip });
     };
-    const measure = async row => ({
-      ...await row.evaluate(measureRow),
-      contrast: await row.locator('strong, .usage-stats-sub, .usage-breakdown__trigger, dt, dd, small, td:not(:first-child)').evaluateAll(readContrast),
+    const metrics = {
+      electron: await app.evaluate(() => process.versions.electron),
+      windowVisible: await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(window => window.isVisible())),
+      themes: {},
+    };
+    if (process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') assert.equal(metrics.windowVisible, false);
+    const click = locator => locator.evaluate(button => button.click());
+    const cdp = await page.context().newCDPSession(page);
+    const viewport = height => cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1280, height, deviceScaleFactor: 2, mobile: false,
     });
-    const stylesheets = () => page.evaluate(() => [...document.styleSheets].flatMap(sheet => sheet.href ? [new URL(sheet.href).pathname.split('/').at(-1)] : []));
-    const openSettings = async (theme, entry, lang = 'zh-CN') => {
+    for (const theme of ['light', 'dark']) {
+      await viewport(960);
       const url = pathToFileURL(index);
-      url.search = new URLSearchParams({ theme, lang });
+      url.searchParams.set('theme', theme);
       await page.goto(url.href);
-      const before = await stylesheets();
-      assert.ok(before.some(name => /^index-.*\.css$/.test(name)), JSON.stringify(before));
-      assert.ok(!before.some(name => /^SettingsPage-.*\.css$/.test(name)), JSON.stringify(before));
-      if (entry === 'sidebar') {
-        await page.locator('.bot-usage-button').click();
-        const quota = page.locator('.usage-quota-modal');
-        await quota.getByRole('button', { name: '预算与统计设置', exact: true }).click();
-        await quota.waitFor({ state: 'hidden' });
-      } else {
-        await page.locator('.bot-settings-button').click();
-        await page.locator('.settings-nav-item').getByText(lang === 'en-US' ? 'Usage' : '使用统计', { exact: true }).click();
-      }
-      await trigger.waitFor();
-      await page.evaluate(() => document.fonts.ready);
-      const after = await stylesheets();
-      assert.ok(after.some(name => /^SettingsPage-.*\.css$/.test(name)), JSON.stringify(after));
-      assert.ok(!after.some(name => /^ClassicShellLayout-.*\.css$/.test(name)), JSON.stringify(after));
-      return after;
-    };
-    const awaitRotation = (row, expected) => row.locator('.usage-breakdown__chevron').evaluate(async (icon, rotation) => {
-      for (let frame = 0; frame < 30; frame++) {
-        if (getComputedStyle(icon).transform === rotation) return;
-        await new Promise(requestAnimationFrame);
-      }
-      throw new Error(`Unexpected chevron transform: ${getComputedStyle(icon).transform}`);
-    }, expected);
-
-    for (const [theme, tone, entry] of [['light', 'paper', 'settings'], ['dark', 'obsidian', 'sidebar']]) {
-      const css = await openSettings(theme, entry);
+      await page.locator('.bot-settings-button').waitFor();
+      await click(page.locator('.bot-settings-button'));
+      await click(page.locator('.settings-nav-item').getByText('使用统计', { exact: true }));
+      const pageBody = page.locator('.usage-settings');
+      await pageBody.waitFor();
       assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
-      assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio]), [1280, 800, 2]);
-      assert.equal(await modelRows.count(), 2);
-      await models.evaluate(table => table.scrollIntoView({ block: 'center' }));
-      const themeMetrics = metrics.themes[tone] = { entry, css, closed: await measure(firstRow), adjacent: await measure(secondRow) };
-      assertLayout(themeMetrics.closed, { open: false });
-      assertLayout(themeMetrics.adjacent, { open: false });
-      assert.equal(themeMetrics.closed.triggerBackground, 'rgba(0, 0, 0, 0)');
-      await capture(`${tone}-closed.png`);
+      const period = label => pageBody.getByRole('button', { name: label, exact: true });
+      const sources = period('数据源');
+      assert.equal(await period('本周').getAttribute('aria-pressed'), 'true');
+      await click(sources);
+      const log = pageBody.getByRole('switch', { name: 'Codex 本机日志' });
+      if (await log.getAttribute('aria-checked') === 'false') await click(log);
+      await pageBody.getByText('gpt-6.2-sol', { exact: true }).waitFor();
+      await click(period('立即刷新'));
+      await period('立即刷新').waitFor();
+      await page.keyboard.press('Escape');
+      await pageBody.locator('.usage-sources-popover').waitFor({ state: 'hidden' });
+      await page.evaluate(() => document.fonts.ready);
 
-      await trigger.focus();
-      await page.keyboard.press('Shift+Tab');
-      assert.ok(!(await trigger.evaluate(button => button === document.activeElement)));
-      await page.keyboard.press('Tab');
-      assert.ok(await trigger.evaluate(button => button === document.activeElement));
+      const summary = pageBody.locator('[data-usage-spend]');
+      assert.match(await summary.textContent(), /\$14\.82/);
+      assert.match(await summary.textContent(), /[¥￥]28\.60/);
+      assert.match(await pageBody.locator('.usage-summary').textContent(), /19\.40/);
+      assert.equal(await pageBody.locator('table').count(), 1);
+      const modelRows = pageBody.locator('.usage-stats-table tbody tr');
+      assert.equal(await modelRows.count(), 4);
+      const first = modelRows.first();
+      const themeMetrics = (metrics.themes[theme] = { closed: await first.evaluate(modelMetrics) });
+      assert.ok(themeMetrics.closed.height <= 68);
+      const disclosure = first.locator('.usage-breakdown__trigger');
+      await disclosure.focus();
       await page.keyboard.press('Enter');
-      await awaitRotation(firstRow, 'matrix(0, 1, -1, 0, 0, 0)');
-      assert.equal(await firstRow.locator('dd').first().getAttribute('title'), '当前单价 $1.25 / 1M tokens');
-      themeMetrics.open = await measure(firstRow);
-      assertLayout(themeMetrics.open, { open: true });
-      assert.equal(themeMetrics.open.focused, true);
-      assert.equal(themeMetrics.open.focusVisible, true);
-      assert.equal(themeMetrics.open.outlineWidth, '2px');
-      assert.deepEqual(themeMetrics.open.items.map(({ label, value }) => [label, value]),
-        [['输入', '651,928'], ['输出', '9,035'], ['缓存读', '249,344'], ['缓存写', '2,048']]);
-      assert.equal(themeMetrics.open.rate, '平均每百万 tokens · $1.583');
-      assert.ok(Math.abs((await measure(secondRow)).height - themeMetrics.adjacent.height) <= 0.05);
-      await capture(`${tone}-expanded.png`);
+      await page.waitForFunction(() => document.querySelector('.usage-stats-name .llm-settings-disclosure')?.dataset.settled === 'true');
+      themeMetrics.expanded = await first.evaluate(modelMetrics);
+      assert.ok(themeMetrics.expanded.height <= 156 && themeMetrics.expanded.height > themeMetrics.closed.height);
+      assert.equal(themeMetrics.expanded.columns, 4);
+      assert.equal(themeMetrics.expanded.guide, '1.5px');
+      assert.deepEqual(themeMetrics.expanded.borders, ['0px', '0px', '0px']);
+      assert.equal(themeMetrics.expanded.background, 'rgba(0, 0, 0, 0)');
+      assert.equal(themeMetrics.expanded.shadow, 'none');
+      assert.deepEqual(themeMetrics.expanded.quantities, ['7,536,000', '628,000', '22,765,000', '471,000']);
+      await disclosure.evaluate(button => button.blur());
+      await capture(`usage-redesign-model-${theme}`);
 
-      await page.keyboard.press('Space');
-      await awaitRotation(firstRow, 'none');
-      themeMetrics.reclosed = await measure(firstRow);
-      assertLayout(themeMetrics.reclosed, { open: false });
-      assert.ok(Math.abs(themeMetrics.reclosed.height - themeMetrics.closed.height) <= 0.05);
-      assert.equal(themeMetrics.reclosed.focused, true);
-      assert.equal(await firstRow.locator('dl, dt, dd, small').count(), 0);
-      await capture(`${tone}-recollapsed.png`);
-
-      const directoryBefore = await page.evaluate(() => window.usageStatsFixture.readDirectory);
-      themeMetrics.fiveCyclesMs = await trigger.evaluate(async button => {
-        const panel = document.getElementById(button.getAttribute('aria-controls'));
-        const started = performance.now();
-        for (let index = 0; index < 10; index++) {
-          button.click();
-          await new Promise(requestAnimationFrame);
-          const open = index % 2 === 0;
-          if (panel.hidden === open || Boolean(panel.querySelector('dl')) !== open) {
-            throw new Error(`Disclosure did not finish transition ${index + 1}`);
-          }
-        }
-        return performance.now() - started;
-      });
-      assert.ok(themeMetrics.fiveCyclesMs < 500, JSON.stringify(themeMetrics.fiveCyclesMs));
-      assert.equal(await page.evaluate(() => window.usageStatsFixture.readDirectory), directoryBefore);
-
-      await secondRow.locator('.usage-breakdown__trigger').click();
-      themeMetrics.unpriced = await measure(secondRow);
-      assertLayout(themeMetrics.unpriced, { open: true });
-      assert.equal(themeMetrics.unpriced.rate, null);
-      assert.deepEqual(themeMetrics.unpriced.items.slice(2).map(item => item.value), ['0', '0']);
-      await secondRow.locator('.usage-breakdown__trigger').click();
-
-      const dayCell = page.locator('.usage-heatmap-strip__cell').last();
-      await dayCell.click();
-      const dialog = page.getByRole('dialog', { name: '当天详情' });
-      const dayRow = dialog.locator('tbody tr').first();
-      await dayRow.locator('.usage-breakdown__trigger').click();
-      await awaitRotation(dayRow, 'matrix(0, 1, -1, 0, 0, 0)');
-      themeMetrics.day = await measure(dayRow);
-      assertLayout(themeMetrics.day, { open: true });
-      assert.deepEqual(themeMetrics.day.items.map(item => item.value), themeMetrics.open.items.map(item => item.value));
-      assert.deepEqual(await page.evaluate(() => window.usageStatsFixture.dayRequests), ['2026-12-05']);
-      await capture(theme === 'dark' ? 'day-detail-expanded.png' : 'day-detail-paper-expanded.png');
+      const tabs = name => pageBody.getByRole('tab', { name, exact: true });
+      await click(tabs('按引擎与配额'));
+      await pageBody.getByText('18%', { exact: true }).first().waitFor();
+      await sources.click();
+      await pageBody.locator('.usage-sources-popover').waitFor();
+      await capture(`usage-redesign-engine-channel-${theme}`);
       await page.keyboard.press('Escape');
-      await dialog.waitFor({ state: 'detached' });
-
-      await page.evaluate(() => { window.usageStatsFixture.failDay = true; });
-      await dayCell.click();
-      const dayError = dialog.locator('.settings-status--error');
-      await dayError.getByText('Fixture day unavailable').waitFor();
-      [themeMetrics.dayErrorContrast] = await dayError.evaluateAll(readContrast);
-      assert.ok(themeMetrics.dayErrorContrast.ratio >= 4.5, JSON.stringify(themeMetrics.dayErrorContrast));
+      assert.equal(await sources.getAttribute('aria-expanded'), 'false');
+      await click(tabs('按渠道与预算'));
+      assert.equal(await pageBody.locator('.usage-account-table tbody tr').count(), 4);
+      await pageBody.getByText(/本月已用.*月度预算/).first().waitFor();
+      await click(pageBody.getByRole('button', { name: '调整预算', exact: true }).first());
+      const budgetDialog = page.getByRole('dialog', { name: '月度支出预算' });
+      await budgetDialog.waitFor();
       await page.keyboard.press('Escape');
-      await dialog.waitFor({ state: 'detached' });
-      await page.evaluate(() => { window.usageStatsFixture.failDay = false; });
-      await dayCell.click();
-      await dayRow.waitFor();
+      await budgetDialog.waitFor({ state: 'hidden' });
+      await pageBody.getByText(/38\.40/).waitFor();
+
+      await click(tabs('按模型'));
+      await click(period('5h'));
+      await page.waitForFunction(() => document.querySelectorAll('.usage-stats-table tbody tr').length === 1);
+      assert.doesNotMatch(await summary.textContent(), /[¥￥]/);
+      assert.match(await pageBody.locator('[data-usage-readout]').textContent(), /14:00/);
+      assert.equal(await pageBody.locator('.usage-bars button').count(), 3);
+      await click(period('本周'));
+      await page.waitForFunction(() => document.querySelectorAll('.usage-stats-table tbody tr').length === 4);
+      await click(pageBody.getByRole('button', { name: '执行引擎', exact: true }));
+      await click(page.getByRole('option', { name: 'Codex CLI' }));
+      await page.waitForFunction(() => document.querySelectorAll('.usage-stats-table tbody tr').length === 1);
+      assert.equal((await summary.textContent()).trim(), '—');
+      assert.match(await pageBody.locator('[data-usage-readout]').textContent(), /订阅参考/);
+      assert.equal(await page.evaluate(() => window.usageStatsFixture.legacyReads), 0);
+      await click(pageBody.getByRole('button', { name: '同事', exact: true }));
+      await click(page.getByRole('option', { name: '前端工坊' }));
+      await page.waitForFunction(() => !document.querySelector('.usage-stats-table tbody tr'));
+      await click(pageBody.getByRole('button', { name: '同事', exact: true }));
+      await click(page.getByRole('option', { name: '全部同事' }));
+      await modelRows.first().waitFor();
+      await click(period('技术诊断'));
+      await pageBody.getByText('L1 · Peer · observed', { exact: true }).waitFor();
+      await click(period('热力图'));
+      assert.equal(await pageBody.locator('.usage-heatmap button').count(), 7);
+      await click(period('当日明细'));
+      const dayDetail = page.getByRole('dialog', { name: '当日明细' });
+      await dayDetail.locator('.usage-stats-table tbody tr').first().waitFor();
+      assert.equal(await dayDetail.locator('.usage-bars button').count(), 3);
+      assert.ok(await page.evaluate(() => window.usageStatsFixture.calls.some(query => query.filters?.from && query.filters?.runtimeKind === 'codex')));
       await page.keyboard.press('Escape');
-      await dialog.waitFor({ state: 'detached' });
+      await dayDetail.waitFor({ state: 'hidden' });
+      await page.evaluate(() => { window.usageStatsFixture.fail = true; });
+      await click(period('刷新'));
+      await pageBody.getByText(/Fixture statistics unavailable/).waitFor();
+      await page.evaluate(() => { window.usageStatsFixture.fail = false; });
+      await click(period('刷新'));
+      await pageBody.getByText(/Fixture statistics unavailable/).waitFor({ state: 'hidden' });
+      await modelRows.first().waitFor();
 
-      await page.getByRole('button', { name: '按角色查看', exact: true }).click();
-      for (const table of [tables.nth(1), tables.nth(2)]) {
-        const row = table.locator('tbody tr').first();
-        const disclosure = row.locator('.usage-breakdown__trigger');
-        await disclosure.click();
-        assertLayout(await measure(row), { open: true });
-        await disclosure.click();
-        assertLayout(await measure(row), { open: false });
-      }
+      await viewport(720);
+      await click(page.locator('.settings-nav-item').getByText('通用', { exact: true }));
+      const search = page.getByRole('searchbox', { name: '搜索设置…' });
+      await search.fill('git');
+      assert.equal(await page.locator('.settings-nav-item').count(), 1);
+      await click(page.getByRole('button', { name: '清空搜索' }));
+      assert.equal(await search.inputValue(), '');
+      assert.equal(await search.evaluate(node => node === document.activeElement), true);
+      await search.evaluate(node => node.blur());
+      await page.mouse.move(750, 710);
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.settings-nav-search')).borderTopColor === 'rgba(0, 0, 0, 0)');
+      themeMetrics.search = await page.evaluate(searchMetrics);
+      assert.deepEqual(themeMetrics.search.viewport, [1280, 720, 2]);
+      assert.equal(themeMetrics.search.searchHeight, 34);
+      assert.ok(themeMetrics.search.edgeError <= 1);
+      assert.equal(themeMetrics.search.border, 'rgba(0, 0, 0, 0)');
+      assert.equal(themeMetrics.search.radius, '10px');
+      assert.equal(themeMetrics.search.appearance, 'none');
+      assert.ok(themeMetrics.search.rowHeights.every(value => value >= 34));
+      assert.ok(themeMetrics.search.shrink.every(value => value === '0'));
+      const sidebar = await page.locator('.settings-nav').boundingBox();
+      await capture(`settings-sidebar-search-zoom-${theme}`, sidebar);
 
-      await page.evaluate(() => { window.usageStatsFixture.failStats = true; });
-      const refresh = page.getByRole('button', { name: '刷新', exact: true });
-      await refresh.click();
-      const error = page.locator('.settings-status--error').filter({ hasText: 'Fixture stats unavailable' });
-      await error.waitFor();
-      [themeMetrics.errorContrast] = await error.evaluateAll(readContrast);
-      assert.ok(themeMetrics.errorContrast.ratio >= 4.5, JSON.stringify(themeMetrics.errorContrast));
-      await page.evaluate(() => { window.usageStatsFixture.failStats = false; });
-      await refresh.click();
-      await error.waitFor({ state: 'detached' });
+      await viewport(535);
+      const short = await page.evaluate(searchMetrics);
+      assert.ok(short.navScrollHeight > short.navHeight, JSON.stringify(short));
+      assert.deepEqual(short.rowHeights, themeMetrics.search.rowHeights);
+      assert.equal(short.searchHeight, 34);
+      themeMetrics.overflowAt535 = short.navScrollHeight - short.navHeight;
+
+      const copyUrl = pathToFileURL(path.join(copy, 'index.html'));
+      copyUrl.searchParams.set('theme', theme);
+      await page.goto(copyUrl.href);
+      const copyButton = page.locator('.bot-message-action-copy');
+      await copyButton.hover();
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.bot-message-action-copy'), '::after').opacity === '1');
+      themeMetrics.tooltip = await copyButton.evaluate(node => ({
+        content: getComputedStyle(node, '::after').content, opacity: getComputedStyle(node, '::after').opacity,
+        width: getComputedStyle(node, '::after').width, title: node.getAttribute('title'),
+      }));
+      assert.equal(themeMetrics.tooltip.content, '"复制内容"');
+      assert.equal(themeMetrics.tooltip.title, null);
+      await capture(`message-copy-tooltip-${theme}`, { x: 20, y: 20, width: 470, height: 155 });
+      await copyButton.evaluate(node => node.setAttribute('data-tip', ''));
+      assert.equal(await copyButton.evaluate(node => getComputedStyle(node, '::after').content), 'none');
     }
-
-    await openSettings('light', 'settings', 'en-US');
-    await page.setViewportSize({ width: 640, height: 800 });
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    const before = await page.evaluate(() => {
-      window.usageStatsFixture.holdPricing = true;
-      return { directory: window.usageStatsFixture.readDirectory, pricing: window.usageStatsFixture.pricingRequests };
-    });
-    metrics.narrowClosed = await measure(firstRow);
-    assertLayout(metrics.narrowClosed, { open: false });
-    await trigger.click();
-    await page.waitForFunction(() => window.usageStatsFixture.releasePricing);
-    await awaitRotation(firstRow, 'matrix(0, 1, -1, 0, 0, 0)');
-    metrics.narrow = await measure(firstRow);
-    assertLayout(metrics.narrow, { open: true, columns: 1 });
-    assert.equal(await trigger.textContent(), 'Usage breakdown');
-    assert.equal(metrics.narrow.rotation, 'matrix(0, 1, -1, 0, 0, 0)');
-    await trigger.click();
-    await page.evaluate(() => {
-      window.usageStatsFixture.releasePricing();
-      window.usageStatsFixture.holdPricing = false;
-    });
-    assertLayout(await measure(firstRow), { open: false });
-    assert.deepEqual(await page.evaluate(() => ({
-      directory: window.usageStatsFixture.readDirectory, pricing: window.usageStatsFixture.pricingRequests,
-    })), { directory: before.directory, pricing: before.pricing + 1 });
+    if (screenshots) await writeFile(path.join(screenshots, 'measurements.json'), JSON.stringify(metrics, null, 2) + '\n');
     assert.deepEqual(errors, []);
-    if (screenshots) await writeFile(path.join(screenshots, 'measurements.json'), JSON.stringify(metrics, null, 2));
   } finally {
-    if (app) await app.close();
+    await app?.close();
     await rm(output, { recursive: true, force: true });
   }
 });

@@ -14,7 +14,7 @@ const vendors = new Set([
   'minimax-cn', 'minimax-global', 'aliyun-bailian',
 ]);
 
-function byChannel(providers: readonly LlmProviderConfigView[]) {
+export function groupUsageChannels(providers: readonly LlmProviderConfigView[]) {
   const groups = new Map<string, LlmProviderConfigView>();
   for (const provider of providers) {
     const groupId = provider.groupId || provider.id;
@@ -29,9 +29,15 @@ function canRead(provider: LlmProviderConfigView) {
     || (provider.channelId !== undefined && vendors.has(provider.channelId));
 }
 
-async function readChannels(query: UnifiedUsageQuery, current: () => boolean) {
-  const providers = byChannel(await clientApi.llmListProviders());
-  const targets = [...providers].filter(([, provider]) => canRead(provider));
+export async function readUsageChannels(
+  query: UnifiedUsageQuery,
+  current: () => boolean,
+  groupIds?: readonly string[],
+  refresh: 'both' | 'vendor' = 'both',
+) {
+  const providers = groupUsageChannels(await clientApi.llmListProviders());
+  const targets = [...providers].filter(([groupId, provider]) =>
+    groupIds ? groupIds.includes(groupId) : canRead(provider));
   const channels = new Map<string, ChannelUsage>();
   let partial = false;
   let next = 0;
@@ -46,7 +52,7 @@ async function readChannels(query: UnifiedUsageQuery, current: () => boolean) {
       const request = clientApi.usageGetSnapshot({
         window: query.window, timezone: query.timezone,
         filters: { groupId, limit: 1 },
-        refreshSubscription: true, refreshVendor: true,
+        refreshSubscription: refresh === 'both', refreshVendor: true,
       });
       inFlight.add(request);
       try {
@@ -65,7 +71,7 @@ async function readChannels(query: UnifiedUsageQuery, current: () => boolean) {
   // Main's renderer projection and Core use separate opaque revisions.
   // Core verifies its generation internally; compare the view identity before
   // and after the reads at the renderer boundary.
-  const finalProviders = byChannel(await clientApi.llmListProviders());
+  const finalProviders = groupUsageChannels(await clientApi.llmListProviders());
   const verified = targets.flatMap(([groupId]) => {
     const entry = channels.get(groupId);
     return entry && accountUsageViewIdentity(finalProviders.get(groupId)) === accountUsageViewIdentity(entry.provider) ? [entry] : [];
@@ -130,7 +136,7 @@ export function useUsageQuotaRead(period: UsagePeriod, scope: UsageScope, logs: 
           error: error instanceof Error ? error.message : String(error),
         }));
       });
-      void readChannels(query, current).then(result => {
+      void readUsageChannels(query, current).then(result => {
         if (current()) setAccounts({ ...result, loading: false });
       }, () => {
         if (current()) setAccounts({ channels: [], partial: true, loading: false });

@@ -484,6 +484,7 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await page.waitForFunction(() => window.usageFixture.calls.some(query => query.includeDaily && query.refreshSubscription && query.refreshVendor));
   await click(modal.getByRole('button', { name: '完整统计与预算' }));
   await modal.waitFor({ state: 'detached' });
+  await click(page.getByRole('button', { name: '数据源', exact: true }));
   await page.getByRole('switch', { name: 'Codex 本机日志' }).waitFor();
   assert.equal(await page.getByRole('switch', { name: 'Codex 本机日志' }).getAttribute('aria-checked'), 'true');
   await click(page.getByRole('switch', { name: 'Codex 本机日志' }));
@@ -499,6 +500,7 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).locator('.usage-quota-nav-value').count(), 0);
   await click(setup);
   await modal.waitFor({ state: 'detached' });
+  await click(page.getByRole('button', { name: '数据源', exact: true }));
   await page.getByRole('switch', { name: 'Codex 本机日志' }).waitFor();
   metrics.budgetFallback = { percentFromCache: 76, budgetPillAbsent: true, settingsOpened: true };
 
