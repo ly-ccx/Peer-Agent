@@ -164,6 +164,7 @@ export interface RuntimeFrozenIdentity {
   readonly runRuntimeKind: RuntimeKind;
   readonly modelProviderId?: string;
   readonly runtimeInstanceId: string;
+  readonly manifestId?: string;
   readonly instanceConfigFingerprint?: string;
   readonly model: string | null;
   readonly effort: string | null;
@@ -174,6 +175,39 @@ export interface RuntimeFrozenIdentity {
   readonly runId: string;
   readonly turnId: string;
   readonly attemptId: string;
+}
+
+export interface WorkerRuntimeSpec {
+  readonly instanceId: string;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+}
+
+export interface DelegatedTaskContract {
+  readonly sessionId: string;
+  readonly planId?: string | null;
+  readonly title: string;
+  readonly goal: string;
+  readonly successCriteria: readonly { id: string; kind: string; description: string }[];
+  readonly readOnly: boolean;
+  readonly followUpEpoch: number;
+  readonly followUpPrompt?: string | null;
+  readonly turnBudget?: number | null;
+  readonly runtimeSpec?: WorkerRuntimeSpec;
+}
+
+export interface ContextHandoffPack {
+  readonly packVersion: number;
+  readonly sourceRuntimeInstanceId: string;
+  readonly sourceRuntimeKind: RuntimeKind;
+  readonly sourceAttemptId: string | null;
+  readonly matterId: string | null;
+  readonly currentGoal: string;
+  readonly decisions: readonly string[];
+  readonly touchedFiles: readonly string[];
+  readonly recentTurnsSummary: string;
+  readonly openQuestions: readonly string[];
+  readonly sourceLinks: readonly string[];
 }
 
 export interface BotProfile {

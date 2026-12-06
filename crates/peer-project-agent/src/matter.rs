@@ -3,7 +3,8 @@
 
 use crate::{is_valid_workspace_id, now_iso};
 use peer_protocol::project_matter::{
-    MAX_DECISION_OPTIONS, MAX_MATTER_CRITERIA, MatterReviewRequest,
+    MAX_DECISION_OPTIONS, MAX_MATTER_CRITERIA, MatterClosingBlocker, MatterReviewRequest,
+    MatterStatus as Status,
 };
 use peer_store::matter::{
     Activity, MatterCommit, MatterGroup, MatterRead, MatterStore, MatterStoreError, MatterVersions,
@@ -14,9 +15,13 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
 mod activity;
+mod ledger;
+pub use ledger::CloseInput;
 mod deliverables;
 mod execution;
 mod file_resources;
+mod runtime_handoff;
+pub use runtime_handoff::RuntimeHandoffInput;
 mod host;
 pub use execution::ClaimSession;
 pub(crate) use execution::RunBinding;
@@ -37,6 +42,8 @@ const MAX_TEXT: usize = 4096;
 pub enum MatterError {
     Store(MatterStoreError),
     Rejected(&'static str),
+    ClosingBlocked(Vec<MatterClosingBlocker>),
+    RuntimeRejected(crate::ProjectError),
 }
 
 impl From<MatterStoreError> for MatterError {
@@ -178,6 +185,7 @@ enum WakeKind {
     UserDecision,
     HostApproval,
     WorkerCoordination,
+    External,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -220,16 +228,6 @@ pub struct Update {
     review: Option<MatterReviewRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     link_pr: Option<peer_protocol::project_matter::MatterPullRequestLink>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    Pending,
-    InProgress,
-    Waiting,
-    Delivered,
-    Cancelled,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -449,6 +447,9 @@ fn set_state(doc: &mut Value, state: Status, waiting: Option<&Waiting>) -> Resul
     }
     doc["status"] = json!(state);
     doc["waiting"] = json!(waiting);
+    if !waiting.is_some_and(|wait| matches!(wait.source.kind, WakeKind::External)) {
+        doc.as_object_mut().ok_or_else(invalid)?.remove("waitingOn");
+    }
     Ok(())
 }
 
@@ -644,7 +645,6 @@ impl MatterService {
         let _transition = input
             .delivery
             .as_ref()
-            .filter(|request| request.review_id.is_some())
             .map(|_| supervisor.transition_lock_for_matter())
             .transpose()?;
         let delivery_fact = input
@@ -664,7 +664,7 @@ impl MatterService {
             |tx| {
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
-                if tx.has_dispatch_intent(id)? {
+                if input.status != Some(Status::Delivered) && tx.has_dispatch_intent(id)? {
                     return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
                 }
                 let mut last = None;
@@ -763,8 +763,9 @@ impl MatterService {
                             return Err(MatterError::Rejected("DECISION_PENDING"));
                         }
                         Status::Delivered => {
-                            if doc["needsYou"] == true || tx.has_unsettled_execution(id)? {
-                                return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
+                            let blockers = self.closing_blockers(tx, &doc, reviewed_delivery)?;
+                            if !blockers.is_empty() {
+                                return Err(MatterError::ClosingBlocked(blockers));
                             }
                             let request = input.delivery.as_ref().ok_or_else(invalid)?;
                             let delivery = if request.review_id.is_some() {
@@ -774,33 +775,13 @@ impl MatterService {
                                     .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
                                 execution::authorize_delivery(tx, &doc, request, fact)?
                             };
-                            doc["delivery"] = delivery.clone();
-                            tx.settle_matter_wakes(id)?;
-                            let activity = op.record(
+                            last = Some(Self::record_delivery(
+                                &op,
                                 tx,
-                                &doc,
-                                "delivered",
+                                &mut doc,
                                 &request.summary,
-                                delivery.clone(),
-                            )?;
-                            tx.enqueue(
-                                id,
-                                &activity.activity_id,
-                                "emit_delivery_light_card",
-                                &delivery,
-                            )?;
-                            if delivery["evidenceRefs"]
-                                .as_array()
-                                .is_some_and(|refs| !refs.is_empty())
-                            {
-                                tx.enqueue(
-                                    id,
-                                    &activity.activity_id,
-                                    "memory_delivery_candidate",
-                                    &delivery,
-                                )?;
-                            }
-                            last = Some(activity);
+                                delivery,
+                            )?);
                         }
                         _ => {
                             last = Some(op.record(
@@ -1066,6 +1047,7 @@ fn finalize_cancel(doc: &mut Value) -> Result<()> {
     doc["cancelSettling"] = false.into();
     doc["needsYou"] = false.into();
     doc["needsYouDecision"] = Value::Null;
+    doc["otherHumanGate"] = false.into();
     set_state(doc, Status::Cancelled, None)
 }
 

@@ -463,6 +463,7 @@ async fn stale_approval_recovery_and_lease_handoff() {
                 }],
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -2745,6 +2746,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                     isolation: "worktree".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,
@@ -3208,6 +3210,7 @@ async fn work_session_profile_enforces_read_only_ceiling_and_independent_verifie
         isolation: "none".into(),
         target_repo: None,
         base_ref: None,
+        runtime_spec: None,
         worker_model_selection: json!({
             "providerId": "openai",
             "modelId": "gpt-5.2"
@@ -3429,6 +3432,7 @@ async fn delegated_verifier_corrects_an_invalid_line_range_and_returns_a_verdict
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -3633,6 +3637,7 @@ async fn adr152_g03_worker_and_independent_verifier_cross_old_hard_limits() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -3814,6 +3819,7 @@ async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -4562,6 +4568,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -6036,6 +6043,7 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -7347,6 +7355,7 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -7493,6 +7502,7 @@ async fn worker_exhausting_turn_budget_synthesizes_final_report_and_resolves_mul
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -7806,6 +7816,7 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -8023,6 +8034,7 @@ async fn independent_verifier_rejects_fabricated_refs_after_repair_and_records_c
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -8179,6 +8191,7 @@ async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -8483,6 +8496,7 @@ async fn command_and_model_review_session_auto_accepts_under_auto_policy() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -9106,6 +9120,7 @@ fn spawn_shell_diagnostic_worker(
                 objective_id: None,
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -10587,6 +10602,7 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
                     isolation: "none".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,
@@ -13225,6 +13241,7 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,

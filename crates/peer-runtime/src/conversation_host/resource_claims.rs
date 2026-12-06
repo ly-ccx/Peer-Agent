@@ -53,9 +53,11 @@ impl Drop for ScopedClaim {
 }
 
 impl Host<'_> {
-    fn managed_worker(&self) -> bool {
-        self.surface == ExecutionSurface::DelegatedWork
-            && self.delegated_contract.is_some()
+    pub(super) fn managed_worker(&self) -> bool {
+        matches!(
+            self.surface,
+            ExecutionSurface::DelegatedWork | ExecutionSurface::DirectTurn
+        ) && self.delegated_contract.is_some()
             && self.access.follows_bot()
     }
 
@@ -88,11 +90,12 @@ impl Host<'_> {
     }
 
     pub(super) fn reserve_worker_checkout(&mut self) -> Result<(), HostError> {
-        if self.surface != ExecutionSurface::DelegatedWork
-            || self
-                .delegated_contract
-                .as_ref()
-                .is_none_or(|contract| contract.read_only)
+        if !self.managed_worker()
+            || (self.surface == ExecutionSurface::DelegatedWork
+                && self
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.read_only))
         {
             return Ok(());
         }
@@ -166,7 +169,7 @@ impl Host<'_> {
             return Ok(None);
         };
         let host_epoch = self.run.owner().host_id.clone();
-        if self.surface == ExecutionSurface::DirectTurn {
+        if self.surface == ExecutionSurface::DirectTurn && !self.managed_worker() {
             return Ok(Some(ExecutionResourceOwner::DirectTurn {
                 workspace_id: bot.workspace_id,
                 conversation_id: self.identity.conversation_id.clone(),

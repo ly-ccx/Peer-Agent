@@ -21,6 +21,7 @@ fn identity(kind: RuntimeKind) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
         run_runtime_kind: kind,
         runtime_instance_id: "local:fixture".into(),
+        manifest_id: None,
         instance_config_fingerprint: None,
         model_provider_id: None,
         model: Some("fixture".into()),

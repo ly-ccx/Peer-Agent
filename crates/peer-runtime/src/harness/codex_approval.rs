@@ -27,7 +27,7 @@ const FILE_ALIAS: &str = "codex_review_file_change";
 pub(super) const ACP_FILE_ALIAS: &str = "acp_review_file_change";
 
 #[derive(Clone, Default)]
-pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>, bool);
+pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>, bool, bool);
 
 type ApprovalChannels = (oneshot::Receiver<()>, oneshot::Sender<EffectOutcome>);
 
@@ -43,7 +43,11 @@ impl CodexApprovalBridge {
     }
 
     pub(super) fn for_acp() -> Self {
-        Self(Arc::default(), true)
+        Self(Arc::default(), true, false)
+    }
+
+    pub(super) fn for_acp_worker() -> Self {
+        Self(Arc::default(), true, true)
     }
 
     pub(super) fn stage(&self, item: Value) -> Result<ApprovalChannels, &'static str> {
@@ -230,10 +234,14 @@ impl CapabilityProvider for CodexApprovalBridge {
                 (ProviderPermission::Shell, Vec::new())
             }
             FILE => {
+                let managed = self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
                 let scopes = file_scopes(workspace, &args)
-                    .filter(|scopes| !scopes.iter().any(|scope| {
-                        matches!(scope, ExecutionResourceScope::File { path } if Path::new(path).starts_with(&home))
-                    }))
+                    .filter(|scopes| {
+                        !scopes.iter().any(|scope| {
+                            matches!(scope, ExecutionResourceScope::File { path }
+                            if Path::new(path).starts_with(&home) && !managed)
+                        })
+                    })
                     .ok_or(CapabilityError("runtime_scope_mismatch"))?;
                 (ProviderPermission::FileWrite, scopes)
             }

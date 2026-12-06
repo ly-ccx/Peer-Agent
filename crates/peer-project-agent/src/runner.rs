@@ -970,7 +970,7 @@ fn compact_persisted_tool_result(value: &Value) -> Value {
     compact_persisted_value(value, None, 0)
 }
 
-fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }

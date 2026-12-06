@@ -1367,6 +1367,7 @@ mod tests {
             isolation: "none".to_owned(),
             target_repo: None,
             base_ref: None,
+            runtime_spec: None,
             worker_model_selection: json!({}),
         }
     }

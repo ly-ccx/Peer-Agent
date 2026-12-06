@@ -204,6 +204,18 @@ fn cas_default_and_freeze_preserve_live_and_legacy_instances() {
     assert_eq!(store.set_default("codex-work", 2).unwrap().revision, 3);
     let frozen = store.freeze(None).unwrap();
     assert_eq!(frozen.instance, initial.instance);
+    let (_, worker) = store.freeze_worker(None, None).unwrap();
+    assert_eq!(worker.instance.settings.instance_id, "peer-builtin");
+    let (legacy, _) = store.freeze_worker(None, Some(&binding)).unwrap();
+    assert_eq!(legacy.instance_id.as_deref(), Some("codex-default"));
+    let spec = serde_json::from_value(json!({
+        "instanceId":"codex-work","model":"gpt-5.5","effort":"high",
+    }))
+    .unwrap();
+    assert_eq!(
+        store.freeze_worker(Some(&spec), Some(&binding)).unwrap().1,
+        frozen
+    );
 
     work.display_name = "Work Codex".into();
     let changed = upsert(&store, 3, work);

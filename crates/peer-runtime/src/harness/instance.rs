@@ -10,7 +10,9 @@ use crate::manifest::{
     FrozenRuntimeInstance, InstanceStoreError, ManifestCatalog, contains_secret,
 };
 use peer_protocol::{
-    runtime_harness::{RuntimeBinding, RuntimeKind, RuntimeProbeResult},
+    runtime_harness::{
+        ApprovalBridge, RuntimeAdmissionDiagnostic, RuntimeBinding, RuntimeKind, RuntimeProbeResult,
+    },
     runtime_manifest::*,
 };
 use std::path::{Path, PathBuf};
@@ -138,6 +140,64 @@ pub async fn admit_acp_instance(
 
 pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
     observe_instance(instance, None).await.0
+}
+
+pub async fn admit_worker_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+    permissions: super::RuntimePermissionTranslator,
+) -> Result<(), RuntimeDenied> {
+    let denied = |code, capability, reason| RuntimeDenied {
+        code,
+        role: HarnessRole::Worker,
+        kind: instance.kind(),
+        version: None,
+        blockers: vec![RuntimeAdmissionDiagnostic {
+            code: code.to_owned(),
+            missing_capability: capability,
+            reason,
+        }],
+    };
+    if !instance.manifest().capabilities.worker_episode {
+        return Err(denied(
+            "runtime_worker_episode_unavailable",
+            "worker_episode".into(),
+            "The runtime manifest has no Worker episode capability.".into(),
+        ));
+    }
+    if instance.kind() == RuntimeKind::Peer {
+        return RuntimeCatalog::admit(binding, HarnessRole::Worker).await;
+    }
+    if instance.kind() == RuntimeKind::Codex
+        && permissions != super::RuntimePermissionTranslator::ReadOnly
+    {
+        return Err(denied("runtime_worker_permission_unverified", "scoped_worker_writes".into(),
+            "The observed Codex protocol does not prove that all Worker writes cross the approval bridge.".into()));
+    }
+    if !instance.manifest().capabilities.approval_bridge {
+        return Err(denied(
+            "runtime_worker_permission_unverified",
+            "approval_bridge".into(),
+            "Worker effects require a verified host approval callback.".into(),
+        ));
+    }
+    let (probe, direct, _) = observe_instance(instance, Some(binding)).await;
+    direct.map_err(|mut denial| {
+        denial.role = HarnessRole::Worker;
+        denial
+    })?;
+    if !probe.observed.capabilities.is_some_and(|caps| {
+        caps.supports_approval_bridge == ApprovalBridge::Callback
+            && caps.supports_process_tree_containment
+            && caps.supports_cancel
+    }) {
+        return Err(denied(
+            "runtime_worker_permission_unverified",
+            "approval_bridge".into(),
+            "The installed driver failed the Worker permission and stop probe.".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn observe_instance(

@@ -74,6 +74,8 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
             brief_revision: 1,
             execution_mode: "read_only_review",
             review_commit,
+            context_handoff: None,
+            handoff_commit: None,
         };
         binding("original", Some(before.clone())).apply(&mut plan["delegationOrigin"]);
         plan["deliveryBinding"] = json!({"executionIsolation":"worktree", "targetWorkspacePath":ws.path(),

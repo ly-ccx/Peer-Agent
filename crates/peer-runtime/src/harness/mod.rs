@@ -23,7 +23,7 @@ mod driver;
 mod instance;
 pub use instance::{
     AdmittedCodexLaunch, admit_acp_instance, admit_claude_instance, admit_codex_instance,
-    discovered_instances, probe_instance, validate_binary_override,
+    admit_worker_instance, discovered_instances, probe_instance, validate_binary_override,
 };
 mod permissions;
 pub use permissions::{
@@ -32,6 +32,7 @@ pub use permissions::{
 };
 mod process;
 mod transcript;
+pub mod worker;
 use cli_resolve::EngineCli;
 pub use codex::{
     CodexAppServerHarness, CodexObservation, CodexOperation, CodexTurnFailure, CodexWorkKind,
@@ -58,7 +59,10 @@ impl RuntimeCatalog {
             None => Ok(PeerBuiltinHarness { _private: () }),
             Some(f)
                 if f.run_runtime_kind == RuntimeKind::Peer
-                    && f.runtime_instance_id == "local:peer" =>
+                    && matches!(
+                        f.runtime_instance_id.as_str(),
+                        "local:peer" | "peer-builtin"
+                    ) =>
             {
                 Ok(PeerBuiltinHarness { _private: () })
             }

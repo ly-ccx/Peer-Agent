@@ -1937,10 +1937,10 @@ impl NativeProjectHost {
                 .unwrap_or_else(|| self.inbox.read_cursor(workspace_id).seq);
         }
         let original_events = root_batch.events.len();
-        root_batch
-            .events
-            .retain(|event| matter_target(event).is_none());
-        let filtered_matter_hints = root_batch.events.len() < original_events;
+        root_batch.events.retain(|event| {
+            matter_target(event).is_none() && event["payload"].get("workerEvent").is_none()
+        });
+        let filtered_presentation_hints = root_batch.events.len() < original_events;
         let mut target = conv_id.to_owned();
         let main_held = self.conversation_busy(conv_id) || self.is_wake_held(workspace_id, now_ms);
         let main_work = pending
@@ -2034,7 +2034,7 @@ impl NativeProjectHost {
             && coordination_events.is_empty()
             && !self.has_due_delivery(workspace_id, now_ms)
         {
-            if !matter_thread && filtered_matter_hints {
+            if !matter_thread && filtered_presentation_hints {
                 self.inbox
                     .commit_batch(workspace_id, batch.through_seq, true)?;
             }
@@ -2446,6 +2446,52 @@ impl NativeProjectHost {
         max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        Box::pin(self.run_promoted_worker(
+            workspace_id,
+            session_id,
+            Some(worker_model),
+            verifier_model,
+            worker_permission,
+            output,
+            max_turns.into(),
+            cancel,
+        ))
+        .await
+    }
+
+    pub async fn run_promoted_external_worker(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        verifier_model: Option<&NativeModel>,
+        worker_permission: &mut impl PermissionInput,
+        cancel: &CancellationToken,
+    ) -> Result<EpisodeOutcome, ProjectError> {
+        Box::pin(self.run_promoted_worker(
+            workspace_id,
+            session_id,
+            None,
+            verifier_model,
+            worker_permission,
+            None,
+            None,
+            cancel,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_promoted_worker(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        worker_model: Option<&NativeModel>,
+        verifier_model: Option<&NativeModel>,
+        worker_permission: &mut impl PermissionInput,
+        output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
+        max_turns: Option<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<EpisodeOutcome, ProjectError> {
         if !self.holds_lease(workspace_id) {
             match self.ensure_lease(workspace_id)? {
                 LeaseStatus::Acquired { .. } => {}
@@ -2469,7 +2515,7 @@ impl NativeProjectHost {
             verifier_model,
             worker_permission,
             output,
-            max_turns.into(),
+            max_turns,
             cancel,
             || {
                 is_legacy
@@ -2820,6 +2866,7 @@ impl NativeProjectHost {
                 isolation: "none".to_owned(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection,
             },
             true,
@@ -3405,6 +3452,7 @@ impl NativeProjectHost {
                     isolation: t["isolation"].as_str().unwrap_or("auto").to_owned(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,
@@ -3918,6 +3966,7 @@ impl NativeProjectHost {
                 isolation: "none".to_owned(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection,
             },
             true,
@@ -5241,6 +5290,7 @@ mod tests {
                     isolation: "none".to_owned(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,

@@ -7,6 +7,13 @@ use peer_store::{ConversationStore, matter::OutboxIntent};
 impl MatterError {
     pub(crate) fn project_error(self) -> ProjectError {
         let code = match self {
+            Self::RuntimeRejected(error) => return error,
+            Self::ClosingBlocked(blockers) => {
+                return ProjectError::new(
+                    "MATTER_CLOSING_BLOCKED",
+                    json!({"closingBlockers":blockers}).to_string(),
+                );
+            }
             Self::Rejected(code) => code,
             Self::Store(MatterStoreError::ErasurePending) => "MATTER_ERASURE_PENDING",
             Self::Store(MatterStoreError::Schema { .. }) => "MATTER_SCHEMA_UNSUPPORTED",
@@ -360,7 +367,10 @@ impl MatterService {
     }
 
     fn reconcile_runs(&self, supervisor: &SessionSupervisor, scope: &str) -> Result<Vec<Value>> {
+        use peer_protocol::runtime_harness::WorkerEvent;
+
         let mut changes = Vec::new();
+        let mut recent_worker_events = None;
         for plan in supervisor.workspace_matter_plans(scope) {
             let origin = &plan["delegationOrigin"];
             let Some(id) = origin["matterId"].as_str() else {
@@ -384,6 +394,65 @@ impl MatterService {
             })?;
             let Some(old) = old else { continue };
             let mut run = execution::run_fact(&plan, &summary, mode, revision);
+            if matches!(
+                run["runtimeIdentity"]["runRuntimeKind"].as_str(),
+                Some("codex" | "claude_code" | "acp")
+            ) {
+                let recent = (run["state"] != "settled" || old["state"] != "settled")
+                    .then(|| {
+                        recent_worker_events
+                            .get_or_insert_with(|| {
+                                crate::ProjectInbox::new(&self.home).list_recent(scope, 200)
+                            })
+                            .as_slice()
+                    })
+                    .into_iter()
+                    .flatten();
+                let mut events = Vec::new();
+                let mut latest_text = None;
+                let mut latest_tool = None;
+                for event in recent {
+                    let payload = &event["payload"];
+                    let worker = &payload["workerEvent"];
+                    if payload["runId"] == run["planId"] && payload["attemptId"] == run["attemptId"]
+                    {
+                        match worker["kind"].as_str() {
+                            Some("text") => latest_text = Some(worker),
+                            Some("tool") => latest_tool = Some(worker),
+                            _ => {}
+                        }
+                    }
+                }
+                for (kind, latest) in [("text", latest_text), ("tool", latest_tool)] {
+                    let previous = old["workerEvents"].as_array().and_then(|events| {
+                        (old["attemptId"] == run["attemptId"])
+                            .then(|| events.iter().find(|event| event["kind"] == kind))
+                            .flatten()
+                    });
+                    events.extend(latest.or(previous).cloned());
+                }
+                if run["state"] == "running"
+                    && let Some(approval) = peer_store::ApprovalStore::new(&self.home)
+                        .list(Some(scope), None)
+                        .map_err(|_| MatterStoreError::Unavailable)?
+                        .into_iter()
+                        .find(|row| {
+                            row["state"] == "open"
+                                && row["runtimeWorker"]["runId"] == run["planId"]
+                                && row["streamId"] == run["runtimeIdentity"]["attemptId"]
+                        })
+                {
+                    run["state"] = "waiting".into();
+                    run["hostStatus"] = "awaiting_approval".into();
+                    run["approvalId"] = approval["approvalId"].clone();
+                    if let Some(approval_id) = approval["approvalId"].as_str() {
+                        events.push(json!(WorkerEvent::Approval { approval_id }));
+                    }
+                }
+                if !events.is_empty() {
+                    run["workerEvents"] = json!(events);
+                }
+            }
             if old["worktreeIdentity"].is_string()
                 && old["deliveryBinding"]["worktreePath"] == run["deliveryBinding"]["worktreePath"]
             {
@@ -871,7 +940,7 @@ impl MatterService {
                     })
             }
             WakeKind::UserDecision => true,
-            WakeKind::HostApproval | WakeKind::WorkerCoordination => false,
+            WakeKind::HostApproval | WakeKind::WorkerCoordination | WakeKind::External => false,
         };
         if known {
             Ok(())

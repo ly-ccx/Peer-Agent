@@ -406,6 +406,10 @@ impl MatterService {
         doc["deliverables"] = json!(catalog);
         if !activity::protected_history(doc) {
             doc["needsYouDecision"] = Value::Null;
+            if let Some(fields) = doc.as_object_mut() {
+                fields.remove("externalLinks");
+                fields.remove("waitingOn");
+            }
         }
         Ok(())
     }
@@ -525,6 +529,10 @@ impl MatterService {
                 "target":safe_row(&doc), "goal":doc["goal"], "constraints":doc["constraints"],
                 "doneMeans":doc["doneMeans"], "revision":doc["revision"],
                 "briefRevision":doc["briefRevision"], "waiting":doc["waiting"],
+                "waitingOn":doc["waitingOn"],
+                "externalLinks":if activity::protected_history(&doc) {
+                    doc["externalLinks"].as_array().map(|links| links.iter().take(10).cloned().collect::<Vec<_>>()).unwrap_or_default()
+                } else { Vec::new() },
                 "activityStartSeq":last_seq, "historyWithheld":doc["historyWithheld"],
                 "reopenedAt":doc["reopenedAt"],"review":doc["review"],
                 "runs":runs,

@@ -64,6 +64,7 @@ impl Fixture {
             isolation: isolation.to_owned(),
             target_repo: target.map(str::to_owned),
             base_ref: base.map(str::to_owned),
+            runtime_spec: None,
             worker_model_selection: json!({}),
         }
     }

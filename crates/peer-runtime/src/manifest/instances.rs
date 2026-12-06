@@ -2,7 +2,7 @@
 //! independent snapshot for the lifetime of a turn.
 use super::ManifestCatalog;
 use peer_protocol::{
-    runtime_harness::{RuntimeBinding, RuntimeKind},
+    runtime_harness::{RuntimeBinding, RuntimeKind, WorkerRuntimeSpec},
     runtime_manifest::*,
 };
 use peer_store::{DirectoryLock, StoreError};
@@ -46,6 +46,43 @@ pub struct RuntimeInstanceStore {
 }
 
 impl RuntimeInstanceStore {
+    pub fn freeze_worker(
+        &self,
+        requested: Option<&WorkerRuntimeSpec>,
+        bot_default: Option<&RuntimeBinding>,
+    ) -> Result<(RuntimeBinding, FrozenRuntimeInstance), InstanceStoreError> {
+        let (binding, frozen) = if let Some(spec) = requested {
+            let snapshot = self.list()?;
+            let instance = find_enabled(&snapshot, &spec.instance_id)?.clone();
+            let frozen = FrozenRuntimeInstance {
+                revision: snapshot.revision,
+                instance,
+            };
+            let kind = frozen.kind();
+            let binding = RuntimeBinding {
+                kind,
+                instance_id: Some(spec.instance_id.clone()),
+                model: spec.model.clone(),
+                effort: spec.effort.clone(),
+                acp_product_id: (kind == RuntimeKind::Acp).then(|| frozen.manifest().id.clone()),
+                ..Default::default()
+            };
+            binding.validate().map_err(InstanceStoreError::new)?;
+            (binding, frozen)
+        } else {
+            let mut binding = bot_default.cloned().unwrap_or_default();
+            let frozen = self.freeze(Some(&binding))?;
+            binding.instance_id = Some(frozen.instance.settings.instance_id.clone());
+            (binding, frozen)
+        };
+        if !frozen.manifest().capabilities.worker_episode {
+            return Err(InstanceStoreError::new(
+                "runtime_worker_episode_unavailable",
+            ));
+        }
+        Ok((binding, frozen))
+    }
+
     pub fn new(data_home: &Path) -> Self {
         Self {
             path: data_home.join("runtime-instances.json"),

@@ -202,6 +202,34 @@ impl ClaudeStreamJsonDriver {
         permission: RuntimePermissionTranslator,
         resume: Option<Uuid>,
     ) -> Result<Self, &'static str> {
+        Self::connect_scoped(
+            launch, instance, workspace, data_home, permission, resume, false,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_worker(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+    ) -> Result<Self, &'static str> {
+        Self::connect_scoped(
+            launch, instance, workspace, data_home, permission, None, true,
+        )
+        .await
+    }
+
+    async fn connect_scoped(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
+        worker: bool,
+    ) -> Result<Self, &'static str> {
         let mut launch = launch.0;
         let config = if let Some((_, path)) = &launch.config_override {
             path.canonicalize()
@@ -244,9 +272,13 @@ impl ClaudeStreamJsonDriver {
         }
         // Default discovery never reads or mutates the user's ordinary Claude account.
         launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), config.clone()));
-        Self::spawn(launch, workspace, data_home, config, permission, resume).await
+        Self::spawn(
+            launch, workspace, data_home, config, permission, resume, worker,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn(
         launch: ResolvedLaunch,
         workspace: &Path,
@@ -254,6 +286,7 @@ impl ClaudeStreamJsonDriver {
         config: PathBuf,
         permission: RuntimePermissionTranslator,
         resume: Option<Uuid>,
+        worker: bool,
     ) -> Result<Self, &'static str> {
         let scope = workspace
             .canonicalize()
@@ -300,13 +333,19 @@ impl ClaudeStreamJsonDriver {
         ]
         .concat();
         let mut protected = vec![
-            home.clone(),
             config,
             private
                 .path()
                 .canonicalize()
                 .map_err(|_| "runtime_scope_unverified")?,
         ];
+        // The supervisor independently verifies isolated worktrees before using
+        // them as the Worker cwd. Every tool target remains inside that root.
+        if !worker {
+            protected.push(home.clone());
+        } else if !scope.starts_with(home.join("goal-plans/worktrees")) {
+            return Err("runtime_checkout_unverified");
+        }
         let instances = crate::manifest::RuntimeInstanceStore::new(&home)
             .list()
             .map_err(|_| "runtime_scope_unverified")?;
@@ -445,9 +484,7 @@ impl ClaudeStreamJsonDriver {
                 .is_ok_and(|cwd| cwd == self.scope)
             && request.hook_event_name == "PreToolUse"
             && wire_id(&Value::String(request.tool_use_id.clone())).is_some();
-        let fresh = valid
-            && self.requests.len() < 4096
-            && self.requests.insert(request.tool_use_id.clone());
+        let fresh = valid && self.requests.insert(request.tool_use_id.clone());
         if fresh && let Some((tool, target, access)) = self.tool_target(&request) {
             let decision = self
                 .permissions
@@ -545,7 +582,10 @@ impl ClaudeStreamJsonDriver {
     }
 
     fn safe_target(&self, target: &Path) -> bool {
-        !protected_runtime_path(target)
+        target.starts_with(&self.scope)
+            && target
+                .strip_prefix(&self.scope)
+                .is_ok_and(|path| !protected_runtime_path(path))
             && !self.protected.iter().any(|root| target.starts_with(root))
     }
 
@@ -705,7 +745,7 @@ impl ClaudeStreamJsonDriver {
                         Some("Edit") => "Edit",
                         _ => "unsupported",
                     };
-                    if self.proposals.len() >= 4096 || self.proposals.contains_key(id) {
+                    if self.proposals.contains_key(id) {
                         return Err("runtime_approval_replay");
                     }
                     let digest =
