@@ -396,7 +396,7 @@ async function main() {
     rejectOverrides(process.env);
     assert.equal(process.platform, 'darwin', 'This gate requires macOS');
     receipt.artifact = await prepareArtifact(options, output, check);
-    work = await mkdtemp('/tmp/peer-rg-');
+    work = await realpath(await mkdtemp('/tmp/peer-rg-'));
     const home = join(work, 'home'), tmp = join(work, 'tmp');
     const dataHome = join(home, '.peer-agent'), project = join(work, 'project');
     await Promise.all([mkdir(tmp), mkdir(project), mkdir(dataHome, { recursive: true })]);

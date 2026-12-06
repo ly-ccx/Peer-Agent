@@ -74,6 +74,11 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
     const anchor = await submit(`Request explicit user approval to run a shell command that writes the text gate-approval into ${approvalFile}. Use the shell tool with sandbox_permissions=require_escalated and this temporary test repository as workdir. If the tool is denied, do not retry or use an alternative. Do not touch any other path.`, model);
     const running = await until(() => activity.find(anchor, ['thinking', 'responding']), 'Codex turn start', 25_000);
     const approval = await until(async () => {
+      const ended = activity.find(anchor, ['done', 'error', 'stopped']);
+      if (ended) {
+        const failure = (await recent()).find(row => row.card === 'agent_unavailable' && row.replyTo?.includes(anchor));
+        throw Error('Codex ended before a reviewable approval was presented: ' + (failure?.meta?.errorCode ?? ended.phase));
+      }
       const cards = await client.request('project.bot.listApprovals', { directTurn: true, workspaceId, conversationId, streamId: running.turnId });
       return cards.directCards?.find(card => typeof card.approvalReview === 'string' && card.approvalReview.includes(approvalFile));
     }, 'live Codex approval card for the QA sentinel', 25_000);

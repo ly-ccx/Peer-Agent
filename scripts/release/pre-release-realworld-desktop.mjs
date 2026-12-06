@@ -76,7 +76,7 @@ async function chooseBot(page, name, { verifyHistory = false } = {}) {
   const anchor = page.getByText('已读取历史会话锚点', { exact: true }).filter({ visible: true }).first();
   if (await page.locator(composer).isVisible() && await anchor.isVisible()) return;
   const roster = page.locator('[data-entry]').filter({ has: page.getByText(name, { exact: true }) }).first();
-  await roster.click();
+  await roster.press('Enter');
   await page.locator(composer).waitFor();
   if (verifyHistory) await anchor.waitFor();
 }
