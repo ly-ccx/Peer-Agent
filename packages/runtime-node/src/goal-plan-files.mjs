@@ -77,6 +77,90 @@ export function readJsonlCached(filePath) {
   return records.slice();
 }
 
+const SCAN_CHUNK_BYTES = 64 * 1024;
+const MAX_KEY_BYTES = 4096;
+
+/** Read selected strings from a root object without materializing a large legacy plan. */
+export function* readGoalPlanObjectFields(file, size, section, fields) {
+  if (size <= 256 * 1024) {
+    const raw = readFileSync(file, 'utf8');
+    if (!raw.includes(JSON.stringify(section)) && !raw.includes('\\u')) return null;
+    const value = JSON.parse(raw)?.[section];
+    return value && typeof value === 'object'
+      ? Object.fromEntries(fields.map(key => [key, value[key]])) : null;
+  }
+  const fd = openSync(file, 'r');
+  const buffer = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
+  const decoder = new TextDecoder();
+  const values = {};
+  let depth = 0, sectionDepth = -1, field = null, lastString = null;
+  let inString = false, literal = null, escaped = false;
+  const token = /["\\{}\[\]:,]/g;
+  try {
+    let offset = 0;
+    while (offset < size) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+      if (!count) break;
+      offset += count;
+      const chunk = decoder.decode(buffer.subarray(0, count), { stream: offset < size });
+      token.lastIndex = 0;
+      let start = 0;
+      for (let match; (match = token.exec(chunk));) {
+        const index = match.index;
+        const char = match[0];
+        if (inString) {
+          if (escaped && index === start) {
+            escaped = false;
+            start = index + 1;
+            continue;
+          }
+          escaped = char === '\\';
+          start = index + 1;
+          if (char !== '"') continue;
+          inString = false;
+          if (literal && literal.length + index - literal.start <= MAX_KEY_BYTES) {
+            const value = JSON.parse(`"${literal.value}${chunk.slice(literal.start, index)}"`);
+            if (depth === sectionDepth && fields.includes(field)) values[field] = value;
+            lastString = value;
+          } else lastString = null;
+          literal = null;
+          continue;
+        }
+        if (char === '"') {
+          inString = true;
+          start = index + 1;
+          if (depth === 1 || depth === sectionDepth) literal = { value: '', length: 0, start };
+        } else if (char === ':') {
+          field = lastString;
+        } else if (char === '{' || char === '[') {
+          if (char === '{' && depth === 1 && field === section) sectionDepth = depth + 1;
+          depth += 1;
+          field = null;
+        } else if (char === '}' || char === ']') {
+          if (depth === sectionDepth) return values;
+          depth -= 1;
+          field = null;
+        } else if (char === ',') {
+          field = null;
+        }
+      }
+      if (literal) {
+        literal.length += chunk.length - literal.start;
+        if (literal.length > MAX_KEY_BYTES) literal = null;
+        else {
+          literal.value += chunk.slice(literal.start);
+          literal.start = 0;
+        }
+      }
+      if (start !== chunk.length) escaped = false;
+      yield;
+    }
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const EVIDENCE_TAIL_SCAN_BYTES = 16 * 1024 * 1024;
 
 /**

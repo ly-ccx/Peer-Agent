@@ -579,6 +579,34 @@ test('command evidence survives reload and cannot be supplied or overwritten by 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('startup handoff recovery skips oversized unrelated bodies and checks stale index rows', async t => {
+  const { dir, store } = createTempStore();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const oversized = path.join(dir, 'unrelated.json');
+  writeFileSync(oversized, JSON.stringify({
+    planId: 'unrelated', status: 'completed', trace: 'x'.repeat(21 * 1024 * 1024),
+    deliveryHandoff: { status: 'delivered' },
+  }));
+  writeFileSync(path.join(dir, 'recoverable.json'), JSON.stringify({
+    planId: 'recoverable', status: 'completed', title: 'Recoverable',
+    deliveryHandoff: { status: 'stopped', stoppedReason: 'quality_review_pending' },
+  }));
+  writeFileSync(path.join(dir, 'index.jsonl'), [
+    { planId: 'unrelated', status: 'completed' },
+    { planId: 'recoverable', status: 'executing', deliveryHandoff: null },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const reads = [];
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    reads.push(String(file));
+    return read(file, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.deepEqual((await store.listStoppedHandoffPlans()).map(plan => plan.planId), ['recoverable']);
+  assert.ok(!reads.includes(oversized));
+});
+
 test('raw plan metadata does not hydrate UI completion and observes same-size external rewrites', t => {
   const {dir,store}=createTempStore();t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const file=path.join(dir,'index.jsonl');

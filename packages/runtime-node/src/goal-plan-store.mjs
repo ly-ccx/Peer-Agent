@@ -1,5 +1,6 @@
 import { advanceSessionExecution } from './project-agent/session-execution.mjs';
 import { performance } from 'node:perf_hooks';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { createGoalPlanTransactions } from './goal-plan-transactions.mjs';
 import { createGoalPlanCheckpoints } from "./goal-plan-checkpoints.mjs";
 import { createGoalPlanEvidence } from "./goal-plan-evidence.mjs";
@@ -12,6 +13,7 @@ import {
   mergeEvidenceIndexRecords,
   normalizeEvidenceIndexRecord,
   readEvidenceRecordsFromTail,
+  readGoalPlanObjectFields,
   readJson,
   readJsonl,
   readJsonlCached,
@@ -1034,6 +1036,43 @@ export function createGoalPlanStore({
     planMetadataCache = Buffer.byteLength(JSON.stringify(plans)) <= 8 * 1024 * 1024 ? { version, plans } : null;
     return structuredClone(plans);
   }
+  /** Startup reconciliation hydrates only stopped handoffs. Older index rows
+   * may omit deliveryHandoff, so inspect that section of the canonical body. */
+  async function listStoppedHandoffPlans() {
+    const plans = [];
+    let deadline = performance.now() + 5;
+    for (const meta of readIndex()) {
+      if (performance.now() >= deadline) {
+        await yieldToEventLoop();
+        deadline = performance.now() + 5;
+      }
+      if (typeof meta?.planId !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,254}$/u.test(meta.planId)
+        || isInactivePlan(meta)) continue;
+      let handoff = meta.deliveryHandoff;
+      if (handoff?.status !== 'stopped') {
+        try {
+          const file = planFile(meta.planId);
+          const fields = readGoalPlanObjectFields(file, statSync(file).size, 'deliveryHandoff', ['status']);
+          try {
+            let next = fields.next();
+            while (!next.done) {
+              if (performance.now() >= deadline) {
+                await yieldToEventLoop();
+                deadline = performance.now() + 5;
+              }
+              next = fields.next();
+            }
+            handoff = next.value;
+          } finally { fields.return(); }
+        } catch { continue; }
+      }
+      if (handoff?.status !== 'stopped') continue;
+      const current = getPlan(meta.planId);
+      if (current?.status === TERMINAL_OK && current.deliveryHandoff?.status === 'stopped') plans.push(current);
+    }
+    return plans;
+  }
+
   function listPlans() { return readPlanMetadata().map(projectUiMeta); }
 
   function listPlansByConversation(conversationId) {
@@ -2846,6 +2885,7 @@ export function createGoalPlanStore({
     getStoreDir: () => storeDir,
     listPlans,
     listPlanMetadata,
+    listStoppedHandoffPlans,
     listPlansByConversation,
     countAwaitingApprovalsByConversation,
     listPlanDetails,

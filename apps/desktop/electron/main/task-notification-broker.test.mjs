@@ -35,6 +35,7 @@ function createHarness(overrides = {}) {
   const broker = createTaskNotificationBroker({
     getPlan: (planId) => plans.get(planId) || null,
     listPlans: () => Array.from(plans.values()),
+    listBaselinePlans: overrides.listBaselinePlans,
     getSettings: () => settings,
     isAppForeground: () => isAppForeground,
     getActiveConversationId: () => activeConversationId,
@@ -65,6 +66,23 @@ function createHarness(overrides = {}) {
 }
 
 describe('task-notification-broker', () => {
+  it('uses index statuses only to suppress historical notifications during launch', () => {
+    const historic = { planId: 'old', status: 'completed', title: 'Old' };
+    const delegated = { planId: 'delegated', status: 'completed', delegationOrigin: { sessionId: 'session' } };
+    const h = createHarness({ plans: [['old', historic], ['delegated', delegated]],
+      listBaselinePlans: () => [historic, { planId: 'delegated', status: 'completed' }] });
+    h.broker.bootstrapExisting();
+    assert.deepEqual(h.receiptStore.getAll(), {});
+    assert.equal(h.broker.handleGoalPlanChanged({ planId: 'old' }).action, 'skip');
+    assert.equal(h.broker.handleGoalPlanChanged({ planId: 'delegated' }).reason, 'delegated_plan');
+    assert.equal(h.receiptStore.get('delegated'), null);
+    h.plans.set('old', { ...historic, status: 'executing' });
+    h.broker.handleGoalPlanChanged({ planId: 'old' });
+    h.plans.set('old', historic);
+    assert.equal(h.broker.handleGoalPlanChanged({ planId: 'old' }).action, 'notify');
+    assert.equal(h.shown.length, 1);
+  });
+
   it('notifies once on executing -> completed and dedupes same version', () => {
     const h = createHarness();
     h.plans.set('p1', {

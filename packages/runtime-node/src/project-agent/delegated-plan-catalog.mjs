@@ -1,4 +1,5 @@
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
+import { readGoalPlanObjectFields } from '../goal-plan-files.mjs';
 import { setImmediate } from 'node:timers/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -7,87 +8,7 @@ import { createPlanDiscoveryJournal } from './plan-discovery-journal.mjs';
 
 const version = info => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 
-const SCAN_CHUNK_BYTES = 64 * 1024;
-const MAX_KEY_BYTES = 4096;
-
-// Only track the two identity strings inside the root delegationOrigin.
-// Legacy files may place them anywhere, including after an enormous trace.
-function* readOrigin(file, size) {
-  if (size <= 256 * 1024) {
-    const raw = readFileSync(file, 'utf8');
-    return raw.includes('"delegationOrigin"') ? JSON.parse(raw)?.delegationOrigin : null;
-  }
-  const fd = openSync(file, 'r');
-  const buffer = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
-  const decoder = new TextDecoder();
-  const origin = {};
-  let depth = 0, originDepth = -1, field = null, lastString = null;
-  let inString = false, literal = null, escaped = false;
-  const token = /["\\{}\[\]:,]/g;
-  try {
-    let offset = 0;
-    while (offset < size) {
-      const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
-      if (!count) break;
-      offset += count;
-      const chunk = decoder.decode(buffer.subarray(0, count), { stream: offset < size });
-      token.lastIndex = 0;
-      let start = 0;
-      for (let match; (match = token.exec(chunk));) {
-        const index = match.index;
-        const char = match[0];
-        if (inString) {
-          if (escaped && index === start) {
-            escaped = false;
-            start = index + 1;
-            continue;
-          }
-          escaped = char === '\\';
-          start = index + 1;
-          if (char !== '"') continue;
-          inString = false;
-          if (literal && literal.length + index - literal.start <= MAX_KEY_BYTES) {
-            const value = JSON.parse(`"${literal.value}${chunk.slice(literal.start, index)}"`);
-            if (depth === originDepth && (field === 'sessionId' || field === 'workspaceId')) origin[field] = value;
-            lastString = value;
-          } else lastString = null;
-          literal = null;
-          continue;
-        }
-        if (char === '"') {
-          inString = true;
-          start = index + 1;
-          if (depth === 1 || depth === originDepth) literal = { value: '', length: 0, start };
-        } else if (char === ':') {
-          field = lastString;
-        } else if (char === '{' || char === '[') {
-          if (char === '{' && depth === 1 && field === 'delegationOrigin') originDepth = depth + 1;
-          depth += 1;
-          field = null;
-        } else if (char === '}' || char === ']') {
-          if (depth === originDepth) return origin;
-          depth -= 1;
-          field = null;
-        } else if (char === ',') {
-          field = null;
-        }
-      }
-      if (literal) {
-        literal.length += chunk.length - literal.start;
-        if (literal.length > MAX_KEY_BYTES) literal = null;
-        else {
-          literal.value += chunk.slice(literal.start);
-          literal.start = 0;
-        }
-      }
-      if (start !== chunk.length) escaped = false;
-      yield;
-    }
-    return null;
-  } finally {
-    closeSync(fd);
-  }
-}
+const readOrigin = (file, size) => readGoalPlanObjectFields(file, size, 'delegationOrigin', ['sessionId', 'workspaceId']);
 
 /** Discovery metadata only. Current plans still pass through the store's overlay and guards. */
 export function createDelegatedPlanCatalog({ directory, readPlan, maxEntries = 4096, incremental = false, now = Date.now }) {

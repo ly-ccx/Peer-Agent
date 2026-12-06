@@ -4047,7 +4047,7 @@ function startDesktopAffordances() {
   try {
     taskNotificationBroker = createTaskNotificationBroker({
       getPlan: (planId) => goalPlanStore.getPlan(planId),
-      listPlans: () => goalPlanStore.listPlanDetails(),
+      listBaselinePlans: () => goalPlanStore.listPlanMetadata(),
       getSettings: () => settingsStore.getAll(),
       getLocale: () => sessionStore.getSession().locale,
       isAppForeground: () => isMainAppForegroundForNotifications(),
@@ -4135,8 +4135,8 @@ function startBackgroundWork() {
   // ADR 68 交付对账：Goal 完成瞬间质检未回填导致 handoff 停在 stopped(quality_review_pending)、
   // 工作树随后又被清理的计划，启动时按 git 事实补记 delivered（逻辑在 handoff 模块内，失败只降级）。
   if (typeof goalDeliveryHandoff?.reconcileStoppedHandoffs === 'function') {
-    void goalDeliveryHandoff
-      .reconcileStoppedHandoffs(goalPlanStore.listPlanDetails())
+    void goalPlanStore.listStoppedHandoffPlans()
+      .then(plans => goalDeliveryHandoff.reconcileStoppedHandoffs(plans))
       .then((results) => {
         const delivered = results.filter((item) => item?.delivered);
         if (delivered.length > 0) {
