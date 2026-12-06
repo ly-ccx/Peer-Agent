@@ -109,8 +109,9 @@ private fun RuntimeKind.label() = when (this) {
 internal fun HandoffPreviewReceipt.mobilePack(source: HostedId, workspace: String, engine: Engine): HandoffPack {
     val targetRevision = targetAdmission.revision
     val context = pack
+    val encodedLength = byteLength
     if (!settled || blockers.isNotEmpty() || !targetAdmission.admitted || targetRevision == null ||
-        context == null || byteLength == null || byteLength > HandoffPack.MAX_BYTES.toULong()
+        context == null || encodedLength == null || encodedLength > HandoffPack.MAX_BYTES.toULong()
     ) throw BridgeFailure(Failure.HandoffBlocked)
     val content = with(context) {
         HandoffContent(packVersion, sourceRuntimeInstanceId, sourceRuntimeKind?.family(), sourceAttemptId, matterId,
