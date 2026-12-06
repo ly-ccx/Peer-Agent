@@ -10,6 +10,7 @@ export type MatterExternalLinkInput = {
 };
 export type MatterExternalLink = MatterExternalLinkInput & { updatedAt: string };
 export type MatterClosingBlocker =
+  | { kind: 'external_wait'; reason: string }
   | { kind: 'active_run'; sessionId: string; followUpEpoch: number; state: string }
   | { kind: 'pending_settlement' | 'pending_approval' | 'missing_acceptance' }
   | { kind: 'pending_decision'; requestId: string }
@@ -191,12 +192,15 @@ interface MatterRequests {
   cancel: Write & Target & CAS & { reason: string };
   set_waiting: Write & Target & CAS & { waitingOn: MatterWaitInput | null };
   link_external: Write & Target & CAS & { link: MatterExternalLinkInput };
+  close_preview: Scope & Target;
+  handoff_runtime_preview: Scope & Target & { targetRuntime: import('./project.ts').WorkerRuntimeSpec };
   close: Write & Target & CAS & { summary?: string } & ({ force?: false } | { force: true; forceReason: string });
   force_close: Write & Target & CAS & { forceReason: string };
   handoff_runtime: Scope & Target & {
     targetRuntime: import('./project.ts').WorkerRuntimeSpec;
     instruction?: string;
     operationId?: string;
+    previewToken?: string;
   };
   claim_session: Write & { claim: { sessionId: string } & ({ brief: MatterBrief } | (Target & Pick<CAS, 'revision'>)) };
   export_markdown: Scope & Target;
@@ -207,6 +211,12 @@ type ReadResults = {
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
   resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
+  close_preview: Target & CAS & { closingBlockers: readonly MatterClosingBlocker[] };
+  handoff_runtime_preview: Target & Pick<CAS, 'revision'> & {
+    previewToken: string;
+    handoffPackBytes: number;
+    pack: import('./project.ts').ContextHandoffPack;
+  };
   handoff_runtime: Receipt & { runId: string; attemptId: string; handoffPackBytes: number; run: MatterRun };
 };
 type MatterFailure = { ok: false; code: string; revision?: number; briefRevision?: number; closingBlockers?: readonly MatterClosingBlocker[] };

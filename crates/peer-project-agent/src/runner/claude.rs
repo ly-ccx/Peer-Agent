@@ -131,7 +131,18 @@ impl ProjectAgentRunner {
             model_spans: vec![],
         });
         let mut content = TurnContent::default();
-        let turn = async {
+        let (launch, control) = external_launch::ExternalTurn {
+            home: &self.data_home,
+            workspace: opts.workspace_id,
+            root: &workspace,
+            permission: policy.0.into(),
+            conversation: opts.conversation_id,
+            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            role: HarnessRole::Direct,
+        }
+        .launch_resources(&selection.instance, &frozen, cancel)
+        .await?;
+        let turn = launch.run(async {
             if let Some(previous) = &previous
                 && transcript()
                     .receipt(previous)
@@ -201,7 +212,9 @@ impl ProjectAgentRunner {
             .await
             .map_err(ProjectError::code)?;
             let bridge = ClaudeApprovalBridge::default();
-            let allowlist = ClaudeApprovalBridge::capabilities();
+            let mut allowlist: Vec<String> = ClaudeApprovalBridge::capabilities().into();
+            let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(bridge.clone())];
+            external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
             let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
             let approval_cancel = cancel.child_token();
             let done = CancellationToken::new();
@@ -237,7 +250,7 @@ impl ProjectAgentRunner {
                             port.as_mut(),
                             None,
                             &approval_cancel,
-                            vec![Box::new(bridge.clone())],
+                            providers,
                         )
                         .await
                         .map_err(|err| ProjectError::code(err.0))?,
@@ -247,9 +260,9 @@ impl ProjectAgentRunner {
                     .await
                     .map_err(ProjectError::code)?;
                 loop {
-                    let observation = driver
-                        .next(&approval_cancel)
-                        .await
+                    let observation = peer_runtime::harness::drive_managed_engine(
+                        host.as_mut().expect("direct host opened"), driver.next(&approval_cancel),
+                    ).await
                         .map_err(ProjectError::code)?;
                     match observation {
                         ClaudeObservation::Completed {
@@ -301,11 +314,13 @@ impl ProjectAgentRunner {
                         _ = done.cancelled() => return None,
                         _ = cancel.cancelled() => return Some("CANCELLED"),
                         _ = tokio::time::sleep_until(deadline) => {
+                            peer_runtime::harness::revoke_managed_launch();
                             approval_cancel.cancel();
                             return Some("runtime_turn_timeout");
                         }
                         _ = interval.tick() => {
                             if !still_admitted() {
+                                peer_runtime::harness::revoke_managed_launch();
                                 approval_cancel.cancel();
                                 return Some("runtime_authority_changed");
                             }
@@ -321,6 +336,7 @@ impl ProjectAgentRunner {
                 },
                 monitor
             );
+            peer_runtime::harness::revoke_managed_launch();
             driver.stop().await.map_err(ProjectError::code)?;
             drop(driver);
             if let Some(host) = host {
@@ -333,7 +349,8 @@ impl ProjectAgentRunner {
                 None => result,
             }
         }
-        .await;
+        ).await;
+
         self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn)
     }
 

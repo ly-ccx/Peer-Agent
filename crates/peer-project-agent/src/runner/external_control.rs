@@ -1,0 +1,266 @@
+//! Core adapter for the capabilities offered to a scoped external turn.
+use crate::{ProjectError, matter::MatterService, memory};
+use peer_protocol::{ExecutionResourceScope, memory::MemoryScopeKey};
+use peer_runtime::{
+    CancellationToken,
+    capability::{CapabilityError, ProviderPermission},
+    providers::{
+        CapabilityProvider, EffectAdmission, EffectFuture, EffectOutcome, PreparedEffect,
+        ProviderCall, ProviderRegistry, RuntimeMode,
+    },
+};
+use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+const WORKSPACE: &str = "local.peer_control.workspace_read";
+const READ: &str = "local.peer_control.memory_read";
+const PROPOSE: &str = "local.peer_control.memory_propose";
+const PROGRESS: &str = "local.peer_control.matter_progress";
+
+#[derive(Clone)]
+pub(crate) struct ExternalControlProvider {
+    pub workspace_id: String,
+    pub conversation_id: String,
+    pub root: PathBuf,
+    pub matter_id: Option<String>,
+}
+
+impl CapabilityProvider for ExternalControlProvider {
+    fn manifests(&self) -> Vec<(String, Value)> {
+        [
+            ("peer_control_workspace_read", WORKSPACE),
+            ("peer_control_memory_read", READ),
+            ("peer_control_memory_propose", PROPOSE),
+            ("peer_control_matter_progress", PROGRESS),
+        ].into_iter().map(|(name, id)| (name.into(), json!({
+            "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
+            "sideEffectLevel":if matches!(id, WORKSPACE | READ) {"L1"} else {"L2"},
+            "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
+        }))).collect()
+    }
+
+    fn prepare(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+    ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
+        if self.root != workspace {
+            return Err(CapabilityError("runtime_scope_mismatch"));
+        }
+        if capability == WORKSPACE {
+            let relative = args["path"]
+                .as_str()
+                .ok_or(CapabilityError("tool_arguments_invalid"))?;
+            let joined = workspace.join(relative);
+            let canonical = joined
+                .canonicalize()
+                .map_err(|_| CapabilityError("file_unavailable"))?;
+            if !canonical.starts_with(workspace)
+                || canonical != joined
+                || canonical.starts_with(home)
+                    && !workspace.starts_with(home.join("goal-plans/worktrees"))
+            {
+                return Err(CapabilityError("runtime_scope_mismatch"));
+            }
+            // Reuse the native read effect, including its second check on the
+            // opened file and its protected resource admission.
+            let mut providers = ProviderRegistry::for_project_agent();
+            let allow = ["local.file.read".to_owned()];
+            let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
+            return providers.prepare(
+                &projection,
+                "read_file",
+                json!({"path":relative,"start_line":1,"end_line":200}),
+                workspace,
+                home,
+            );
+        }
+        let kind = match capability {
+            READ if args["query"].is_string() => Effect::Read,
+            PROPOSE
+                if args["source"]["kind"] == "untrusted_external_agent"
+                    && args["candidate"].is_string() =>
+            {
+                Effect::Propose
+            }
+            PROGRESS
+                if self.matter_id.as_deref() == args["matterId"].as_str()
+                    && self.matter_id.is_some() =>
+            {
+                Effect::Progress
+            }
+            _ => return Err(CapabilityError("tool_arguments_invalid")),
+        };
+        Ok(Box::new(ControlEffect {
+            kind,
+            args,
+            host: self.clone(),
+            home: home.into(),
+            admission: None,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Effect {
+    Read,
+    Propose,
+    Progress,
+}
+
+struct ControlEffect {
+    kind: Effect,
+    args: Value,
+    host: ExternalControlProvider,
+    home: PathBuf,
+    admission: Option<EffectAdmission>,
+}
+
+impl PreparedEffect for ControlEffect {
+    fn args(&self) -> &Value {
+        &self.args
+    }
+    fn admission(&mut self, port: EffectAdmission) {
+        self.admission.replace(port);
+    }
+    fn permission(&self) -> ProviderPermission {
+        if matches!(self.kind, Effect::Read) {
+            ProviderPermission::Read
+        } else {
+            ProviderPermission::ProjectControl
+        }
+    }
+    fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, CapabilityError> {
+        Ok(vec![])
+    }
+
+    fn start(
+        self: Box<Self>,
+        call: ProviderCall,
+        cancel: CancellationToken,
+    ) -> Result<EffectFuture, CapabilityError> {
+        if call.conversation_id() != self.host.conversation_id {
+            return Err(CapabilityError("runtime_scope_mismatch"));
+        }
+        Ok(Box::pin(async move {
+            let Some(gate) = self.admission.as_ref() else {
+                return EffectOutcome::not_dispatched("runtime_approval_unavailable");
+            };
+            if let Err(error) = gate.check().await {
+                return EffectOutcome::not_dispatched(error.0);
+            }
+            if cancel.is_cancelled() {
+                return EffectOutcome::not_dispatched("CANCELLED");
+            }
+            match self.execute(&call, &cancel) {
+                Ok(output) => EffectOutcome {
+                    status: "success",
+                    output,
+                    error: None,
+                    input_diagnostic: None,
+                    artifacts: vec![],
+                    ended: true,
+                    materialization: None,
+                    not_dispatched: false,
+                },
+                Err(error) => EffectOutcome::failed(error.code),
+            }
+        }))
+    }
+}
+
+impl ControlEffect {
+    fn execute(
+        &self,
+        call: &ProviderCall,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ProjectError> {
+        let workspace = &self.host.workspace_id;
+        let query = || {
+            self.args["query"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("tool_arguments_invalid"))
+        };
+        match self.kind {
+            Effect::Read => {
+                let policy = memory::policy::effective_memory_policy(&self.home, workspace);
+                let rows = memory::search::published(
+                    &self.home,
+                    &self.host.root,
+                    &policy,
+                    query()?,
+                    5,
+                    true,
+                )?;
+                Ok(json!({"items":rows.into_iter().filter_map(|row| {
+                    let id = row["id"].as_str()?;
+                    let text = row["text"].as_str()?;
+                    (memory::memory_secret_reason(text).is_none()).then(||
+                        json!({"id":id,"text":super::clip_utf8_bytes(text, 4096)}))
+                }).collect::<Vec<_>>() }))
+            }
+            Effect::Propose => {
+                let policy = memory::policy::effective_memory_policy(&self.home, workspace);
+                let candidate = self.args["candidate"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("tool_arguments_invalid"))?;
+                if !policy.allows_collection() || memory::memory_secret_reason(candidate).is_some()
+                {
+                    return Err(ProjectError::code("memory_proposal_unavailable"));
+                }
+                let scope = MemoryScopeKey::project(workspace)
+                    .map_err(|_| ProjectError::code("runtime_scope_mismatch"))?;
+                let governance = memory::migration::open_memory_governance(&self.home)?;
+                let id = format!(
+                    "external-{}",
+                    crate::sha256_json(&json!([workspace, self.args["source"], candidate]))
+                );
+                let now = crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+                let record = CandidateRecord {
+                    scope,
+                    id: id.clone(),
+                    revision: 1,
+                    user_key: "local-user".into(),
+                    preference_key: None,
+                    channel: CandidateChannel::Verification,
+                    state: CandidateState::Pending,
+                    payload: Some(
+                        json!({"sourceKind":"untrusted_external_agent","source":self.args["source"],"text":candidate}),
+                    ),
+                    refs: vec![],
+                    created_ms: now,
+                    updated_ms: now,
+                };
+                if governance
+                    .candidate(&record.scope, &id)
+                    .map_err(|error| ProjectError::code(error.as_str()))?
+                    .is_none()
+                {
+                    governance
+                        .save_candidate(&record, &|| cancel.is_cancelled())
+                        .map_err(|error| ProjectError::code(error.as_str()))?;
+                }
+                Ok(json!({"proposalId":id}))
+            }
+            Effect::Progress => {
+                let matter = self
+                    .host
+                    .matter_id
+                    .as_deref()
+                    .ok_or_else(|| ProjectError::code("runtime_scope_mismatch"))?;
+                MatterService::new(&self.home)
+                    .record_external_progress(
+                        workspace,
+                        matter,
+                        call.tool_call_id(),
+                        &self.args,
+                        cancel,
+                    )
+                    .map_err(|_| ProjectError::code("matter_update_unavailable"))
+            }
+        }
+    }
+}

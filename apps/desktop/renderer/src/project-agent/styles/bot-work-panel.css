@@ -312,3 +312,71 @@
 .bot-work-history-actions { padding-inline: var(--space-2); }
 .bot-work-history-actions button { justify-content: flex-start; width: auto; }
 .bot-work-panel :is(button, summary, input):focus-visible { outline: 1px solid var(--graphite-soft); outline-offset: 1px; }
+
+.matter-thin-ledger {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--graphite-base);
+  font-size: var(--ui-font-caption);
+}
+.matter-thin-ledger h3 { margin: 0; font-size: var(--ui-font-control); font-weight: 620; }
+.matter-thin-wait, .matter-thin-guard p { margin: 0; color: var(--graphite-base); overflow-wrap: anywhere; }
+.matter-thin-status { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--graphite-base); }
+.matter-thin-kv { margin: 0; border-block-start: 1px solid var(--graphite-hairline); }
+.matter-thin-kv > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-block-end: 1px solid var(--graphite-hairline);
+}
+.matter-thin-kv dt { flex: none; color: var(--graphite-base); }
+.matter-thin-kv dd { min-width: 0; margin: 0; text-align: end; overflow-wrap: anywhere; }
+.matter-thin-links, .matter-thin-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.matter-thin-links, .matter-thin-actions.is-end { justify-content: flex-end; }
+.matter-thin-chip, .matter-thin-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-height: 24px;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-base);
+  font: inherit;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.matter-thin-chip, .matter-thin-button.is-subtle { background: var(--control-fill); }
+.matter-thin-button.is-subtle { flex: 1; }
+.matter-thin-button.is-keycap { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); }
+.matter-thin-chip:hover, .matter-thin-button:not(:disabled, .is-keycap):hover { background: var(--control-fill-hover); }
+.matter-thin-button:disabled { cursor: default; background: var(--control-fill); color: var(--graphite-base); }
+.matter-thin-guard {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-sunken);
+}
+.matter-thin-guard ul { margin: 0; padding-inline-start: var(--space-4); overflow-wrap: anywhere; }
+.matter-thin-guard label { display: grid; gap: var(--space-1); }
+.matter-thin-guard :is(textarea, input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-sheet);
+  color: var(--graphite-base);
+  font: inherit;
+}
+.matter-thin-guard textarea { resize: vertical; min-height: 54px; }
+.matter-thin-guard textarea::placeholder { color: var(--graphite-base); opacity: 1; }
+.matter-thin-ledger :is(button, textarea, input, select):focus-visible { outline: 1px solid var(--graphite-soft); outline-offset: 1px; }
+.matter-thin-error { margin: 0; overflow-wrap: anywhere; }

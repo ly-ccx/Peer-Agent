@@ -12,6 +12,7 @@ import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterTime } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
 
+import { MatterLedgerControls } from './MatterLedgerControls';
 import { MatterLedgerDecision, matterLedgerDecisions } from './MatterLedgerDecision';
 
 type MatterDetailRead = ReturnType<typeof useMatterDetail>;
@@ -24,6 +25,7 @@ const activityLabels: Record<string, string> = {
   created: '建立任务书', updated: '更新任务书', brief_updated: '更新约定', status_changed: '更新状态',
   run_dispatched: '派发执行', run_dispatch_rejected: '派发被拒绝', run_settled: '执行已结算',
   decision_asked: '请求决定', decision_answered: '已决定', comment: '评论',
+  matter_force_closed: '强制结案', external_linked: '关联外链', matter_waiting: '更新等待状态', external_progress: '外部引擎提报',
   delivered: '已交付', reopened: '重开任务书', cancelled: '取消任务书', session_claimed: '认领旧会话',
 };
 
@@ -35,7 +37,7 @@ function references(activity: MatterActivity): string[] {
 const milestoneKinds = new Set([
   'created', 'matter_created', 'matter_delivered', 'delivered', 'matter_reopened', 'reopened',
   'matter_cancelled', 'cancelled', 'matter_comment', 'comment', 'matter_thread_message', 'worker_coordination',
-  'matter_reviewed', 'deliverable_linked', 'brief_updated', 'status_changed', 'run_dispatch_rejected', 'run_settled',
+  'matter_reviewed', 'deliverable_linked', 'matter_force_closed', 'external_linked', 'matter_waiting', 'external_progress', 'brief_updated', 'status_changed', 'run_dispatch_rejected', 'run_settled',
 ]);
 
 export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence }: {
@@ -183,6 +185,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
           </section>
           <section className="matter-ledger-section matter-ledger-links">
             <h3>{isZh ? '关联执行与外链' : 'Runs and links'}</h3>
+            <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
+              zh={isZh} onRefresh={() => void read.reload()} />
             <MatterObjects activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
               onRun={run => {
                 focusRestore.current = { run: matterRunKey(run), top: scroll.current?.scrollTop ?? 0 };

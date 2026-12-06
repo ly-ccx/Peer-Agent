@@ -31,6 +31,10 @@ pub use permissions::{
     AcpPermissions, ClaudePermissions, CodexPermissions, RuntimePermissionDecision,
     RuntimePermissionTranslator, RuntimeToolAccess, runtime_file_target,
 };
+mod launch_resources;
+pub use launch_resources::{
+    ExternalGatewayRequest, ExternalLaunchResources, drive_managed_engine, revoke_managed_launch,
+};
 mod process;
 mod transcript;
 pub mod worker;

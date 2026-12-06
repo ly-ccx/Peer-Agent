@@ -60,6 +60,11 @@
       "label": "Native account",
       "configDirEnv": "CLAUDE_CONFIG_DIR",
       "defaultConfigDir": "~/.claude"
+    },
+    {
+      "id": "peer_gateway",
+      "label": "Peer model gateway",
+      "gatewayProtocol": "anthropic"
     }
   ],
   "permissionMapping": {

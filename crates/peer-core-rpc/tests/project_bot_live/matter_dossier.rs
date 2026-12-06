@@ -282,10 +282,26 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
         }
     }
     let (matter, old_attempt) = codex_source.unwrap();
-    let request = json!({
-        "workspaceId":scope,"matterId":matter,"operationId":"resume-in-acp",
+    let preview = client
+        .call(
+            "project.matter.handoff_runtime_preview",
+            json!({
+                "workspaceId":scope,"matterId":matter,"targetRuntime":{"instanceId":"fixture-acp"},
+            }),
+        )
+        .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["pack"]["sourceAttemptId"], old_attempt);
+    let mut request = json!({
+        "workspaceId":scope,"matterId":matter,"operationId":"resume-in-acp","previewToken":"stale",
+
         "targetRuntime":{"instanceId":"fixture-acp"},"instruction":"Continue the independent baseline review.",
     });
+    let stale = client
+        .call("project.matter.handoff_runtime", request.clone())
+        .await;
+    assert_eq!(stale["code"], "HANDOFF_PREVIEW_STALE", "{stale}");
+    request["previewToken"] = preview["previewToken"].clone();
     let receipt = client
         .call("project.matter.handoff_runtime", request.clone())
         .await;
@@ -537,7 +553,19 @@ async fn matter_ledger_wait_links_close_and_handoff_use_the_core_rpc() {
         .call("project.matter.force_close", close.clone())
         .await;
     assert_eq!(missing["code"], "FORCE_CLOSE_REASON_REQUIRED", "{missing}");
+    let close_preview = client
+        .call("project.matter.close_preview", close.clone())
+        .await;
+    assert_eq!(
+        close_preview["closingBlockers"], blocked["closingBlockers"],
+        "{close_preview}"
+    );
     let mut force = close;
+    force["forceReason"] = "short".into();
+    let short = client
+        .call("project.matter.force_close", force.clone())
+        .await;
+    assert_eq!(short["code"], "FORCE_CLOSE_REASON_REQUIRED", "{short}");
     force["forceReason"] = "The CI report belongs to a superseded change.".into();
     let forced = client
         .call("project.matter.force_close", force.clone())

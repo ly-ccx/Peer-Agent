@@ -190,8 +190,29 @@ fn dispatch(
         denied["version"] = json!(VERSION);
         return denied;
     }
+    if method == "handoff_runtime_preview" {
+        let preview = || {
+            service.preview_runtime_handoff(
+                host,
+                workspace,
+                string(&params, "matterId")?,
+                &parse(&params["targetRuntime"])?,
+            )
+        };
+        return preview().unwrap_or_else(error);
+    }
+    if method == "close_preview" {
+        let preview = || service.preview_close(workspace, string(&params, "matterId")?);
+        return preview().unwrap_or_else(error);
+    }
     if method == "handoff_runtime" {
         let handoff = || {
+            let preview_token: Option<String> = parse(&params["previewToken"])?;
+            if preview_token.as_deref().is_some_and(|token| {
+                token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit())
+            }) {
+                return Err(MatterError::Rejected("HANDOFF_PREVIEW_STALE"));
+            }
             service.handoff_runtime(
                 host,
                 workspace,
@@ -201,6 +222,7 @@ fn dispatch(
                     instruction: parse(&params["instruction"])?,
                     operation_id: parse(&params["operationId"])?,
                 },
+                preview_token.as_deref(),
             )
         };
         return match handoff() {

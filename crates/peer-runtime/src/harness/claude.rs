@@ -233,7 +233,9 @@ impl ClaudeStreamJsonDriver {
         worker: bool,
     ) -> Result<Self, &'static str> {
         let mut launch = launch.0;
-        let config = if let Some((_, path)) = &launch.config_override {
+        let config = if let Some(dir) = super::launch_resources::gateway_config_dir() {
+            dir
+        } else if let Some((_, path)) = &launch.config_override {
             path.canonicalize()
                 .map_err(|_| "runtime_config_dir_unavailable")?
         } else {
@@ -318,13 +320,19 @@ impl ClaudeStreamJsonDriver {
             RuntimeSandboxFacade::claude_shell_facts(permission, &probe.availability, false);
         let shell_denial = permission.claude_shell_denial(&shell_facts);
         let permissions = permission.claude();
-        let args = [
+        let mounted_control = super::launch_resources::control_endpoint();
+        let allowed_tools = if mounted_control.is_some() {
+            "mcp__peer_control__*"
+        } else {
+            permissions.allowed_tools
+        };
+        let mut args = [
             FLAGS,
             &[
                 "--tools",
                 permissions.tools,
                 "--allowedTools",
-                permissions.allowed_tools,
+                allowed_tools,
                 "--disallowedTools",
                 permissions.disallowed_tools,
                 "--permission-mode",
@@ -340,6 +348,16 @@ impl ClaudeStreamJsonDriver {
             ],
         ]
         .concat();
+        let control = mounted_control.map(|url| json!({"mcpServers":{
+            "peer_control":{"type":"http","url":url,"headers":{"Authorization":"Bearer ${PEER_CONTROL_MCP_TOKEN}"}}
+        }}).to_string());
+        if let Some(config) = control.as_deref() {
+            args.extend(["--mcp-config", config]);
+        }
+        let model = super::launch_resources::gateway_model();
+        if let Some(model) = model.as_deref() {
+            args.extend(["--model", model]);
+        }
         let mut protected = vec![
             config,
             private
@@ -522,6 +540,24 @@ impl ClaudeStreamJsonDriver {
             // No native launch consumer exists in this candidate. Even a
             // valid private callback cannot confer execution authority.
             hook::reply_denied(stream, self.shell_denial_reason())
+                .await
+                .map_err(|_| "runtime_private_hook_unavailable")?;
+            return Ok(None);
+        }
+        if fresh
+            && !cancel.is_cancelled()
+            && super::launch_resources::control_endpoint().is_some()
+            && matches!(
+                request.tool_name.as_str(),
+                "mcp__peer_control__workspace_read"
+                    | "mcp__peer_control__memory_read"
+                    | "mcp__peer_control__memory_propose"
+                    | "mcp__peer_control__matter_update"
+            )
+        {
+            // This releases only the native forwarding hook. The private
+            // server still checks its scope and the Core tool admission.
+            hook::reply(stream, true)
                 .await
                 .map_err(|_| "runtime_private_hook_unavailable")?;
             return Ok(None);

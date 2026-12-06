@@ -1,5 +1,7 @@
 //! ADR 154 D4.4. Transport validates and narrows external requests. The Core
 //! host owns admission, approval, execution, durable receipts and recovery.
+mod broker;
+pub use broker::{ControlBroker, project_control_capabilities};
 mod tools;
 mod transport;
 
@@ -151,6 +153,15 @@ impl PeerControlMcpServer {
         spec: McpScopeSpec,
         host: Arc<dyn PeerControlHost>,
     ) -> io::Result<Self> {
+        Self::mount_scoped(manifest, spec, host, &CancellationToken::new())
+    }
+
+    pub(crate) fn mount_scoped(
+        manifest: &RuntimeManifest,
+        spec: McpScopeSpec,
+        host: Arc<dyn PeerControlHost>,
+        cancel: &CancellationToken,
+    ) -> io::Result<Self> {
         if !manifest.capabilities.mcp_injection
             || manifest.category == RuntimeCategory::Builtin
             || ![
@@ -185,7 +196,7 @@ impl PeerControlMcpServer {
             scope: Arc::new(McpScopeToken {
                 spec,
                 bearer: Bearer::generate()?,
-                revoked: CancellationToken::new(),
+                revoked: cancel.child_token(),
             }),
             host,
             mail_rate: Arc::new(Mutex::new(Bucket::new(10))),
@@ -209,7 +220,7 @@ impl PeerControlMcpServer {
     fn visible(&self, tool: ControlTool) -> bool {
         let scope = &self.scope.spec;
         scope.allowed_tools.contains(&tool)
-            && (tool == ControlTool::MemoryRead
+            && (matches!(tool, ControlTool::MemoryRead | ControlTool::WorkspaceRead)
                 || scope.permission_tier != RuntimePermissionLevel::Readonly)
             && (tool != ControlTool::MatterUpdate || scope.matter_id.is_some())
             && (tool != ControlTool::InterBotMail || scope.mail.is_some())

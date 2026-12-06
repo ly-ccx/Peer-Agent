@@ -38,10 +38,19 @@ impl Drop for PendingCatalogIo {
 
 const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
 
+#[derive(Clone, Copy)]
 pub(super) enum CliEnvironment<'a> {
     Native,
     Extra(&'a [(&'a str, &'a str)]),
     Acp(Option<&'a peer_protocol::runtime_manifest::RuntimeAcpPolicy>),
+}
+
+fn managed_environment() -> Vec<(String, String)> {
+    let mut env = super::launch_resources::gateway_environment();
+    if let Some(token) = super::launch_resources::control_bearer() {
+        env.push((super::launch_resources::CONTROL_TOKEN_ENV.into(), token));
+    }
+    env
 }
 
 pub(super) struct ManagedCli {
@@ -95,7 +104,25 @@ impl ManagedCli {
         args: &[&str],
         cwd: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, None, false, CliEnvironment::Native).await
+        let extra = managed_environment();
+        let home = super::launch_resources::gateway_config_dir();
+        let env = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>();
+        if env.is_empty() {
+            Self::start(launch, args, cwd, None, false, CliEnvironment::Native).await
+        } else {
+            Self::start(
+                launch,
+                args,
+                cwd,
+                home.as_deref(),
+                false,
+                CliEnvironment::Extra(&env),
+            )
+            .await
+        }
     }
 
     pub(super) async fn spawn_acp(
@@ -123,13 +150,19 @@ impl ManagedCli {
         home: Option<&Path>,
         environment: &[(&str, &str)],
     ) -> io::Result<Self> {
+        let gateway = managed_environment();
+        let environment = environment
+            .iter()
+            .copied()
+            .chain(gateway.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .collect::<Vec<_>>();
         Self::start(
             launch,
             args,
             cwd,
             home,
             false,
-            CliEnvironment::Extra(environment),
+            CliEnvironment::Extra(&environment),
         )
         .await
     }
@@ -148,6 +181,25 @@ impl ManagedCli {
         let program = Path::new("/bin/sh");
         #[cfg(windows)]
         let program = &launch.program;
+        let acp_gateway = match (environment, probe_home) {
+            (CliEnvironment::Acp(Some(policy)), None) => {
+                super::launch_resources::open_code_gateway_configuration(
+                    policy
+                        .environment
+                        .get("OPENCODE_CONFIG_CONTENT")
+                        .map_or("{}", String::as_str),
+                )
+                .transpose()
+                .map_err(io::Error::other)?
+            }
+            _ => None,
+        };
+        let acp_home = acp_gateway
+            .as_ref()
+            .and_then(|_| super::launch_resources::gateway_config_dir());
+        let acp_env = acp_gateway
+            .as_ref()
+            .map(|_| super::launch_resources::gateway_environment());
         let marker = uuid::Uuid::new_v4().to_string();
         let mut cmd = CommandWrap::with_new(program, |c| {
             c.current_dir(cwd)
@@ -220,6 +272,33 @@ impl ManagedCli {
             }
             if let Some((name, path)) = &launch.config_override {
                 c.env(name, path);
+            }
+            if probe_home.is_some()
+                && matches!(environment, CliEnvironment::Extra(_))
+                && let Some(home) = super::launch_resources::gateway_config_dir()
+            {
+                c.env("CODEX_HOME", home);
+            }
+            if let Some((config, home, env)) = acp_gateway
+                .as_ref()
+                .zip(acp_home.as_deref())
+                .zip(acp_env.as_ref())
+                .map(|((config, home), env)| (config, home, env))
+            {
+                c.env("HOME", home)
+                    .env("USERPROFILE", home)
+                    .env("OPENCODE_CONFIG_DIR", home)
+                    .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+                    .env("OPENCODE_CONFIG_CONTENT", config)
+                    .envs(env.iter().map(|(key, value)| (key, value)));
+                for (name, dir) in [
+                    ("XDG_CONFIG_HOME", "config"),
+                    ("XDG_DATA_HOME", "data"),
+                    ("XDG_STATE_HOME", "state"),
+                    ("XDG_CACHE_HOME", "cache"),
+                ] {
+                    c.env(name, home.join(dir));
+                }
             }
             #[cfg(unix)]
             {

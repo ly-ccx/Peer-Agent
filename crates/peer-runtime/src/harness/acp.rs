@@ -170,7 +170,7 @@ impl GenericAcpClientDriver {
             } else {
                 ApprovalBridge::ReadOnly
             },
-            supports_mcp_passthrough: false,
+            supports_mcp_passthrough: self.supports_http_mcp(),
             supports_browser_native: false,
             supports_resume: self.can_resume(),
             supports_cancel: manifest.capabilities.mid_turn_cancel,
@@ -204,6 +204,25 @@ impl GenericAcpClientDriver {
         self.agent[info]["version"]
             .as_str()
             .is_some_and(|reported| reported.strip_prefix('v').unwrap_or(reported) == version)
+    }
+
+    fn supports_http_mcp(&self) -> bool {
+        if self.wire_version == 1 {
+            self.agent["agentCapabilities"]["mcpCapabilities"]["http"] == true
+        } else {
+            self.agent["capabilities"]["session"]["mcp"]["http"] == true
+        }
+    }
+
+    fn managed_mcp_servers(&self) -> Value {
+        if self.supports_http_mcp()
+            && let Some((url, token)) = super::launch_resources::control_endpoint()
+                .zip(super::launch_resources::control_bearer())
+        {
+            return json!([{"type":"http","name":"peer_control","url":url,
+                "headers":[{"name":"Authorization","value":format!("Bearer {token}")}]}]);
+        }
+        json!([])
     }
 
     fn can_resume(&self) -> bool {
@@ -317,7 +336,10 @@ impl GenericAcpClientDriver {
                 .await?;
             self.session = None;
         }
-        let base = json!({"cwd":self.cwd,"mcpServers":[]});
+        let managed_model =
+            super::launch_resources::gateway_model().map(|model| format!("peer-gateway/{model}"));
+        let model = managed_model.as_deref().or(model);
+        let base = json!({"cwd":self.cwd,"mcpServers":self.managed_mcp_servers()});
         let (options, resume_diagnostic) = match resume {
             Some(session) if self.session.as_deref() == Some(session) => (None, None),
             Some(session) if self.can_resume() => {
@@ -774,6 +796,9 @@ impl AcpLease {
     pub async fn finish(mut self, reusable: bool) -> Result<(), &'static str> {
         let driver = self.driver();
         let reusable = reusable
+            && super::launch_resources::gateway_launch_id().is_none()
+            && !(driver.supports_http_mcp()
+                && super::launch_resources::control_endpoint().is_some())
             && driver.turn.is_none()
             && driver.session.is_some()
             && driver.pending.is_none()
@@ -809,7 +834,11 @@ impl AcpLease {
         }
         let launch = super::instance::resolve_instance(instance, None).await?;
         let settings = &instance.instance.settings;
-        let fingerprint = super::instance::launch_fingerprint(instance, &launch, Value::Null)?;
+        let fingerprint = super::instance::launch_fingerprint(
+            instance,
+            &launch,
+            json!(super::launch_resources::gateway_launch_id()),
+        )?;
         let key = LaunchKey::new(home, instance, &cwd, fingerprint);
         let ttl = Duration::from_secs(u64::from(settings.idle_release_minutes) * 60);
         let args = super::instance::acp_args(instance);

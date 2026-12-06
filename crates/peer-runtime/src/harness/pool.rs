@@ -386,7 +386,12 @@ impl CodexLease {
         let launch = resolve_instance(instance, None)
             .await
             .map_err(resolution_denied)?;
-        let variant = serde_json::json!([access, binding.model, binding.effort]);
+        let variant = serde_json::json!([
+            access,
+            binding.model,
+            binding.effort,
+            super::launch_resources::managed_launch_id()
+        ]);
         let fingerprint =
             launch_fingerprint(instance, &launch, variant.clone()).map_err(resolution_denied)?;
         let key = LaunchKey::new(home, instance, cwd, fingerprint.clone());
@@ -423,7 +428,9 @@ impl CodexLease {
     }
 
     pub async fn finish(mut self, reusable: bool) -> Result<(), &'static str> {
-        let reusable = reusable && self.driver().reset_for_reuse();
+        let reusable = reusable
+            && super::launch_resources::managed_launch_id().is_none()
+            && self.driver().reset_for_reuse();
         self.0.finish(reusable).await
     }
 }
