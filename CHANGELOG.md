@@ -2,6 +2,22 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.54 - 2026-12-06
+
+### 新增、改进与修复
+
+- #542、#545、#547、#549、#551、#552。11 个执行引擎定义、独立管理中心、实例克隆与并发版本校验、受管进程复用及空闲释放。内置 Peer、Codex、Claude Code 与 ACP 在项目 Bot 和单轮切换器共用权限映射。本机 OpenCode 支持模型发现和会话恢复，Claude Code 支持原生流式直聊与本机审批。无沙箱原生 Bash 和 PowerShell 暂停开放，待操作系统级沙箱就绪。
+- #541、#543、#548、#550、#553。桌面退役经典外壳并保留旧配置读取。设置精简为四组十二项，模型提供商与执行引擎分开，长期授权与全局偏好各有入口。顶栏集中为能力、工作现场和工作区。编号任务书集中呈现完成标准、证据、决定和进展，全宽与分栏切换保留草稿。机器人设置保留四个页签，回复详情移除重复调用记录。
+- #542、#544、#546。恢复 OpenCode Go 三窗口额度查询，引入请求合并、60 秒缓存及脱敏快照，弹窗立即显示历史用量并分渠道更新。修复配置锁遗留、重复重试和续接计数归零，保留停止后的重试入口。修复 Windows 主题写入冲突并优化跨 Bot 广播查询。
+- 同步双语 README、官网指南和站点更新日志。
+
+### Highlights (English)
+
+- #542, #545, #547, #549, #551, #552. Add eleven execution-engine definitions, centralized settings, revision-checked account instances, managed session reuse and idle process release. Peer, Codex, Claude Code and ACP share permission mapping in Project Bots and per-turn selection. Local OpenCode discovers models and resumes sessions. Claude Code streams directly with Peer approvals. Unsandboxed native Bash and PowerShell remain disabled pending OS-level sandboxing.
+- #541, #543, #548, #550, #553. Retire the Desktop Classic Shell and keep older configuration readable. Settings has four groups and twelve pages, with separate entry points for execution engines, model providers, standing approvals and global preferences. The conversation header offers Capabilities, Work Panel and Workspace. Numbered Matters show completion criteria, evidence, decisions and progress and preserve drafts across layouts. Bot Settings has four tabs, and Reply Details drops the duplicate call record.
+- #542, #544, #546. Restore three OpenCode Go quota windows with coalesced requests, a 60-second cache, redacted snapshots and immediate cached data with per-channel updates. Fix orphaned configuration locks, repeated retries and reset counters on continuation. Preserve Retry after Stop, fix Windows theme replacement and improve cross-Bot broadcast queries.
+- Sync the bilingual README, website guide and website changelog.
+
 ## 0.1.0-rc.53 - 2026-12-06
 
 ### 新增、改进与修复

@@ -125,6 +125,7 @@ async function readIfPresent(file) {
 async function prepareArtifact(options, output, check) {
   const branch = command('git', ['rev-parse', 'HEAD']);
   const headTree = command('git', ['rev-parse', 'HEAD^{tree}']);
+  const dirty = Boolean(command('git', ['status', '--porcelain']));
   const packagingRoot = join(repo, 'dist-electron');
   const buildIdentityFile = join(packagingRoot, 'pre-release-realworld-build.json');
   const prior = options.reuse ? JSON.parse(await readFile(buildIdentityFile, 'utf8')) : null;
@@ -170,7 +171,7 @@ async function prepareArtifact(options, output, check) {
   if (options.reuse) assert.deepEqual(prior, identity,
     'Locally built artifact no longer matches its recorded source and digests; rerun without --reuse');
   else await writeFile(buildIdentityFile, JSON.stringify(identity, null, 2));
-  const artifact = { ...identity, app, asar, binary, executable, commit: branch, headTree };
+  const artifact = { ...identity, app, asar, binary, executable, commit: branch, headTree, dirty };
   await check(1, 'artifact', async () => {
     assert.match(command('/usr/bin/file', ['-b', binary]), /Mach-O.*executable/);
     assert.match(command('/usr/bin/file', ['-b', executable]), /Mach-O.*executable/);
@@ -417,6 +418,7 @@ async function main() {
     receipt.environment = { path: env.PATH, variables: Object.keys(env), externalCliLinks: await installProbeLinks(home) };
     receipt.artifact.peerNativeVersion = (await run(artifact.binary, ['--version'], { cwd: project, env })).stdout.trim();
     await check(1, 'package versions', async () => {
+      assert.equal(artifact.version, (await readFile(join(repo, 'VERSION'), 'utf8')).trim());
       assert.ok(receipt.artifact.peerNativeVersion.endsWith(' ' + artifact.version), JSON.stringify(receipt.artifact));
     });
     const botName = '发版项目助手';
@@ -622,6 +624,11 @@ async function main() {
       for (const [file, screenshot] of Object.entries(receipt.screenshots)) {
         assert.equal(await digest(join(output, file)), screenshot.sha256);
       }
+    });
+    await check(10, 'clean candidate identity', async () => {
+      assert.equal(artifact.dirty, false, 'The candidate must start from a clean commit');
+      assert.equal(command('git', ['rev-parse', 'HEAD']), artifact.commit);
+      assert.equal(command('git', ['status', '--porcelain']), '', 'The candidate must remain clean throughout the gate');
     });
   } catch (error) {
     receipt.fatal = errorText(error);

@@ -50,7 +50,7 @@
 <article class="doc-page" id="install">
 <h2 data-i18n="docs.install">Install Peer</h2>
 <p data-i18n="docs.install.body">Choose a published Desktop build for macOS, Windows or Linux x64. Linux builds provide an AppImage and a .deb. Back up ~/.peer-agent before upgrading.</p>
-<table><thead><tr><th data-i18n="docs.version.channel">Channel</th><th data-i18n="docs.version.where">Where to get it</th><th data-i18n="docs.version.experience">Interface</th></tr></thead><tbody><tr><td data-i18n="docs.version.preview">0.1 preview</td><td><a data-i18n="docs.version.releases" href="https://github.com/ly-ccx/Peer-Agent/releases">GitHub Releases</a></td><td data-i18n="docs.version.preview.body">Project Bot on Desktop and native terminal in this guide. Consult the release notes for your installed build.</td></tr><tr><td data-i18n="docs.version.stable">Stable</td><td><a href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18">0.0.18</a></td><td data-i18n="docs.version.stable.body">Classic Agent / Plan / Goal workflows.</td></tr><tr><td data-i18n="docs.version.dev">Development</td><td><a href="https://github.com/ly-ccx/Peer-Agent/tree/PeerAgent/dev/0.1.0">PeerAgent/dev/0.1.0</a></td><td data-i18n="docs.version.dev.body">Current source and workflows under development.</td></tr></tbody></table>
+<table><thead><tr><th data-i18n="docs.version.channel">Channel</th><th data-i18n="docs.version.where">Where to get it</th><th data-i18n="docs.version.experience">Interface</th></tr></thead><tbody><tr><td data-i18n="docs.version.preview">0.1 preview</td><td><a data-i18n="docs.version.releases" href="https://github.com/ly-ccx/Peer-Agent/releases">GitHub Releases</a></td><td data-i18n="docs.version.preview.body">This guide follows v0.1.0-rc.54. Consult the release notes for your installed build.</td></tr><tr><td data-i18n="docs.version.stable">Stable</td><td><a href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18">0.0.18</a></td><td data-i18n="docs.version.stable.body">Agent, Plan and Goal workflows for the 0.0 series.</td></tr><tr><td data-i18n="docs.version.dev">Development</td><td><a href="https://github.com/ly-ccx/Peer-Agent/tree/PeerAgent/dev/0.1.0">PeerAgent/dev/0.1.0</a></td><td data-i18n="docs.version.dev.body">Current source and workflows under development.</td></tr></tbody></table>
 <p><a data-i18n="docs.install.download" href="./index.html#get" class="button primary">Open download options</a></p>
 <p data-i18n="docs.install.cli">On Apple silicon macOS and Linux x64, install the preview CLI with the rc tag. The default npm tag installs the stable release. Release archives provide the native executable and credential helper for a direct install.</p>
 <pre><code>npm install -g @peer-agent/cli@rc
@@ -62,7 +62,7 @@ peer</code></pre>
 <article class="doc-page" id="desktop">
 <h2 data-i18n="docs.desktop">Start with Peer on Desktop</h2>
 <ol>
-<li data-i18n="docs.bot.1">Open Peer and connect a model in the conversation. To manage providers later, open Settings → Providers.</li>
+<li data-i18n="docs.bot.1">Open Peer and connect a model in the conversation. To manage providers later, open Settings → AI → Model Providers.</li>
 <li data-i18n="docs.bot.2">For work in a dedicated project, bind an existing folder or create a managed Project Bot. Give it a name and customize its peek-in cat avatar.</li>
 <li data-i18n="docs.bot.3">Say what you want and where to ask you. For example, “Find the cause of the slow startup. Fix it if the public API can stay stable. Show me the regression check.”</li>
 <li data-i18n="docs.bot.4">To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the Work Panel to follow it.</li>
@@ -76,13 +76,13 @@ peer</code></pre>
 </article>
 <article class="doc-page" id="working">
 <h2 data-i18n="docs.working">Work with a Matter</h2>
-<p data-i18n="docs.working.body">Delegated work with a verifiable outcome normally starts a numbered Matter. Its handbook follows the work through agreement, execution, verification and delivery. Desktop shows progress across Runs and groups evidence by type. Follow a source link to the Run or result that supports a completion criterion.</p>
+<p data-i18n="docs.working.body">Delegated work with a verifiable outcome normally starts a numbered Matter. Review its completion criteria, evidence, pending decisions and key progress in one place. Follow source links for execution details. Switch between full-width and split views with your draft intact.</p>
 <table><thead><tr><th data-i18n="docs.matter.section">Section</th><th data-i18n="docs.matter.content">What you can read</th></tr></thead><tbody><tr><td data-i18n="docs.matter.agreement">Agreement and deliverables</td><td data-i18n="docs.matter.agreement.body">Review the goal, completion criteria and expected outputs. For Git work, check the recorded repository, base branch and commit, and execution branch.</td></tr><tr><td data-i18n="docs.matter.execution">Execution and evidence</td><td data-i18n="docs.matter.execution.body">Runs, their statuses and available evidence. Open a Run to see its execution details and Coordination Log.</td></tr><tr><td data-i18n="docs.matter.discussion">Discussion and decisions</td><td data-i18n="docs.matter.discussion.body">A thread scoped to the Matter. Use it to comment, provide missing context or reply to a decision.</td></tr></tbody></table>
 <h3 data-i18n="docs.working.lanes">Read the Work Panel</h3>
 <ul>
 <li data-i18n="docs.lane.needs">Needs You appears first when a decision is pending. Open an item to jump to the decision.</li>
-<li data-i18n="docs.lane.active">In Progress includes Matters and delegated tasks that are running, queued or waiting. Open an item to see its current status.</li>
-<li data-i18n="docs.lane.history">Closed shows recent delivered, successful, failed and cancelled work. History opens the full archive.</li>
+<li data-i18n="docs.lane.active">The Work Panel puts active numbered Matters first. Open one to see its current state and recent progress.</li>
+<li data-i18n="docs.lane.history">Expand the collapsed history to find closed Matters and older execution records.</li>
 </ul>
 <h3 data-i18n="docs.working.questions">Make a Needs You decision</h3>
 <p data-i18n="docs.working.questions.body">Workers bring routine questions to the main Bot. It can settle them within the agreed boundaries. If a choice depends on a product trade-off, destructive operation or your preference, open the Needs You card. Click an option on Desktop or press its number in the terminal. Peer saves the decision and routes it back to the work. The Run’s collapsed Coordination Log records the exchange.</p>
@@ -105,8 +105,8 @@ peer</code></pre>
 <article class="doc-page" id="browser-sessions">
 <h2 data-i18n="docs.browser.heading">Browser sessions and profiles</h2>
 <p data-i18n="docs.browser.targets">Use the built-in browser in the Desktop Work Panel to follow a live page. Take control to work on the page yourself, or point to an element in Design Mode, then hand control back. The Bot can use screenshots as evidence. Terminal and background work can use a separate browser profile. If a selected session is unavailable, choose a target again.</p>
-<p data-i18n="docs.browser.profiles">In Settings → Rules &amp; Permissions or Bot Settings, open Browser sessions and profiles to create or select a named profile. It retains sign-ins for the creating Bot in its workspace, one session at a time. Deleting the profile clears its sign-in data and associated grants. Review site-scoped rules under Rules &amp; Permissions.</p>
-<p data-i18n="docs.browser.attach">To use a tab from your running Chrome 144+, enable remote debugging at chrome://inspect/#remote-debugging. In Browser sessions and profiles, enter Chrome’s DevToolsActivePort path and review Chrome’s connection prompt. Choose one tab and a lifetime from 1 to 900 seconds. Give the selection ID to the Bot in the same conversation and review Peer’s one-time approval. Revoke the selection in Rules &amp; Permissions or with peer browser revoke &lt;selection-id&gt;. Expiry or disconnection leaves Chrome and its tabs open. In the Bot terminal, /browser lists live selections and /browser run &lt;selection-id&gt; &lt;request&gt; runs a turn on the selected tab.</p>
+<p data-i18n="docs.browser.profiles">In Settings → Permissions &amp; Approvals or Bot Settings, open Browser sessions and profiles to create or select a named profile. It retains sign-ins for the creating Bot in its workspace, one session at a time. Deleting the profile clears its sign-in data and associated grants. Review site-scoped rules under Permissions &amp; Approvals.</p>
+<p data-i18n="docs.browser.attach">To use a tab from your running Chrome 144+, enable remote debugging at chrome://inspect/#remote-debugging. In Browser sessions and profiles, enter Chrome’s DevToolsActivePort path and review Chrome’s connection prompt. Choose one tab and a lifetime from 1 to 900 seconds. Give the selection ID to the Bot in the same conversation and review Peer’s one-time approval. Revoke the selection in Permissions &amp; Approvals or with peer browser revoke &lt;selection-id&gt;. Expiry or disconnection leaves Chrome and its tabs open. In the Bot terminal, /browser lists live selections and /browser run &lt;selection-id&gt; &lt;request&gt; runs a turn on the selected tab.</p>
 </article>
 <article class="doc-page" id="memory">
 <h2 data-i18n="docs.memory">Project memory</h2>
@@ -131,25 +131,25 @@ peer</code></pre>
 <h2 data-i18n="docs.permissions">Local permissions</h2>
 <p data-i18n="docs.permission.body">The model works through the request. Your machine runs local tools and applies authorization contracts. Desktop and terminal show decisions and results. Evidence records what ran and what happened.</p>
 <p data-i18n="docs.permission.model" class="callout">Peer manages project files, memory, credentials and permission records on your machine. A selected cloud provider receives the context admitted to its request, including any file excerpts you allow.</p>
-<p data-i18n="docs.permission.control">Check the action and target on the Desktop approval card. Deny the request, allow it once, or save a standing rule when eligible. Review or revoke standing rules under Settings → Rules &amp; Permissions or in Bot Settings. If an action fails, open its tool result before resuming.</p>
+<p data-i18n="docs.permission.control">Check the action and target on the Desktop approval card. Deny the request, allow it once, or save a standing rule when eligible. Review or revoke standing rules under Settings → Permissions &amp; Approvals or in Bot Settings. If an action fails, open its tool result before resuming.</p>
 </article>
 <article class="doc-page" id="model">
 <h2 data-i18n="docs.model">Models, engines and usage</h2>
 <h3 data-i18n="docs.model.desktop" id="model-desktop">Add a Desktop provider</h3>
 <ol>
-<li data-i18n="docs.model.step1">Open Settings → Providers and add the cloud service or local endpoint you want to use.</li>
+<li data-i18n="docs.model.step1">Open Settings → AI → Model Providers and add the cloud service or local endpoint you want to use.</li>
 <li data-i18n="docs.model.step2">For a Gemini API-key channel, enter the key in the app’s credential field. Use the app’s credential flow when a provider requires a key.</li>
 <li data-i18n="docs.model.step3">Select a usable model for the Bot and send a short prompt to check the connection.</li>
 </ol>
 <h3 data-i18n="docs.model.engines" id="execution-engines">Choose an execution engine</h3>
-<p data-i18n="docs.model.engines.body">Use Bot Settings → Execution engine to choose Peer’s built-in engine, an installed local Codex App-Server or Claude Code. Peer also supports a configured Agent Client Protocol (ACP) agent. Peer discovers installed engines on macOS, Windows and Linux. Codex model choices come from the local CLI. Review Codex and Claude Code tool actions that require approval in Peer.</p>
-<p data-i18n="docs.model.engines.turn">Use the execution-engine picker in the Desktop composer to choose an available engine for the next turn. A restarted turn keeps its original engine selection.</p>
+<p data-i18n="docs.model.engines.body">Connect a model to use the built-in Peer engine. Open Settings → AI → Execution Engines to detect local Codex CLI, Claude Code and ACP agents such as OpenCode, manage account instances and release idle processes. Instance details show models, permissions, directories and protocol diagnostics.</p>
+<p data-i18n="docs.model.engines.turn">Set an available engine in Project Bot Settings or use the composer picker to switch for the next turn. A restarted turn keeps its original engine. Review eligible Codex and Claude Code tool requests in Peer. Unsandboxed native Bash and PowerShell in Claude Code remain disabled pending OS-level sandboxing.</p>
 <h3 data-i18n="docs.model.usage" id="usage-quotas">Review Usage &amp; Quotas</h3>
 <p data-i18n="docs.model.usage.body">Click the activity icon next to Settings in the Desktop sidebar. Filter by period and engine to see quotas, resets and usage. Switch daily activity between costs and tokens, and hover over a day for details. Open Settings → Usage for the overview, trends, heatmap, attribution and data sources.</p>
-<p data-i18n="docs.model.usage.sources">Peer combines its own usage ledger with official subscription quotas and estimates of when they might run out, plus channel budgets and provider balances when available. Opt in from the dialog or Settings to let Peer read the Codex and Claude Code logs on this machine.</p>
+<p data-i18n="docs.model.usage.sources">Peer combines its own usage ledger with official subscription quotas, channel budgets and provider balances when available. OpenCode Go reports three live quota windows. Opt in from the dialog or Settings to let Peer read local Codex and Claude Code logs.</p>
 <p data-i18n="docs.model.usage.prices">A bundled price catalog works offline and keeps USD and CNY totals separate. Actual charges take precedence, followed by manual rates, applicable official prices and catalog estimates. Subscription amounts calculated from local logs are shown separately as API list-price estimates. Missing prices stay blank.</p>
 <h3 data-i18n="docs.model.budget" id="model-budget">Calibrate a Gemini monthly budget</h3>
-<p data-i18n="docs.model.geminiBudget">Expand the Gemini API-key service in Settings → Providers and set a monthly spend limit. Use Sync AI Studio spend to open the isolated billing window, sign in if needed, and select the matching project. You can also open AI Studio in your browser and enter the amount manually. Peer combines the calibration and subsequent local usage, reset by the Pacific Time month.</p>
+<p data-i18n="docs.model.geminiBudget">Expand the Gemini API-key service in Settings → AI → Model Providers and set a monthly spend limit. Use Sync AI Studio spend to open the isolated billing window, sign in if needed, and select the matching project. You can also open AI Studio in your browser and enter the amount manually. Peer combines the calibration and subsequent local usage, reset by the Pacific Time month.</p>
 <h3 data-i18n="docs.model.cli" id="model-cli">See configured models in the CLI</h3>
 <p data-i18n="docs.model.cli.body">Desktop and the native terminal read the same local model catalog under the same data home. Run peer models to list configured models, or use /model in the terminal to choose a model.</p>
 </article>
