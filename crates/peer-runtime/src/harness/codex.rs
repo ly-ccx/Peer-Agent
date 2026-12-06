@@ -423,7 +423,7 @@ impl CodexAppServerHarness {
     ) -> Result<Self, &'static str> {
         let launch = admitted.0;
         let gateway = super::launch_resources::gateway_environment();
-        let mut args = Vec::new();
+        let mut args = vec!["app-server", "--stdio"];
         let base = gateway
             .iter()
             .find(|(key, _)| key == "OPENAI_BASE_URL")
@@ -452,7 +452,6 @@ impl CodexAppServerHarness {
                 "mcp_servers.peer_control.bearer_token_env_var=\"PEER_CONTROL_MCP_TOKEN\"",
             ]);
         }
-        args.extend(["app-server", "--stdio"]);
         let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)
             .await
             .map_err(|_| "runtime_spawn_failed")?;

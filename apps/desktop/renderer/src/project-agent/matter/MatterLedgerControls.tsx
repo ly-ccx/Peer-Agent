@@ -60,7 +60,7 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
   const wait = matter.waitingOn?.reason ?? matter.waiting?.reason;
   const [editing, setEditing] = useState<MatterExternalLinkInput | null>(null);
   const [closing, setClosing] = useState(false);
-  const [extraBlockers, setExtraBlockers] = useState<readonly MatterClosingBlocker[]>();
+  const [extraBlockers, setExtraBlockers] = useState<{ revision: number; items: readonly MatterClosingBlocker[] }>();
   const [reason, setReason] = useState('');
   const [handoff, setHandoff] = useState(false);
   const [error, setError] = useState('');
@@ -74,7 +74,8 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
     if (!result.ok) throw Error(result.code);
     return result;
   }, closing && active);
-  const blockers = extraBlockers ?? preview.value?.closingBlockers;
+  const blockers = extraBlockers?.revision === preview.value?.revision && extraBlockers
+    ? extraBlockers.items : preview.value?.closingBlockers;
   const canForceClose = Array.from(reason.trim()).length >= 6;
 
   function returnToMatter() {
@@ -97,7 +98,7 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
     try {
       const result = await clientApi.projectMatter({ ...payload, operationId: operations.current.for(payload) });
       if (!result.ok) {
-        if (result.closingBlockers?.length) setExtraBlockers(result.closingBlockers);
+        if (result.closingBlockers?.length) setExtraBlockers({ revision: reviewed.revision, items: result.closingBlockers });
         else setError(result.code);
         onRefresh();
         return;

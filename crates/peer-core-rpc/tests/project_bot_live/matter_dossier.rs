@@ -9,6 +9,36 @@ async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
     let workspace = TempDir::new().unwrap();
     let binaries = TempDir::new().unwrap();
     init_committed_task_repo(workspace.path());
+    fs::write(
+        workspace.path().join("fixture-control.txt"),
+        "Core-scoped MCP read\n",
+    )
+    .unwrap();
+    for args in [
+        &["add", "fixture-control.txt"][..],
+        &[
+            "-c",
+            "user.name=Peer Test",
+            "-c",
+            "user.email=peer-test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Scoped fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(workspace.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
     fs::write(home.path().join("llm-providers.json"), json!({
         "version":2,
         "channels":[{"id":"openai","name":"Fixture","provider":"openai","providerType":"openai",
@@ -293,7 +323,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
     assert_eq!(preview["ok"], true, "{preview}");
     assert_eq!(preview["pack"]["sourceAttemptId"], old_attempt);
     let mut request = json!({
-        "workspaceId":scope,"matterId":matter,"operationId":"resume-in-acp","previewToken":"stale",
+        "workspaceId":scope,"matterId":matter,"operationId":"resume-in-acp","previewToken":"a".repeat(64),
 
         "targetRuntime":{"instanceId":"fixture-acp"},"instruction":"Continue the independent baseline review.",
     });

@@ -79,7 +79,7 @@ impl ControlBroker {
                 biased;
                 result = &mut engine => return result,
                 Some(request) = queue.recv() => {
-                    let result = request.execute(tools).await;
+                    let result = Box::pin(request.execute(tools)).await;
                     let _ = request.reply.send(result);
                 }
             }
@@ -119,17 +119,16 @@ impl Request {
             _ => return Err(ControlError::ToolNotAllowed),
         };
         let id = format!("mcp-{}", uuid::Uuid::new_v4());
-        let result = tools
-            .execute_with_id(
-                id,
-                ModelToolCall {
-                    name: name.into(),
-                    arguments,
-                    native_chat: None,
-                },
-            )
-            .await
-            .map_err(|_| ControlError::HostUnavailable)?;
+        let result = Box::pin(tools.execute_with_id(
+            id,
+            ModelToolCall {
+                name: name.into(),
+                arguments,
+                native_chat: None,
+            },
+        ))
+        .await
+        .map_err(|_| ControlError::HostUnavailable)?;
         match result.result["status"].as_str() {
             Some("success") => {}
             Some("denied") => return Err(ControlError::HostDenied),

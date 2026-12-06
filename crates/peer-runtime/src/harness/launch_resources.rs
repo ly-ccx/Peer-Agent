@@ -14,8 +14,8 @@ use crate::{
     model_config::{read, resolve_model},
 };
 use peer_protocol::{
-    RequestSpend, RuntimeTurnUsage,
-    model_pricing::{CostBasis, PricingContext, catalog_quote},
+    DecimalAmount, RequestSpend, RuntimeTurnUsage,
+    model_pricing::{CostBasis, PricingContext, Quote, catalog_quote},
     runtime_harness::RuntimeFrozenIdentity,
     runtime_manifest::RuntimeAuthMode,
 };
@@ -137,6 +137,7 @@ impl ExternalLaunchResources {
             role: request.role.into(),
             provider_id: provider_id.clone(),
             catalog_provider: model.provider,
+            configured_rates: GatewayRates::from_selection(&config, selection, &provider_id),
             model_provider_id: selection["modelProviderId"].as_str().ok_or(denied)?.into(),
             model: model.model.clone(),
             state: Mutex::new(ObservationState {
@@ -201,8 +202,8 @@ impl ExternalLaunchResources {
             .map(|gateway| gateway.observer.model.as_str())
     }
 
-    pub async fn run<T>(self, future: impl Future<Output = T>) -> T {
-        LAUNCH_RESOURCES.scope(self, future).await
+    pub fn run<T>(self, future: impl Future<Output = T>) -> impl Future<Output = T> {
+        LAUNCH_RESOURCES.scope(self, Box::pin(future))
     }
 }
 
@@ -242,23 +243,28 @@ fn gateway_config_home(
     Ok(dir)
 }
 
-pub async fn drive_managed_engine<T>(
-    tools: &mut DirectTurnToolExecutor<'_>,
-    engine: impl Future<Output = T>,
-) -> T {
-    let broker = LAUNCH_RESOURCES
-        .try_with(|resources| {
-            resources
-                .control
-                .as_ref()
-                .map(|(_, broker, _)| broker.clone())
-        })
-        .ok()
-        .flatten();
-    match broker {
-        Some(broker) => broker.drive(tools, engine).await,
-        None => engine.await,
-    }
+pub fn drive_managed_engine<'a, 'host: 'a, T: 'a>(
+    tools: &'a mut DirectTurnToolExecutor<'host>,
+    engine: impl Future<Output = T> + 'a,
+) -> impl Future<Output = T> + 'a {
+    // A host tool call owns a substantial native execution future. Keep
+    // it off engine and project actor stacks while the wire is pending.
+    let engine = Box::pin(engine);
+    Box::pin(async move {
+        let broker = LAUNCH_RESOURCES
+            .try_with(|resources| {
+                resources
+                    .control
+                    .as_ref()
+                    .map(|(_, broker, _)| broker.clone())
+            })
+            .ok()
+            .flatten();
+        match broker {
+            Some(broker) => broker.drive(tools, engine).await,
+            None => engine.await,
+        }
+    })
 }
 
 pub(super) const CONTROL_TOKEN_ENV: &str = "PEER_CONTROL_MCP_TOKEN";
@@ -393,6 +399,96 @@ pub(super) fn gateway_accounting() -> Option<Result<(), &'static str>> {
         .flatten()
 }
 
+struct GatewayRates {
+    currency: String,
+    source: &'static str,
+    standard: [Option<DecimalAmount>; 4],
+    long: Option<(u64, [Option<DecimalAmount>; 4])>,
+}
+
+impl GatewayRates {
+    fn from_selection(config: &Value, selection: &Value, group: &str) -> Option<Self> {
+        let channel = config["channels"]
+            .as_array()?
+            .iter()
+            .find(|row| row["id"] == group)?;
+        let model = config["models"]
+            .as_array()?
+            .iter()
+            .find(|row| row["id"] == selection["modelProviderId"])?;
+        let read = |key| model.get(key).or_else(|| channel.get(key));
+        let source = match read("pricingSource").and_then(Value::as_str) {
+            Some("manual") => "manual",
+            Some("provider") | None => "provider",
+            _ => return None,
+        };
+        let amount = |key| {
+            let value = read(key)?;
+            value
+                .as_number()
+                .and_then(DecimalAmount::from_number)
+                .or_else(|| value.as_str().and_then(DecimalAmount::parse))
+        };
+        Some(Self {
+            currency: read("currency")
+                .and_then(Value::as_str)
+                .filter(|currency| matches!(*currency, "USD" | "CNY"))
+                .unwrap_or("USD")
+                .into(),
+            source,
+            standard: [
+                "inputPrice",
+                "outputPrice",
+                "cacheReadPrice",
+                "cacheWritePrice",
+            ]
+            .map(amount),
+            long: read("longContextInputThreshold")
+                .and_then(Value::as_u64)
+                .map(|n| {
+                    (
+                        n,
+                        [
+                            "longContextInputPrice",
+                            "longContextOutputPrice",
+                            "longContextCacheReadPrice",
+                            "longContextCacheWritePrice",
+                        ]
+                        .map(amount),
+                    )
+                }),
+        })
+    }
+
+    fn quote(&self, event: &GatewayUsageEvent) -> Option<Quote> {
+        let usage = &event.amounts;
+        let observed_input =
+            usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+        let rates = self
+            .long
+            .as_ref()
+            .filter(|(n, _)| observed_input > *n)
+            .map_or(&self.standard, |(_, rates)| rates);
+        if usage.total_tokens == 0 || rates.iter().all(Option::is_none) {
+            return None;
+        }
+        let counts = [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        ];
+        let total = counts
+            .into_iter()
+            .zip(rates.iter().copied())
+            .filter(|(tokens, _)| *tokens > 0)
+            .try_fold(DecimalAmount::ZERO, |sum, (tokens, rate)| {
+                sum.checked_add(DecimalAmount::from_rate(rate?, tokens)?)
+            })?;
+        Some(Quote::new(total, &self.currency, self.source))
+    }
+}
+
 struct ObservationState {
     usage: UsageObservations,
     error: Option<&'static str>,
@@ -408,6 +504,7 @@ struct LedgerObserver {
     provider_id: String,
     model_provider_id: String,
     catalog_provider: String,
+    configured_rates: Option<GatewayRates>,
     model: String,
     state: Mutex<ObservationState>,
 }
@@ -416,6 +513,10 @@ impl GatewayObserver for LedgerObserver {
     fn audit(&self, _: GatewayAuditEvent<'_>) {}
 
     fn usage(&self, event: GatewayUsageEvent) {
+        self.usage_with_provider_cost(event, None);
+    }
+
+    fn usage_with_provider_cost(&self, event: GatewayUsageEvent, cost: Option<Quote>) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -427,14 +528,14 @@ impl GatewayObserver for LedgerObserver {
                 return;
             }
         }
-        if self.record(&event).is_err() {
+        if self.record(&event, cost).is_err() {
             state.error = Some("runtime_usage_unsettled");
         }
     }
 }
 
 impl LedgerObserver {
-    fn record(&self, event: &GatewayUsageEvent) -> Result<(), &'static str> {
+    fn record(&self, event: &GatewayUsageEvent, actual: Option<Quote>) -> Result<(), &'static str> {
         let at = crate::capability::now();
         let request_id = event.usage_dedup_key();
         let id = format!("gateway-{request_id}");
@@ -445,13 +546,32 @@ impl LedgerObserver {
         });
         self.identity
             .attribute(&mut attrs, &self.workspace, self.matter.as_deref());
-        let quote = catalog_quote(
-            Some(&self.catalog_provider),
-            &event.model,
-            &at,
-            &event.amounts,
-            &PricingContext::default(),
-        );
+        let quote = actual
+            .or_else(|| {
+                self.configured_rates
+                    .as_ref()
+                    .and_then(|rates| rates.quote(event))
+            })
+            .or_else(|| {
+                let context = PricingContext {
+                    domestic_cny: matches!(
+                        self.catalog_provider.as_str(),
+                        "deepseek" | "zhipuai" | "moonshotai-cn" | "alibaba-cn"
+                    ) || self
+                        .configured_rates
+                        .as_ref()
+                        .is_some_and(|rates| rates.currency == "CNY"),
+                    prompt_tokens: Some(event.prompt_tokens),
+                    ..Default::default()
+                };
+                catalog_quote(
+                    Some(&self.catalog_provider),
+                    &event.model,
+                    &at,
+                    &event.amounts,
+                    &context,
+                )
+            });
         let request_breakdown = quote
             .map(|quote| RequestSpend {
                 id: request_id,

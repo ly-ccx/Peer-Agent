@@ -321,18 +321,13 @@ impl ClaudeStreamJsonDriver {
         let shell_denial = permission.claude_shell_denial(&shell_facts);
         let permissions = permission.claude();
         let mounted_control = super::launch_resources::control_endpoint();
-        let allowed_tools = if mounted_control.is_some() {
-            "mcp__peer_control__*"
-        } else {
-            permissions.allowed_tools
-        };
         let mut args = [
             FLAGS,
             &[
                 "--tools",
                 permissions.tools,
                 "--allowedTools",
-                allowed_tools,
+                permissions.allowed_tools,
                 "--disallowedTools",
                 permissions.disallowed_tools,
                 "--permission-mode",

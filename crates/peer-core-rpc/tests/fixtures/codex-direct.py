@@ -29,10 +29,54 @@ if args[:3] == ["app-server", "generate-json-schema", "--out"]:
             "properties": {field: {} for field in fields},
         }))
     sys.exit(0)
-assert args == ["app-server", "--stdio"]
+assert args[:2] == ["app-server", "--stdio"]
+control_endpoint = None
+if len(args) > 2:
+    assert len(args) == 6 and args[2] == args[4] == "-c"
+    assert args[3].startswith("mcp_servers.peer_control.url=")
+    assert args[5] == 'mcp_servers.peer_control.bearer_token_env_var="PEER_CONTROL_MCP_TOKEN"'
+    control_endpoint = json.loads(args[3].split("=", 1)[1])
+    assert control_endpoint.startswith("http://127.0.0.1:") and control_endpoint.endswith("/mcp")
+    assert len(os.environ["PEER_CONTROL_MCP_TOKEN"]) == 43
+    assert os.environ["PEER_CONTROL_MCP_TOKEN"] not in " ".join(args)
 assert "OPENAI_API_KEY" not in os.environ
 assert "PEER_MODEL_API_KEY" not in os.environ
 assert uuid.UUID(os.environ["PEER_RUNTIME_CONTAINMENT_ID"])
+
+def check_control_read():
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+    parsed = urlsplit(control_endpoint)
+
+    def request(method, params, notification=False):
+        body = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notification:
+            body["id"] = 1
+        client = HTTPConnection(parsed.hostname, parsed.port, timeout=8)
+        try:
+            client.request("POST", parsed.path, json.dumps(body), {
+                "Authorization": "Bearer " + os.environ["PEER_CONTROL_MCP_TOKEN"],
+                "Content-Type": "application/json",
+            })
+            response = client.getresponse()
+            assert response.status in (200, 202)
+            raw = response.read()
+            return json.loads(raw) if raw else None
+        finally:
+            client.close()
+
+    ready = request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "codex-fixture", "version": "1"}})
+    assert ready["result"]["protocolVersion"] == "2025-06-18"
+    request("notifications/initialized", {}, notification=True)
+    tools = request("tools/list", {})["result"]["tools"]
+    names = {tool["name"] for tool in tools}
+    assert "workspace_read" in names and names.issubset({"workspace_read", "memory_read"}), names
+    denied = request("tools/call", {"name": "workspace_read", "arguments": {"path": "../peer-private"}})
+    assert "RESOURCE_DENIED" in json.dumps(denied)
+    result = request("tools/call", {"name": "workspace_read", "arguments": {"path": "fixture-control.txt"}})
+    assert "Core-scoped MCP read" in result.get("result", {}).get("structuredContent", {}).get("output", {}).get("content", ""), result
+    assert result["result"]["structuredContent"]["evidenceRef"]
 
 def frame(value):
     print(json.dumps(value), flush=True)
@@ -96,6 +140,15 @@ for line in sys.stdin:
         elif worker and "disconnect the worker" in prompt:
             os._exit(0)
         elif worker:
+            if Path("fixture-control.txt").exists():
+                assert control_endpoint is not None
+                try:
+                    check_control_read()
+                except Exception as failure:
+                    notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta":
+                        "Peer Control fixture failure: " + str(failure)[:240]})
+                    finish("failed")
+                    continue
             text_reply("Verified fixture Worker reply")
         elif prompt == "fixture unauthorized":
             finish("failed", {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}}})

@@ -53,7 +53,7 @@ async fn upstream() -> (reqwest::Url, tokio::task::JoinHandle<()>) {
                     .to_ascii_lowercase()
                     .contains(&format!("authorization: bearer {CANARY}"))
             );
-            let body = r#"{"id":"fixture-response","model":"gpt-5","usage":{"input_tokens":17,"output_tokens":9,"total_tokens":26}}"#;
+            let body = r#"{"id":"fixture-response","model":"gpt-5","usage":{"input_tokens":17,"output_tokens":9,"total_tokens":26,"cost":"0.031","currency":"CNY"}}"#;
             stream.write_all(format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len(),
@@ -112,6 +112,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
         provider_id: "fixture".into(),
         model_provider_id: "fixture-model".into(),
         catalog_provider: "openai".into(),
+        configured_rates: None,
         model: "gpt-5".into(),
         state: Mutex::new(ObservationState {
             usage: UsageObservations::new(identity.clone()),
@@ -217,6 +218,15 @@ while IFS= read -r message; do :; done
         cancel.cancel();
         assert!(gateway_request().send().await.is_err());
         assert!(mcp_request("tools/list", json!({})).send().await.is_err());
+        for address in [gateway_addr, control_addr] {
+            tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    if tokio::net::TcpStream::connect(address).await
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused) { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+        }
         driver.stop_process().await.unwrap();
     }).await;
     upstream.await.unwrap();
@@ -231,4 +241,46 @@ while IFS= read -r message; do :; done
     assert_eq!(row["matterId"], "matter-1");
     assert_eq!(row["inputTokens"], 17);
     assert_eq!(row["outputTokens"], 9);
+    assert_eq!(row["currency"], "CNY");
+    assert_eq!(row["pricingSource"], "provider_actual");
+    assert!(row["estimatedCostUsd"].is_null());
+    assert_eq!(row["requestBreakdown"][0]["estimatedCost"], "0.031");
+}
+
+#[test]
+fn managed_rates_keep_configured_currency_and_select_the_observed_input_tier() {
+    let config = json!({
+        "channels":[{"id":"channel","currency":"CNY","pricingSource":"manual","inputPrice":"1","outputPrice":"3"}],
+        "models":[{"id":"channel::model","longContextInputThreshold":5,
+            "longContextInputPrice":"2","longContextOutputPrice":"6"}],
+    });
+    let rates = GatewayRates::from_selection(
+        &config,
+        &json!({"modelProviderId":"channel::model"}),
+        "channel",
+    )
+    .unwrap();
+    let event = GatewayUsageEvent {
+        identity: GrantIdentity {
+            lease_id: "lease".into(),
+            run_id: "run".into(),
+            attempt_id: "attempt".into(),
+            instance_id: "instance".into(),
+        },
+        request_id: "request".into(),
+        model: "model".into(),
+        prompt_tokens: 6,
+        completion_tokens: 4,
+        amounts: peer_protocol::UsageAmounts {
+            input_tokens: 6,
+            output_tokens: 4,
+            total_tokens: 10,
+            ..Default::default()
+        },
+        source: crate::gateway_bridge::UsageSource::Gateway,
+    };
+    let quote = rates.quote(&event).unwrap();
+    assert_eq!(quote.currency, "CNY");
+    assert_eq!(quote.amount, DecimalAmount::parse("0.000036").unwrap());
+    assert_eq!(quote.source, "manual");
 }

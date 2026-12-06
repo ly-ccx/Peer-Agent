@@ -143,6 +143,14 @@ pub struct GatewayAuditEvent<'a> {
 pub trait GatewayObserver: Send + Sync {
     fn audit(&self, event: GatewayAuditEvent<'_>);
     fn usage(&self, event: GatewayUsageEvent);
+
+    fn usage_with_provider_cost(
+        &self,
+        event: GatewayUsageEvent,
+        _: Option<peer_protocol::model_pricing::Quote>,
+    ) {
+        self.usage(event);
+    }
 }
 
 pub struct LoopbackGatewayBridge {
