@@ -204,8 +204,11 @@ function MemoryScope({
                     <span>{label}</span>
                     <p className="bot-drawer-note" id={descriptionId}>
                       {settingsLayout && settingsLabel && flag != null ? <>{i18n.t(`settings.memory.${settingsLabel}.hint`)}{' · '}</> : null}
-                      {i18n.t(flag == null ? 'projectAgent.drawer.memory.unknown' : global && state === 'coveredProject'
-                        ? 'globalBot.memory.botDisabled' : `projectAgent.drawer.memory.${state}`)}
+                      {i18n.t(flag == null ? 'projectAgent.drawer.memory.unknown'
+                        : global && state === 'coveredProject' ? 'globalBot.memory.botDisabled'
+                        : settingsLayout && (state === 'effectiveOn' || state === 'effectiveOff')
+                          ? `settings.memory.${state}`
+                          : `projectAgent.drawer.memory.${state}`)}
                     </p>
                   </div>
                   {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy || readFailed}
@@ -235,7 +238,7 @@ function MemoryScope({
       {settingsLayout ? <>
         <header className="settings-memory-header">
           <div>
-            <h2 id={policyTitleId}>{i18n.t('globalBot.memory.title')}</h2>
+            <h2 id={policyTitleId}>{i18n.t('settings.memory.title')}</h2>
             <p>{i18n.t('settings.memory.description')}</p>
             {health && <p role="status">{health}</p>}
           </div>

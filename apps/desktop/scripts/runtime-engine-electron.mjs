@@ -14,6 +14,10 @@ const desktop = path.join(source, 'apps/desktop');
 const binary = path.resolve(process.env.PEER_SMOKE_CORE_PATH ?? path.join(source, 'target/debug/peer-native'));
 const vault = path.resolve(process.env.PEER_CREDENTIAL_HELPER_PATH ?? path.join(source, 'target/debug/examples/vault-fixture'));
 const osPath = '/usr/bin:/bin:/usr/sbin:/sbin';
+const approvalBlockers = [
+  'The application server must support thread resume.',
+  'The application server must support host approval callbacks.',
+];
 const fixture = path.join(source, 'crates/peer-core-rpc/tests/fixtures/runtime-probe-codex.sh');
 const fixtureTemplate = await readFile(fixture, 'utf8');
 // Keep the protocol process alive until the real Core terminates it. Reply to the
@@ -34,12 +38,12 @@ const run = promisify(execFile);
 for (const [theme, locale, copy] of [
   ['light', 'zh-CN', {
     drawer: '机器人设置', brain: '大脑与能力', providers: '模型提供商', runtimes: '执行引擎', missing: '未检测到 CLI', failed: 'CLI 启动失败', timeout: '检测超时',
-    gated: '已检测到 CLI（v0.174.0） · 仅探针', retry: '重新检测引擎', reason: '尚未验证所有后代进程均可收容。',
+    gated: '已检测到 CLI（v0.174.0） · 仅探针', retry: '重新检测引擎', missingCatalog: '未能读取引擎模型列表，可重新检测。',
   }],
   ['dark', 'en-US', {
     drawer: 'Bot settings', brain: 'Brain & Tools', providers: 'Model Providers', runtimes: 'Execution Engines', missing: 'CLI not detected', failed: 'CLI failed to start', timeout: 'Probe timed out',
     gated: 'CLI detected (v0.174.0) · Probe only', retry: 'Probe engines again',
-    reason: 'Containment of all descendant processes is unverified.',
+    missingCatalog: 'The engine model list is unavailable. Probe again to retry.',
   }],
 ]) {
   const root = await mkdtemp('/tmp/peer-engine-');
@@ -69,7 +73,7 @@ for (const [theme, locale, copy] of [
     PEER_CORE_BINARY_PATH: binary, PEER_CREDENTIAL_HELPER_PATH: vault,
     PEER_WORKSPACE_ROOT: bot.path,
   };
-  const electron = await launchElectronTest({ args: [entry], cwd: desktop, env, timeout: 30_000 }, 'inactive');
+  const electron = await launchElectronTest({ args: [entry], cwd: desktop, env, timeout: 30_000 });
   const errors = [];
   electron.process().stderr?.on('data', chunk => errors.push(chunk.toString()));
   let page;
@@ -109,7 +113,9 @@ for (const [theme, locale, copy] of [
     await chmod(codex, 0o700);
     await probe.click();
     await card.getByText(copy.gated, { exact: true }).waitFor();
-    await card.locator('.llm-runtime-copy small').filter({ hasText: copy.reason }).waitFor();
+    const blockers = [...approvalBlockers, copy.missingCatalog];
+    const diagnostic = card.locator('.llm-runtime-copy small');
+    for (const message of blockers) await diagnostic.filter({ hasText: message }).waitFor();
     assert.equal((await readJson(descriptor)).pid, before);
     const settingsMetrics = await status.evaluate(node => {
       const style = getComputedStyle(node);
@@ -135,7 +141,7 @@ for (const [theme, locale, copy] of [
     assert.equal(await option.getAttribute('aria-disabled'), 'true');
     const probeOnly = option.getByText(copy.gated, { exact: false }).last();
     await probeOnly.waitFor();
-    assert.ok((await probeOnly.innerText()).includes(copy.reason));
+    for (const message of blockers) assert.ok((await probeOnly.innerText()).includes(message));
     const composerWidth = await probeOnly.evaluate(node => {
       if (node.scrollWidth > node.clientWidth) throw new Error('Engine description is clipped');
       return node.clientWidth;
@@ -163,7 +169,7 @@ for (const [theme, locale, copy] of [
     });
     await menu.screenshot({ path: path.join(output, `drawer-${theme}.png`) });
     report.push({ theme, locale, daemonPid: before, providersSeparated: true, settings: settingsMetrics,
-      composer: { disabled: true, draftPreserved: true, reprobed: true, descriptionWidth: composerWidth },
+      blockers, composer: { disabled: true, draftPreserved: true, reprobed: true, descriptionWidth: composerWidth },
       drawer: { disabled: true, descriptionWidth: drawerWidth } });
   } catch (error) {
     console.error(errors.join(''));

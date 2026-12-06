@@ -439,7 +439,7 @@ function PersonalMemory({ i18n }: { i18n: I18nRuntime }) {
 
   return <section className="settings-user-memory">
     <header className="settings-memory-header">
-      <h2>{i18n.t('globalBot.memory.title')}</h2>
+      <h2>{i18n.t('settings.memory.title')}</h2>
     </header>
     {bots.error || bots.data ? <p role="status">{i18n.t('settings.memory.unavailable')}{' '}
       <button type="button" className="ui-button" onClick={bots.refresh}>{i18n.t('resources.retryRead')}</button>

@@ -1282,6 +1282,9 @@ export type TranslationKey =
   | 'settings.legacyRules.description'
   | 'settings.legacyRules.edit'
   | 'settings.legacyRules.clear'
+  | 'settings.memory.title'
+  | 'settings.memory.effectiveOn'
+  | 'settings.memory.effectiveOff'
   | 'settings.memory.description'
   | 'settings.memory.manage'
   | 'settings.memory.hide'
@@ -2139,6 +2142,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.legacyRules.description': '此设备上已有全局规则，仍会应用于本机项目机器人。你可以在这里编辑或清空。',
     'settings.legacyRules.edit': '编辑规则',
     'settings.legacyRules.clear': '清空草稿',
+    'settings.memory.title': '用户长期记忆',
+    'settings.memory.effectiveOn': '当前已生效',
+    'settings.memory.effectiveOff': '当前未生效',
     'settings.memory.description': '管理跨会话生效的个人记忆。',
     'settings.memory.manage': '管理记忆条目',
     'settings.memory.hide': '收起记忆条目',
@@ -4084,6 +4090,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.legacyRules.description': 'Existing global rules on this device still apply to local project bots. Edit or clear them here.',
     'settings.legacyRules.edit': 'Edit rules',
     'settings.legacyRules.clear': 'Clear draft',
+    'settings.memory.title': 'Personal long-term memory',
+    'settings.memory.effectiveOn': 'Currently active',
+    'settings.memory.effectiveOff': 'Currently inactive',
     'settings.memory.description': 'Manage personal memory across conversations.',
     'settings.memory.manage': 'Manage memory entries',
     'settings.memory.hide': 'Hide memory entries',
