@@ -96,6 +96,15 @@ function normalizeHostToolOutcome(executionResult) {
   return { status, output, error, artifacts };
 }
 
+async function writeRuntimeInstance(client, method, params) {
+  try {
+    return { ok: true, value: await client.request(method, params) };
+  } catch (error) {
+    if (error?.code !== -32020 && error?.code !== -32021) throw error;
+    return { ok: false, code: error.message, ...error.data };
+  }
+}
+
 export function createClassicCoreBridge({
   getClient,
   getLocalToolHost = () => null,
@@ -1685,6 +1694,12 @@ export function createClassicCoreBridge({
     runtimeList: async () => isAvailable()
       ? requireClient().request('runtime.list', {})
       : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },
+    runtimeManifestsList: async () => requireClient().request('runtime.manifests.list', {}),
+    runtimeInstancesList: async () => requireClient().request('runtime.instances.list', {}),
+    runtimeInstancesUpsert: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.upsert', params),
+    runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),
+    runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
+    runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
     runtimePoolStatus: async () => requireClient().request('runtime.pool.status', {}),
     runtimePoolRelease: async params => requireClient().request('runtime.pool.release', params),

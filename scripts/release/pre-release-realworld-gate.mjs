@@ -226,13 +226,16 @@ async function installProbeLinks(home) {
   const bin = join(home, '.local/bin');
   await mkdir(bin, { recursive: true });
   const links = {};
-  for (const cli of ['codex', 'claude']) {
-    const host = join(homedir(), '.local/bin', cli);
+  for (const [cli, directory] of [['codex', '.local/bin'], ['claude', '.local/bin'], ['opencode', '.opencode/bin']]) {
+    const host = join(homedir(), directory, cli);
     try {
       const target = await realpath(host);
       await access(target, constants.X_OK);
-      await symlink(target, join(bin, cli));
-      links[cli] = { host, target, isolatedPath: join(bin, cli) };
+      const isolatedDir = join(home, directory);
+      await mkdir(isolatedDir, { recursive: true });
+      const isolatedPath = join(isolatedDir, cli);
+      await symlink(target, isolatedPath);
+      links[cli] = { host, target, isolatedPath };
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }

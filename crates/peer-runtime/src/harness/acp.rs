@@ -9,7 +9,9 @@ use super::{
 use crate::manifest::{FrozenRuntimeInstance, contains_secret};
 use peer_protocol::{
     RuntimeTurnUsage, UsageAmounts,
-    runtime_harness::{ApprovalBridge, QuotaSource, RuntimeCapabilities, RuntimeFrozenIdentity},
+    runtime_harness::{
+        ApprovalBridge, QuotaSource, RuntimeBinding, RuntimeCapabilities, RuntimeFrozenIdentity,
+    },
     runtime_manifest::{RuntimeManifest, RuntimeTransport},
 };
 use serde_json::{Value, json};
@@ -184,6 +186,15 @@ impl GenericAcpClientDriver {
         }
     }
 
+    /// Open a disposable session in the probe directory without issuing a prompt.
+    pub(super) async fn probe_models(&mut self) -> Vec<String> {
+        let params = json!({"cwd":self.cwd,"mcpServers":[]});
+        self.new_session(params)
+            .await
+            .map(|options| offered_models(&options, self.wire_version == 1))
+            .unwrap_or_default()
+    }
+
     pub(super) fn agent_matches_version(&self, version: &str) -> bool {
         let info = if self.wire_version == 1 {
             "agentInfo"
@@ -339,25 +350,44 @@ impl GenericAcpClientDriver {
                 (Some(self.new_session(base).await?), diagnostic)
             }
         };
-        if let Some(options) = options {
-            self.model = current_model(&options);
+        if let Some(options) = &options {
+            self.model = current_model(options);
         }
         if let Some(model) = model
             && self.model.as_deref() != Some(model)
         {
+            let options = options.as_ref().ok_or("runtime_model_unavailable")?;
+            if !offered_models(options, self.wire_version == 1)
+                .iter()
+                .any(|id| id == model)
+            {
+                return Err("runtime_model_unavailable");
+            }
             let session = self
                 .session
                 .as_deref()
                 .ok_or("runtime_invalid_transition")?;
-            let selection = self
-                .request(
-                    "session/set_config_option",
-                    json!({"sessionId":session, "configId":"model","value":model}),
+            if let Some(config_id) = model_config(options).and_then(|option| safe_id(&option["id"]))
+            {
+                let selection = self
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":session, "configId":config_id,"value":model}),
+                    )
+                    .await?;
+                self.model = current_model(&selection);
+                if self.model.as_deref() != Some(model) {
+                    return Err("runtime_model_unavailable");
+                }
+            } else {
+                // V1 peers that advertised the legacy model catalog acknowledge
+                // this operation with an empty result.
+                self.request(
+                    "session/set_model",
+                    json!({"sessionId":session,"modelId":model}),
                 )
                 .await?;
-            self.model = current_model(&selection);
-            if self.model.as_deref() != Some(model) {
-                return Err("runtime_model_unavailable");
+                self.model = Some(model.to_owned());
             }
         }
         Ok(AcpOpened {
@@ -646,16 +676,54 @@ fn safe_id(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn model_config(options: &Value) -> Option<&Value> {
+    options["configOptions"].as_array()?.iter().find(|option| {
+        option["type"] == "select" && (option["id"] == "model" || option["category"] == "model")
+    })
+}
+
 fn current_model(options: &Value) -> Option<String> {
-    options["configOptions"]
-        .as_array()
-        .and_then(|options| {
-            options
-                .iter()
-                .find(|option| option["id"] == "model" || option["category"] == "model")
-        })
+    model_config(options)
         .and_then(|option| safe_id(&option["currentValue"]))
         .or_else(|| safe_id(&options["models"]["currentModelId"]))
+}
+
+fn offered_models(options: &Value, legacy_v1: bool) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut choices = Vec::new();
+    let mut add = |value: &Value| {
+        if let Some(id) = safe_id(value)
+            && (RuntimeBinding {
+                model: Some(id.clone()),
+                ..RuntimeBinding::default()
+            })
+            .validate()
+            .is_ok()
+            && seen.insert(id.clone())
+            && choices.len() < 256
+        {
+            choices.push(id);
+        }
+    };
+    if let Some(config) = model_config(options) {
+        add(&config["currentValue"]);
+        for option in config["options"].as_array().into_iter().flatten() {
+            if let Some(group) = option["options"].as_array() {
+                for nested in group {
+                    add(&nested["value"]);
+                }
+            } else {
+                add(&option["value"]);
+            }
+        }
+    } else if legacy_v1 {
+        let models = &options["models"];
+        add(&models["currentModelId"]);
+        for model in models["availableModels"].as_array().into_iter().flatten() {
+            add(&model["modelId"]);
+        }
+    }
+    choices
 }
 
 fn result(frame: Value) -> Result<Value, &'static str> {

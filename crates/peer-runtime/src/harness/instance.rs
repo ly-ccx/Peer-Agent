@@ -128,6 +128,14 @@ pub async fn admit_claude_instance(
         .ok_or_else(mismatch)
 }
 
+pub async fn admit_acp_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<(), RuntimeDenied> {
+    let (_, admission, _) = observe_instance(instance, Some(binding)).await;
+    admission
+}
+
 pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
     observe_instance(instance, None).await.0
 }
@@ -140,6 +148,7 @@ async fn observe_instance(
     Result<(), RuntimeDenied>,
     Option<ResolvedLaunch>,
 ) {
+    let started = std::time::Instant::now();
     let manifest = instance.manifest();
     let kind = instance.kind();
     let mut observed = match kind {
@@ -195,7 +204,11 @@ async fn observe_instance(
                 GenericAcpClientDriver::connect(manifest, &launch, &args, dir.path(), true).await?;
             let verified = acp_policy_matches(manifest, &client, &version);
             observed.protocol = Some("acp_stdio".into());
-            observed.capabilities = Some(client.capabilities(manifest, verified));
+            let mut capabilities = client.capabilities(manifest, verified);
+            if verified && manifest.capabilities.model_catalog {
+                capabilities.models = client.probe_models().await;
+            }
+            observed.capabilities = Some(capabilities);
             client.stop().await?;
             if !verified {
                 return Err("runtime_acp_policy_unverified");
@@ -265,6 +278,7 @@ async fn observe_instance(
         manifest_id: manifest.id.clone(),
         transport: manifest.transport,
         installation_path,
+        elapsed_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         admitted: admission.is_ok(),
         admission_code: admission.as_ref().err().map(|denial| denial.code.into()),
     };

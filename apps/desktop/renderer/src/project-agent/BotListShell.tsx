@@ -113,6 +113,7 @@ export interface BotListShellProps {
   readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
   readonly onOpenRules: (ruleId?: string) => void;
   readonly onOpenProviders?: () => void;
+  readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
   readonly onOpenSearch?: () => void;
   readonly hasModel?: boolean;
   readonly onModelConnected?: () => Promise<void>;
@@ -150,6 +151,7 @@ export function BotListShell({
   usageProviders,
   onOpenRules,
   onOpenProviders,
+  onOpenRuntimes,
   onOpenSearch,
   hasModel = false,
   onModelConnected,
@@ -1002,6 +1004,7 @@ export function BotListShell({
                   wideWorkPanelPreference={wideWorkPanelPreference}
                   onWideWorkPanelPreference={setWideWorkPanelPreference}
                   onOpenProviders={onOpenProviders}
+                  onOpenRuntimes={onOpenRuntimes}
                   hasModel={hasModel}
                   onModelConnected={onModelConnected}
                   onOpenProjectBot={async (workspaceId, toolCallId) => {

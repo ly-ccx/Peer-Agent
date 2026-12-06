@@ -340,6 +340,8 @@ pub struct RuntimeInstanceProbeResult {
     pub manifest_id: String,
     pub transport: RuntimeTransport,
     pub installation_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     pub admitted: bool,
     pub admission_code: Option<String>,
 }

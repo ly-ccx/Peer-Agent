@@ -276,6 +276,7 @@ function MainApp() {
                       usageProviders={providers}
                       onOpenRules={ruleId => openSettings('rules', ruleId)}
                       onOpenProviders={() => openSettings('providers')}
+                      onOpenRuntimes={trigger => openSettings('runtimes', undefined, trigger)}
                       hasModel={providers.some(provider => provider.enabled !== false && provider.apiKeyConfigured
                         && !['draft', 'needs_attention', 'unavailable', 'disabled'].includes(provider.connectionState ?? ''))}
                       onModelConnected={refreshProviders}

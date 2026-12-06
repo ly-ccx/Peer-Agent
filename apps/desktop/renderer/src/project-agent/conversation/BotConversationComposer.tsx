@@ -1,10 +1,12 @@
-import { engineLabel, engineState, engineStatus, engineSummary, probeRuntime, useRuntimeObservations } from '../../settings/runtimeCatalog';
-import { Dropdown } from '../../app/components/Dropdown';
+import { runtimeReason } from '../../settings/runtimeCatalog';
+import { bindingForRuntime, findRuntime, runtimeDisplayName, runtimeSelectable, type RuntimeDirectoryEntry } from '../../settings/runtimeDirectoryState';
+import { configureDiscoveredRuntime, probeRuntimeDirectory, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
+import { RuntimeEnginePicker } from '../RuntimeEnginePicker';
 import { PeerIcon } from '../../ui/icons';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
 import type { ProjectInputRecovery } from '@peer-agent/runtime-core';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef, type RuntimeBinding, type RuntimeKind } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef, type RuntimeBinding } from '@peer-agent/protocol';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { quoteRefsFor } from '../state/botConversationState';
 import { composerDraftKeys, composerStatusKeys } from '../state/inputRecoveryProjection';
@@ -30,82 +32,55 @@ export interface CiteTaskRequest {
   readonly prefillText?: string;
 }
 
-const COMPOSER_RUNTIME_KINDS: readonly RuntimeKind[] = ['peer', 'codex', 'claude_code'];
-
-const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session, binding, i18n }: {
+const ComposerRuntimeOverride = memo(function ComposerRuntimeOverride({ session, directory, shown, binding, i18n, pending, global, onPending, onOpenRuntimes }: {
   readonly session: ProjectInputRecovery;
-  readonly binding: RuntimeBinding | undefined;
+  readonly directory: ReturnType<typeof useRuntimeDirectory>;
+  readonly shown?: RuntimeDirectoryEntry;
+  readonly binding?: RuntimeBinding | null;
   readonly i18n: I18nRuntime;
+  readonly pending: boolean;
+  readonly global: boolean;
+  readonly onPending: (pending: boolean) => void;
+  readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
 }) {
-  const readOverride = useCallback(() => session.getSnapshot().draft.runtimeOverride, [session]);
-  const active = useSyncExternalStore(session.subscribe, readOverride);
-  const observations = useRuntimeObservations();
   const toolbar = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState('');
   const zh = i18n.locale.startsWith('zh');
-  const shown = active ?? binding;
-  const label = i18n.t('projectAgent.composer.runtimeOverride.label');
   const clearLabel = i18n.t('projectAgent.composer.runtimeOverride.clear');
-  const kinds = shown?.kind === 'acp' ? [...COMPOSER_RUNTIME_KINDS, 'acp' as const] : COMPOSER_RUNTIME_KINDS;
-  const admitted = (kind: RuntimeKind) => engineState(observations[kind]) === 'ready';
-  const probe = (refresh = false) => {
-    for (const kind of kinds) {
-      if (refresh || !observations[kind]) void probeRuntime(kind);
+  const trigger = () => toolbar.current?.querySelector<HTMLButtonElement>('.pa-dropdown-trigger') ?? undefined;
+  async function select(row: RuntimeDirectoryEntry) {
+    setError('');
+    const next = bindingForRuntime(row);
+    if (row.source === 'discovered') {
+      onPending(true);
+      try {
+        const failure = await configureDiscoveredRuntime(row);
+        if (failure) { setError(failure); return; }
+      } catch {
+        setError('peer_core_not_ready');
+        return;
+      } finally {
+        onPending(false);
+      }
     }
-  };
-  const options = kinds.map(kind => {
-    const observation = observations[kind];
-    const name = engineLabel(kind, zh);
-    const ready = admitted(kind);
-    return {
-      value: kind,
-      label: ready ? `${name} · ${engineStatus(observation, zh)}` : name,
-      icon: <ExecutorIcon kind={executorKindFromRuntime(kind)} size={14} />,
-      description: ready ? undefined : engineSummary(observation, zh),
-      disabled: !ready,
-    };
-  });
-  const name = shown ? engineLabel(shown.kind, zh) : '';
-  const triggerLabel = active ? i18n.t('projectAgent.composer.runtimeOverride.active', { engine: name }) : label;
-  const shownIcon = shown && (active || shown.kind !== 'peer')
-    ? <ExecutorIcon kind={executorKindFromRuntime(shown.kind, shown.acpProductId)} size={14} />
-    : <PeerIcon name="agentOrbit" size={14} />;
-  return <div
-    ref={toolbar}
-    className={`bot-composer-runtime${active ? ' has-override' : ''}`}
-    onFocusCapture={event => {
-      if (event.target.classList.contains('pa-dropdown-trigger')) probe();
-    }}
-  >
-    <Dropdown
-      className="bot-composer-runtime-picker"
-      ariaLabel={triggerLabel}
-      title={label}
-      menuPlacement="up"
-      value={active?.kind ?? ''}
-      triggerLabel={!active && shown?.kind !== 'peer' ? name : ''}
-      prefix={active ? <>
-        <span>{i18n.t('projectAgent.composer.runtimeOverride.active', { engine: '' }).trim()}</span>
-        {shownIcon}
-        <span>{name}</span>
-      </> : shownIcon}
-      options={options}
-      onChange={value => {
-        const kind = kinds.find(item => item === value);
-        if (kind && kind !== 'acp' && admitted(kind)) session.edit({ runtimeOverride: { kind } });
-      }}
-      footerAction={{
-        label: i18n.t('projectAgent.composer.runtimeOverride.refresh'),
-        disabled: kinds.some(kind => observations[kind]?.busy),
-        onSelect: () => probe(true),
-      }}
-    />
-    {active && <button type="button" className="bot-composer-runtime-clear" title={clearLabel} aria-label={clearLabel}
+    if (session.getSnapshot().draft.runtimeOverride?.instanceId !== next.instanceId) {
+      session.edit({ runtimeOverride: next });
+    }
+  }
+  return <div ref={toolbar} className={`bot-composer-runtime${binding ? ' has-override' : ''}`} aria-busy={pending}>
+    <RuntimeEnginePicker entries={global ? directory.entries.filter(row => row.manifest.category === 'builtin') : directory.entries}
+      defaultId={global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId}
+      selected={shown} zh={zh} compact pending={pending}
+      prefix={shown && shown.manifest.category !== 'builtin'
+        ? <ExecutorIcon kind={executorKindFromRuntime(bindingForRuntime(shown).kind, shown.manifest.icon)} size={14} />
+        : undefined}
+      onSelect={row => void select(row)} onManage={onOpenRuntimes ? () => onOpenRuntimes(trigger()) : undefined} />
+    {binding && <button type="button" className="bot-composer-runtime-clear" title={clearLabel} aria-label={clearLabel}
       onClick={() => {
-        toolbar.current?.querySelector<HTMLButtonElement>('.pa-dropdown-trigger')?.focus();
+        trigger()?.focus();
         session.edit({ runtimeOverride: null });
-      }}>
-      <PeerIcon name="close" size={14} />
-    </button>}
+      }}><PeerIcon name="close" size={14} /></button>}
+    {error && <span className="bot-runtime-picker-error" role="alert">{runtimeReason(error, zh)}</span>}
   </div>;
 });
 
@@ -237,6 +212,7 @@ export function BotConversationComposer({
   citeRequest = null,
   onOpenTask,
   onJump,
+  onOpenRuntimes,
 }: {
   readonly workspaceId: string;
   readonly conversation: ReturnType<typeof useBotConversation>;
@@ -251,17 +227,24 @@ export function BotConversationComposer({
   readonly citeRequest?: CiteTaskRequest | null;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly onJump: (messageId: string) => void;
+  readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
 }) {
   const session = conversation.recovery.session;
   const readOverride = useCallback(() => session.getSnapshot().draft.runtimeOverride, [session]);
   const activeRuntime = useSyncExternalStore(session.subscribe, readOverride);
-  const chosenRuntime = activeRuntime ?? profile.runtimeBinding;
+  const directory = useRuntimeDirectory();
+  const [runtimePending, setRuntimePending] = useState(false);
+  const requestedRuntime = activeRuntime ?? profile.runtimeBinding;
+  const global = isGlobalBotProfile(profile);
+  const defaultId = global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId;
+  const row = findRuntime(directory.entries, requestedRuntime, defaultId);
+  const chosenRuntime = requestedRuntime ?? (row ? bindingForRuntime(row) : undefined);
   const runtimeKind = chosenRuntime?.kind ?? 'peer';
-  const observations = useRuntimeObservations();
-  const codexReady = runtimeKind === 'codex' && observations.codex?.result?.admitted === true;
+  const runtimeReady = row ? runtimeSelectable(row) && (!global || runtimeKind === 'peer') : !requestedRuntime;
+  const probeId = row && row.manifest.category !== 'builtin' && row.source !== 'catalog' && !row.probe ? row.instance.instanceId : undefined;
   useEffect(() => {
-    if (runtimeKind === 'codex' && !observations.codex) void probeRuntime('codex');
-  }, [observations.codex, runtimeKind]);
+    if (probeId) void probeRuntimeDirectory([probeId]);
+  }, [probeId]);
   const statusState = useInputRecoveryState(session, composerStatusKeys);
   const [trayMode, setTrayMode] = useState<TouchBarTrayMode>(null);
   const activeTriggerRef = useRef<HTMLButtonElement>(null);
@@ -327,12 +310,15 @@ export function BotConversationComposer({
 
   const modelControlsNode = useMemo(() => (
     <div className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
-      <ComposerRuntimeOverride session={session} binding={profile.runtimeBinding} i18n={i18n} />
+      <ComposerRuntimeOverride session={session} directory={directory} shown={row} binding={activeRuntime} i18n={i18n}
+        pending={runtimePending} global={global} onPending={setRuntimePending} onOpenRuntimes={onOpenRuntimes} />
       {chosenRuntime && chosenRuntime.kind !== 'peer' ? <RuntimeModelPicker
         binding={chosenRuntime}
+        name={row ? runtimeDisplayName(row, i18n.locale.startsWith('zh')) : chosenRuntime.instanceId ?? chosenRuntime.kind}
+        capabilities={row?.probe?.capabilities}
         compact
         zh={i18n.locale.startsWith('zh')}
-        disabled={conversation.generating}
+        disabled={!runtimeReady || runtimePending}
         onChange={runtimeOverride => session.edit({ runtimeOverride })}
       /> : <BotModelControls
         role="project_agent"
@@ -352,7 +338,13 @@ export function BotConversationComposer({
     session,
     modelControls,
     profile.modelPolicy,
-    profile.runtimeBinding,
+    directory,
+    row,
+    activeRuntime,
+    runtimeReady,
+    runtimePending,
+    global,
+    onOpenRuntimes,
     chosenRuntime,
     conversation.activeModelSelection,
     conversation.generating,
@@ -417,7 +409,7 @@ export function BotConversationComposer({
       predictionEligible={predictionEligible && runtimeKind === 'peer'}
       ready={statusState.ready}
       gitEnabled={!isGlobalBotProfile(profile)}
-      waitingForModel={runtimeKind === 'peer' ? waitingForModel : !codexReady}
+      waitingForModel={runtimePending || (runtimeKind === 'peer' ? waitingForModel : !runtimeReady)}
       label={label}
       i18n={i18n}
       modelUpdating={runtimeKind === 'peer' && modelControls.busy}

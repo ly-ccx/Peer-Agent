@@ -22,8 +22,8 @@ pub use codex_approval::CodexApprovalBridge;
 mod driver;
 mod instance;
 pub use instance::{
-    AdmittedCodexLaunch, admit_claude_instance, admit_codex_instance, discovered_instances,
-    probe_instance, validate_binary_override,
+    AdmittedCodexLaunch, admit_acp_instance, admit_claude_instance, admit_codex_instance,
+    discovered_instances, probe_instance, validate_binary_override,
 };
 mod permissions;
 pub use permissions::{
