@@ -24,11 +24,9 @@ function formatArchivedDate(value: string | null | undefined, locale: string): s
 
 export function ArchivedConversationsPanel({
   i18n,
-  workspacePath,
   onConversationsChanged,
 }: {
   readonly i18n: I18nRuntime;
-  readonly workspacePath: string | null;
   readonly onConversationsChanged?: () => Promise<void> | void;
 }) {
   const confirm = useConfirm();
@@ -43,10 +41,7 @@ export function ArchivedConversationsPanel({
     setIsLoading(true);
     setError(null);
     try {
-      const result = await clientApi.conversationsList({
-        workspacePath,
-        status: 'archived',
-      });
+      const result = await clientApi.conversationsList({ status: 'archived' });
       if (sequence === requestSequenceRef.current) {
         setConversations(result as readonly ArchivedConversationMeta[]);
       }
@@ -59,7 +54,7 @@ export function ArchivedConversationsPanel({
         setIsLoading(false);
       }
     }
-  }, [i18n, workspacePath]);
+  }, [i18n]);
 
   useEffect(() => {
     void loadConversations();
@@ -109,11 +104,6 @@ export function ArchivedConversationsPanel({
 
   return (
     <div className="archived-conversations-panel">
-      <header className="archived-conversations-header">
-        <h2>{i18n.t('settings.archived')}</h2>
-        <p>{i18n.t('settings.archived.description')}</p>
-      </header>
-
       {error ? <p className="archived-conversations-error" role="alert">{error}</p> : null}
 
       {isLoading ? (

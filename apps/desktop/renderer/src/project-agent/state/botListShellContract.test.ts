@@ -25,8 +25,10 @@ test('侧栏直达设置，设置导航保留全局历史对话', () => {
   const shell = readFileSync(shellUrl, 'utf8');
   const settings = readFileSync(settingsUrl, 'utf8');
   assert.match(shell, /className="bot-settings-button"[\s\S]*onClick=\{\(event\) => onOpenSettings\(event.currentTarget\)\}/);
-  assert.match(settings, /navigate\(onOpenHistory\)[\s\S]*projectAgent\.list\.history/);
-  assert.match(shell, /<HistorySheet[\s\S]*open=\{historyOpen\}[\s\S]*unscoped/);
+  const archives = readFileSync(new URL('../../app/components/settings/ArchivesAndHistoryPanel.tsx', import.meta.url), 'utf8');
+  assert.match(settings, /section === 'archived'[\s\S]*<ArchivesAndHistoryPanel/);
+  assert.match(archives, /<HistorySheet open unscoped embedded/);
+  assert.doesNotMatch(shell, /<HistorySheet[\s\S]*unscoped/);
 });
 
 test('机器人列表文案在中英文里都有', () => {

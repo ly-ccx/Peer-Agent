@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import { PeerIcon } from '../../ui/icons';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { UpdateChannelPreference } from '@peer-agent/protocol';
@@ -49,8 +50,8 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   const telemetry = verifying ? title : [pair ?? connection, speed].filter(Boolean).join(' · ');
 
   return (
-    <div className="general-panel">
-      <header className="frost-page-heading"><h1>{i18n.locale.startsWith('zh') ? '更新与关于' : 'Updates & about'}</h1></header>
+    <div className="general-panel settings-flat-page">
+      <header className="frost-page-heading"><h1>{i18n.t('settings.updates')}</h1></header>
       <SettingsGroup title={i18n.t('updater.settings.title')} description={i18n.t('updater.settings.description')} className="general-card">
 
         <div className="general-setting-row">
@@ -153,7 +154,36 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
             {i18n.t('updater.settings.help.releaseNotes')}
           </button>
         </div>
+        <DiagnosticsExportRow i18n={i18n} />
       </SettingsGroup>
     </div>
   );
+}
+
+function DiagnosticsExportRow({ i18n }: { i18n: I18nRuntime }) {
+  const busy = useRef(false);
+  const [state, setState] = useState<'busy' | 'saved' | 'cancelled' | 'failed'>();
+  async function exportReport() {
+    if (busy.current) return;
+    busy.current = true;
+    setState('busy');
+    try {
+      const result = await clientApi.projectAgentDiagnostics({ action: 'export' });
+      setState(result.ok && result.saved ? 'saved' : result.ok && result.cancelled ? 'cancelled' : 'failed');
+    } catch {
+      setState('failed');
+    } finally {
+      busy.current = false;
+    }
+  }
+  return <div className="general-setting-row settings-diagnostics-export" aria-busy={state === 'busy'}>
+    <div className="general-setting-copy">
+      <h3>{i18n.t('settings.diagnostics.title')}</h3>
+      <p>{i18n.t('settings.diagnostics.description')}</p>
+      <p role={state === 'failed' ? 'alert' : 'status'}>{state && i18n.t(`settings.diagnostics.${state}`)}</p>
+    </div>
+    <button type="button" className="ui-button" aria-disabled={state === 'busy'} onClick={() => { void exportReport(); }}>
+      {i18n.t('settings.diagnostics.export')}
+    </button>
+  </div>;
 }

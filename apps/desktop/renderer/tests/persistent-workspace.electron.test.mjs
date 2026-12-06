@@ -394,17 +394,20 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   assert.equal(rule.botScope.botId, bots[0]);
   await theme('dark');
   await button('查看授权').click();
-  assert.equal(
-    await page.getByRole('textbox', { name: '全局规则' }).evaluate((el) => getComputedStyle(el).resize),
-    'none',
-  );
-  await shot('08b-vault-rule-before-revoke-obsidian', ['#vault-rule-' + rule.id, '.ws-settings-rules .ws-line button']);
-  await button('撤销').click();
+  const ledger = page.locator('.settings-permissions');
+  assert.equal(await ledger.getByRole('textbox').count(), 0);
+  const linkedRule = ledger.locator('#vault-rule-' + rule.id + '[data-located="true"]');
+  await linkedRule.waitFor();
+  assert.equal(await ledger.getByRole('switch', { name: '显示已撤销' }).getAttribute('aria-checked'), 'true');
+  await shot('08b-vault-rule-before-revoke-obsidian', ['#vault-rule-' + rule.id, '.settings-permissions .ws-line button']);
+  await linkedRule.getByRole('button', { name: '撤销授权', exact: true }).press('Enter');
   await until(
     async () =>
       (await rpc('vault.rules.list', { includeRevoked: true })).items.find((r) => r.id === rule.id)?.revokedAt,
     'rule revoked',
   );
+  await linkedRule.getByText('已撤销', { exact: true }).waitFor();
+  await until(() => ledger.getByRole('switch', { name: '显示已撤销' }).evaluate(el => el === document.activeElement), 'focus returns to the Show revoked switch');
   await page.locator('.settings-nav-header button').click();
   await entryRow('group:' + groupId).click();
   await ready();

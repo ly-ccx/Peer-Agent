@@ -34,9 +34,9 @@ function fixture(channel, payload, next) {
   if (channel === 'runtime:probe') {
     globalThis.probeCalls.push(payload.kind);
     const instance = instances.find(i => i.kind === payload.kind);
-    if (payload.kind === 'claude_code') return { ...instance, capabilities: null, diagnostic: 'runtime_not_installed', admissionBlockers: [] };
-    if (payload.kind === 'peer') return { ...instance, capabilities: { models: [], efforts: [], quotaSource: 'peer' }, diagnostic: null, admissionBlockers: [] };
-    return { ...instance, version: '0.174.0', capabilities: { models: [], efforts: [], quotaSource: 'subscription' }, diagnostic: null,
+    if (payload.kind === 'claude_code') return { ...instance, admitted: false, capabilities: null, diagnostic: 'runtime_not_installed', admissionBlockers: [] };
+    if (payload.kind === 'peer') return { ...instance, admitted: true, capabilities: { models: [], efforts: [], quotaSource: 'api_ledger' }, diagnostic: null, admissionBlockers: [] };
+    return { ...instance, admitted: false, version: '0.174.0', capabilities: { models: [], efforts: [], quotaSource: 'subscription' }, diagnostic: null,
       admissionBlockers: [{ code: 'runtime_hard_round_limit_unverified', missingCapability: 'pre_dispatch_round_limit', reason: 'Hard round limit unverified.' },
         { code: 'runtime_tree_containment_unverified', missingCapability: 'process_tree_containment', reason: 'Containment unverified.' }] };
   }
@@ -141,14 +141,17 @@ async function capture(root, variant, theme) {
     assert.equal(badge.width,14);assert.equal(badge.height,14);
     evidence[variant+theme].badge=badge;
     await page.locator('.bot-settings-button').click();
-    await page.getByRole('button',{name:'服务商',exact:true}).click();
+    await page.locator('[data-settings-section="providers"]').click();
+    await page.getByRole('heading', { name: '模型提供商', exact: true }).waitFor();
+    assert.equal(await page.locator('.llm-runtime-engines, .llm-runtime-card').count(), 0);
+    await page.locator('[data-settings-section="runtimes"]').click();
     const engines=page.locator('.llm-runtime-engines');
     await engines.locator('article').last().waitFor();
     assert.deepEqual(await app.evaluate(()=>globalThis.probeCalls),[]);
     await engines.locator('article').filter({hasText:'Codex CLI'}).getByRole('button').click();
-    await engines.getByText('仅探针',{exact:true}).waitFor();
+    await engines.getByRole('status').filter({hasText:'仅探针'}).waitFor();
     await engines.getByRole('button',{name:'检测全部'}).click();
-    await engines.getByText('未安装',{exact:true}).waitFor();
+    await engines.getByRole('status').filter({hasText:'未检测到 CLI'}).waitFor();
     assert.deepEqual(await app.evaluate(()=>globalThis.probeCalls), ['codex','peer','codex','claude_code']);
     await shot('02-settings-engines');
     evidence[variant+theme].card=await engines.locator('article').first().evaluate(el=>({padding:getComputedStyle(el).padding,border:getComputedStyle(el).borderWidth,background:getComputedStyle(el).backgroundColor}));

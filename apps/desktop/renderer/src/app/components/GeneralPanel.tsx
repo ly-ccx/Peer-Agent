@@ -1,3 +1,4 @@
+import { GitPanel } from './GitPanel';
 import { BusMuteSetting } from '../../project-agent/bot-bus/BusMuteSetting';
 import { GlobalBotPreferenceRows } from '../../project-agent/GlobalBotPreferenceRows';
 import { InputPredictionPanel } from './settings/InputPredictionPanel';
@@ -71,10 +72,12 @@ export interface GeneralPanelProps {
   readonly availableLocales: readonly LocaleCode[];
   readonly i18n: I18nRuntime;
   readonly onLocaleChanged: () => Promise<void> | void;
+  readonly locateGit?: boolean;
+  readonly onGitBranchPrefixChanged?: (value: string) => void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
 }
 
-export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyLanguageChanged }: GeneralPanelProps) {
+export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyLanguageChanged, locateGit, onGitBranchPrefixChanged }: GeneralPanelProps) {
   const { settings: appearance, setMode } = useAppearance();
   const [lastField, setLastField] = useState('');
   const localeAction = useSettingsAction();
@@ -130,7 +133,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
 
   const feedback = <FormFeedback i18n={i18n} {...form} onReload={form.reload} onRetry={form.save} />;
   return (
-    <div className="general-panel">
+    <div className="general-panel settings-flat-page">
       <header className="general-panel-header">
         <h1>{i18n.t('settings.general')}</h1>
         <p>{i18n.t('settings.general.description')}</p>
@@ -242,6 +245,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
           <BusMuteSetting i18n={i18n} variant="general" />
       </SettingsGroup>
       <InputPredictionPanel i18n={i18n} />
+      <GitPanel i18n={i18n} locate={locateGit} onGitBranchPrefixChanged={onGitBranchPrefixChanged} />
       {(!lastField || lastField === 'locale') && feedback}
     </div>
   );

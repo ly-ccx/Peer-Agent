@@ -22,11 +22,11 @@ const run = promisify(execFile);
 
 for (const [theme, locale, copy] of [
   ['light', 'zh-CN', {
-    drawer: '机器人设置', brain: '大脑与能力', providers: '服务商', missing: '未检测到 CLI', failed: 'CLI 启动失败', timeout: '检测超时',
+    drawer: '机器人设置', brain: '大脑与能力', providers: '模型提供商', runtimes: '执行引擎', missing: '未检测到 CLI', failed: 'CLI 启动失败', timeout: '检测超时',
     gated: '已检测到 CLI（v0.174.0） · 仅探针', retry: '重新检测引擎', reason: '尚未验证所有后代进程均可收容。',
   }],
   ['dark', 'en-US', {
-    drawer: 'Bot settings', brain: 'Brain & Tools', providers: 'Providers', missing: 'CLI not detected', failed: 'CLI failed to start', timeout: 'Probe timed out',
+    drawer: 'Bot settings', brain: 'Brain & Tools', providers: 'Model Providers', runtimes: 'Execution Engines', missing: 'CLI not detected', failed: 'CLI failed to start', timeout: 'Probe timed out',
     gated: 'CLI detected (v0.174.0) · Probe only', retry: 'Probe engines again',
     reason: 'Containment of all descendant processes is unverified.',
   }],
@@ -61,8 +61,9 @@ for (const [theme, locale, copy] of [
   const electron = await launchElectronTest({ args: [entry], cwd: desktop, env, timeout: 30_000 }, 'inactive');
   const errors = [];
   electron.process().stderr?.on('data', chunk => errors.push(chunk.toString()));
+  let page;
   try {
-    const page = await electron.firstWindow();
+    page = await electron.firstWindow();
     page.setDefaultTimeout(15_000);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -70,6 +71,9 @@ for (const [theme, locale, copy] of [
     await page.locator('.bot-settings-button').click();
     await page.locator('.settings-nav').getByRole('button', { name: copy.providers, exact: true }).click();
 
+    await page.getByRole('heading', { name: copy.providers, exact: true }).waitFor();
+    assert.equal(await page.locator('.llm-runtime-engines, .llm-runtime-card').count(), 0);
+    await page.locator('.settings-nav').getByRole('button', { name: copy.runtimes, exact: true }).click();
     const engines = page.locator('.llm-runtime-engines');
     const card = engines.locator('.llm-runtime-card').filter({ hasText: 'Codex CLI' });
     const probe = card.getByRole('button');
@@ -82,7 +86,7 @@ for (const [theme, locale, copy] of [
     const bin = path.join(home, '.local/bin');
     await mkdir(bin, { recursive: true });
     const codex = path.join(bin, 'codex');
-    await writeFile(codex, '#!/usr/bin/env peer-missing-runtime-dependency\n', { mode: 0o700 });
+    await writeFile(codex, '#!/peer-fixture-missing-runtime-dependency\n', { mode: 0o700 });
     await probe.click();
     await card.getByText(copy.failed, { exact: true }).waitFor();
 
@@ -94,7 +98,7 @@ for (const [theme, locale, copy] of [
     await chmod(codex, 0o700);
     await probe.click();
     await card.getByText(copy.gated, { exact: true }).waitFor();
-    await card.getByText(copy.reason, { exact: true }).waitFor();
+    await card.locator('.llm-runtime-copy small').filter({ hasText: copy.reason }).waitFor();
     assert.equal((await readJson(descriptor)).pid, before);
     const settingsMetrics = await status.evaluate(node => {
       const style = getComputedStyle(node);
@@ -105,7 +109,7 @@ for (const [theme, locale, copy] of [
     });
     assert.equal(settingsMetrics.state, 'gated');
     assert.equal(settingsMetrics.borderWidth, '0px');
-    assert.equal(settingsMetrics.dotWidth, '5px');
+    assert.equal(settingsMetrics.dotWidth, '7px');
     assert.equal(settingsMetrics.overflow, false);
     await engines.screenshot({ path: path.join(output, `settings-${theme}.png`) });
 
@@ -118,8 +122,9 @@ for (const [theme, locale, copy] of [
     const option = page.getByRole('option', { name: 'Codex CLI', exact: true });
     await option.waitFor();
     assert.equal(await option.getAttribute('aria-disabled'), 'true');
-    const probeOnly = option.getByText(`${copy.gated} · ${copy.reason}`, { exact: true });
+    const probeOnly = option.getByText(copy.gated, { exact: false }).last();
     await probeOnly.waitFor();
+    assert.ok((await probeOnly.innerText()).includes(copy.reason));
     const composerWidth = await probeOnly.evaluate(node => {
       if (node.scrollWidth > node.clientWidth) throw new Error('Engine description is clipped');
       return node.clientWidth;
@@ -146,11 +151,12 @@ for (const [theme, locale, copy] of [
       return node.clientWidth;
     });
     await menu.screenshot({ path: path.join(output, `drawer-${theme}.png`) });
-    report.push({ theme, locale, daemonPid: before, settings: settingsMetrics,
+    report.push({ theme, locale, daemonPid: before, providersSeparated: true, settings: settingsMetrics,
       composer: { disabled: true, draftPreserved: true, reprobed: true, descriptionWidth: composerWidth },
       drawer: { disabled: true, descriptionWidth: drawerWidth } });
   } catch (error) {
     console.error(errors.join(''));
+    console.error(await page?.locator('.llm-runtime-engines').textContent({ timeout: 1000 }).catch(() => 'Runtime page unavailable'));
     throw error;
   } finally {
     await electron.close();

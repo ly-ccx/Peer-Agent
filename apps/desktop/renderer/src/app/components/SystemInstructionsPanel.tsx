@@ -1,10 +1,15 @@
+import { isGlobalBotProfile } from '@peer-agent/protocol';
+import { MemoryTab } from '../../project-agent/drawer/MemoryTab';
+import { readWorkspaceBotCatalog } from '../../project-agent/workspace/workspaceBotCatalog';
+import { useWorkspaceRead } from '../../project-agent/workspace/workspaceRead';
+import { LegacyGlobalRules } from './settings/LegacyGlobalRules';
 import './settings-section-header.css';
 import './personalization.css';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotCommunicationStyle } from '@peer-agent/protocol';
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
 import { clientApi } from '../../clientApi';
-import { PeerIcon, type PeerIconName } from '../../ui/icons';
+import { PeerIcon } from '../../ui/icons';
 import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
 import { useGuardedNavigation, useUnsavedChanges } from '../../ui/forms/UnsavedChanges';
@@ -13,7 +18,6 @@ const STYLE_KEYS: readonly BotCommunicationStyle[] = ['natural', 'concise', 'det
 
 interface StyleOptionSpec {
   readonly id: BotCommunicationStyle;
-  readonly icon: PeerIconName;
   readonly titleZh: string;
   readonly titleEn: string;
   readonly descZh: string;
@@ -25,7 +29,6 @@ interface StyleOptionSpec {
 const STYLE_OPTIONS: readonly StyleOptionSpec[] = [
   {
     id: 'natural',
-    icon: 'userRound',
     titleZh: '自然搭档',
     titleEn: 'Natural partner',
     descZh: '像并肩做项目的真人同事，先给结论，再按需展开细节。',
@@ -35,7 +38,6 @@ const STYLE_OPTIONS: readonly StyleOptionSpec[] = [
   },
   {
     id: 'concise',
-    icon: 'bolt',
     titleZh: '干练直给',
     titleEn: 'Direct & concise',
     descZh: '高信息密度短句，直奔结论与下一步，去掉铺垫和寒暄。',
@@ -45,7 +47,6 @@ const STYLE_OPTIONS: readonly StyleOptionSpec[] = [
   },
   {
     id: 'detailed',
-    icon: 'fileText',
     titleZh: '温和详尽',
     titleEn: 'Warm & thorough',
     descZh: '耐心讲清背景、原因与权衡，用大白话把来龙去脉说透。',
@@ -55,7 +56,6 @@ const STYLE_OPTIONS: readonly StyleOptionSpec[] = [
   },
   {
     id: 'technical',
-    icon: 'terminal',
     titleZh: '专业深度',
     titleEn: 'Technical peer',
     descZh: '保留文件路径、架构权衡与验证细节，同时屏蔽内部协议黑话。',
@@ -225,21 +225,21 @@ export function SystemInstructionsPanel({ i18n, onBack, onSystemInstructionsChan
   const hasError = form.saveError || form.readError;
 
   return (
-    <div className="system-instructions-panel personalization-panel">
+    <div className="system-instructions-panel personalization-panel settings-flat-page">
       {onBack ? (
         <header className="llm-settings-header">
           <button type="button" className="ui-button is-icon" onClick={() => navigate(onBack)} aria-label={i18n.t('forms.back')}>
             <PeerIcon name="back" size={18} />
           </button>
-          <strong>{isZh ? '个性化' : 'Personalization'}</strong>
+          <strong>{i18n.t('settings.personalization')}</strong>
         </header>
       ) : (
         <header className="frost-page-heading">
-          <h1>{isZh ? '个性化' : 'Personalization'}</h1>
+          <h1>{i18n.t('settings.personalization')}</h1>
           <p>
             {isZh
-              ? '定义机器人默认如何与你交流，以及跨项目生效的个人习惯与约束。'
-              : 'Choose how bots talk with you by default and add preferences applied across workspaces.'}
+              ? '管理默认沟通风格、全局偏好与规则，以及个人长期记忆。'
+              : 'Manage default communication style, global preferences and rules, and personal long-term memory.'}
           </p>
         </header>
       )}
@@ -269,39 +269,20 @@ export function SystemInstructionsPanel({ i18n, onBack, onSystemInstructionsChan
                 tabIndex={selected ? 0 : -1}
                 disabled={styleState === 'saving'}
                 className="personalization-style-card"
+                title={isZh ? option.sampleZh : option.sampleEn}
                 onClick={() => { void saveStyle(option.id); }}
                 onKeyDown={(event) => handleStyleKeyDown(event, index)}
               >
                 <div className="personalization-style-head">
-                  <div className="personalization-style-title-wrap">
-                    <span className="personalization-style-icon" aria-hidden="true">
-                      <PeerIcon name={option.icon} size={15} />
-                    </span>
-                    <span className="personalization-style-title">
-                      {isZh ? option.titleZh : option.titleEn}
-                    </span>
-                  </div>
-                  {selected ? (
-                    <span className="personalization-style-badge">
-                      <PeerIcon name="check" size={11} />
-                      <span>{isZh ? '默认' : 'Default'}</span>
-                    </span>
-                  ) : null}
+                  <span className="personalization-style-title">{isZh ? option.titleZh : option.titleEn}</span>
+                  {selected ? <span className="settings-inline-status" data-state="ready">{isZh ? '默认' : 'Default'}</span> : null}
                 </div>
                 <p className="personalization-style-desc">{isZh ? option.descZh : option.descEn}</p>
-                <p className="personalization-style-sample">
-                  {isZh ? option.sampleZh : option.sampleEn}
-                </p>
               </button>
             );
           })}
         </div>
         <div className="personalization-style-foot">
-          <p>
-            {isZh
-              ? '无论选择哪一档，机器人都以真人搭档视角汇报，不暴露内部系统术语。'
-              : 'Every style keeps internal runtime and protocol jargon out of replies.'}
-          </p>
           {styleState === 'saving' ? (
             <span className="personalization-inline-status" role="status">
               <PeerIcon name="loader" size={13} />
@@ -327,7 +308,7 @@ export function SystemInstructionsPanel({ i18n, onBack, onSystemInstructionsChan
 
       <SettingsGroup
         className="personalization-group"
-        title={isZh ? '全局偏好与约束' : 'Global preferences & instructions'}
+        title={isZh ? '全局偏好与规则' : 'Global preferences & rules'}
         description={
           isZh
             ? '自动注入所有主机器人与普通对话的后续回复；保存不会改写正在生成的回答。'
@@ -364,10 +345,10 @@ export function SystemInstructionsPanel({ i18n, onBack, onSystemInstructionsChan
             <textarea
               id={textareaId}
               className="personalization-textarea"
-              rows={7}
+              rows={4}
               value={form.draft}
               disabled={!form.loaded || form.saving}
-              aria-label={isZh ? '全局偏好与约束' : 'Global preferences and instructions'}
+              aria-label={isZh ? '全局偏好与规则' : 'Global preferences and rules'}
               aria-describedby={statusId}
               aria-invalid={form.saveError || undefined}
               placeholder={
@@ -444,7 +425,24 @@ export function SystemInstructionsPanel({ i18n, onBack, onSystemInstructionsChan
             </div>
           </div>
         </div>
+        <LegacyGlobalRules i18n={i18n} returnFocusId={textareaId} />
       </SettingsGroup>
+      <PersonalMemory i18n={i18n} />
     </div>
   );
+}
+
+function PersonalMemory({ i18n }: { i18n: I18nRuntime }) {
+  const bots = useWorkspaceRead('bots', readWorkspaceBotCatalog);
+  const globalBot = bots.data?.find(bot => isGlobalBotProfile(bot.profile));
+  if (globalBot) return <MemoryTab workspaceId={globalBot.workspaceId} global presentation="personalization" i18n={i18n} />;
+
+  return <section className="settings-user-memory">
+    <header className="settings-memory-header">
+      <h2>{i18n.t('globalBot.memory.title')}</h2>
+    </header>
+    {bots.error || bots.data ? <p role="status">{i18n.t('settings.memory.unavailable')}{' '}
+      <button type="button" className="ui-button" onClick={bots.refresh}>{i18n.t('resources.retryRead')}</button>
+    </p> : <p role="status">{i18n.t('forms.loading')}</p>}
+  </section>;
 }

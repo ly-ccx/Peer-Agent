@@ -62,7 +62,6 @@ function MainApp() {
   const [settingsRoute, setSettingsRoute] = useState<{ section: SettingsSection; ruleId?: string }>({ section: 'general' });
   const settingsTrigger = useRef<HTMLElement | null>(null);
   const restoreSettingsFocus = useRef(false);
-  const [botHistoryOpen, setBotHistoryOpen] = useState(false);
 
   // Resource conversation scenes share the Desktop stream and background-run projections.
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
@@ -275,8 +274,6 @@ function MainApp() {
                       onOpenSettings={trigger => openSettings('general', undefined, trigger)}
                       onOpenUsageSettings={trigger => openSettings('usage', undefined, trigger)}
                       usageProviders={providers}
-                      historyOpen={botHistoryOpen}
-                      onCloseHistory={() => setBotHistoryOpen(false)}
                       onOpenRules={ruleId => openSettings('rules', ruleId)}
                       onOpenProviders={() => openSettings('providers')}
                       hasModel={providers.some(provider => provider.enabled !== false && provider.apiKeyConfigured
@@ -298,22 +295,13 @@ function MainApp() {
                   i18n={i18n}
                   initialSection={settingsRoute.section}
                   ruleId={settingsRoute.ruleId}
-                  onOpenHistory={() => {
-                    settingsTrigger.current = null;
-                    setActivePage('chat');
-                    setBotHistoryOpen(true);
-                  }}
-                  onOpenCapabilities={() => {
-                    settingsTrigger.current = null;
-                    setActivePage('tools');
-                  }}
+                  modelCount={providers.length}
                   onBack={() => {
                     restoreSettingsFocus.current = true;
                     setActivePage('chat');
                     void refreshProviders();
                   }}
                   onLocaleChanged={refreshBootstrap}
-                  workspacePath={activeWorkspace}
                   onArchivedConversationsChanged={refreshConversations}
                 />
               ) : null}

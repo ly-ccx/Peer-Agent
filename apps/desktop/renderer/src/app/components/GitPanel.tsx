@@ -1,5 +1,5 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useId } from 'react';
+import { useId, useLayoutEffect, useRef } from 'react';
 import { DEFAULT_GIT_BRANCH_PREFIX, readGitBranchPrefixFromSettings, resolveGitBranchPrefix } from '../gitBranchPrefix';
 import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import { SettingsRow } from '../../ui/settings/SettingsRow';
@@ -10,11 +10,12 @@ import { isImeKey } from '../../chat/state/compositionGuard';
 import { clientApi } from '../../clientApi';
 
 export interface GitPanelProps {
-  readonly i18n: I18nRuntime; readonly workspacePath: string | null;
+  readonly i18n: I18nRuntime;
+  readonly locate?: boolean;
   readonly onGitBranchPrefixChanged?: (value: string) => void;
 }
 
-export function GitPanel({ i18n, onGitBranchPrefixChanged }: GitPanelProps) {
+export function GitPanel({ i18n, locate, onGitBranchPrefixChanged }: GitPanelProps) {
   const statusId = useId();
   const form = useEditableResource('settings.git-prefix', readGitBranchPrefixFromSettings(clientApi.initialSettings), {
     read: async () => readGitBranchPrefixFromSettings(await clientApi.getSettings()),
@@ -24,9 +25,12 @@ export function GitPanel({ i18n, onGitBranchPrefixChanged }: GitPanelProps) {
     },
   });
   useUnsavedChanges({ dirty: form.dirty, busy: form.saving, save: form.save, discard: form.reset });
-  return <div className="general-panel">
-    <header className="frost-page-heading"><h1>{i18n.t('settings.git')}</h1></header>
-    <SettingsGroup title={i18n.t('settings.git.branchNaming')} className="general-card">
+  const anchor = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (locate) anchor.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
+  }, [locate]);
+  return <div ref={anchor} id="settings-git-branch">
+    <SettingsGroup title={i18n.t('settings.git.branchNaming')} className="general-section">
       <SettingsRow label={i18n.t('settings.git.branchPrefix')} description={i18n.t('settings.git.branchPrefix.description')}>
         {ids => <input {...ids} className="ui-input" type="text" value={form.draft} spellCheck={false} disabled={!form.loaded || form.saving} placeholder={DEFAULT_GIT_BRANCH_PREFIX}
           aria-describedby={`${ids['aria-describedby']} ${statusId}`} aria-invalid={form.saveError || undefined}

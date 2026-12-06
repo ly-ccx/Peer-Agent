@@ -3,13 +3,14 @@ import { MemoryCandidates } from './MemoryCandidates';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { EffectiveMemoryPolicy, ProjectMemorySetSwitchesRequest, ProjectMemorySetSwitchesResult } from '@peer-agent/protocol';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Dropdown } from '../../app/components/Dropdown';
 import { clientApi } from '../../clientApi';
 import { Switch } from '../../ui/boolean-controls';
 import { ResourceFeedback } from '../../ui/resources/ResourceFeedback';
 import { ResourceEditor } from '../../ui/resources/ResourceEditor';
 import { useResourceActions, useResourceRead } from '../../ui/resources/useResourceState';
+import { useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
 import { PeerIcon } from '../../ui/icons';
 import { memoryPage } from '../state/memoryPage';
 import { readMemoryRecords } from '../state/drawerState';
@@ -72,13 +73,13 @@ function memoryLabel(i18n: I18nRuntime, value: string, options: readonly { value
 
 export function MemoryTab(props: MemoryTabProps) { return <MemoryScope key={props.workspaceId} {...props} />; }
 interface MemoryTabProps {
-  readonly workspaceId: string; readonly global?: boolean; readonly controlsInitiallyOpen?: boolean; readonly i18n: I18nRuntime;
+  readonly workspaceId: string; readonly global?: boolean; readonly presentation?: 'personalization'; readonly i18n: I18nRuntime;
 }
 
 function MemoryScope({
   workspaceId,
   global = false,
-  controlsInitiallyOpen,
+  presentation,
   i18n,
 }: MemoryTabProps) {
   const resource = useResourceRead(workspaceId, async () => {
@@ -99,7 +100,11 @@ function MemoryScope({
   }), [workspaceId, resource.reload]);
   const actions = useResourceActions(workspaceId);
   const [receipt, setReceipt] = useState<ProjectMemorySetSwitchesResult | null>(null);
-  const [controlsOpen, setControlsOpen] = useState<boolean | undefined>(controlsInitiallyOpen);
+  const [controlsOpen, setControlsOpen] = useState<boolean>();
+  const [recordsExpanded, setRecordsExpanded] = useState(false);
+  const settingsLayout = presentation === 'personalization';
+  const policyTitleId = useId();
+  const navigate = useGuardedNavigation();
   const policy = resource.value?.policy;
   const readFailed = resource.error || (resource.loaded && !resource.value);
   const lastPolicy = useRef<EffectiveMemoryPolicy | null>(null);
@@ -175,22 +180,85 @@ function MemoryScope({
   const partial = receipt?.ok === false && commitStatuses.includes('applied');
   const conflict = commitStatuses.includes('conflict');
 
+  const health = canUse ? i18n.t('projectAgent.drawer.memory.health', {
+    active: items.filter(item => item.status === 'active').length,
+    pending: resource.value?.pendingCount ?? 0,
+    conflicts: items.filter(item => item.status === 'conflicted').length,
+  }) : null;
+  const policyControls = (
+        <section className="bot-memory-policy" aria-labelledby={policyTitleId}>
+          {controlsPolicy ? <>
+            <div className="bot-memory-settings-card" aria-busy={policyBusy}>
+              {POLICY_CONTROLS.filter(control => !settingsLayout || control.key !== 'projectEnabled').map(control => {
+                const botSwitch = global && control.key === 'projectEnabled';
+                const settingsLabel = control.key === 'projectEnabled' ? undefined : control.key;
+                const label = settingsLayout && settingsLabel
+                  ? i18n.t(`settings.memory.${settingsLabel}`)
+                  : i18n.t(botSwitch ? 'globalBot.memory.botSwitch' : `projectAgent.drawer.memory.${control.label}`);
+
+                const flag = controlsPolicy[control.raw];
+                const state = effectiveLabel(controlsPolicy, control);
+                const descriptionId = `${policyTitleId}-${control.key}`;
+                return <div className="bot-memory-setting-row" key={control.key}>
+                  <div>
+                    <span>{label}</span>
+                    <p className="bot-drawer-note" id={descriptionId}>
+                      {settingsLayout && settingsLabel && flag != null ? <>{i18n.t(`settings.memory.${settingsLabel}.hint`)}{' · '}</> : null}
+                      {i18n.t(flag == null ? 'projectAgent.drawer.memory.unknown' : global && state === 'coveredProject'
+                        ? 'globalBot.memory.botDisabled' : `projectAgent.drawer.memory.${state}`)}
+                    </p>
+                  </div>
+                  {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy || readFailed}
+                    aria-label={label} aria-describedby={descriptionId}
+                    onCheckedChange={checked => updateSwitch({ [control.key]: checked })} />}
+                </div>;
+              })}
+            </div>
+            <div className="bot-memory-policy-status" role="status">
+              {policyBusy ? <p>{i18n.t('projectAgent.drawer.memory.applying')}</p>
+                : policy?.policyEpoch ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
+              {receipt?.ok === false ? <p>{i18n.t(partial
+                ? 'projectAgent.drawer.memory.partial'
+                : conflict ? 'projectAgent.drawer.memory.conflict' : 'projectAgent.drawer.memory.commitFailed')}</p> : null}
+              {statusKeys.map(key => <p key={key}>{i18n.t(`projectAgent.drawer.memory.${key}`)}</p>)}
+              {policy && !canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
+            </div>
+          </> : null}
+          {actions.get('switches').error && !receipt?.effective
+            ? <ResourceFeedback i18n={i18n} action={actions.get('switches')} onReload={reload} />
+            : null}
+        </section>
+  );
   return (
-    <div ref={memoryRoot} tabIndex={-1} className="bot-drawer-tab bot-memory-tab">
+    <div ref={memoryRoot} tabIndex={-1} className={settingsLayout ? 'bot-memory-tab settings-user-memory' : 'bot-drawer-tab bot-memory-tab'}>
       <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={readFailed} onReload={reload} />
-      {global ? <section className="bot-memory-section">
+      {settingsLayout ? <>
+        <header className="settings-memory-header">
+          <div>
+            <h2 id={policyTitleId}>{i18n.t('globalBot.memory.title')}</h2>
+            <p>{i18n.t('settings.memory.description')}</p>
+            {health && <p role="status">{health}</p>}
+          </div>
+          <button type="button" className="ui-button" aria-expanded={recordsExpanded} disabled={!policy}
+            onClick={() => {
+              if (recordsExpanded) navigate(() => setRecordsExpanded(false));
+              else setRecordsExpanded(true);
+            }}>
+            {i18n.t(recordsExpanded ? 'settings.memory.hide' : 'settings.memory.manage')}
+            <PeerIcon name={recordsExpanded ? 'chevronUp' : 'arrowRight'} size={14} />
+          </button>
+        </header>
+        {policyControls}
+      </> : null}
+      {global && !settingsLayout ? <section className="bot-memory-section">
         <h2>{i18n.t('globalBot.memory.title')}</h2>
         <p className="bot-drawer-note">{i18n.t('globalBot.memory.scope')}</p>
         {policy?.globalEnabled === false ? <p role="status">{i18n.t('globalBot.memory.globalDisabled')}</p>
           : policy?.projectEnabled === false ? <p role="status">{i18n.t('globalBot.memory.botDisabled')}</p> : null}
       </section> : null}
-      {canUse ? <section className="bot-memory-section">
+      {canUse && (!settingsLayout || recordsExpanded) ? <section className="bot-memory-section">
         <div className="bot-memory-health">
-          <span>{i18n.t('projectAgent.drawer.memory.health', {
-            active: items.filter(item => item.status === 'active').length,
-            pending: resource.value?.pendingCount ?? 0,
-            conflicts: items.filter(item => item.status === 'conflicted').length,
-          })}</span>
+          {!settingsLayout && <span>{health}</span>}
           <button type="button" className="ui-button" disabled={locked || !policy?.autoCurate || actions.get('consolidate').pending}
             onClick={() => void command('consolidate', () => clientApi.projectMemoryConsolidate({ workspaceId }))}>
             {i18n.t('projectAgent.drawer.memory.consolidate')}
@@ -358,51 +426,14 @@ function MemoryScope({
           </>
         ) : null}
       </section> : null}
-      <MotionDetails className="bot-memory-controls"
+      {!settingsLayout && <MotionDetails className="bot-memory-controls"
         open={controlsOpen ?? Boolean(policy && !canUse)}
         onToggle={event => {
           if (event.target === event.currentTarget) setControlsOpen(event.currentTarget.open);
         }}>
-        <summary id="bot-memory-policy-title"><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
-        <section className="bot-memory-policy" aria-labelledby="bot-memory-policy-title">
-          {controlsPolicy ? <>
-            <div className="bot-memory-settings-card" aria-busy={policyBusy}>
-              {POLICY_CONTROLS.map(control => {
-                const botSwitch = global && control.key === 'projectEnabled';
-                const label = i18n.t(botSwitch ? 'globalBot.memory.botSwitch' : `projectAgent.drawer.memory.${control.label}`);
-
-                const flag = controlsPolicy[control.raw];
-                const state = effectiveLabel(controlsPolicy, control);
-                const descriptionId = `memory-policy-${control.key}`;
-                return <div className="bot-memory-setting-row" key={control.key}>
-                  <div>
-                    <span>{label}</span>
-                    <p className="bot-drawer-note" id={descriptionId}>
-                      {i18n.t(flag == null ? 'projectAgent.drawer.memory.unknown' : global && state === 'coveredProject'
-                        ? 'globalBot.memory.botDisabled' : `projectAgent.drawer.memory.${state}`)}
-                    </p>
-                  </div>
-                  {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy || readFailed}
-                    aria-label={label} aria-describedby={descriptionId}
-                    onCheckedChange={checked => updateSwitch({ [control.key]: checked })} />}
-                </div>;
-              })}
-            </div>
-            <div className="bot-memory-policy-status" role="status">
-              {policyBusy ? <p>{i18n.t('projectAgent.drawer.memory.applying')}</p>
-                : policy?.policyEpoch ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
-              {receipt?.ok === false ? <p>{i18n.t(partial
-                ? 'projectAgent.drawer.memory.partial'
-                : conflict ? 'projectAgent.drawer.memory.conflict' : 'projectAgent.drawer.memory.commitFailed')}</p> : null}
-              {statusKeys.map(key => <p key={key}>{i18n.t(`projectAgent.drawer.memory.${key}`)}</p>)}
-              {policy && !canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
-            </div>
-          </> : null}
-          {actions.get('switches').error && !receipt?.effective
-            ? <ResourceFeedback i18n={i18n} action={actions.get('switches')} onReload={reload} />
-            : null}
-        </section>
-      </MotionDetails>
+        <summary id={policyTitleId}><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
+        {policyControls}
+      </MotionDetails>}
       <ResourceFeedback i18n={i18n} action={actions.get('export')} onReload={reload} />
       {exported ? <div><p>{i18n.t('resources.exported')}: <code>{exported}</code></p>
         <button type="button" className="ui-button" disabled={actions.get('openExport').pending} onClick={() => void actions.run('openExport', async () => {

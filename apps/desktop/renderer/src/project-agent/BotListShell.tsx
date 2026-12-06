@@ -19,7 +19,6 @@ import { AutomationCenter, CapabilitiesPanel } from '../app/components/deferredP
 import { VersionBadge } from '../app/components/VersionBadge';
 import { UsageQuotaModal } from './usage/UsageQuotaModal';
 import { AttentionSheet } from './AttentionSheet';
-import { HistorySheet } from './HistorySheet';
 import { BotAvatar } from './BotAvatar';
 import { ExecutorIcon, executorKindFromRuntime } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
@@ -112,8 +111,6 @@ export interface BotListShellProps {
   readonly usageProviders?: readonly LlmProviderConfigView[];
   readonly onOpenUsageSettings: (trigger?: HTMLButtonElement) => void;
   readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
-  readonly historyOpen: boolean;
-  readonly onCloseHistory: () => void;
   readonly onOpenRules: (ruleId?: string) => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenSearch?: () => void;
@@ -151,8 +148,6 @@ export function BotListShell({
   onOpenSettings,
   onOpenUsageSettings,
   usageProviders,
-  historyOpen,
-  onCloseHistory,
   onOpenRules,
   onOpenProviders,
   onOpenSearch,
@@ -1254,21 +1249,6 @@ export function BotListShell({
         }} /> : null}
       {usageModalOpen && <UsageQuotaModal i18n={i18n} isZh={isZh} trigger={usageButton} providers={usageProviders}
         onClose={() => setUsageModalOpen(false)} onAlertChange={setUsageAlert} onOpenUsageSettings={onOpenUsageSettings} />}
-      <HistorySheet
-        open={historyOpen}
-        restoreFocusRef={settingsButton}
-        unscoped
-        bots={list.catalog.map((item) => ({
-          workspaceId: item.workspaceId,
-          displayName: item.profile.displayName,
-        }))}
-        i18n={i18n}
-        onClose={onCloseHistory}
-        onContinued={(workspaceId) => {
-          onCloseHistory();
-          openBotView(workspaceId);
-        }}
-      />
       <NewBotSheet
         open={list.sheetOpen}
         busy={list.creating}
