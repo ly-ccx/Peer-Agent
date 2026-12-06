@@ -9,6 +9,7 @@
     { "name": "no-trailing-newline", "source": "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}", "records": 2 },
     { "name": "empty-lines", "source": "\n{\"id\":\"a\"}\n\n{\"id\":\"b\"}\n{\"id\":\"c\"}", "records": 2 },
     { "name": "whitespace-counts", "source": "{\"id\":\"a\"}\n  \n{\"id\":\"b\"}\n", "records": 2 },
+    { "name": "unicode-whitespace-and-blank-prefix", "source": "\t\r\n\ufeff\u00a0\u3000\n{\"id\":\"a\"}\n\u00a0\u000b\u3000\n{bad}\n\t\n{\"id\":\"b\"}", "records": 2 },
     { "name": "bom-and-crlf", "source": "﻿{\"id\":\"中\",\"unknown\":{\"future\":true}}\r\n{\"id\":\"é👨‍👩‍👧\"}\r\n", "records": 1 },
     { "name": "corrupt-line", "source": "{\"id\":\"a\"}\n{bad}\n{\"id\":\"b\"}\n", "records": 2 },
     { "name": "primitive-values", "source": "null\n42\n[1,2]\n\"raw\"\n", "records": 2 },

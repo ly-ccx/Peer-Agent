@@ -1720,7 +1720,7 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8, 9]);
   writeFileSync(customPngPath, pngBytes);
   const codexPath = path.join(root, process.platform === 'win32' ? 'codex.exe' : 'codex');
-  writeFileSync(codexPath, 'Discovery fixture. Binding validation must not launch it.', { mode: 0o700 });
+  writeFileSync(codexPath, 'Discovered file without a working version probe.', { mode: 0o700 });
 
   let client = null;
   const bridge = createClassicCoreBridge({
@@ -1793,7 +1793,19 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
     assert.equal(binding.profile.runtimeBinding.kind, 'peer');
     const rejected = await appService.updateProfile({ workspaceId, runtimeBinding: { kind: 'codex' } });
     assert.equal(rejected.ok, false);
-    assert.equal(rejected.code, 'runtime_tree_containment_unverified');
+    assert.equal(rejected.code, 'runtime_probe_failed');
+    assert.equal(profileStore.read(workspaceId).runtimeBinding.kind, 'peer');
+    if (process.platform !== 'win32') {
+      const partialCodex = path.join(REPO_ROOT, 'crates/peer-core-rpc/tests/fixtures/runtime-probe-codex.sh');
+      writeFileSync(codexPath, readFileSync(partialCodex));
+      const incompatible = await appService.updateProfile({ workspaceId, runtimeBinding: { kind: 'codex' } });
+      assert.equal(incompatible.ok, false);
+      assert.equal(incompatible.code, 'runtime_capability_mismatch');
+      assert.deepEqual(incompatible.diagnostics.map(row => row.missingCapability), [
+        'persistent_thread', 'approval_bridge', 'model_catalog',
+      ]);
+      assert.equal(profileStore.read(workspaceId).runtimeBinding.kind, 'peer');
+    }
     const cleared = await appService.updateProfile({ workspaceId, runtimeBinding: null });
     assert.equal(cleared.ok, true);
     assert.equal(cleared.profile.runtimeBinding ?? null, null);

@@ -29,6 +29,10 @@ use peer_protocol::runtime_harness::*;
 use std::{sync::LazyLock, time::Duration};
 pub use transcript::HarnessTranscript;
 
+// The first process also pays for its interpreter or native CLI cold start.
+// Handshake, schema, and login-shell discovery each have their own deadline.
+const VERSION_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
 pub struct RuntimeCatalog;
 
 impl RuntimeCatalog {
@@ -103,7 +107,7 @@ impl RuntimeCatalog {
                 &launch,
                 &["--version"],
                 dir.path(),
-                Duration::from_millis(300),
+                VERSION_PROBE_BUDGET,
                 256,
                 "runtime_invalid_version",
             ).await?;

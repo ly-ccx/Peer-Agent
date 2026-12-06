@@ -61,3 +61,32 @@ test('plan body cache evicts by entry count and encoded size, and skips an overs
   assert.deepEqual(goalPlanBodyCacheUsage(), before);
   t.diagnostic('cache bounded at 32 entries and 32 MiB encoded bodies');
 });
+
+test('large delegated plan bodies survive ordinary cache churn and revalidate on replacement', async t => {
+  const { goalPlanBodyCacheUsage, readJson } = await import('./goal-plan-files.mjs');
+  const { mkdtempSync, renameSync, rmSync, writeFileSync } = await import('node:fs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'peer-large-plan-cache-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const readPlan = file => readJson(file, { retainLargeDelegatedPlan: true });
+  const raw = JSON.stringify({ delegationOrigin: { sessionId: 's' }, trace: 'x'.repeat(33 * 1024 * 1024) });
+  const [first, second, third, replacement] = ['first', 'second', 'third', 'replacement'].map(name => path.join(dir, name));
+  for (const file of [first, second, third, replacement]) writeFileSync(file, raw);
+  const firstBody = readPlan(first);
+  const secondBody = readPlan(second);
+  for (let index = 0; index < 40; index++) {
+    const file = path.join(dir, `ordinary-${index}`);
+    writeFileSync(file, '{}');
+    readJson(file);
+  }
+  assert.equal(readPlan(first), firstBody);
+  assert.equal(readPlan(second), secondBody);
+
+  readPlan(third);
+  assert.equal(readPlan(second), secondBody, 'a third large plan evicts only the least-recently used body');
+  assert.equal(goalPlanBodyCacheUsage().largeDelegated.entries, 2);
+  const reloaded = readPlan(first);
+  assert.notEqual(reloaded, firstBody);
+  renameSync(replacement, first);
+  assert.notEqual(readPlan(first), reloaded, 'a same-size replacement must invalidate a cached body');
+  assert.deepEqual(goalPlanBodyCacheUsage().largeDelegated, { entries: 2, bytes: 2 * Buffer.byteLength(raw) });
+});

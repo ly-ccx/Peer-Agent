@@ -615,7 +615,7 @@ pub(super) fn fixture_launch(program: &Path) -> ResolvedLaunch {
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
-    use crate::harness::{codex, process::ManagedCli};
+    use crate::harness::{VERSION_PROBE_BUDGET, codex, process::ManagedCli};
     use std::{
         os::unix::fs::{PermissionsExt, symlink},
         time::{Duration, Instant},
@@ -709,7 +709,7 @@ test "${PEER_MODEL_API_KEY-unset}" = unset
 test "${OPENAI_API_KEY-unset}" = unset
 test "$(cd "$HOME"; pwd -P)" = "$(pwd -P)"
 case "$1:${2-}" in
-  --version:) printf '%s\n' 'codex-cli 0.174.0' ;;
+  --version:) /bin/sleep 0.65; printf '%s\n' 'codex-cli 0.174.0' ;;
   app-server:--stdio)
     read -r init
     printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
@@ -734,7 +734,7 @@ esac
             &launch,
             &["--version"],
             sandbox.path(),
-            Duration::from_millis(300),
+            VERSION_PROBE_BUDGET,
             256,
             "runtime_invalid_version",
         )
