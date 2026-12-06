@@ -9,7 +9,15 @@
 }
 
 .security-page-group { container-type: inline-size; }
+.security-standing-approvals > .settings-permissions {
+  max-width: none;
+  padding: 0 28px 28px;
+}
 .security-standing-approvals > .settings-permissions > .frost-page-heading { display: none; }
+.settings-content .security-standing-approvals .settings-flat-callout {
+  padding-inline: 0;
+  background: transparent;
+}
 
 .security-page :is(h1, h2, h3, p, ul) { margin: 0; }
 .security-page h1 { font-size: 16px; font-weight: 640; }

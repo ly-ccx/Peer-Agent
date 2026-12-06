@@ -11,7 +11,7 @@ import { build, preview } from 'vite';
 import { readContrast } from '../../../scripts/release/pre-release-realworld-desktop.mjs';
 import { launchElectronTest } from './electron-test-launch.mjs';
 import { openCraftFixture } from './craft-electron-fixture.mjs';
-import { seedBotShellHome } from './seed-bot-shell-home.mjs';
+import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { installSecurityFixtureApi, securityFixture } from './security-connectivity-fixture.mjs';
 
 const desktop = fileURLToPath(new URL('../', import.meta.url));
@@ -150,6 +150,24 @@ async function runRealDesktop(injectActivity = false) {
   try {
     report.coreSha256 = hash(readFileSync(core));
     const { bots } = seedBotShellHome({ home, scale: { bots: 2, messages: 2, inboxEvents: 0, memories: 0 } });
+    if (injectActivity) {
+      const id = bots[0].conversationId;
+      const at = new Date().toISOString();
+      writeBotShellHistory(home, id, [
+        { id: 'activity-request', role: 'user', kind: 'user_input', content: '请在 Figma 中打开设置设计稿，先查看权限部分。', createdAt: at },
+        { id: 'activity-reply', role: 'assistant', kind: 'agent_reply', content: '我会先查看当前窗口，再整理设置页的显示状态。', createdAt: at },
+      ]);
+      const index = path.join(home, 'conversations', 'index.jsonl');
+      const rows = readFileSync(index, 'utf8').trim().split('\n').map(line => {
+        const row = JSON.parse(line);
+        if (row.id === id) {
+          row.lockedRuntime = { kind: 'peer', instanceId: 'peer-builtin', manifestId: 'peer',
+            accountScopeFingerprint: hash(JSON.stringify(['peer-builtin'])), lockedAt: at };
+        }
+        return JSON.stringify(row);
+      });
+      writeFileSync(index, rows.join('\n') + '\n');
+    }
     const settingsPath = path.join(home, 'settings.json');
     const settings = JSON.parse(readFileSync(settingsPath));
     writeFileSync(settingsPath, JSON.stringify({ ...settings, appearance: { mode: 'dark', palette: 'default', windowMaterial: 'glass' } }));
