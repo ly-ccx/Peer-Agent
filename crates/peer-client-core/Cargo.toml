@@ -1,0 +1,36 @@
+[package]
+name = "peer-client-core"
+version = "0.1.0-rc.54"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+test-fixtures = []
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+ed25519-dalek = "2.2"
+futures-util = "0.3"
+getrandom = "0.3"
+hkdf = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+peer-protocol = { path = "../peer-protocol" }
+rusqlite = { version = "=0.37.0", features = ["bundled", "limits"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snow = { version = "=0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+url = "2.5"
+uuid = { version = "=1.18.1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+peer-client-core = { path = ".", features = ["test-fixtures"] }
+tempfile = "3.23.0"
+tokio = { version = "1", features = ["macros", "rt"] }

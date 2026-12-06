@@ -71,6 +71,9 @@ const cargoPackages = [
   ['peer-project-agent', 'crates/peer-project-agent/Cargo.toml'],
   ['peer-core-rpc', 'crates/peer-core-rpc/Cargo.toml'],
   ['peer-tui', 'crates/peer-tui/Cargo.toml'],
+  ['peer-client-core', 'crates/peer-client-core/Cargo.toml'],
+  ['peer-mobile-ffi', 'crates/peer-mobile-ffi/Cargo.toml'],
+  ['peer-relay', 'crates/peer-relay/Cargo.toml'],
   ['peer-cli', 'crates/peer-cli/Cargo.toml'],
 ];
 
