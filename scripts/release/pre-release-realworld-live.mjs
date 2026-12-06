@@ -51,7 +51,8 @@ export function descendants(rows, parent) {
 
 export function codexStopSnapshot(owned, executable) {
   const commands = [executable.target, executable.isolatedPath].map(path => `${path} app-server --stdio`);
-  for (const server of owned.filter(row => commands.includes(row.command))) {
+  for (const server of owned.filter(row => commands.some(command =>
+    row.command === command || row.command.startsWith(command + ' ')))) {
     const children = descendants(owned, server.pid);
     // The guardian's argv contains a cleanup sleep. Require the exact
     // executable and arguments as a live child of the real app-server.

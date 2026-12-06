@@ -63,7 +63,7 @@ test('Stop timing requires the real sleep descendant of the verified Codex app-s
   const executable = { target: '/test/bin/codex', isolatedPath: '/isolation/bin/codex' };
   const rows = processRows([
     '10 1 10 1 0.01 /bin/sh -c trap TERM; /bin/sleep 0.05; peer-runtime-guardian /test/bin/codex app-server --stdio',
-    '11 10 10 1 0.01 /test/bin/codex app-server --stdio',
+    '11 10 10 1 0.01 /test/bin/codex app-server --stdio -c tools.fixture=true',
     '12 10 10 1 0.01 /bin/sleep 12',
     '13 1 13 1 0.01 /test/bin/codex --version',
     '14 11 14 1 0.01 /bin/zsh -lc /bin/sleep 12',
