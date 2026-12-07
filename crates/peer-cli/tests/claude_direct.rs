@@ -7,7 +7,7 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
-    process::Stdio,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -140,8 +140,21 @@ async fn claude_default_direct_approval_isolation_resume_and_stop() {
         include_bytes!("../../peer-runtime/tests/fixtures/harness-claude.py"),
     )
     .unwrap();
-    // The version probe only needs a response and a clean exit. On macOS the
-    // Finder PATH can resolve python3 through the cold Apple developer-tools shim.
+    // Resolve the fixture dependency before starting the daemon with Finder's
+    // minimal PATH. Its Apple developer-tools shim can consume the handshake budget.
+    let fixture_python = Command::new("python3")
+        .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("resolve the fixture Python interpreter");
+    assert!(
+        fixture_python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture_python.stderr)
+    );
+    let fixture_python = String::from_utf8(fixture_python.stdout).unwrap();
+    let fixture_python = Path::new(fixture_python.trim());
+    assert!(fixture_python.is_absolute() && fixture_python.is_file());
+    symlink(fixture_python, root.join("fixture-python3")).unwrap();
     fs::write(
         &bin,
         br#"#!/bin/sh
@@ -149,7 +162,7 @@ if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
     printf '%s\n' '2.1.335 (Claude Code)'
     exit 0
 fi
-exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
+exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
 "#,
     )
     .unwrap();
