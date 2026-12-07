@@ -2417,45 +2417,8 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .unwrap();
 
-    // 1. Request closure -> revoke
-    let req1 = client
-        .call(
-            "project.bot.requestClaimClosure",
-            json!({
-                "workspaceId": ws_id,
-                "sessionId": spawned.session_id,
-            }),
-        )
-        .await;
-    assert_eq!(req1["ok"], true, "requestClaimClosure failed: {req1}");
-    let grant1 = req1["grantId"].as_str().unwrap().to_owned();
-    client
-        .wait_for_notification(Duration::from_secs(3), "obligationGrants req1", |n| {
-            n["method"] == "project.bot.obligationGrants" && n["params"]["grantId"] == grant1
-        })
-        .await;
-
-    let rev = client
-        .call(
-            "project.bot.decideObligation",
-            json!({
-                "workspaceId": ws_id,
-                "grantId": grant1,
-                "decision": "revoke",
-            }),
-        )
-        .await;
-    assert_eq!(rev["ok"], true, "decideObligation revoke failed: {rev}");
-    client
-        .wait_for_notification(Duration::from_secs(3), "obligationGrants revoke", |n| {
-            n["method"] == "project.bot.obligationGrants"
-                && n["params"]["grantId"] == grant1
-                && n["params"]["decision"] == "revoke"
-        })
-        .await;
-
-    // 2. Review from the blocked reply -> confirm
-    let req2 = client
+    // Host issues closure for settled legacy claims without a user_panel card.
+    let req = client
         .call(
             "project.bot.requestClaimClosure",
             json!({
@@ -2464,39 +2427,16 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
             }),
         )
         .await;
-    assert_eq!(
-        req2["ok"], true,
-        "second requestClaimClosure failed: {req2}"
+    assert_eq!(req["ok"], true, "requestClaimClosure failed: {req}");
+    assert_eq!(req["status"], "released", "{req}");
+    assert!(
+        req["releasedCount"].as_u64().unwrap_or(0) >= 1,
+        "expected host-issued release: {req}"
     );
-    let grant2 = req2["grantId"].as_str().unwrap().to_owned();
-    assert_eq!(
-        rstore.claim(&claim_id).unwrap().unwrap()["state"],
-        "reconciling"
-    );
-
-    let conf = client
-        .call(
-            "project.bot.decideObligation",
-            json!({
-                "workspaceId": ws_id,
-                "grantId": grant2,
-                "decision": "confirm",
-            }),
-        )
-        .await;
-    assert_eq!(conf["ok"], true, "decideObligation confirm failed: {conf}");
-    assert_eq!(conf["items"][0]["result"], "applied", "{conf}");
     assert_eq!(
         rstore.claim(&claim_id).unwrap().unwrap()["state"],
         "released"
     );
-    client
-        .wait_for_notification(Duration::from_secs(3), "obligationGrants confirm", |n| {
-            n["method"] == "project.bot.obligationGrants"
-                && n["params"]["grantId"] == grant2
-                && n["params"]["decision"] == "confirm"
-        })
-        .await;
 
     client.shutdown(handle).await;
     let mut turn = runtime
@@ -2651,19 +2591,7 @@ async fn legacy_claim_closure_survives_missing_session_index() {
         )
         .await;
     assert_eq!(req["ok"], true, "request without session index failed: {req}");
-    let grant_id = req["grantId"].as_str().unwrap();
-    let conf = client
-        .call(
-            "project.bot.decideObligation",
-            json!({
-                "workspaceId": ws_id,
-                "grantId": grant_id,
-                "decision": "confirm",
-            }),
-        )
-        .await;
-    assert_eq!(conf["ok"], true, "confirm without session index failed: {conf}");
-    assert_eq!(conf["items"][0]["result"], "applied", "{conf}");
+    assert_eq!(req["status"], "released", "{req}");
     assert_eq!(
         ExecutionResourceStore::open_existing(&home)
             .unwrap()

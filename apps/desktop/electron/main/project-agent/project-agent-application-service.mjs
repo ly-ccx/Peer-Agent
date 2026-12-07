@@ -1033,7 +1033,7 @@ export function createProjectAgentApplicationService({
     return result.ok === true ? { ok: true, policy: result.policy } : { ok: false, code: result.code || 'failed' };
   }
 
-  /** A user-initiated release request. It creates the same host card; it never releases by itself. */
+  /** Request release of a directory claim. Proven-dead legacy claims are host-issued immediately. */
   async function requestClaimClosure(payload = {}) {
     if (!open()) return disabled();
     const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : null;

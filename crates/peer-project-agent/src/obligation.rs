@@ -34,6 +34,34 @@ const ALLOWED_ACTIONS: [&str; 4] = [
     "close_claim",
 ];
 const RECORDER_FIELDS: [&str; 5] = ["bootId", "pid", "pidStart", "hostId", "acquiredAt"];
+const HOST_CLOSE_ACTIONS: [&str; 2] = ["close_claim", "acknowledge_unknown"];
+
+/// Host may issue close_claim without a user_panel card when the item is already
+/// closeable and either the recorder is proven dead or a legacy stop settled.
+pub(crate) fn host_may_issue_claim_closure(item: &Value) -> bool {
+    if item["closeClaimAvailable"] != true {
+        return false;
+    }
+    matches!(
+        item["recorderProof"].as_str(),
+        Some("dead" | "reused" | "different_boot")
+    ) || item["outcome"]["nativeUnknownCallIds"].is_array()
+}
+
+fn actions_are_host_close_only(actions: &Value) -> bool {
+    let Some(rows) = actions.as_array() else {
+        return false;
+    };
+    !rows.is_empty()
+        && rows.iter().all(|action| {
+            action
+                .as_str()
+                .is_some_and(|name| HOST_CLOSE_ACTIONS.contains(&name))
+        })
+        && rows
+            .iter()
+            .any(|action| action.as_str() == Some("close_claim"))
+}
 
 static PROOF_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -1052,7 +1080,7 @@ impl<'a> ExecutionObligationService<'a> {
                 _ if claim.is_some() => out.push(Err(json!({
                     "id": target_id,
                     "error": "host_reconciliation_required",
-                    "message": "This workspace is protected by an older task. Ask the user to open Review workspace protection in Desktop. The host must review the claim before it can release the directory."
+                    "message": "此工作区仍被旧任务保护。请对该 claimId 调用 inspect_execution_obligation，再请求 close_claim；宿主会对已证明死亡、无活句柄的 legacy/unproven 占用自行签发闭包。Desktop「核查工作区保护」仅作诊断兜底，不是主解锁路径。"
                 }))),
                 _ => out.push(Err(json!({ "id": target_id, "error": "out_of_scope" }))),
             }
@@ -1333,6 +1361,62 @@ impl<'a> ExecutionObligationService<'a> {
                 "grant": grant,
             }),
         )?;
+
+        let host_issued = closes
+            && rejected.is_empty()
+            && card.iter().all(|item| {
+                actions_are_host_close_only(&item["actions"]) && host_may_issue_claim_closure(item)
+            });
+        if host_issued {
+            let confirmed =
+                self.confirm_grant(workspace_id, Some(parent_conv_id), &grant_id)?;
+            let grant_items = confirmed["grant"]["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let resolve_items: Vec<Value> = grant_items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "sessionId": item["sessionId"],
+                        "operationId": item["operationId"],
+                        "actions": item["actions"],
+                    })
+                })
+                .collect();
+            let settled = self
+                .resolve(
+                    workspace_id,
+                    parent_conv_id,
+                    &grant_id,
+                    &format!("host-close-{grant_id}"),
+                    &resolve_items,
+                    "host:claim_closure",
+                )
+                .await?;
+            let released_count = settled["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["result"] == "applied")
+                .count() as u64;
+            return Ok(json!({
+                "ok": true,
+                "grantId": grant_id,
+                "status": "released",
+                "releasedCount": released_count,
+                "idempotencyKey": format!("host-close-{grant_id}"),
+                "items": settled["items"],
+                "rejected": rejected,
+                "consequences": {
+                    "willBeMarkedCancelled": false,
+                    "resourceWillRemain": false,
+                    "requiresAcknowledge": false,
+                    "retainsUnknown": true,
+                    "hostIssued": true,
+                },
+            }));
+        }
 
         Ok(json!({
             "ok": true,
@@ -1789,7 +1873,11 @@ impl<'a> ExecutionObligationService<'a> {
             });
             let mut audit = json!({
                 "auditId": format!("{grant_id}:{sid}:{phase}:{next_rev}"),
-                "actor": if tool_call_id.is_empty() { "user_panel" } else { "main_bot" },
+                "actor": match tool_call_id {
+                    "" => "user_panel",
+                    id if id.starts_with("host:") => "host",
+                    _ => "main_bot",
+                },
                 "toolCallId": tool_call_id,
                 "workspaceId": workspace_id,
                 "parentConversationId": parent_conv_id,
@@ -2402,6 +2490,31 @@ mod tests {
     use super::*;
     use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest, input_message_id};
     use tempfile::tempdir;
+
+    #[test]
+    fn host_may_issue_only_closeable_dead_or_legacy_settled_claims() {
+        assert!(!host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": false,
+            "recorderProof": "dead",
+        })));
+        assert!(host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": true,
+            "recorderProof": "dead",
+            "outcome": {},
+        })));
+        assert!(host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": true,
+            "recorderProof": "unproven",
+            "outcome": { "nativeUnknownCallIds": [] },
+        })));
+        assert!(!host_may_issue_claim_closure(&json!({
+            "closeClaimAvailable": true,
+            "recorderProof": "unproven",
+            "outcome": {},
+        })));
+        assert!(actions_are_host_close_only(&json!(["close_claim", "acknowledge_unknown"])));
+        assert!(!actions_are_host_close_only(&json!(["retire_follow_up", "close_claim"])));
+    }
 
     #[test]
     fn obligation_id_and_classifier_respect_barrier_and_indexed_states() {
