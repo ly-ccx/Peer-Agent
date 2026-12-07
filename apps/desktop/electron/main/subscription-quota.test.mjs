@@ -37,6 +37,38 @@ assert.equal(supportsSubscriptionQuota('api_key'), false);
   assert.equal(result.success, true);
   assert.equal(result.remainingPercent, 70);
   assert.equal(result.windows.length, 2);
+  assert.equal(result.windows[0].id, '5h');
+  assert.equal(result.windows[1].id, 'weekly');
+  assert.equal(result.windows[0].resetsAt, undefined);
+  assert.equal(result.windows[1].resetsAt, undefined);
+}
+
+{
+  const now = Math.floor(Date.now() / 1000);
+  const payload = {
+    rate_limit: {
+      primary_window: {
+        used_percent: 100,
+        limit_window_seconds: 18000,
+        reset_at: now + 7 * 24 * 3600,
+        reset_after_seconds: 2 * 3600 + 14 * 60,
+      },
+      secondary_window: {
+        used_percent: 62,
+        limit_window_seconds: 604800,
+        reset_at: now + 2 * 24 * 3600 + 20 * 3600,
+      },
+    },
+  };
+  const result = await fetchChatGptUsage({
+    accessToken: 'tok',
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) }),
+  });
+  assert.equal(result.windows[0].id, '5h');
+  const five = Date.parse(result.windows[0].resetsAt) / 1000;
+  assert.ok(five - now < 6 * 3600);
+  assert.equal(result.windows[1].id, 'weekly');
+  assert.ok(Date.parse(result.windows[1].resetsAt) / 1000 - now > 2 * 24 * 3600);
 }
 
 // Grok mock: build a trivial protobuf with float32 25.0 and timestamp

@@ -163,7 +163,7 @@
 
 .usage-quota-nav-meta small {
   margin-top: 2px;
-  color: var(--graphite-fade);
+  color: var(--graphite-soft);
   font-size: 11px;
 }
 
@@ -234,11 +234,28 @@
   margin-inline-end: -8px;
 }
 
+.usage-quota-heading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .usage-quota-header h3 {
-  margin: 0 auto 0 0;
-  font-size: 13px;
-  font-weight: 650;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1.3;
+}
+
+.usage-quota-head-hint {
+  margin: 0;
+  overflow: hidden;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .usage-quota-modal .usage-quota-refresh {
@@ -272,10 +289,7 @@
 .usage-quota-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  max-height: 222px;
   gap: 10px;
-  overflow: auto;
-  scrollbar-width: thin;
 }
 
 .usage-quota-item {
@@ -290,7 +304,8 @@
 }
 
 .usage-quota-modal [data-tone="ok"] { --usage-tone: var(--state-success); }
-.usage-quota-modal :is([data-tone="warn"], [data-tone="danger"]) { --usage-tone: var(--state-warning); }
+.usage-quota-modal [data-tone="warn"] { --usage-tone: var(--state-warning); }
+.usage-quota-modal [data-tone="danger"] { --usage-tone: var(--state-danger); }
 .usage-quota-modal :is([data-tone="ok"], [data-tone="warn"], [data-tone="danger"]) {
   --usage-tone-ink: color-mix(in srgb, var(--usage-tone) 65%, var(--graphite-base));
 }
@@ -722,32 +737,7 @@
 
 .usage-quota-refresh > span { display: inline-flex; }
 
-.usage-quota-grid-wrap { position: relative; }
-
-.usage-quota-grid-wrap[data-more]::after {
-  content: '';
-  position: absolute;
-  inset: auto var(--space-2) 0 0;
-  height: var(--space-5);
-  pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--usage-surface));
-}
-
-.usage-quota-scroll-hint {
-  position: absolute;
-  inset: auto 0 0;
-  margin-inline: auto;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  width: var(--space-8);
-  height: var(--space-4);
-  border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-control-compact);
-  background: var(--usage-surface);
-  color: var(--graphite-soft);
-  pointer-events: none;
-}
+.usage-quota-nav-row > .quota-channel-dot { margin-inline: 6px; }
 
 .usage-quota-grid:focus-visible {
   outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);

@@ -60,10 +60,24 @@ function isoFromMaybeDate(value) {
 
 function windowLabel(seconds) {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return undefined;
-  if (seconds <= 60 * 60 * 6) return 'session';
+  if (seconds <= 60 * 60 * 6) return '5h';
   if (seconds <= 60 * 60 * 48) return 'daily';
   if (seconds <= 60 * 60 * 24 * 10) return 'weekly';
   return 'monthly';
+}
+
+function plausibleReset(window, limitSeconds) {
+  const raw = isoFromMaybeDate(window.reset_at ?? window.resetAt);
+  const after = Number(window.reset_after_seconds ?? window.resetAfterSeconds);
+  const horizon = Number.isFinite(limitSeconds) && limitSeconds > 0 ? limitSeconds + 3600 : undefined;
+  if (raw) {
+    const delta = Date.parse(raw) / 1000 - Date.now() / 1000;
+    if (delta > 0 && (horizon == null || delta <= horizon)) return raw;
+  }
+  if (Number.isFinite(after) && after > 0 && (horizon == null || after <= horizon)) {
+    return new Date(Date.now() + after * 1000).toISOString();
+  }
+  return undefined;
 }
 
 function failure(code, message) {
@@ -128,14 +142,14 @@ export async function fetchChatGptUsage({ accessToken, accountId, fetchImpl } = 
     const used = clampPercent(Number(window.used_percent ?? window.usedPercent));
     if (used == null) continue;
     const remaining = remainingFromUsed(used);
-    const resetsAt = isoFromMaybeDate(window.reset_at ?? window.resetAt);
     const limitSeconds = Number(window.limit_window_seconds ?? window.limitWindowSeconds);
+    const label = windowLabel(limitSeconds) || source;
     windows.push({
-      id: source,
-      label: windowLabel(limitSeconds) || source,
+      id: label,
+      label,
       remainingPercent: remaining ?? undefined,
       usedPercent: used,
-      resetsAt,
+      resetsAt: plausibleReset(window, limitSeconds),
     });
   }
 
