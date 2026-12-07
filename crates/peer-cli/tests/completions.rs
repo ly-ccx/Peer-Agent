@@ -122,6 +122,10 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
         "bots matter com",
         "result --js",
         "core --daemon --sock",
+        "daemon pa",
+        "daemon de",
+        "daemon rev",
+        "daemon pair --conf",
         "sessions delete --y",
         "skills save-from-prompt --dest",
     ] {
@@ -137,7 +141,7 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        "models\nresume\n--global\nsave-from-prompt\nsave-from-prompt\nnew-conversation\nrun-now\nrevisions\nrevoke\nanswer\ncomment\n--json\n--socket\n--yes\n--destination\n"
+        "models\nresume\n--global\nsave-from-prompt\nsave-from-prompt\nnew-conversation\nrun-now\nrevisions\nrevoke\nanswer\ncomment\n--json\n--socket\npair\ndevices\nrevoke\n--confirm\n--yes\n--destination\n"
     );
     assert!(result.stderr.is_empty());
 }

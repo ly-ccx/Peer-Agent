@@ -6,6 +6,9 @@ use tokio::{sync::oneshot, time::timeout};
 use uuid::Uuid;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+// Leave room for TLS and queued relay writes while keeping the normal
+// cleanup attempt (750 ms) inside the one-second revocation budget.
+const RELAY_FINAL_RECEIPT_TIMEOUT: Duration = Duration::from_millis(150);
 
 impl RemoteAccess {
     pub(super) async fn serve(
@@ -68,7 +71,7 @@ impl RemoteAccess {
             Err(error) => return Err(error),
         };
         let id = Uuid::new_v4();
-        let _session = SessionGuard {
+        let session_guard = SessionGuard {
             sessions: &self.sessions,
             id,
         };
@@ -147,6 +150,7 @@ impl RemoteAccess {
                         device_id: device_id.clone(),
                         channel,
                         connected_at_ms,
+                        sending_final_revocation: false,
                     },
                 );
             self.wake.notify_one();
@@ -174,21 +178,32 @@ impl RemoteAccess {
             if let RemoteRequest::RevokePairedDevice { device_id: target } = &request
                 && target == &device_id
             {
+                if relay_id.is_some() {
+                    let mut sessions = self.sessions.lock().map_err(|_| Error::Offline)?;
+                    let active = sessions.active.get_mut(&id).ok_or(Error::Offline)?;
+                    active.sending_final_revocation = true;
+                }
                 let input = super::RevokeDevice { device_id };
                 let changed = self.revoke_local(&input)?;
                 let receipt = serde_json::from_value(self.revoke_receipt(&input, changed)?)
                     .map_err(|_| Error::Invalid)?;
-                let _ = timeout(Duration::from_millis(10), async {
+                let egress = if relay_id.is_some() {
+                    RELAY_FINAL_RECEIPT_TIMEOUT
+                } else {
+                    Duration::from_millis(10)
+                };
+                let _ = timeout(egress, async {
                     session.write_final_revocation(wire, receipt).await?;
                     if relay_id.is_some() {
-                        // Closing the host link also closes its relay peer.
-                        // Give the already queued receipt a bounded egress
-                        // window while this session's authorization is off.
-                        let _ = wire.receive().await;
+                        // Wait for the phone to close after its final receipt.
+                        // A revoked peer can no longer dispatch any requests.
+                        while wire.receive().await.is_ok() {}
                     }
                     Ok::<_, Error>(())
                 })
                 .await;
+                // Clear the egress reservation before maintenance observes the wake.
+                drop(session_guard);
                 self.wake.notify_one();
                 return Err(Error::Revoked);
             }

@@ -84,7 +84,8 @@ const chatDetailsOnly = replyDetailsOnly || args.includes('--chat-details-only')
 const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
 const hiddenWorkPanelAudit = workPanelAudit;
 const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
-const assertHidden = process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
+const assertHidden = l1Smoke || l2Shard || l2Focused || process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
+const offscreen = process.platform === 'linux' && (l2Shard || l2Focused);
 const inspectNativeWindow = assertHidden || hiddenReplyDetailsAudit || hiddenWorkPanelAudit;
 const checkConsole = assertHidden || workPanelAudit || l1Smoke || replyDetailsAudit;
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
@@ -307,7 +308,9 @@ const archiveBot = seededMessages.length > 4096 && !recoveryOnly ? fixture.bots[
 if (archiveBot) writeBotShellHistory(home, archiveBot.conversationId, seededMessages);
 const liveMessages = seededMessages.length > 4096 && !recoveryOnly
   ? [...seededMessages.slice(100, workSurfaces && !l1Smoke ? 102 : 101), ...seededMessages.slice(-3800)] : seededMessages;
-writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
+writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages, {
+  continueOnPeer: !l1Smoke && !recoveryOnly && liveMessages.length > 0,
+});
 if (workPanelAudit) {
   const lastReply = liveMessages.at(-1);
   lastReply.resourceReferences = [{ path: '验收记录.md', tool: 'write_file' }];
@@ -335,11 +338,13 @@ if (oversizedCiWindow) {
   assert.equal(isolatedMain.split(windowSeam).length, 2, 'exact production main window assembly seam required');
   isolatedMain = isolatedMain.replace(windowSeam, `${windowSeam}\n    enableLargerThanScreen: true,`);
 }
-// macOS CI can throttle paints on the product window. The effort sampler still
-// reads real layout; it needs the renderer timers to keep running while focused.
+// Hidden Linux windows under Xvfb can receive compositor frames at 1 Hz
+// despite backgroundThrottling=false. Render L2 offscreen so the real wheel,
+// layout, animation, and screenshot checks can advance without mapping a window.
 const throttleSeam = 'webviewTag: true,';
 assert.equal(isolatedMain.split(throttleSeam).length, 2, 'exact main window webPreferences seam required');
-isolatedMain = isolatedMain.replace(throttleSeam, 'webviewTag: true,\n      backgroundThrottling: false,');
+isolatedMain = isolatedMain.replace(throttleSeam,
+  `${throttleSeam}\n      backgroundThrottling: false,${offscreen ? '\n      offscreen: true,' : ''}`);
 if (botModelFixtures.length) {
   const catalogueSeam = 'listModels: () => llmConfigStore.listProviders(),';
   assert.equal(isolatedMain.split(catalogueSeam).length, 2, 'exact production catalogue assembly seam required');
@@ -594,6 +599,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 delete env.PEER_MODEL_API_KEY;
 delete env.PEER_MODEL_ID;
 delete env.PEER_MODEL_BASE_URL;
+if (assertHidden) env.PEER_ELECTRON_SHOW_WINDOW = '0';
 const owned = createOwnedProcessRegistry();
 const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim(),
   sourceTree: execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: source, encoding: 'utf8' }).trim(),
@@ -601,7 +607,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   sourceDirty: Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: source, encoding: 'utf8' }).trim()),
   synthetic: true, scale: fixture.scale, platform: process.platform, startedAt: new Date().toISOString(),
   validationMode: mode.kind, catalogPerfEnforced,
-  ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
+  ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [], offscreen } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
 if (checkConsole) report.consoleErrors = [];
 if (args.includes('--streaming')) {
@@ -742,26 +748,47 @@ const fullSuites = [
       await interaction(`search-clear-${i}`);
       await (await openBotListSearch(page)).fill('');
       await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
+      await interaction(`search-query-${i}`);
       await page.evaluate(expectedBot => {
-        globalThis.rcSearchMeasurement = new Promise((resolve, reject) => {
-          let started = null;
+        const measurement = { started: false };
+        measurement.result = new Promise(resolve => {
+          let start;
+          let timer;
           const input = document.querySelector('.bot-search');
-          const onInput = () => { started = performance.now(); };
-          const cleanup = () => { input.removeEventListener('input', onInput); observer.disconnect(); clearTimeout(timer); };
-          const observer = new MutationObserver(() => {
+          const complete = elapsed => {
+            input.removeEventListener('input', onInput);
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(elapsed);
+          };
+          const check = () => {
             const rows = document.querySelectorAll('.bot-row');
-            if (started !== null && rows.length === 1 && rows[0].querySelector('.bot-row-name')?.textContent === expectedBot) {
-              const elapsed = performance.now() - started; cleanup(); resolve(elapsed);
+            if (measurement.started && rows.length === 1 && rows[0].querySelector('.bot-row-name')?.textContent === expectedBot) {
+              complete(performance.now() - start);
             }
-          });
+          };
+          const onInput = () => {
+            if (measurement.started || input.value !== 'unique-needle') return;
+            measurement.started = true;
+            start = performance.now();
+            // Playwright scheduling time before input is outside the product measurement.
+            timer = setTimeout(() => complete(null), 5000);
+            check();
+          };
+          const observer = new MutationObserver(check);
           input.addEventListener('input', onInput);
           observer.observe(document.querySelector('.bot-list'), { subtree: true, childList: true, characterData: true });
-          const timer = setTimeout(() => { cleanup(); reject(Error('Visible full-corpus search result missing')); }, 5000);
         });
+        globalThis.rcSearchMeasurement = measurement;
       }, archiveBot ? path.basename(archiveBot.path) : 'project-000');
-      await interaction(`search-query-${i}`);
       await page.locator('.bot-search').fill('unique-needle');
-      report.searchSamples.push(await page.evaluate(() => globalThis.rcSearchMeasurement));
+      report.searchSamples.push(await page.evaluate(async () => {
+        const measurement = globalThis.rcSearchMeasurement;
+        if (!measurement.started) throw Error('Full-corpus search input event missing');
+        const elapsed = await measurement.result;
+        if (elapsed === null) throw Error('Visible full-corpus search result missing');
+        return elapsed;
+      }));
     }
     report.metrics.visibleSearch = metric('search', report.searchSamples);
     report.searchTimings = readObserved('search');
@@ -846,7 +873,7 @@ const fullSuites = [
     await checkRetiredQuickChat();
   }},
   { id: 'archive-paging', run: async () => {
-    await page.bringToFront();
+    if (!inspectNativeWindow) await page.bringToFront();
     await selectBotByName(page, path.basename(archiveBot.path));
     await page.locator('.bot-thread').evaluate(node => { node.scrollTop = 0; });
     await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9900'));
@@ -913,7 +940,11 @@ const fullSuites = [
     await checkBotTaskDetails({ page, until, report, captureDirectory: root, commandFile: workCommand, readTurns: () => readObserved('turns').length });
     await checkBotLifecycleGates({page,until,report,captureDirectory:root,commandFile:workCommand});
     await checkBotCoordination({page,until,report,captureDirectory:root,commandFile:workCommand});
+    // The engine picker is available before first send. Keep the task checks'
+    // existing locked conversation separate from the composer keyboard checks.
+    await selectBotByName(page, 'project-001');
     await checkBotComposerLayout({ page, until, report, captureDirectory: root });
+    await selectBotByName(page, 'project-000');
     await checkBotAccessPolicy({ page, until, report, captureDirectory: root, home, bots: fixture.bots, commandFile: workCommand });
     await checkBotCompletionReview({ page, until, report, captureDirectory: root, commandFile: workCommand });
     await checkTypography();
@@ -1002,7 +1033,14 @@ async function runL1Smoke() {
   assert.equal(model.requests.length, 0, 'idle bots must not start a model turn');
   await checkBotReplyWidths({ page, report, captureDirectory: artifactDirectory ?? root });
   await selectBotByName(page, 'project-000');
+  await page.getByText('此对话保留为只读历史', { exact: true }).waitFor();
+
+  // The seeded history has no trustworthy engine provenance. Exercise the
+  // first-send lock on a fresh thread and leave those legacy records readable.
+  const streamBot = fixture.bots[2];
+  await selectBotByName(page, path.basename(streamBot.path));
   const composer = page.locator('.bot-composer textarea');
+  await page.locator('.bot-composer button').filter({ hasText: 'Peer 内置引擎' }).first().waitFor();
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);
@@ -1035,8 +1073,13 @@ async function runL1Smoke() {
   await reply.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
   assert.equal(await reply.count(), 1);
   assert.equal(model.requests.filter(request => request.scenario === STREAM_INPUT).length, 1);
+  const read = await page.evaluate(workspaceId => window.peerAgent.projectAgentReadConversation({
+    workspaceId, view: 'interactions',
+  }), streamBot.workspaceId);
+  assert.equal(read.threadRuntime?.runtimeState, 'locked', JSON.stringify(read.threadRuntime));
+  assert.equal(read.threadRuntime?.lockedRuntime?.instanceId, 'peer-builtin');
 
-  const workspaceId = fixture.bots[0].workspaceId;
+  const workspaceId = streamBot.workspaceId;
   const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({
     method: 'create', workspaceId, operationId: 'l1-matter-create',
     brief: { title: '核查历史任务完成情况', goal: '整理可核验的交付记录', doneMeans: '历史结果可追溯' },
@@ -1303,8 +1346,7 @@ try {
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotAgentActivity({page, until, report, captureDirectory: root, commandFile: workCommand});
   } else if (args.includes('--composer-layout-only')) {
-    await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await page.locator('.bot-composer textarea').waitFor();
+    await selectBotByName(page, 'project-001');
     await checkBotComposerLayout({ page, until, report, captureDirectory: root });
   } else if (args.includes('--model-switch-only')) {
     await checkModelSwitchOnly({ page, fixture, until, report, captureDirectory: root,

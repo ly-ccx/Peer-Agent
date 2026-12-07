@@ -39,7 +39,31 @@ const absent = async path => {
   await assert.rejects(access(path), { code: 'ENOENT' });
 };
 
-export async function exerciseLiveCodex({ client, bot, conversationId, models, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
+export function descendants(rows, parent) {
+  const owned = new Set([parent]);
+  let count;
+  do {
+    count = owned.size;
+    for (const row of rows) if (owned.has(row.ppid)) owned.add(row.pid);
+  } while (owned.size !== count);
+  return rows.filter(row => row.pid !== parent && owned.has(row.pid));
+}
+
+export function codexStopSnapshot(owned, executable) {
+  const commands = [executable.target, executable.isolatedPath].map(path => `${path} app-server --stdio`);
+  for (const server of owned.filter(row => commands.some(command =>
+    row.command === command || row.command.startsWith(command + ' ')))) {
+    const children = descendants(owned, server.pid);
+    // The guardian's argv contains a cleanup sleep. Require the exact
+    // executable and arguments as a live child of the real app-server.
+    if (!children.some(row => /^(?:\/bin\/)?sleep 12$/.test(row.command))) continue;
+    const childPids = new Set(children.map(row => row.pid));
+    return owned.filter(row => row.pgid === server.pgid || childPids.has(row.pid));
+  }
+  return null;
+}
+
+export async function exerciseLiveCodex({ client, bot, conversationId, models, codexExecutable, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
   const workspaceId = bot.workspaceId;
   const recent = async () => (await client.request('classic.conversations.get', { id: conversationId, limit: 12 }))?.window ?? [];
   const model = models.find(name => name === 'gpt-6.2-sol') ?? models[0];
@@ -94,14 +118,8 @@ export async function exerciseLiveCodex({ client, bot, conversationId, models, w
   await check(8, 'running Codex Stop and managed process tree exit', async () => {
     const anchor = await submit(`Within the temporary test workspace ${work}, run the harmless command /bin/sleep 12 once, and do nothing else.`, model);
     const running = await until(() => activity.find(anchor, ['thinking', 'responding']), 'running Codex turn', 25_000);
-    const snapshot = await until(async () => {
-      const owned = await inspectOwned();
-      const server = owned.find(row => /codex.*app-server|^\(codex\)$/.test(row.command)
-        && !/peer-runtime-guardian/.test(row.command));
-      if (!server) return null;
-      const group = owned.filter(row => row.pgid === server.pgid);
-      return group.some(row => /(?:^|\/)sleep(?:\s|$)/.test(row.command)) && group;
-    }, 'live Codex app-server and sleep child', 20_000);
+    const snapshot = await until(async () => codexStopSnapshot(await inspectOwned(), codexExecutable),
+      'live Codex app-server and sleep child', 20_000);
     const started = performance.now();
     const result = await client.request('project.bot.stopResponse', { workspaceId, turnId: running.turnId });
     assert.equal(result.ok, true, JSON.stringify(result));

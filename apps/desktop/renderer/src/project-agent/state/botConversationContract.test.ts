@@ -25,7 +25,8 @@ test('卡片动作只调用约定的 IPC', () => {
   assert.match(card, /projectAgentDecideApproval/);
   assert.match(card, /inputRecoveryFor\(workspaceId\)\.send\(\{ text, answerTo, useDraft: false \}\)/);
   const input = source('project-agent/state/useInputRecovery.ts');
-  assert.match(input, /submit: request => clientApi\.projectAgentSubmitInput\(request\)/);
+  assert.match(input, /const scope = conversationId \? \{ conversationId \} : \{\}/);
+  assert.match(input, /submit: request => clientApi\.projectAgentSubmitInput\(\{ \.\.\.request, \.\.\.scope \}\)/);
   assert.equal(card.includes('projectAgentDelete'), false);
   assert.equal(card.includes('projectAgentCreate'), false);
   assert.equal(card.includes('projectAgentUpdateProfile'), false);

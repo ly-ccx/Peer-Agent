@@ -708,8 +708,17 @@ mod unix_tests {
 
     #[tokio::test]
     async fn finder_node_shebang_uses_one_launch_for_version_handshake_and_schema() {
+        // Model Finder without a system Node. Ubuntu runners can have a Node
+        // ahead of NVM in both inherited and statically discovered directories.
+        static DISCOVERY: std::sync::LazyLock<RuntimeDiscoverySpec> =
+            std::sync::LazyLock::new(|| RuntimeDiscoverySpec {
+                static_dirs_unix: vec!["~/.local/bin".into()],
+                ..EngineCli::Codex.discovery().clone()
+            });
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().canonicalize().unwrap();
+        let finder_bin = home.join("finder-bin");
+        fs::create_dir(&finder_bin).unwrap();
         let node = home.join(".nvm/versions/node/v20.7.0/bin");
         write(node.join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"", 0o700);
         write(
@@ -722,10 +731,7 @@ mod unix_tests {
         let program = write(
             home.join(".local/bin/codex"),
             r#"#!/usr/bin/env node
-':' //; exec /bin/sh "${0%/*}/fixture" "$@"
-const result = require('node:child_process').spawnSync('/bin/sh',
-  [require('node:path').join(__dirname, 'fixture'), ...process.argv.slice(2)], { stdio: 'inherit' });
-process.exitCode = result.status ?? 1;
+exec /bin/sh "${0%/*}/fixture" "$@"
 "#,
             0o700,
         );
@@ -736,14 +742,14 @@ test "${PEER_MODEL_API_KEY-unset}" = unset
 test "${OPENAI_API_KEY-unset}" = unset
 test "$(cd "$HOME"; pwd -P)" = "$(pwd -P)"
 case "$1:${2-}" in
-  --version:) /bin/sleep 0.65; printf '%s\n' 'codex-cli 0.174.0' ;;
+  --version:) printf '%s\n' 'codex-cli 0.174.0' ;;
   app-server:--stdio)
     read -r init
     printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
     read -r ready
     ;;
   app-server:generate-json-schema)
-    mkdir "$4/v2"
+    /bin/mkdir "$4/v2"
     printf '%s\n' '{"properties":{"model":{},"sandbox":{},"approvalPolicy":{},"approvalsReviewer":{},"cwd":{}}}' > "$4/v2/ThreadStartParams.json"
     printf '%s\n' '{"properties":{"threadId":{},"input":{},"model":{},"effort":{}}}' > "$4/v2/TurnStartParams.json"
     ;;
@@ -752,9 +758,15 @@ esac
 "#,
             0o600,
         );
-        let launch = resolve_in(EngineCli::Codex, context(&home)).await.unwrap();
+        let mut context = context(&home);
+        context.inherited_path = finder_bin.into_os_string();
+        let launch = resolve_in_spec(&DISCOVERY, context, None).await.unwrap();
+        assert_eq!(launch.program, program);
         let dirs: Vec<_> = env::split_paths(&launch.effective_path).collect();
-        assert!(dirs.contains(&node));
+        assert_eq!(
+            dirs.iter().find_map(|dir| executable(&dir.join("node"))),
+            Some(node.join("node"))
+        );
         assert!(!dirs.contains(&home.join(".nvm/versions/node/v22.0.0/bin")));
         let sandbox = tempfile::tempdir().unwrap();
         let version = ManagedCli::collect(

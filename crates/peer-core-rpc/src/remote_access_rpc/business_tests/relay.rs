@@ -71,10 +71,11 @@ impl RelayFixture {
                         let recorder = recorder.clone();
                         let acceptor = acceptor.clone();
                         connections.spawn(async move {
+                            socket.set_nodelay(true).unwrap();
                             let tls = acceptor.accept(socket).await.unwrap();
                             assert_eq!(tls.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
                             let mut phone = tokio_tungstenite::accept_async(tls).await.unwrap();
-                            let (mut relay, _) = tokio_tungstenite::connect_async(backend_url).await.unwrap();
+                            let (mut relay, _) = tokio_tungstenite::connect_async_with_config(backend_url, None, true).await.unwrap();
                             loop {
                                 tokio::select! {
                                     inbound = phone.next() => {

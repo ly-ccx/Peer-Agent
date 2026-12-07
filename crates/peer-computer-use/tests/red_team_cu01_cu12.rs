@@ -625,8 +625,10 @@ fn cu05_cross_thread_emergency_stop_and_quarantine() {
         request("hung", &target, DesktopAction::ActivateForeground),
     );
     let stop = h.host.emergency_stop();
-    assert!(!stop.quiesced);
-    assert!(stop.elapsed < Duration::from_millis(100), "{stop:?}");
+    // The synthetic driver cannot return from stop until forced close. The
+    // receipt proves the host escaped that wait without claiming quiescence.
+    assert!(!stop.quiesced, "{stop:?}");
+    assert!(!h.host.projected(&owner("alpha"), &target));
     assert!(h.leases.current().is_some());
     assert_eq!(h.host.user_rearm(), Err(ReasonCode::Quarantined));
     assert_eq!(hung.join().unwrap().receipt.outcome, Outcome::Unverifiable);

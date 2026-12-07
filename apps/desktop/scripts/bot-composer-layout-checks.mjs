@@ -1,5 +1,5 @@
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
-import { waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
+import { openWorkPanel, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,13 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   const originalText = await input.inputValue();
   const viewport = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   const theme = await page.evaluate(() => document.documentElement.dataset.theme);
+  const workPanel = page.locator('.bot-work-panel-toggle');
+  const panelWasOpen = await workPanel.getAttribute('aria-expanded') === 'true';
+  const uncoverComposer = async () => {
+    if (await workPanel.getAttribute('aria-expanded') === 'true') await workPanel.click();
+    await waitForWorkPanelMotion(page);
+  };
+  await composer.locator('.bot-composer-runtime-picker .pa-dropdown-trigger').waitFor();
   const cases = [];
   const measure = () => composer.evaluate(node => {
     const box = el => { const { left, right, top, bottom, width, height } = el.getBoundingClientRect(); return { left, right, top, bottom, width, height }; };
@@ -29,7 +36,7 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
     const input = box(textarea);
     const wrapped = leading.bottom <= actions.top;
     const centered = (a, b) => Math.abs((a.top + a.bottom - b.top - b.bottom) / 2) < 1;
-    return { height: rect.height, inputHeight: input.height, inputWidth: input.width,
+    return { width: rect.width, height: rect.height, inputHeight: input.height, inputWidth: input.width,
       fits: node.scrollWidth <= node.clientWidth && controls.every(b => b.left >= rect.left && b.right <= rect.right && b.top >= rect.top && b.bottom <= rect.bottom),
       grouped: (wrapped || leading.right <= actions.left) && model.right <= send.left,
       centered: centered(attach, leading) && centered(model, send) && (wrapped || centered(attach, send)),
@@ -49,12 +56,13 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   });
   for (const width of [1280, 760]) {
     await page.setViewportSize({ width, height: 860 });
+    await uncoverComposer();
     for (const appearance of ['dark', 'light']) {
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
       await input.fill('');
       await until(measure, layout => layout.fits && layout.grouped && layout.centered);
       const layout = await measure();
-      if (width === 1280) assert.equal(layout.wrapped, false, 'the wide toolbar uses one row');
+      if (width === 1280) assert.equal(layout.wrapped, false, `the wide toolbar uses one row: ${JSON.stringify(layout)}`);
       assert.ok(layout.height <= 112 + layout.wrapHeight && layout.inputHeight <= 40, `empty composer stays compact: ${JSON.stringify(layout)}`);
       assert.ok(layout.distinctSurface && layout.sendFilled && layout.radius <= 18);
       assert.ok(layout.textInset >= 14 && layout.textInset <= 18 && layout.bottomInset >= 10 && layout.bottomInset <= 12);
@@ -72,7 +80,7 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   // Leave enough width on the wide side with the floating work panel open and
   // with the fallback font on CI. The same draft must wrap before the next input.
   await page.setViewportSize({ width: 1600, height: 860 });
-  await waitForWorkPanelMotion(page);
+  await openWorkPanel(page);
   await input.fill('已有草稿在打开侧栏和改变窗口宽度时也应该自动换行并调整高度。'.repeat(4));
   const wideDraft = await measure();
   await page.setViewportSize({ width: 760, height: 860 });
@@ -80,6 +88,7 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   await input.fill('');
   assert.equal(await composer.locator('button[type="submit"]').isDisabled(), true);
   await page.setViewportSize({ width: 1280, height: 860 });
+  await uncoverComposer();
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await composer.locator('input[type="file"]').setInputFiles(fileURLToPath(new URL('../public/logo-dark.png', import.meta.url)));
   await until(() => composer.locator('.bot-attachment.image img').count(), count => count === 1);
@@ -109,6 +118,7 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   assert.equal(await model.evaluate(node => node === document.activeElement), true);
   await input.fill(originalText);
   await page.setViewportSize(viewport);
+  if (panelWasOpen) await openWorkPanel(page);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   report.composerLayout = { cases, multilineScroll: true, widthReflow: true, attachmentFits: true, keyboard: true,
     draftReflow: { wide: [wideDraft.inputWidth, wideDraft.inputHeight], narrow: [narrowDraft.inputWidth, narrowDraft.inputHeight] },

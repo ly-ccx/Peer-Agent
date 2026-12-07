@@ -10,10 +10,15 @@ use peer_client_core::{
     RemoteRequest, RemoteResponse, RuntimeKind, SecureChannel, SendMessage, TransportFuture,
     request_over_noise,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{timeout, timeout_at},
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 const DEADLINE: Duration = Duration::from_secs(5);
+// ADR 155 D2 measures the externally visible disconnect in one second.
+const REVOCATION_DEADLINE: Duration = Duration::from_secs(1);
 const PHONE: &str = "d3-phone";
 
 struct PhoneWire(WebSocketStream<MaybeTlsStream<TcpStream>>);
@@ -64,7 +69,12 @@ async fn pair(
         .as_millis() as u64;
     let offer = PairingPayload::parse_uri(offer["uri"].as_str().unwrap(), now).unwrap();
     let (handshake, hello) = ClientHandshake::pair(offer, device.to_owned(), now).unwrap();
-    let mut wire = PhoneWire(tokio_tungstenite::connect_async(uri).await.unwrap().0);
+    let mut wire = PhoneWire(
+        tokio_tungstenite::connect_async_with_config(uri, None, true)
+            .await
+            .unwrap()
+            .0,
+    );
     wire.send(hello.to_frame().unwrap()).await.unwrap();
     let confirmation = handshake.receive(&wire.receive().await.unwrap()).unwrap();
     let fingerprint = confirmation.fingerprint();
@@ -92,10 +102,11 @@ async fn remote(
     wire: &mut dyn FrameTransport,
     request: RemoteRequest,
 ) -> RemoteResponse {
+    let kind = std::mem::discriminant(&request);
     timeout(DEADLINE, request_over_noise(channel, wire, request))
         .await
-        .unwrap()
-        .unwrap()
+        .unwrap_or_else(|_| panic!("D3 request {kind:?} timed out"))
+        .unwrap_or_else(|error| panic!("D3 request {kind:?} failed: {error:?}"))
 }
 
 #[tokio::test]
@@ -444,14 +455,14 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
             }
         ),
         async {
-            let disconnected = timeout(DEADLINE, wire.receive()).await;
+            let disconnected = timeout(REVOCATION_DEADLINE, wire.receive()).await;
             (disconnected, revoke.elapsed())
         },
     );
     assert!(matches!(response, RemoteResponse::DeviceRevocation(receipt) if receipt.revoked));
     assert!(disconnected.unwrap().is_err());
     assert!(
-        disconnect_elapsed < Duration::from_millis(20),
+        disconnect_elapsed < REVOCATION_DEADLINE,
         "{disconnect_elapsed:?}"
     );
     let (reconnecting, hello) = ClientHandshake::reconnect(grant).unwrap();
@@ -603,6 +614,7 @@ async fn tls_relay_transports_real_d3_without_exposing_business_frames() {
         RemoteResponse::Dispatch(peer_client_core::DispatchReceipt::Acknowledged { .. })
     ));
     let push_key = grant.push_key();
+    let revoke_started = Instant::now();
     let revoked = remote(
         &mut channel,
         &mut wire,
@@ -613,7 +625,18 @@ async fn tls_relay_transports_real_d3_without_exposing_business_frames() {
     .await;
     assert!(matches!(revoked, RemoteResponse::DeviceRevocation(receipt)
         if receipt.revoked && receipt.device_id == PHONE));
-    assert!(timeout(DEADLINE, wire.receive()).await.unwrap().is_err());
+    assert!(
+        timeout_at(revoke_started + REVOCATION_DEADLINE, wire.receive())
+            .await
+            .expect("relayed device must disconnect within the revocation budget")
+            .is_err()
+    );
+    assert!(
+        relay
+            .connect(&host, grant.relay_access().unwrap())
+            .await
+            .is_none()
+    );
     relay.assert_ciphertext(&[
         message.as_bytes(),
         b"sealed-bot-display-marker",
@@ -819,7 +842,19 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
     assert!(
         matches!(replayed,RemoteResponse::Rejected(error) if error.code == Code::BiometricAttestationReplayed)
     );
-    timeout(DEADLINE, model.continued.notified()).await.unwrap();
+    timeout(DEADLINE, async {
+        loop {
+            if let Some((method, facts)) = client.next_notification(DEADLINE).await.unwrap()
+                && method == "project.bot.activity"
+                && facts["workspaceId"] == workspace
+                && facts["activity"]["replyText"] == model::LIVE_DELTA
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("model delta must reach the host before sending Stop");
     assert_eq!(
         std::fs::read_to_string(workspace_path.path().join("d3-approved.txt")).unwrap(),
         "fixture-write-result"
@@ -855,9 +890,15 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
         "Core did not confirm the direct turn was stopped: {}",
         serde_json::to_string(&response).unwrap()
     );
-    timeout(Duration::from_millis(500), model.disconnected.notified())
-        .await
-        .expect("fixture HTTP stream did not close after Stop");
+    let acknowledged_after = start.elapsed();
+    timeout_at(
+        start + Duration::from_millis(500),
+        model.disconnected.notified(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("fixture HTTP stream did not close after Stop (Core ack in {acknowledged_after:?})")
+    });
     let elapsed = start.elapsed();
     assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
     println!(

@@ -4,15 +4,17 @@ use peer_runtime::model::{
     ModelConfig, NativeModel,
     wire::{ChatDialect, GenerationOptions, Wire},
 };
+use std::io::{self, ErrorKind, Read, Write};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::Notify,
 };
 
+pub(super) const LIVE_DELTA: &str = "Working from the approved tool result";
+
 pub(super) struct FixtureModel {
     pub loader: ModelLoader,
-    pub continued: Arc<Notify>,
     pub disconnected: Arc<Notify>,
     task: JoinHandle<()>,
 }
@@ -57,9 +59,7 @@ impl FixtureModel {
                 })
             })
         });
-        let continued = Arc::new(Notify::new());
         let disconnected = Arc::new(Notify::new());
-        let on_continued = continued.clone();
         let on_disconnect = disconnected.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -67,7 +67,6 @@ impl FixtureModel {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let (socket, _) = accepted.unwrap();
-                        let on_continued = on_continued.clone();
                         let on_disconnect = on_disconnect.clone();
                         connections.spawn(async move {
                             let mut socket = BufReader::new(socket);
@@ -89,10 +88,28 @@ impl FixtureModel {
                             let request: Value = serde_json::from_slice(&body).unwrap();
                             let messages = request["messages"].as_array().unwrap();
                             if messages.iter().any(|row| row["role"] == "tool") {
-                                on_continued.notify_one();
-                                let mut buffer = [0;1];
-                                let _ = socket.read(&mut buffer).await;
-                                on_disconnect.notify_one();
+                                let packet = json!({"id":"fixture-live","choices":[{
+                                    "index":0,"delta":{"role":"assistant","content":LIVE_DELTA},"finish_reason":null
+                                }]});
+                                let body = format!("data: {packet}\n\n");
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                                    body.len(),
+                                );
+                                socket.write_all(response.as_bytes()).await.unwrap();
+                                // An external streaming provider has its own socket loop.
+                                // Keep it independent of Core's test reactor on Windows.
+                                let socket = socket.into_inner().into_std().unwrap();
+                                tokio::task::spawn_blocking(move || {
+                                    let closed = wait_for_peer_disconnect(socket);
+                                    if matches!(closed, Ok(0)) || closed.as_ref().is_err_and(|error| {
+                                        matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe)
+                                    }) {
+                                        on_disconnect.notify_one();
+                                    } else {
+                                        eprintln!("fixture SSE peer did not disconnect: {closed:?}");
+                                    }
+                                }).await.unwrap();
                                 return;
                             }
                             let packet = json!({"id":"fixture-write","choices":[{
@@ -115,9 +132,29 @@ impl FixtureModel {
         });
         Self {
             loader,
-            continued,
             disconnected,
             task,
+        }
+    }
+}
+
+fn wait_for_peer_disconnect(mut socket: std::net::TcpStream) -> io::Result<usize> {
+    socket.set_nonblocking(false)?;
+    let heartbeat = Duration::from_millis(25);
+    socket.set_read_timeout(Some(heartbeat))?;
+    socket.set_write_timeout(Some(heartbeat))?;
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let mut byte = [0; 1];
+    loop {
+        match socket.read(&mut byte) {
+            Err(error)
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                    && std::time::Instant::now() < deadline =>
+            {
+                // SSE comments keep the stream live without adding model deltas.
+                socket.write_all(b"8\r\n: ping\n\n\r\n")?;
+            }
+            result => return result,
         }
     }
 }

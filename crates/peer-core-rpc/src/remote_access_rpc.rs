@@ -136,6 +136,8 @@ struct Active {
     device_id: String,
     channel: Channel,
     connected_at_ms: u64,
+    #[serde(skip)]
+    sending_final_revocation: bool,
 }
 
 struct SessionGuard<'a> {

@@ -9,7 +9,8 @@ export function electronTestEnvironment(env = process.env, windowMode = 'hidden'
   return {
     ...env,
     ...(process.env.CI === 'true' ? { CI: 'true' } : {}),
-    ...(process.env.PEER_ELECTRON_SHOW_WINDOW === '1' ? { PEER_ELECTRON_SHOW_WINDOW: '1' } : {}),
+    ...(env.PEER_ELECTRON_SHOW_WINDOW === undefined && process.env.PEER_ELECTRON_SHOW_WINDOW === '1'
+      ? { PEER_ELECTRON_SHOW_WINDOW: '1' } : {}),
     PEER_ELECTRON_TEST_WINDOW: windowMode,
   };
 }

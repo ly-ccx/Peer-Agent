@@ -5958,19 +5958,27 @@ impl ProjectAgentRunner {
             agent_turn_msg["rounds"] = json!(rounds_record);
             agent_turn_msg["publicUpdates"] = json!(public_updates);
         }
-        let stored = conv_store.append_message_idempotent(
-            opts.conversation_id,
-            &agent_turn_msg,
-            &finished_at,
-            None,
-        );
-        if matter_wake && stored.is_err() {
+        // A durable transcript append can block the foreground reactor while it
+        // flushes to disk, delaying the model connection's cancellation cleanup.
+        let recorded = {
+            let home = self.data_home.clone();
+            let conversation = opts.conversation_id.to_owned();
+            let at = finished_at.clone();
+            tokio::task::spawn_blocking(move || {
+                ConversationStore::new(&home)
+                    .append_message_idempotent(&conversation, &agent_turn_msg, &at, None)
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if matter_wake && !recorded {
             coordination_event_ids.clear();
         }
         let matter_wake_pending = matter_wake
             && coordination_event_ids.is_empty()
             && has_durable_matter_wake(opts.wake_events);
-        if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield && stored.is_err() {
+        if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield && !recorded {
             final_end = self.record_turn_failure(&failure_ctx, "yield_record_write_failed", cancel);
             self.set_activity_phase(
                 opts.workspace_id,
@@ -6012,14 +6020,21 @@ impl ProjectAgentRunner {
                     TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen => "blocked",
                     TurnEndKind::Yielded | TurnEndKind::Preempted => "runnable",
                 };
-            let _ = self.coordination.ensure_work(
-                opts.workspace_id,
-                &work_id,
-                opts.conversation_id,
-                &input_ids,
-                &snapshot.spawned_session_ids,
-                end_state,
-            );
+            let coordination = Arc::clone(&self.coordination);
+            let workspace = opts.workspace_id.to_owned();
+            let conversation = opts.conversation_id.to_owned();
+            let spawned_sessions = snapshot.spawned_session_ids.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                coordination.ensure_work(
+                    &workspace,
+                    &work_id,
+                    &conversation,
+                    &input_ids,
+                    &spawned_sessions,
+                    end_state,
+                )
+            })
+            .await;
         }
 
         if thread.is_none()
@@ -6046,7 +6061,7 @@ impl ProjectAgentRunner {
 
         let delivery_commit_failed = opts.kind == "user"
             && matches!(final_end, TurnEndKind::Failed { .. })
-            && (stored.is_err() || failure_ctx.failure_card_write_failed.load(Ordering::SeqCst));
+            && (!recorded || failure_ctx.failure_card_write_failed.load(Ordering::SeqCst));
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();
         Ok(AgentTurnOutcome {
             turn_id,

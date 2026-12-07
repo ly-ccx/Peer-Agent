@@ -1,7 +1,7 @@
 /** RC-01 synthetic data only. Refuses a nonempty directory or the personal data home. */
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, existsSync, readdirSync, readFileSync, writeFileSync, realpathSync, lstatSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,7 +35,7 @@ export function assertIsolatedHome(home, personalHome = path.join(os.homedir(), 
   return resolved;
 }
 
-export function writeBotShellHistory(home, conversationId, messages) {
+export function writeBotShellHistory(home, conversationId, messages, { continueOnPeer = false } = {}) {
   const directory = path.join(home, 'conversations');
   writeFileSync(path.join(directory, conversationId + '.jsonl'), messages.map(row => JSON.stringify(row) + '\n').join(''));
   // Bulk setup owns both sides of the commit. Rust's writer verifies the
@@ -47,6 +47,18 @@ export function writeBotShellHistory(home, conversationId, messages) {
       row.messageCount = messages.length;
       row.contentRevision = messages.length ? 1 : 0;
       row.preview.contentRevision = row.contentRevision;
+      if (continueOnPeer) {
+        // This synthetic transcript represents a conversation that already
+        // committed a first turn on the built-in engine.
+        const instanceId = 'peer-builtin';
+        row.lockedRuntime = {
+          kind: 'peer',
+          instanceId,
+          manifestId: 'peer',
+          accountScopeFingerprint: createHash('sha256').update(JSON.stringify([instanceId])).digest('hex'),
+          lockedAt: messages[0].createdAt,
+        };
+      }
     }
     return JSON.stringify(row);
   });
