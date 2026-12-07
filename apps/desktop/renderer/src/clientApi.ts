@@ -157,6 +157,7 @@ const unavailableApi: ClientApi = {
   projectAgentEnsureGlobal: unavailableMethod('projectAgentEnsureGlobal'),
   resolveChromeEndpoint: unavailableMethod('resolveChromeEndpoint'),
   preparePageCanvas: unavailableMethod('preparePageCanvas'),
+  readInlineCanvas: unavailableMethod('readInlineCanvas'),
   projectAgentWorkspaceRequest: unavailableMethod('projectAgentWorkspaceRequest'),
   onProjectAgentPresenceChanged: () => () => {},
   onProjectAgentVaultChanged: () => () => {},

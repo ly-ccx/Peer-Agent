@@ -1,0 +1,243 @@
+.peer-canvas-card,
+.peer-mermaid-card,
+.peer-canvas-popout-card {
+  width: 100%;
+  border: 1px solid var(--graphite-hairline);
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-base);
+  overflow: hidden;
+}
+
+.peer-canvas-header {
+  height: 36px;
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--menu-item-hover);
+  background: var(--paper-sunken);
+}
+
+.peer-canvas-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.peer-canvas-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--graphite-base);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.peer-canvas-file {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--graphite-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.peer-canvas-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.peer-canvas-segments {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: none;
+  border-radius: var(--ui-radius-chip);
+  background: var(--segment-track);
+}
+
+.peer-canvas-segments button,
+.peer-canvas-segment {
+  border: none;
+  background: transparent;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: calc(var(--ui-radius-chip) - 2px);
+}
+
+.peer-canvas-segments button[aria-pressed="true"],
+.peer-canvas-segment[aria-pressed="true"] {
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
+}
+
+.peer-canvas-action {
+  border: none;
+  background: transparent;
+  color: var(--graphite-soft);
+  height: 26px;
+  padding: 0 8px;
+  border-radius: calc(var(--ui-radius-chip) - 1px);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.peer-canvas-action:hover {
+  background: var(--menu-item-hover);
+  color: var(--graphite-base);
+}
+
+.peer-canvas-viewport,
+.peer-canvas-placeholder {
+  background: var(--paper-raised);
+  transition: height 180ms ease;
+}
+
+.peer-canvas-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--paper-raised);
+}
+
+.peer-canvas-footer {
+  padding: 6px 12px;
+  border-top: 1px solid var(--menu-item-hover);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--graphite-mute);
+  background: var(--paper-base);
+}
+
+.peer-canvas-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.peer-canvas-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--state-iridescent-mint);
+  display: inline-block;
+  flex: none;
+}
+
+.peer-canvas-source,
+.peer-math-fallback {
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--paper-sunken);
+  color: var(--graphite-base);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.peer-canvas-pending {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: var(--graphite-soft);
+  background: var(--paper-base);
+}
+
+.peer-canvas-oversize {
+  margin: 0;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--state-warning-soft);
+  color: var(--graphite-base);
+  font-size: 12px;
+}
+
+.peer-math-block {
+  background: color-mix(in srgb, var(--graphite-base) 3%, transparent);
+  border-radius: var(--ui-radius-control);
+  padding: 11px 16px;
+  overflow-x: auto;
+}
+
+.peer-inline-math {
+  display: inline;
+}
+
+.peer-mermaid-stage {
+  padding: 14px 16px;
+  background: var(--paper-raised);
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+
+.peer-mermaid-stage svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.peer-canvas-popout {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 100%;
+  padding: 12px;
+  background: var(--paper-base);
+}
+
+.peer-canvas-popout-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.peer-canvas-popout-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--graphite-base);
+}
+
+.peer-canvas-popout-kicker {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--graphite-soft);
+}
+
+.peer-canvas-popout-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--graphite-mute);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .peer-canvas-viewport,
+  .peer-canvas-placeholder {
+    transition: none;
+  }
+}

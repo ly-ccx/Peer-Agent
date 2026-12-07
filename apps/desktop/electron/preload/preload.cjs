@@ -336,6 +336,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
   resolveChromeEndpoint: mode => ipcRenderer.invoke('project-agent:resolve-chrome-endpoint', mode),
   preparePageCanvas: params => ipcRenderer.invoke('project-agent:prepare-page-canvas', params),
+  readInlineCanvas: params => ipcRenderer.invoke('project-agent:read-inline-canvas', params),
   projectAgentWorkspaceRequest: (method, params) => ipcRenderer.invoke('project-agent:persistent-workspace', { method, params }),
   onProjectAgentGroupChatChanged: (callback) => {
     const listener = (_event, update) => callback(update);

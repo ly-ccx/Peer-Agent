@@ -22,6 +22,8 @@ import { BOT_WORK_PANEL_MIN_WIDTH, workPanelCards, workPanelGroups, type WorkPan
 import { useBotSwitchSlot } from '../state/useBotSwitchView';
 import type { ObligationGrantView } from './ObligationGrantCard';
 import '../styles/bot-work-panel.css';
+import { closeInlineCanvasRelay, useInlineCanvasRelay } from '../../chat/components/markdown/inlineCanvasRelay';
+import { InlineCanvasPopout } from '../../chat/components/markdown/RichMediaBlocks';
 
 interface BoardActions {
   readonly onOpenTask: (id: string) => void;
@@ -115,7 +117,14 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const otherCurrent = current.filter(row => !row.matterId);
   const matterPhase = matterDetail ? (matterDetailFull ? 'full' : 'detail') : 'overview';
   const detailOpen = matterPhase !== 'overview';
-  const open = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
+  const relay = useInlineCanvasRelay();
+  const baseOpen = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
+  const open = baseOpen || (!suppressed && relay !== null);
+  const relayKey = relay ? `${relay.id}:${relay.bytes}:${relay.title}` : '';
+  useEffect(() => {
+    if (!relayKey) return;
+    onRevealWorkPanel?.();
+  }, [relayKey, onRevealWorkPanel]);
   const chooseOpen = (value: boolean) => {
     if (wide && onWidePreference) onWidePreference(value);
     else setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: value }));
@@ -135,6 +144,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const refreshLedger = () => { void ledger.reload(); void matters.reload(); };
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
+    if (relay) closeInlineCanvasRelay();
     trigger.current?.focus({ preventScroll: true });
     chooseOpen(false);
   };
@@ -272,7 +282,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }
       }}>
       <div className="bot-work-panel-stack">
-      <div className="bot-work-panel-view is-overview" inert={detailOpen || undefined} aria-hidden={detailOpen || undefined}>
+      <div className="bot-work-panel-view is-overview" inert={detailOpen || relay ? true : undefined} aria-hidden={detailOpen || relay ? true : undefined} hidden={relay ? true : undefined}>
       <header className="bot-work-panel-head">
         <div className="bot-work-panel-heading">
           <PeerIcon name="listPanel" size={15} />
@@ -320,7 +330,8 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
             workspacePath={workspacePath} query={query} i18n={i18n} />} />
       </div>
       </div>
-      <div className="bot-work-panel-view is-detail" inert={!detailOpen || undefined} aria-hidden={!detailOpen || undefined}>
+      {relay ? <InlineCanvasPopout title={relay.title} file={relay.file} html={relay.html} bytes={relay.bytes} zh={zh} onClose={closeInlineCanvasRelay} /> : null}
+      <div className="bot-work-panel-view is-detail" hidden={relay ? true : undefined} inert={!detailOpen || relay ? true : undefined} aria-hidden={!detailOpen || relay ? true : undefined}>
         {matterDetail}
       </div>
       </div>

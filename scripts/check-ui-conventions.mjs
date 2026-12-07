@@ -76,7 +76,7 @@ function isInvisibleBorder(value) {
   return /^(?:(?:0(?:px)?|none|hidden|transparent)\s*)+$|^\d+(?:\.\d+)?px\s+(?:solid|dashed)\s+transparent$/i.test(value.trim());
 }
 
-const segmentedStrokeSelector = /(?:appearance-segmented|shortcut-send-choice|security-segments|mcp-segment|usage-segment-quiet|usage-segment|workbench-diff-segmented|workbench-diff-segment|bot-tray-segments|bot-tray-seg|bot-segment-thumb|capability-tabs|skill-view-tabs|skill-sub-tabs|skill-marketplace-install-scope|pa-dropdown-tabs|pa-dropdown-tab|resource-document-modes|resource-document-mode|reasoning-request-channel-options)(?=__|--|[^\w-]|$)/;
+const segmentedStrokeSelector = /(?:appearance-segmented|shortcut-send-choice|security-segments|mcp-segment|usage-segment-quiet|usage-segment|workbench-diff-segmented|workbench-diff-segment|bot-tray-segments|bot-tray-seg|bot-segment-thumb|capability-tabs|skill-view-tabs|skill-sub-tabs|skill-marketplace-install-scope|pa-dropdown-tabs|pa-dropdown-tab|resource-document-modes|resource-document-mode|reasoning-request-channel-options|peer-canvas-segments|peer-canvas-segment)(?=__|--|[^\w-]|$)/;
 
 function isSegmentStroke(prop, value) {
   const trimmed = value.trim();
