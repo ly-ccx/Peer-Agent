@@ -992,7 +992,12 @@ const fullSuites = [
     await page.locator(BOT_DETAIL_CLOSE).click();
     report.checks.push('Bot settings opens configuration directly');
     await page.locator('.bot-settings-button').click();
-    if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    // The release packet (product-regression.mjs) captures through this mode: the connection
+    // header flow must run here too, or the release gate never sees it.
+    if (args.includes('--accessibility')) {
+      await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+      await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
+    }
     assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();

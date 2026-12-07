@@ -42,6 +42,8 @@ const requiredShots = [...recoveryShots, ...settingsFloatingShots, ...startupSho
   'work-panel-unavailable.png', 'work-panel-1600-dark.png', 'work-panel-760-light.png', 'parallel-work-1280-dark.png', 'parallel-work-760-light.png',
   'fallback-vision-1280-dark.png', 'fallback-vision-1280-light.png', 'fallback-vision-760-dark.png', 'fallback-vision-760-light.png',
   'providers-1280-dark.png', 'providers-expanded-1280-dark.png',
+  'connection-custom-headers-edit-light.png', 'connection-custom-headers-edit-dark.png', 'connection-custom-headers-edit-short.png',
+  'connection-custom-headers-connect-light.png', 'connection-custom-headers-connect-opened-by-error.png', 'connection-custom-headers-manual-scrolled.png',
   'composer-empty-1280-dark.png', 'composer-empty-1280-light.png', 'composer-empty-760-dark.png',
   'composer-multiline-760-light.png', 'composer-attachment-1280-dark.png',
   'reply-dark.png', 'reply-light.png', 'reply-narrow-quote.png', 'reply-narrow-sent.png',
