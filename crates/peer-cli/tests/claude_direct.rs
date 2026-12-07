@@ -47,12 +47,12 @@ async fn activity(client: &mut DaemonClient, data: &Path, id: &str, phase: &str)
     .unwrap_or_else(|_| panic!("no {phase} activity for {id}"))
 }
 
-async fn submit(client: &mut DaemonClient, ws: &str, id: &str) {
+async fn submit(client: &mut DaemonClient, ws: &str, conversation: &str, id: &str) {
     let result = call(
         client,
         "project.bot.submitInput",
         json!({
-            "workspaceId":ws,"inputId":id,"text":id,
+            "workspaceId":ws,"conversationId":conversation,"inputId":id,"text":id,
         }),
     )
     .await;
@@ -263,7 +263,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
     let hooks = call(&mut client, "sandbox.hooks.list", json!({})).await;
     assert_eq!(hooks["layers"].as_array().unwrap().len(), 3);
 
-    submit(&mut client, ws, "allow").await;
+    submit(&mut client, ws, conversation, "allow").await;
     let live = activity(&mut client, &data, "allow", "responding").await;
     assert_eq!(live["replyText"], "live ");
     let review = approval(&mut client, ws, conversation, &live["turnId"]).await;
@@ -295,7 +295,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
     assert_eq!(first["config"], json!(a));
     assert_cleanup(&first);
 
-    submit(&mut client, ws, "shell-denied").await;
+    submit(&mut client, ws, conversation, "shell-denied").await;
     let done = activity(&mut client, &data, "shell-denied", "done").await;
     assert_eq!(done["replyText"], "shell-denied");
     assert!(!workspace.join("shell-sentinel").exists());
@@ -317,11 +317,25 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
             .count(),
         1
     );
-    assert_cleanup(&trace(&workspace, "shell-denied"));
+    let shell_denied = trace(&workspace, "shell-denied");
+    assert_eq!(shell_denied["config"], first["config"]);
+    assert_eq!(shell_denied["session"], first["session"]);
+    assert_cleanup(&shell_denied);
 
-    submit(&mut client, ws, "deny").await;
+    // A new default applies to a new direct thread. The earlier thread stays
+    // pinned to the account that accepted its first input.
+    let new_thread = call(
+        &mut client,
+        "project.bot.newConversation",
+        json!({"workspaceId":ws,"separateThread":true}),
+    )
+    .await;
+    assert_eq!(new_thread["ok"], true, "{new_thread}");
+    let second_conversation = new_thread["conversationId"].as_str().unwrap();
+    assert_ne!(second_conversation, conversation);
+    submit(&mut client, ws, second_conversation, "deny").await;
     let live = activity(&mut client, &data, "deny", "responding").await;
-    let review = approval(&mut client, ws, conversation, &live["turnId"]).await;
+    let review = approval(&mut client, ws, second_conversation, &live["turnId"]).await;
     decide(&mut client, ws, &review, "reject").await;
     assert_eq!(
         activity(&mut client, &data, "deny", "done").await["replyText"],
@@ -334,7 +348,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
     assert_cleanup(&second);
 
     for id in ["wrong-token", "altered", "outside"] {
-        submit(&mut client, ws, id).await;
+        submit(&mut client, ws, second_conversation, id).await;
         assert_eq!(
             activity(&mut client, &data, id, "done").await["replyText"],
             "denied"
@@ -347,9 +361,9 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
         assert!(!home.join(format!("{id}.txt")).exists());
     }
 
-    submit(&mut client, ws, "cancel").await;
+    submit(&mut client, ws, second_conversation, "cancel").await;
     let live = activity(&mut client, &data, "cancel", "responding").await;
-    let _pending = approval(&mut client, ws, conversation, &live["turnId"]).await;
+    let _pending = approval(&mut client, ws, second_conversation, &live["turnId"]).await;
     let stopped = call(
         &mut client,
         "project.bot.stopResponse",
@@ -375,7 +389,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
         rebound["profile"]["runtimeBinding"]["instanceId"], "claude-a",
         "{rebound}"
     );
-    submit(&mut client, ws, "stop").await;
+    submit(&mut client, ws, conversation, "stop").await;
     let live = activity(&mut client, &data, "stop", "responding").await;
     let trace_stop = trace(&workspace, "stop");
     let start = Instant::now();
@@ -405,7 +419,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
     assert_cleanup(&stopped);
     println!("Claude Stop {elapsed:?}, no remaining helper, process, or settings file");
 
-    submit(&mut client, ws, "after-stop").await;
+    submit(&mut client, ws, conversation, "after-stop").await;
     assert_eq!(
         activity(&mut client, &data, "after-stop", "done").await["replyText"],
         "after-stop"
@@ -427,7 +441,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
         )
         .await;
         assert_eq!(policy["ok"], true, "{policy}");
-        submit(&mut client, ws, id).await;
+        submit(&mut client, ws, conversation, id).await;
         assert_eq!(
             activity(&mut client, &data, id, "done").await["replyText"],
             expected
@@ -445,10 +459,21 @@ exec /usr/bin/env python3 -I -S "${0%/*}/offline-claude.py" "$@"
         .map(|row| serde_json::from_str(row).unwrap())
         .collect();
     assert_eq!(rows.len(), 9);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["conversationId"] == conversation)
+            .count(),
+        5
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["conversationId"] == second_conversation)
+            .count(),
+        4
+    );
     for row in rows {
         assert_eq!(row["runtimeKind"], "claude_code");
         assert_eq!(row["botId"], ws);
-        assert_eq!(row["conversationId"], conversation);
         assert_eq!(row["totalTokens"], 13);
         assert_eq!(row["model"], "claude-fixture");
         assert_eq!(row["estimatedCostUsd"], 0.004);
