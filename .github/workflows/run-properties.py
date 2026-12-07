@@ -64,8 +64,9 @@ def run_rust(tier, repeat, env):
         "storage": [["property_io_"], ["property_nightly_", "--ignored"]],
     }[tier]
     # The Windows fixed run spent ~21s in the remaining real-disk and logic
-    # properties alone on rc.51. Keep a bounded margin for runner I/O variance.
-    budget = 45 if sys.platform == "win32" else 30
+    # properties alone on rc.51. Shared win32 agents later measured 65s while
+    # the tests themselves passed, so the ceiling stays above that sample.
+    budget = 90 if sys.platform == "win32" else 30
     if tier == "fixed":
         print(f"Rust L0 platform={sys.platform} budget={budget}s", flush=True)
     for _ in range(repeat):
