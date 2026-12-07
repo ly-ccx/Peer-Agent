@@ -2,7 +2,7 @@ import { useEffect, useState, type Ref, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { BotWorkSessionRow, workPanelStatusKey } from '../conversation/BotWorkSessionRow';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
-import { workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
+import { workArchiveCount, workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
 
 export function MatterWorkList({ matters, count, current, loading, available, active, selectedId, unread, i18n, more, onOpen }: {
   matters: readonly WorkPanelRow[];
@@ -48,9 +48,10 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
   </>;
 }
 
-export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, unavailable, onMore, onToggle, onChoose, renderActions, renderClassic }: {
+export function WorkHistory({ i18n, rows, knownTotal = 0, loading, open, headingRef, searchRef, unavailable, onMore, onToggle, onChoose, renderActions, renderClassic }: {
   i18n: I18nRuntime;
   rows: readonly WorkPanelRow[];
+  knownTotal?: number;
   loading: boolean;
   open: boolean;
   headingRef: Ref<HTMLElement>;
@@ -77,7 +78,7 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
     <summary ref={headingRef} className="bot-work-panel-group-heading">
       <PeerIcon name="chevronDown" size={13} />{i18n.t('projectAgent.workPanel.archive')}
       {!open && <span>{i18n.locale.startsWith('zh') ? '（已折叠）' : '(collapsed)'}</span>}
-      <span className="bot-work-panel-group-count">{rows.length}{onMore ? '+' : ''}</span>
+      <span className="bot-work-panel-group-count">{workArchiveCount(rows.length, knownTotal, Boolean(onMore))}</span>
     </summary>
     {open && <div className="bot-work-panel-rows">
       <input ref={searchRef} className="ui-input" type="search" aria-label={search} placeholder={search} value={query}

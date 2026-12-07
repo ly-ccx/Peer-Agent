@@ -9,7 +9,7 @@ import * as react from 'react';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import { canCancelTask, indexBotWork, replyTaskReferences, replyWork, workProgress } from './state/botWorkState.ts';
-import { recencyBucketOf, sidebarActiveSessionsOf, summarizeActiveSessions } from './state/botNavigationState.ts';
+import { sidebarActiveSessionsOf, summarizeActiveSessions } from './state/botNavigationState.ts';
 import type { BotListItem, BotProfile } from '@peer-agent/protocol';
 import { conversationRuntimeKind } from './state/frozenRuntime.ts';
 import { normalizeBotMessage } from './state/botConversationState.ts';
@@ -90,15 +90,6 @@ const composerImports = {
   '../state/botNavigationState': { summarizeActiveSessions },
 };
 const { ComposerTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', composerImports);
-const { TouchBarTray } = loadComponent<typeof import('./conversation/TouchBarTray')>('./conversation/TouchBarTray.tsx', {
-  '../../clientApi': { clientApi: {} },
-  '../ExecutorIcon': executors,
-  '../../ui/icons': icons,
-  '../../app/hooks/useInteractionLayer': { useInteractionLayer() {} },
-  '../state/drawerState': drawerState,
-  '../state/botNavigationState': { recencyBucketOf },
-  '../state/workerStatus': status,
-});
 const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorkingPlanStrip')>('./task-workspace/TaskWorkingPlanStrip.tsx', {
   '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
   '../../ui/icons': icons,
@@ -314,45 +305,15 @@ test('a compact row preserves the host reason for a human decision gate', () => 
   }
 });
 
-test('Bot Touch Bar keeps the compact history log and a separate disclosure glyph', () => {
-  const historyIcons = loadComponent<typeof import('../ui/icons/PeerIcon')>('../ui/icons/PeerIcon.tsx', {
-    './LUCIDE-LICENSE?raw': { default: '' },
-  });
-  const { ComposerTouchBar: HistoryTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', {
-    ...composerImports,
-    '../../ui/icons': historyIcons,
-  });
-  type TouchBarProps = import('./conversation/ComposerTouchBar').ComposerTouchBarProps;
-  const render = (HistoryTouchBar as react.MemoExoticComponent<(props: TouchBarProps) => react.ReactElement<
-    { children: react.ReactNode }
-  >>).type;
-  let trayMode: null | 'history' = null;
-  const toggles: string[] = [];
-  const props = {
-    kind: 'bot', activeTasks: [], historyTotal: 158, i18n,
-    activeTriggerRef: { current: null }, historyTriggerRef: { current: null },
-    onToggleTray(mode: 'active' | 'history') {
-      toggles.push(mode);
-      trayMode = trayMode === 'history' ? null : 'history';
-    },
-  } satisfies Omit<import('./conversation/ComposerTouchBar').BotChatTouchBarProps, 'trayMode'>;
-  assert.equal(render({ ...props, trayMode }), null, 'the idle composer leaves history to the header');
-  const activeTasks = [{ sessionId: 'run', title: 'Review', status: 'running', updatedAt: '2026-01-01' }];
-  const markupFor = (props: Parameters<typeof historyIcons.PeerIcon>[0]) => renderToStaticMarkup(createElement(historyIcons.PeerIcon, props));
-  const log = markupFor({ name: 'historyLog', size: 13 });
-  assert.ok(log.includes('d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10"'));
-  assert.notEqual(log, markupFor({ name: 'history', size: 13 }));
-  for (const [expanded, chevron] of [[false, 'chevronUp'], [true, 'chevronDown']] as const) {
-    const [, right] = react.Children.toArray(render({ ...props, activeTasks, trayMode }).props.children);
-    assert.ok(react.isValidElement<{ children: react.ReactNode }>(right));
-    const button = right.props.children;
-    assert.ok(react.isValidElement<{ onClick: () => void }>(button));
-    const contents = `${log}<span>历史任务</span><span class="bot-tb-count">158</span>${markupFor({ name: chevron, size: 12 })}`;
-    assert.ok(renderToStaticMarkup(button).includes(`aria-expanded="${expanded}">${contents}</button>`));
-    button.props.onClick();
-  }
-  assert.deepEqual(toggles, ['history', 'history']);
-  assert.equal(trayMode, null);
+test('the archived ledger uses the catalog total instead of the loaded page', () => {
+  assert.equal(workPanelState.workArchiveCount(49, 178, true), '178');
+  assert.equal(workPanelState.workArchiveCount(178, 178, false), '178');
+  assert.equal(workPanelState.workArchiveCount(49, 0, true), '49+');
+  assert.equal(workPanelState.workPanelBadgeText(3), '3');
+  assert.equal(workPanelState.workPanelBadgeText(120), '99+');
+  assert.equal(workPanelState.workPanelBadgeCount(3, 1), 3);
+  assert.equal(workPanelState.workPanelBadgeCount(0, 2), 2);
+  assert.equal(workPanelState.workPanelBadgeCount(0, 0), 0);
 });
 
 test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
@@ -396,7 +357,7 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
 });
 
-test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report from a live verifier', () => {
+test('the work panel and sidebar distinguish an awaiting report from a live verifier', () => {
   const followUp = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
   const awaiting = readDrawerSession({
     sessionId: 'awaiting', status: 'result_ready', statusLabel: '结果待确认', report: { summary: '已生成结果' },
@@ -423,15 +384,6 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
   assert.match(awaitingRow, /data-task-tone="waiting" title="[^"]*等待主机器人汇报结果"/);
   assert.doesNotMatch(awaitingRow, /motion-iridescent-flow/);
   assert.match(markup, /data-session-id="verifying" data-task-tone="active" title="[^"]*正在核对结果"[^>]*><span class="bot-subtask-glyph"/);
-
-  const tray = renderToStaticMarkup(createElement(TouchBarTray, {
-    mode: 'active', workspaceId: 'ws', botName: 'Peer', activeTasks: projection.items, historyTotalHint: 0,
-    i18n, triggerRef: { current: null }, onClose() {}, onOpenTask() {}, onCiteTask() {},
-  }));
-  assert.match(tray, /bot-tray-row-sub">等待主机器人汇报结果</);
-  assert.match(tray, /bot-tray-row-sub">正在核对结果</);
-  assert.doesNotMatch(tray, /结果待确认/);
-  assert.equal((tray.match(/class="motion-iridescent-flow"/g) ?? []).length, 1);
 });
 
 test('withdrawal uses the shared confirmation before invoking cancel and leaves live stop immediate', async () => {

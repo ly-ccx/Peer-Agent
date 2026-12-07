@@ -70,40 +70,15 @@
   background: color-mix(in srgb, var(--chrome-sunken) 78%, var(--control-composer));
 }
 
-.bot-touchbar-summary {
-  min-height: 34px;
-  padding-block: 3px;
-  background: transparent;
-}
-
-[data-theme="dark"] .bot-touchbar-summary {
-  background: transparent;
-}
-
-.bot-touchbar-summary .bot-tb-status,
 .bot-tb-status.is-static {
   height: auto;
   min-height: 26px;
   text-align: start;
 }
 
-.bot-touchbar-summary .bot-tb-status-text,
 .bot-tb-status.is-static .bot-tb-status-text {
   white-space: normal;
   text-wrap: pretty;
-}
-
-.bot-touchbar-summary .bot-tb-chip {
-  height: 26px;
-}
-
-.bot-touchbar-summary .bot-tb-chip {
-  background: transparent;
-  border-color: transparent;
-}
-
-.bot-touchbar-summary .bot-tb-chip:is(:hover, .is-open) {
-  background: var(--chrome-hover);
 }
 
 .bot-tray-row-title-line > svg {

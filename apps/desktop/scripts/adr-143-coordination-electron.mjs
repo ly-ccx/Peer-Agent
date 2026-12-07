@@ -230,7 +230,7 @@ async function watchQuietSurface() {
     const metrics = { bubbles: 0, badges: 0, focus: 0, draft: 0, scroll: 0 };
     const read = () => ({
       bubbles: [...thread.querySelectorAll('.bot-reply')].map(row => row.id + ':' + (row.dataset.turnId ?? '')).join('|'),
-      badges: document.querySelectorAll('.bot-unread,.bot-work-panel-notice').length,
+      badges: document.querySelectorAll('.bot-unread,.bot-work-panel-badge').length,
       focus: document.activeElement === input,
       draft: input.value,
       scroll: thread.scrollTop,

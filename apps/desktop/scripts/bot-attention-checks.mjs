@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { openBotListSearch } from './bot-reply-details-checks.mjs';
+import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 
 /** Production directory, IPC, input queue and real renderer on the writable Bot history. */
 export async function checkBotAttention({ page, attentionNative, until, report, captureDirectory, home, bots }) {
+  await closeCompactWorkPanel(page);
   await (await openBotListSearch(page)).fill('');
   const store = createConversationStore({ storeDir: path.join(home, 'conversations') });
   const first = bots[0], other = bots[1];

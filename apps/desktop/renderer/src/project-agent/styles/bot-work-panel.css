@@ -62,7 +62,14 @@
 .bot-profile.bot-work-panel-toggle { position: relative; border-color: transparent; background: transparent; }
 .bot-profile.bot-work-panel-toggle:hover { background: var(--control-fill-hover); }
 .bot-profile.bot-work-panel-toggle[aria-expanded="true"] { background: var(--control-fill-active); }
-.bot-work-panel-notice { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: var(--ui-radius-circle); background: var(--state-warning); }
+.bot-work-panel-badge {
+  position: absolute; top: -4px; inset-inline-end: -5px; box-sizing: border-box;
+  min-width: 15px; height: 15px; padding: 0 3px; border: 0; border-radius: var(--ui-radius-pill);
+  background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg);
+  box-shadow: 0 0 0 1.5px var(--paper-sheet);
+  font-size: 9.5px; font-weight: 600; line-height: 15px; text-align: center;
+  font-variant-numeric: tabular-nums; pointer-events: none;
+}
 .bot-work-panel-local-trigger { position: absolute; inset-inline-end: var(--space-4); top: var(--space-2); z-index: 2; }
 
 .bot-work-panel {
@@ -319,7 +326,7 @@
 }
 @media (forced-colors: active) {
   .bot-work-panel { border-color: CanvasText; }
-  .bot-work-panel-notice { background: Highlight; }
+  .bot-work-panel-badge { background: ButtonText; color: ButtonFace; box-shadow: 0 0 0 1.5px Canvas; }
 }
 
 .bot-work-panel-scroll { padding: 15px 17px 20px; }

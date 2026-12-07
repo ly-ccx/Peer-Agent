@@ -577,24 +577,6 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
     animation: none;
   }
 }
-.bot-work-primary:has(> .ws-matter-capsules) {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-}
-.ws-matter-capsules {
-  display: flex;
-  gap: 5px;
-  overflow-x: auto;
-  padding: 4px 8px;
-}
-.ws-matter-capsules button {
-  flex: none;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .ws-activity-counts {
   display: flex;
   gap: 8px;

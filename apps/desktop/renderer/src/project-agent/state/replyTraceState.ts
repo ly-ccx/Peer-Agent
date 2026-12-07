@@ -19,6 +19,8 @@ export interface TraceStep {
   readonly details?: ReplyTraceTool;
   readonly input?: ProjectAgentToolPreview;
   readonly output?: ProjectAgentToolPreview;
+  /** Present when several execution slices share one timeline. */
+  readonly segment?: number;
 }
 
 export interface ReplyTrace {
@@ -264,6 +266,7 @@ export function traceRows(steps: readonly TraceStep[], fold: boolean): TraceRow[
     burst = [];
   };
   for (const step of steps) {
+    if (burst.length && burst[0].segment !== step.segment) flush();
     if (step.kind === 'tool' && step.status === 'done' && !step.failed
       && (READ_ONLY.has(step.details?.verb ?? '') || READ_ONLY.has(step.name))) burst.push(step);
     else { flush(); rows.push(step); }

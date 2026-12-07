@@ -25,6 +25,19 @@ export async function closeCompactWorkPanel(page) {
   if (await overlay.count()) await overlay.locator('.matter-icon-button').click();
 }
 
+/** Closes a panel a sidebar task open left over the thread. A dismiss stays dismissed. */
+async function dismissWorkPanel(page) {
+  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await closeCompactWorkPanel(page);
+    const openPanel = page.locator('.bot-work-panel[aria-hidden="false"]');
+    if (await openPanel.count() && await toggle.count() && await toggle.getAttribute('aria-expanded') === 'true') await toggle.click();
+    const blocking = page.locator('.bot-work-panel-scrim[data-motion-open="true"], .bot-work-panel[aria-hidden="false"]');
+    if (!await blocking.count()) return;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+}
+
 export async function openWorkHistory(page) {
   await openWorkPanel(page);
   const archive = page.locator('.bot-work-panel .bot-work-panel-archive');
@@ -37,12 +50,30 @@ export async function openWorkHistory(page) {
 
 export async function taskEntry(page, session, { source = 'active' } = {}) {
   await closeCompactWorkPanel(page);
-  if (source === 'history') {
-    return workPanelSessionEntry(page, session, { source });
+  if (source === 'history') return workPanelSessionEntry(page, session, { source });
+  // The retired composer summary opened the task workspace. A decision row in the
+  // work panel locates that decision instead, so the sidebar subtask is the opener.
+  const selector = `.bot-sidebar-tasks button[data-session-id=${JSON.stringify(session.sessionId)}]`;
+  const row = page.locator(selector);
+  if (!await row.count()) {
+    const more = page.locator('.bot-sidebar-task-more');
+    if (await more.count() && await more.getAttribute('aria-expanded') !== 'true') await more.click();
   }
-  const trigger = page.locator('.bot-touchbar-summary .bot-tb-status');
-  if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
-  return page.locator('.bot-touchbar-tray .bot-tray-row').filter({ has: page.getByText(session.title, { exact: true }) });
+  await row.waitFor();
+  return new Proxy(row, {
+    get(target, prop, receiver) {
+      if (prop === 'then') return undefined;
+      if (prop === 'click') {
+        return async (options) => {
+          await target.click(options);
+          // The retired summary opened the task without leaving the ledger over the thread.
+          await dismissWorkPanel(page);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 export async function workPanelSessionEntry(page, session, { source = 'active' } = {}) {
