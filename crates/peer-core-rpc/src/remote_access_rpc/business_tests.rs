@@ -842,7 +842,19 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
     assert!(
         matches!(replayed,RemoteResponse::Rejected(error) if error.code == Code::BiometricAttestationReplayed)
     );
-    timeout(DEADLINE, model.continued.notified()).await.unwrap();
+    timeout(DEADLINE, async {
+        loop {
+            if let Some((method, facts)) = client.next_notification(DEADLINE).await.unwrap()
+                && method == "project.bot.activity"
+                && facts["workspaceId"] == workspace
+                && facts["activity"]["replyText"] == model::LIVE_DELTA
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("model delta must reach the host before sending Stop");
     assert_eq!(
         std::fs::read_to_string(workspace_path.path().join("d3-approved.txt")).unwrap(),
         "fixture-write-result"
@@ -878,9 +890,12 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
         "Core did not confirm the direct turn was stopped: {}",
         serde_json::to_string(&response).unwrap()
     );
-    timeout(Duration::from_millis(500), model.disconnected.notified())
-        .await
-        .expect("fixture HTTP stream did not close after Stop");
+    timeout_at(
+        start + Duration::from_millis(500),
+        model.disconnected.notified(),
+    )
+    .await
+    .expect("fixture HTTP stream did not close after Stop");
     let elapsed = start.elapsed();
     assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
     println!(
