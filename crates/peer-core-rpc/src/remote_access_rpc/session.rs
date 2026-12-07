@@ -71,7 +71,7 @@ impl RemoteAccess {
             Err(error) => return Err(error),
         };
         let id = Uuid::new_v4();
-        let _session = SessionGuard {
+        let session_guard = SessionGuard {
             sessions: &self.sessions,
             id,
         };
@@ -202,6 +202,8 @@ impl RemoteAccess {
                     Ok::<_, Error>(())
                 })
                 .await;
+                // Clear the egress reservation before maintenance observes the wake.
+                drop(session_guard);
                 self.wake.notify_one();
                 return Err(Error::Revoked);
             }
