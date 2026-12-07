@@ -1091,7 +1091,8 @@
   align-items: center;
   gap: var(--space-1);
 }
-.llm-group-actions button {
+/* Direct actions only. Nested overflow rows must not inherit this frame. */
+.llm-group-actions > button {
   padding: var(--space-1) var(--space-3);
   border-radius: var(--ui-radius-control);
   border: 1px solid var(--chrome-hairline);
@@ -1101,18 +1102,18 @@
   cursor: pointer;
   transition: opacity var(--za-motion-fast), background var(--za-motion-fast);
 }
-.llm-group-actions button:hover:not(:disabled) {
+.llm-group-actions > button:hover:not(:disabled) {
   background: var(--chrome-hairline);
 }
-.llm-group-actions button.primary {
+.llm-group-actions > button.primary {
   border-color: transparent;
   background: var(--chrome-keycap-bg);
   color: var(--chrome-keycap-fg);
 }
-.llm-group-actions button.danger:hover:not(:disabled) {
+.llm-group-actions > button.danger:hover:not(:disabled) {
   color: var(--state-danger);
 }
-.llm-group-actions button:disabled {
+.llm-group-actions > button:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }

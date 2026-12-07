@@ -136,8 +136,8 @@
   padding: 4px 7px;
 }
 
-.security-segments { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px; background: var(--paper-sunken); border-radius: var(--ui-radius-control); }
-.security-segments button[aria-pressed='true'] { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); }
+.security-segments { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; border: none; background: var(--segment-track); border-radius: var(--ui-radius-control); }
+.security-segments button[aria-pressed='true'] { border: none; background: var(--segment-active-bg); color: var(--segment-active-fg); box-shadow: var(--segment-active-shadow); font-weight: 600; }
 .security-pairing {
   display: flex;
   align-items: center;

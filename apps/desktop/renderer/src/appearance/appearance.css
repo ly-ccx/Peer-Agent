@@ -377,40 +377,6 @@
     font-family: var(--font-mono);
   }
 
-  /* 行内分段控件：哑光凹槽 + 抬起纸面选中态 */
-  .appearance-segmented {
-    @apply grid gap-1 rounded-[var(--ui-radius-control)] p-0.5;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    background: var(--paper-sunken);
-    border: 1px solid var(--chrome-hairline);
-  }
-
-  .appearance-segmented--two {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .appearance-segmented--inline {
-    min-width: 9.5rem;
-  }
-
-  .appearance-segmented button {
-    @apply rounded-[var(--ui-radius-control-compact)] px-2 py-1 text-[11px] font-medium;
-    color: var(--graphite-fade);
-    background: transparent;
-    border: 1px solid transparent;
-  }
-
-  .appearance-segmented button:hover {
-    color: var(--graphite-base);
-    background: var(--paper-hover);
-  }
-
-  .appearance-segmented button.active {
-    color: var(--chrome-keycap-fg);
-    background: var(--chrome-keycap-bg);
-    border-color: var(--chrome-keycap-border);
-  }
-
   .appearance-code-font {
     @apply grid items-center gap-2;
     grid-template-columns: minmax(0, 1fr) auto auto;
@@ -430,64 +396,6 @@
   .appearance-code-font-unit {
     @apply text-[11px];
     color: var(--graphite-mute);
-  }
-
-  /* 自绘滑块 */
-  .appearance-slider {
-    @apply relative flex items-center;
-    height: 1.25rem;
-  }
-
-  .appearance-slider input[type='range'],
-  .appearance-slider-input {
-    @apply w-full appearance-none bg-transparent;
-    --slider-pct: 0%;
-  }
-
-  .appearance-slider input[type='range']::-webkit-slider-runnable-track,
-  .appearance-slider-input::-webkit-slider-runnable-track {
-    height: 4px;
-    border-radius: var(--ui-radius-pill);
-    background: linear-gradient(
-      90deg,
-      var(--azure-seal) 0 var(--slider-pct),
-      var(--chrome-hairline) var(--slider-pct) 100%
-    );
-  }
-
-  .appearance-slider input[type='range']::-webkit-slider-thumb,
-  .appearance-slider-input::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    margin-top: -5px;
-    width: 14px;
-    height: 14px;
-    border-radius: var(--ui-radius-circle);
-    background: var(--paper-raised);
-    border: 2px solid var(--azure-seal);
-    box-shadow: var(--chrome-glass-row-shadow);
-  }
-
-  .appearance-slider input[type='range']::-moz-range-track,
-  .appearance-slider-input::-moz-range-track {
-    height: 4px;
-    border-radius: var(--ui-radius-pill);
-    background: var(--chrome-hairline);
-  }
-
-  .appearance-slider input[type='range']::-moz-range-progress,
-  .appearance-slider-input::-moz-range-progress {
-    height: 4px;
-    border-radius: var(--ui-radius-pill);
-    background: var(--azure-seal);
-  }
-
-  .appearance-slider input[type='range']::-moz-range-thumb,
-  .appearance-slider-input::-moz-range-thumb {
-    width: 14px;
-    height: 14px;
-    border-radius: var(--ui-radius-circle);
-    background: var(--paper-raised);
-    border: 2px solid var(--azure-seal);
   }
 
   .appearance-footer {
@@ -526,4 +434,131 @@
       width: 100%;
     }
   }
+}
+
+/* Unlayered so these beat .ui-choice-strip. Active segments are solid chips, not a keycap stroke. */
+.appearance-segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 3px;
+  border: none;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
+  box-shadow: none;
+}
+
+.appearance-segmented--two {
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+
+.appearance-segmented--inline {
+  min-width: 9.5rem;
+}
+
+.ui-choice-strip.appearance-segmented > button {
+  min-block-size: 0;
+  min-inline-size: 0;
+  padding: 4px 8px;
+  border: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
+  background: transparent;
+  box-shadow: none;
+  color: var(--graphite-soft);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  outline: none;
+}
+
+.ui-choice-strip.appearance-segmented > button:hover:not(:disabled):not(.active):not([aria-checked='true']) {
+  background: transparent;
+  color: var(--graphite-base);
+}
+
+.ui-choice-strip.appearance-segmented > button:is(.active, [aria-checked='true'], [aria-selected='true']) {
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
+  font-weight: 600;
+  outline: none;
+}
+
+.ui-choice-strip.appearance-segmented > button:focus {
+  outline: none;
+}
+
+.ui-choice-strip.appearance-segmented > button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+}
+
+.appearance-slider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 1.25rem;
+  --slider-pct: 0%;
+}
+
+.appearance-slider input[type='range'],
+.appearance-slider-input {
+  width: 100%;
+  appearance: none;
+  background: transparent;
+  accent-color: var(--slider-fill);
+}
+
+.appearance-slider input[type='range']::-webkit-slider-runnable-track,
+.appearance-slider-input::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--ui-radius-pill);
+  background: linear-gradient(
+    90deg,
+    var(--slider-fill) 0%,
+    var(--slider-fill) var(--slider-pct),
+    var(--slider-track) var(--slider-pct),
+    var(--slider-track) 100%
+  );
+}
+
+.appearance-slider input[type='range']::-webkit-slider-thumb,
+.appearance-slider-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  margin-top: -5.5px;
+  width: 15px;
+  height: 15px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--slider-thumb);
+  border: 1px solid var(--slider-thumb-border);
+  box-shadow: var(--slider-thumb-shadow);
+}
+
+.appearance-slider input[type='range']::-moz-range-track,
+.appearance-slider-input::-moz-range-track {
+  height: 4px;
+  border: none;
+  border-radius: var(--ui-radius-pill);
+  background: var(--slider-track);
+}
+
+.appearance-slider input[type='range']::-moz-range-progress,
+.appearance-slider-input::-moz-range-progress {
+  height: 4px;
+  border: none;
+  border-radius: var(--ui-radius-pill);
+  background: var(--slider-fill);
+}
+
+.appearance-slider input[type='range']::-moz-range-thumb,
+.appearance-slider-input::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--slider-thumb);
+  border: 1px solid var(--slider-thumb-border);
+  box-shadow: var(--slider-thumb-shadow);
 }

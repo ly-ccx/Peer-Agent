@@ -819,29 +819,39 @@
 .shortcut-send-choice {
   display: flex;
   flex: none;
-  gap: var(--space-1);
-  padding: var(--space-1);
-  border: 1px solid var(--chrome-hairline);
+  gap: 2px;
+  padding: 3px;
+  border: none;
   border-radius: var(--ui-radius-control);
-  background: var(--paper-sunken);
+  background: var(--segment-track);
 }
 
-.shortcut-send-choice button {
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid transparent;
-  border-radius: var(--ui-radius-control-compact);
+.shortcut-send-choice.ui-choice-strip > button {
+  padding: 4px 8px;
+  border: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
   background: transparent;
+  box-shadow: none;
   color: var(--graphite-soft);
-  font: 600 0.76rem/1.4 var(--font-mono);
+  font: 500 0.76rem/1.4 var(--font-mono);
   cursor: pointer;
+  outline: none;
 }
 
-.shortcut-send-choice button:hover { background: var(--chrome-hover); }
-.shortcut-send-choice button.active {
-  border-color: var(--chrome-keycap-border);
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
-  box-shadow: var(--chrome-keycap-shadow);
+.shortcut-send-choice.ui-choice-strip > button:hover:not(:disabled):not(.active):not([aria-checked='true']) {
+  background: transparent;
+  color: var(--graphite-base);
+}
+.shortcut-send-choice.ui-choice-strip > button:is(.active, [aria-checked='true']) {
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
+  font-weight: 600;
+}
+.shortcut-send-choice.ui-choice-strip > button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
 }
 
 .shortcut-reference {

@@ -188,19 +188,29 @@
   display: flex;
   flex: none;
   gap: 2px;
-  padding: 2px;
-  border-radius: var(--ui-radius-row);
-  background: var(--paper-sunken);
+  padding: 3px;
+  border: none;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
 }
 
-.usage-segment button { padding: 5px 11px; }
+.usage-segment button { padding: 5px 11px; border: none; box-shadow: none; border-radius: calc(var(--ui-radius-control) - 3px); }
 
 .usage-segment button:hover { color: var(--graphite-base); }
 
-.usage-segment button[aria-pressed='true'],
+.usage-segment button[aria-pressed='true'] {
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
+  font-weight: 600;
+}
+
 .usage-tabs button[aria-selected='true'] {
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
+  border: none;
+  box-shadow: none;
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
   font-weight: 600;
 }
 
@@ -213,8 +223,10 @@
 }
 
 .usage-segment-quiet button[aria-pressed='true'] {
-  background: var(--paper-raised);
-  color: var(--graphite-base);
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .usage-summary {

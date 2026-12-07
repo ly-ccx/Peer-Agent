@@ -143,6 +143,17 @@
   --control-fill: #EFEFF2;
   --control-fill-active: #DCDCE2;
   --control-fill-hover: #E6E6EB;
+  /* Segmented selection is a solid paper chip on a soft track, never a keycap stroke. */
+  --segment-track: rgba(20, 22, 26, 0.065);
+  --segment-active-bg: var(--paper-raised);
+  --segment-active-fg: var(--graphite-base);
+  --segment-active-shadow: 0 1px 2px rgba(15, 18, 24, 0.09);
+  --menu-item-hover: rgba(20, 22, 26, 0.055);
+  --slider-track: var(--control-fill);
+  --slider-fill: var(--graphite-base);
+  --slider-thumb: var(--paper-raised);
+  --slider-thumb-border: rgba(26, 27, 30, 0.18);
+  --slider-thumb-shadow: 0 1px 2px rgba(15, 18, 24, 0.16);
 
   /* ─── Graphite 文字阶（纯中性石墨，0% 脏偏色）─── */
   --graphite-base: #1A1B1E;
@@ -561,6 +572,16 @@
   --control-fill: #28282D;
   --control-fill-active: #3A3A41;
   --control-fill-hover: #313137;
+  --segment-track: rgba(255, 255, 255, 0.075);
+  --segment-active-bg: var(--control-fill-hover);
+  --segment-active-fg: var(--graphite-base);
+  --segment-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --menu-item-hover: rgba(255, 255, 255, 0.07);
+  --slider-track: rgba(255, 255, 255, 0.14);
+  --slider-fill: var(--graphite-soft);
+  --slider-thumb: var(--chrome-keycap-bg);
+  --slider-thumb-border: rgba(255, 255, 255, 0.42);
+  --slider-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
 
   --graphite-base: #F2F3F5;
   --graphite-base-hover: #DCE0E6;

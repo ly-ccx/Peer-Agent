@@ -59,8 +59,8 @@
   .capability-tabs {
     @apply grid h-10 w-full max-w-[420px] auto-cols-fr grid-flow-col gap-1 p-1;
     border-radius: var(--ui-radius-panel);
-    background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--segment-track);
+    border: none;
   }
 
   .capability-tabs-row {
@@ -79,9 +79,9 @@
   }
 
   .capability-tabs button.active {
-    color: var(--chrome-keycap-fg);
-    background: var(--chrome-keycap-bg);
-    box-shadow: var(--chrome-keycap-shadow);
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    box-shadow: var(--segment-active-shadow);
   }
 
   .capability-sections {
@@ -395,23 +395,27 @@
 
   .skill-sub-tabs {
     @apply flex h-9 items-center gap-1 rounded-[var(--ui-radius-control)] p-1;
-    background: var(--control-fill);
+    background: var(--segment-track);
+    border: none;
     width: fit-content;
   }
 
   .skill-sub-tabs button {
     @apply min-w-0 rounded-[var(--ui-radius-control)] px-4 py-1.5 text-[13px] font-medium;
+    border: none;
+    box-shadow: none;
     color: var(--graphite-soft);
   }
 
   .skill-sub-tabs button:hover {
     color: var(--graphite-base);
-    background: var(--paper-hover);
   }
 
   .skill-sub-tabs button.active {
-    color: var(--chrome-keycap-fg);
-    background: var(--chrome-keycap-bg);
+    border: none;
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    box-shadow: var(--segment-active-shadow);
   }
 
   .skill-toolbar {
@@ -1205,8 +1209,8 @@
   .skill-view-tabs {
     @apply mb-0 inline-flex w-fit p-1;
     border-radius: var(--ui-radius-panel);
-    background: var(--paper-sunken);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--segment-track);
+    border: none;
   }
   .skill-view-tabs button {
     @apply rounded-[var(--ui-radius-control)] border-0 bg-transparent px-4 py-2 text-[13px] font-medium;
@@ -1216,9 +1220,9 @@
     color: var(--graphite-base);
   }
   .skill-view-tabs button.active {
-    color: var(--graphite-base);
-    background: var(--paper-raised);
-    box-shadow: var(--chrome-glass-row-shadow);
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    box-shadow: var(--segment-active-shadow);
   }
   /* 搜索/分类/同步与顶部「市场/已安装」同一行右侧 */
   .skill-marketplace-toolbar {
@@ -1354,10 +1358,10 @@
     @apply flex min-w-0 max-w-full flex-wrap items-center gap-2;
   }
   .skill-marketplace-install-scope {
-    @apply inline-flex max-w-full shrink-0 items-center gap-1 rounded-[var(--ui-radius-pill)] p-1;
+    @apply inline-flex max-w-full shrink-0 items-center gap-1 rounded-[var(--ui-radius-control)] p-1;
     width: fit-content;
-    background: var(--paper-sunken);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--segment-track);
+    border: none;
   }
   .skill-marketplace-install-scope button {
     @apply min-w-0 text-[12px] font-medium transition-colors;
@@ -1658,9 +1662,10 @@
 }
 
 .capability-tabs.ui-choice-strip > button:is([aria-selected='true'], .active) {
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
-  box-shadow: var(--chrome-keycap-shadow);
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .skill-view-tabs.ui-choice-strip > button {
@@ -1670,9 +1675,10 @@
 }
 
 .skill-view-tabs.ui-choice-strip > button:is([aria-selected='true'], .active) {
-  background: var(--paper-raised);
-  color: var(--graphite-base);
-  box-shadow: var(--chrome-glass-row-shadow);
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .capability-tabs-row .skill-upload-btn.ui-button {
@@ -1690,19 +1696,30 @@
   border-color: var(--chrome-hairline-strong);
 }
 
+.skill-marketplace-install-scope.ui-choice-strip {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: none;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
+}
 .skill-marketplace-install-scope.ui-choice-strip > button {
   padding: var(--space-1) var(--space-3);
-  border-radius: var(--ui-radius-pill);
+  border: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
   color: var(--graphite-soft);
   background: transparent;
+  box-shadow: none;
 }
 .skill-marketplace-install-scope.ui-choice-strip > button:hover:not(:disabled) {
   color: var(--graphite-base);
 }
 .skill-marketplace-install-scope.ui-choice-strip > button[aria-checked="true"] {
-  color: var(--chrome-keycap-fg);
-  background: var(--chrome-keycap-bg);
-  box-shadow: var(--chrome-keycap-shadow);
+  border: none;
+  color: var(--segment-active-fg);
+  background: var(--segment-active-bg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .skill-marketplace-workspace-dropdown .pa-dropdown-item-hint {

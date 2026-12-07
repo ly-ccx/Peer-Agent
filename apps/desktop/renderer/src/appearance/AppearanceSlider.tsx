@@ -5,8 +5,8 @@ import { useId } from 'react';
  *
  * 设计取舍：底层仍用原生 <input type="range"> 承载交互与无障碍（键盘、
  * 屏幕阅读器、ARIA 值语义都免费获得），但用 CSS 完全接管 track / thumb 的
- * 外观：填充进度轨道用 `--slider-pct` 变量驱动，圆形 thumb + hover/focus 反馈
- * 由 appearance.css 统一定义，随主题 token（--za-accent 等）浅深自适应。
+ * 外观：填充进度轨道用 `--slider-pct` 变量驱动。圆柄和轨道由 appearance.css
+ * 使用中性 --slider-* token，Paper 与 Obsidian 都不引入蓝色。
  *
  * 组件本身不持有状态，value / onChange 全由调用方受控，保证与设置双向同步不变。
  */

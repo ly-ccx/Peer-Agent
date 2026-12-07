@@ -94,7 +94,11 @@
 .reasoning-request-channel-options {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  padding: 3px;
+  border: none;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
 }
 
 .reasoning-request-channel-options button {
@@ -105,8 +109,9 @@
   min-width: 0;
   height: 24px;
   padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--ui-radius-control);
+  border: none;
+  box-shadow: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
   background: transparent;
   color: color-mix(in srgb, var(--graphite-mute) 84%, transparent);
   font: inherit;
@@ -118,7 +123,7 @@
 
 .reasoning-request-channel-options button:hover:not(:disabled):not(.is-active) {
   color: var(--graphite-base);
-  background: color-mix(in srgb, var(--graphite-mute) 6%, transparent);
+  background: transparent;
 }
 
 .reasoning-request-channel-options button svg {
@@ -127,15 +132,17 @@
 }
 
 .reasoning-request-channel-options button.is-active {
+  border: none;
   color: var(--graphite-base);
-  background: color-mix(in srgb, var(--graphite-mute) 8%, transparent);
-  border-color: color-mix(in srgb, var(--graphite-mute) 8%, transparent);
+  background: var(--segment-active-bg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .reasoning-request-channel-options button.is-fast.is-active {
-  color: var(--azure-seal);
-  background: color-mix(in srgb, var(--azure-seal) 9%, transparent);
-  border-color: color-mix(in srgb, var(--azure-seal) 12%, transparent);
+  border: none;
+  color: var(--segment-active-fg);
+  background: var(--segment-active-bg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .reasoning-request-channel-options button:active:not(:disabled) {
