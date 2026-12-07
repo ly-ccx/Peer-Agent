@@ -284,6 +284,7 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.sessions'
   | 'projectAgent.usageQuota.settings'
   | 'projectAgent.usageQuota.refresh'
+  | 'projectAgent.usageQuota.resetRemaining'
   | 'projectAgent.usageQuota.refreshing'
   | 'projectAgent.usageQuota.stale'
   | 'projectAgent.usageQuota.close'
@@ -2546,6 +2547,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.sessions': '{count} 个会话',
     'projectAgent.usageQuota.settings': '完整统计与预算',
     'projectAgent.usageQuota.refresh': '刷新配额',
+    'projectAgent.usageQuota.resetRemaining': '距离额度重置剩余时间',
     'projectAgent.usageQuota.refreshing': '正在读取…',
     'projectAgent.usageQuota.stale': '上次读取的数据，请刷新',
     'projectAgent.usageQuota.close': '关闭',
@@ -4501,6 +4503,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.sessions': '{count} sessions',
     'projectAgent.usageQuota.settings': 'Full statistics and budgets',
     'projectAgent.usageQuota.refresh': 'Refresh quotas',
+    'projectAgent.usageQuota.resetRemaining': 'Time remaining until the quota resets',
     'projectAgent.usageQuota.refreshing': 'Reading…',
     'projectAgent.usageQuota.stale': 'Showing the last read. Refresh for updates.',
     'projectAgent.usageQuota.close': 'Close',

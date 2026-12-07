@@ -345,27 +345,57 @@
 
 .usage-quota-item-status {
   display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 0 6px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 16px;
   color: var(--graphite-soft);
-  font-size: 11px;
+  font-size: 11.5px;
+  line-height: 1;
 }
 
 .usage-quota-state,
 .usage-quota-reset {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  flex-shrink: 0;
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
 }
 
-.usage-quota-state { color: var(--usage-tone-ink, var(--graphite-soft)); font-weight: 500; }
+.usage-quota-state {
+  gap: 5px;
+  color: var(--usage-tone-ink, var(--graphite-soft));
+  font-weight: 500;
+}
+
+.usage-quota-reset {
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
 .usage-quota-state > i {
-  width: 5px;
-  height: 5px;
+  display: block;
+  width: 6px;
+  height: 6px;
   flex: none;
+  margin: 0;
   border-radius: var(--ui-radius-circle);
   background: var(--usage-tone, var(--graphite-fade));
+}
+
+.usage-quota-reset .peer-icon {
+  display: block;
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  color: var(--graphite-soft);
+}
+
+.usage-quota-item-status small {
+  font-size: 11.5px;
+  line-height: 1;
 }
 
 .usage-quota-opt-in {
