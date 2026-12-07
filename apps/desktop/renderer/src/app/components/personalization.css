@@ -29,8 +29,8 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
-  padding: 14px 16px;
+  gap: var(--space-1);
+  padding: 11px 14px;
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-inset);
   background: var(--paper-base);
@@ -66,52 +66,11 @@
   min-width: 0;
 }
 
-.personalization-style-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.personalization-style-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--ui-radius-control-compact);
-  background: var(--control-fill);
-  color: var(--graphite-soft);
-  transition:
-    background var(--za-motion-fast) var(--za-ease-standard),
-    color var(--za-motion-fast) var(--za-ease-standard);
-}
-
-.personalization-style-card[aria-checked='true'] .personalization-style-icon {
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
-}
-
 .personalization-style-title {
   color: var(--graphite-base);
   font-size: var(--ui-font-body);
   font-weight: 600;
   line-height: 1.35;
-}
-
-.personalization-style-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  padding: 2px 8px;
-  border-radius: var(--ui-radius-pill);
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
 }
 
 .personalization-style-desc {
@@ -121,35 +80,17 @@
   line-height: 1.5;
 }
 
-.personalization-style-sample {
-  margin: var(--space-1) 0 0;
-  padding: 8px 10px;
-  border-radius: var(--ui-radius-control-compact);
-  background: var(--paper-sunken);
-  color: var(--graphite-soft);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.personalization-style-card[aria-checked='true'] .personalization-style-sample {
-  background: var(--paper-raised);
-  color: var(--graphite-base);
-}
-
 .personalization-style-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  margin-top: var(--space-3);
   color: var(--graphite-soft);
   font-size: var(--ui-font-meta);
   line-height: 1.5;
 }
 
-.personalization-style-foot p {
-  margin: 0;
-}
+.personalization-style-foot:not(:empty) { margin-top: var(--space-3); }
 
 .personalization-inline-status {
   display: inline-flex;
@@ -239,7 +180,7 @@
 .personalization-textarea {
   box-sizing: border-box;
   width: 100%;
-  min-height: 168px;
+  min-height: 104px;
   padding: 12px 14px;
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-inset);
@@ -255,7 +196,7 @@
 }
 
 .personalization-textarea::placeholder {
-  color: var(--graphite-fade);
+  color: var(--graphite-soft);
 }
 
 .personalization-textarea:hover:not(:disabled):not(:focus) {
@@ -326,7 +267,7 @@
 }
 
 .personalization-count {
-  color: var(--graphite-fade);
+  color: var(--graphite-soft);
   font-variant-numeric: tabular-nums;
 }
 
@@ -374,3 +315,28 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.settings-flat-page .personalization-group > .frost-group-content { padding-inline: 0; }
+.personalization-legacy-rules { margin-block-start: var(--space-4); }
+.personalization-legacy-copy { flex: 1 1 32ch; min-width: 0; }
+.personalization-legacy-copy h3 { margin: 0 0 var(--space-1); color: var(--graphite-base); font-size: var(--ui-font-control); }
+.personalization-legacy-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  margin-block-start: var(--space-2);
+}
+.personalization-legacy-rules .personalization-textarea { flex: 1 0 100%; }
+.settings-user-memory {
+  border-top: 1px solid var(--chrome-hairline);
+  padding-block-start: var(--space-4);
+}
+.settings-memory-header { display: flex; flex-wrap: wrap; gap: var(--space-3); justify-content: space-between; align-items: flex-start; }
+.settings-memory-header h2 { margin: 0; font-size: .875rem; font-weight: 600; }
+.settings-memory-header p { margin: var(--space-1) 0 0; color: var(--graphite-soft); font-size: var(--ui-font-caption); }
+.settings-user-memory .bot-memory-settings-card { border: 0; border-radius: 0; background: transparent; }
+.settings-user-memory .bot-memory-setting-row { padding-inline: 0; }
+.settings-user-memory .bot-memory-section { padding-inline: 0; }

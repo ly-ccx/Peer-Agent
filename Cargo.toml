@@ -3,12 +3,17 @@ members = [
   "crates/peer-credential-helper",
   "crates/peer-protocol",
   "crates/peer-browser",
+  "crates/peer-computer-use",
   "crates/peer-tui",
   "crates/peer-cli",
   "crates/peer-store",
   "crates/peer-runtime",
+  "crates/peer-sandbox",
   "crates/peer-project-agent",
   "crates/peer-core-rpc",
+  "crates/peer-relay",
+  "crates/peer-mobile-ffi",
+  "crates/peer-client-core",
 ]
 resolver = "3"
 

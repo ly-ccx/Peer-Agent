@@ -7,6 +7,7 @@ import type { BotWorkPanelGitView } from './useBotWorkPanelGitStatus';
 
 type Details = Awaited<ReturnType<ClientApi['projectAgentGet']>>;
 export interface BotSwitchSections {
+  threadRuntime: import('@peer-agent/protocol').DirectConversationRuntime;
   detail: Pick<Details, 'path' | 'pathExists' | 'item' | 'profile' | 'modelOptions' | 'modelViews'>;
   timeline: ConversationWindow;
   cards: readonly Record<string, unknown>[];
@@ -62,7 +63,9 @@ export function isBotDisplayInvalidation(code: string | undefined) {
 }
 
 /** One renderer's data-root lifetime. Requests belong to a slot generation, even when its view unmounts. */
-export function createBotSwitchViewCache() {
+export function createBotSwitchViewCache(byConversation = false) {
+  const keyOf = ({ workspaceId, conversationId }: BotSwitchIdentity) => byConversation
+    ? JSON.stringify([workspaceId, conversationId]) : workspaceId;
   const slots = new Map<string, BotSwitchSlot>();
   const create = (identity: BotSwitchIdentity): BotSwitchSlot => {
     const { workspaceId } = identity;
@@ -75,7 +78,7 @@ export function createBotSwitchViewCache() {
       sections = { ...sections, [section]: record };
       notify();
     };
-    const alive = () => slots.get(workspaceId) === slot;
+    const alive = () => slots.get(keyOf(identity)) === slot;
     const removeGeometry = () => conversationReadingMemory.delete(slot.readingIdentity());
     const clear = () => {
       removeGeometry();
@@ -124,7 +127,7 @@ export function createBotSwitchViewCache() {
           },
           fail(code?: string) {
             if (!current()) return;
-            if (isBotDisplayInvalidation(code)) { evict(workspaceId); return; }
+            if (isBotDisplayInvalidation(code)) { evict(keyOf(identity)); return; }
             update(section, { value: previous?.value, bytes: previous?.bytes ?? 0, revision: ticket, phase: 'errored' });
           },
         };
@@ -145,15 +148,16 @@ export function createBotSwitchViewCache() {
     create,
     get: (workspaceId: string) => slots.get(workspaceId),
     lookup(identity: BotSwitchIdentity) {
-      const slot = slots.get(identity.workspaceId);
+      const slot = slots.get(keyOf(identity));
       return slot && slot.conversationId === identity.conversationId ? slot : undefined;
     },
     retained: () => [...slots.values()],
     visit(slot: BotSwitchSlot) {
-      const previous = slots.get(slot.workspaceId);
-      if (previous && previous !== slot) evict(slot.workspaceId);
-      slots.delete(slot.workspaceId);
-      slots.set(slot.workspaceId, slot);
+      const key = keyOf(slot);
+      const previous = slots.get(key);
+      if (previous && previous !== slot) evict(key);
+      slots.delete(key);
+      slots.set(key, slot);
       while (slots.size > BOT_SWITCH_LIMIT) evict(slots.keys().next().value!);
     },
     evict,
@@ -169,6 +173,7 @@ export function createBotSwitchViewCache() {
 }
 
 export const botSwitchViewCache = createBotSwitchViewCache();
+export const directConversationViewCache = createBotSwitchViewCache(true);
 
 /** Drop the anchor before declining an oversized latest page. Never truncate a displayed message. */
 export function boundedConversationWindow(window: ConversationWindow): ConversationWindow | undefined {

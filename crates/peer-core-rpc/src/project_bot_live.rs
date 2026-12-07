@@ -257,6 +257,20 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
     else {
         return Ok(ok_fail("INVALID_WORKSPACE"));
     };
+    if params["separateThread"] == true {
+        let target = match params.get("targetInstanceId") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(id) => Some(id),
+                None => return Ok(ok_fail("INVALID_INPUT")),
+            },
+        };
+        return Ok(ctx
+            .project_host
+            .host()
+            .create_direct_thread(workspace, target)
+            .unwrap_or_else(conversation_runtime_error));
+    }
     match ctx.project_host.host().new_conversation(workspace) {
         Ok(result) => {
             if result.created {
@@ -268,6 +282,56 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
         }
         Err(error) => Ok(ok_fail(error.code)),
     }
+}
+
+fn conversation_runtime_error(error: peer_project_agent::ProjectError) -> Value {
+    let mut response = json!({"ok":false,"code":error.code,"message":error.detail});
+    if error.code == "CONVERSATION_RUNTIME_LOCKED"
+        && let Ok(Value::Object(detail)) = serde_json::from_str(&error.detail)
+    {
+        response
+            .as_object_mut()
+            .expect("runtime error object")
+            .extend(detail);
+    }
+    response
+}
+
+pub fn handle_conversation_handoff_preview(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let Ok(request) =
+        serde_json::from_value::<peer_project_agent::ConversationHandoffRequest>(params)
+    else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    Ok(ctx
+        .project_host
+        .host()
+        .preview_conversation_handoff(&request)
+        .unwrap_or_else(conversation_runtime_error))
+}
+
+pub fn handle_conversation_handoff_commit(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let Ok(request) =
+        serde_json::from_value::<peer_project_agent::ConversationHandoffRequest>(params)
+    else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    let result = ctx
+        .project_host
+        .host()
+        .commit_conversation_handoff(&request)
+        .unwrap_or_else(conversation_runtime_error);
+    if result["ok"] == true {
+        ctx.project_host
+            .emit_conversation_changed(&request.workspace_id, None);
+    }
+    Ok(result)
 }
 
 pub fn handle_global_preferences(ctx: &ServerContext) -> Result<Value, RpcError> {
@@ -791,6 +855,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         let conversation = binding.conversation_id.as_str();
         if surface != "tui"
             || matter_id.is_some()
+            || !params["conversationId"].is_null()
             || answer_to.is_some()
             || input_id != peer_protocol::browser::attach_input_id(selection)
             || !host
@@ -834,11 +899,22 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         history_snapshot_id: None,
         history_confirmed: None,
     };
+    let conversation_id = match params.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if matter_id.is_none() && is_valid_workspace_id(id) => {
+            Some(id.as_str())
+        }
+        _ => return Ok(ok_fail("INVALID_INPUT")),
+    };
     let input_result = match matter_id {
         Some(id) => {
             host.submit_matter_input_with_runtime(&input_request, id, runtime_override.as_ref())
         }
-        None => host.submit_user_input_with_runtime(&input_request, runtime_override.as_ref()),
+        None => host.submit_conversation_input(
+            &input_request,
+            conversation_id,
+            runtime_override.as_ref(),
+        ),
     };
     let input = match input_result {
         Ok(i) => i,
@@ -858,6 +934,9 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 // A write or fsync error may occur after recording the original
                 // identity. Keep the caller's receipt uncertain and retryable.
                 return Ok(ok_fail("INPUT_QUEUE_UNAVAILABLE"));
+            }
+            if err.code.starts_with("CONVERSATION_") || err.code.starts_with("HANDOFF_") {
+                return Ok(conversation_runtime_error(err));
             }
             let code = if matches!(
                 err.code,
@@ -1226,18 +1305,19 @@ pub async fn handle_request_claim_closure(
         .get("sessionId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !is_valid_workspace_id(workspace_id) || session_id.trim().is_empty() {
+    let claim_id = params["claimId"].as_str().filter(|id| !id.is_empty());
+    if !is_valid_workspace_id(workspace_id) || (session_id.trim().is_empty() == claim_id.is_none())
+    {
         return Ok(ok_fail("invalid_input"));
     }
     let host = ctx.project_host.host();
-    if host
+    let Some(profile) = host
         .profiles()
         .read(workspace_id)
         .filter(BotProfile::is_active)
-        .is_none()
-    {
+    else {
         return Ok(ok_fail("claim_not_found"));
-    }
+    };
     if ensure_lease_for_mutation(ctx, workspace_id).is_err() {
         return Ok(ok_fail("obligation_unavailable"));
     }
@@ -1246,6 +1326,26 @@ pub async fn handle_request_claim_closure(
     }
 
     let svc = host.obligation_service();
+    if let Some(claim_id) = claim_id {
+        let Some(parent) = profile.agent_conversation_id.as_deref() else {
+            return Ok(ok_fail("obligation_unavailable"));
+        };
+        let requested = match svc
+            .request_legacy_claim_closure(workspace_id, parent, claim_id)
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => return Ok(ok_fail(err.code)),
+        };
+        if requested["ok"] == true {
+            ctx.project_host.emit_obligation_grants(json!({
+                "workspaceId": workspace_id,
+                "grantId": requested["grantId"],
+            }));
+            ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+        }
+        return Ok(requested);
+    }
     let inspected = match svc
         .inspect_async(workspace_id, None, &[session_id.to_owned()], &[])
         .await
@@ -1389,7 +1489,19 @@ pub async fn handle_decide_approval(
         .await
 }
 
-async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub(crate) async fn handle_remote_approval(
+    ctx: &ServerContext,
+    params: Value,
+    authorize: impl FnOnce(&Value) -> Result<Value, &'static str>,
+) -> Result<Value, RpcError> {
+    vault_approval::decide_remote(ctx, params, authorize).await
+}
+
+async fn decide_approval_legacy(
+    ctx: &ServerContext,
+    params: Value,
+    expected: Option<&Value>,
+) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -1421,6 +1533,10 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
         Some(row) => row,
         None => return Ok(ok_fail("NOT_FOUND")),
     };
+
+    if expected.is_some_and(|expected| expected != &current) {
+        return Ok(ok_fail("APPROVAL_STALE_REVISION"));
+    }
 
     if decision == "approved"
         && upload_approval(&current)

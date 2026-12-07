@@ -7,7 +7,7 @@ use peer_protocol::presence::{
     SnapshotPresence,
 };
 use peer_store::{
-    ApprovalStore, ConversationStore, StoreError,
+    ApprovalStore, ConversationStore, SourceRevision, StoreError,
     matter::{MatterStore, MatterStoreError},
     presence::PresenceReads,
 };
@@ -32,10 +32,17 @@ struct Entry {
     sent: Option<(Instant, PresenceSnapshot)>,
 }
 
+struct RecentTurn {
+    conversation: String,
+    source: (SourceRevision, [SourceRevision; 2]),
+    completion: Option<(String, i64)>,
+}
+
 #[derive(Default)]
 struct Queue {
     dirty: HashSet<String>,
     entries: HashMap<String, Entry>,
+    recent_turns: HashMap<String, RecentTurn>,
     next_revision: u64,
 }
 
@@ -73,6 +80,7 @@ impl Presence {
             return;
         }
         let Some(mut projection) = projected else {
+            queue.recent_turns.remove(workspace);
             if let Some(existing) = queue.entries.get_mut(workspace) {
                 existing.projection.snapshot.activity_summary.clear();
             }
@@ -84,6 +92,57 @@ impl Presence {
         queue
             .entries
             .insert(workspace.to_owned(), Entry { projection, sent });
+    }
+
+    fn recent_turn_completion(
+        &self,
+        workspace: &str,
+        history: &ConversationStore,
+        conversation: &str,
+    ) -> Option<(String, i64)> {
+        let observe = || {
+            Some((
+                history.history_index_revision().ok()?,
+                history.history_body_revision(conversation).ok()?,
+            ))
+        };
+        let source = observe();
+        if let Some(source) = &source
+            && let Ok(queue) = self.queue.lock()
+            && let Some(cached) = queue.recent_turns.get(workspace)
+            && cached.conversation == conversation
+            && &cached.source == source
+        {
+            return cached.completion.clone();
+        }
+        let mut rows = history
+            .read_recent_committed_by_kind(conversation, "agent_turn", 1, 1024 * 1024)
+            .ok()?;
+        let completion = rows.pop().and_then(|turn| {
+            if turn["meta"]["diagnosticTiming"]["completedForPresence"] != true {
+                return None;
+            }
+            Some((
+                format!("turn:{}", turn["turnId"].as_str()?),
+                turn["createdAt"].as_str().and_then(parse_iso_ms)?,
+            ))
+        });
+        // An empty observation is reusable too, but never after an unreadable
+        // or changing source. The committed history stays authoritative.
+        if let Some(source) = source
+            && observe().as_ref() == Some(&source)
+            && let Ok(mut queue) = self.queue.lock()
+        {
+            queue.recent_turns.insert(
+                workspace.to_owned(),
+                RecentTurn {
+                    conversation: conversation.to_owned(),
+                    source,
+                    completion: completion.clone(),
+                },
+            );
+        }
+        completion
     }
 
     fn snapshot_for(&self, workspace: &str) -> Option<PresenceSnapshot> {
@@ -378,7 +437,11 @@ impl ProjectHostRuntime {
             .active_turns
             .lock()
             .is_ok_and(|turns| turns.contains_key(&workspace));
-        let sessions = self.host.supervisor().list_sessions(&workspace);
+        let catalog = self.host.supervisor().projected_delegated_summaries();
+        let sessions: Vec<_> = catalog
+            .iter()
+            .filter(|session| session.workspace_id == workspace)
+            .collect();
         let mut runs = HashSet::new();
         let mut pending = HashSet::new();
         let mut blocked = self.host.failure_hold(&workspace).is_some()
@@ -446,21 +509,12 @@ impl ProjectHostRuntime {
         }
         blocked |= matters.blocked;
         let completion = if pending.is_empty() && !blocked && !active_turn && runs.is_empty() {
-            let latest_turn = profile.agent_conversation_id.and_then(|conversation| {
-                ConversationStore::new(&self.data_home)
-                    .read_recent_committed_by_kind(&conversation, "agent_turn", 1, 1024 * 1024)
-                    .ok()?
-                    .pop()
-            });
-            let turn_completion = latest_turn.as_ref().and_then(|turn| {
-                (turn["meta"]["diagnosticTiming"]["completedForPresence"] == true)
-                    .then(|| {
-                        Some((
-                            format!("turn:{}", turn["turnId"].as_str()?),
-                            turn["createdAt"].as_str().and_then(parse_iso_ms)?,
-                        ))
-                    })
-                    .flatten()
+            let turn_completion = profile.agent_conversation_id.and_then(|conversation| {
+                self.presence.recent_turn_completion(
+                    &workspace,
+                    &ConversationStore::new(&self.data_home),
+                    &conversation,
+                )
             });
             let matter_completion = matters
                 .completion
@@ -613,6 +667,47 @@ pub(crate) fn mark_read(ctx: &ServerContext, params: Value) -> Result<Value, Rpc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presence_refreshes_a_cached_turn_when_committed_history_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("conversations");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(
+            directory.join("index.jsonl"),
+            "{\"id\":\"chat\",\"messageCount\":1,\"contentRevision\":1}\n",
+        )
+        .unwrap();
+        let body = directory.join("chat.jsonl");
+        let history = ConversationStore::new(temp.path());
+        let presence = Presence::new();
+        let write_turn = |completed| {
+            let row = json!({
+                "id": "one", "kind": "agent_turn", "role": "assistant", "turnId": "turn-one",
+                "createdAt": "2026-12-07T00:00:00Z",
+                "meta": {"diagnosticTiming": {"completedForPresence": completed}}
+            });
+            std::fs::write(&body, format!("{row}\n")).unwrap();
+        };
+        let read = || presence.recent_turn_completion("bot", &history, "chat");
+
+        write_turn(false);
+        assert_eq!(read(), None);
+        assert!(
+            presence
+                .queue
+                .lock()
+                .unwrap()
+                .recent_turns
+                .contains_key("bot")
+        );
+        write_turn(true);
+        let time = parse_iso_ms("2026-12-07T00:00:00Z").unwrap();
+        assert_eq!(read(), Some(("turn:turn-one".into(), time)));
+        assert_eq!(read(), Some(("turn:turn-one".into(), time)));
+        std::fs::write(&body, "invalid history\n").unwrap();
+        assert_eq!(read(), None);
+    }
 
     fn observation(state: PresenceState, count: u64) -> Projection {
         Projection {

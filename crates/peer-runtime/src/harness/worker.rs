@@ -1,0 +1,344 @@
+//! One admitted attempt on a managed checkout. Bridge providers own their
+//! respective calls and return an observation only after the host settles it.
+use super::*;
+use crate::{
+    CancellationToken, conversation_host::DirectTurnToolExecutor, manifest::FrozenRuntimeInstance,
+    providers::CapabilityProvider,
+};
+use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind};
+use std::path::Path;
+
+pub struct WorkerTransport<'a> {
+    pub home: &'a Path,
+    pub cwd: &'a Path,
+    pub instance: &'a FrozenRuntimeInstance,
+    pub binding: &'a RuntimeBinding,
+    pub permissions: RuntimePermissionTranslator,
+}
+
+pub enum WorkerObservation {
+    Text(String),
+    Thinking(String),
+    Tool {
+        id: String,
+        name: String,
+        state: String,
+    },
+}
+
+pub enum WorkerBridge {
+    Codex(CodexApprovalBridge),
+    Claude(ClaudeApprovalBridge),
+    Acp(AcpApprovalBridge),
+}
+
+impl WorkerBridge {
+    pub fn new(kind: RuntimeKind) -> Result<Self, &'static str> {
+        match kind {
+            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::default())),
+            RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
+            RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
+            RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
+        }
+    }
+
+    pub fn projection(&self) -> (Vec<String>, Box<dyn CapabilityProvider>) {
+        match self {
+            Self::Codex(bridge) => (
+                CodexApprovalBridge::capabilities().into(),
+                Box::new(bridge.clone()),
+            ),
+            Self::Claude(bridge) => (
+                ClaudeApprovalBridge::capabilities().into(),
+                Box::new(bridge.clone()),
+            ),
+            Self::Acp(bridge) => (AcpApprovalBridge::capabilities().into(), bridge.provider()),
+        }
+    }
+}
+
+pub struct WorkerEpisode<'a, 'host> {
+    pub tools: &'a mut DirectTurnToolExecutor<'host>,
+    pub identity: RuntimeFrozenIdentity,
+    pub transcript: HarnessTranscript,
+    pub prompt: &'a str,
+    pub cancel: &'a CancellationToken,
+    pub authority: &'a (dyn Fn() -> bool + Send + Sync),
+    pub freeze: &'a mut (dyn FnMut(&RuntimeFrozenIdentity) -> Result<(), &'static str> + Send),
+    pub observe: &'a mut (dyn FnMut(WorkerObservation) + Send),
+}
+
+pub enum WorkerCompletion {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl WorkerTransport<'_> {
+    pub async fn run(
+        &self,
+        bridge: &WorkerBridge,
+        episode: WorkerEpisode<'_, '_>,
+    ) -> Result<WorkerCompletion, &'static str> {
+        let (authority, cancel) = (episode.authority, episode.cancel);
+        let mut pending = Box::pin(async {
+            let mut clock = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                clock.tick().await;
+                if !authority() {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        });
+        let run = async {
+            match bridge {
+                WorkerBridge::Codex(bridge) => Box::pin(self.codex(bridge, episode)).await,
+                WorkerBridge::Claude(bridge) => Box::pin(self.claude(bridge, episode)).await,
+                WorkerBridge::Acp(bridge) => Box::pin(self.acp(bridge, episode)).await,
+            }
+        };
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            _ = &mut pending => run.await,
+        }
+    }
+
+    async fn codex(
+        &self,
+        bridge: &CodexApprovalBridge,
+        mut episode: WorkerEpisode<'_, '_>,
+    ) -> Result<WorkerCompletion, &'static str> {
+        let mut lease = tokio::select! {
+            _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
+            result = CodexLease::acquire(self.home, self.cwd, self.instance, self.binding,
+                self.permissions.peer_native()) => result.map_err(|error| error.code)?,
+        };
+        let driver = lease.driver();
+        let run = async {
+            let opened = driver
+                .drive(CodexOperation::Open {
+                    model: self.binding.model.clone(),
+                    resume: None,
+                })
+                .await?;
+            let CodexObservation::Thread { model, effort, .. } = opened else {
+                return Err("runtime_invalid_frame");
+            };
+            episode.identity.model = Some(model);
+            episode.identity.effort = episode.identity.effort.or(effort);
+            (episode.freeze)(&episode.identity)?;
+            if episode.cancel.is_cancelled() {
+                return Ok(WorkerCompletion::Cancelled);
+            }
+            driver
+                .drive(CodexOperation::Start {
+                    identity: Box::new(episode.identity),
+                    transcript: Box::new(episode.transcript),
+                    input: episode.prompt.to_owned(),
+                })
+                .await?;
+            loop {
+                let event = tokio::select! {
+                    _ = episode.cancel.cancelled() => {
+                        driver.cancel_turn().await?;
+                        return Ok(WorkerCompletion::Cancelled);
+                    },
+                    event = drive_managed_engine(episode.tools, driver.drive(CodexOperation::Next)) => event?,
+                };
+                match event {
+                    CodexObservation::Completed { status, .. } => {
+                        return Ok(match status.as_str() {
+                            "completed" => WorkerCompletion::Completed,
+                            "interrupted" => WorkerCompletion::Cancelled,
+                            _ => WorkerCompletion::Failed,
+                        });
+                    }
+                    CodexObservation::Delta(text) => {
+                        (episode.observe)(WorkerObservation::Text(text))
+                    }
+                    CodexObservation::ReasoningSummaryDelta { delta, .. } => {
+                        (episode.observe)(WorkerObservation::Thinking(delta));
+                    }
+                    CodexObservation::Approval { ticket, item, .. } => {
+                        if let Some(event) = bridge
+                            .review(driver, episode.tools, ticket, item, episode.cancel)
+                            .await?
+                        {
+                            Self::observe_codex_tool(event, episode.observe);
+                        }
+                    }
+                    event => Self::observe_codex_tool(event, episode.observe),
+                }
+            }
+        }
+        .await;
+        revoke_managed_launch();
+        lease.finish(false).await?;
+        run
+    }
+
+    fn observe_codex_tool(event: CodexObservation, observe: &mut dyn FnMut(WorkerObservation)) {
+        if let CodexObservation::Item { completed, item } = event
+            && let Some(name @ ("fileChange" | "commandExecution")) = item["type"].as_str()
+            && let Some(id) = item["id"].as_str()
+        {
+            observe(WorkerObservation::Tool {
+                id: id.into(),
+                name: format!("codex.{name}"),
+                state: if completed { "completed" } else { "running" }.into(),
+            });
+        }
+    }
+
+    async fn claude(
+        &self,
+        bridge: &ClaudeApprovalBridge,
+        episode: WorkerEpisode<'_, '_>,
+    ) -> Result<WorkerCompletion, &'static str> {
+        let mut driver = tokio::select! {
+            _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
+            result = async {
+                let launch = admit_claude_instance(self.instance, self.binding).await.map_err(|error| error.code)?;
+                ClaudeStreamJsonDriver::connect_worker(launch, self.instance, self.cwd, self.home, self.permissions).await
+            } => result?,
+        };
+        let mut observe = |event| match event {
+            ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
+            ClaudeObservation::Thinking { text, .. } => {
+                (episode.observe)(WorkerObservation::Thinking(text))
+            }
+            ClaudeObservation::ToolProposed { id, name } => {
+                (episode.observe)(WorkerObservation::Tool {
+                    id,
+                    name: name.into(),
+                    state: "running".into(),
+                })
+            }
+            ClaudeObservation::ToolResult {
+                id,
+                name,
+                succeeded,
+            } => (episode.observe)(WorkerObservation::Tool {
+                id,
+                name: name.into(),
+                state: if succeeded { "completed" } else { "failed" }.into(),
+            }),
+            _ => {}
+        };
+        let run = async {
+            (episode.freeze)(&episode.identity)?;
+            if episode.cancel.is_cancelled() {
+                return Ok(WorkerCompletion::Cancelled);
+            }
+            driver
+                .start(episode.identity, episode.transcript, episode.prompt)
+                .await?;
+            loop {
+                match drive_managed_engine(episode.tools, driver.next(episode.cancel)).await? {
+                    ClaudeObservation::Completed { success, result } => {
+                        if let Some(text) = result {
+                            observe(ClaudeObservation::Text(text));
+                        }
+                        return Ok(if success {
+                            WorkerCompletion::Completed
+                        } else {
+                            WorkerCompletion::Failed
+                        });
+                    }
+                    ClaudeObservation::Approval(request) => {
+                        bridge
+                            .review(
+                                &mut driver,
+                                episode.tools,
+                                *request,
+                                episode.cancel,
+                                episode.authority,
+                                &mut observe,
+                            )
+                            .await?;
+                    }
+                    observation => observe(observation),
+                }
+            }
+        }
+        .await;
+        revoke_managed_launch();
+        driver.stop().await?;
+        run
+    }
+
+    async fn acp(
+        &self,
+        bridge: &AcpApprovalBridge,
+        mut episode: WorkerEpisode<'_, '_>,
+    ) -> Result<WorkerCompletion, &'static str> {
+        let mut lease = tokio::select! {
+            _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
+            result = AcpLease::acquire(self.home, self.cwd, self.instance, self.binding) => result?,
+        };
+        let driver = lease.driver();
+        let run = async {
+            let opened = driver.open(None, episode.identity.model.as_deref()).await?;
+            episode.identity.model = opened.model;
+            (episode.freeze)(&episode.identity)?;
+            if episode.cancel.is_cancelled() {
+                return Ok(WorkerCompletion::Cancelled);
+            }
+            driver
+                .start(episode.identity, episode.transcript, episode.prompt)
+                .await?;
+            loop {
+                let event = tokio::select! {
+                    _ = episode.cancel.cancelled() => {
+                        driver.cancel().await?;
+                        return Ok(WorkerCompletion::Cancelled);
+                    },
+                    event = drive_managed_engine(episode.tools, driver.next()) => event?,
+                };
+                match event {
+                    AcpEvent::Completed { reason } => {
+                        return Ok(match reason.as_str() {
+                            "end_turn" => WorkerCompletion::Completed,
+                            "cancelled" => WorkerCompletion::Cancelled,
+                            _ => WorkerCompletion::Failed,
+                        });
+                    }
+                    AcpEvent::Permission(request) => {
+                        for event in bridge
+                            .review(
+                                driver,
+                                episode.tools,
+                                request,
+                                self.permissions.generic_acp(),
+                                episode.cancel,
+                            )
+                            .await?
+                        {
+                            Self::observe_acp(event, episode.observe);
+                        }
+                    }
+                    event => Self::observe_acp(event, episode.observe),
+                }
+            }
+        }
+        .await;
+        revoke_managed_launch();
+        lease.finish(false).await?;
+        run
+    }
+
+    fn observe_acp(event: AcpEvent, observe: &mut dyn FnMut(WorkerObservation)) {
+        match event {
+            AcpEvent::Text(text) => observe(WorkerObservation::Text(text)),
+            AcpEvent::Thought(text) => observe(WorkerObservation::Thinking(text)),
+            AcpEvent::Tool { id, update } => observe(WorkerObservation::Tool {
+                id,
+                name: "acp.tool".into(),
+                state: update["status"].as_str().unwrap_or("running").into(),
+            }),
+            _ => {}
+        }
+    }
+}

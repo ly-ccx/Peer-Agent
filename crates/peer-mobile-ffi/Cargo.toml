@@ -1,0 +1,30 @@
+[package]
+name = "peer-mobile-ffi"
+version = "0.1.0-rc.54"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "peer-mobile-bindgen"
+path = "src/bin/bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+async-trait = "0.1"
+uuid = { version = "=1.18.1", features = ["v4"] }
+zeroize = "1"
+peer-client-core = { path = "../peer-client-core" }
+thiserror = "2"
+serde_json.workspace = true
+uniffi = { version = "=0.31.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+peer-client-core = { path = "../peer-client-core", features = ["test-fixtures"] }
+tempfile = "3.23.0"

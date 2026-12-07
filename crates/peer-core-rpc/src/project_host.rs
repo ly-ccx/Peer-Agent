@@ -21,7 +21,7 @@ use crate::{
 use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
-    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    input_delivery::{InputDeliveryBlocker, InputDeliveryStage, account_admission_code},
     is_valid_workspace_id, needs_recovery_attention, now_iso,
     supervisor::frozen_worker_selection,
 };
@@ -1612,6 +1612,22 @@ impl ProjectHostRuntime {
                 }
             }
             Err(err) => {
+                if self.host.holds_lease(workspace_id) {
+                    for session in self
+                        .host
+                        .supervisor()
+                        .pending_external_worker_launches(workspace_id)
+                    {
+                        self.spawn_worker_session(workspace_id, &session);
+                    }
+                }
+                if account_admission_code(err.code).is_some() {
+                    // The input host owns backoff and the single thread-scoped receipt.
+                    self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Execution]);
+                    self.emit_conversation_changed(workspace_id, None);
+                    self.emit_changed(vec![workspace_id.to_owned()]);
+                    return;
+                }
                 if !turn_cancel.is_cancelled()
                     && !matches!(
                         err.code,
@@ -1625,6 +1641,7 @@ impl ProjectHostRuntime {
                         InputDeliveryStage::Execution
                     };
                     self.block_delivery(workspace_id, stage, err.code);
+                    self.pause_after_failure(workspace_id);
                     if self
                         .host
                         .record_host_input_failure(workspace_id, err.code)
@@ -1801,10 +1818,18 @@ impl ProjectHostRuntime {
         else {
             return;
         };
-        match self
-            .load_worker_model(workspace_id, &plan["delegationOrigin"], cancel)
-            .await
-        {
+        let external = matches!(
+            plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["kind"].as_str(),
+            Some("codex" | "claude_code" | "acp"),
+        );
+        let loaded = if external {
+            Ok(None)
+        } else {
+            self.load_worker_model(workspace_id, &plan["delegationOrigin"], cancel)
+                .await
+                .map(Some)
+        };
+        match loaded {
             Ok(worker_model) => {
                 let verifier_model = self
                     .load_model_for_role(workspace_id, "verifier", cancel)
@@ -1847,16 +1872,34 @@ impl ProjectHostRuntime {
                     live_approvals: Arc::clone(&self.live_approvals),
                     shutdown: cancel.clone(),
                 };
-                if let Err(err) = Box::pin(self.host.run_promoted_session(
-                    workspace_id,
-                    session_id,
-                    &worker_model,
-                    verifier_model.as_ref(),
-                    &mut permission,
-                    peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
-                    cancel,
-                ))
-                .await
+                let result = if let Some(worker_model) = worker_model {
+                    Box::pin(self.host.run_promoted_session(
+                        workspace_id,
+                        session_id,
+                        &worker_model,
+                        verifier_model.as_ref(),
+                        &mut permission,
+                        peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
+                        cancel,
+                    ))
+                    .await
+                } else {
+                    let mut permission = DirectApprovalPermissionInput {
+                        data_home: self.data_home.clone(),
+                        workspace_id: workspace_id.to_owned(),
+                        approvals: Arc::clone(&self.live_approvals),
+                        peer: self.peer.clone(),
+                    };
+                    Box::pin(self.host.run_promoted_external_worker(
+                        workspace_id,
+                        session_id,
+                        verifier_model.as_ref(),
+                        &mut permission,
+                        cancel,
+                    ))
+                    .await
+                };
+                if let Err(err) = result
                     && !cancel.is_cancelled()
                     && !matches!(
                         err.code,
@@ -1912,15 +1955,18 @@ impl ProjectHostRuntime {
             .profiles()
             .read_strict(workspace)
             .map_err(|e| e.code.to_owned())?;
-        let requested = prepared
-            .and_then(|p| p.first_runtime_override())
-            .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
-        if let (Some(delivery), Some(cid)) = (prepared, conversation)
-            && let Some(frozen) = delivery
+        let frozen = if let (Some(delivery), Some(cid)) = (prepared, conversation) {
+            delivery
                 .frozen_input_runtime(self.host.conversations(), cid)
-                .map_err(|e| e.code.to_owned())?
-        {
-            if frozen.run_runtime_kind == RuntimeKind::Codex {
+                .map_err(|error| error.code.to_owned())?
+        } else {
+            None
+        };
+        if let Some(frozen) = &frozen {
+            if matches!(
+                frozen.run_runtime_kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+            ) {
                 return Ok(None);
             }
             if frozen.run_runtime_kind != RuntimeKind::Peer {
@@ -1928,13 +1974,14 @@ impl ProjectHostRuntime {
             }
             let id = frozen
                 .model_provider_id
+                .clone()
                 .ok_or_else(|| RoleLoadFailure::Model("frozen_model_unavailable".into()))?;
             let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
             let model = if let Some(loader) = &self.model_loader {
                 loader(
                     self.data_home.clone(),
                     Some(id.clone()),
-                    frozen.effort,
+                    frozen.effort.clone(),
                     false,
                     cancel.clone(),
                 )
@@ -1948,7 +1995,53 @@ impl ProjectHostRuntime {
             };
             return Ok(Some(model));
         }
-        if requested.is_some_and(|binding| binding.kind == RuntimeKind::Codex) {
+        if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref()) {
+            match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
+                Ok(Some(selected))
+                    if matches!(
+                        selected.binding.kind,
+                        RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Ok(Some(selected)) if selected.binding.kind != RuntimeKind::Peer => {
+                    return Err(RoleLoadFailure::Runtime(
+                        peer_runtime::harness::RuntimeDenied {
+                            code: "runtime_execution_driver_pending",
+                            role: peer_runtime::harness::HarnessRole::Direct,
+                            kind: selected.binding.kind,
+                            version: None,
+                            blockers: vec![],
+                        },
+                    ));
+                }
+                Err(error) => {
+                    return Err(RoleLoadFailure::Runtime(
+                        peer_runtime::harness::RuntimeDenied {
+                            code: error.code,
+                            role: peer_runtime::harness::HarnessRole::Direct,
+                            kind: delivery
+                                .first_runtime_override()
+                                .or(profile.runtime_binding.as_ref())
+                                .map_or(RuntimeKind::Peer, |binding| binding.kind),
+                            version: None,
+                            blockers: vec![],
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        } else if profile
+            .as_ref()
+            .and_then(|profile| profile.runtime_binding.as_ref())
+            .is_some_and(|binding| {
+                matches!(
+                    binding.kind,
+                    RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+                )
+            })
+        {
             return Ok(None);
         }
         self.prepare_role_model(
@@ -2000,7 +2093,7 @@ impl ProjectHostRuntime {
         } else {
             saved
         };
-        if !legacy && !has_identity {
+        if !legacy && !has_identity && !origin["workerRuntimeSelection"].is_object() {
             let profile = self
                 .host
                 .profiles()
@@ -2939,12 +3032,15 @@ mod yielded_turn_tests {
         let snap = peer_store::ConversationStore::new(home.path())
             .read_committed(&conv_id, None, 1024 * 1024)
             .unwrap();
-        assert!(
-            snap.history
-                .messages
-                .iter()
-                .any(|m| m["meta"]["diagnosticTiming"]["outcome"] == "stopped")
-        );
+        let stopped = snap
+            .history
+            .messages
+            .iter()
+            .find(|row| row["meta"]["diagnosticTiming"]["outcome"] == "stopped")
+            .expect("the stopped continuation settles an agent turn");
+        assert_eq!(stopped["meta"]["workTrace"]["previousTurnId"], turn);
+        assert_eq!(stopped["meta"]["workTrace"]["summary"]["steps"], 14);
+        assert_eq!(stopped["meta"]["workTrace"]["summary"]["failures"], 0);
         assert!(
             runtime
                 .host

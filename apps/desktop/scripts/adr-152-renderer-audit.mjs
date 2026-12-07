@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { electronTestWindowPath } from './electron-test-launch.mjs';
-import { buildLegacyComponentFixture } from './shared-ui-convention-checks.mjs';
+import { buildResourceComponentFixture } from './shared-ui-convention-checks.mjs';
 
 const idleMs = 8_000;
 const categories = ['blink', 'cc', 'gpu', 'viz', 'devtools.timeline',
@@ -72,14 +72,14 @@ async function applyTheme(page, theme) {
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
 }
 
-export async function auditAdr152Renderer({ app, page, report, directory, classicFixture, themes = ['light', 'dark'] }) {
+export async function auditAdr152Renderer({ app, page, report, directory, uiFixture, themes = ['light', 'dark'] }) {
   const samples = {};
   report.adr152Renderer = {
     samples, idleMs, gpu: 'Chromium compositor draw events, not hardware counters',
     font: 'Chromium font shaping events in the selected trace categories',
     cpu: 'Electron OS process CPU seconds / elapsed seconds, as percent of one core',
     precision: 'Report retains Electron CPU counter precision and elapsed milliseconds',
-    preview: 'Production ArtifactList in an isolated fixture window',
+    preview: 'Production Diff file preview in an isolated fixture window',
   };
   const composer = page.locator('.bot-composer textarea');
   const thread = page.locator('.bot-thread');
@@ -118,7 +118,7 @@ export async function auditAdr152Renderer({ app, page, report, directory, classi
   }
   if (themes.length === 2) assert.notEqual(samples.light.rendered.background, samples.dark.rendered.background);
 
-  const url = await buildLegacyComponentFixture({ captureDirectory: directory, classicFixture });
+  const url = await buildResourceComponentFixture({ captureDirectory: directory, uiFixture });
   const opened = app.waitForEvent('window');
   await app.evaluate(({ app, BrowserWindow }, { url, modulePath }) => {
     const { setupElectronFixtureWindows } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
@@ -129,10 +129,8 @@ export async function auditAdr152Renderer({ app, page, report, directory, classi
   }, { url, modulePath: electronTestWindowPath });
   const previewPage = await opened;
   try {
-    const disclosure = previewPage.locator('.task-artifacts-summary');
-    const anchor = previewPage.locator('.task-artifact-name').first();
-    const portal = previewPage.locator('.task-artifact-preview-portal');
-    await disclosure.press('Enter');
+    const anchor = previewPage.locator('.diff-file-index-row').filter({ hasText: 'new-name.ts' });
+    const portal = previewPage.locator('.diff-file-preview-portal');
     for (const theme of themes) {
       await applyTheme(previewPage, theme);
       await anchor.hover();
@@ -143,7 +141,7 @@ export async function auditAdr152Renderer({ app, page, report, directory, classi
       });
       const style = await portal.evaluate(node => {
         const box = node.getBoundingClientRect();
-        const surface = getComputedStyle(node, '::before');
+        const surface = getComputedStyle(node.querySelector('.diff-file-preview'));
         return {
           visible: box.width > 0 && box.height > 0 && box.right <= innerWidth && box.bottom <= innerHeight,
           background: surface.backgroundColor,

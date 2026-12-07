@@ -6,10 +6,7 @@ const contextSource = readFileSync(new URL('./WorkbenchContext.tsx', import.meta
 const resizeSource = readFileSync(new URL('../app/hooks/usePointerResize.ts', import.meta.url), 'utf8');
 const panelSource = readFileSync(new URL('./WorkbenchPanel.tsx', import.meta.url), 'utf8');
 const workbenchStyles = readFileSync(new URL('../styles/workbench.css', import.meta.url), 'utf8');
-const classicStyles = readFileSync(new URL('../styles/classic-shell.css', import.meta.url), 'utf8');
-const sidebarStyles = readFileSync(new URL('../styles/sidebar.css', import.meta.url), 'utf8');
-const stylesEntry = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
-const drawerStyles = readFileSync(new URL('../styles/task-overview.css', import.meta.url), 'utf8');
+const drawerStyles = readFileSync(new URL('./resource-workspace.css', import.meta.url), 'utf8');
 
 function withoutLayerBlocks(css: string): string {
   const source = css.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -67,17 +64,8 @@ describe('workbench maximize behavior', () => {
     assert.match(panelSource, /dataset\.workbenchResizing = 'true'/);
     assert.match(panelSource, /delete document\.documentElement\.dataset\.workbenchResizing/);
     assert.match(panelSource, /delete resizer\.dataset\.active/);
-    assert.match(classicStyles, /data-workbench-resizing='true'\] \.app-layout/);
     assert.match(workbenchStyles, /data-workbench-resizing='true'\] \.workbench-panel/);
     assert.match(workbenchStyles, /data-workbench-resizing='true'\] \.browser-webview/);
-    assert.match(sidebarStyles, /data-workbench-resizing='true'\] \.app-layout/);
-  });
-
-  it('lets the root sidebar and chat yield while the workbench occupies the full content area', () => {
-    assert.match(classicStyles, /:root\[data-workbench-maximized='true'\] \.app-layout/);
-    assert.match(classicStyles, /grid-template-columns:\s*0 minmax\(0, 0\) minmax\(0, 1fr\)/);
-    assert.match(classicStyles, /\.app-layout > :not\(\.workbench-panel\)[\s\S]*visibility:\s*hidden/);
-    assert.match(workbenchStyles, /\.workbench-panel--maximized[\s\S]*width:\s*100% !important/);
   });
 
   it('keeps the Goal portal scroll chain unlayered so goal-panel.css cannot collapse the overflow port', () => {
@@ -103,26 +91,6 @@ describe('workbench maximize behavior', () => {
     );
   });
 
-  it('keeps the maximize grid unlayered so sidebar collapse and expand cannot pin the workbench width', () => {
-    const unlayeredWorkbench = withoutLayerBlocks(classicStyles);
-    const unlayeredSidebar = withoutLayerBlocks(sidebarStyles);
-
-    assert.match(
-      unlayeredWorkbench,
-      /:root\[data-workbench-maximized='true'\] \.app-layout \{\s*grid-template-columns:\s*0 minmax\(0, 0\) minmax\(0, 1fr\);/,
-    );
-    assert.match(
-      unlayeredSidebar,
-      /\.app-layout \{[\s\S]*?grid-template-columns:[\s\S]*?var\(--za-workbench-current-width, 0px\);/,
-    );
-    assert.match(
-      unlayeredSidebar,
-      /:root\[data-sidebar-collapsed='true'\]:not\(\[data-workbench-maximized='true'\]\) \.app-layout \{\s*grid-template-columns:\s*0 minmax\(0, 1fr\) var\(--za-workbench-current-width, 0px\);/,
-    );
-    assert.match(stylesEntry, /@import "\.\/styles\/workbench\.css"/);
-    assert.doesNotMatch(stylesEntry, /@import "\.\/styles\/sidebar\.css"/);
-  });
-
   it('applies the same yielding behavior inside conversation drawers', () => {
     assert.match(drawerStyles, /conversation-chat-drawer-shell:has\(> \.workbench-panel--maximized\)/);
     assert.match(drawerStyles, /conversation-chat-drawer__body[\s\S]*display:\s*none/);
@@ -133,10 +101,6 @@ describe('workbench maximize behavior', () => {
     assert.match(
       drawerStyles,
       /\.conversation-chat-drawer \{[\s\S]*?border-radius:\s*var\(--ui-radius-modal\) 0 0 var\(--ui-radius-modal\);/,
-    );
-    assert.match(
-      drawerStyles,
-      /\.conversation-result-drawer \{[\s\S]*?border-radius:\s*var\(--ui-radius-modal\) 0 0 var\(--ui-radius-modal\);/,
     );
   });
 });

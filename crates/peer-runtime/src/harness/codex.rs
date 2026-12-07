@@ -1,4 +1,7 @@
-use super::{cli_resolve::ResolvedLaunch, process::ManagedCli};
+use super::{
+    cli_resolve::ResolvedLaunch,
+    process::{ManagedCli, PROBE_CLEANUP_BUDGET},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -42,10 +45,24 @@ pub(super) async fn handshake(
         .unwrap_or_default();
     driver
         .cli
-        .stop()
+        .stop_with_budget(PROBE_CLEANUP_BUDGET)
         .await
         .map_err(|_| "runtime_stop_unconfirmed")?;
     Ok(models)
+}
+
+pub(super) async fn inspect(
+    launch: &ResolvedLaunch,
+    dir: &Path,
+) -> Result<
+    (
+        CodexModels,
+        peer_protocol::runtime_harness::RuntimeCapabilities,
+    ),
+    &'static str,
+> {
+    let (handshake, schema) = tokio::join!(handshake(launch, dir), schema(launch, dir));
+    Ok((handshake?, schema?))
 }
 
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
@@ -82,6 +99,7 @@ pub(super) async fn schema(
         std::time::Duration::from_millis(3_000),
         1024,
         "runtime_schema_unavailable",
+        super::process::CliEnvironment::Native,
     )
     .await?;
     let verified = |filename: &str, required: &[&str]| {
@@ -401,10 +419,40 @@ impl CodexAppServerHarness {
         cwd: &Path,
         access: LocalAccessLevel,
         binding: &peer_protocol::runtime_harness::RuntimeBinding,
+        admitted: super::AdmittedCodexLaunch,
     ) -> Result<Self, &'static str> {
-        use super::cli_resolve::{self, EngineCli};
-        let launch = cli_resolve::resolve(EngineCli::Codex).await?;
-        let mut cli = ManagedCli::spawn_production(&launch, &["app-server", "--stdio"], cwd)
+        let launch = admitted.0;
+        let gateway = super::launch_resources::gateway_environment();
+        let mut args = vec!["app-server", "--stdio"];
+        let base = gateway
+            .iter()
+            .find(|(key, _)| key == "OPENAI_BASE_URL")
+            .map(|(_, url)| format!("model_providers.peer_gateway.base_url={url:?}"));
+        if let Some(base) = base.as_deref() {
+            args.extend([
+                "-c",
+                "model_provider=\"peer_gateway\"",
+                "-c",
+                "model_providers.peer_gateway.name=\"Peer gateway\"",
+                "-c",
+                base,
+                "-c",
+                "model_providers.peer_gateway.env_key=\"OPENAI_API_KEY\"",
+                "-c",
+                "model_providers.peer_gateway.wire_api=\"responses\"",
+            ]);
+        }
+        let control_url = super::launch_resources::control_endpoint()
+            .map(|url| format!("mcp_servers.peer_control.url={url:?}"));
+        if let Some(control_url) = control_url.as_deref() {
+            args.extend([
+                "-c",
+                control_url,
+                "-c",
+                "mcp_servers.peer_control.bearer_token_env_var=\"PEER_CONTROL_MCP_TOKEN\"",
+            ]);
+        }
+        let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         Self::initialize(&mut cli).await?;
@@ -413,13 +461,40 @@ impl CodexAppServerHarness {
             model: binding.model.clone(),
             effort: binding.effort.clone(),
         });
-        harness.sandbox = match access {
-            LocalAccessLevel::RestrictedLocal | LocalAccessLevel::AskBeforeLocal => {
-                Sandbox::ReadOnly
-            }
-            LocalAccessLevel::SessionLocal | LocalAccessLevel::FullLocal => Sandbox::WorkspaceWrite,
+        harness.sandbox = match super::RuntimePermissionTranslator::from(access)
+            .codex()
+            .sandbox
+        {
+            "workspace-write" => Sandbox::WorkspaceWrite,
+            _ => Sandbox::ReadOnly,
         };
         Ok(harness)
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.cli.pid()
+    }
+
+    pub(super) async fn stop_process(&mut self) -> Result<(), &'static str> {
+        self.poisoned = true;
+        self.cli
+            .stop()
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")
+    }
+
+    pub(super) fn reset_for_reuse(&mut self) -> bool {
+        if self.poisoned
+            || self.turn.is_some()
+            || self.attempt.is_some()
+            || self.pending.is_some()
+            || !self.frames.is_empty()
+        {
+            return false;
+        }
+        self.thread = None;
+        self.model = None;
+        true
     }
 
     async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
@@ -799,7 +874,7 @@ impl CodexAppServerHarness {
                             && item["changes"].as_array().is_some_and(|v| !v.is_empty())
                     }
                 });
-                let unique = self.seen.len() < 512 && self.seen.insert(id.to_string());
+                let unique = self.seen.insert(id.to_string());
                 if !matches
                     || !observed
                     || !unique

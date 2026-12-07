@@ -5,10 +5,11 @@ use crate::{
     capability::ProviderPermission,
     input_diagnostic::{InputDiagnostic, PrepareError},
     providers::{EffectOutcome, interaction},
+    sandbox_runtime::{HookPhase, LifecycleIdentity, RuntimeSandboxFacade},
     tool_result_content::{ArchivePolicy, archive},
     turn_loop::ToolStep,
 };
-use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool};
+use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool, ExecutionResourceScope};
 use peer_store::HostToolEvidence;
 use sha2::{Digest, Sha256};
 
@@ -57,6 +58,7 @@ pub(super) struct ToolSettlement {
     grant: ToolGrant,
     hook: hooks::Hooks,
     evidence: Option<Value>,
+    progress: Option<crate::providers::ProviderProgress>,
     kind: crate::providers::ToolOutputKind,
     is_user_input: bool,
     input_unavailable: bool,
@@ -340,6 +342,7 @@ impl Host<'_> {
         let is_user_input = permission == ProviderPermission::UserInput;
         let input_unavailable = is_user_input && !self.interactive_user_input;
         let goal_intake = self.observe_goal_intake(permission).await?;
+        let progress = effect.progress();
         let risk = effect.risk();
         let read_path = if self.worker.is_some() {
             effect.confined_read_scope()?
@@ -370,18 +373,20 @@ impl Host<'_> {
             requires_scoped_approval: effect.requires_scoped_approval(),
             resource_scopes: &scopes,
         };
-        let hook =
-            if is_user_input || self.worker.is_some() || goal_intake.denial(&self.home).is_some() {
-                hooks::Hooks::default()
-            } else {
-                self.tool_hooks(
-                    peer_store::HookPhase::PreToolUse,
-                    operation,
-                    &dispatch,
-                    None,
-                )
-                .await
-            };
+        let hook = if self.protected_hook_surface() && !is_user_input {
+            self.deterministic_pre_tool(&dispatch, &args, permission, &scopes)
+        } else if is_user_input || self.worker.is_some() || goal_intake.denial(&self.home).is_some()
+        {
+            hooks::Hooks::default()
+        } else {
+            self.tool_hooks(
+                peer_store::HookPhase::PreToolUse,
+                operation,
+                &dispatch,
+                None,
+            )
+            .await
+        };
         if let Some(error) = hook.error
             && !hook.ended_interruption
         {
@@ -519,6 +524,7 @@ impl Host<'_> {
             grant,
             hook,
             evidence,
+            progress,
             kind,
             is_user_input,
             input_unavailable,
@@ -560,6 +566,7 @@ impl Host<'_> {
             grant,
             mut hook,
             evidence,
+            progress,
             kind,
             is_user_input,
             input_unavailable,
@@ -638,6 +645,8 @@ impl Host<'_> {
         result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+        } else if outcome.error == Some("execution_outcome_unknown") {
+            result["evidence"]["dispatchOutcome"] = json!("unknown");
         }
         if let Some(error) = grant.read_path_error {
             result["evidence"]["summary"] =
@@ -684,9 +693,31 @@ impl Host<'_> {
                 });
                 output
             });
+        let run_post = !is_user_input
+            && grant.facts["granted"] == true
+            && outcome.ended
+            && !background
+            && !outcome.not_dispatched
+            && outcome.error != Some("execution_outcome_unknown");
+        let protected = self.protected_hook_surface();
         let mut hook_interrupted = None;
+        if protected
+            && run_post
+            && let Err(error) = RuntimeSandboxFacade::settle_tool_output(
+                &self.home,
+                self.lifecycle_identity(&dispatch),
+                &result,
+                current_observation.as_ref().unwrap_or(&result["output"]),
+                &self.external,
+            )
+        {
+            result["output"] = json!({"kind":"post_hook_blocked"});
+            result["evidence"]["postHook"] = json!({"decision":"deny","code":error});
+            hook_interrupted = Some(HostError(error));
+        }
         let mut hook_unproven = None;
-        if self.worker.is_none()
+        if !protected
+            && self.worker.is_none()
             && !is_user_input
             && grant.facts["granted"] == true
             && (outcome.ended || background)
@@ -805,11 +836,13 @@ impl Host<'_> {
             return Err(error);
         }
         self.settle_tool_claim_after_effect(&call_id)?;
-        let live_result = current_observation.map(|output| {
-            let mut live = result.clone();
-            live["output"] = output;
-            live
-        });
+        let live_result = current_observation
+            .filter(|_| hook_interrupted.is_none())
+            .map(|output| {
+                let mut live = result.clone();
+                live["output"] = output;
+                live
+            });
         self.remember_direct_result(
             &call_id,
             live_result.as_ref().unwrap_or(&result),
@@ -846,13 +879,61 @@ impl Host<'_> {
         {
             return Err(HostError("permission_denied"));
         }
-        Ok(
-            match crate::progress::ProgressFact::settled(&name, &args, &result, &call_id) {
-                Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
-                None => ToolStep::Continue(call_id),
-            },
-        )
+        let fact = match progress.as_ref().and_then(|slot| slot.get()) {
+            Some(fact) => fact.clone(),
+            None => crate::progress::ProgressFact::settled(&name, &args, &result, &call_id),
+        };
+        Ok(match fact {
+            Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+            None => ToolStep::Continue(call_id),
+        })
     }
+    fn protected_hook_surface(&self) -> bool {
+        self.providers.write_scope().is_some()
+    }
+
+    fn lifecycle_identity<'a>(&'a self, dispatch: &'a str) -> LifecycleIdentity<'a> {
+        LifecycleIdentity {
+            run: &self.identity.conversation_id,
+            attempt: &self.identity.stream_id,
+            lease: &self.run.owner().host_id,
+            effect: dispatch,
+        }
+    }
+
+    fn deterministic_pre_tool(
+        &self,
+        dispatch: &str,
+        args: &Value,
+        permission: ProviderPermission,
+        scopes: &[ExecutionResourceScope],
+    ) -> hooks::Hooks {
+        let result = crate::sandbox_runtime::check_tool_inputs(
+            args,
+            permission,
+            scopes,
+            |digest, action| {
+                RuntimeSandboxFacade::check_hook(
+                    &self.home,
+                    self.lifecycle_identity(dispatch),
+                    HookPhase::PreToolUse,
+                    digest,
+                    action,
+                    &self.external,
+                )
+                .map_err(HostError)
+            },
+        );
+        if result.is_ok() {
+            hooks::Hooks::default()
+        } else {
+            hooks::Hooks {
+                decision: crate::hook_policy::HookDecision::Deny,
+                ..hooks::Hooks::default()
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tool_facts(
         &mut self,

@@ -79,9 +79,15 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         ),
         "project.bot.readConversation" => {
             let latest = params["view"] == "interactions"
-                && ["before", "processFor", "fragmentFor", "matterId"]
-                    .into_iter()
-                    .all(|field| params[field].is_null());
+                && [
+                    "before",
+                    "processFor",
+                    "fragmentFor",
+                    "matterId",
+                    "conversationId",
+                ]
+                .into_iter()
+                .all(|field| params[field].is_null());
             (
                 if latest { Interactive } else { Background },
                 project_bot_read::handle_bot_read_conversation,
@@ -143,6 +149,13 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.export_markdown" => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),
+        "project.conversation.handoff.preview" => (
+            Interactive,
+            project_bot_live::handle_conversation_handoff_preview,
+        ),
+        "project.conversation.handoff.commit" => {
+            (Write, project_bot_live::handle_conversation_handoff_commit)
+        }
         "project.bot.newConversation" => (Write, project_bot_live::handle_new_conversation),
         "project.bot.markRead" => (Write, project_bot::handle_bot_mark_read),
         "project.bot.submitInput" => (Write, project_bot_live::handle_submit_input),
@@ -182,6 +195,27 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }),
         "project.matter.cancel" => (Write, |ctx, params| {
             project_matter::handle(ctx, "cancel", params)
+        }),
+        "project.matter.set_waiting" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "set_waiting", params)
+        }),
+        "project.matter.link_external" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "link_external", params)
+        }),
+        "project.matter.close_preview" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "close_preview", params)
+        }),
+        "project.matter.handoff_runtime_preview" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "handoff_runtime_preview", params)
+        }),
+        "project.matter.close" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "close", params)
+        }),
+        "project.matter.force_close" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "force_close", params)
+        }),
+        "project.matter.handoff_runtime" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "handoff_runtime", params)
         }),
         "project.matter.claim_session" => (Write, |ctx, params| {
             project_matter::handle(ctx, "claim_session", params)
@@ -380,6 +414,12 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
         .read(workspace)
         .filter(|p| p.is_active())?;
     let cid = profile.agent_conversation_id.as_deref()?;
+    if params["conversationId"]
+        .as_str()
+        .is_some_and(|requested| requested != cid)
+    {
+        return None;
+    }
     if !is_valid_workspace_id(cid) {
         return None;
     }
@@ -387,6 +427,7 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
     let conversations = home.join("conversations");
     let mut paths = vec![
         home.join("projects/registry.json"),
+        home.join("runtime-instances.json"),
         home.join("projects").join(workspace).join("profile.json"),
         conversations.join("index.jsonl"),
         conversations.join(format!("{cid}.jsonl")),

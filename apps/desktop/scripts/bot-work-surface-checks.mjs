@@ -1,4 +1,4 @@
-import { checkWorkPanelLayout, checkParallelPanelTasks, workPanelSessionEntry, openWorkPanel } from './bot-work-panel-checks.mjs';
+import { checkWorkPanelLayout, checkParallelPanelTasks, workPanelSessionEntry, openWorkPanel, closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import { openReplyDetails, closeReplyDetails, hoverBotReply, scrollToBotMessage, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import { checkBotEvidence } from './bot-evidence-checks.mjs';
@@ -222,8 +222,14 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   change([{ ...initial.sessions[0], status: 'accepted' }]);
   await until(() => work.getAttribute('data-status'), value => value === 'accepted');
   assert.match(await work.locator(':scope > summary').textContent(), /已签收/);
-  await until(() => compactRows.first().evaluate(row => row.closest('[data-group]').dataset.group), group => group === 'closed');
-  assert.equal(await compactRows.count(), 1);
+  await until(() => compactRows.count(), count => count === 0);
+  await openWorkPanel(page);
+  const archive = page.locator('.bot-work-panel-archive');
+  assert.equal(await archive.evaluate(node => node.open), false);
+  await archive.locator(':scope > summary').click();
+  await archive.locator(`[data-session-id=${JSON.stringify(initial.sessions[0].sessionId)}]`).waitFor({ state: 'attached' });
+  await archive.locator(':scope > summary').click();
+  await closeCompactWorkPanel(page);
   change([]);
   await until(() => work.getAttribute('data-status'), value => value === 'unavailable');
   assert.match(await work.innerText(), /状态暂不可用/);

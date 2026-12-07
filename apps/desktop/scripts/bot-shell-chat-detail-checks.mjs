@@ -40,7 +40,7 @@ export function withChatDetailClocks(messages) {
 }
 
 /** Uses the isolated fixture's actual input queue and the production question projection. */
-export async function checkBotChatDetails({ page, app, until, report, captureDirectory, conversationFile }) {
+export async function checkBotChatDetails({ page, app, until, report, captureDirectory, conversationFile, traceOnly = false }) {
   const checks = report.chatDetails = [];
   const canonical = () => readFileSync(conversationFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   const composer = page.locator('.bot-composer textarea');
@@ -142,15 +142,30 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, entryTheme);
   await openReplyDetails(page, firstReply);
   report.replyDetailsEntry = { themes: entryChecks, keyboard: true, leftAligned: true, unifiedActivity: true };
-  const timed = page.locator('.bot-turn-process');
+  const details = page.locator('.bot-reply-details');
+  const timed = details.locator('.bot-trace-panel');
+  const steps = timed.locator('.bot-trace-step[data-kind="tool"]');
   const readBurst = timed.locator('.bot-trace-burst > summary');
   if (await readBurst.count()) await readBurst.click();
-  await timed.locator('.bot-trace-duration').filter({ hasText: '2.3s' }).waitFor({ state: 'visible' });
-  const times = await timed.locator('.bot-trace-step > summary .bot-trace-duration').allTextContents();
-  assert.deepEqual(await timed.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
-  assert.deepEqual(times, ['0.2s', '2.3s', '']);
+  const durations = steps.locator('summary .bot-trace-duration');
+  await durations.first().waitFor();
+  const times = await durations.allTextContents();
+  assert.deepEqual(await steps.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
+  if (traceOnly) {
+    assert.ok(times.every(time => /^(<0\.1|\d+(\.\d+)?)s$/.test(time)), JSON.stringify(times));
+    for (const lane of ['model', 'tool']) {
+      assert.equal(await timed.locator(`.bot-trace-segment[data-lane="${lane}"]`).first().isVisible(), true);
+    }
+  } else {
+    assert.deepEqual(times, ['0.2s', '2.3s', '']);
+    assert.equal(await durations.last().innerText(), '');
+  }
   assert.doesNotMatch(await timed.innerText(), /(?:^|\s)0 秒/);
-  assert.equal(await timed.locator('.bot-trace-step').last().locator('.bot-trace-duration').innerText(), '');
+  assert.equal(await details.getByText(/^(完整调用记录|Full call record)$/i).count(), 0);
+  assert.equal(await details.locator('.bot-reply-rounds, .bot-process').count(), 0);
+  const evidence = details.locator('.bot-evidence-list').getByRole('button', { name: /读取文件/ });
+  await evidence.waitFor();
+  assert.equal(await details.locator('.bot-reply-delivery').textContent(), '通知方式：出现在对话里');
   const timingViewport = page.viewportSize();
   const timingTheme = await page.evaluate(() => document.documentElement.dataset.theme);
   for (const [width, theme] of [[1280, 'dark'], [760, 'light']]) {
@@ -160,49 +175,46 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
       .filter(animation => animation.playState === 'running'
         && Number.isFinite(animation.effect?.getComputedTiming().endTime)
         && animation.effect?.target?.checkVisibility()).length), count => count === 0, 5000);
-    await timed.locator('.bot-trace-step > summary .bot-trace-duration').first().waitFor({ state: 'visible' });
+    await durations.first().waitFor({ state: 'visible' });
+    assert.equal(await timed.locator('.bot-trace-waterfall').isVisible(), true);
     assert.equal(await timed.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `process-timing-${theme}.png`) });
   }
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  for (const [theme, palette] of [['light', 'paper'], ['dark', 'obsidian']]) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `reply-details-${palette}.png`) });
+  }
   await page.setViewportSize(timingViewport);
   await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, timingTheme);
-  const step = timed.locator('.bot-trace-step').first();
-  await step.locator('summary').click();
-  await step.locator('.bot-trace-step-detail').waitFor({ state: 'visible' });
-  await step.locator('summary').click();
-  await step.locator('.bot-trace-step-detail').waitFor({ state: 'hidden' });
-  report.replyDetailsEntry.collapsedHeight = true;
-  report.processTiming = { subsecond: true, seconds: true, persisted: true, unknownHidden: true, narrowFits: true };
-  await page.locator('.bot-reply-rounds > summary').click();
-  const process = page.locator('.bot-process'); await process.waitFor();
-  const visible = await process.innerText();
-  assert.match(visible, /查询工作会话/); assert.match(visible, /发送回复/);
-  assert.doesNotMatch(visible, /post_reply|replyTo|RC scripted reply/);
-  assert.equal(await process.locator('details[open]').count(), 0);
-  const technical = process.locator('details').first();
-  await technical.locator('summary').focus(); await technical.locator('summary').press('Enter');
-  assert.equal(await technical.getAttribute('open'), '');
-  // Native details is open before its content-visibility transition finishes.
-  // Keep the visible raw-detail assertion, waiting for the real revealed text.
-  assert.match(await until(() => technical.innerText(), text => /post_reply/.test(text)), /post_reply/);
-  await technical.locator('summary').press('Enter');
-  assert.equal(await technical.getAttribute('open'), null);
-  await until(() => technical.innerText(), text => !/post_reply/.test(text), 5000);
-  // A dock's body has its final width while the opening transition is still running.
-  await until(() => process.evaluate(node => {
-    const dock = node.closest('.resource-workspace, .bot-drawer-dock');
-    if (!dock) return true;
-    if (dock.matches('.resource-workspace')) return dock.getAnimations().every(animation => animation.playState !== 'running' || animation.effect?.getTiming().iterations === Infinity);
-    return dock.getBoundingClientRect().width >= parseFloat(getComputedStyle(dock).getPropertyValue('--pa-drawer-width'));
-  }), Boolean);
-  const states = await process.locator('.bot-process-status').allTextContents();
-  // The native tool facts include a missing session, a read result with no
-  // status field, and a successful list. None may be rendered as success by default.
-  assert.deepEqual(states, ['已发送', '未完成', '状态未记录', '已结束']);
-  assert.equal(await process.locator('.bot-process-status').last().evaluate(node => node.getBoundingClientRect().right <= innerWidth), true);
+  const read = steps.filter({ has: page.locator('.bot-trace-verb', { hasText: /^read$/ }) });
+  const summary = read.locator('summary');
+  assert.equal(await steps.locator('.bot-trace-step-detail:visible').count(), 0);
+  await summary.press('Enter');
+  await read.getByText('调用参数', { exact: true }).waitFor();
+  await read.getByText('返回内容', { exact: true }).waitFor();
+  const previews = await read.locator('.bot-trace-preview pre').allTextContents();
+  assert.match(previews[0], /README\.md/);
+  assert.match(previews[1], /RC_FIXTURE_OK/);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'chat-process-summary.png') });
+  await summary.press('Enter');
+  await read.locator('.bot-trace-step-detail').waitFor({ state: 'hidden' });
+  assert.doesNotMatch(await timed.innerText(), /post_reply|replyTo|RC scripted reply/);
+  assert.deepEqual(await steps.evaluateAll(nodes => nodes.map(node => node.dataset.failed)), ['false', 'false', 'true']);
+  await evidence.click();
+  await page.locator('.bot-inspect').waitFor();
+  await page.getByRole('button', { name: '返回回复详情', exact: true }).click();
+  await timed.waitFor();
+  assert.equal(await details.getAttribute('data-reply-id'), first.replyId);
+  report.replyDetailsEntry.collapsedHeight = true;
+  report.processTiming = {
+    ...(traceOnly ? { nativeDurations: times } : { subsecond: true, seconds: true, unknownHidden: true }),
+    persisted: true, narrowFits: true,
+    timelineVisible: true, stepKeyboard: true, redundantCallRecordAbsent: true, evidenceReturn: true, deliveryVisible: true,
+  };
   await closeReplyDetails(page);
-  checks.push('exact current-turn process uses localized operations; raw JSON is collapsed and keyboard accessible');
+  checks.push('the current-turn trace shows timing, expands real tool arguments and output by keyboard, and renders no duplicate call record');
+  if (traceOnly) return;
   const theme = await page.evaluate(() => document.documentElement.dataset.theme);
   const viewport = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   await page.setViewportSize({ width: 760, height: 780 });

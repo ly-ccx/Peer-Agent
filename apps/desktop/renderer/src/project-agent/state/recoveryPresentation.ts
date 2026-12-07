@@ -8,6 +8,20 @@ export function isRetiredRecovery(cards: readonly BotChatCard[]): boolean {
     && (!card.failureStatus || ['superseded', 'recovered'].includes(card.failureStatus.phase)));
 }
 
+export function stoppedReplyMessage(card: BotChatCard, actionsReady: boolean): TranslationKey {
+  return actionsReady && card.resolvedState !== 'resolved' && card.actions?.some(action => action.id === 'retry')
+    ? 'projectAgent.chat.stoppedWithRetry' : 'projectAgent.chat.stoppedReply';
+}
+
+export function accountAdmissionMessage(code: string | undefined): TranslationKey | undefined {
+  switch (code) {
+    case 'config_lock_busy': return 'projectAgent.delivery.configLockBusy';
+    case 'account_db_busy': return 'projectAgent.delivery.accountDbBusy';
+    case 'account_version_changed': return 'projectAgent.delivery.accountVersionChanged';
+    case 'account_state_unavailable': return 'projectAgent.delivery.accountUnavailable';
+  }
+}
+
 /** Current host projection, never a local retry scheduler or a promise inferred from prose. */
 export function agentFailurePresentation(card: BotChatCard): { messageKey: TranslationKey; recovering: boolean; retryAllowed: boolean } {
   const failure = classifyProjectAgentFailure(card.content, card.recovery ? { kind: card.recovery.failureKind, retryable: card.recovery.retryable } : undefined);
@@ -16,6 +30,9 @@ export function agentFailurePresentation(card: BotChatCard): { messageKey: Trans
   const phase = card.failureStatus?.phase;
   if (phase && phase !== 'current') return { messageKey: phaseKeys[phase], recovering: phase === 'retrying', retryAllowed: false };
   if (!phase && card.resolvedState === 'resolved') return { messageKey: 'projectAgent.chat.recoveryEarlierReply', recovering: false, retryAllowed: false };
+  const accountMessage = accountAdmissionMessage(card.refs?.errorCode);
+  if (accountMessage) return { messageKey: accountMessage, recovering: false,
+    retryAllowed: card.actions?.some(action => action.id === 'retry') === true };
   if (card.recovery?.blockedCode === 'RECOVERY_CHECKPOINT_UNAVAILABLE') {
     return { messageKey: 'projectAgent.chat.recoveryMissingCheckpoint', recovering: false, retryAllowed: false };
   }

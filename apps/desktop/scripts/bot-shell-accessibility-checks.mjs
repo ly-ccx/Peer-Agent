@@ -6,6 +6,26 @@ import { checkEffortStability } from './bot-effort-stability-checks.mjs';
 import { checkModelSwitch, chooseModelInPanel, openModelProvider } from './bot-model-switch-checks.mjs';
 import { checkScopedOverlayDismissal } from './bot-work-panel-checks.mjs';
 
+export async function checkWorkPanelShortcut({ page }) {
+  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+  if (await toggle.getAttribute('aria-expanded') === 'true') await toggle.click();
+  const chord = process.platform === 'darwin' ? 'Meta+Shift+p' : 'Control+Shift+p';
+  await page.waitForFunction(() => {
+    const button = document.querySelector('.bot-main-head .bot-work-panel-toggle');
+    if (!button || button.closest('[inert], [hidden]')) return false;
+    button.focus({ preventScroll: true });
+    return document.activeElement === button;
+  });
+  await page.keyboard.press(chord);
+  await page.locator('.bot-work-panel[aria-hidden="false"]').waitFor();
+  assert.equal(await page.locator('.bot-main-identity').getAttribute('aria-expanded'), 'false');
+  await page.keyboard.press(chord);
+  await page.waitForFunction(() => {
+    const trigger = document.querySelector('.bot-work-panel-toggle');
+    return trigger === document.activeElement && trigger.getAttribute('aria-expanded') === 'false';
+  });
+}
+
 export async function checkQuickChatShortcutSettingsAbsent({ page, report }) {
   await page.locator('.settings-nav').getByRole('button', { name: /^(快捷键|Keyboard shortcuts)$/ }).click();
   const shortcuts = page.locator('.shortcuts-panel');
@@ -46,6 +66,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   } finally {
     await page.setViewportSize(viewport);
   }
+  await checkWorkPanelShortcut({ page });
   const trigger = page.getByRole('button', { name: '机器人设置', exact: true }); await trigger.focus(); await trigger.press('Enter');
   const tabs = page.locator('.bot-drawer-tabs');
   assert.deepEqual(await tabs.getByRole('tab').allInnerTexts(), ['通用', '大脑与能力', '记忆', '权限与授权']);
@@ -204,11 +225,14 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   assert.equal((await page.getByRole('button', { name: '免打扰开始时间：分钟', exact: true }).textContent()).trim(), '15');
   checks.push('returning to General reads saved quiet hours instead of the initial bootstrap snapshot');
   await choose('语言', 'English');
-  const interfaceSetting = page.getByRole('button', { name: 'Interface', exact: true });
-  assert.equal(await interfaceSetting.count(), 0);
-  await page.locator('.settings-nav').getByRole('button', { name: 'Developer', exact: true }).click();
-  await interfaceSetting.waitFor();
-  await page.locator('.settings-nav').getByRole('button', { name: 'Settings', exact: true }).click();
+  const englishNav = page.locator('.settings-nav');
+  await englishNav.getByRole('button', { name: 'Model Providers', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Interface', exact: true }).count(), 0);
+  assert.equal(await englishNav.getByRole('button', { name: 'Developer', exact: true }).count(), 0);
+  await englishNav.getByRole('button', { name: 'Execution Engines', exact: true }).click();
+  await page.getByRole('heading', { name: 'Execution Engines', exact: true }).waitFor();
+  await englishNav.getByRole('button', { name: 'Settings', exact: true }).click();
+  await until(() => page.locator('.bot-settings-button').evaluate(node => node === document.activeElement), Boolean);
   await page.locator('.bot-shell').waitFor();
   const englishTrigger = page.getByRole('button', { name: 'Bot settings', exact: true });
   assert.equal(await englishTrigger.getAttribute('title'), 'Bot settings');

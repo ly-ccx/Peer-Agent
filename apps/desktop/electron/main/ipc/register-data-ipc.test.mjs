@@ -38,7 +38,32 @@ function createHarness() {
       listContextEpochEvents: port('prompt.listContextEpochEvents'),
       getContextEpochChain: port('prompt.getContextEpochChain'),
     },
-    runtime: { list: port('runtime.list'), probe: port('runtime.probe') },
+    runtime: {
+      runtimeList: port('runtime.list'),
+      runtimeManifestsList: port('runtime.manifests.list'),
+      runtimeInstancesList: port('runtime.instances.list'),
+      runtimeInstancesUpsert: port('runtime.instances.upsert'),
+      runtimeInstancesDelete: port('runtime.instances.delete'),
+      runtimeInstancesSetDefault: port('runtime.instances.setDefault'),
+      runtimeInstancesProbe: port('runtime.instances.probe'),
+      runtimeProbe: port('runtime.probe'),
+      computerUseHotkeyStatus: port('computerUse.hotkey.status'),
+      sandboxStatus: port('sandbox.status'),
+      sandboxHooksList: port('sandbox.hooks.list'),
+      computerUsePolicyGet: port('computerUse.policy.get'),
+      computerUsePolicyUpdate: port('computerUse.policy.update'),
+      computerUsePreflight: port('computerUse.preflight'),
+      computerUseEmergencyStop: port('computerUse.emergencyStop'),
+      computerUseActionExecute: port('computerUse.action.execute'),
+      runtimePoolStatus: port('runtime.poolStatus'),
+      runtimePoolRelease: port('runtime.poolRelease'),
+      remoteAccessStatus: port('remoteAccess.status'),
+      remoteAccessSetConfig: port('remoteAccess.setConfig'),
+      remoteAccessCreatePairing: port('remoteAccess.createPairing'),
+      remoteAccessConfirmPairing: port('remoteAccess.confirmPairing'),
+      remoteAccessListDevices: port('remoteAccess.listDevices'),
+      remoteAccessRevokeDevice: port('remoteAccess.revokeDevice'),
+    },
     usage: {
       snapshot: port('usage.snapshot'),
       stats: port('usage.stats'),
@@ -90,18 +115,43 @@ test('data owners register the catalogued invoke channels', () => {
     'conversations-ipc',
     'prompt-snapshots-ipc',
     'prompt-context-epochs-ipc',
+    'computer-use-ipc',
+    'sandbox-ipc',
     'runtime-ipc',
+    'daemon-remote-access-ipc',
     'usage-ipc',
   ]);
   assert.deepEqual([...handlers.keys()].sort(), [
     ...CONVERSATION_CHANNELS,
+    'computer-use:action:execute',
+    'computer-use:emergency-stop',
+    'computer-use:hotkey:status',
+    'computer-use:policy:get',
+    'computer-use:policy:update',
+    'computer-use:preflight',
     'prompt-context-epochs:chain',
     'prompt-context-epochs:events',
     'prompt-context-epochs:list',
     'prompt-snapshots:get',
     'prompt-snapshots:list',
+    'sandbox:status',
+    'sandbox:hooks:list',
     'runtime:list',
+    'runtime:manifests:list',
+    'runtime:instances:list',
+    'runtime:instances:upsert',
+    'runtime:instances:delete',
+    'runtime:instances:set-default',
+    'runtime:instances:probe',
     'runtime:probe',
+    'runtime:pool:status',
+    'runtime:pool:release',
+    'daemon-remote-access:status',
+    'daemon-remote-access:set-config',
+    'daemon-remote-access:create-pairing',
+    'daemon-remote-access:confirm-pairing',
+    'daemon-remote-access:list-devices',
+    'daemon-remote-access:revoke-device',
     'usage:snapshot',
     'usage:daily',
     'usage:day',
@@ -178,4 +228,53 @@ test('prompt and usage handlers preserve legacy parameter projection', () => {
     ['usage.day', { date: '2026-07-19' }],
     ['usage.cacheHitRate'],
   ]);
+});
+
+test('instance mutations forward their CAS revision intact to Core', () => {
+  const { calls, handlers } = createHarness();
+  const params = { instanceId: 'opencode-work', expectedRevision: 9 };
+  handlers.get('runtime:instances:delete')({}, params);
+  handlers.get('runtime:instances:set-default')({}, params);
+  assert.deepEqual(calls, [['runtime.instances.delete', params], ['runtime.instances.setDefault', params]]);
+});
+
+test('Computer Use routes explicit controls through Core', () => {
+  const { calls, handlers } = createHarness();
+  const update = { expectedRevision: 0, policy: { enabled: false, allowed_apps: [], bot_apps: {} } };
+  const action = { callId: 'call-1', input: { targetRef: 'selected-window', delivery: 'background', action: { action: 'inspect_tree' } } };
+  handlers.get('computer-use:hotkey:status')();
+  handlers.get('computer-use:policy:get')();
+  handlers.get('computer-use:policy:update')({}, update);
+  handlers.get('computer-use:preflight')();
+  handlers.get('computer-use:action:execute')({}, action);
+  handlers.get('computer-use:emergency-stop')();
+  assert.deepEqual(calls, [
+    ['computerUse.hotkey.status'],
+    ['computerUse.policy.get'],
+    ['computerUse.policy.update', update],
+    ['computerUse.preflight'],
+    ['computerUse.action.execute', action],
+    ['computerUse.emergencyStop'],
+  ]);
+});
+
+test('daemon remote access only forwards calls to the local Core bridge', () => {
+  const { calls, handlers } = createHarness();
+  const config = { expectedRevision: 4, enabled: true };
+  const confirmation = { confirmationId: 'confirmation', fingerprint: '012345' };
+  const device = { deviceId: 'device' };
+  assert.equal(handlers.get('daemon-remote-access:status')({}), 'remoteAccess.status');
+  assert.equal(handlers.get('daemon-remote-access:set-config')({}, config), 'remoteAccess.setConfig');
+  assert.equal(handlers.get('daemon-remote-access:create-pairing')({}), 'remoteAccess.createPairing');
+  assert.equal(handlers.get('daemon-remote-access:confirm-pairing')({}, confirmation), 'remoteAccess.confirmPairing');
+  assert.equal(handlers.get('daemon-remote-access:list-devices')({}), 'remoteAccess.listDevices');
+  assert.equal(handlers.get('daemon-remote-access:revoke-device')({}, device), 'remoteAccess.revokeDevice');
+  assert.deepEqual(calls.map(([, ...args]) => args), [[], [config], [], [confirmation], [], [device]]);
+});
+
+test('sandbox reads are routed without a renderer-supplied permission tier', () => {
+  const { calls, handlers } = createHarness();
+  handlers.get('sandbox:status')({}, { permissionTier: 'full_access' });
+  handlers.get('sandbox:hooks:list')();
+  assert.deepEqual(calls, [['sandbox.status'], ['sandbox.hooks.list']]);
 });

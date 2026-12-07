@@ -9,7 +9,7 @@ Connect a model and start chatting with **Peer**, the built-in global Bot pinned
 
 Give a repository or working folder its own **Project Bot** to carry its rules, decisions and history forward. Ask the Bot to work within your permissions using files, the shell, the web or connected Skills and MCP tools. It can act directly or delegate to a background worker.
 
-> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.53`** release candidate. Stable `0.0.18` uses the classic interface. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
+> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.54`** release candidate. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
@@ -19,11 +19,11 @@ Open a Project Bot for work in one folder, or start a **group chat** with two to
 
 Bots on the same machine can ask questions, hand off work, reply and share status through an asynchronous mailbox. They can broadcast to eligible Bots by topic and queue for exclusive resources such as a heavy build. Review coordination and leases or mute inter-Bot traffic in Desktop and the native TUI. [Bot coordination guide](docs/docs.html#bot-coordination)
 
-On Desktop, open the **Work Panel** beside the conversation to follow work and find **Outputs and documents** or **Automations**. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Ask a Bot to create, inspect, edit or trigger a one-off or recurring Routine. Manage standing approvals in **Settings → Rules & Permissions** or in Bot Settings.
+On Desktop, open the **Work Panel** beside the conversation to follow numbered Matters. The panel also links to outputs, documents and automations. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Ask a Bot to create, inspect, edit or trigger a one-off or recurring Routine. Manage standing approvals in **Settings → Permissions & Approvals** or in Bot Settings.
 
 ### Follow a Matter from request to delivery
 
-Delegated work with a verifiable outcome normally starts a numbered **Matter**. One handbook keeps the goal, completion criteria, Runs, evidence and deliverables together from agreement through delivery. Desktop brings multiple Runs into one progress view and groups evidence by type. Open a source link to see the Run or result behind an item. Desktop and the native CLI/TUI read the same record.
+Delegated work with a verifiable outcome normally starts a numbered **Matter**. A compact brief puts completion criteria, evidence, decisions and milestones together. Open a link to see the Run or the result behind an item. Desktop preserves the Matter draft when you switch between full-width and split views. Desktop and the native CLI/TUI read the same record.
 
 Send a message to the main Bot from the dossier. Choose a numbered decision or enter a free answer when a decision needs you. A silent note records context without waking the Bot. Tool approvals have their own scope and revision.
 
@@ -33,9 +33,9 @@ Peer runs delegated Git writes in a separate worktree by default, preserving unc
 
 The built-in browser shows live pages in Desktop’s Work Panel. Take over to interact yourself and hand control back when ready. The Bot can refer to specific page elements and use screenshots as evidence. Terminal and background work can use an isolated browser profile.
 
-In **Settings → Rules & Permissions** or the current Bot's settings, open **Browser sessions and profiles**. To retain a sign-in, create a named profile and select it for the current conversation. The creating Bot can reuse it in its own workspace, one session at a time. Deleting it removes its sign-in data and associated grants.
+In **Settings → Permissions & Approvals** or the current Bot's settings, open **Browser sessions and profiles**. To retain a sign-in, create a named profile and select it for the current conversation. The creating Bot can reuse it in its own workspace, one session at a time. Deleting it removes its sign-in data and associated grants.
 
-To use a tab in a running Chrome 144+ instance, open `chrome://inspect/#remote-debugging` in that instance and enable remote debugging. In Peer, enter that instance’s `DevToolsActivePort` path, review Chrome’s connection prompt, choose the tab and set its lifetime (1–900 seconds). Give the displayed selection ID to the Bot in the same conversation. Review the origin, tab, Bot and lifetime on Peer’s separate one-time approval. Revoke the selection in Rules & Permissions or from the CLI. Expiry and disconnection release the connection while Chrome and its tabs stay open. Group members, Routines and delegated workers need their own eligible target.
+To use a tab in a running Chrome 144+ instance, open `chrome://inspect/#remote-debugging` in that instance and enable remote debugging. In Peer, enter that instance’s `DevToolsActivePort` path, review Chrome’s connection prompt, choose the tab and set its lifetime (1–900 seconds). Give the displayed selection ID to the Bot in the same conversation. Review the origin, tab, Bot and lifetime on Peer’s separate one-time approval. Revoke the selection in Permissions & Approvals or from the CLI. Expiry and disconnection release the connection while Chrome and its tabs stay open. Group members, Routines and delegated workers need their own eligible target.
 
 From the bound project directory:
 
@@ -124,7 +124,11 @@ Desktop and the native CLI/TUI share the same local Rust Core. The core builds f
 
 Files, project memory, credentials and permission records are managed on your machine. A cloud model receives the context Peer admits to its request. Shell input diagnostics identify rejected input so a worker can correct it, and recovery retains the record of interrupted work. Review the tool receipt when any outcome is uncertain.
 
-Choose the built-in Peer engine, local Codex App-Server, local Claude Code or a configured ACP agent for a Bot. The Desktop composer can switch available engines for the next turn, and eligible Codex and Claude Code tool actions can be approved in Peer. [Execution engines guide](docs/docs.html#execution-engines)
+Connect a model to use the built-in Peer engine. **Settings → AI → Execution Engines** manages separate Codex CLI, Claude Code and ACP instances such as OpenCode. A Project Bot’s new chat locks its chosen engine on first send. To change engines, review and hand off up to 8 KB of context to a new chat, or open an empty chat. Global Peer uses the built-in engine. [Execution engines guide](docs/docs.html#execution-engines)
+
+A Project Bot can delegate to Workers using other engines. The **Work Panel** collects blockers, links, handoffs and closure decisions in the Matter. Managed workspaces apply execution checks. Computer Use is off by default while its helper awaits physical-machine acceptance. [Work Panel guide](docs/docs.html#working) · [Desktop security guide](docs/docs.html#desktop-security)
+
+The native **iOS and Android betas** connect to a desktop host through **Remote Access**. Enable access on Desktop, scan the pairing code and confirm the security code on both devices. Physical-device acceptance and production push delivery are pending. [Remote Access guide](docs/docs.html#remote-access)
 
 Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. See quota windows, reset times, daily activity and channel budgets. Open **Settings → Usage** for trends, a heatmap and attribution breakdowns. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
 

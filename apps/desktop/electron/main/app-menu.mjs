@@ -5,11 +5,11 @@ const isMac = process.platform === 'darwin';
 const ACCELERATOR_LABELS = {
   'zh-CN': {
     globalSearch: '全局搜索', toggleSidebar: '收起或展开侧栏', newConversation: '新建对话',
-    newBot: '新建机器人', toggleDrawer: '机器人档案与任务抽屉', filterBots: '筛选侧栏机器人', settings: '设置',
+    newBot: '新建机器人', toggleDrawer: '工作现场', filterBots: '筛选侧栏机器人', settings: '设置',
   },
   en: {
     globalSearch: 'Global Search', toggleSidebar: 'Toggle Sidebar', newConversation: 'New Conversation',
-    newBot: 'New Bot', toggleDrawer: 'Bot Profile and Tasks', filterBots: 'Filter Sidebar Bots', settings: 'Settings',
+    newBot: 'New Bot', toggleDrawer: 'Work Panel', filterBots: 'Filter Sidebar Bots', settings: 'Settings',
   },
 };
 

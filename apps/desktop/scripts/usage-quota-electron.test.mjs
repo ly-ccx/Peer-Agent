@@ -13,10 +13,18 @@ function installUsageFixture() {
   const alert = view === 'alert';
   const unopted = view === 'unopted';
   const noBudget = view === 'no-budget';
+  const quota9 = view?.startsWith('quota-');
+  const holdLocal = view === 'quota-loading';
+  const holdTimeout = view === 'quota-timeout';
   const observedAt = new Date().toISOString();
   const reset = minutes => String(Math.floor(Date.now() / 1000 + minutes * 60));
   const fixture = { calls: [], maxChannels: 0, activeChannels: 0, timers: [], hold: false };
   window.usageFixture = fixture;
+  const clock = Date.now.bind(Date);
+  let offset = 0;
+  Date.now = () => clock() + offset;
+  fixture.expireCache = () => { offset += 61_000; };
+  fixture.timeoutGrok = holdTimeout;
   const interval = window.setInterval.bind(window);
   const timeout = window.setTimeout.bind(window);
   window.setInterval = (...args) => {
@@ -34,7 +42,15 @@ function installUsageFixture() {
     id, groupId: id, provider: id, channelId: id, name, model: id, enabled: true, apiKeyConfigured: true,
     accountUsageRevision: `renderer-${id}`, authMethod,
   });
-  const providers = [
+  const providers = quota9 ? [
+    provider('DeepSeek', 'deepseek', 'api_key'),
+    provider('GLM Coding Plan', 'glm-coding-plan-cn', 'api_key'),
+    provider('OpenCode Go', 'opencode-go', 'api_key'),
+    provider('Google AI', 'google-ai', 'api_key'),
+    provider('Codex', 'codex', 'oauth_chatgpt'),
+    provider('OpenAI API', 'openai', 'api_key'),
+    provider('Grok', 'grok', 'oauth_grok'),
+  ] : [
     provider('Codex', 'codex', 'oauth_chatgpt'), provider('Claude Code', 'claude-code', 'api_key'),
     { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: !noBudget } },
     provider('DeepSeek', 'deepseek', 'api_key'),
@@ -42,7 +58,8 @@ function installUsageFixture() {
     { ...provider('DeepSeek', 'deepseek', 'api_key'), id: 'deepseek::second-model' },
   ];
   fixture.rotateCodex = () => {
-    providers[0] = { ...providers[0], accountUsageRevision: 'renderer-codex-next' };
+    const index = providers.findIndex(provider => provider.id === 'codex');
+    providers[index] = { ...providers[index], accountUsageRevision: 'renderer-codex-next' };
   };
   const l1 = {
     source: 'peer', status: 'observed', freshness: 'current', observedAt,
@@ -97,11 +114,21 @@ function installUsageFixture() {
     const window = (name, remainingPercent, minutes, runtimeKind) => ({
       window: { window: name, remainingPercent, resetsAt: reset(minutes), runtimeKind },
     });
+    if (quota9 && groupId === 'codex') return [window('5h', 0, 194, 'codex')];
     if (groupId === 'codex') return unopted ? [] : [
       window('5h', alert ? 22 : 82, 194, 'codex'), window('weekly', alert ? 14 : 91, 7380, 'codex'),
     ];
     if (groupId === 'claude-code') return unopted ? [] : [
       window('session', alert ? 36 : 96, 184, 'claude_code'), window('weekly', alert ? 41 : 78, 5940, 'claude_code'),
+    ];
+    if (groupId === 'grok') return [window('monthly', 96, 3840)];
+    if (groupId === 'glm-coding-plan-cn') return [
+      window('计划请求', 100, 194), window('计划 Token', 98, 3160),
+    ];
+    if (groupId === 'opencode-go') return [
+      { id: '5h', remainingPercent: 84, reset: reset(194) },
+      { id: 'weekly', remainingPercent: 37, reset: reset(1380) },
+      { id: 'monthly', remainingPercent: 66, reset: reset(7380) },
     ];
     return [];
   };
@@ -116,7 +143,7 @@ function installUsageFixture() {
   window.peerAgent = new Proxy({
     initialSettings: settings,
     getBootstrap: async () => ({
-      availableLocales: ['zh-CN', 'en-US'], capabilities: [], projects: [], llmProviders: providers,
+      availableLocales: ['zh-CN', 'en-US'], capabilities: [], projects: [], llmProviders: providers.map(item => ({ ...item })),
       session: { sessionId: 'fixture', status: 'local_ready', accessLevel: 'full_access', locale },
     }),
     getSettings: async () => settings,
@@ -133,10 +160,13 @@ function installUsageFixture() {
       currentVersion: '0.1.0-rc.52', availableVersion: '0.1.0-rc.53', channel: 'beta', preference: 'auto', enabled: true,
       phase: view === 'install' ? 'downloaded' : view === 'update' ? 'available' : 'idle',
     }),
-    llmListProviders: async () => providers,
+    llmListProviders: async () => providers.map(item => ({ ...item })),
     usageGetSnapshot: async query => {
       fixture.calls.push(query);
       const group = query.filters?.groupId;
+      if (holdLocal) await new Promise(resolve => {
+        fixture.releaseLoading = [...(fixture.releaseLoading ?? []), resolve];
+      });
       if (!group && fixture.failNextGlobal) {
         fixture.failNextGlobal = false;
         throw new Error('temporary usage read failure');
@@ -144,22 +174,24 @@ function installUsageFixture() {
       if (group) {
         fixture.activeChannels++;
         fixture.maxChannels = Math.max(fixture.activeChannels, fixture.maxChannels);
-        await new Promise(resolve => timeout(resolve, fixture.hold ? 750 : 24));
+        await new Promise(resolve => timeout(resolve, group === 'grok' && fixture.timeoutGrok ? 1000 : fixture.hold ? 750 : 24));
         fixture.activeChannels--;
       }
       const { localLogs = [] } = query;
       const windows = quotas(group);
+      const failing = group === 'grok' && fixture.timeoutGrok;
       const l4 = group === 'peer' && !noBudget ? {
         status: 'observed', currency: 'USD',
         warning: alert ? 'local_budget_warning' : null,
         budget: { localBudget: { estimatedSpendUsd: alert ? '43' : '14.82', effectiveLimitUsd: '50', percentUsed: alert ? 86 : 29.64, coverage: 'complete' } },
       } : group === 'deepseek' ? {
         status: 'unavailable', vendor: { status: 'observed', balances: [{ currency: 'CNY', total: '186.20' }] },
-      } : unavailable;
+      } : group ? { ...unavailable, vendor: { ...unavailable, missingReason: 'endpoint_not_supported' } } : unavailable;
       return {
         schemaVersion: 1, catalogVersion: '2026-12-05', observedAt, account: null, l1, l2: localLogs.map(source => ({
           source, observation: { ...l1, source },
-        })), l3: windows.length ? { status: 'observed', source: 'official_subscription', observedAt, windows } : unavailable,
+        })), l3: failing ? { ...unavailable, missingReason: 'timeout' }
+          : windows.length ? { status: 'observed', source: group === 'opencode-go' ? 'official_api' : 'official_subscription', observedAt, windows } : unavailable,
         l4, interruptions: [],
         ...(query.includeDaily ? { daily: makeDays(localLogs).slice(query.window === 'daily' ? -1 : query.window === '7d' ? -7 : -30) } : {}),
       };
@@ -408,6 +440,8 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   assert.equal(await modal.locator('[data-cost-basis="subscriptionEquivalentByCurrency"]').count(), 0);
   const close = modal.getByRole('button', { name: '关闭', exact: true });
   await close.focus();
+  // The methodology tooltip owns Escape until its blur dismissal completes.
+  await explanation.waitFor({ state: 'detached' });
   await close.dispatchEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
   await modal.waitFor({ state: 'detached' });
   assert.ok(await trigger.evaluate(button => document.activeElement === button));
@@ -436,6 +470,12 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   };
 
   await page.evaluate(() => { window.usageFixture.hold = true; });
+  await click(trigger);
+  await modal.locator('.usage-quota-day').first().waitFor();
+  assert.equal((await page.evaluate(readIdle)).requests, idleEnd.requests);
+  await click(modal.getByRole('button', { name: '关闭' }));
+  await modal.waitFor({ state: 'detached' });
+  await page.evaluate(() => window.usageFixture.expireCache());
   await click(trigger);
   await page.waitForFunction(() => window.usageFixture.activeChannels === 4);
   await click(modal.getByRole('button', { name: '关闭' }));
@@ -481,7 +521,7 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await modal.locator('.usage-quota-period select').selectOption('daily');
   await page.waitForFunction(() => document.querySelectorAll('.usage-quota-day').length === 1);
   await click(modal.locator('.usage-quota-refresh[aria-disabled="false"]'));
-  await page.waitForFunction(() => window.usageFixture.calls.some(query => query.includeDaily && query.refreshSubscription && query.refreshVendor));
+  await page.waitForFunction(() => window.usageFixture.calls.some(query => query.includeDaily && query.forceRefresh));
   await click(modal.getByRole('button', { name: '完整统计与预算' }));
   await modal.waitFor({ state: 'detached' });
   await click(page.getByRole('button', { name: '数据源', exact: true }));
@@ -503,6 +543,49 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await click(page.getByRole('button', { name: '数据源', exact: true }));
   await page.getByRole('switch', { name: 'Codex 本机日志' }).waitFor();
   metrics.budgetFallback = { percentFromCache: 76, budgetPillAbsent: true, settingsOpened: true };
+
+  for (const [theme, name] of [['dark', 'obsidian'], ['light', 'paper']]) {
+    await ready('quota-nine', theme);
+    await show();
+    assert.equal(await modal.locator('.usage-quota-grid [data-tone]').count(), 9);
+    const go = modal.locator('.usage-quota-item-title').filter({ hasText: 'OpenCode Go' });
+    assert.deepEqual(await go.allTextContents(), ['OpenCode Go · 5h 窗口', 'OpenCode Go · 每周窗口', 'OpenCode Go · 每月窗口']);
+    await modal.locator('.usage-quota-grid-wrap[data-more]').waitFor();
+    assert.equal(await modal.locator('.usage-quota-errors').count(), 0);
+    metrics[`${name}9cards`] = await page.evaluate(modalMetrics);
+    const scroll = await modal.locator('.usage-quota-grid').evaluate(el => ({
+      viewport: el.clientHeight, height: el.scrollHeight, overflow: getComputedStyle(el).overflowY,
+    }));
+    assert.equal(scroll.viewport, 222);
+    assert.ok(scroll.height > scroll.viewport);
+    assert.equal(scroll.overflow, 'auto');
+    metrics[`${name}Scroll`] = scroll;
+    await capture(`${name}-quota-with-opencode-9cards.png`);
+  }
+
+  await ready('quota-loading', 'dark');
+  await click(trigger);
+  await modal.getByText('正在读取近 30 天用量…').waitFor();
+  assert.equal(await modal.getByText('暂无输入用量').count(), 0);
+  assert.equal(await modal.getByText('此周期暂无活动').count(), 0);
+  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'API 余额服务商' }).count(), 1);
+  await capture('obsidian-quota-loading-honest.png');
+  await page.evaluate(() => (window.usageFixture.releaseLoading ?? []).forEach(resolve => resolve()));
+
+  await ready('quota-timeout', 'dark');
+  await click(trigger);
+  await modal.getByText('OpenCode Go · 每月窗口', { exact: true }).waitFor();
+  assert.equal(await modal.locator('.usage-quota-refresh').getAttribute('aria-disabled'), 'true');
+  await click(modal.getByText('1 个渠道暂不可用（查看详情）'));
+  const failures = modal.locator('.usage-quota-errors');
+  await failures.getByText('Grok', { exact: true }).waitFor();
+  await failures.getByText('服务商响应超时', { exact: false }).waitFor();
+  await capture('obsidian-quota-channel-error-detail.png');
+  await page.evaluate(() => { window.usageFixture.timeoutGrok = false; });
+  await click(failures.getByRole('button', { name: '重试' }));
+  await failures.waitFor({ state: 'detached' });
+  assert.deepEqual(await page.evaluate(() => window.usageFixture.calls.filter(call => call.forceRefresh)
+    .map(call => call.filters?.groupId)), ['grok']);
 
   for (const locale of ['zh-CN', 'en-US']) {
     for (const [view, theme] of [['update', 'light'], ['install', 'light'], ['update', 'dark'], ['install', 'dark']]) {

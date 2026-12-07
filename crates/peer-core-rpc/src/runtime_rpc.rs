@@ -1,8 +1,22 @@
 use crate::protocol::RpcError;
 use peer_protocol::runtime_harness::RuntimeKind;
-use peer_runtime::harness::{HarnessRole, RuntimeCatalog};
-use serde::Deserialize;
+use peer_protocol::runtime_manifest::*;
+use peer_runtime::harness::{HarnessRole, RuntimeCatalog, RuntimePool};
+use peer_runtime::{
+    harness::discovered_instances,
+    manifest::{
+        FrozenRuntimeInstance, InstanceStoreError, ManifestCatalog, RuntimeInstanceStore,
+        check_revision, find_enabled, preset,
+    },
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+mod probe_flights;
+use probe_flights::ProbeFlights;
+
+static PROBES: LazyLock<ProbeFlights> = LazyLock::new(ProbeFlights::default);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,15 +30,26 @@ pub(super) async fn probe(
 ) -> Result<Value, RpcError> {
     let query: Probe = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("invalid runtime probe"))?;
-    if matches!(query.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode) {
+    if query.kind == RuntimeKind::Codex {
+        let key = (
+            ctx.config.data_home.clone(),
+            "local:codex".into(),
+            "legacy".into(),
+        );
+        return PROBES.run(key, probe_kind(query.kind, None)).await;
+    }
+    Ok(probe_kind(query.kind, Some(&ctx.config.data_home)).await)
+}
+
+async fn probe_kind(kind: RuntimeKind, data_home: Option<&std::path::Path>) -> Value {
+    if matches!(kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode) {
         RuntimeCatalog::refresh_discovery();
     }
-    let (mut probe, admission) =
-        RuntimeCatalog::probe_admission(query.kind, HarnessRole::Direct).await;
-    if query.kind == RuntimeKind::Peer
+    let (mut probe, admission) = RuntimeCatalog::probe_admission(kind, HarnessRole::Direct).await;
+    if kind == RuntimeKind::Peer
         && let Some(capabilities) = &mut probe.capabilities
     {
-        match peer_runtime::model_catalog::load(Some(&ctx.config.data_home)) {
+        match peer_runtime::model_catalog::load(data_home) {
             Ok(entries) => {
                 let mut efforts = std::collections::BTreeSet::new();
                 for entry in entries.into_iter().filter(|e| e.available) {
@@ -43,8 +68,16 @@ pub(super) async fn probe(
     if let Err(denial) = admission {
         response["admissionCode"] = json!(probe.diagnostic.as_deref().unwrap_or(denial.code));
         response["admissionBlockers"] = json!(denial.blockers);
+        if let Some(diagnostic) = denial.diagnostic() {
+            project_diagnostic(&mut response, diagnostic.stage, diagnostic.diagnostic_code);
+        }
     }
-    Ok(response)
+    response
+}
+
+fn project_diagnostic(response: &mut Value, stage: &str, code: &str) {
+    response["stage"] = json!(stage);
+    response["diagnosticCode"] = json!(code);
 }
 pub(super) fn list(params: Value) -> Result<Value, RpcError> {
     if !params.is_null() && params != json!({}) {
@@ -77,4 +110,271 @@ pub(super) async fn usage(
     .map_err(RpcError::invalid_params)?;
     serde_json::to_value(snapshot)
         .map_err(|_| RpcError::internal_error("usage snapshot serialization failed"))
+}
+
+pub(super) fn manifests(params: Value) -> Result<Value, RpcError> {
+    no_params(params)?;
+    let manifests: Vec<_> = ManifestCatalog::list().collect();
+    Ok(json!({ "schemaVersion": 1, "manifests": manifests }))
+}
+
+pub(super) async fn instances(
+    ctx: &crate::server::ServerContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "list" => {
+            no_params(params)?;
+            on_store(ctx, |store| {
+                let snapshot = store.list()?;
+                let discovered = discovered_instances(&snapshot);
+                let mut response = json!(snapshot);
+                response["discoveredInstances"] = json!(discovered);
+                Ok(response)
+            })
+            .await
+        }
+        "upsert" => {
+            let input: RuntimeInstanceUpsertInput = decode(params)?;
+            let id = input.instance.instance_id.clone();
+            let result = read_store(ctx, move |store| store.upsert(input)).await?;
+            RuntimePool::global()
+                .retire(&ctx.config.data_home, id, result.revision)
+                .await;
+            Ok(json!(result))
+        }
+        "delete" => {
+            let input: RuntimeInstanceMutationInput = decode(params)?;
+            let id = input.instance_id.clone();
+            let result = read_store(ctx, move |store| store.delete(input)).await?;
+            RuntimePool::global()
+                .retire(&ctx.config.data_home, id, result.revision)
+                .await;
+            Ok(json!(result))
+        }
+        "setDefault" => set_default(ctx, decode(params)?).await,
+        "probe" => probe_instances(ctx, decode(params)?).await,
+        _ => Err(RpcError::method_not_found("runtime.instances")),
+    }
+}
+
+pub(super) async fn pool(
+    ctx: &crate::server::ServerContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let pool = RuntimePool::global();
+    let home = &ctx.config.data_home;
+    match method {
+        "status" => {
+            no_params(params)?;
+            Ok(json!(pool.status(home)))
+        }
+        "release" => {
+            let instance_id = match decode(params)? {
+                RuntimePoolReleaseInput::All { all: true } => None,
+                RuntimePoolReleaseInput::Instance { instance_id } if !instance_id.is_empty() => {
+                    Some(instance_id)
+                }
+                _ => return Err(RpcError::invalid_params("expected instanceId or all: true")),
+            };
+            pool.release(home, instance_id.as_deref())
+                .await
+                .map(|receipt| json!(receipt))
+                .map_err(RpcError::internal_error)
+        }
+        _ => Err(RpcError::method_not_found("runtime.pool")),
+    }
+}
+
+async fn set_default(
+    ctx: &crate::server::ServerContext,
+    input: RuntimeInstanceMutationInput,
+) -> Result<Value, RpcError> {
+    let instance_id = input.instance_id;
+    let id = instance_id.clone();
+    let selection = read_store(ctx, move |store| {
+        let snapshot = store.list()?;
+        check_revision(&snapshot, input.expected_revision)?;
+        let instance = find_enabled(&snapshot, &id)?.clone();
+        Ok(FrozenRuntimeInstance {
+            revision: snapshot.revision,
+            instance,
+        })
+    })
+    .await?;
+    let revision = selection.revision;
+    let observation = probe_configured(&ctx.config.data_home, selection).await?;
+    if observation["admitted"] != true {
+        let mut data = json!({
+            "admissionCode": observation["admissionCode"],
+            "admissionBlockers": observation["admissionBlockers"],
+        });
+        if let (Some(stage), Some(code)) = (
+            observation["stage"].as_str(),
+            observation["diagnosticCode"].as_str(),
+        ) {
+            project_diagnostic(&mut data, stage, code);
+        }
+        return Err(RpcError {
+            code: -32020,
+            message: "RUNTIME_INSTANCE_NOT_ADMITTED".into(),
+            data: Some(data),
+        });
+    }
+    on_store(ctx, move |store| store.set_default(&instance_id, revision)).await
+}
+
+async fn probe_instances(
+    ctx: &crate::server::ServerContext,
+    input: RuntimeInstancesProbeInput,
+) -> Result<Value, RpcError> {
+    if matches!(input, RuntimeInstancesProbeInput::All { all: false }) {
+        return Err(RpcError::invalid_params("expected instanceId or all: true"));
+    }
+    RuntimeCatalog::refresh_discovery();
+    let (revision, candidates) = read_store(ctx, move |store| {
+        let snapshot = store.list()?;
+        let revision = snapshot.revision;
+        let candidates = match input {
+            RuntimeInstancesProbeInput::Instance { instance_id } => {
+                let persisted = snapshot
+                    .instances
+                    .iter()
+                    .find(|row| row.settings.instance_id == instance_id)
+                    .cloned();
+                let found = persisted
+                    .or_else(|| {
+                        ManifestCatalog::list()
+                            .filter(|manifest| !manifest.discovery.binary_names.is_empty())
+                            .map(preset)
+                            .find(|row| row.settings.instance_id == instance_id)
+                    })
+                    .ok_or(InstanceStoreError::new("RUNTIME_INSTANCE_NOT_FOUND"))?;
+                vec![found]
+            }
+            RuntimeInstancesProbeInput::All { .. } => {
+                let discovered = discovered_instances(&snapshot);
+                snapshot.instances.into_iter().chain(discovered).collect()
+            }
+        };
+        Ok((revision, candidates))
+    })
+    .await?;
+    // Each directory request feeds at most four flights at a time.
+    let mut candidates = candidates.into_iter().enumerate();
+    let mut workers = tokio::task::JoinSet::new();
+    let mut completed = Vec::new();
+    loop {
+        while workers.len() < 4 {
+            let Some((index, instance)) = candidates.next() else {
+                break;
+            };
+            let home = ctx.config.data_home.clone();
+            workers.spawn(async move {
+                let frozen = FrozenRuntimeInstance { revision, instance };
+                probe_configured(&home, frozen)
+                    .await
+                    .map(|result| (index, result))
+            });
+        }
+        let Some(result) = workers.join_next().await else {
+            break;
+        };
+        completed.push(result.map_err(|_| RpcError::internal_error("runtime probe task failed"))??);
+    }
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    let probes: Vec<_> = completed
+        .into_iter()
+        .map(|(_, mut result)| {
+            if result["kind"] == "peer" {
+                result["version"] = json!(ctx.config.version);
+            }
+            result
+        })
+        .collect();
+    Ok(json!({ "revision": revision, "probes": probes }))
+}
+
+async fn probe_configured(
+    home: &std::path::Path,
+    frozen: FrozenRuntimeInstance,
+) -> Result<Value, RpcError> {
+    let settings = &frozen.instance.settings;
+    let fingerprint = peer_protocol::javascript_json_digest(&json!(settings))
+        .map_err(|_| RpcError::internal_error("runtime probe identity failed"))?;
+    let key = (home.to_owned(), settings.instance_id.clone(), fingerprint);
+    PROBES
+        .run(key, async move {
+            let (mut observation, failure) = RuntimeCatalog::probe_configured(&frozen).await;
+            if failure.as_ref().is_some_and(|failure| {
+                matches!(
+                    failure.code.as_str(),
+                    "runtime_spawn_failed"
+                        | "runtime_stop_unconfirmed"
+                        | "runtime_probe_timeout"
+                        | "runtime_version_unparseable"
+                        | "runtime_model_catalog_timeout"
+                )
+            }) {
+                observation.installation_path = None;
+            }
+            let mut response = json!(observation);
+            if let Some(failure) = failure {
+                if let Some(stage) = failure.missing_capability.strip_prefix("probe_") {
+                    project_diagnostic(&mut response, stage, &failure.code);
+                }
+                observation.observed.admission_blockers.push(failure);
+                response["admissionBlockers"] = json!(observation.observed.admission_blockers);
+            }
+            response
+        })
+        .await
+}
+
+async fn read_store<T: Send + 'static>(
+    ctx: &crate::server::ServerContext,
+    operation: impl FnOnce(RuntimeInstanceStore) -> Result<T, InstanceStoreError> + Send + 'static,
+) -> Result<T, RpcError> {
+    let home = ctx.config.data_home.clone();
+    tokio::task::spawn_blocking(move || operation(RuntimeInstanceStore::new(&home)))
+        .await
+        .map_err(|_| RpcError::internal_error("runtime instance store task failed"))?
+        .map_err(store_error)
+}
+
+async fn on_store<T: Serialize + Send + 'static>(
+    ctx: &crate::server::ServerContext,
+    operation: impl FnOnce(RuntimeInstanceStore) -> Result<T, InstanceStoreError> + Send + 'static,
+) -> Result<Value, RpcError> {
+    serde_json::to_value(read_store(ctx, operation).await?)
+        .map_err(|_| RpcError::internal_error("runtime instance response serialization failed"))
+}
+
+fn store_error(error: InstanceStoreError) -> RpcError {
+    RpcError {
+        code: if error.code == "RUNTIME_INSTANCE_REVISION_CONFLICT" {
+            -32021
+        } else {
+            -32020
+        },
+        message: error.code.into(),
+        data: error
+            .current_revision
+            .map(|revision| json!({ "currentRevision": revision })),
+    }
+}
+
+fn decode<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("invalid runtime instance parameters"))
+}
+
+fn no_params(params: Value) -> Result<(), RpcError> {
+    if params.is_null() || params == json!({}) {
+        Ok(())
+    } else {
+        Err(RpcError::invalid_params("unexpected runtime parameters"))
+    }
 }

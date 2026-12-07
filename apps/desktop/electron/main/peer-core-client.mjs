@@ -181,7 +181,7 @@ export function createPeerCoreClient(options = {}) {
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
     daemonReadyTimeoutMs = DEFAULT_DAEMON_READY_TIMEOUT_MS,
-    daemonConnectTimeoutMs = DEFAULT_DAEMON_CONNECT_TIMEOUT_MS,
+    daemonConnectTimeoutMs,
     maxRestarts = DEFAULT_MAX_RESTARTS,
   } = options;
 
@@ -766,7 +766,12 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function connectToDaemonDescriptor(descriptor, generation, { owned = false, handoff = null } = {}) {
-    const socket = await connectSocket(descriptor, daemonConnectTimeoutMs);
+    // Windows publishes the pipe descriptor before Core starts accepting.
+    // Concurrent clients can wait for another pipe instance during startup.
+    const connectTimeoutMs = daemonConnectTimeoutMs ?? (descriptor.transport === 'named_pipe'
+      ? DEFAULT_DAEMON_READY_TIMEOUT_MS
+      : DEFAULT_DAEMON_CONNECT_TIMEOUT_MS);
+    const socket = await connectSocket(descriptor, connectTimeoutMs);
     const daemonChannel = {
       kind: 'daemon',
       generation,
@@ -787,7 +792,9 @@ export function createPeerCoreClient(options = {}) {
 
     try {
       const versionMatches = expectedServerVersion === null || descriptor.serverVersion === expectedServerVersion;
-      const initializeTimeoutMs = versionMatches ? daemonReadyTimeoutMs : daemonConnectTimeoutMs;
+      const initializeTimeoutMs = versionMatches
+        ? daemonReadyTimeoutMs
+        : (daemonConnectTimeoutMs ?? DEFAULT_DAEMON_CONNECT_TIMEOUT_MS);
       const initResult = await sendRequestOnChannel(daemonChannel, 'core.initialize', {
         protocolVersion: PEER_CORE_PROTOCOL_VERSION,
         client: clientInfo,

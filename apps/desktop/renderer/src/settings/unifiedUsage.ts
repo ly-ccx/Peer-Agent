@@ -98,6 +98,8 @@ export function usageReason(code: string | undefined, zh: boolean) {
     account_changed: ['账号代次已变更，请刷新', 'The account changed. Refresh to update'],
     account_unverified: ['尚未核实当前账号', 'The current account is unverified'],
     subscription_unavailable: ['当前渠道无可用官方订阅配额', 'Official subscription quota is unavailable for this channel'],
+    endpoint_not_supported: ['该渠道无已接入的官方额度接口', 'No official quota endpoint is connected for this channel'],
+    cash_balance_not_provided: ['官方额度接口不提供现金余额', 'The official quota endpoint does not report a cash balance'],
     source_unavailable: ['数据来源不可用', 'Observation source unavailable'],
   };
   return reasons[code ?? '']?.[zh ? 0 : 1] ?? code ?? (zh ? '暂无观测' : 'No observation');

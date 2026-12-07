@@ -19,6 +19,13 @@ pub(crate) fn error(error: MatterError) -> Value {
     use MatterStoreError::*;
     let code = match error {
         MatterError::Rejected(code) => code,
+        MatterError::RuntimeRejected(error) => {
+            return json!({"ok":false,"version":VERSION,"code":error.code,
+                "runtimeAdmission":serde_json::from_str::<Value>(&error.detail).ok()});
+        }
+        MatterError::ClosingBlocked(blockers) => {
+            return json!({"ok":false,"version":VERSION,"code":"MATTER_CLOSING_BLOCKED","closingBlockers":blockers});
+        }
         MatterError::Store(Schema { found, supported }) => {
             return json!({"ok":false,"version":VERSION,"code":"UNSUPPORTED_SCHEMA","found":found,"supported":supported});
         }
@@ -183,6 +190,51 @@ fn dispatch(
         denied["version"] = json!(VERSION);
         return denied;
     }
+    if method == "handoff_runtime_preview" {
+        let preview = || {
+            service.preview_runtime_handoff(
+                host,
+                workspace,
+                string(&params, "matterId")?,
+                &parse(&params["targetRuntime"])?,
+            )
+        };
+        return preview().unwrap_or_else(error);
+    }
+    if method == "close_preview" {
+        let preview = || service.preview_close(workspace, string(&params, "matterId")?);
+        return preview().unwrap_or_else(error);
+    }
+    if method == "handoff_runtime" {
+        let handoff = || {
+            let preview_token: Option<String> = parse(&params["previewToken"])?;
+            if preview_token.as_deref().is_some_and(|token| {
+                token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit())
+            }) {
+                return Err(MatterError::Rejected("HANDOFF_PREVIEW_STALE"));
+            }
+            service.handoff_runtime(
+                host,
+                workspace,
+                string(&params, "matterId")?,
+                peer_project_agent::matter::RuntimeHandoffInput {
+                    target_runtime: parse(&params["targetRuntime"])?,
+                    instruction: parse(&params["instruction"])?,
+                    operation_id: parse(&params["operationId"])?,
+                },
+                preview_token.as_deref(),
+            )
+        };
+        return match handoff() {
+            Ok(commit) => {
+                if !commit.replay {
+                    committed(workspace, &commit.receipt);
+                }
+                commit.receipt
+            }
+            Err(err) => error(err),
+        };
+    }
     let mutate = || -> Result<MatterCommit, MatterError> {
         let by_decision_revision = method == "answer_decision" && params.get("inputId").is_some();
         let operation = if by_decision_revision {
@@ -238,6 +290,43 @@ fn dispatch(
                 versions(&params)?,
                 string(&params, "reason")?,
             ),
+            "set_waiting" if params.get("waitingOn").is_some() => service.set_waiting_user(
+                workspace,
+                operation,
+                id()?,
+                versions(&params)?,
+                parse(&params["waitingOn"])?,
+            ),
+            "link_external" => service.link_external_user(
+                workspace,
+                operation,
+                id()?,
+                versions(&params)?,
+                parse(&params["link"])?,
+            ),
+            "close" | "force_close" => {
+                let force = match params.get("force") {
+                    Some(force) => force
+                        .as_bool()
+                        .ok_or(MatterError::Rejected("INVALID_INPUT"))?,
+                    None => method == "force_close",
+                };
+                if method == "force_close" && !force {
+                    return Err(MatterError::Rejected("INVALID_INPUT"));
+                }
+                service.close_user(
+                    host.supervisor(),
+                    workspace,
+                    operation,
+                    id()?,
+                    versions(&params)?,
+                    peer_project_agent::matter::CloseInput {
+                        summary: parse(&params["summary"])?,
+                        force,
+                        force_reason: parse(&params["forceReason"])?,
+                    },
+                )
+            }
             "claim_session" => service.claim_legacy_session(
                 host.supervisor(),
                 workspace,

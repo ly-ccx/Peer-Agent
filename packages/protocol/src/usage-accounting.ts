@@ -160,6 +160,9 @@ export interface UnifiedUsageQuery {
   readonly includeActivity?: boolean;
   readonly activityInterval?: UsageActivity['interval'];
   readonly timezone?: string;
+  /** Defaults to true for v1 callers. Disabling it skips L1/L2 and their summaries. */
+  readonly includeLocalLedger?: boolean;
+  readonly forceRefresh?: boolean;
   readonly refreshSubscription?: boolean;
   readonly refreshVendor?: boolean;
 }
@@ -257,6 +260,7 @@ export interface UnifiedUsageSnapshot {
   readonly observedAt: string;
   readonly account: { readonly accountScope: string; readonly accountUsageRevision: string } | null;
   readonly catalogVersion?: string;
+  readonly refreshInProgress?: boolean;
   readonly daily?: readonly UsageDailyBucket[];
   readonly activity?: UsageActivity;
   readonly l1: UsageObservationPage;
@@ -264,6 +268,8 @@ export interface UnifiedUsageSnapshot {
   readonly l3: {
     readonly status: 'observed' | 'unavailable';
     readonly source?: 'official_subscription' | 'official_api';
+    readonly freshness?: 'current' | 'stale' | 'unavailable';
+    readonly refreshFailure?: string;
     readonly missingReason?: string;
     readonly observedAt?: number | string;
     readonly windows?: readonly Readonly<Record<string, unknown>>[];
@@ -280,6 +286,9 @@ export interface UnifiedUsageSnapshot {
     readonly warning?: 'local_budget_warning' | null;
     readonly budget?: import('./spend-budget.ts').ChannelBudgetView;
     readonly vendor?: { readonly status: 'observed' | 'unavailable'; readonly missingReason?: string;
+      readonly freshness?: 'current' | 'stale' | 'unavailable';
+      readonly observedAt?: string;
+      readonly refreshFailure?: string;
       readonly balances?: readonly { currency: string | null; total: string }[];
       readonly spend?: readonly { currency: string; period: string; amount: string }[] };
   };

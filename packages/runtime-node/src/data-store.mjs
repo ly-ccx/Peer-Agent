@@ -37,6 +37,11 @@ function resolveDataHome() {
 export const DATA_STORE_ENTRIES = {
   auth:              { rel: 'auth',                    kind: 'dir',  scope: 'device'   },
   deviceIdentity:    { rel: 'device-identity.json',    kind: 'file', scope: 'device'   },
+  computerUsePolicy: { rel: 'computer-use-policy.json', kind: 'file', scope: 'device' },
+  daemonRemoteConfig:   { rel: 'remote-access.json', kind: 'file', scope: 'device', coreOwned: true },
+  daemonRemoteIdentity: { rel: 'remote-access.identity', kind: 'file', scope: 'device', coreOwned: true },
+  daemonRelaySecret:    { rel: 'remote-access-relay.key', kind: 'file', scope: 'device', coreOwned: true },
+  daemonRelayCA:        { rel: 'remote-access-relay-ca.der', kind: 'file', scope: 'device', coreOwned: true },
   remoteBinding:     { rel: 'remote-binding.sqlite',  kind: 'file', scope: 'device'   },
   skills:            { rel: 'skills',                  kind: 'dir',  scope: 'portable' },
   mcpRegistry:       { rel: 'mcp-registry.json',       kind: 'file', scope: 'portable' },
@@ -240,7 +245,7 @@ export function migrateFromLegacy(legacyUserDataPath) {
   const managedMemory = [home, legacyUserDataPath].some((root) => readMemoryWriterGuard(root).readOnly);
   const done = [];
   for (const [key, entry] of Object.entries(DATA_STORE_ENTRIES)) {
-    if (MATTER_DATABASE_FILE.test(path.basename(entry.rel))) continue;
+    if (entry.coreOwned || MATTER_DATABASE_FILE.test(path.basename(entry.rel))) continue;
     const from = path.join(legacyUserDataPath, entry.rel);
     const to = path.join(home, entry.rel);
     if (!(managedMemory && key === 'userMemory') && existsSync(from) && !existsSync(to)) {

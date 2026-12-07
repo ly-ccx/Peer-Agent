@@ -78,10 +78,9 @@
 @media (max-width: 420px) { .bot-settings-row.bot-model-settings-row { grid-template-columns: minmax(0, 1fr); } }
 
 .bot-composer-runtime { display: inline-flex; align-items: center; min-width: 0; flex: 0 0 auto; border-radius: var(--ui-radius-control); }
-.bot-composer-runtime.has-override { background: var(--control-fill); }
 .bot-composer-runtime-picker.pa-dropdown { min-width: 0; }
 .bot-composer-runtime-picker .pa-dropdown-prefix { gap: var(--space-1); white-space: nowrap; }
-.bot-composer-runtime :is(.pa-dropdown-trigger, .bot-composer-runtime-clear) {
+.bot-composer-runtime .pa-dropdown-trigger {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -96,20 +95,35 @@
   font-size: var(--ui-font-control);
   cursor: pointer;
 }
-.bot-composer-runtime :is(.pa-dropdown-trigger, .bot-composer-runtime-clear):hover,
+.bot-composer-runtime .pa-dropdown-trigger:hover,
 .bot-composer-runtime .pa-dropdown-trigger.open { background: var(--control-fill-hover); color: var(--graphite-base); }
 .bot-composer-runtime-picker .pa-dropdown-value:empty,
-.bot-composer-runtime:not(.has-override) .pa-dropdown-value:empty + .pa-dropdown-caret { display: none; }
+.bot-composer-runtime .pa-dropdown-value:empty + .pa-dropdown-caret { display: none; }
 .bot-composer-runtime-picker.pa-dropdown-menu { width: min(23rem, calc(100vw - var(--space-4))); }
 .bot-composer-runtime-picker .pa-dropdown-item {
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr);
+  grid-template-columns: 14px minmax(0, 1fr) auto;
   min-height: var(--ui-control-height-compact);
+  border: 0;
 }
+.bot-composer-runtime-picker .pa-dropdown-item.is-disabled { opacity: 1; color: var(--graphite-soft); }
+.bot-composer-runtime-picker .pa-dropdown-item-label { grid-column: 2; }
+.bot-composer-runtime-picker .pa-dropdown-item-hint { grid-column: 3; color: var(--graphite-soft); }
 .bot-composer-runtime-picker .pa-dropdown-item-description {
-  grid-column: 3;
+  grid-column: 2 / -1;
+  grid-row: 2;
   color: var(--graphite-base);
   font-size: var(--ui-font-meta);
   text-align: start;
   overflow-wrap: anywhere;
 }
+
+.bot-composer-runtime-picker.pa-dropdown-menu {
+  background: var(--paper-sheet);
+  color: var(--graphite-base);
+}
+.bot-composer-runtime-picker .pa-dropdown-trigger:focus-visible {
+  outline: 2px solid var(--graphite-soft);
+  outline-offset: 2px;
+}
+.bot-runtime-picker-error { max-width: 16rem; color: var(--graphite-base); font-size: var(--ui-font-meta); }

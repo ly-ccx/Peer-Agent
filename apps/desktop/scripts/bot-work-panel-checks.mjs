@@ -25,26 +25,33 @@ export async function closeCompactWorkPanel(page) {
   if (await overlay.count()) await overlay.locator('.matter-icon-button').click();
 }
 
+export async function openWorkHistory(page) {
+  await openWorkPanel(page);
+  const archive = page.locator('.bot-work-panel .bot-work-panel-archive');
+  if (await archive.getAttribute('open') === null) {
+    await page.locator('.bot-work-panel').getByRole('button', { name: '历史', exact: true }).click();
+  }
+  await archive.getByRole('searchbox', { name: '搜索历史事项', exact: true }).waitFor();
+  return archive;
+}
+
 export async function taskEntry(page, session, { source = 'active' } = {}) {
   await closeCompactWorkPanel(page);
   if (source === 'history') {
-    const row = await workPanelSessionEntry(page, session);
-    // A paused session remains in the work panel. Terminal sessions also
-    // appear in its searchable history, which opens the original workspace.
-    if (await row.evaluate(node => node.closest('[data-group]').dataset.group) !== 'closed') return row;
-    await page.locator('.bot-work-panel-history').click();
-    return page.locator(`.bot-work-history [data-session-id=${JSON.stringify(session.sessionId)}]`);
+    return workPanelSessionEntry(page, session, { source });
   }
   const trigger = page.locator('.bot-touchbar-summary .bot-tb-status');
   if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
   return page.locator('.bot-touchbar-tray .bot-tray-row').filter({ has: page.getByText(session.title, { exact: true }) });
 }
 
-export async function workPanelSessionEntry(page, session) {
-  await openWorkPanel(page);
-  const row = page.locator(`.bot-work-panel button.bot-work-panel-row[data-session-id=${JSON.stringify(session.sessionId)}]`);
+export async function workPanelSessionEntry(page, session, { source = 'active' } = {}) {
+  if (source === 'active') await openWorkPanel(page);
+  const scope = source === 'history' ? await openWorkHistory(page) : page.locator('.bot-work-panel');
+  const rowSelector = `button.bot-work-panel-row[data-session-id=${JSON.stringify(session.sessionId)}]`;
+  const row = scope.locator(source === 'history' ? rowSelector : `[data-group] ${rowSelector}`);
   if (!await row.count()) {
-    const more = page.locator('.bot-work-panel-more[aria-expanded="false"]');
+    const more = scope.locator('.bot-work-panel-more:visible');
     for (const button of await more.all()) {
       if (!await row.count()) await button.click();
     }

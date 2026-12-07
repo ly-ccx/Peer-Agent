@@ -22,6 +22,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+mod legacy_claims;
+
 pub const OBLIGATION_FORMAT_VERSION: u64 = 11;
 pub const OBLIGATION_GRANT_TTL_MS: i64 = 15 * 60 * 1000;
 
@@ -171,13 +173,18 @@ fn missing_recorder_fields(recorder_val: Option<&Value>) -> Vec<String> {
 fn derive_ownership(plan: &Value) -> &'static str {
     let phase = plan["delegationOrigin"]["phase"].as_str().unwrap_or("");
     let status = plan["status"].as_str().unwrap_or("");
+    if matches!(phase, "running" | "starting" | "verifying")
+        || matches!(
+            plan["runner"]["status"].as_str(),
+            Some("running" | "starting" | "verifying")
+        )
+    {
+        return "live";
+    }
     if matches!(status, "cancelled" | "failed" | "completed" | "interrupted")
         || plan["resultAcceptance"]["acceptedAt"].is_string()
     {
         return "ended";
-    }
-    if matches!(phase, "running" | "starting" | "verifying") {
-        return "live";
     }
     if phase.is_empty() && status.is_empty() {
         "unknown"
@@ -411,23 +418,29 @@ pub fn host_resource_plan_from_plan(plan: &Value) -> Option<HostResourcePlan> {
         .or_else(|| {
             let plan_id = plan["planId"].as_str()?.to_owned();
             let session_id = origin.get("sessionId")?.as_str()?.to_owned();
-            let execution_epoch = origin
-                .get("executionEpoch")
+            let generation = origin
+                .get("executionGeneration")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let binding = origin.get("coordinationBinding");
+            let execution_epoch = binding
+                .and_then(|b| b["executionEpoch"].as_str())
+                .or_else(|| origin.get("executionEpoch").and_then(Value::as_str))
                 .filter(|s| !s.is_empty())
-                .unwrap_or("epoch-1")
-                .to_owned();
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    // Match the legacy Node ledger's executionIdentity(plan).
+                    let seed = generation
+                        .or_else(|| plan["createdAt"].as_str())
+                        .unwrap_or("");
+                    format!("legacy:{plan_id}:{seed}")
+                });
             Some(SessionExecutionIdentity {
                 plan_id,
                 session_id,
                 execution_epoch,
-                goal_revision: origin
-                    .get("coordinationBinding")
-                    .and_then(|b| b["goalRevision"].as_u64()),
-                generation: origin
-                    .get("executionGeneration")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                goal_revision: binding.and_then(|b| b["goalRevision"].as_u64()),
+                generation: generation.map(str::to_owned),
             })
         })?;
     let workspace_id = origin.get("workspaceId")?.as_str()?.to_owned();
@@ -472,6 +485,14 @@ fn plan_control(plan: &Value) -> Option<&Value> {
         .get("executionControl")
         .filter(|v| v.is_object())
         .or_else(|| plan.get("executionControl").filter(|v| v.is_object()))
+}
+
+fn current_plan_control<'a>(plan: &'a Value, coord_state: &'a Value) -> Option<&'a Value> {
+    let session_id = plan["delegationOrigin"]["sessionId"].as_str()?;
+    coord_state["sessionControlHeads"][session_id]["operationId"]
+        .as_str()
+        .and_then(|id| coord_state["sessionControls"].get(id))
+        .or_else(|| plan_control(plan))
 }
 
 fn plan_operation_id(plan: &Value, control: Option<&Value>) -> String {
@@ -781,7 +802,7 @@ impl<'a> ExecutionObligationService<'a> {
         let workspace_id = origin["workspaceId"].as_str().unwrap_or("");
         let session_id = origin["sessionId"].as_str().unwrap_or("");
         let plan_id = plan["planId"].as_str().unwrap_or("");
-        let control = plan_control(plan);
+        let control = current_plan_control(plan, coord_state);
         let operation_id = plan_operation_id(plan, control);
         let claims = read_claims_for_plan(self.data_home, plan);
         let disp_id = coord_state["obligationHeads"][session_id].as_str();
@@ -797,7 +818,22 @@ impl<'a> ExecutionObligationService<'a> {
             "unproven".to_owned()
         };
 
-        let cls = classify_execution_obligation(plan, control, &claims, &proof, None, disposition);
+        let mut cls =
+            classify_execution_obligation(plan, control, &claims, &proof, None, disposition);
+        let legacy_stop = claims
+            .iter()
+            .any(legacy_claims::is_unproven)
+            .then(|| legacy_claims::stopped_calls(self.data_home, plan));
+        if legacy_stop == Some(None) {
+            cls.closeable = false;
+            cls.allowed_actions.retain(|action| action != "close_claim");
+        }
+        let native_unknowns = legacy_stop.as_ref().and_then(Option::as_ref);
+        if native_unknowns.is_some_and(|calls| !calls.is_empty())
+            && !cls.gaps.iter().any(|gap| gap == "unknown_calls")
+        {
+            cls.gaps.push("unknown_calls".into());
+        }
 
         let mut claim_summaries: Vec<Value> = claims
             .iter()
@@ -820,7 +856,7 @@ impl<'a> ExecutionObligationService<'a> {
             .and_then(|c| c.get("stopReceipt"))
             .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
         let control_rev = control.and_then(|c| c["revision"].as_u64()).unwrap_or(0);
-        let evidence_body = json!({
+        let mut evidence_body = json!({
             "operationId": if operation_id.is_empty() { Value::Null } else { json!(operation_id) },
             "revision": control_rev,
             "nextAction": control.and_then(|c| c.get("nextAction")).cloned().unwrap_or(Value::Null),
@@ -833,6 +869,9 @@ impl<'a> ExecutionObligationService<'a> {
             "recorderComplete": cls.missing_fields.is_empty(),
             "proof": cls.proof,
         });
+        if legacy_stop.is_some() {
+            evidence_body["nativeUnknownCallIds"] = json!(native_unknowns);
+        }
         let evidence_revision = sha256_json(&evidence_body);
         let obligation_id = obligation_id_for(workspace_id, session_id, plan_id, &operation_id);
 
@@ -848,6 +887,7 @@ impl<'a> ExecutionObligationService<'a> {
                 "claimId": c["claimId"],
                 "revision": c["revision"],
                 "state": c["state"],
+                "resourceRef": c["resourceRef"],
                 "resourceKind": kind,
                 "scope": c.get("scope").cloned().unwrap_or(Value::Null),
             })
@@ -882,6 +922,7 @@ impl<'a> ExecutionObligationService<'a> {
             "outcome": {
                 "registration": if cls.registration_absent { "registration_absent" } else { "registered" },
                 "unknownCallIds": cls.unknown_call_ids,
+                "nativeUnknownCallIds": native_unknowns,
                 "openHandleIds": cls.open_handle_ids,
             },
             "resource": resource,
@@ -908,8 +949,8 @@ impl<'a> ExecutionObligationService<'a> {
         })
     }
 
-    async fn live_proof_for_plan(&self, plan: &Value) -> String {
-        let Some(control) = plan_control(plan) else {
+    async fn live_proof_for_plan(&self, plan: &Value, coord_state: &Value) -> String {
+        let Some(control) = current_plan_control(plan, coord_state) else {
             return "unproven".to_owned();
         };
         let Some(rec_val) = control.get("recorder") else {
@@ -946,13 +987,20 @@ impl<'a> ExecutionObligationService<'a> {
             return Err(ProjectError::code("too_many_items"));
         }
         let all_plans = self.supervisor.list_workspace_plans(workspace_id);
+        let store = ExecutionResourceStore::open_existing(self.data_home).ok();
         let mut out = Vec::new();
         for target_id in wanted {
+            let claim = store
+                .as_ref()
+                .and_then(|store| legacy_claims::lookup(store, workspace_id, &target_id));
             let found = all_plans.iter().find(|plan| {
                 if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
                     return false;
                 }
                 let sid = plan["delegationOrigin"]["sessionId"].as_str().unwrap_or("");
+                if let Some(claim) = &claim {
+                    return legacy_claims::matches_plan(claim, plan);
+                }
                 if sid == target_id {
                     return true;
                 }
@@ -978,6 +1026,11 @@ impl<'a> ExecutionObligationService<'a> {
                 {
                     out.push(Ok((target_id, plan.clone())));
                 }
+                _ if claim.is_some() => out.push(Err(json!({
+                    "id": target_id,
+                    "error": "host_reconciliation_required",
+                    "message": "This workspace is protected by an older task. Ask the user to open Review workspace protection in Desktop. The host must review the claim before it can release the directory."
+                }))),
                 _ => out.push(Err(json!({ "id": target_id, "error": "out_of_scope" }))),
             }
         }
@@ -1003,7 +1056,7 @@ impl<'a> ExecutionObligationService<'a> {
         for entry in located {
             match entry {
                 Ok((_, plan)) => {
-                    let proof = self.live_proof_for_plan(&plan).await;
+                    let proof = self.live_proof_for_plan(&plan, &coord_state).await;
                     items.push(self.build_item_view(&plan, &coord_state, Some(&proof)));
                 }
                 Err(err_row) => items.push(err_row),
@@ -1205,7 +1258,7 @@ impl<'a> ExecutionObligationService<'a> {
                     .take(12)
                     .cloned()
                     .collect();
-                json!({
+                let mut item = json!({
                     "sessionId": c["sessionId"],
                     "operationId": c["operationId"],
                     "actions": c["actions"],
@@ -1214,7 +1267,20 @@ impl<'a> ExecutionObligationService<'a> {
                     "claimRevision": c["claimRevision"],
                     "title": c["title"],
                     "gaps": gaps,
-                })
+                });
+                if c["actions"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|action| action == "close_claim"))
+                {
+                    let calls: BTreeSet<&str> = ["unknownCallIds", "nativeUnknownCallIds"]
+                        .into_iter()
+                        .flat_map(|key| c["outcome"][key].as_array().into_iter().flatten())
+                        .filter_map(Value::as_str)
+                        .collect();
+                    item["unknownCallIds"] = json!(calls);
+                    item["resourceRef"] = c["resource"]["resourceRef"].clone();
+                }
+                item
             })
             .collect();
         let grant = json!({
@@ -1505,6 +1571,8 @@ impl<'a> ExecutionObligationService<'a> {
             let Some(plan) = all_plans.iter().find(|p| {
                 p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
                     && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
+                    && p["delegationOrigin"]["parentConversationId"].as_str()
+                        == Some(parent_conv_id)
             }) else {
                 results.push(json!({
                     "sessionId": sid,
@@ -1514,8 +1582,8 @@ impl<'a> ExecutionObligationService<'a> {
                 continue;
             };
 
-            let live_proof = self.live_proof_for_plan(plan).await;
             let cur_state = self.coordination.read_state(workspace_id)?;
+            let live_proof = self.live_proof_for_plan(plan, &cur_state).await;
             let current = self.build_item_view(plan, &cur_state, Some(&live_proof));
             if current["evidenceRevision"] != bound["evidenceRevision"] {
                 let conflict = current["claimRevision"] != bound["claimRevision"]
@@ -1678,7 +1746,7 @@ impl<'a> ExecutionObligationService<'a> {
             });
             let mut audit = json!({
                 "auditId": format!("{grant_id}:{sid}:{phase}:{next_rev}"),
-                "actor": "main_bot",
+                "actor": if tool_call_id.is_empty() { "user_panel" } else { "main_bot" },
                 "toolCallId": tool_call_id,
                 "workspaceId": workspace_id,
                 "parentConversationId": parent_conv_id,
@@ -1686,6 +1754,11 @@ impl<'a> ExecutionObligationService<'a> {
                 "claim": current["resource"],
                 "beforeRevision": previous["revision"].as_u64().unwrap_or(0),
             });
+            if let Some(ids) = current["outcome"]["nativeUnknownCallIds"].as_array()
+                && !ids.is_empty()
+            {
+                audit["nativeUnknownCallIds"] = json!(ids);
+            }
             if let Some(ref clr) = closure {
                 audit["closure"] = clr.clone();
             }
@@ -2383,6 +2456,7 @@ mod tests {
                     isolation: "none".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,
@@ -2621,6 +2695,7 @@ mod tests {
                     isolation: "none".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,

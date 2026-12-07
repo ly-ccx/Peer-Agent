@@ -1,5 +1,4 @@
-//! Non-persistent command admission for bound Workers. Validate the arguments
-//! the host can see and obtain per-call approval for the unsandboxed child.
+//! Frozen Worktree command arguments and the in-process echo fallback.
 use super::*;
 use crate::input_diagnostic::InputDiagnostic;
 use write_scope::{BUILD_CONFLICT, COMMAND_DENIED};
@@ -7,7 +6,7 @@ use write_scope::{BUILD_CONFLICT, COMMAND_DENIED};
 pub(super) struct ScopedCommand {
     scope: WriteScope,
     cwd: PathBuf,
-    // Re-derive the same paths immediately before spawn.
+    // Re-derive the same paths before returning the in-process result.
     cwd_input: Option<String>,
     argv: Vec<String>,
     paths: Vec<(String, PathBuf)>,
@@ -124,16 +123,12 @@ impl ScopedCommand {
         &self.cwd
     }
 
-    pub(super) fn requires_approval(&self) -> bool {
-        self.argv[0] != "echo"
+    pub(super) fn echo(&self) -> Option<String> {
+        (self.argv[0] == "echo").then(|| format!("{}\n", self.argv[1..].join(" ")))
     }
 
     pub(super) fn facts(&self) -> Value {
-        self.scope.facts(if self.requires_approval() {
-            "approval_required_no_os_sandbox"
-        } else {
-            "provider_path_checks"
-        })
+        self.scope.facts("in_process_echo")
     }
 
     pub(super) fn check_current(&self) -> Result<(), HostError> {
@@ -145,58 +140,5 @@ impl ScopedCommand {
             return Err(HostError("write_scope_changed"));
         }
         Ok(())
-    }
-
-    pub(super) fn command(&self) -> Result<tokio::process::Command, HostError> {
-        self.check_current()?;
-        let (program, args) = self.argv.split_first().expect("admitted command");
-        let mut command = match (program.as_str(), args) {
-            // echo is the one fixed inert shell operation. Every argument
-            // has passed command_word, which excludes single quotes and shell syntax.
-            #[cfg(unix)]
-            ("echo", args) => platform_shell(&format!("printf '%s\\n' '{}'", args.join(" "))),
-            #[cfg(windows)]
-            ("echo", args) => platform_shell(&format!("Write-Output '{}'", args.join(" "))),
-            #[cfg(windows)]
-            ("pwd", []) => platform_shell("(Get-Location).Path"),
-            #[cfg(windows)]
-            ("printenv", [name])
-                if matches!(
-                    name.as_str(),
-                    "TMPDIR" | "TMP" | "TEMP" | "CARGO_TARGET_DIR"
-                ) =>
-            {
-                platform_shell(&format!("$env:{name}"))
-            }
-            _ => {
-                let mut command = tokio::process::Command::new(program);
-                command.args(args);
-                command
-            }
-        };
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("GIT_")
-            {
-                command.env_remove(name);
-            }
-        }
-        let temp = self.scope.temporary();
-        command
-            .env("TMPDIR", temp)
-            .env("TMP", temp)
-            .env("TEMP", temp)
-            .env("CARGO_HOME", temp.join("cargo-home"))
-            .env("CARGO_TARGET_DIR", temp.join("target"))
-            .env("CARGO_BUILD_BUILD_DIR", temp.join("cargo-build"))
-            .env("npm_config_cache", temp.join("npm-cache"));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(crate::recorder::CREATE_NO_WINDOW);
-        }
-        Ok(command)
     }
 }

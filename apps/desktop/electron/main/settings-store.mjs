@@ -140,7 +140,7 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
     const agent = normalizeProjectAgentSettings(settings.projectAgent);
     const modelRouting = sanitizeRuntimeModelRouting(settings.modelRouting);
     const value = {
-      projectAgent: Object.fromEntries(['shell', 'concurrency', 'proactivity', 'communicationStyle', 'quietHours', 'digestTime', 'interactiveResults']
+      projectAgent: Object.fromEntries(['concurrency', 'proactivity', 'communicationStyle', 'quietHours', 'digestTime', 'interactiveResults']
         .map(key => [key, agent[key]])),
       ...(modelRouting ? { modelRouting } : {}),
     };

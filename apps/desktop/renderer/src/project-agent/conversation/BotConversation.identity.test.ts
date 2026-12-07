@@ -29,6 +29,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
       useEffect() {}, useMemo: (read: () => unknown) => read(),
       useRef: (current: unknown) => ({ current }), useState: (value: unknown) => [value, () => {}],
     },
+    'react-dom': { createPortal: (child: ReactElement, target: unknown) => ({ child, target }) },
     'react/jsx-runtime': jsxRuntime,
     '@peer-agent/protocol': { isGlobalBotProfile },
     '../../app/state/desktopShortcuts': {
@@ -39,6 +40,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     './BrowserEvidenceLink': { BrowserEvidenceContext: { Provider: component('EvidenceProvider') } },
     './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
+    '../state/useBotSwitchView': { useSelectedBotSwitchView: () => ({ slot: null }) },
     '../state/useBotConversation': { useBotConversation: () => conversation },
     '../state/useObligationGrants': { useObligationGrants: () => ({ grants: [], error: null, submittingId: null, confirm() {}, reject() {}, retry() {} }) },
     '../state/botActivityState': { replyDetailsRow: () => null },
@@ -59,19 +61,33 @@ test('conversation siblings keep distinct identities while loading, recovering a
     },
   });
 
-  const render = (workspaceId: string, taskWorkspace?: ReactElement) => {
-    const tree = exports.BotConversation({ workspaceId, taskWorkspace, profile: {}, modelControls: { views: {} },
-      avatar: { kind: 'generated', color: 'lake' }, i18n: { t: (key: string) => key } });
+  const render = (workspaceId: string, surfaces: {
+    taskWorkspace?: ReactElement;
+    matterPane?: ReactElement;
+    projectMaterialsTarget?: object;
+  } = {}) => {
+    const { taskWorkspace, matterPane, projectMaterialsTarget } = surfaces;
+    const mounted = exports.BotConversation({ workspaceId, ...surfaces, profile: {}, modelControls: { views: {} },
+      avatar: { kind: 'generated', color: 'lake' }, i18n: { locale: 'zh-CN', t: (key: string) => key } });
+    assert.equal(mounted.key, workspaceId);
+    const tree = mounted.type(mounted.props);
     assert.equal(tree.type, component('EvidenceProvider'));
-    const panel = tree.props.children.props.children.props.children;
+    const [materials, panel] = tree.props.children.props.children.props.children;
+    if (projectMaterialsTarget) {
+      assert.equal(materials.target, projectMaterialsTarget);
+      assert.equal(materials.child.type, component('BotProjectMaterials'));
+      assert.equal(materials.child.props.workspaceId, workspaceId);
+    } else {
+      assert.equal(materials, undefined);
+    }
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
     const [convo, matter, task] = panel.props.children;
-    assert.equal(matter, undefined);
+    assert.equal(matter, matterPane);
     assert.equal(task, taskWorkspace);
     assert.equal(convo.type, 'div', 'one stable conversation container owns the thread and composer');
     assert.equal(convo.props.className, 'bot-convo');
     assert.equal(convo.props.style['--bot-message-accent'], '#55bac7');
-    assert.equal(convo.props.hidden, Boolean(taskWorkspace));
+    assert.equal(convo.props.hidden, Boolean(taskWorkspace || matterPane));
     const children = convo.props.children.filter((child: unknown) =>
       child !== null && typeof child === 'object') as ConversationChild[];
     const keys = children.flatMap(child => child.key === null ? [] : [child.key]);
@@ -100,7 +116,10 @@ test('conversation siblings keep distinct identities while loading, recovering a
   assert.equal(render('first-bot').composer, loading.composer, 'read failure preserves the draft surface');
   conversation.status = 'ready';
   assert.deepEqual(render('first-bot'), loading, 'retry restores one thread with its original identity');
-  assert.deepEqual(render('first-bot', jsxRuntime.jsx('article', {})), loading, 'task workspace keeps the same hidden thread and composer');
+  const pane = jsxRuntime.jsx('article', {});
+  assert.deepEqual(render('first-bot', { taskWorkspace: pane }), loading, 'task workspace keeps the same hidden thread and composer');
+  assert.deepEqual(render('first-bot', { matterPane: pane }), loading, 'Matter keeps the same hidden thread and composer');
+  assert.deepEqual(render('first-bot', { projectMaterialsTarget: {} }), loading, 'the materials portal preserves the thread and composer');
   const next = render('second-bot');
   assert.notEqual(next.thread, loading.thread);
   assert.notEqual(next.composer, loading.composer, 'draft identity remains scoped to its bot');

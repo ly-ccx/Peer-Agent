@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ManualModelConnection } from '../../app/components/ManualModelConnection';
 import { FALLBACK_CHANNELS } from '../../app/components/modelConnectionDraft';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { OnboardingStep } from './botShell';
+import type { OnboardingStep } from './onboardingStep';
 
 export function BotOnboarding({
   step,

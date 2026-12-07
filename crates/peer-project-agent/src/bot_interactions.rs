@@ -37,6 +37,11 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         ) {
             turn["meta"]["traceSummary"] = json!(summary);
         }
+        if let Ok(trace) = serde_json::from_value::<peer_protocol::reply_trace::WorkReplyTrace>(
+            row["meta"]["workTrace"].clone(),
+        ) {
+            turn["meta"]["workTrace"] = json!(trace);
+        }
         hydrate_public_turn(home, workspace, &mut turn, &row["rounds"]);
         turn
     });
@@ -135,6 +140,8 @@ fn card_fact(row: &Value) -> Option<Value> {
                     "intentBindings",
                     "intentScopes",
                     "diagnosticTiming",
+                    "errorCode",
+                    "inputAdmissionHeld",
                 ]
                 .into_iter()
                 .filter_map(|key| Some((key.to_owned(), meta.get(key)?.clone())))

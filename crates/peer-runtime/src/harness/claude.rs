@@ -1,44 +1,54 @@
-use super::{cli_resolve::ResolvedLaunch, process::ManagedCli};
-use std::path::Path;
+mod approval;
+mod hook;
+pub use approval::ClaudeApprovalBridge;
+pub use hook::run_claude_hook;
 
-/// The control request initializes the streaming client without submitting a
-/// user message. A version string alone cannot prove a permission callback.
-#[cfg(not(unix))]
-pub(super) async fn handshake(launch: &ResolvedLaunch, dir: &Path) -> Result<(), &'static str> {
-    let mut cli = ManagedCli::spawn(
-        launch,
-        &[
-            "-p",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "",
-        ],
-        dir,
-        dir,
-    )
-    .await
-    .map_err(|_| "runtime_spawn_failed")?;
-    let result = initialize(&mut cli).await;
-    cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
-    result
-}
-#[cfg(unix)]
-pub(super) async fn handshake(launch: &ResolvedLaunch, dir: &Path) -> Result<(), &'static str> {
-    let helper = std::env::current_exe().map_err(|_| "runtime_private_hook_unavailable")?;
-    let mut session =
-        ClaudeCodeHarness::connect(launch, &helper, dir, dir, "probe", None, None).await?;
-    session.stop().await
-}
+use super::{
+    ClaudePermissions, HarnessTranscript, RuntimePermissionDecision, RuntimePermissionTranslator,
+    RuntimeToolAccess,
+    cli_resolve::ResolvedLaunch,
+    permissions::protected_runtime_path,
+    process::{ManagedCli, PROBE_CLEANUP_BUDGET},
+    runtime_file_target,
+};
+use crate::{
+    CancellationToken,
+    manifest::FrozenRuntimeInstance,
+    progress::{ProgressFact, STALLED, StallDetector},
+    sandbox_runtime::RuntimeSandboxFacade,
+};
+use peer_protocol::{
+    UsageAmounts,
+    runtime_harness::{
+        ApprovalBridge, QuotaSource, RuntimeCapabilities, RuntimeFrozenIdentity, RuntimeKind,
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+const FLAGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "",
+    "--disable-slash-commands",
+];
+
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
     let request = uuid::Uuid::new_v4().to_string();
-    let result = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
         cli.send(
             &serde_json::json!({"type":"control_request","request_id":request,
             "request":{"subtype":"initialize"}}),
@@ -60,349 +70,922 @@ async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
         .ok_or("runtime_handshake_failed")
 }
 
-#[cfg(unix)]
-mod session {
-    use super::{ManagedCli, ResolvedLaunch};
-    use crate::{
-        CancellationToken,
-        harness::{HarnessRuntime, private_hook::Bridge},
-    };
-    use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
-    use serde_json::{Value, json};
-    use std::{
-        path::{Path, PathBuf},
-        time::Duration,
-    };
+pub(super) fn verify_version(version: &str) -> Result<(), &'static str> {
+    // Blocking hook failures and disables for file mentions are part of the
+    // protocol floor. A prerelease build is outside that verification range.
+    if version.contains('-') || super::instance::version_core(version) < Some((2, 1, 299)) {
+        return Err("runtime_version_unsupported");
+    }
+    Ok(())
+}
 
-    pub struct ClaudeCodeHarness {
-        cli: ManagedCli,
-        bridge: Bridge,
-        session: String,
-        scope: PathBuf,
-        lease: String,
-        dispatched: Option<RuntimeFrozenIdentity>,
-        closed: bool,
+pub(super) async fn handshake(launch: &ResolvedLaunch, home: &Path) -> Result<(), &'static str> {
+    let args = [FLAGS, &["--tools", "", "--permission-mode", "dontAsk"]].concat();
+    let mut cli = ManagedCli::spawn(launch, &args, home, home)
+        .await
+        .map_err(|_| "runtime_spawn_failed")?;
+    let result = initialize(&mut cli).await;
+    cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
+        .await
+        .map_err(|_| "runtime_stop_unconfirmed")?;
+    result
+}
+
+pub(super) fn capabilities() -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        supports_direct_chat: true,
+        supports_persistent_thread: true,
+        supports_mid_turn_steer: false,
+        supports_approval_bridge: ApprovalBridge::Callback,
+        supports_mcp_passthrough: false,
+        supports_browser_native: false,
+        supports_resume: true,
+        supports_cancel: true,
+        supports_pre_dispatch_round_limit: false,
+        supports_process_tree_containment: cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows
+        )),
+        quota_source: QuotaSource::Subscription,
+        models: vec![],
+        efforts: vec![],
     }
-    type Authorize<'a> = dyn FnMut(
-            &RuntimeFrozenIdentity,
-            &str,
-            &str,
-            &str,
-            &str,
-        ) -> Option<crate::harness::HarnessApproval<'a>>
-        + 'a;
-    pub struct ClaudeTurn<'a> {
-        pub identity: RuntimeFrozenIdentity,
-        pub prompt: &'a str,
-        pub transcript: &'a crate::harness::HarnessTranscript,
-        pub cancel: &'a CancellationToken,
-        /// Recheck the lease, projection, scope and exact one-time grant.
-        pub authorize: &'a mut Authorize<'a>,
-        pub output: &'a mut dyn FnMut(&Value) -> Result<(), &'static str>,
+}
+
+pub struct AdmittedClaudeLaunch(pub(super) ResolvedLaunch);
+
+#[derive(Debug)]
+pub enum ClaudeObservation {
+    Text(String),
+    Thinking {
+        index: u64,
+        text: String,
+    },
+    ToolProposed {
+        id: String,
+        name: &'static str,
+    },
+    ToolResult {
+        id: String,
+        name: &'static str,
+        succeeded: bool,
+    },
+    Approval(Box<ClaudeToolRequest>),
+    Completed {
+        success: bool,
+        result: Option<String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TargetStamp {
+    parent: (u64, u64),
+    file: Option<((u64, u64), std::time::SystemTime, u64)>,
+}
+
+impl TargetStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let parent = peer_store::path_dev_ino(path.parent()?).ok()?;
+        let file = match path.symlink_metadata() {
+            Ok(metadata) => Some((
+                peer_store::path_dev_ino(path).ok()?,
+                metadata.modified().ok()?,
+                metadata.len(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(Self { parent, file })
     }
-    impl ClaudeCodeHarness {
-        pub(in crate::harness) async fn connect(
-            launch: &ResolvedLaunch,
-            helper: &Path,
-            home: &Path,
-            scope: &Path,
-            lease: &str,
-            rounds: impl Into<Option<usize>>,
-            resume: Option<uuid::Uuid>,
-        ) -> Result<Self, &'static str> {
-            let rounds = rounds.into();
-            if rounds == Some(0) || lease.is_empty() {
-                return Err("runtime_scope_unverified");
+}
+
+#[derive(Debug)]
+pub struct ClaudeToolRequest {
+    stream: TcpStream,
+    id: String,
+    tool: &'static str,
+    target: PathBuf,
+    stamp: TargetStamp,
+    digest: String,
+    force_approval: bool,
+}
+
+pub struct ClaudeStreamJsonDriver {
+    cli: ManagedCli,
+    hook: hook::Hook,
+    _private: tempfile::TempDir,
+    scope: PathBuf,
+    protected: Vec<PathBuf>,
+    permissions: ClaudePermissions,
+    shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
+    session: String,
+    attempt: Option<(RuntimeFrozenIdentity, HarnessTranscript)>,
+    requests: BTreeSet<String>,
+    proposals: BTreeMap<String, (String, String)>,
+    approved: BTreeMap<String, (&'static str, String)>,
+    progress: StallDetector,
+    denied: BTreeSet<String>,
+    messages: BTreeSet<String>,
+    partial_blocks: BTreeSet<(String, u64)>,
+    current_message: Option<String>,
+    frames: VecDeque<ClaudeObservation>,
+    initialized: bool,
+    model: Option<String>,
+    closed: bool,
+}
+
+impl ClaudeStreamJsonDriver {
+    pub async fn connect(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
+    ) -> Result<Self, &'static str> {
+        Self::connect_scoped(
+            launch, instance, workspace, data_home, permission, resume, false,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_worker(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+    ) -> Result<Self, &'static str> {
+        Self::connect_scoped(
+            launch, instance, workspace, data_home, permission, None, true,
+        )
+        .await
+    }
+
+    async fn connect_scoped(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
+        worker: bool,
+    ) -> Result<Self, &'static str> {
+        let mut launch = launch.0;
+        let config = if let Some(dir) = super::launch_resources::gateway_config_dir() {
+            dir
+        } else if let Some((_, path)) = &launch.config_override {
+            path.canonicalize()
+                .map_err(|_| "runtime_config_dir_unavailable")?
+        } else {
+            let root = data_home
+                .join("runtime-accounts")
+                .join(&instance.instance.settings.instance_id);
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
             }
-            let scope = scope
+            builder
+                .create(&root)
+                .map_err(|_| "runtime_config_dir_unavailable")?;
+            let config = root
                 .canonicalize()
-                .map_err(|_| "runtime_scope_unverified")?;
-            let bridge = Bridge::new().map_err(|_| "runtime_private_hook_unavailable")?;
-            let settings = bridge
-                .settings(helper)
-                .map_err(|_| "runtime_private_hook_unavailable")?;
-            let session = resume.unwrap_or_else(uuid::Uuid::new_v4).to_string();
-            let limit = rounds.map(|limit| limit.to_string());
-            let mut args = vec![
-                "-p",
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--tools",
-                "Read",
-                "--strict-mcp-config",
-                "--setting-sources",
-                "",
-                "--settings",
-                &settings,
-                "--permission-mode",
-                "dontAsk",
-            ];
-            if let Some(limit) = &limit {
-                args.extend(["--max-turns", limit]);
+                .map_err(|_| "runtime_config_dir_unavailable")?;
+            let home = data_home
+                .canonicalize()
+                .map_err(|_| "runtime_config_dir_unavailable")?;
+            if config
+                != home
+                    .join("runtime-accounts")
+                    .join(&instance.instance.settings.instance_id)
+            {
+                return Err("runtime_config_dir_unavailable");
             }
-            args.extend([
+            config
+        };
+        if ["HOME", "USERPROFILE"].iter().any(|name| {
+            std::env::var_os(name)
+                .and_then(|home| Path::new(&home).join(".claude").canonicalize().ok())
+                .is_some_and(|default| default == config)
+        }) {
+            return Err("runtime_config_dir_requires_isolation");
+        }
+        // Default discovery never reads or mutates the user's ordinary Claude account.
+        launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), config.clone()));
+        Self::spawn(
+            launch, workspace, data_home, config, permission, resume, worker,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn(
+        launch: ResolvedLaunch,
+        workspace: &Path,
+        data_home: &Path,
+        config: PathBuf,
+        permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
+        worker: bool,
+    ) -> Result<Self, &'static str> {
+        let scope = workspace
+            .canonicalize()
+            .map_err(|_| "runtime_scope_unverified")?;
+        let home = data_home
+            .canonicalize()
+            .map_err(|_| "runtime_scope_unverified")?;
+        let hook = hook::Hook::bind()
+            .await
+            .map_err(|_| "runtime_private_hook_unavailable")?;
+        let private = tempfile::Builder::new()
+            .prefix("peer-claude-")
+            .tempdir()
+            .map_err(|_| "runtime_private_hook_unavailable")?;
+        let settings = private.path().join("hooks.json");
+        let executable = std::env::current_exe().map_err(|_| "runtime_private_hook_unavailable")?;
+        hook::Hook::settings(&executable, &settings)
+            .map_err(|_| "runtime_private_hook_unavailable")?;
+        let settings = settings
+            .to_str()
+            .ok_or("runtime_private_hook_unavailable")?;
+        let session = resume.unwrap_or_else(Uuid::new_v4).to_string();
+        let probe = peer_sandbox::sandbox::OsExecutionSandbox::probe().await;
+        // CLI startup has no claimed Shell action. A directory spelling
+        // alone cannot attest the Worktree condition.
+        let shell_facts =
+            RuntimeSandboxFacade::claude_shell_facts(permission, &probe.availability, false);
+        let shell_denial = permission.claude_shell_denial(&shell_facts);
+        let permissions = permission.claude();
+        let mounted_control = super::launch_resources::control_endpoint();
+        let mut args = [
+            FLAGS,
+            &[
+                "--tools",
+                permissions.tools,
+                "--allowedTools",
+                permissions.allowed_tools,
+                "--disallowedTools",
+                permissions.disallowed_tools,
+                "--permission-mode",
+                permissions.permission_mode,
+                "--settings",
+                settings,
                 if resume.is_some() {
                     "--resume"
                 } else {
                     "--session-id"
                 },
                 &session,
-            ]);
-            let mut cli = ManagedCli::spawn(launch, &args, &scope, home)
-                .await
-                .map_err(|_| "runtime_spawn_failed")?;
-            if let Err(code) = super::initialize(&mut cli).await {
-                cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
-                return Err(code);
-            }
-            Ok(Self {
-                cli,
-                bridge,
-                session,
-                scope,
-                lease: lease.into(),
-                dispatched: None,
-                closed: false,
-            })
+            ],
+        ]
+        .concat();
+        let control = mounted_control.map(|url| json!({"mcpServers":{
+            "peer_control":{"type":"http","url":url,"headers":{"Authorization":"Bearer ${PEER_CONTROL_MCP_TOKEN}"}}
+        }}).to_string());
+        if let Some(config) = control.as_deref() {
+            args.extend(["--mcp-config", config]);
         }
-        pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
-            self.dispatched.as_ref()
+        let model = super::launch_resources::gateway_model();
+        if let Some(model) = model.as_deref() {
+            args.extend(["--model", model]);
         }
-        pub async fn stop(&mut self) -> Result<(), &'static str> {
-            if !self.closed && self.dispatched.is_some() {
-                let _=tokio::time::timeout(Duration::from_millis(45),self.cli.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}}))).await;
-            }
-            self.bridge.revoke();
-            self.closed = true;
-            self.cli
-                .stop()
-                .await
-                .map_err(|_| "runtime_stop_unconfirmed")
+        let mut protected = vec![
+            config,
+            private
+                .path()
+                .canonicalize()
+                .map_err(|_| "runtime_scope_unverified")?,
+        ];
+        // The supervisor independently verifies isolated worktrees before using
+        // them as the Worker cwd. Every tool target remains inside that root.
+        if !worker {
+            protected.push(home.clone());
+        } else if !scope.starts_with(home.join("goal-plans/worktrees")) {
+            return Err("runtime_checkout_unverified");
         }
-        async fn stream(
-            &mut self,
-            turn: &mut ClaudeTurn<'_>,
-            mut progress: crate::progress::StallDetector,
-        ) -> Result<Value, &'static str> {
-            use crate::progress::{ProgressDecision, ProgressFact, STALLED};
-            let prompt = if progress.reminder_pending() {
-                format!("{}\n\n{}", turn.prompt, progress.reminder())
-            } else {
-                turn.prompt.to_owned()
-            };
-            self.cli
-                .send(
-                    &json!({"type":"user","session_id":self.session,"parent_tool_use_id":null,
-                "message":{"role":"user","content":prompt}}),
-                )
-                .await
-                .map_err(|_| "runtime_disconnected")?;
-            let mut observed = std::collections::BTreeSet::new();
-            let mut admitted = std::collections::BTreeSet::new();
-            let mut calls = std::collections::BTreeMap::new();
-            loop {
-                let group = self.cli.group();
-                let mut authorize = |identity: &RuntimeFrozenIdentity,
-                                     lease: &str,
-                                     id: &str,
-                                     tool: &str,
-                                     digest: &str| {
-                    let allowed = tool == "Read"
-                        && (turn.authorize)(identity, lease, id, tool, digest).is_some_and(
-                            |grant| grant.permits(identity, id, "local.file.read", digest),
-                        );
-                    if allowed {
-                        admitted.insert(id.to_owned());
-                    }
-                    allowed
-                };
-                let line = tokio::select! {
-                    biased;
-                    _=turn.cancel.cancelled()=>return Err("runtime_cancelled"),
-                    served=self.bridge.service(group,&self.session,&self.scope,&turn.identity,&self.lease,&mut authorize)=>{
-                        served.map_err(|_|"runtime_private_hook_denied")?;
-                        continue;
-                    }
-                    frame=self.cli.line(128*1024)=>frame.map_err(|_|"runtime_disconnected")?,
-                };
-                let event: Value =
-                    serde_json::from_slice(&line).map_err(|_| "runtime_invalid_frame")?;
-                if event["type"] == "control_request" {
-                    let id = event["request_id"]
-                        .as_str()
-                        .ok_or("runtime_invalid_frame")?;
-                    self.cli.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"No permission on this port"}})).await.map_err(|_|"runtime_disconnected")?;
-                    continue;
-                }
-                if event["session_id"] != self.session {
-                    return Err("runtime_scope_mismatch");
-                }
-                match event["type"].as_str() {
-                    Some("assistant") => {
-                        if let Some(id) = event["message"]["id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty() && s.len() <= 256)
-                        {
-                            observed.insert(id.to_owned());
-                        }
+        let instances = crate::manifest::RuntimeInstanceStore::new(&home)
+            .list()
+            .map_err(|_| "runtime_scope_unverified")?;
+        protected.extend(
+            instances
+                .instances
+                .iter()
+                .filter_map(|entry| entry.settings.config_dir.as_deref())
+                .filter_map(|path| Path::new(path).canonicalize().ok()),
+        );
+        let cli = ManagedCli::spawn_with_environment(
+            &launch,
+            &args,
+            &scope,
+            Some(private.path()),
+            &[
+                (hook::TOKEN_ENV, &hook.token),
+                (hook::PORT_ENV, &hook.port),
+                ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
+                ("DISABLE_AUTOUPDATER", "1"),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ],
+        )
+        .await
+        .map_err(|_| "runtime_spawn_failed")?;
+        let mut driver = Self {
+            cli,
+            hook,
+            _private: private,
+            scope,
+            protected,
+            permissions,
+            shell_denial,
+            session,
+            attempt: None,
+            requests: BTreeSet::new(),
+            proposals: BTreeMap::new(),
+            approved: BTreeMap::new(),
+            progress: StallDetector::default(),
+            denied: BTreeSet::new(),
+            messages: BTreeSet::new(),
+            partial_blocks: BTreeSet::new(),
+            current_message: None,
+            frames: VecDeque::new(),
+            initialized: false,
+            model: None,
+            closed: false,
+        };
+        if let Err(error) = initialize(&mut driver.cli).await {
+            driver.stop().await?;
+            return Err(error);
+        }
+        Ok(driver)
+    }
 
-                        if let Some(content) = event["message"]["content"].as_array() {
-                            for block in content.iter().filter(|b| b["type"] == "tool_use") {
-                                if block["name"] == "Read"
-                                    && calls.len() < 32
-                                    && let Some(id) = block["id"].as_str()
-                                {
-                                    calls.insert(id.to_owned(), block["input"].clone());
-                                }
-                                self.bridge
-                                    .observe(
-                                        block["id"].as_str().ok_or("runtime_invalid_frame")?,
-                                        block["name"].as_str().ok_or("runtime_invalid_frame")?,
-                                        &block["input"],
-                                    )
-                                    .map_err(|_| "runtime_approval_replay")?;
-                            }
-                        }
-                        (turn.output)(&event)?;
+    pub fn shell_denial_reason(&self) -> &'static str {
+        self.shell_denial.code()
+    }
+
+    pub async fn start(
+        &mut self,
+        identity: RuntimeFrozenIdentity,
+        transcript: HarnessTranscript,
+        prompt: &str,
+    ) -> Result<(), &'static str> {
+        if self.attempt.is_some()
+            || self.closed
+            || identity.run_runtime_kind != RuntimeKind::ClaudeCode
+        {
+            return Err("runtime_attempt_effect_unknown");
+        }
+        self.progress = transcript.progress(&identity)?;
+        if self.progress.stalled() {
+            return Err(STALLED);
+        }
+        transcript.begin(&identity, &self.session)?;
+        self.attempt = Some((identity, transcript));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.cli.send(&json!({
+                "type":"user","session_id":self.session,"parent_tool_use_id":null,
+                "message":{"role":"user","content":prompt},
+            })),
+        )
+        .await
+        .map_err(|_| "runtime_disconnected")?
+        .map_err(|_| "runtime_disconnected")
+    }
+
+    pub async fn next(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<ClaudeObservation, &'static str> {
+        if self.attempt.is_none() || self.closed {
+            return Err("runtime_attempt_unavailable");
+        }
+        loop {
+            if cancel.is_cancelled() {
+                return Err("CANCELLED");
+            }
+            if let Some(frame) = self.frames.pop_front() {
+                return Ok(frame);
+            }
+            if self.progress.stalled() {
+                return Err(STALLED);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("CANCELLED"),
+                accepted = self.hook.listener.accept() => {
+                    let (stream, _) = accepted.map_err(|_| "runtime_private_hook_unavailable")?;
+                    let request = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("CANCELLED"),
+                        packet = self.hook.authenticate(stream) => packet,
+                    };
+                    if let Some((stream, request)) = request
+                        && let Some(request) = self.admit_request(stream, request, cancel).await?
+                    {
+                        self.frames.push_back(ClaudeObservation::Approval(Box::new(request)));
                     }
-                    Some("user") => {
-                        let observations: Vec<_> = event["message"]["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|block| block["type"] == "tool_result")
-                            .filter_map(|block| {
-                                let id = block["tool_use_id"].as_str()?;
-                                let args = calls.remove(id)?;
-                                if !admitted.remove(id) {
-                                    return None;
-                                }
-                                let status = if block["is_error"] == true {
-                                    "failed"
-                                } else {
-                                    "success"
-                                };
-                                ProgressFact::settled(
-                                    "claude.Read",
-                                    &args,
-                                    &json!({
-                                        "status":status,"output":block["content"],
-                                    }),
-                                    id,
-                                )
-                            })
-                            .collect();
-                        if !observations.is_empty() {
-                            let decision = progress.settle_round(observations);
-                            turn.transcript
-                                .record_progress(&turn.identity, &progress, decision)?;
-                            match decision {
-                                ProgressDecision::Continue => {}
-                                ProgressDecision::Remind => {
-                                    self.cli.send(&json!({"type":"user","session_id":self.session,"parent_tool_use_id":null,
-                                        "message":{"role":"user","content":progress.reminder()}})).await
-                                        .map_err(|_| "runtime_disconnected")?;
-                                }
-                                ProgressDecision::Stalled => return Err(STALLED),
-                            }
-                        }
-                    }
-                    Some("stream_event" | "rate_limit_event") => (turn.output)(&event)?,
-                    Some("result") => {
-                        let usage = &event["usage"];
-                        if !observed.is_empty()
-                            && let (Some(input), Some(output)) = (
-                                usage["input_tokens"].as_u64(),
-                                usage["output_tokens"].as_u64(),
-                            )
-                        {
-                            let optional = |key: &str| {
-                                if usage[key].is_null() {
-                                    Ok(0)
-                                } else {
-                                    usage[key].as_u64().ok_or("runtime_invalid_usage")
-                                }
-                            };
-                            let cached = optional("cache_read_input_tokens")?;
-                            let written = optional("cache_creation_input_tokens")?;
-                            let total = [input, output, cached, written]
-                                .into_iter()
-                                .try_fold(0u64, u64::checked_add)
-                                .ok_or("runtime_invalid_usage")?;
-                            let usage = peer_protocol::RuntimeTurnUsage {
-                                provider_request_count: observed.len() as u64,
-                                amounts: peer_protocol::UsageAmounts {
-                                    input_tokens: input,
-                                    output_tokens: output,
-                                    cache_read_tokens: cached,
-                                    cache_write_tokens: written,
-                                    total_tokens: total,
-                                },
-                                request_breakdown: vec![],
-                            };
-                            turn.transcript.settle_usage(
-                                &turn.identity,
-                                &self.session,
-                                observed
-                                    .first()
-                                    .filter(|_| observed.len() == 1)
-                                    .map(String::as_str),
-                                &usage,
-                            )?;
-                        }
-                        let status = if event["subtype"] == "success" && event["is_error"] != true {
-                            "completed"
-                        } else {
-                            "failed"
-                        };
-                        turn.transcript
-                            .finish(&turn.identity, status, &self.session)?;
-                        return Ok(event);
-                    }
-                    _ => (),
+                }
+                frame = self.cli.line(1024 * 1024) => {
+                    let value = serde_json::from_slice(&frame.map_err(|_| "runtime_disconnected")?)
+                        .map_err(|_| "runtime_invalid_frame")?;
+                    self.observe(&value).await?;
                 }
             }
         }
     }
-    impl HarnessRuntime<ClaudeTurn<'_>> for ClaudeCodeHarness {
-        type Output = Result<Value, &'static str>;
-        async fn drive(&mut self, mut turn: ClaudeTurn<'_>) -> Self::Output {
-            if self.closed || self.dispatched.is_some() {
+
+    async fn admit_request(
+        &mut self,
+        stream: TcpStream,
+        request: hook::Request,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ClaudeToolRequest>, &'static str> {
+        let valid = request.session_id == self.session
+            && Path::new(&request.cwd)
+                .canonicalize()
+                .is_ok_and(|cwd| cwd == self.scope)
+            && request.hook_event_name == "PreToolUse"
+            && wire_id(&Value::String(request.tool_use_id.clone())).is_some();
+        let fresh = valid && self.requests.insert(request.tool_use_id.clone());
+        if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+            if fresh {
+                let tool = request.tool_name.as_str();
+                self.denied.insert(request.tool_use_id.clone());
+                let param_hash = if let Some(hash) = approval::shell_param_hash(&request) {
+                    self.wire_proposal_matches(&request.tool_use_id, tool, &hash, cancel)
+                        .await?
+                        .then_some(hash)
+                } else {
+                    None
+                };
+                let (identity, transcript) =
+                    self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
+                transcript.claude_hook_decision(
+                    identity,
+                    &request.tool_use_id,
+                    tool,
+                    false,
+                    Some((self.shell_denial_reason(), param_hash.as_deref())),
+                )?;
+            }
+            // No native launch consumer exists in this candidate. Even a
+            // valid private callback cannot confer execution authority.
+            hook::reply_denied(stream, self.shell_denial_reason())
+                .await
+                .map_err(|_| "runtime_private_hook_unavailable")?;
+            return Ok(None);
+        }
+        if fresh
+            && !cancel.is_cancelled()
+            && super::launch_resources::control_endpoint().is_some()
+            && matches!(
+                request.tool_name.as_str(),
+                "mcp__peer_control__workspace_read"
+                    | "mcp__peer_control__memory_read"
+                    | "mcp__peer_control__memory_propose"
+                    | "mcp__peer_control__matter_update"
+            )
+        {
+            // This releases only the native forwarding hook. The private
+            // server still checks its scope and the Core tool admission.
+            hook::reply(stream, true)
+                .await
+                .map_err(|_| "runtime_private_hook_unavailable")?;
+            return Ok(None);
+        }
+        if fresh && let Some((tool, target, access)) = self.tool_target(&request) {
+            let decision = self
+                .permissions
+                .decide(access, target.starts_with(&self.scope), false);
+            if decision != RuntimePermissionDecision::Deny
+                && let Some(digest) = super::approval::digest(&request.tool_input)
+                && let Some(stamp) = TargetStamp::read(&target)
+                && self
+                    .wire_proposal_matches(&request.tool_use_id, tool, &digest, cancel)
+                    .await?
+            {
+                return Ok(Some(ClaudeToolRequest {
+                    stream,
+                    id: request.tool_use_id,
+                    tool,
+                    target,
+                    stamp,
+                    digest,
+                    force_approval: decision == RuntimePermissionDecision::Ask,
+                }));
+            }
+        }
+        if fresh {
+            self.denied.insert(request.tool_use_id.clone());
+            self.audit(&request.tool_use_id, "unsupported", false)?;
+        }
+        let _ = hook::reply(stream, false).await;
+        Ok(None)
+    }
+
+    async fn wire_proposal_matches(
+        &mut self,
+        id: &str,
+        tool: &str,
+        digest: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool, &'static str> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((name, observed)) = self.proposals.remove(id) {
+                return Ok(name == tool && observed == digest);
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(false),
+                _ = tokio::time::sleep_until(deadline) => return Ok(false),
+                frame = self.cli.line(1024 * 1024) => frame.map_err(|_| "runtime_disconnected")?,
+            };
+            let event: Value =
+                serde_json::from_slice(&frame).map_err(|_| "runtime_invalid_frame")?;
+            if event["type"] == "result" {
                 return Err("runtime_attempt_effect_unknown");
             }
-            if turn.cancel.is_cancelled() {
-                return Err("runtime_cancelled");
-            }
-            let progress = turn.transcript.progress(&turn.identity)?;
-            if progress.stalled() {
-                return Err(crate::progress::STALLED);
-            }
-            turn.transcript.begin(&turn.identity, &self.session)?;
-            self.dispatched = Some(turn.identity.clone());
-            match tokio::time::timeout(Duration::from_secs(300), self.stream(&mut turn, progress))
-                .await
+            self.observe(&event).await?;
+        }
+    }
+
+    fn tool_target(
+        &self,
+        request: &hook::Request,
+    ) -> Option<(&'static str, PathBuf, RuntimeToolAccess)> {
+        let input = &request.tool_input;
+        let raw = Path::new(input["file_path"].as_str()?);
+        if !raw.is_absolute() {
+            return None;
+        }
+        let target = runtime_file_target(&self.scope, raw)?;
+        if !self.safe_target(&target) {
+            return None;
+        }
+        let args = input.as_object()?;
+        let only = |allowed: &[&str]| args.keys().all(|key| allowed.contains(&key.as_str()));
+        let tool = match request.tool_name.as_str() {
+            "Read"
+                if only(&["file_path", "offset", "limit", "pages"])
+                    && target.starts_with(&self.scope)
+                    && target.is_file() =>
             {
-                Ok(Ok(result)) => {
-                    self.bridge.revoke();
-                    self.dispatched = None;
-                    Ok(result)
-                }
-                result => {
-                    self.stop().await?;
-                    if turn.cancel.is_cancelled()
-                        || !matches!(result, Ok(Err(crate::progress::STALLED)))
-                    {
-                        Err("runtime_attempt_effect_unknown")
-                    } else {
-                        Err(crate::progress::STALLED)
-                    }
-                }
+                ("Read", RuntimeToolAccess::Read)
+            }
+            "Edit"
+                if only(&["file_path", "old_string", "new_string", "replace_all"])
+                    && input["old_string"].is_string()
+                    && input["new_string"].is_string()
+                    && target.is_file() =>
+            {
+                ("Edit", RuntimeToolAccess::Write)
+            }
+            "Write" if only(&["file_path", "content"]) && input["content"].is_string() => {
+                ("Write", RuntimeToolAccess::Write)
+            }
+            _ => return None,
+        };
+        Some((tool.0, target, tool.1))
+    }
+
+    fn safe_target(&self, target: &Path) -> bool {
+        target.starts_with(&self.scope)
+            && target
+                .strip_prefix(&self.scope)
+                .is_ok_and(|path| !protected_runtime_path(path))
+            && !self.protected.iter().any(|root| target.starts_with(root))
+    }
+
+    async fn decide(
+        &mut self,
+        request: ClaudeToolRequest,
+        allowed: bool,
+    ) -> Result<bool, &'static str> {
+        let allowed = allowed
+            && runtime_file_target(&self.scope, &request.target).as_ref() == Some(&request.target)
+            && TargetStamp::read(&request.target).as_ref() == Some(&request.stamp)
+            && self.safe_target(&request.target);
+        if allowed {
+            self.approved
+                .insert(request.id.clone(), (request.tool, request.digest));
+        } else {
+            self.denied.insert(request.id.clone());
+        }
+        let audit = self.audit(&request.id, request.tool, allowed);
+        let sent = hook::reply(request.stream, allowed && audit.is_ok()).await;
+        audit?;
+        if allowed {
+            sent.map_err(|_| "runtime_attempt_effect_unknown")?;
+        }
+        Ok(allowed)
+    }
+
+    fn audit(&self, id: &str, tool: &str, allowed: bool) -> Result<(), &'static str> {
+        let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
+        transcript.claude_hook_decision(identity, id, tool, allowed, None)
+    }
+
+    async fn wait_during_review(&mut self) -> &'static str {
+        loop {
+            let Ok(frame) = self.cli.line(1024 * 1024).await else {
+                return "runtime_disconnected";
+            };
+            let Ok(event) = serde_json::from_slice::<Value>(&frame) else {
+                return "runtime_invalid_frame";
+            };
+            if event["type"] == "result" {
+                return "runtime_attempt_effect_unknown";
+            }
+            if let Err(error) = self.observe(&event).await {
+                return error;
+            }
+            if self.frames.len() > 128 {
+                return "runtime_message_limit";
             }
         }
     }
+
+    async fn observe(&mut self, event: &Value) -> Result<(), &'static str> {
+        if event["type"] == "control_request" {
+            let id = wire_id(&event["request_id"]).ok_or("runtime_invalid_frame")?;
+            tokio::time::timeout(Duration::from_secs(2), self.cli.send(&json!({
+                "type":"control_response","response":{"subtype":"error","request_id":id,"error":"Peer has not authorized this request"},
+            }))).await.map_err(|_| "runtime_disconnected")?.map_err(|_| "runtime_disconnected")?;
+            return Ok(());
+        }
+        if event["type"] == "control_response" {
+            return Ok(());
+        }
+        if event["session_id"] != self.session {
+            return Err("runtime_scope_mismatch");
+        }
+        if event["type"] == "system" && event["subtype"] == "init" {
+            self.initialized = true;
+            self.model = event["model"]
+                .as_str()
+                .filter(|model| {
+                    !model.is_empty()
+                        && model.len() <= 128
+                        && model
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                        && !crate::manifest::contains_secret(model)
+                })
+                .map(str::to_owned);
+            return Ok(());
+        }
+        match event["type"].as_str() {
+            Some("stream_event") if self.initialized => self.partial(&event["event"])?,
+            Some("assistant") if self.initialized => self.assistant(&event["message"])?,
+            Some("user") if self.initialized => self.tool_results(&event["message"]["content"])?,
+            Some("result") => self.finish(event)?,
+            Some("stream_event" | "assistant" | "user") => return Err("runtime_invalid_frame"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn partial(&mut self, event: &Value) -> Result<(), &'static str> {
+        if event["type"] == "message_start" {
+            self.current_message = Some(
+                wire_id(&event["message"]["id"])
+                    .ok_or("runtime_invalid_frame")?
+                    .into(),
+            );
+        } else if event["type"] == "content_block_delta"
+            && let Some(message) = &self.current_message
+            && let Some(index) = event["index"].as_u64()
+        {
+            let delta = &event["delta"];
+            let observation = if let Some(text) = delta["text"]
+                .as_str()
+                .filter(|_| delta["type"] == "text_delta")
+            {
+                ClaudeObservation::Text(text.into())
+            } else if let Some(text) = delta["thinking"]
+                .as_str()
+                .filter(|_| delta["type"] == "thinking_delta")
+            {
+                ClaudeObservation::Thinking {
+                    index,
+                    text: text.into(),
+                }
+            } else {
+                return Ok(());
+            };
+            self.partial_blocks.insert((message.clone(), index));
+            self.frames.push_back(observation);
+        }
+        Ok(())
+    }
+
+    fn assistant(&mut self, message: &Value) -> Result<(), &'static str> {
+        let id = wire_id(&message["id"]).ok_or("runtime_invalid_frame")?;
+        if !self.messages.insert(id.into()) {
+            return Ok(());
+        }
+        let blocks = message["content"]
+            .as_array()
+            .ok_or("runtime_invalid_frame")?;
+        for (index, block) in blocks.iter().enumerate() {
+            let index = index as u64;
+            if self.partial_blocks.remove(&(id.to_owned(), index)) {
+                continue;
+            }
+            let observation = match block["type"].as_str() {
+                Some("text") => block["text"]
+                    .as_str()
+                    .map(|text| ClaudeObservation::Text(text.into())),
+                Some("thinking") => {
+                    block["thinking"]
+                        .as_str()
+                        .map(|text| ClaudeObservation::Thinking {
+                            index,
+                            text: text.into(),
+                        })
+                }
+                Some("tool_use") => {
+                    let id = wire_id(&block["id"]).ok_or("runtime_invalid_frame")?;
+                    let name = match block["name"].as_str() {
+                        Some("Read") => "Read",
+                        Some("Write") => "Write",
+                        Some("Edit") => "Edit",
+                        Some("Bash") => "Bash",
+                        Some("PowerShell") => "PowerShell",
+                        _ => "unsupported",
+                    };
+                    if self.proposals.contains_key(id) {
+                        return Err("runtime_approval_replay");
+                    }
+                    let digest =
+                        super::approval::digest(&block["input"]).ok_or("runtime_invalid_frame")?;
+                    self.proposals.insert(id.into(), (name.into(), digest));
+                    Some(ClaudeObservation::ToolProposed {
+                        id: id.into(),
+                        name,
+                    })
+                }
+                _ => None,
+            };
+            self.frames.extend(observation);
+        }
+        Ok(())
+    }
+
+    fn tool_results(&mut self, content: &Value) -> Result<(), &'static str> {
+        for block in content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_result")
+        {
+            let id = wire_id(&block["tool_use_id"]).ok_or("runtime_invalid_frame")?;
+            if let Some((name, digest)) = self.approved.remove(id) {
+                let succeeded = block["is_error"] != true;
+                let fact = ProgressFact::settled(
+                    &format!("claude.{name}"),
+                    &json!({"inputDigest":digest}),
+                    &json!({"status":if succeeded { "success" } else { "failed" },"output":block["content"]}),
+                    id,
+                );
+                let decision = self.progress.settle_round(fact);
+                let (identity, transcript) =
+                    self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
+                transcript.record_progress(identity, &self.progress, decision)?;
+                self.frames.push_back(ClaudeObservation::ToolResult {
+                    id: id.into(),
+                    name,
+                    succeeded,
+                });
+            } else if block["is_error"] != true {
+                // A successful tool_result without a released hook decision
+                // is a containment failure, even when the CLI claims success.
+                return Err("runtime_unapproved_tool_result");
+            } else if self.denied.remove(id) {
+                self.frames.push_back(ClaudeObservation::ToolResult {
+                    id: id.into(),
+                    name: "denied",
+                    succeeded: false,
+                });
+            }
+            self.proposals.remove(id);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, event: &Value) -> Result<(), &'static str> {
+        if !self.approved.is_empty() {
+            return Err("runtime_attempt_effect_unknown");
+        }
+        let kind = event["subtype"].as_str().ok_or("runtime_invalid_frame")?;
+        let success = self.initialized && kind == "success" && event["is_error"] == false;
+        let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
+        if let Some(usage) = event.get("usage").filter(|value| !value.is_null()) {
+            let amounts = claude_usage(usage)?;
+            let event_id = wire_id(&event["uuid"]).unwrap_or(&identity.attempt_id);
+            let reference = event["total_cost_usd"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            transcript.settle_claude_usage(
+                identity,
+                &self.session,
+                event_id,
+                self.messages.len() as u64,
+                amounts,
+                reference,
+                self.model.as_deref(),
+            )?;
+        }
+        transcript.finish(
+            identity,
+            if success { "completed" } else { "failed" },
+            &self.session,
+        )?;
+        self.attempt = None;
+        self.frames.push_back(ClaudeObservation::Completed {
+            success,
+            result: success
+                .then(|| event["result"].as_str().map(str::to_owned))
+                .flatten(),
+        });
+        Ok(())
+    }
+
+    pub async fn stop(&mut self) -> Result<(), &'static str> {
+        if self.closed {
+            return Ok(());
+        }
+        for frame in std::mem::take(&mut self.frames) {
+            if let ClaudeObservation::Approval(request) = frame {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(25), self.decide(*request, false))
+                        .await;
+            }
+        }
+        let active = self.attempt.is_some();
+        if active {
+            let _ = tokio::time::timeout(Duration::from_millis(45), self.cli.send(&json!({
+                "type":"control_request","request_id":Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"},
+            }))).await;
+        }
+        self.cli
+            .stop_with_budget(if active {
+                Duration::from_millis(400)
+            } else {
+                PROBE_CLEANUP_BUDGET
+            })
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")?;
+        self.closed = true;
+        if let Some((identity, transcript)) = self.attempt.take() {
+            transcript.finish(&identity, "effect_unknown", &self.session)?;
+        }
+        Ok(())
+    }
 }
-#[cfg(unix)]
-pub use session::{ClaudeCodeHarness, ClaudeTurn};
+
+fn wire_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| {
+        !text.is_empty()
+            && text.len() <= 128
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    })
+}
+
+fn claude_usage(usage: &Value) -> Result<UsageAmounts, &'static str> {
+    let required = |key: &str| usage[key].as_u64().ok_or("runtime_invalid_usage");
+    let optional = |key: &str| {
+        if usage[key].is_null() {
+            Ok(0)
+        } else {
+            required(key)
+        }
+    };
+    let input_tokens = required("input_tokens")?;
+    let output_tokens = required("output_tokens")?;
+    let cache_read_tokens = optional("cache_read_input_tokens")?;
+    let cache_write_tokens = optional("cache_creation_input_tokens")?;
+    let total_tokens = [
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    ]
+    .into_iter()
+    .try_fold(0u64, u64::checked_add)
+    .ok_or("runtime_invalid_usage")?;
+    Ok(UsageAmounts {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}

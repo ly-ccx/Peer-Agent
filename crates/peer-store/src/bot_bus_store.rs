@@ -243,6 +243,38 @@ impl BotBusStore {
             .connection
             .lock()
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
+        let (value, changes, timing) = self.run_transaction(&mut db, f)?;
+        drop(db);
+        drop(guard);
+        if let Some(listener) = &self.listener {
+            listener(changes, timing);
+        }
+        Ok(value)
+    }
+    fn try_transaction<T>(&self, f: impl FnOnce(&BusTransaction<'_>) -> Result<T>) -> Result<T> {
+        let guard = self.writer.try_lock().map_err(|_| "LEASE_STORAGE_BUSY")?;
+        let mut db = self
+            .connection
+            .try_lock()
+            .map_err(|_| "LEASE_STORAGE_BUSY")?;
+        db.busy_timeout(Duration::ZERO)?;
+        let result = self.run_transaction(&mut db, f);
+        let restore = db.busy_timeout(Duration::from_secs(5));
+        let (value, changes, timing) = result?;
+        restore?;
+        drop(db);
+        drop(guard);
+        if let Some(listener) = &self.listener {
+            listener(changes, timing);
+        }
+        Ok(value)
+    }
+
+    fn run_transaction<T>(
+        &self,
+        db: &mut Connection,
+        f: impl FnOnce(&BusTransaction<'_>) -> Result<T>,
+    ) -> Result<(T, CommittedBusChanges, CommitTiming)> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let admitted = Instant::now();
         let batch = BusTransaction {
@@ -271,13 +303,9 @@ impl BotBusStore {
         if routing_changed {
             self.routing_revision.fetch_add(1, Ordering::Relaxed);
         }
-        drop(db);
-        drop(guard);
-        if let Some(listener) = &self.listener {
-            listener(changes, timing);
-        }
-        Ok(value)
+        Ok((value, changes, timing))
     }
+
     pub fn prune(&self, now: i64) -> Result<()> {
         let cutoff = now.saturating_sub(7 * DAY);
         self.transaction(|tx|{
@@ -411,6 +439,7 @@ fn encode_delivery(envelope: &BotBusDeliveryEnvelope, bytes: &mut Vec<u8>) -> Re
 }
 
 mod broadcast;
+mod desktop_foreground;
 mod leases;
 mod lifecycle;
 mod packets;

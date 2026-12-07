@@ -139,6 +139,99 @@ impl HarnessTranscript {
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
 
+    pub(super) fn claude_hook_decision(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        id: &str,
+        tool: &str,
+        allowed: bool,
+        shell_denial: Option<(&str, Option<&str>)>,
+    ) -> Result<(), &'static str> {
+        let at = crate::capability::now();
+        let receipt = Self::id(f, "claude-hook")?;
+        let mut message = json!({
+            "id":format!("{receipt}-{id}"),"kind":"direct_tool_step","role":"assistant","content":"",
+            "turnId":f.turn_id,"runtimeIdentity":f,"runtimeProtocol":{
+                "phase":"permission","toolCallId":id,"tool":tool,"status":if allowed { "allowed" } else { "denied" },
+            },
+        });
+        if let Some((reason, param_hash)) = shell_denial {
+            message["runtimeProtocol"]["denialReason"] = json!(reason);
+            message["runtimeProtocol"]["paramHash"] = json!(param_hash);
+        }
+        self.store
+            .append_message_idempotent(&self.conversation, &message, &at, None)
+            .map(|_| ())
+            .map_err(|_| "runtime_receipt_unconfirmed")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle_claude_usage(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+        event: &str,
+        provider_request_count: u64,
+        amounts: peer_protocol::UsageAmounts,
+        reference: Option<f64>,
+        model: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if let Some(result) = super::launch_resources::gateway_accounting() {
+            result?;
+            return self.gateway_driver_diagnostic(
+                f,
+                session,
+                Some(event),
+                &amounts,
+                provider_request_count,
+            );
+        }
+        let role = match self.role {
+            super::HarnessRole::Direct => "project_agent",
+            super::HarnessRole::Worker => "work_session",
+        };
+        let mut attrs = json!({
+            "id":Self::id(f,"usage")?,"streamId":f.turn_id,"role":role,"workspaceId":self.bot,
+            "model":model,"modelProviderId":f.runtime_instance_id,"providerName":f.runtime_instance_id,
+            "upstreamSessionId":session,"upstreamEventId":event,
+            "costBasis":peer_protocol::model_pricing::CostBasis::SubscriptionEquivalent,
+            "estimatedCostUsd":reference,"pricingSource":reference.map(|_| "claude_code_result"),
+        });
+        f.attribute(&mut attrs, &self.bot, self.matter.as_deref());
+        let usage = peer_protocol::RuntimeTurnUsage {
+            provider_request_count,
+            amounts,
+            request_breakdown: vec![],
+        };
+        self.store
+            .record_runtime_turn_usage(&self.conversation, &usage, &attrs, None)
+            .map_err(|_| "runtime_usage_unsettled")?
+            .ok_or("runtime_usage_unsettled")
+            .map(|_| ())
+    }
+
+    fn gateway_driver_diagnostic(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+        event: Option<&str>,
+        amounts: &peer_protocol::UsageAmounts,
+        count: u64,
+    ) -> Result<(), &'static str> {
+        let at = crate::capability::now();
+        let row = json!({
+            "id": Self::id(f,"driver-usage")?, "kind":"direct_tool_step", "role":"assistant", "content":"",
+            "turnId":f.turn_id,"runtimeIdentity":f,"runtimeProtocol":{
+                "phase":"usage_diagnostic","sessionId":session,"upstreamEventId":event,
+                "amounts":amounts,"providerRequestCount":count,"billingSource":"peer_gateway",
+            },
+        });
+        self.store
+            .append_message_idempotent(&self.conversation, &row, &at, None)
+            .map(|_| ())
+            .map_err(|_| "runtime_receipt_unconfirmed")
+    }
+
     pub(super) fn settle_usage(
         &self,
         f: &RuntimeFrozenIdentity,
@@ -151,6 +244,16 @@ impl HarnessTranscript {
             model_pricing::{CostBasis, PricingContext, catalog_quote},
             runtime_harness::RuntimeKind,
         };
+        if let Some(result) = super::launch_resources::gateway_accounting() {
+            result?;
+            return self.gateway_driver_diagnostic(
+                f,
+                session,
+                event,
+                &usage.amounts,
+                usage.provider_request_count,
+            );
+        }
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",
             super::HarnessRole::Worker => "work_session",

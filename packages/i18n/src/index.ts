@@ -1,3 +1,4 @@
+import { securityConnectivityZh, securityConnectivityEn, type SecurityConnectivityKey } from './security-connectivity.ts';
 import { botBusZh, botBusEn, type BotBusTranslationKey } from './bot-bus.ts';
 import { skillMarketZh, skillMarketEn, type SkillMarketTranslationKey } from './skill-market.ts';
 import { mcpZh, mcpEn, type McpTranslationKey } from './mcp.ts';
@@ -67,6 +68,7 @@ export type TranslationKey =
   | GlobalBotTranslationKey
   | WorkPanelTranslationKey
   | RecoveryTranslationKey
+  | SecurityConnectivityKey
   | RemoteAccessTranslationKey
   | ResourcesTranslationKey
   | SkillMarketTranslationKey
@@ -145,26 +147,9 @@ export type TranslationKey =
   | 'projectAgent.host.ready'
   | 'projectAgent.host.failed'
   | 'projectAgent.host.notOwnerAction'
-  | 'developer.projectAgent.nav'
-  | 'developer.projectAgent.title'
-  | 'developer.projectAgent.description'
-  | 'developer.projectAgent.switch'
-  | 'developer.projectAgent.diagnostics'
-  | 'developer.projectAgent.inactive'
-  | 'developer.diagnostics.description'
-  | 'developer.diagnostics.refresh'
-  | 'developer.diagnostics.export'
-  | 'developer.diagnostics.busy'
   | 'developer.diagnostics.saved'
   | 'developer.diagnostics.cancelled'
   | 'developer.diagnostics.failed'
-  | 'developer.diagnostics.unknown'
-  | 'developer.diagnostics.generated'
-  | 'developer.diagnostics.bots'
-  | 'developer.diagnostics.slots'
-  | 'developer.diagnostics.waiting'
-  | 'developer.diagnostics.errors'
-  | 'developer.diagnostics.preview'
   | 'projectAgent.list.brand'
   | 'projectAgent.list.newBot'
   | 'projectAgent.list.searchPlaceholder'
@@ -213,13 +198,6 @@ export type TranslationKey =
   | 'projectAgent.history.attachmentOnly'
   | 'projectAgent.history.continueFailed'
   | 'projectAgent.history.submitting'
-  | 'projectAgent.shell.classicNotice'
-  | 'projectAgent.shell.banner'
-  | 'projectAgent.shell.bannerTitle'
-  | 'projectAgent.shell.bannerWhere'
-  | 'projectAgent.shell.bannerPath'
-  | 'projectAgent.shell.bannerSwitch'
-  | 'projectAgent.shell.bannerDismiss'
   | 'projectAgent.onboarding.connectTitle'
   | 'projectAgent.onboarding.connectBody'
   | 'projectAgent.onboarding.connectAction'
@@ -310,7 +288,20 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.stale'
   | 'projectAgent.usageQuota.close'
   | 'projectAgent.usageQuota.unavailable'
-  | 'projectAgent.usageQuota.accountsPartial'
+  | 'projectAgent.usageQuota.monthly'
+  | 'projectAgent.usageQuota.readingActivity'
+  | 'projectAgent.usageQuota.observedEarlier'
+  | 'projectAgent.usageQuota.channelFailures'
+  | 'projectAgent.usageQuota.retryChannel'
+  | 'projectAgent.usageQuota.directoryFailed'
+  | 'projectAgent.usageQuota.status.ok'
+  | 'projectAgent.usageQuota.status.unsupported'
+  | 'projectAgent.usageQuota.status.auth_expired'
+  | 'projectAgent.usageQuota.status.timeout'
+  | 'projectAgent.usageQuota.status.lock_busy'
+  | 'projectAgent.usageQuota.status.network_error'
+  | 'projectAgent.usageQuota.status.identity_changed'
+  | 'projectAgent.usageQuota.status.rate_limited'
   | 'projectAgent.usageQuota.interruptions'
   | 'projectAgent.usageQuota.budget'
   | 'projectAgent.usageQuota.balance'
@@ -401,6 +392,8 @@ export type TranslationKey =
   | 'projectAgent.chat.stopHint'
   | 'projectAgent.chat.stopping'
   | 'projectAgent.chat.stopped'
+  | 'projectAgent.chat.stoppedWithRetry'
+  | 'projectAgent.chat.stoppedReply'
   | 'projectAgent.chat.stopFailed'
   | 'projectAgent.chat.latest'
   | 'projectAgent.chat.restoringReading'
@@ -413,6 +406,10 @@ export type TranslationKey =
   | 'projectAgent.delivery.otherHost'
   | 'projectAgent.delivery.model'
   | 'projectAgent.delivery.blocked'
+  | 'projectAgent.delivery.configLockBusy'
+  | 'projectAgent.delivery.accountDbBusy'
+  | 'projectAgent.delivery.accountVersionChanged'
+  | 'projectAgent.delivery.accountUnavailable'
   | 'projectAgent.delivery.openModelSettings'
   | 'projectAgent.delivery.exportDiagnostics'
   | 'projectAgent.delivery.actionFailed'
@@ -647,7 +644,6 @@ export type TranslationKey =
   | 'projectAgent.chat.context.details'
   | 'projectAgent.chat.context.title'
   | 'projectAgent.chat.context.back'
-  | 'projectAgent.chat.context.rounds'
   | 'projectAgent.chat.context.unavailable'
   | 'projectAgent.chat.context.memoryUnavailable'
   | 'projectAgent.drawer.inspectBack'
@@ -725,6 +721,11 @@ export type TranslationKey =
   | 'projectAgent.direct.actionCount'
   | 'projectAgent.direct.duration'
   | 'projectAgent.direct.succeeded'
+  | 'projectAgent.direct.legacyClaimBlocked'
+  | 'projectAgent.direct.legacyClaimReview'
+  | 'projectAgent.direct.legacyClaimRequested'
+  | 'projectAgent.direct.legacyClaimReleased'
+  | 'projectAgent.direct.legacyClaimUnavailable'
   | 'projectAgent.direct.failed'
   | 'projectAgent.direct.skipped'
   | 'projectAgent.chat.allowTask'
@@ -828,6 +829,7 @@ export type TranslationKey =
   | 'projectAgent.drawer.tab.brain'
   | 'projectAgent.drawer.tab.permissions'
   | 'projectAgent.drawer.watchDetail'
+  | 'projectAgent.drawer.leaseTimeline'
   | 'projectAgent.access.default'
   | 'projectAgent.drawer.settings.proactivityHint'
   | 'projectAgent.drawer.settings.planApprovalHint'
@@ -1262,11 +1264,53 @@ export type TranslationKey =
   | 'appearance.language'
   | 'settings.search'
   | 'settings.searchEmpty'
+  | 'settings.group.personal'
+  | 'settings.group.security'
+  | 'settings.group.app'
+  | 'settings.nav'
+  | 'settings.personalization'
+  | 'settings.remote'
+  | 'settings.clearSearch'
+  | 'settings.runtimes'
+  | 'settings.providers'
+  | 'settings.permissions'
+  | 'settings.updates'
+  | 'settings.archive'
+  | 'settings.archive.saved'
+  | 'settings.archive.unscoped'
+  | 'settings.archive.description'
+  | 'settings.permissions.description'
+  | 'settings.permissions.guidance'
+  | 'settings.permissions.personalize'
+  | 'settings.runtimes.description'
+  | 'settings.runtimes.instances'
+  | 'settings.runtimes.providersHint'
+  | 'settings.runtimes.openProviders'
+  | 'settings.legacyRules.title'
+  | 'settings.legacyRules.description'
+  | 'settings.legacyRules.edit'
+  | 'settings.legacyRules.clear'
+  | 'settings.memory.title'
+  | 'settings.memory.effectiveOn'
+  | 'settings.memory.effectiveOff'
+  | 'settings.memory.description'
+  | 'settings.memory.manage'
+  | 'settings.memory.hide'
+  | 'settings.memory.unavailable'
+  | 'settings.memory.globalEnabled'
+  | 'settings.memory.globalEnabled.hint'
+  | 'settings.memory.autoCurate'
+  | 'settings.memory.autoCurate.hint'
+  | 'settings.memory.learnPreferences'
+  | 'settings.memory.learnPreferences.hint'
+  | 'settings.diagnostics.title'
+  | 'settings.diagnostics.description'
+  | 'settings.diagnostics.export'
+  | 'settings.diagnostics.busy'
+  | 'settings.diagnostics.saved'
+  | 'settings.diagnostics.cancelled'
+  | 'settings.diagnostics.failed'
   | 'settings.general'
-  | 'settings.shell.title'
-  | 'settings.shell.description'
-  | 'settings.shell.bots'
-  | 'settings.shell.classic'
   | 'settings.archived'
   | 'settings.archived.description'
   | 'settings.archived.loading'
@@ -1941,8 +1985,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'shortcuts.newConversation.description': "在 Peer 新开对话，或聚焦项目机器人的输入框。",
     'shortcuts.newBot': "新建机器人",
     'shortcuts.newBot.description': "打开新建机器人面板。",
-    'shortcuts.toggleDrawer': "机器人档案与任务抽屉",
-    'shortcuts.toggleDrawer.description': "打开或关闭当前机器人的档案与任务抽屉。",
+    'shortcuts.toggleDrawer': "工作现场",
+    'shortcuts.toggleDrawer.description': "打开或关闭当前机器人的工作现场。",
     'shortcuts.filterBots': "筛选侧栏机器人",
     'shortcuts.filterBots.description': "聚焦侧栏筛选。",
     'shortcuts.send': "发送消息",
@@ -1989,6 +2033,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     "projectAgent.settings.minute": "{label}：分钟",
 
     ...remoteAccessZh,
+    ...securityConnectivityZh,
     ...resourcesZh,
     ...workPanelZh,
     ...persistentWorkspaceZh,
@@ -2080,11 +2125,53 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'appearance.language': '语言',
     'settings.search': '搜索设置…',
     'settings.searchEmpty': '无匹配的设置项',
+    'settings.group.personal': '个人',
+    'settings.group.security': '安全与连接',
+    'settings.group.app': '应用',
+    'settings.nav': '设置导航',
+    'settings.personalization': '个性化',
+    'settings.remote': '远程访问',
+    'settings.clearSearch': '清空搜索',
+    'settings.runtimes': '执行引擎',
+    'settings.providers': '模型提供商',
+    'settings.permissions': '授权与权限',
+    'settings.updates': '更新与关于',
+    'settings.archive': '已归档与历史',
+    'settings.archive.saved': '已归档会话',
+    'settings.archive.unscoped': '历史对话（未归属）',
+    'settings.archive.description': '恢复已归档的会话，或查看未归属的历史对话并交给机器人继续。',
+    'settings.permissions.description': '查看和撤销你此前授予机器人的长期授权。',
+    'settings.permissions.guidance': '单个机器人的权限档位和浏览器管理位于对应机器人的「机器人设置 → 权限与授权」。全局偏好与用户记忆位于「个人 → 个性化」。',
+    'settings.permissions.personalize': '前往个性化',
+    'settings.runtimes.description': '查看本机执行引擎的可用状态，检测版本与连接。',
+    'settings.runtimes.instances': '本机运行时实例',
+    'settings.runtimes.providersHint': 'Peer 内置引擎使用你连接的模型服务。外部 CLI 与 ACP 引擎使用各自的本机登录和配置。',
+    'settings.runtimes.openProviders': '查看模型提供商',
+    'settings.legacyRules.title': '旧版全局规则',
+    'settings.legacyRules.description': '此设备上已有全局规则，仍会应用于本机项目机器人。你可以在这里编辑或清空。',
+    'settings.legacyRules.edit': '编辑规则',
+    'settings.legacyRules.clear': '清空草稿',
+    'settings.memory.title': '用户长期记忆',
+    'settings.memory.effectiveOn': '当前已生效',
+    'settings.memory.effectiveOff': '当前未生效',
+    'settings.memory.description': '管理跨会话生效的个人记忆。',
+    'settings.memory.manage': '管理记忆条目',
+    'settings.memory.hide': '收起记忆条目',
+    'settings.memory.unavailable': '全局 Peer 的记忆暂不可用。',
+    'settings.memory.globalEnabled': '启用个人长期记忆',
+    'settings.memory.globalEnabled.hint': '在会话之间记住稳定的个人偏好与背景。',
+    'settings.memory.autoCurate': '自动整理与去重',
+    'settings.memory.autoCurate.hint': '整理重复条目，保留相关记忆。',
+    'settings.memory.learnPreferences': '从对话中学习表达偏好',
+    'settings.memory.learnPreferences.hint': '将表达偏好整理为待确认候选。',
+    'settings.diagnostics.title': '导出脱敏诊断报告',
+    'settings.diagnostics.description': '保存运行快照，用于反馈问题。报告不含密钥、项目绝对路径或对话原文。',
+    'settings.diagnostics.export': '导出 JSON',
+    'settings.diagnostics.busy': '正在导出诊断…',
+    'settings.diagnostics.saved': '诊断已导出',
+    'settings.diagnostics.cancelled': '已取消导出',
+    'settings.diagnostics.failed': '导出失败，请重试。',
     'settings.general': '通用',
-    'settings.shell.title': '界面',
-    'settings.shell.description': '切换后立刻生效，不改动已有会话。',
-    'settings.shell.bots': '机器人列表',
-    'settings.shell.classic': '经典界面',
     'settings.archived': '已归档会话',
     'settings.archived.description': '查看和管理当前工作区中已归档的会话。',
     'settings.archived.loading': '正在加载已归档会话…',
@@ -2322,26 +2409,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.host.requested': "已请求接手。原来的一端停下后，桌面会继续任务。",
     'projectAgent.host.ready': "桌面已可承载这个机器人。",
     'projectAgent.host.failed': "未能接手。请查看机器人状态，以及原来的一端是否仍在运行。",
-    'developer.projectAgent.nav': '开发者',
-    'developer.projectAgent.title': '开发者',
-    'developer.projectAgent.description': '界面在设置 → 通用里切换。这里不再读取旧的项目代理开关，原来的值会留着。',
-    'developer.projectAgent.switch': '界面在设置 → 通用里切换。项目代理会继续推进已有任务。',
-    'developer.projectAgent.diagnostics': '项目代理诊断',
-    'developer.projectAgent.inactive': '未启用',
-    'developer.diagnostics.description': '查看本机运行记录。标识和正文仅保留长度和哈希，项目路径已匿名处理。每个机器人保留最近 200 条事件和 20 轮处理记录，更早的耗时无法确定。',
-    'developer.diagnostics.refresh': '刷新诊断',
-    'developer.diagnostics.export': '导出 JSON',
-    'developer.diagnostics.busy': '正在读取诊断…',
     'developer.diagnostics.saved': '诊断已导出',
     'developer.diagnostics.cancelled': '已取消导出',
     'developer.diagnostics.failed': '诊断读取或导出失败，请重试。',
-    'developer.diagnostics.unknown': '未知',
-    'developer.diagnostics.generated': '记录生成时间',
-    'developer.diagnostics.bots': '机器人',
-    'developer.diagnostics.slots': '正在处理的轮数',
-    'developer.diagnostics.waiting': '排队中的轮次',
-    'developer.diagnostics.errors': '不可用的来源',
-    'developer.diagnostics.preview': '查看脱敏 JSON',
     'projectAgent.list.brand': 'Peer',
     'projectAgent.list.newBot': '新建机器人',
     'projectAgent.list.searchPlaceholder': '搜索机器人、消息、任务',
@@ -2390,13 +2460,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.attachmentOnly': '附件消息',
     'projectAgent.history.continueFailed': '暂时无法继续这段对话，请重试。',
     'projectAgent.history.submitting': '正在提交…',
-    'projectAgent.shell.classicNotice': '切换到机器人界面查看',
-    'projectAgent.shell.banner': '这是新的机器人列表；原来的会话在各机器人的档案 → 任务 → 历史对话；可以在 设置 → 通用 切回经典界面',
-    'projectAgent.shell.bannerTitle': '新的机器人列表',
-    'projectAgent.shell.bannerWhere': '旧会话在各机器人的档案里',
-    'projectAgent.shell.bannerPath': '任务 → 历史对话',
-    'projectAgent.shell.bannerSwitch': '设置 → 通用 可切回经典界面',
-    'projectAgent.shell.bannerDismiss': '知道了',
     'projectAgent.onboarding.connectTitle': '先接入模型',
     'projectAgent.onboarding.connectBody': '接入之后才能新建机器人。',
     'projectAgent.onboarding.connectAction': '接入模型',
@@ -2487,13 +2550,26 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.stale': '上次读取的数据，请刷新',
     'projectAgent.usageQuota.close': '关闭',
     'projectAgent.usageQuota.unavailable': '用量暂不可读，请刷新重试。',
-    'projectAgent.usageQuota.accountsPartial': '部分渠道暂不可用',
+    'projectAgent.usageQuota.monthly': '每月窗口',
+    'projectAgent.usageQuota.readingActivity': '正在读取{period}用量…',
+    'projectAgent.usageQuota.observedEarlier': '上次读取 {at}',
+    'projectAgent.usageQuota.channelFailures': '{count} 个渠道暂不可用（查看详情）',
+    'projectAgent.usageQuota.retryChannel': '重试',
+    'projectAgent.usageQuota.directoryFailed': '无法读取渠道列表',
+    'projectAgent.usageQuota.status.ok': '已读取',
+    'projectAgent.usageQuota.status.unsupported': '无官方额度接口',
+    'projectAgent.usageQuota.status.auth_expired': '凭据已失效，请检查渠道连接',
+    'projectAgent.usageQuota.status.timeout': '服务商响应超时',
+    'projectAgent.usageQuota.status.lock_busy': '渠道资料正在更新',
+    'projectAgent.usageQuota.status.network_error': '暂时无法读取官方额度',
+    'projectAgent.usageQuota.status.identity_changed': '渠道账号或凭据已变更',
+    'projectAgent.usageQuota.status.rate_limited': '服务商限制了查询频率',
     'projectAgent.usageQuota.interruptions': '{count} 次额度中断待复核',
     'projectAgent.usageQuota.budget': '月度预算',
     'projectAgent.usageQuota.balance': '官方余额',
     'projectAgent.usageQuota.spend': '官方消费',
     'projectAgent.usageQuota.window': '订阅窗口',
-    'projectAgent.usageQuota.weekly': 'Weekly',
+    'projectAgent.usageQuota.weekly': '每周窗口',
     'projectAgent.usageQuota.fiveHours': '5h 窗口',
     'projectAgent.usageQuota.session': 'Session',
     'projectAgent.usageQuota.steady': '节奏平稳',
@@ -2578,6 +2654,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.stopHint': '停止当前回复生成，已派发的任务继续运行',
     'projectAgent.chat.stopping': '正在停止',
     'projectAgent.chat.stopped': '生成已停止，以上内容未完成',
+    'projectAgent.chat.stoppedWithRetry': '已停止当前回复；可点击重试继续。',
+    'projectAgent.chat.stoppedReply': '已停止当前回复',
     'projectAgent.chat.stopFailed': '停止失败，请再试一次。',
     'projectAgent.chat.latest': '回到最新消息',
     'projectAgent.chat.restoringReading': '正在恢复原阅读位置…',
@@ -2590,6 +2668,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.otherHost': '另一端正在处理这个机器人的任务，新消息已排队。',
     'projectAgent.delivery.model': '当前模型不可用，新消息已安全保存等待恢复。',
     'projectAgent.delivery.blocked': '消息暂时无法送达（{code}）。已经收到的消息仍会保留。',
+    'projectAgent.delivery.configLockBusy': '本机模型配置暂被占用。消息已保存，尚未发给模型。请稍后重试。若持续占用，请重启应用。',
+    'projectAgent.delivery.accountDbBusy': '本机账户数据库暂被占用。消息已保存，尚未发给模型。请稍后重试。',
+    'projectAgent.delivery.accountVersionChanged': '本机模型账户配置已变更。消息已保存，尚未发给模型。请核对当前账户后重试。',
+    'projectAgent.delivery.accountUnavailable': '暂时无法读取本机模型账户状态。消息已保存，尚未发给模型。请检查模型设置后重试。',
     'projectAgent.delivery.openModelSettings': '打开模型设置',
     'projectAgent.delivery.exportDiagnostics': '导出诊断',
     'projectAgent.delivery.actionFailed': '操作未完成，请重试。',
@@ -2824,7 +2906,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.context.details': '回复详情',
     'projectAgent.chat.context.title': '回复详情',
     'projectAgent.chat.context.back': '返回回复详情',
-    'projectAgent.chat.context.rounds': '完整调用记录',
     'projectAgent.chat.context.unavailable': '这条回复的详情暂时无法读取。',
     'projectAgent.chat.context.memoryUnavailable': '相关记忆暂不可用。',
     'projectAgent.drawer.inspectBack': '返回机器人资料',
@@ -2902,6 +2983,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.actionCount': '{action} {count} 项',
     'projectAgent.direct.duration': '{seconds} 秒',
     'projectAgent.direct.succeeded': '已完成',
+    'projectAgent.direct.legacyClaimBlocked': '此前任务的停止尚未得到确认，工具调用被工作区保护拦截。',
+    'projectAgent.direct.legacyClaimReview': '核查工作区保护',
+    'projectAgent.direct.legacyClaimRequested': '请在授权卡上核对并确认。若还有其他旧任务占用，可再次发起核查。',
+    'projectAgent.direct.legacyClaimReleased': '这条保护已解除，可以重试原操作。',
+    'projectAgent.direct.legacyClaimUnavailable': '当前宿主无法安全解除这条保护。请在原任务所属的工作区核查执行状态。',
     'projectAgent.direct.failed': '失败',
     'projectAgent.direct.skipped': '未执行',
     'projectAgent.chat.allowTask': '本任务重复此操作',
@@ -3005,6 +3091,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.tab.brain': "大脑与能力",
     'projectAgent.drawer.tab.permissions': "权限与授权",
     'projectAgent.drawer.watchDetail': "计划与守望详情",
+    'projectAgent.drawer.leaseTimeline': '跨 Bot 租约时间线',
     'projectAgent.access.default': "默认执行权限（与聊天底栏同步）",
     'projectAgent.drawer.settings.proactivityHint': '调整进展与风险的提醒频率。',
     'projectAgent.drawer.settings.planApprovalHint': '设置开工前需要确认的任务范围。',
@@ -3853,8 +3940,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'shortcuts.newConversation.description': "Start a new conversation in Peer or focus the project bot composer.",
     'shortcuts.newBot': "New bot",
     'shortcuts.newBot.description': "Open the new bot panel.",
-    'shortcuts.toggleDrawer': "Bot profile and tasks",
-    'shortcuts.toggleDrawer.description': "Open or close the current bot’s profile and tasks.",
+    'shortcuts.toggleDrawer': "Work panel",
+    'shortcuts.toggleDrawer.description': "Open or close the current bot’s work panel.",
     'shortcuts.filterBots': "Filter sidebar bots",
     'shortcuts.filterBots.description': "Focus the sidebar filter.",
     'shortcuts.send': "Send message",
@@ -3901,6 +3988,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     "projectAgent.settings.minute": "{label}: minute",
 
     ...remoteAccessEn,
+    ...securityConnectivityEn,
     ...resourcesEn,
     ...workPanelEn,
     ...persistentWorkspaceEn,
@@ -3992,11 +4080,53 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'appearance.language': 'Language',
     'settings.search': 'Search settings…',
     'settings.searchEmpty': 'No matching settings',
+    'settings.group.personal': 'Personal',
+    'settings.group.security': 'Security & Connectivity',
+    'settings.group.app': 'Application',
+    'settings.nav': 'Settings navigation',
+    'settings.personalization': 'Personalization',
+    'settings.remote': 'Remote access',
+    'settings.clearSearch': 'Clear search',
+    'settings.runtimes': 'Execution Engines',
+    'settings.providers': 'Model Providers',
+    'settings.permissions': 'Permissions & Approvals',
+    'settings.updates': 'Updates & About',
+    'settings.archive': 'Archives & History',
+    'settings.archive.saved': 'Archived chats',
+    'settings.archive.unscoped': 'Unassigned history',
+    'settings.archive.description': 'Restore archived chats or review unassigned conversations and hand them to a bot.',
+    'settings.permissions.description': 'Review and revoke standing approvals you granted to bots.',
+    'settings.permissions.guidance': 'Manage access levels and browser sessions in Bot Settings → Permissions & Approvals. Find global preferences and user memory under Personal → Personalization.',
+    'settings.permissions.personalize': 'Open Personalization',
+    'settings.runtimes.description': 'Check the availability, version, and connection of local execution engines.',
+    'settings.runtimes.instances': 'Local runtime instances',
+    'settings.runtimes.providersHint': 'The built-in Peer engine uses your connected model services. External CLI and ACP engines use their own local sign-in and configuration.',
+    'settings.runtimes.openProviders': 'View Model Providers',
+    'settings.legacyRules.title': 'Legacy global rules',
+    'settings.legacyRules.description': 'Existing global rules on this device still apply to local project bots. Edit or clear them here.',
+    'settings.legacyRules.edit': 'Edit rules',
+    'settings.legacyRules.clear': 'Clear draft',
+    'settings.memory.title': 'Personal long-term memory',
+    'settings.memory.effectiveOn': 'Currently active',
+    'settings.memory.effectiveOff': 'Currently inactive',
+    'settings.memory.description': 'Manage personal memory across conversations.',
+    'settings.memory.manage': 'Manage memory entries',
+    'settings.memory.hide': 'Hide memory entries',
+    'settings.memory.unavailable': 'Global Peer memory is currently unavailable.',
+    'settings.memory.globalEnabled': 'Enable personal long-term memory',
+    'settings.memory.globalEnabled.hint': 'Remember stable preferences and context across conversations.',
+    'settings.memory.autoCurate': 'Organize and deduplicate automatically',
+    'settings.memory.autoCurate.hint': 'Consolidate duplicate entries and preserve relevant memories.',
+    'settings.memory.learnPreferences': 'Learn communication preferences from chats',
+    'settings.memory.learnPreferences.hint': 'Collect communication preferences as candidates for your review.',
+    'settings.diagnostics.title': 'Export a redacted diagnostic report',
+    'settings.diagnostics.description': 'Save a runtime snapshot for troubleshooting. The report omits secrets, absolute project paths, and conversation text.',
+    'settings.diagnostics.export': 'Export JSON',
+    'settings.diagnostics.busy': 'Exporting diagnostics…',
+    'settings.diagnostics.saved': 'Diagnostics exported',
+    'settings.diagnostics.cancelled': 'Export cancelled',
+    'settings.diagnostics.failed': 'Export failed. Try again.',
     'settings.general': 'General',
-    'settings.shell.title': 'Interface',
-    'settings.shell.description': 'Switching takes effect immediately and leaves existing chats in place.',
-    'settings.shell.bots': 'Bot list',
-    'settings.shell.classic': 'Classic',
     'settings.archived': 'Archived chats',
     'settings.archived.description': 'View and manage archived chats in the current workspace.',
     'settings.archived.loading': 'Loading archived chats…',
@@ -4234,26 +4364,9 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.host.requested': "Takeover requested. Work will resume here once it stops on the other side.",
     'projectAgent.host.ready': "Desktop can now host this bot.",
     'projectAgent.host.failed': "Takeover failed. Check the bot and its host.",
-    'developer.projectAgent.nav': 'Developer',
-    'developer.projectAgent.title': 'Developer',
-    'developer.projectAgent.description': 'Choose the interface in Settings → General. The old project-agent switch is no longer read, and its stored value stays.',
-    'developer.projectAgent.switch': 'Choose the interface in Settings → General. The project agent keeps working on existing tasks.',
-    'developer.projectAgent.diagnostics': 'Project agent diagnostics',
-    'developer.projectAgent.inactive': 'Not enabled',
-    'developer.diagnostics.description': 'Read-only runtime snapshot. Identifiers and text retain only length and hash; project paths are anonymized. Keeps the latest 200 events and 20 turns per bot. Older turn timing is unknown.',
-    'developer.diagnostics.refresh': 'Refresh diagnostics',
-    'developer.diagnostics.export': 'Export JSON',
-    'developer.diagnostics.busy': 'Reading diagnostics…',
     'developer.diagnostics.saved': 'Diagnostics exported',
     'developer.diagnostics.cancelled': 'Export cancelled',
     'developer.diagnostics.failed': 'Could not read or export diagnostics. Try again.',
-    'developer.diagnostics.unknown': 'Unknown',
-    'developer.diagnostics.generated': 'Snapshot time',
-    'developer.diagnostics.bots': 'Bots',
-    'developer.diagnostics.slots': 'Active turn slots',
-    'developer.diagnostics.waiting': 'Waiting turns',
-    'developer.diagnostics.errors': 'Unavailable sources',
-    'developer.diagnostics.preview': 'View redacted JSON',
     'projectAgent.list.brand': 'Peer',
     'projectAgent.list.newBot': 'New bot',
     'projectAgent.list.searchPlaceholder': 'Search bots, messages, tasks',
@@ -4302,13 +4415,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.attachmentOnly': 'Attachment message',
     'projectAgent.history.continueFailed': 'Could not continue this conversation. Please try again.',
     'projectAgent.history.submitting': 'Submitting…',
-    'projectAgent.shell.classicNotice': 'Switch to the bot list to view this',
-    'projectAgent.shell.banner': 'This is the new bot list. Older chats are in each bot’s profile → tasks → history. Switch back from Settings → General.',
-    'projectAgent.shell.bannerTitle': 'New bot list',
-    'projectAgent.shell.bannerWhere': 'Older chats are in each bot’s profile',
-    'projectAgent.shell.bannerPath': 'Tasks → History',
-    'projectAgent.shell.bannerSwitch': 'Settings → General switches back',
-    'projectAgent.shell.bannerDismiss': 'Got it',
     'projectAgent.onboarding.connectTitle': 'Connect a model first',
     'projectAgent.onboarding.connectBody': 'A bot needs a model before it can start.',
     'projectAgent.onboarding.connectAction': 'Connect a model',
@@ -4399,7 +4505,20 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.stale': 'Showing the last read. Refresh for updates.',
     'projectAgent.usageQuota.close': 'Close',
     'projectAgent.usageQuota.unavailable': 'Usage is unavailable. Refresh to try again.',
-    'projectAgent.usageQuota.accountsPartial': 'Some channels are unavailable',
+    'projectAgent.usageQuota.monthly': 'Monthly window',
+    'projectAgent.usageQuota.readingActivity': 'Reading usage for {period}…',
+    'projectAgent.usageQuota.observedEarlier': 'Last read at {at}',
+    'projectAgent.usageQuota.channelFailures': 'Unavailable channels ({count}) · View details',
+    'projectAgent.usageQuota.retryChannel': 'Retry',
+    'projectAgent.usageQuota.directoryFailed': 'Could not read the channel list',
+    'projectAgent.usageQuota.status.ok': 'Read',
+    'projectAgent.usageQuota.status.unsupported': 'No official quota endpoint',
+    'projectAgent.usageQuota.status.auth_expired': 'Credentials expired. Check the channel connection.',
+    'projectAgent.usageQuota.status.timeout': 'The provider took too long to respond.',
+    'projectAgent.usageQuota.status.lock_busy': 'Channel configuration is being updated.',
+    'projectAgent.usageQuota.status.network_error': 'Could not read the official quota.',
+    'projectAgent.usageQuota.status.identity_changed': 'The channel account or credentials changed.',
+    'projectAgent.usageQuota.status.rate_limited': 'The provider is limiting request frequency.',
     'projectAgent.usageQuota.interruptions': '{count} quota interruptions to reconcile',
     'projectAgent.usageQuota.budget': 'Monthly budget',
     'projectAgent.usageQuota.balance': 'Official balance',
@@ -4490,6 +4609,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.stopHint': 'Stop this response; dispatched tasks keep running',
     'projectAgent.chat.stopping': 'Stopping',
     'projectAgent.chat.stopped': 'Generation stopped. The content above is incomplete.',
+    'projectAgent.chat.stoppedWithRetry': 'The reply stopped. Select Retry to continue.',
+    'projectAgent.chat.stoppedReply': 'The reply stopped.',
     'projectAgent.chat.stopFailed': 'Could not stop. Please try again.',
     'projectAgent.chat.latest': 'Jump to latest message',
     'projectAgent.chat.restoringReading': 'Restoring your reading position…',
@@ -4502,6 +4623,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.otherHost': 'Another host holds execution. New messages are waiting.',
     'projectAgent.delivery.model': 'The model is unavailable. Your messages are saved and waiting.',
     'projectAgent.delivery.blocked': 'Message delivery is blocked ({code}). Received messages are retained.',
+    'projectAgent.delivery.configLockBusy': 'The local model configuration is busy. Your message is saved and has not been sent to the model. Try again shortly. If it stays busy, restart the app.',
+    'projectAgent.delivery.accountDbBusy': 'The local account database is busy. Your message is saved and has not been sent to the model. Try again shortly.',
+    'projectAgent.delivery.accountVersionChanged': 'The local model account configuration changed. Your message is saved and has not been sent to the model. Check the current account and retry.',
+    'projectAgent.delivery.accountUnavailable': 'The local model account status is unavailable. Your message is saved and has not been sent to the model. Check your model settings and retry.',
     'projectAgent.delivery.openModelSettings': 'Open model settings',
     'projectAgent.delivery.exportDiagnostics': 'Export diagnostics',
     'projectAgent.delivery.actionFailed': 'The operation could not complete. Try again.',
@@ -4736,7 +4861,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.context.details': 'Reply details',
     'projectAgent.chat.context.title': 'Reply details',
     'projectAgent.chat.context.back': 'Back to reply details',
-    'projectAgent.chat.context.rounds': 'Full call record',
     'projectAgent.chat.context.unavailable': 'Details for this reply are currently unavailable.',
     'projectAgent.chat.context.memoryUnavailable': 'The related memories are unavailable.',
     'projectAgent.drawer.inspectBack': 'Back to bot profile',
@@ -4814,6 +4938,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.actionCount': '{action} ×{count}',
     'projectAgent.direct.duration': '{seconds}s',
     'projectAgent.direct.succeeded': 'Succeeded',
+    'projectAgent.direct.legacyClaimBlocked': 'This tool call was blocked because an earlier task’s stop could not be confirmed.',
+    'projectAgent.direct.legacyClaimReview': 'Review workspace protection',
+    'projectAgent.direct.legacyClaimRequested': 'Review and confirm the authorization card. If other old tasks still hold the directory, review again.',
+    'projectAgent.direct.legacyClaimReleased': 'This protection has been released. You can retry the original action.',
+    'projectAgent.direct.legacyClaimUnavailable': 'The host cannot safely release this protection yet. Check the execution in the workspace that owns the original task.',
     'projectAgent.direct.failed': 'Failed',
     'projectAgent.direct.skipped': 'Skipped',
     'projectAgent.chat.allowTask': 'Repeat this operation for this task',
@@ -4917,6 +5046,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.tab.brain': "Brain & Tools",
     'projectAgent.drawer.tab.permissions': "Permissions",
     'projectAgent.drawer.watchDetail': "Plan and watch details",
+    'projectAgent.drawer.leaseTimeline': 'Cross-Bot lease timeline',
     'projectAgent.access.default': "Default access (synced with chat)",
     'projectAgent.drawer.settings.proactivityHint': 'Adjust how often the bot surfaces progress and risks.',
     'projectAgent.drawer.settings.planApprovalHint': 'Choose which tasks need plan approval before work begins.',

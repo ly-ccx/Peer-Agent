@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mobileVersionFields } from './mobile-version.mjs';
 import { shellHelpVersions } from './native-cli/shell-help-versions.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -9,13 +10,18 @@ const expected = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
+  'apps/gateway/package.json',
+  'packages/conversation-store/package.json',
+  'packages/credential-helper/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
   'packages/protocol/package.json',
+  'packages/runtime-manifest/package.json',
   'packages/runtime-core/package.json',
   'packages/runtime-sdk/package.json',
   'packages/runtime-node/package.json',
+  'packages/system-context/package.json',
   'packages/interactive-content/package.json',
   'packages/ui/package.json',
 ];
@@ -23,12 +29,17 @@ const packageJsonFiles = [
 const cargoPackages = [
   ['peer-credential-helper', 'crates/peer-credential-helper/Cargo.toml'],
   ['peer-browser', 'crates/peer-browser/Cargo.toml'],
+  ['peer-computer-use', 'crates/peer-computer-use/Cargo.toml'],
   ['peer-protocol', 'crates/peer-protocol/Cargo.toml'],
   ['peer-store', 'crates/peer-store/Cargo.toml'],
   ['peer-runtime', 'crates/peer-runtime/Cargo.toml'],
+  ['peer-sandbox', 'crates/peer-sandbox/Cargo.toml'],
   ['peer-project-agent', 'crates/peer-project-agent/Cargo.toml'],
   ['peer-core-rpc', 'crates/peer-core-rpc/Cargo.toml'],
   ['peer-tui', 'crates/peer-tui/Cargo.toml'],
+  ['peer-client-core', 'crates/peer-client-core/Cargo.toml'],
+  ['peer-mobile-ffi', 'crates/peer-mobile-ffi/Cargo.toml'],
+  ['peer-relay', 'crates/peer-relay/Cargo.toml'],
   ['peer-cli', 'crates/peer-cli/Cargo.toml'],
 ];
 
@@ -77,6 +88,16 @@ for (const [packageName, manifestPath] of cargoPackages) {
   }
   if (!new RegExp(`name = "${packageName}"\\nversion = "${expected}"`, 'm').test(cargoLock)) {
     errors.push(`Cargo.lock: expected ${packageName} ${expected}`);
+  }
+}
+
+for (const { file, key, pattern, expected: value, max } of mobileVersionFields(expected)) {
+  const content = readFileSync(join(root, file), 'utf8');
+  const matches = [...content.matchAll(pattern)];
+  if (matches.length !== 1) {
+    errors.push(`${file}: expected exactly one valid ${key}`);
+  } else if ((value && matches[0][2] !== value) || (max && Number(matches[0][2]) > max)) {
+    errors.push(`${file}: expected ${key} ${value ?? `at most ${max}`}, got ${matches[0][2]}`);
   }
 }
 

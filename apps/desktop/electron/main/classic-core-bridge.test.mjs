@@ -60,6 +60,19 @@ import {
   createClassicCoreBridge,
 } from './classic-core-bridge.mjs';
 
+test('Matter bridge routes the ledger and handoff operations to Core', async () => {
+  const calls = [];
+  const bridge = createClassicCoreBridge({ getClient: () => ({ isReady: () => true,
+    request: async (method, params) => { calls.push({ method, params }); return { ok: true }; },
+  }) });
+  const params = { workspaceId: 'workspace-1', matterId: 'matter-1' };
+  const methods = ['set_waiting', 'link_external', 'close_preview', 'close', 'force_close',
+    'handoff_runtime_preview', 'handoff_runtime'];
+  for (const method of methods) assert.deepEqual(await bridge.projectMatter({ method, ...params }), { ok: true });
+  assert.deepEqual(calls, methods.map(method => ({ method: `project.matter.${method}`, params: { version: 1, ...params } })));
+  assert.deepEqual(await bridge.projectMatter({ method: 'anything_else' }), { ok: false, code: 'INVALID_INPUT' });
+});
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 function resolveTestBinary() {
@@ -1793,7 +1806,7 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
     assert.equal(binding.profile.runtimeBinding.kind, 'peer');
     const rejected = await appService.updateProfile({ workspaceId, runtimeBinding: { kind: 'codex' } });
     assert.equal(rejected.ok, false);
-    assert.equal(rejected.code, 'runtime_probe_failed');
+    assert.equal(rejected.code, 'runtime_spawn_failed');
     assert.equal(profileStore.read(workspaceId).runtimeBinding.kind, 'peer');
     if (process.platform !== 'win32') {
       const partialCodex = path.join(REPO_ROOT, 'crates/peer-core-rpc/tests/fixtures/runtime-probe-codex.sh');
@@ -1989,13 +2002,6 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
     agentConversationId: botConv.id,
   });
 
-  const inputQueue = createInputQueue({ rootDir: runtimeRoot });
-  inputQueue.submitInput({
-    workspaceId,
-    inputId: 'queued-e2e-1',
-    surface: 'desktop',
-    text: 'Check queue',
-  });
   const inbox = createProjectInbox({ rootDir: runtimeRoot });
   inbox.append(workspaceId, [{ eventId: 'ev-e2e-1', kind: 'needs_user', at: '2026-11-21T09:01:00.000Z' }]);
 
@@ -2171,6 +2177,15 @@ test('E2E: bot diagnostics, continueHistory, input drafts, and readEvidence run 
 
   try {
     await client.start();
+
+    const queued = await bridge.projectBotSubmitInput({
+      workspaceId,
+      inputId: 'queued-e2e-1',
+      surface: 'desktop',
+      text: 'Check queue',
+    });
+    assert.equal(queued.ok, true, JSON.stringify(queued));
+    assert.equal(queued.input.lockedRuntime.instanceId, 'peer-builtin');
 
     // 1. Diagnostics read + atomic export
     const diagRead = await diagnosticsExporter.execute({ action: 'read' });

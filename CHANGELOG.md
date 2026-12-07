@@ -2,6 +2,30 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.54 - 2026-12-07
+
+### 新增、改进与修复
+
+- 统一管理 11 种执行引擎定义与账号实例，支持克隆、并发编辑校验、空闲释放及共享权限规则。合并同实例的 Codex 并发探针并保留失败阶段。项目对话首次发送锁定引擎，可审阅最多 8 KB 上下文后交接到新对话。全局 Peer 使用内置引擎。
+- 支持异构子 Worker。受管引擎经本机回环网关使用获准渠道，无需在子进程中传递明文服务商密钥。受控 MCP 接入实际运行，实际费用按请求记入 USD 或 CNY。
+- 工作现场在任务书中呈现等待原因和外部链接，支持后续运行接棒、结案检查及保留阻塞记录的强制结案。桌面设置分离模型、引擎和长期授权，拆分视图保留草稿。
+- 托管工作区拦截裸 Shell，执行默认禁止出站，并可使用经验证的域名出口。五阶段策略检查失败即阻止操作。macOS 仅有受限的 Seatbelt 单进程基线，Claude Code 原生 Shell 默认禁用。
+- 电脑操控加入单窗口白名单、敏感应用保护、浏览器优先路由和全局急停（`⌘⇧.` / `Ctrl+Shift+.`）。默认关闭，执行助手待实机验收。
+- 原生 iOS 与 Android Beta 通过共享 Rust 内核同步对话、审批及运行状态。桌面远程访问默认关闭，启用后支持扫码配对、端到端加密直连或可选中继，以及设备吊销。配对目标为 3 秒。真机硬件、完整线程级离线发送和正式 APNs/FCM 投递待后续验证或交付。
+- 恢复 OpenCode Go 三个额度窗口，改进配置锁恢复与重试，修复 Windows 主题保存冲突。同步双语 README、官网指南和站点更新日志。
+- Item #221、#578。受阻回复中的「核查工作区保护」支持分批确认并释放可安全解除的旧目录 Claim，保留结果未知的调用。
+
+### Highlights (English)
+
+- Manage 11 engine definitions and separate account instances, with cloning, revision checks, idle release and shared permission rules. Coalesce Codex probes and preserve failure stages. A project chat locks its engine on first send and can hand off up to 8 KB of reviewed context to a new chat. Global Peer uses the built-in engine.
+- Delegate to Workers using other engines. Managed engines use approved channels through a local loopback gateway without plaintext provider keys in subprocesses. Peer authorizes MCP access and records actual charges per request in USD or CNY.
+- The Work Panel shows why a Matter is waiting, links to external references and supports engine handoff, closure checks and force close with a blocker snapshot. Desktop separates model, engine and standing approval settings and preserves drafts when switching layouts.
+- Block unsandboxed shell commands in managed workspaces, deny outbound access by default and allow verified domain egress where available. Five lifecycle checks block operations on failure. macOS has a limited single-process Seatbelt baseline, and native Claude Code shell commands stay disabled by default.
+- Computer Use adds a single-window allowlist, sensitive-app protection, browser-first routing and a global emergency stop (`⌘⇧.` / `Ctrl+Shift+.`). It is off by default while the helper awaits physical-machine acceptance.
+- Native iOS and Android betas use a shared Rust core for conversations, approvals and run state. Desktop Remote Access is off by default. Once enabled it supports QR pairing, end-to-end encrypted direct or optional relayed connections, and device revocation. Pairing targets three seconds. Hardware acceptance, full per-thread offline sending and production APNs/FCM delivery are pending.
+- Restore three OpenCode Go quota windows, improve configuration-lock recovery and retry, and fix Windows theme saves. Update the bilingual README, website guide and website changelog.
+- Item #221, #578. Use **Review workspace protection** on a blocked reply to confirm and release eligible old directory claims in batches. Calls with unknown outcomes remain on record.
+
 ## 0.1.0-rc.53 - 2026-12-06
 
 ### 新增、改进与修复

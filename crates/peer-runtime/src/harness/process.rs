@@ -2,7 +2,7 @@
 //! observes EOF even if Core is killed while the engine is between messages.
 use super::cli_resolve::ResolvedLaunch;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{cell::Cell, future::Future, io, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdout;
 
@@ -10,7 +10,48 @@ use tokio::process::ChildStdout;
 #[path = "process_tree.rs"]
 mod tree;
 
+pub(super) const PROBE_CLEANUP_BUDGET: Duration = Duration::from_millis(750);
+
+tokio::task_local! {
+    static PROBE_CATALOG_TIMEOUT: Cell<bool>;
+}
+
+pub(super) async fn observe_catalog_timeout<T>(probe: impl Future<Output = T>) -> (T, bool) {
+    PROBE_CATALOG_TIMEOUT
+        .scope(Cell::new(false), async {
+            (probe.await, PROBE_CATALOG_TIMEOUT.with(Cell::get))
+        })
+        .await
+}
+
+// The Codex probe's catalog deadline drops a pending wire operation and then
+// cleans up the process. Preserve that observation without changing live I/O.
+struct PendingCatalogIo(bool);
+
+impl Drop for PendingCatalogIo {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = PROBE_CATALOG_TIMEOUT.try_with(|timed_out| timed_out.set(true));
+        }
+    }
+}
+
 const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
+
+#[derive(Clone, Copy)]
+pub(super) enum CliEnvironment<'a> {
+    Native,
+    Extra(&'a [(&'a str, &'a str)]),
+    Acp(Option<&'a peer_protocol::runtime_manifest::RuntimeAcpPolicy>),
+}
+
+fn managed_environment() -> Vec<(String, String)> {
+    let mut env = super::launch_resources::gateway_environment();
+    if let Some(token) = super::launch_resources::control_bearer() {
+        env.push((super::launch_resources::CONTROL_TOKEN_ENV.into(), token));
+    }
+    env
+}
 
 pub(super) struct ManagedCli {
     child: Box<dyn ChildWrapper>,
@@ -20,11 +61,14 @@ pub(super) struct ManagedCli {
     input: tokio::process::ChildStdin,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    probing_catalog: bool,
     #[cfg(unix)]
     pid: u32,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     marker: String,
     stopped: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    stop_budget: Duration,
 }
 
 #[cfg(unix)]
@@ -52,7 +96,7 @@ impl ManagedCli {
         cwd: &Path,
         home: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, Some(home), false).await
+        Self::start(launch, args, cwd, Some(home), false, CliEnvironment::Native).await
     }
 
     pub(super) async fn spawn_production(
@@ -60,7 +104,67 @@ impl ManagedCli {
         args: &[&str],
         cwd: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, None, false).await
+        let extra = managed_environment();
+        let home = super::launch_resources::gateway_config_dir();
+        let env = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>();
+        if env.is_empty() {
+            Self::start(launch, args, cwd, None, false, CliEnvironment::Native).await
+        } else {
+            Self::start(
+                launch,
+                args,
+                cwd,
+                home.as_deref(),
+                false,
+                CliEnvironment::Extra(&env),
+            )
+            .await
+        }
+    }
+
+    pub(super) async fn spawn_acp(
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+        probe: bool,
+        policy: Option<&peer_protocol::runtime_manifest::RuntimeAcpPolicy>,
+    ) -> io::Result<Self> {
+        Self::start(
+            launch,
+            args,
+            cwd,
+            probe.then_some(cwd),
+            false,
+            CliEnvironment::Acp(policy),
+        )
+        .await
+    }
+
+    pub(super) async fn spawn_with_environment(
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+        home: Option<&Path>,
+        environment: &[(&str, &str)],
+    ) -> io::Result<Self> {
+        let gateway = managed_environment();
+        let environment = environment
+            .iter()
+            .copied()
+            .chain(gateway.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .collect::<Vec<_>>();
+        Self::start(
+            launch,
+            args,
+            cwd,
+            home,
+            false,
+            CliEnvironment::Extra(&environment),
+        )
+        .await
     }
 
     async fn start(
@@ -69,6 +173,7 @@ impl ManagedCli {
         cwd: &Path,
         probe_home: Option<&Path>,
         #[cfg_attr(windows, allow(unused_variables))] capture_exit: bool,
+        environment: CliEnvironment<'_>,
     ) -> io::Result<Self> {
         #[cfg(unix)]
         let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
@@ -76,6 +181,22 @@ impl ManagedCli {
         let program = Path::new("/bin/sh");
         #[cfg(windows)]
         let program = &launch.program;
+        let acp_config = match (environment, probe_home) {
+            (CliEnvironment::Acp(Some(policy)), None) => {
+                super::launch_resources::open_code_configuration(
+                    policy
+                        .environment
+                        .get("OPENCODE_CONFIG_CONTENT")
+                        .map_or("{}", String::as_str),
+                )
+                .transpose()
+                .map_err(io::Error::other)?
+            }
+            _ => None,
+        };
+        let acp_home = acp_config
+            .as_ref()
+            .and_then(|_| super::launch_resources::gateway_config_dir());
         let marker = uuid::Uuid::new_v4().to_string();
         let mut cmd = CommandWrap::with_new(program, |c| {
             c.current_dir(cwd)
@@ -95,6 +216,19 @@ impl ManagedCli {
                     let Some(name) = name.to_str() else {
                         return false;
                     };
+                    if matches!(environment, CliEnvironment::Acp(_)) {
+                        return matches!(
+                            name,
+                            "HOME"
+                                | "USERPROFILE"
+                                | "USER"
+                                | "LOGNAME"
+                                | "TMPDIR"
+                                | "TMP"
+                                | "TEMP"
+                                | "LANG"
+                        );
+                    }
                     name.starts_with("LC_")
                         || matches!(
                             name,
@@ -117,6 +251,49 @@ impl ManagedCli {
                         || cfg!(windows) && matches!(name, "USERPROFILE" | "TMP" | "TEMP")
                 }));
             }
+            if matches!(environment, CliEnvironment::Acp(_))
+                && let Some(home) = probe_home
+            {
+                for (name, dir) in [
+                    ("XDG_CONFIG_HOME", "config"),
+                    ("XDG_DATA_HOME", "data"),
+                    ("XDG_STATE_HOME", "state"),
+                    ("XDG_CACHE_HOME", "cache"),
+                ] {
+                    c.env(name, home.join(dir));
+                }
+                c.env_remove("CODEX_HOME").env_remove("CLAUDE_CONFIG_DIR");
+            }
+            if let CliEnvironment::Acp(Some(policy)) = environment {
+                c.envs(&policy.environment);
+            }
+            if let Some((name, path)) = &launch.config_override {
+                c.env(name, path);
+            }
+            if probe_home.is_some()
+                && matches!(environment, CliEnvironment::Extra(_))
+                && let Some(home) = super::launch_resources::gateway_config_dir()
+            {
+                c.env("CODEX_HOME", home);
+            }
+            if let Some(config) = acp_config.as_ref() {
+                c.env("OPENCODE_CONFIG_CONTENT", config);
+            }
+            if let Some(home) = acp_home.as_deref() {
+                c.env("HOME", home)
+                    .env("USERPROFILE", home)
+                    .env("OPENCODE_CONFIG_DIR", home)
+                    .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+                    .envs(super::launch_resources::gateway_environment());
+                for (name, dir) in [
+                    ("XDG_CONFIG_HOME", "config"),
+                    ("XDG_DATA_HOME", "data"),
+                    ("XDG_STATE_HOME", "state"),
+                    ("XDG_CACHE_HOME", "cache"),
+                ] {
+                    c.env(name, home.join(dir));
+                }
+            }
             #[cfg(unix)]
             {
                 use std::os::fd::OwnedFd;
@@ -136,6 +313,9 @@ impl ManagedCli {
                     c.arg(script);
                 }
                 c.stderr(Stdio::null());
+            }
+            if let CliEnvironment::Extra(items) = environment {
+                c.envs(items.iter().copied());
             }
             c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
         });
@@ -178,36 +358,68 @@ impl ManagedCli {
             input,
             output,
             partial: Vec::new(),
+            probing_catalog: false,
             #[cfg(unix)]
             pid,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             marker,
             stopped: false,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            stop_budget: match environment {
+                // Keep the native stop deadline below the 500 ms regression
+                // gate while allowing two process snapshots under contention.
+                CliEnvironment::Native => Duration::from_millis(400),
+                CliEnvironment::Extra(_) => Duration::from_millis(275),
+                CliEnvironment::Acp(_) => Duration::from_millis(700),
+            },
         })
     }
 
-    #[cfg(unix)]
+    pub(super) fn pid(&self) -> u32 {
+        #[cfg(unix)]
+        {
+            self.pid
+        }
+        #[cfg(windows)]
+        {
+            self.child.id().unwrap_or_default()
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(super) fn group(&self) -> u32 {
         self.pid
     }
 
     pub(super) async fn send(&mut self, value: &serde_json::Value) -> io::Result<()> {
+        if value["method"] == "model/list" {
+            self.probing_catalog = PROBE_CATALOG_TIMEOUT.try_with(|_| ()).is_ok();
+        }
         let mut bytes = serde_json::to_vec(value)?;
         if bytes.len() > 1024 * 1024 {
             return Err(io::Error::other("oversize runtime request"));
         }
         bytes.push(b'\n');
-        self.input.write_all(&bytes).await?;
-        self.input.flush().await
+        let mut pending = PendingCatalogIo(self.probing_catalog);
+        let result = async {
+            self.input.write_all(&bytes).await?;
+            self.input.flush().await
+        }
+        .await;
+        pending.0 = false;
+        result
     }
     pub(super) async fn line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         if self.partial.len() > limit {
             return Err(io::Error::other("oversize runtime frame"));
         }
-        (&mut self.output)
+        let mut pending = PendingCatalogIo(self.probing_catalog);
+        let read = (&mut self.output)
             .take((limit - self.partial.len()) as u64 + 1)
             .read_until(b'\n', &mut self.partial)
-            .await?;
+            .await;
+        pending.0 = false;
+        read?;
         if self.partial.len() > limit || self.partial.pop() != Some(b'\n') {
             return Err(io::Error::other("incomplete runtime frame"));
         }
@@ -223,8 +435,9 @@ impl ManagedCli {
         budget: Duration,
         limit: usize,
         output_error: &'static str,
+        environment: CliEnvironment<'_>,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut cli = Self::start(launch, args, dir, Some(dir), true)
+        let mut cli = Self::start(launch, args, dir, Some(dir), true, environment)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         let outcome = tokio::time::timeout(budget, async {
@@ -260,16 +473,25 @@ impl ManagedCli {
             }
         })
         .await;
-        cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
+        cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
+            .await
+            .map_err(|_| "runtime_stop_unconfirmed")?;
         outcome.map_err(|_| "runtime_probe_timeout")?
     }
 
     pub(super) async fn stop(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let budget = self.stop_budget;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let budget = Duration::from_millis(375);
+        self.stop_with_budget(budget).await
+    }
+
+    pub(super) async fn stop_with_budget(&mut self, budget: Duration) -> io::Result<()> {
         if self.stopped {
             return Ok(());
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(275);
+        let deadline = tokio::time::Instant::now() + budget;
         // Capture descendants still attached to the leader before the
         // guardian exits and the kernel reparents them.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -301,7 +523,7 @@ impl ManagedCli {
             {
                 let _ = self.child.start_kill();
             }
-            tokio::time::timeout(Duration::from_millis(300), async {
+            tokio::time::timeout_at(deadline, async {
                 self.child.wait().await?;
                 #[cfg(unix)]
                 while !crate::recorder::group_absent(self.pid) {

@@ -2,17 +2,19 @@ use peer_core_rpc::{CoreServerConfig, ModelLoader, PROTOCOL_VERSION, ResolvedTur
 use peer_project_agent::{
     BotProfileStore, InputQueue, NativeProjectHost, SpawnCriterion, SpawnSessionRequest,
     build_session_report, host_resource_plan_from_plan, input_message_id,
-    project_completion_review_for_plan, reconcile_unknown_outcome, sha256_hex,
+    project_completion_review_for_plan, sha256_hex,
 };
 use peer_protocol::{
     HostSurface, LocalAccessLevel, javascript_json_digest, javascript_json_string,
 };
 use peer_runtime::{
     CancellationToken,
+    conversation_host::{ConversationAccess, DirectTurnOptions, NativeConversationRuntime},
     model::{
-        ModelConfig, NativeModel,
+        ModelConfig, ModelToolCall, NativeModel,
         wire::{ChatDialect, GenerationOptions, Wire},
     },
+    session_host::{LocalPermissionDecision, PermissionInput},
 };
 use peer_store::{
     AcquireLease, ApprovalStore, DirectoryLock, ExecutionResourceStore, HostIdentity,
@@ -22,7 +24,9 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Command,
     sync::{
         Arc,
@@ -863,6 +867,12 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
     let resumed_id = activity["turnId"].as_str().unwrap();
     assert_ne!(resumed_id, first_id);
     assert!(activity["finishedAt"].is_null());
+    assert_eq!(activity["priorWorkTrace"]["previousTurnId"], first_id);
+    assert_eq!(activity["priorWorkTrace"]["summary"]["steps"], 14);
+    assert_eq!(
+        activity["priorWorkTrace"]["startedAt"],
+        first["params"]["activity"]["startedAt"]
+    );
     let stop = client
         .call(
             "project.bot.stopResponse",
@@ -1315,6 +1325,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -1383,6 +1394,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -1833,6 +1845,7 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -2105,6 +2118,7 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -2200,6 +2214,12 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
     let ws_id = entry.workspace_id;
     let conv_id = prof.agent_conversation_id.unwrap();
+    let policies = PolicyStore::new(&home);
+    let at = "2026-11-20T10:00:00.000Z";
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, at, None)
+        .unwrap();
+    policies.read_or_register(&ws_id, at).unwrap();
     host.ensure_lease(&ws_id).unwrap();
     host.submit_user_input(&ws_id, "in-o1", "Run write task", None)
         .unwrap();
@@ -2238,6 +2258,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -2252,12 +2273,23 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .find_plan_by_session(&ws_id, &spawned.session_id)
         .unwrap();
     let host_plan = host_resource_plan_from_plan(&plan).unwrap();
+    assert_eq!(
+        host_plan.execution.execution_epoch,
+        format!(
+            "legacy:{}:{}",
+            plan["planId"].as_str().unwrap(),
+            plan["delegationOrigin"]["executionGeneration"]
+                .as_str()
+                .unwrap()
+        )
+    );
+    let unproven = format!("unproven:{ws_id}");
     let mut rstore = ExecutionResourceStore::initialize(&home, None).unwrap();
     rstore
         .reserve(
             &host_plan,
             ResourceReservation {
-                host_epoch: "epoch-1",
+                host_epoch: &unproven,
                 scopes: &[],
                 record_conflict: false,
             },
@@ -2265,32 +2297,86 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .unwrap();
     rstore
-        .activate(&host_plan, "epoch-1", "2026-11-20T10:00:01.000Z")
+        .activate(&host_plan, &unproven, "2026-11-20T10:00:01.000Z")
         .unwrap();
     rstore
         .protect(
             &host_plan,
-            Some("epoch-1"),
-            Some("op-1"),
-            "draining",
-            &[String::from("call-u1")],
+            Some(&unproven),
+            None,
+            "reconciling",
+            &[],
             "2026-11-20T10:00:02.000Z",
         )
         .unwrap();
     let claim = rstore.claims_for(&host_plan).unwrap().pop().unwrap();
     let claim_id = claim["claimId"].as_str().unwrap().to_owned();
-    let work = json!({
-        "budget": {
-            "uncertainDispatches": [{
-                "toolCallId": "call-u1",
-                "capabilityId": "local.file.write"
-            }]
-        }
-    });
-    let recon = reconcile_unknown_outcome(&home, &plan, &claim_id, Some(&work))
+    let inspection = host
+        .obligation_service()
+        .inspect_async(&ws_id, Some(&conv_id), &[], std::slice::from_ref(&claim_id))
         .await
         .unwrap();
-    assert_eq!(recon["ok"], true);
+    assert_eq!(inspection["items"][0]["resource"]["claimId"], claim_id);
+    let foreign_parent = host
+        .obligation_service()
+        .inspect_async(
+            &ws_id,
+            Some("other-conversation"),
+            &[],
+            std::slice::from_ref(&claim_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_parent["items"][0]["error"],
+        "host_reconciliation_required"
+    );
+
+    struct ApproveWrite;
+    impl PermissionInput for ApproveWrite {
+        fn decide<'a>(
+            &'a mut self,
+            _prompt: Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+            Box::pin(async { LocalPermissionDecision::Approve })
+        }
+    }
+    let runtime =
+        NativeConversationRuntime::new(&home, ConversationAccess::for_bot(&home, &ws_id).unwrap());
+    let allowlist = ["local.file.write".to_owned()];
+    let cancel = CancellationToken::new();
+    let options = |turn_id| DirectTurnOptions {
+        workspace_id: &ws_id,
+        workspace: &ws_dir,
+        conversation_id: &conv_id,
+        turn_id,
+        host_epoch: "test-host",
+        holds_lease: &|| true,
+        allowlist: &allowlist,
+    };
+    let write = || ModelToolCall {
+        name: "write_file".into(),
+        arguments: json!({"path": "verified-write.txt", "content": "recovered"}),
+        native_chat: None,
+    };
+    let mut actor = ApproveWrite;
+    let mut turn = runtime
+        .begin_direct_turn(options("blocked-write"), &mut actor, None, &cancel)
+        .await
+        .unwrap();
+    let blocked = turn.execute(write()).await.unwrap();
+    assert_eq!(
+        blocked.result["output"]["resourceConflict"]["claimId"],
+        claim_id
+    );
+    assert_eq!(
+        blocked.result["evidence"]["dispatchOutcome"],
+        "not_dispatched"
+    );
+    assert!(!ws_dir.join("verified-write.txt").exists());
+    turn.finish().await.unwrap();
+
     host.release_all_leases();
     drop(host);
 
@@ -2301,6 +2387,35 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
             json!({ "enabled": true, "heartbeatIntervalMs": 60 }),
         )
         .await;
+
+    // An outstanding handle still protects this directory.
+    let handle_fact =
+        |state| json!({"handleId":"live-effect","toolCallId":"call-live","state":state});
+    rstore
+        .mark_handle(
+            &host_plan,
+            &handle_fact("active"),
+            "2026-11-20T10:00:03.000Z",
+        )
+        .unwrap();
+    let live = client
+        .call(
+            "project.bot.requestClaimClosure",
+            json!({"workspaceId": ws_id, "claimId": claim_id}),
+        )
+        .await;
+    assert_eq!(live["code"], "claim_not_closeable");
+    assert_eq!(
+        rstore.claim(&claim_id).unwrap().unwrap()["state"],
+        "reconciling"
+    );
+    rstore
+        .mark_handle(
+            &host_plan,
+            &handle_fact("ended"),
+            "2026-11-20T10:00:04.000Z",
+        )
+        .unwrap();
 
     // 1. Request closure -> revoke
     let req1 = client
@@ -2339,13 +2454,13 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         })
         .await;
 
-    // 2. Re-request closure -> confirm
+    // 2. Review from the blocked reply -> confirm
     let req2 = client
         .call(
             "project.bot.requestClaimClosure",
             json!({
                 "workspaceId": ws_id,
-                "sessionId": spawned.session_id,
+                "claimId": claim_id,
             }),
         )
         .await;
@@ -2354,6 +2469,10 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         "second requestClaimClosure failed: {req2}"
     );
     let grant2 = req2["grantId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rstore.claim(&claim_id).unwrap().unwrap()["state"],
+        "reconciling"
+    );
 
     let conf = client
         .call(
@@ -2366,6 +2485,11 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .await;
     assert_eq!(conf["ok"], true, "decideObligation confirm failed: {conf}");
+    assert_eq!(conf["items"][0]["result"], "applied", "{conf}");
+    assert_eq!(
+        rstore.claim(&claim_id).unwrap().unwrap()["state"],
+        "released"
+    );
     client
         .wait_for_notification(Duration::from_secs(3), "obligationGrants confirm", |n| {
             n["method"] == "project.bot.obligationGrants"
@@ -2375,6 +2499,17 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .await;
 
     client.shutdown(handle).await;
+    let mut turn = runtime
+        .begin_direct_turn(options("recovered-write"), &mut actor, None, &cancel)
+        .await
+        .unwrap();
+    let wrote = turn.execute(write()).await.unwrap();
+    assert_eq!(wrote.result["status"], "success", "{:?}", wrote.result);
+    turn.finish().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("verified-write.txt")).unwrap(),
+        "recovered"
+    );
 }
 
 #[tokio::test]
@@ -5012,3 +5147,182 @@ mod matter_dossier;
 
 #[path = "project_bot_live/persistent_workspace.rs"]
 mod persistent_workspace;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("data");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let executable = temp.path().join("acp-fixture");
+    fs::write(
+        &executable,
+        include_bytes!("../../peer-runtime/tests/fixtures/harness-acp.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    let saved = client
+        .call(
+            "runtime.instances.upsert",
+            json!({"instance": {
+                "instanceId":"acp-test","manifestId":"opencode","displayName":"Fixture ACP",
+                "enabled":true,"authMode":"byos","binaryPath":executable,
+            }}),
+        )
+        .await;
+    let probe = client
+        .call("runtime.instances.probe", json!({"instanceId":"acp-test"}))
+        .await;
+    assert_eq!(probe["probes"][0]["admitted"], true, "{probe}");
+    let default = client
+        .call(
+            "runtime.instances.setDefault",
+            json!({
+                "instanceId":"acp-test","expectedRevision":saved["revision"],
+            }),
+        )
+        .await;
+    assert_eq!(default["defaultInstanceId"], "acp-test", "{default}");
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace,"name":"ACP direct","startFamiliarize":false,
+            }),
+        )
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let ws = created["profile"]["workspaceId"].as_str().unwrap();
+    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+
+    let mut warm_pid = None;
+    for (mode, decision) in [("deny", "reject"), ("allow", "approve"), ("stop", "")] {
+        let submitted = client
+            .call(
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":ws,"inputId":mode,"surface":"desktop","text":mode,
+                }),
+            )
+            .await;
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        if mode == "stop" {
+            let active = client
+                .wait_for_notification(Duration::from_secs(10), "ACP responding", |n| {
+                    n["method"] == "project.bot.activity"
+                        && n["params"]["activity"]["replyText"] == "Working"
+                })
+                .await;
+            let stopped = client
+                .call(
+                    "project.bot.stopResponse",
+                    json!({"workspaceId": ws, "turnId":active["params"]["activity"]["turnId"]}),
+                )
+                .await;
+            assert_eq!(stopped["ok"], true, "{stopped}");
+        } else {
+            let card =
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let pending = client.call("project.bot.listApprovals", json!({
+                        "workspaceId":ws,"conversationId":conversation,"directTurn":true,
+                    })).await;
+                        if let Some(card) = pending["directCards"].as_array().and_then(|cards| {
+                            cards.iter().find(|card| card["resolvedState"] == "open")
+                        }) {
+                            break card.clone();
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("ACP must mount the Core direct approval card");
+            assert!(!workspace.join("fixture-effect.txt").exists());
+            let status = client.call("runtime.pool.status", json!({})).await;
+            let slot = &status["slots"][0];
+            assert_eq!(slot["state"], "busy", "{status}");
+            let pid = slot["pid"].as_u64().unwrap();
+            assert_eq!(*warm_pid.get_or_insert(pid), pid);
+            let busy = client
+                .call("runtime.pool.release", json!({"all":true}))
+                .await;
+            assert_eq!(busy, json!({"releasedCount":0,"skippedBusyCount":1}));
+            let decided = client.call("project.bot.decideApproval", json!({
+                "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once",
+            })).await;
+            assert_eq!(decided["ok"], true, "{decided}");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let page = client
+                    .call("project.bot.readConversation", json!({"workspaceId":ws}))
+                    .await;
+                let found = page["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|row| {
+                        row["replyTo"] == json!([format!("input-{mode}")])
+                            && if mode == "stop" {
+                                row["card"] == "agent_stopped"
+                            } else {
+                                row["kind"] == "agent_reply" && row["content"] == "Fixture reply"
+                            }
+                    })
+                });
+                if found {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if mode != "stop" {
+            assert_eq!(
+                workspace.join("fixture-effect.txt").exists(),
+                mode == "allow"
+            );
+        }
+    }
+    assert!(workspace.join("acp-cancelled").exists());
+    let released = client
+        .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
+        .await;
+    assert_eq!(released, json!({"releasedCount":1,"skippedBusyCount":0}));
+    assert_eq!(
+        client.call("runtime.pool.status", json!({})).await,
+        json!({"slots":[]})
+    );
+    let child = fs::read_to_string(workspace.join("acp-descendant")).unwrap();
+    assert!(
+        !Command::new("/bin/ps")
+            .args(["-p", child.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let submitted = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId":ws,"inputId":"cold","surface":"desktop","text":"cold",
+            }),
+        )
+        .await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !workspace.join("acp-resumed").exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("next prompt must cold-start and load the persisted external session");
+    client.shutdown(handle).await;
+}

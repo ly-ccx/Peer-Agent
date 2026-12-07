@@ -1,29 +1,47 @@
 //! Project conversation adapter for the admitted Codex App Server.
 use super::*;
-use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind};
+use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
-    CodexAppServerHarness, CodexApprovalBridge, CodexObservation, CodexOperation, CodexTurnFailure,
+    CodexApprovalBridge, CodexLease, CodexObservation, CodexOperation, CodexTurnFailure,
     HarnessRole, HarnessRuntime, HarnessTranscript,
 };
 
-const MAX_REPLY_BYTES: usize = 256 * 1024;
+pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
-struct TurnContent {
-    reply: String,
-    streamed: String,
-    steps: Vec<Value>,
-    visible_count: usize,
+pub(super) struct TurnContent {
+    pub(super) reply: String,
+    pub(super) streamed: String,
+    pub(super) steps: Vec<Value>,
+    pub(super) visible_count: usize,
+    pub(super) resume_diagnostic: Option<&'static str>,
+    pub(super) context_usage: Option<Value>,
+}
+
+fn same_instance(
+    identity: &RuntimeFrozenIdentity,
+    runtime_id: &str,
+    fingerprint: &str,
+    legacy_account: bool,
+) -> bool {
+    identity.run_runtime_kind == RuntimeKind::Codex
+        && identity.runtime_instance_id == runtime_id
+        && identity
+            .instance_config_fingerprint
+            .as_deref()
+            .map_or(legacy_account, |previous| previous == fingerprint)
 }
 
 impl ProjectAgentRunner {
     pub(super) async fn run_codex_turn(
         &self,
         opts: &RunTurnOptions<'_>,
-        binding: &RuntimeBinding,
+        selection: &crate::host::DirectRuntimeSelection,
         retry: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
+        let binding = &selection.binding;
+        let instance = &selection.instance;
         let input = opts
             .user_inputs
             .first()
@@ -42,10 +60,12 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if meta["workspaceId"] != opts.workspace_id
-            || profile.is_global()
-            || meta["role"] != "project_agent"
-            || profile.agent_conversation_id.as_deref() != Some(opts.conversation_id)
+        if profile.is_global()
+            || !crate::runtime_binding::direct_conversation_owned(
+                &profile,
+                opts.conversation_id,
+                &meta,
+            )
         {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
@@ -93,6 +113,7 @@ impl ProjectAgentRunner {
             work_id: None,
             revision: 1,
             started_at: now_iso(),
+            prior_work_trace: None,
             finished_at: None,
             reply_to: vec![anchor.clone()],
             phase: "thinking".into(),
@@ -101,9 +122,26 @@ impl ProjectAgentRunner {
             model_spans: Vec::new(),
         });
 
+        // Bind recovery and thread resume to the executable and account
+        // selection. Changes to labels, idle policy or other instances do
+        // not invalidate a previously opened Codex thread.
+        let settings = &instance.instance.settings;
+        let config_fingerprint =
+            crate::runtime_binding::instance_account_fingerprint(instance, &workspace);
+        let instance_id = &settings.instance_id;
+        let legacy_account = instance_id == "codex-default"
+            && settings.binary_path.is_none()
+            && settings.config_dir.is_none();
+        let runtime_id = if legacy_account {
+            "local:codex"
+        } else {
+            instance_id.as_str()
+        };
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Codex,
-            runtime_instance_id: "local:codex".into(),
+            runtime_instance_id: runtime_id.into(),
+            manifest_id: Some(selection.instance.manifest().id.clone()),
+            instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: binding.model.clone(),
             effort: binding.effort.clone(),
             profile_revision: Some(crate::sha256_json(&json!(profile))),
@@ -115,7 +153,19 @@ impl ProjectAgentRunner {
             turn_id: turn_id.clone(),
             attempt_id: turn_id.clone(),
         });
-        let turn = async {
+        let (launch, control) = external_launch::ExternalTurn {
+            home: &self.data_home,
+            workspace: opts.workspace_id,
+            root: &workspace,
+            permission: policy.0.into(),
+            conversation: opts.conversation_id,
+            matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            role: HarnessRole::Direct,
+        }
+        .launch_resources(&selection.instance, &frozen, cancel)
+        .await?;
+        let gateway_model = launch.model().map(str::to_owned);
+        let turn = launch.run(async {
             if let Some(previous) = previous.as_ref()
                 && transcript.receipt(previous).map_err(ProjectError::code)?.is_some() {
                     let saved = store.read_committed_message(opts.conversation_id, &reply_id)?;
@@ -125,12 +175,19 @@ impl ProjectAgentRunner {
                     }
                     return Err(ProjectError::code("runtime_attempt_effect_unknown"));
             }
-            if !is_codex_text_input(input) {
+            if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
-            crate::runtime_binding::admit(binding, HarnessRole::Direct).await?;
+            let prompt = crate::runtime_binding::external_direct_prompt(&store, opts.conversation_id, input)?;
+            if previous.as_ref().is_some_and(|identity| !same_instance(
+                identity, runtime_id, &config_fingerprint, legacy_account,
+            )) {
+                return Err(ProjectError::code("frozen_runtime_unavailable"));
+            }
             let (resume, _) = store.fold_committed(opts.conversation_id, || None, |latest, row, _| {
-                if row["runtimeIdentity"]["runRuntimeKind"] == "codex"
+                if row.get("runtimeIdentity").and_then(|identity| {
+                    serde_json::from_value::<RuntimeFrozenIdentity>(identity.clone()).ok()
+                }).is_some_and(|identity| same_instance(&identity, runtime_id, &config_fingerprint, legacy_account))
                     && row["runtimeProtocol"]["phase"] == "dispatch"
                     && let Some(session) = row["runtimeProtocol"]["sessionId"].as_str()
                 {
@@ -138,10 +195,16 @@ impl ProjectAgentRunner {
                 }
                 Ok(())
             })?;
-            let mut harness = CodexAppServerHarness::connect_production(&workspace, policy.0, binding)
-                .await.map_err(ProjectError::code)?;
+            let mut lease = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, policy.0) => result,
+            }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
+            let harness = lease.driver();
             let bridge = CodexApprovalBridge::default();
-            let allowlist = CodexApprovalBridge::capabilities();
+            let mut allowlist: Vec<String> = CodexApprovalBridge::capabilities().into();
+            let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(bridge.clone())];
+            external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
             let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
             let approval_cancel = cancel.child_token();
             let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
@@ -152,7 +215,7 @@ impl ProjectAgentRunner {
                 let opened = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                    result = harness.drive(CodexOperation::Open { model: binding.model.clone(), resume }) => result,
+                    result = harness.drive(CodexOperation::Open { model: gateway_model.or_else(|| binding.model.clone()), resume }) => result,
                 }.map_err(ProjectError::code)?;
                 let CodexObservation::Thread { model, effort, .. } = opened else {
                     return Err(ProjectError::code("runtime_invalid_frame"));
@@ -170,13 +233,13 @@ impl ProjectAgentRunner {
                         conversation_id: opts.conversation_id, turn_id: &turn_id,
                         host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
                     },
-                    port.as_mut(), None, &approval_cancel, vec![Box::new(bridge.clone())],
+                    port.as_mut(), None, &approval_cancel, providers,
                 ).await.map_err(|err| ProjectError::code(err.0))?);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
                     result = harness.drive(CodexOperation::Start {
-                        identity: Box::new(frozen.clone()), transcript: Box::new(transcript), input: input.text.clone(),
+                        identity: Box::new(frozen.clone()), transcript: Box::new(transcript), input: prompt,
                     }) => result.map_err(ProjectError::code)?,
                 };
                 let mut guard = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -192,7 +255,7 @@ impl ProjectAgentRunner {
                         biased;
                         _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
                         _ = &mut revoked => return Err(ProjectError::code("runtime_authority_changed")),
-                        observation = harness.drive(CodexOperation::Next) => observation.map_err(ProjectError::code)?,
+                        observation = peer_runtime::harness::drive_managed_engine(direct.as_mut().expect("direct host opened"), harness.drive(CodexOperation::Next)) => observation.map_err(ProjectError::code)?,
                     };
                     match observation {
                         CodexObservation::Completed { status, failure, .. } => match status.as_str() {
@@ -203,7 +266,7 @@ impl ProjectAgentRunner {
                         CodexObservation::Approval { ticket, item, .. } => {
                             if let Some(host) = direct.as_mut()
                                 && let Some(observed) = bridge.review(
-                                    &mut harness, host, ticket, item, &approval_cancel,
+                                    harness, host, ticket, item, &approval_cancel,
                                 ).await.map_err(ProjectError::code)?
                             {
                                 self.project_codex_observation(opts.workspace_id, &mut content, observed);
@@ -213,19 +276,18 @@ impl ProjectAgentRunner {
                     }
                 }
             }.await;
-            let close = if run.as_ref().is_err_and(|e| matches!(e.code, "CANCELLED" | "runtime_authority_changed")) {
-                harness.cancel_turn().await
-            } else {
-                harness.drive(CodexOperation::Close).await.map(|_| ())
-            };
-            close.map_err(ProjectError::code)?;
+            peer_runtime::harness::revoke_managed_launch();
+            if run.as_ref().is_err_and(|e| matches!(e.code, "CANCELLED" | "runtime_authority_changed")) {
+                harness.cancel_turn().await.map_err(ProjectError::code)?;
+            }
+            lease.finish(run.is_ok()).await.map_err(ProjectError::code)?;
             if let Some(host) = direct {
                 host.finish().await.map_err(|err| ProjectError::code(err.0))?;
             }
             run
-        }.await;
+        }).await;
 
-        let end = self.settle_codex_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn);
+        let end = self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, turn);
         if end.is_err() {
             self.set_activity_phase(opts.workspace_id, "error", None, true);
         }
@@ -253,7 +315,7 @@ impl ProjectAgentRunner {
             } => {
                 let id = format!("codex-summary-{item_id}-{summary_index}");
                 self.update_activity(workspace, |activity| {
-                    append_codex_summary(&mut activity.segments, &id, &delta);
+                    append_external_summary(&mut activity.segments, &id, &delta);
                 });
             }
             CodexObservation::WorkOutputDelta { item_id, delta, .. } => {
@@ -314,7 +376,7 @@ impl ProjectAgentRunner {
         }
     }
 
-    fn settle_codex_turn(
+    pub(super) fn settle_external_turn(
         &self,
         opts: &RunTurnOptions<'_>,
         frozen: &RuntimeFrozenIdentity,
@@ -324,6 +386,11 @@ impl ProjectAgentRunner {
         result: Result<(), ProjectError>,
     ) -> Result<AgentTurnOutcome, ProjectError> {
         let store = ConversationStore::new(&self.data_home);
+        let engine = match frozen.run_runtime_kind {
+            RuntimeKind::ClaudeCode => "Claude Code",
+            RuntimeKind::Acp => "ACP",
+            _ => "Codex CLI",
+        };
         let turn = &frozen.turn_id;
         let at = now_iso();
         let reply = if content.reply.trim().is_empty() {
@@ -345,7 +412,7 @@ impl ProjectAgentRunner {
                     &json!({
                         "id":reply_id,"role":"assistant","kind":"agent_reply","content":reply,"replyTo":[anchor],
                         "turnId":turn,"turnKind":"user","createdAt":at,"runtimeIdentity":frozen,
-                        "meta":{"model":frozen.model,"runtimeIdentity":frozen},
+                        "meta":{"model":frozen.model,"runtimeIdentity":frozen,"runtimeResumeDiagnostic":content.resume_diagnostic,"runtimeContextUsage":content.context_usage},
                     }),
                     &at,
                     None,
@@ -372,10 +439,10 @@ impl ProjectAgentRunner {
                     )
                 };
                 let message = if stopped {
-                    "已停止 Codex CLI 回合。 / Codex CLI turn stopped.".to_owned()
+                    format!("已停止 {engine} 回合。 / {engine} turn stopped.")
                 } else if error.detail == error.code {
                     format!(
-                        "Codex CLI 暂时不可用。 / Codex CLI is unavailable ({})",
+                        "{engine} 暂时不可用。 / {engine} is unavailable ({})",
                         error.code
                     )
                 } else {
@@ -402,7 +469,7 @@ impl ProjectAgentRunner {
         store.append_message_idempotent(opts.conversation_id, &json!({
             "id":turn,"turnId":turn,"turnKind":"user","kind":"agent_turn","role":"assistant","content":"",
             "createdAt":at,"replyTo":[anchor],"runtimeIdentity":frozen,
-            "meta":{"diagnosticTiming":{"outcome":phase},"runtimeIdentity":frozen},
+            "meta":{"diagnosticTiming":{"outcome":phase},"runtimeIdentity":frozen,"runtimeResumeDiagnostic":content.resume_diagnostic,"runtimeContextUsage":content.context_usage},
             "rounds":[{"toolCalls":content.steps}],
         }), &at, None)?;
         self.set_activity_phase(opts.workspace_id, phase, Some(reply), true);
@@ -423,11 +490,11 @@ impl ProjectAgentRunner {
     }
 }
 
-fn is_codex_text_input(input: &ProjectInput) -> bool {
+pub(super) fn is_external_text_input(input: &ProjectInput) -> bool {
     input.attachments.as_ref().is_none_or(Vec::is_empty) && input.attachment_refs.is_empty()
 }
 
-fn append_codex_summary(segments: &mut Vec<Value>, id: &str, delta: &str) {
+pub(super) fn append_external_summary(segments: &mut Vec<Value>, id: &str, delta: &str) {
     if let Some(segment) = segments.iter_mut().find(|row| row["id"] == id) {
         let mut text = segment["text"].as_str().unwrap_or("").to_owned();
         text.push_str(clip_utf8_bytes(

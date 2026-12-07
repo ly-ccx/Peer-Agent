@@ -4,38 +4,22 @@ import test from 'node:test';
 
 const readRendererSource = (path: string) => readFile(new URL(path, import.meta.url), 'utf8');
 
-test('desktop bootstrap publishes session early and preloads workspace snapshot in background', async () => {
-  const bootstrap = await readRendererSource('../app/state/useDesktopBootstrap.ts');
-
-  assert.match(bootstrap, /useResourceRead/);
-  assert.match(bootstrap, /await clientApi\.workspaceList\(\)/);
-  assert.match(bootstrap, /clientApi\.workspaceInfo/);
-  assert.match(bootstrap, /clientApi\.conversationsList/);
-  assert.match(bootstrap, /Optional warmup cannot turn a usable bootstrap into a failure/);
-});
-
-test('App and Sidebar consume the startup snapshot on their first render', async () => {
-  const [app, sidebar] = await Promise.all([
+test('desktop bootstrap readiness is independent of background workspace and conversation reads', async () => {
+  const [bootstrap, app] = await Promise.all([
+    readRendererSource('../app/state/useDesktopBootstrap.ts'),
     readRendererSource('../App.tsx'),
-    readRendererSource('../chat/components/Sidebar.tsx'),
   ]);
-
-  assert.match(app, /startupSnapshot\?\.conversations/);
-  assert.match(app, /startupSnapshot\?\.activeWorkspace/);
-  assert.match(app, /startupSnapshot=\{startupSnapshot\}/);
-  assert.match(sidebar, /startupSnapshot\?\.workspaces/);
-  assert.match(sidebar, /startupSnapshot\?\.workspaceInfo/);
+  assert.match(bootstrap, /useResourceRead\('desktop-bootstrap'/);
+  assert.doesNotMatch(bootstrap, /workspaceList|conversationsList/);
+  assert.match(app, /showMainShell = Boolean\(session\)/);
+  assert.match(app, /if \(!showMainShell\) return;[\s\S]*?clientApi\.workspaceList\(\)/);
 });
 
 test('desktop startup has no delayed hidden layout reveal', async () => {
-  const [app, sidebarCss] = await Promise.all([
-    readRendererSource('../App.tsx'),
-    readRendererSource('./sidebar.css'),
-  ]);
+  const app = await readRendererSource('../App.tsx');
 
   // 禁止：隐藏壳层后 setTimeout 再 reveal 的假启动（450ms 那套）
   assert.doesNotMatch(app, /450|isInitialWorkspaceReady|app-layout-initializing|app-layout-ready/);
-  assert.doesNotMatch(sidebarCss, /app-layout-initializing|app-layout-ready/);
   // 内容就绪不因品牌动画阻塞主壳挂载。
   assert.doesNotMatch(app, /BRAND_STARTUP_INTRO_MS|app-layout-initializing/);
 });

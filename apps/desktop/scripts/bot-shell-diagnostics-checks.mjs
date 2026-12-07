@@ -3,7 +3,7 @@ import { readFileSync, existsSync, copyFileSync } from 'node:fs';
 import path from 'node:path';
 
 /** Actual UI, preload, IPC and save adapter; the native destination is controlled in this isolated fixture. */
-export async function checkBotShellDiagnostics({ page, report, exportFile, fixture, artifactDirectory }) {
+export async function checkBotShellDiagnostics({ page, app, report, exportFile, fixture, artifactDirectory }) {
   const before = await page.evaluate(() => window.peerAgent.projectAgentDiagnostics({ action: 'read' }));
   const catalog = await page.evaluate(() => window.peerAgent.projectAgentList());
   const projects = catalog.items.filter(item => item.profile.kind !== 'global');
@@ -14,11 +14,25 @@ export async function checkBotShellDiagnostics({ page, report, exportFile, fixtu
   const invalid = await page.evaluate(() => window.peerAgent.projectAgentDiagnostics({ action: 'export', filePath: '/untrusted/destination' }));
   assert.deepEqual(invalid, { ok: false, code: 'INVALID_INPUT' }); assert.equal(existsSync(exportFile), false);
   await page.locator('.bot-settings-button').click();
-  await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
-  await page.getByRole('button', { name: '刷新诊断', exact: true }).click();
-  await page.locator('.project-diagnostics__summary').waitFor();
-  await page.getByRole('button', { name: '导出 JSON', exact: true }).click();
-  await page.getByRole('status').filter({ hasText: '诊断已导出' }).waitFor();
+  await page.locator('.settings-nav').getByRole('button', { name: '更新与关于', exact: true }).click();
+  const row = page.locator('.settings-diagnostics-export');
+  await row.getByRole('heading', { name: '导出脱敏诊断报告', exact: true }).waitFor();
+  const exportButton = row.getByRole('button', { name: '导出 JSON', exact: true });
+  await exportButton.click();
+  await row.getByRole('status').filter({ hasText: '已取消导出' }).waitFor();
+  assert.equal(existsSync(exportFile), false);
+  await exportButton.click();
+  await row.getByRole('alert').filter({ hasText: '导出失败' }).waitFor();
+  assert.equal(existsSync(exportFile), false);
+  await exportButton.click();
+  await row.getByRole('status').filter({ hasText: '诊断已导出' }).waitFor();
+  const calls = await app.evaluate(() => globalThis.rcDiagnosticDialogs);
+  assert.equal(calls.length, 3);
+  for (const { parent, options } of calls) {
+    assert.equal(parent, true);
+    assert.equal(options.defaultPath, 'peer-agent-diagnostics.json');
+    assert.deepEqual(options.filters, [{ name: 'JSON', extensions: ['json'] }]);
+  }
   const saved = JSON.parse(readFileSync(exportFile, 'utf8')), body = JSON.stringify(saved);
   assert.equal(saved.schemaVersion, 1); assert.equal(saved.bots.length, catalog.items.length);
   assert.equal(saved.errors.length, 0); assert.ok(saved.bots.every(bot => bot.errors.length === 0));
@@ -31,5 +45,5 @@ export async function checkBotShellDiagnostics({ page, report, exportFile, fixtu
   if (artifactDirectory) copyFileSync(exportFile, path.join(artifactDirectory, 'bot-shell-diagnostics.json'));
   report.diagnostics = { bots: saved.bots.length, bytes: Buffer.byteLength(body), errors: 0,
     scope: 'Real source Electron UI/preload/IPC/atomic export; native save destination controlled in isolated fixture; OS dialog interaction is an owner check',
-    checks: ['read actual stores', 'reject renderer destination', 'refresh real Developer panel', 'save redacted JSON', 'bounded events/turns', 'actual turn timing', 'no absolute paths, IDs or message text'] };
+    checks: ['read actual stores', 'reject renderer destination', 'export through Updates & About', 'window-parented JSON save dialog contract', 'cancel and failed destination leave no output', 'save redacted JSON after retry', 'bounded events/turns', 'actual turn timing', 'no absolute paths, IDs or message text'] };
 }

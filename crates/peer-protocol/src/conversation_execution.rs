@@ -177,7 +177,7 @@ impl ConversationExecution {
             None | Some("chat") => (),
             Some(
                 "project_agent" | "matter_thread" | "group_speaker" | "bus_delivery"
-                | "routine_run",
+                | "routine_run" | "work_session",
             ) if self.engine == "peer-native" && self.attribution["workspaceId"].is_string() => {}
             _ => return false,
         }

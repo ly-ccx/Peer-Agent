@@ -8,6 +8,7 @@ pub mod presence;
 pub mod prompt_skill;
 pub mod routine;
 pub mod runtime_harness;
+pub mod runtime_manifest;
 pub mod vault;
 pub mod workspace;
 pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};

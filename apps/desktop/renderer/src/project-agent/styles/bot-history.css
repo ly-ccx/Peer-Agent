@@ -81,3 +81,19 @@
   .bot-history-search, .bot-history-sheet .bot-sheet-submit { border: 1px solid ButtonText; }
   .bot-history-row > svg { opacity: 1; }
 }
+
+.bot-history-sheet.settings-unassigned-history { width: 100%; max-height: none; overflow: visible; }
+.settings-unassigned-history .bot-history-search { margin-inline: 0; }
+.settings-unassigned-history .bot-history-results {
+  max-height: min(58dvh, 500px);
+  padding-inline: 0;
+}
+.settings-unassigned-history .bot-history-list-footer { padding-inline: 0; }
+.settings-unassigned-history .bot-sheet-head { display: flex; padding-inline: 0; }
+.settings-unassigned-history .bot-history-back { margin-inline: 0; }
+.settings-unassigned-history .bot-history-log { max-height: 48dvh; padding-inline: 0; }
+.settings-unassigned-history .bot-history-actions { background: transparent; padding-inline: 0; }
+@container settings (max-width: 425px) {
+  .settings-unassigned-history .bot-history-pick { grid-template-columns: minmax(0, 1fr); }
+  .settings-unassigned-history .bot-history-row { flex-wrap: wrap; }
+}

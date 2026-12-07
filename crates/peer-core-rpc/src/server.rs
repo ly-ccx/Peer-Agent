@@ -44,6 +44,67 @@ const MAX_INBOUND_STRING_BYTES: usize = MAX_FRAME_BYTES;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MULTI_CLIENT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(250);
 
+fn external_binding_targets_global(ctx: &ServerContext, params: &Value) -> bool {
+    let binding = &params["runtimeBinding"];
+    let external = binding["kind"].as_str().is_some_and(|kind| {
+        kind != "peer"
+            || binding["instanceId"].as_str().is_some_and(|id| {
+                id != peer_protocol::runtime_manifest::BUILTIN_RUNTIME_INSTANCE_ID
+            })
+    });
+    external
+        && params["workspaceId"]
+            .as_str()
+            .is_some_and(|workspace| ctx.project_host.host().is_protected_global_bot(workspace))
+}
+
+fn handle_profile_update(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    // Recheck host identity at the write entrance, after async admission.
+    if external_binding_targets_global(ctx, &params) {
+        return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
+    }
+    crate::project_bot::handle_profile_update(ctx, params)
+}
+
+fn profile_admission_denial(denied: peer_runtime::harness::RuntimeDenied) -> Value {
+    let mut receipt = json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers});
+    if let Some(diagnostic) = denied.diagnostic() {
+        receipt["diagnostic"] = json!(diagnostic);
+    }
+    receipt
+}
+
+#[cfg(test)]
+mod probe_receipt_tests {
+    use super::*;
+    use peer_protocol::runtime_harness::{RuntimeAdmissionDiagnostic, RuntimeKind};
+    use peer_runtime::harness::{HarnessRole, RuntimeDenied};
+
+    #[test]
+    fn profile_denial_projects_unconfirmed_stop_with_its_original_code_and_phase() {
+        let receipt = profile_admission_denial(RuntimeDenied {
+            code: "runtime_stop_unconfirmed",
+            role: HarnessRole::Direct,
+            kind: RuntimeKind::Codex,
+            version: None,
+            blockers: vec![RuntimeAdmissionDiagnostic {
+                code: "runtime_stop_unconfirmed".into(),
+                missing_capability: "probe_version_cleanup".into(),
+                reason: "Runtime probe failed during version_cleanup.".into(),
+            }],
+        });
+        assert_eq!(receipt["code"], "runtime_stop_unconfirmed");
+        assert_eq!(
+            receipt["diagnostics"][0]["code"],
+            "runtime_stop_unconfirmed"
+        );
+        assert_eq!(
+            receipt["diagnostic"],
+            json!({"stage":"version_cleanup","diagnosticCode":"runtime_stop_unconfirmed"})
+        );
+    }
+}
+
 fn classic_domains() -> Vec<String> {
     vec![
         "core".into(),
@@ -728,7 +789,9 @@ pub struct CoreEngine {
     pub hub: Arc<PeerHub>,
     pub shutdown: CancellationToken,
     pub daemon_meta: Option<DaemonRuntimeMeta>,
+    pub(crate) remote_access: Option<Arc<crate::remote_access_rpc::RemoteAccess>>,
     memory_root_at_startup: MemoryRootStatus,
+    computer_use: Arc<crate::computer_use_rpc::ComputerUseService>,
     draining: AtomicBool,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -750,6 +813,26 @@ impl CoreEngine {
         shutdown: CancellationToken,
         daemon_meta: Option<DaemonRuntimeMeta>,
     ) -> io::Result<Arc<Self>> {
+        Self::new_inner(config, shutdown, daemon_meta, None)
+    }
+
+    pub fn new_with_computer_use(
+        config: CoreServerConfig,
+        shutdown: CancellationToken,
+        daemon_meta: Option<DaemonRuntimeMeta>,
+        computer_use: crate::ComputerUseRuntimeConfig,
+    ) -> io::Result<Arc<Self>> {
+        Self::new_inner(config, shutdown, daemon_meta, Some(computer_use))
+    }
+
+    fn new_inner(
+        config: CoreServerConfig,
+        shutdown: CancellationToken,
+        daemon_meta: Option<DaemonRuntimeMeta>,
+        computer_use: Option<crate::ComputerUseRuntimeConfig>,
+    ) -> io::Result<Arc<Self>> {
+        let computer_use =
+            crate::computer_use_rpc::ComputerUseService::new(&config.data_home, computer_use)?;
         let memory_root_at_startup = memory_root_status(&config.data_home);
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalJob>();
         let local_stop = CancellationToken::new();
@@ -825,13 +908,18 @@ impl CoreEngine {
             project_host.start_routines(Arc::clone(&routine_wake));
         }
 
-        Ok(Arc::new(Self {
+        let remote_access = daemon_meta.as_ref().and_then(|_| {
+            crate::remote_access_rpc::RemoteAccess::open(&config.data_home, shutdown.clone()).ok()
+        });
+        let engine = Arc::new(Self {
             config,
             started_at: Instant::now(),
             hub,
             shutdown,
             daemon_meta,
+            remote_access,
             memory_root_at_startup,
+            computer_use: Arc::new(computer_use),
             draining: AtomicBool::new(false),
             access,
             runtime,
@@ -845,7 +933,45 @@ impl CoreEngine {
             active_background,
             background_done,
             local_thread: Mutex::new(Some(local_thread)),
-        }))
+        });
+        if let Some(access) = &engine.remote_access {
+            access.bind_core(Arc::downgrade(&engine));
+        }
+        Ok(engine)
+    }
+
+    /// The Noise adapter can reuse Core project operations without becoming a local RPC client.
+    pub(crate) async fn remote_project_operation(
+        self: &Arc<Self>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let (lane, handler) = project_io::operation(method, &params)
+            .ok_or_else(|| RpcError::method_not_found(method))?;
+        self.project_io
+            .run(
+                self.context_for_client(0),
+                method.into(),
+                lane,
+                params,
+                handler,
+            )
+            .await
+    }
+
+    pub(crate) async fn remote_computer_use_stop(self: &Arc<Self>) -> Result<Value, RpcError> {
+        let service = Arc::clone(&self.computer_use);
+        let shutdown = self.shutdown.clone();
+        tokio::task::spawn_blocking(move || {
+            service.handle(
+                "computerUse.emergencyStop",
+                json!({"version": 1}),
+                0,
+                &shutdown,
+            )
+        })
+        .await
+        .map_err(|_| RpcError::internal_error("Computer Use host unavailable"))?
     }
 
     pub fn is_draining(&self) -> bool {
@@ -859,6 +985,7 @@ impl CoreEngine {
             engine: Arc::clone(self),
             client_id,
             browser_discovery_stop: self.shutdown.child_token(),
+            computer_use_disconnect: self.shutdown.child_token(),
             peer: RpcPeer::new(
                 Arc::clone(&self.hub),
                 Some(client_id),
@@ -892,11 +1019,16 @@ impl CoreEngine {
     pub async fn shutdown_and_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
+        let engine = Arc::clone(&self.computer_use);
+        let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
         self.project_host.begin_shutdown();
         self.goals.cancel_all();
         self.streams.cancel_all();
         self.hub.fail_all_pending("Core server shutting down");
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.drain_background()).await;
+        let _ = peer_runtime::harness::RuntimePool::global()
+            .release(&self.config.data_home, None)
+            .await;
         self.local_stop.cancel();
         let handle = self
             .local_thread
@@ -919,6 +1051,7 @@ pub struct ServerContext {
     engine: Arc<CoreEngine>,
     client_id: u64,
     pub(crate) browser_discovery_stop: CancellationToken,
+    computer_use_disconnect: CancellationToken,
     pub peer: RpcPeer,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -991,6 +1124,8 @@ impl ServerContext {
         params.external_capabilities.retain(|cap| {
             !cap.capability_id.starts_with("local.web.external.")
                 && !cap.alias.starts_with("browser_external_")
+                && !cap.capability_id.starts_with("local.computer_use.")
+                && cap.alias != peer_runtime::computer_use_provider::ALIAS
         });
         let aliases: Vec<String> = params
             .external_capabilities
@@ -1110,6 +1245,32 @@ impl ServerContext {
         }
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::not_initialized());
+        }
+        if crate::computer_use_rpc::ComputerUseService::handles(method) {
+            let desktop = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|slot| slot.client_info.as_ref())
+                .is_some_and(|client| client.name == "peer-desktop");
+            if !desktop {
+                return Err(RpcError::unauthorized("Local Desktop host required"));
+            }
+            let ctx = self.clone();
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                ctx.engine.computer_use.handle(
+                    &method,
+                    params,
+                    ctx.client_id,
+                    &ctx.computer_use_disconnect,
+                )
+            })
+            .await
+            .map_err(|_| RpcError::internal_error("Computer Use host unavailable"))?;
         }
         if method == "browser.host.checkObservation" && params.get("artifactRef").is_some() {
             let image: peer_store::vault_rules::browser::GoalImagePresentation =
@@ -1373,22 +1534,50 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
-            if binding.kind == RuntimeKind::Codex
-                && let Err(denied) = peer_runtime::harness::RuntimeCatalog::admit(
-                    &binding,
-                    peer_runtime::harness::HarnessRole::Direct,
-                )
-                .await
-            {
-                return Ok(json!({"ok":false,"code":denied.code,"diagnostics":denied.blockers}));
+            if external_binding_targets_global(self, &params) {
+                return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
+            }
+            if matches!(
+                binding.kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+            ) {
+                let store =
+                    peer_runtime::manifest::RuntimeInstanceStore::new(&self.config.data_home);
+                let instance = match store.freeze(Some(&binding)) {
+                    Ok(instance) => instance,
+                    Err(error) => return Ok(json!({"ok":false,"code":error.code})),
+                };
+                let admission =
+                    peer_runtime::harness::RuntimeCatalog::admit_configured(&instance, &binding)
+                        .await;
+                if let Err(denied) = admission {
+                    return Ok(profile_admission_denial(denied));
+                }
             }
         }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
+            let handle = if method == "project.profile.update" {
+                handle_profile_update
+            } else {
+                handle
+            };
             return self
                 .engine
                 .project_io
                 .run(Arc::clone(self), method.into(), lane, params, handle)
                 .await;
+        }
+        if let Some(operation) = method.strip_prefix("runtime.pool.") {
+            return crate::runtime_rpc::pool(self, operation, params).await;
+        }
+        if let Some(operation) = method.strip_prefix("runtime.instances.") {
+            return crate::runtime_rpc::instances(self, operation, params).await;
+        }
+        if let Some(operation) = method.strip_prefix("remoteAccess.") {
+            let access = self.engine.remote_access.as_ref().ok_or_else(|| {
+                RpcError::internal_error("Remote access requires an available local daemon")
+            })?;
+            return access.request(operation, params).await;
         }
         match method {
             "core.ping" => {
@@ -1486,6 +1675,7 @@ impl ServerContext {
                 classic_conversations::handle_add_usage(self, params)
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
+            "runtime.manifests.list" => crate::runtime_rpc::manifests(params),
             "runtime.list" => crate::runtime_rpc::list(params),
             "runtime.probe" => crate::runtime_rpc::probe(self, params).await,
             "classic.usage.stats" => classic_usage::handle_stats(self, params).await,
@@ -1572,6 +1762,9 @@ impl ServerContext {
             "project.bot.takeoverHost" => project_bot_live::handle_takeover_host(self, params),
             "project.bot.recovery" => project_bot_live::handle_recovery(self, params).await,
             "project.bot.wake" => project_bot_live::handle_wake(self, params),
+            "sandbox.status" | "sandbox.hooks.list" => {
+                crate::sandbox_rpc::handle(method, params).await
+            }
             _ => Err(RpcError::method_not_found(method)),
         }
     }
@@ -1824,6 +2017,9 @@ where
         engine.shutdown.cancel();
     }
     context.browser_discovery_stop.cancel();
+    context.computer_use_disconnect.cancel();
+    let computer_use = Arc::clone(&engine.computer_use);
+    let _ = tokio::task::spawn_blocking(move || computer_use.disconnect(client_id)).await;
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}

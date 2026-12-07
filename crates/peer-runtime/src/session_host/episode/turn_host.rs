@@ -5,6 +5,9 @@ use super::*;
 use crate::cognition::ContextPipeline;
 use crate::input_diagnostic::{InputDiagnostic, PrepareError};
 use crate::model::{ModelContinuation, ModelToolCall, ModelTurn};
+use crate::sandbox_runtime::{
+    HookPhase as LifecyclePhase, LifecycleIdentity, RuntimeSandboxFacade,
+};
 use crate::session_host::cognition_host::GoalRequestFrame;
 use crate::turn_loop::{ToolStep, TurnError, TurnHost};
 use crate::{hook_policy::HookDecision, hook_process::decision_name};
@@ -219,6 +222,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         let args = effect.args().clone();
         let scopes = effect.scopes()?;
         let provider_evidence = effect.evidence();
+        let provider_progress = effect.progress();
         let output_kind = effect.output_kind();
         let command_effect = effect.owned_command();
         let foreground_shell = effect.foreground_shell();
@@ -251,7 +255,8 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             shell_risk: effect.risk(),
         };
         let identity = identity();
-        let selected = if unowned_stop {
+        let protected = providers.write_scope().is_some();
+        let selected = if unowned_stop || protected {
             SelectedHooks::default()
         } else {
             SelectedHooks::select(frame.hooks, &capability, &args)?
@@ -309,6 +314,34 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         } else {
             HookResults::default()
         };
+        let hook_identity = || LifecycleIdentity {
+            run: plan_id,
+            attempt: &budget.attempt,
+            lease: epoch,
+            effect: &call_id,
+        };
+        if protected
+            && !unowned_stop
+            && crate::sandbox_runtime::check_tool_inputs(
+                &args,
+                effect.permission(),
+                &scopes,
+                |digest, action| {
+                    RuntimeSandboxFacade::check_hook(
+                        &host.home,
+                        hook_identity(),
+                        LifecyclePhase::PreToolUse,
+                        digest,
+                        action,
+                        cancel,
+                    )
+                    .map_err(HostError)
+                },
+            )
+            .is_err()
+        {
+            hooks.decision = HookDecision::Deny;
+        }
         let mut authorization = if unowned_stop {
             crate::session_host::tool_authorization::ToolAuthorization::not_dispatched(HostError(
                 "shell_task_not_found",
@@ -464,6 +497,8 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         }
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+        } else if outcome.error == Some("execution_outcome_unknown") {
+            result["evidence"]["dispatchOutcome"] = json!("unknown");
         }
         if !additional.is_empty() {
             result["evidence"]["readScopeDecisions"] = json!(additional);
@@ -505,6 +540,24 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         };
         let mut archived = None;
         let mut post_error = None;
+        if protected
+            && authorization.grant.is_some()
+            && outcome.ended
+            && !background_started
+            && !outcome.not_dispatched
+            && outcome.error != Some("execution_outcome_unknown")
+            && let Err(error) = RuntimeSandboxFacade::settle_tool_output(
+                &host.home,
+                hook_identity(),
+                &result,
+                &result["output"],
+                cancel,
+            )
+        {
+            result["output"] = json!({"kind":"post_hook_blocked"});
+            result["evidence"]["postHook"] = json!({"decision":"deny","code":error});
+            post_error = Some(HostError(error));
+        }
         let mut post_unknown = None;
         if !selected.post.is_empty()
             && authorization.grant.is_some()
@@ -607,9 +660,16 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             return Err(error);
         }
 
-        let fact = (!background_started)
-            .then(|| crate::progress::ProgressFact::settled(&call.name, &args, &result, &call_id))
-            .flatten();
+        let fact = if background_started {
+            None
+        } else {
+            match provider_progress.as_ref().and_then(|slot| slot.get()) {
+                Some(fact) => fact.clone(),
+                None => {
+                    crate::progress::ProgressFact::settled(&call.name, &args, &result, &call_id)
+                }
+            }
+        };
         Ok(match fact {
             Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
             None => ToolStep::Continue(call_id),

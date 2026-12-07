@@ -1,4 +1,4 @@
-import type { ReplyTraceModelSpan, ReplyTraceSummary, ReplyTraceTool } from '@peer-agent/protocol';
+import type { ReplyTraceModelSpan, ReplyTraceSummary, ReplyTraceTool, WorkReplyTrace } from '@peer-agent/protocol';
 
 function record(value: unknown): Readonly<Record<string, unknown>> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -28,6 +28,16 @@ export function readTraceSummary(value: unknown): ReplyTraceSummary | undefined 
   if (!Number.isInteger(count) || !Number.isInteger(errors) || count === undefined || errors === undefined || errors > count) return undefined;
   return { steps: count, failures: errors, totalDurationMs: traceNumber(totalDurationMs),
     modelDurationMs: traceNumber(modelDurationMs), toolDurationMs: traceNumber(toolDurationMs) };
+}
+
+export function readWorkReplyTrace(value: unknown): WorkReplyTrace | undefined {
+  const { startedAt, summary, previousTurnId } = record(value);
+  const totals = readTraceSummary(summary);
+  if (!totals || typeof startedAt !== 'string' || traceClock(startedAt) === undefined) return undefined;
+  return {
+    startedAt, summary: totals,
+    ...(typeof previousTurnId === 'string' && previousTurnId.length <= 200 && previousTurnId ? { previousTurnId } : {}),
+  };
 }
 
 export function readTraceModelSpans(value: unknown): ReplyTraceModelSpan[] | undefined {

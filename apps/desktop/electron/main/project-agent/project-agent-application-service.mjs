@@ -32,7 +32,7 @@ import {
   projectClassicGoals,
   projectHistory,
 } from '@peer-agent/runtime-node';
-import { projectBotRecoveryStatus } from '@peer-agent/protocol';
+import { encodeResourceFeedbackTransport, projectBotRecoveryStatus, restoreResourceFeedbackTransport } from '@peer-agent/protocol';
 import { pathOf } from '@peer-agent/runtime-node/storage';
 import { appendObligationLog } from '@peer-agent/runtime-node/obligation-log';
 import { obligationDisplayTitle, selectPendingGrants } from '@peer-agent/runtime-node/execution-obligation';
@@ -82,6 +82,8 @@ function defaultSchedule(fn, ms) {
 
 export function createProjectAgentApplicationService({
   validateDesignFeedback,
+  validateInteractiveFeedback,
+  resolveConversationId,
   enabled = () => false,
   directory = null,
   lifecycle = null,
@@ -628,6 +630,7 @@ export function createProjectAgentApplicationService({
       const rpc = operation === 'read'
         ? classicCoreBridge.projectBotReadInputDraft(payload)
         : classicCoreBridge.projectBotWriteInputDraft(payload);
+      if (payload.conversationId !== undefined) return rpc;
       return rpc.then(res => (
         res?.code === 'RESOURCE_FEEDBACK_HOST_REQUIRED'
           || (operation === 'read' && res?.code === 'DRAFT_TOO_LARGE_FOR_RPC')
@@ -635,6 +638,7 @@ export function createProjectAgentApplicationService({
           : res
       ));
     }
+    if (payload?.conversationId !== undefined) return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
     if (!['desktop', 'quick_chat', 'tui'].includes(payload?.surface) || !directory.hasActiveBot(payload?.workspaceId)) return { ok: false, code: 'NOT_FOUND' };
     return inputDrafts[operation](payload);
   }
@@ -647,7 +651,7 @@ export function createProjectAgentApplicationService({
 
   async function submitInput(payload = {}) {
     if (!open()) return disabled();
-    if (payload.runtimeOverride !== undefined && !rustBotHostActive()) return { ok: false, code: 'peer_core_not_ready' };
+    if ((payload.runtimeOverride !== undefined || payload.conversationId !== undefined) && !rustBotHostActive()) return { ok: false, code: 'peer_core_not_ready' };
     const override = payload.runtimeOverride === undefined ? {} : { runtimeOverride: payload.runtimeOverride };
     try {
       if (Array.isArray(payload.resourceFeedback) && payload.resourceFeedback.some(row => row?.selection?.kind === 'design')) {
@@ -668,74 +672,40 @@ export function createProjectAgentApplicationService({
         if (!rustBotHostActive()) return { ok: false, code: 'MATTER_UNAVAILABLE' };
       }
       if (rustBotHostActive()) {
-        if (
-          payload.matterId === undefined
-          && Array.isArray(payload.resourceFeedback)
-          && payload.resourceFeedback.length > 0
-          && typeof inputQueue?.submitInput === 'function'
-        ) {
-          if (answerTo.startsWith('card:question:reply:') && typeof directory?.questionState === 'function') {
-            const existing = inputQueue.findSubmission?.(payload.workspaceId, payload.inputId);
-            if (existing) {
-              return classicCoreBridge.projectBotSubmitInput({
-                ...(existing.runtimeOverride ? { runtimeOverride: existing.runtimeOverride } : {}),
-                ...override,
-                workspaceId: payload.workspaceId,
-                inputId: existing.inputId,
-                surface: existing.surface || payload.surface || 'desktop',
-                text: existing.text || '',
-                ...(taskRefs.length ? { taskRefs } : {}),
-                ...(answerTo ? { answerTo } : {}),
-              });
-            }
-            const answered = inputQueue.findAnswer?.(payload.workspaceId, answerTo);
-            if (answered || directory.questionState(payload.workspaceId, answerTo.slice('card:question:reply:'.length)) !== 'open') {
-              queueChanged(payload.workspaceId); queueConversation(payload.workspaceId);
-              return { ok: false, code: 'QUESTION_CLOSED' };
-            }
-          }
-          const persisted = inputQueue.submitInput({
-            ...override,
-            workspaceId: payload.workspaceId,
-            inputId: payload.inputId,
-            surface: payload.surface || 'desktop',
-            text: payload.text,
-            anchorRefs: payload.anchorRefs,
-            quoteRefs: payload.quoteRefs,
-            ...(taskRefs.length ? { taskRefs } : {}),
-            attachmentRefs: payload.attachmentRefs,
-            attachments: payload.attachments,
-            resourceFeedback: payload.resourceFeedback,
-            createdAt: payload.createdAt,
-            ...(answerTo ? { answerTo } : {}),
-          });
-          const rpcSurface = persisted.surface || 'desktop';
-          const rpcAttachments = payload.attachments
-            ? compactDraftBackedAttachments(payload.workspaceId, rpcSurface, payload.attachments)
-            : undefined;
-          return classicCoreBridge.projectBotSubmitInput({
-            ...(persisted.runtimeOverride ? { runtimeOverride: persisted.runtimeOverride } : {}),
-            workspaceId: payload.workspaceId,
-            inputId: persisted.inputId,
-            surface: rpcSurface,
-            text: persisted.text || '',
-            ...(payload.anchorRefs ? { anchorRefs: payload.anchorRefs } : {}),
-            ...(payload.quoteRefs ? { quoteRefs: payload.quoteRefs } : {}),
-            ...(taskRefs.length ? { taskRefs } : {}),
-            ...(payload.attachmentRefs ? { attachmentRefs: payload.attachmentRefs } : {}),
-            ...(rpcAttachments ? { attachments: rpcAttachments } : {}),
-            ...(answerTo ? { answerTo } : {}),
-          });
-        }
         const rpcSurface = payload.surface || 'desktop';
-        const rpcAttachments = payload.attachments
+        let rpcAttachments = payload.attachments
           ? compactDraftBackedAttachments(payload.workspaceId, rpcSurface, payload.attachments)
           : undefined;
+        const feedback = restoreResourceFeedbackTransport(payload.resourceFeedback, payload.attachments);
+        let conversationId = payload.conversationId;
+        if (feedback.length) {
+          conversationId ??= resolveConversationId?.(payload.workspaceId);
+          if (!conversationId || payload.matterId !== undefined || feedback.some(row =>
+            row.recipient.workspaceId !== payload.workspaceId || row.recipient.conversationId !== conversationId)) {
+            return { ok: false, code: 'RESOURCE_FEEDBACK_RECIPIENT_CHANGED' };
+          }
+          if (feedback.some(row => row.resource.kind === 'interactive'
+            && validateInteractiveFeedback?.(row, payload.workspaceId) !== true)) {
+            return { ok: false, code: 'INTERACTIVE_FEEDBACK_UNAVAILABLE' };
+          }
+          const transport = encodeResourceFeedbackTransport(feedback, payload.attachments);
+          // Use the existing Core attachment lane so selection and runtime
+          // enter the same first-input transaction. Keep non-interactive source
+          // information together in a user-context attachment.
+          const added = (transport.attachments ?? []).slice(payload.attachments?.length ?? 0);
+          if (transport.resourceFeedback) {
+            const text = JSON.stringify(transport.resourceFeedback);
+            added.push({ id: `feedback-${createHash('sha256').update(text).digest('hex')}`, kind: 'text',
+              name: 'Resource feedback.json', mimeType: 'application/json', size: Buffer.byteLength(text), sourceKind: 'user_upload', text });
+          }
+          rpcAttachments = [...(rpcAttachments ?? []), ...added];
+        }
         return classicCoreBridge.projectBotSubmitInput({
           ...override,
           workspaceId: payload.workspaceId,
           ...(payload.inputId ? { inputId: payload.inputId } : {}),
           ...(payload.matterId === undefined ? {} : { matterId: payload.matterId }),
+          ...(conversationId === undefined ? {} : { conversationId }),
           surface: rpcSurface,
           text: payload.text,
           ...(payload.anchorRefs ? { anchorRefs: payload.anchorRefs } : {}),
@@ -815,6 +785,9 @@ export function createProjectAgentApplicationService({
 
   function readConversation(payload = {}) {
     if (!open()) return disabled();
+    if (payload.conversationId !== undefined && !classicCoreBridge?.isAvailable?.()) {
+      return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
+    }
     if (payload.matterId !== undefined) {
       if (typeof payload.matterId !== 'string' || !payload.matterId.trim()) return { ok: false, code: 'INVALID_INPUT' };
       if (!classicCoreBridge?.isAvailable?.()) return { ok: false, code: 'MATTER_UNAVAILABLE' };
@@ -854,8 +827,11 @@ export function createProjectAgentApplicationService({
       const recovery = status?.status === 'failed' ? projectBotRecoveryStatus(status.error, status.phase)
         : !page?.ok && page?.code?.startsWith('coordination_') ? projectBotRecoveryStatus(page.code) : null;
       if (!page?.ok) return { ...page, recovery };
-      try { return { ...page, recovery, activity: readActivity(payload.workspaceId) }; }
-      catch { return { ...page, recovery, activity: null }; }
+      try {
+        const activity = readActivity(payload.workspaceId);
+        const conversationId = page.threadRuntime?.conversationId ?? payload.conversationId;
+        return { ...page, recovery, activity: !conversationId || activity?.conversationId === conversationId ? activity : null };
+      } catch { return { ...page, recovery, activity: null }; }
     };
     return result && typeof result.then === 'function' ? result.then(decorate) : decorate(result);
   }
@@ -1062,19 +1038,24 @@ export function createProjectAgentApplicationService({
     if (!open()) return disabled();
     const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : null;
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : null;
-    if (!workspaceId || !sessionId) return { ok: false, code: 'invalid_input' };
+    const claimId = typeof payload.claimId === 'string' ? payload.claimId : null;
+    if (!workspaceId || Boolean(sessionId) === Boolean(claimId)) return { ok: false, code: 'invalid_input' };
     if (rustBotHostActive()) {
-      const requested = await classicCoreBridge.projectBotRequestClaimClosure({ workspaceId, sessionId });
+      const requested = await classicCoreBridge.projectBotRequestClaimClosure({
+        workspaceId, ...(claimId ? { claimId } : { sessionId }),
+      });
       appendObligationLog({
         event: 'request_claim_closure',
         workspaceId,
         sessionId,
+        ...(claimId ? { claimId } : {}),
         ok: requested?.ok === true,
         code: requested?.ok === true ? null : requested?.error || requested?.code || 'request_failed',
         grantId: requested?.grantId || null,
       });
       return requested;
     }
+    if (claimId) return { ok: false, code: 'obligation_unavailable' };
     if (typeof sessions?.inspectExecutionObligations !== 'function' || typeof sessions?.requestObligationAuthorization !== 'function') {
       return { ok: false, code: 'obligation_unavailable' };
     }
@@ -1651,6 +1632,8 @@ export function createProjectAgentApplicationService({
       if (!rustBotHostActive()) return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
       return globalBotRpc('projectBotNewConversation', payload);
     },
+    conversationHandoffPreview: payload => open() ? globalBotRpc('projectConversationHandoffPreview', payload) : disabled(),
+    conversationHandoffCommit: payload => open() ? globalBotRpc('projectConversationHandoffCommit', payload) : disabled(),
     ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),
     globalPreferencesGet: () => globalBotRpc('projectBotGlobalPreferencesGet'),
     globalPreferencesUpdate: payload => globalBotRpc('projectBotGlobalPreferencesUpdate', payload),

@@ -39,15 +39,39 @@ const absent = async path => {
   await assert.rejects(access(path), { code: 'ENOENT' });
 };
 
-export async function exerciseLiveCodex({ client, bot, models, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
+export function descendants(rows, parent) {
+  const owned = new Set([parent]);
+  let count;
+  do {
+    count = owned.size;
+    for (const row of rows) if (owned.has(row.ppid)) owned.add(row.pid);
+  } while (owned.size !== count);
+  return rows.filter(row => row.pid !== parent && owned.has(row.pid));
+}
+
+export function codexStopSnapshot(owned, executable) {
+  const commands = [executable.target, executable.isolatedPath].map(path => `${path} app-server --stdio`);
+  for (const server of owned.filter(row => commands.some(command =>
+    row.command === command || row.command.startsWith(command + ' ')))) {
+    const children = descendants(owned, server.pid);
+    // The guardian's argv contains a cleanup sleep. Require the exact
+    // executable and arguments as a live child of the real app-server.
+    if (!children.some(row => /^(?:\/bin\/)?sleep 12$/.test(row.command))) continue;
+    const childPids = new Set(children.map(row => row.pid));
+    return owned.filter(row => row.pgid === server.pgid || childPids.has(row.pid));
+  }
+  return null;
+}
+
+export async function exerciseLiveCodex({ client, bot, conversationId, models, codexExecutable, work, dataHome, approvalFile, submitFromComposer, activity, until, inspectOwned, inspectProcesses, check, receipt }) {
   const workspaceId = bot.workspaceId;
-  const conversationId = bot.profile.agentConversationId;
   const recent = async () => (await client.request('classic.conversations.get', { id: conversationId, limit: 12 }))?.window ?? [];
   const model = models.find(name => name === 'gpt-6.2-sol') ?? models[0];
   const submit = async (text, chosenModel) => {
     const id = randomUUID();
-    const runtimeOverride = { kind: 'codex', model: chosenModel };
-    const result = await client.request('project.bot.submitInput', { workspaceId, inputId: id, text, runtimeOverride });
+    assert.ok(conversationId, 'The live Codex chat has not been created');
+    const runtimeOverride = { kind: 'codex', instanceId: 'codex-default', model: chosenModel };
+    const result = await client.request('project.bot.submitInput', { workspaceId, conversationId, inputId: id, text, runtimeOverride });
     assert.equal(result.ok, true, JSON.stringify(result));
     return 'input-' + id;
   };
@@ -55,6 +79,7 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
   await check(5, 'authenticated production Codex turn', async () => {
     const proof = 'PEER_REALWORLD_CODEX_OK';
     const text = 'Reply with exactly this text and no tools: ' + proof;
+    assert.ok(conversationId, 'The live Codex chat has not been created');
     await submitFromComposer(model, text);
     const message = await until(async () => (await recent()).find(row => row.role === 'user' && row.content === text),
       'UI input committed to real conversation');
@@ -63,7 +88,7 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
     const response = rows.find(row => row.kind === 'agent_reply' && row.replyTo?.includes(message.id));
     const error = rows.find(row => row.card === 'agent_unavailable' && row.replyTo?.includes(message.id));
     const identity = response?.runtimeIdentity ?? response?.meta?.runtimeIdentity;
-    receipt.liveCodex = { phase: result.phase, chosenModel: model, error: error?.meta?.errorCode,
+    receipt.liveCodex = { conversationId, phase: result.phase, chosenModel: model, error: error?.meta?.errorCode,
       runtime: identity?.runRuntimeKind, turnId: result.turnId, proofReceived: response?.content?.trim() === proof };
     assert.equal(result.phase, 'done', 'Codex did not produce a completed live reply: ' + (receipt.liveCodex.error ?? result.phase));
     assert.equal(receipt.liveCodex.proofReceived, true, 'The completed reply did not contain the acceptance sentinel');
@@ -93,14 +118,8 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
   await check(8, 'running Codex Stop and managed process tree exit', async () => {
     const anchor = await submit(`Within the temporary test workspace ${work}, run the harmless command /bin/sleep 12 once, and do nothing else.`, model);
     const running = await until(() => activity.find(anchor, ['thinking', 'responding']), 'running Codex turn', 25_000);
-    const snapshot = await until(async () => {
-      const owned = await inspectOwned();
-      const server = owned.find(row => /codex.*app-server|^\(codex\)$/.test(row.command)
-        && !/peer-runtime-guardian/.test(row.command));
-      if (!server) return null;
-      const group = owned.filter(row => row.pgid === server.pgid);
-      return group.some(row => /(?:^|\/)sleep(?:\s|$)/.test(row.command)) && group;
-    }, 'live Codex app-server and sleep child', 20_000);
+    const snapshot = await until(async () => codexStopSnapshot(await inspectOwned(), codexExecutable),
+      'live Codex app-server and sleep child', 20_000);
     const started = performance.now();
     const result = await client.request('project.bot.stopResponse', { workspaceId, turnId: running.turnId });
     assert.equal(result.ok, true, JSON.stringify(result));
@@ -122,20 +141,15 @@ export async function exerciseLiveCodex({ client, bot, models, work, dataHome, a
     'matching live UsageLedger runtime and model', 5000);
     const wrong = 'MiniMax-M2.1';
     const id = randomUUID();
-    const result = await client.request('project.bot.submitInput', {
-      workspaceId, inputId: id, text: 'Do not dispatch this regression sentinel.',
-      runtimeOverride: { kind: 'codex', model: wrong },
+    const denial = await client.request('project.bot.submitInput', {
+      workspaceId, conversationId, inputId: id, text: 'Do not dispatch this regression sentinel.',
+      runtimeOverride: { kind: 'codex', instanceId: 'codex-default', model: wrong },
     });
-    const denial = result.ok ? await until(async () => (await recent())
-      .find(row => row.card === 'agent_unavailable' && row.replyTo?.includes('input-' + id))?.meta,
-    'Core model-admission refusal') : result;
     receipt.crossEngine = { requested: wrong, refusal: denial, actualModel: live.model, actualRuntime: live.runtimeKind };
-    assert.equal(denial.errorCode ?? denial.code, 'runtime_capability_mismatch');
-    const identity = denial.runtimeIdentity;
-    assert.equal(identity.runRuntimeKind, 'codex');
-    assert.equal(identity.model, wrong);
-    assert.ok(!(await recent()).some(row => row.runtimeIdentity?.attemptId === identity.attemptId
-      && row.runtimeProtocol?.phase === 'dispatch'), 'The cross-engine request reached the Codex harness');
+    assert.deepEqual(denial, { ok: false, code: 'CONVERSATION_RUNTIME_REJECTED', message: 'runtime_capability_mismatch' });
+    assert.ok(!activity.find('input-' + id, ['thinking', 'responding', 'done', 'error', 'stopped']));
+    assert.ok(!(await recent()).some(row => row.id === 'input-' + id || row.replyTo?.includes('input-' + id)),
+      'The rejected input entered the conversation');
     assert.ok(!observations(await readFile(ledger, 'utf8')).some(row => row.model === wrong && row.runtimeKind === 'codex'));
   });
 }

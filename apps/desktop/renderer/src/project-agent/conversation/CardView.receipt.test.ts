@@ -8,6 +8,7 @@ import { accessLevelTitle } from '../../chat/state/preferences.ts';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge.ts';
 import { approvalPresentation } from './approvalPresentation.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
+import * as recoveryPresentation from '../state/recoveryPresentation.ts';
 import type { BotChatCard } from '../state/botConversationState.ts';
 
 type Element = { type: unknown; props: Record<string, unknown> };
@@ -26,6 +27,7 @@ const modules: Record<string, unknown> = {
   '../ExecutorIcon': { FrozenExecutorBadge: 'frozen-executor' },
   '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
+  '../state/recoveryPresentation': recoveryPresentation,
   '../../ui/resources/useResourceState': { useResourceRead: () => ({}) },
   '../state/useTaskReport': { useTaskReport: () => ({ detail: null }) },
   '../state/useInputRecovery': {}, '../../clientApi': {},

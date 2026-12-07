@@ -366,7 +366,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg><span data-i18n="bento.radar.kicker">Work Panel</span></div>
             <h3 data-i18n="bento.radar.title">Start with what needs you.</h3>
-            <p data-i18n="bento.radar.body">Follow delegated work through delivery in a Matter. Local Bots coordinate through asynchronous mail, topic broadcasts and exclusive resource leases. Use the Work Panel for Pages and Automations, or ask a Bot to manage one-off or recurring Routines.</p>
+            <p data-i18n="bento.radar.body">Find numbered Matters first in the Work Panel. Open a Matter to review completion criteria, evidence and decisions, or leave a note in its own thread. Older history starts collapsed.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><a href="./docs.html#bot-coordination" data-i18n="bento.radar.coordination">Bot coordination and Routines</a></div>
@@ -415,7 +415,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg><span data-i18n="bento.pane.kicker">Desktop work panel</span></div>
             <h3 data-i18n="bento.pane.title">Watch a browser task or take over.</h3>
-            <p data-i18n="bento.pane.body">Follow a live page beside the conversation and take control when needed. Use a named browser profile, or explicitly approve a connection to a selected tab in your running Chrome 144+.</p>
+            <p data-i18n="bento.pane.body">Follow a browser task beside the conversation and take over when needed. The Work Panel also shows Matter blockers, external links and engine handoffs.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><a href="./docs.html#workspace" data-i18n="bento.pane.pages">Markdown and HTML canvases</a></div>
@@ -441,11 +441,13 @@
         <article class="bento-card bento-span-7">
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layers"></use></svg><span data-i18n="bento.engines.kicker">Execution engines</span></div>
-            <h3 data-i18n="bento.engines.title">Use Peer, Codex, Claude Code or ACP.</h3>
-            <p data-i18n="bento.engines.body">Choose an engine for each Bot and switch available engines for just one turn. Review Codex and Claude Code tool actions that require approval in Peer.</p>
+            <h3 data-i18n="bento.engines.title">Built-in Peer and local execution engines.</h3>
+            <p data-i18n="bento.engines.body">Manage Peer, Codex CLI, Claude Code and ACP engines such as OpenCode. A new project chat locks its engine on first send. Review and hand off context to a new chat when you need another engine.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><a href="./docs.html#execution-engines" data-i18n="bento.engines.link">Configure execution engines</a></div>
+            <div class="mini-row"><a data-i18n="bento.engines.mobile" href="./docs.html#remote-access">Native mobile beta and Remote Access</a></div>
+            <div class="mini-row"><a data-i18n="bento.engines.security" href="./docs.html#desktop-security">Execution sandbox and Computer Use</a></div>
           </div>
         </article>
 
@@ -564,7 +566,7 @@
       <div class="section-head">
         <p class="eyebrow" data-i18n="download.eyebrow">Desktop or terminal</p>
         <h2 data-i18n="download.title">Install Peer.</h2>
-        <p data-i18n="download.body">Choose the 0.1 Project Bot preview or the 0.0.18 classic stable release. Back up your Peer data before upgrading.</p>
+        <p data-i18n="download.body">Choose the 0.1 Project Bot preview or the 0.0.18 stable release. Back up your Peer data before upgrading.</p>
       </div>
 
       <div class="download-grid">
@@ -572,8 +574,8 @@
           <div class="release-top">
             <span class="badge" data-i18n="release.preview">Project Bot preview</span>
           </div>
-          <p class="version" data-i18n="release.preview.ver">0.1 preview</p>
-          <p data-i18n="release.preview.body">Use global Peer, Project Bots, group chats, Matters and memory controls on Desktop or in the native terminal. See the release notes for what each build includes.</p>
+          <p class="version" data-i18n="release.preview.ver">v0.1.0-rc.54 guide</p>
+          <p data-i18n="release.preview.body">Use Peer, Project Bots and Matters on Desktop or in the native terminal. The native iOS and Android betas connect to a paired desktop host. Check the release notes for what each build includes.</p>
           <div class="platform-tags">
             <span>macOS (.dmg)</span>
             <span>Windows (.exe)</span>
@@ -588,12 +590,11 @@
 
         <article class="release-card">
           <div class="release-top">
-            <span class="badge" data-i18n="release.stable">Classic stable release</span>
+            <span class="badge" data-i18n="release.stable">Stable release</span>
           </div>
           <p class="version" data-i18n="release.stable.ver">v0.0.18</p>
-          <p data-i18n="release.stable.body">Use the classic Agent, Plan and Goal workspace.</p>
+          <p data-i18n="release.stable.body">Agent, Plan and Goal workflows for the 0.0 series.</p>
           <div class="platform-tags">
-            <span>Classic Workbench</span>
             <span>npm @latest</span>
           </div>
           <a class="button" href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18">

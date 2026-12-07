@@ -590,14 +590,24 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
         ("first", "FIRST_CODEX_REPLY"),
         ("resume", "RESUMED_CODEX_REPLY"),
     ] {
-        let result = call(
-            &mut client,
-            "project.bot.submitInput",
-            json!({
-                "workspaceId":ws, "inputId":id, "text":prompt,
-            }),
-        )
-        .await;
+        let mut params = json!({"workspaceId":ws, "inputId":id, "text":prompt});
+        if id == "resume" {
+            let mismatch = call(
+                &mut client,
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":ws, "inputId":"cross-runtime", "text":"Do not switch",
+                    "runtimeOverride":{"kind":"peer"},
+                }),
+            )
+            .await;
+            assert_eq!(mismatch["code"], "CONVERSATION_RUNTIME_LOCKED");
+            assert_eq!(mismatch["lockedInstanceId"], "codex-default");
+            params["runtimeOverride"] = json!({
+                "kind":"codex","instanceId":"codex-default","model":"gpt-5.5","effort":"high"
+            });
+        }
+        let result = call(&mut client, "project.bot.submitInput", params).await;
         assert_eq!(result["ok"], true, "{result}");
         let anchor = format!("input-{id}");
         let first = next_activity(&mut client, &anchor, "responding").await;

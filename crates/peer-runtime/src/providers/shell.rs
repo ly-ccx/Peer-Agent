@@ -137,6 +137,9 @@ impl CapabilityProvider for ShellProvider {
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
             .transpose()?;
         let risk = shell_risk::classify(&command).map_err(HostError)?;
+        if scoped.as_ref().is_some_and(|spec| spec.echo().is_none()) {
+            return Err(crate::sandbox_runtime::SHELL_UNAVAILABLE.into());
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let foreground = if background || scoped.is_some() {
             None
@@ -203,11 +206,6 @@ impl PreparedEffect for ShellEffect {
     fn write_scope_facts(&self) -> Option<Value> {
         self.scoped.as_ref().map(scoped::ScopedCommand::facts)
     }
-    fn requires_process_approval(&self) -> bool {
-        self.scoped
-            .as_ref()
-            .is_some_and(scoped::ScopedCommand::requires_approval)
-    }
     fn admission(&mut self, port: EffectAdmission) {
         self.port = Some(port);
     }
@@ -228,10 +226,10 @@ impl PreparedEffect for ShellEffect {
         peer_store::provider_execution_scopes(&self.cwd).map_err(Into::into)
     }
     fn handle(&self) -> Option<&str> {
-        (!self.foreground_shell()).then_some(&self.handle)
+        self.owned_command().then_some(&self.handle)
     }
     fn owned_command(&self) -> bool {
-        !self.foreground_shell()
+        self.scoped.is_none() && !self.foreground_shell()
     }
     fn background_shell(&self) -> bool {
         self.background
@@ -251,6 +249,31 @@ impl PreparedEffect for ShellEffect {
             .port
             .take()
             .ok_or(HostError("execution_admission_closed"))?;
+        if let Some(scoped) = self.scoped.take() {
+            return Ok(Box::pin(async move {
+                if let Err(error) = port.check().await.and_then(|()| scoped.check_current()) {
+                    return EffectOutcome::not_dispatched(error.0);
+                }
+                if cancel.is_cancelled() {
+                    return EffectOutcome::not_dispatched("CANCELLED");
+                }
+                let Some(stdout) = scoped.echo() else {
+                    return EffectOutcome::not_dispatched(
+                        crate::sandbox_runtime::SANDBOX_UNAVAILABLE,
+                    );
+                };
+                EffectOutcome {
+                    status: "success",
+                    output: json!({"stdout":stdout,"stderr":"","exitCode":0,"timedOut":false,"cancelled":false}),
+                    error: None,
+                    artifacts: vec![],
+                    ended: true,
+                    materialization: None,
+                    input_diagnostic: None,
+                    not_dispatched: false,
+                }
+            }));
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some((foreground, scope)) = self.foreground.take() {
             return Ok(Box::pin(foreground.run(*self, scope, call, cancel, port)));
@@ -316,11 +339,7 @@ impl ShellEffect {
         artifacts: &ShellArtifacts,
     ) -> Result<tokio::process::Child, HostError> {
         port.check().await?;
-        let mut command = if let Some(scoped) = &self.scoped {
-            scoped.command()?
-        } else {
-            platform_shell(&self.command)
-        };
+        let mut command = platform_shell(&self.command);
         #[cfg(unix)]
         command.process_group(0);
         command
@@ -333,9 +352,6 @@ impl ShellEffect {
         artifacts
             .check_current()
             .map_err(|_| HostError("shell_artifact_unavailable"))?;
-        if let Some(scoped) = &self.scoped {
-            scoped.check_current()?;
-        }
         command.spawn().map_err(|_| HostError("shell_spawn_failed"))
     }
     async fn run(

@@ -1017,7 +1017,7 @@ test('task detail refuses a claim the host cannot close without showing a card',
   assert.equal(requested, 0);
 });
 
-test('rust bot host interactive resourceFeedback validates via inputQueue then wakes Rust idempotently, and deleteBot finalizes cleanup errors', async () => {
+test('rust bot host deleteBot finalizes cleanup errors', async () => {
   const rustCalls = [];
   const bridge = {
     isProjectBotHostActive: () => true,
@@ -1068,24 +1068,13 @@ test('rust bot host interactive resourceFeedback validates via inputQueue then w
     },
   });
 
-  const feedback = [{ id: 'rf-1', recipient: { workspaceId: 'w1', conversationId: 'c1' }, excerpt: 'sel' }];
-  const submitted = await service.submitInput({
-    workspaceId: 'w1',
-    inputId: 'rf-in-1',
-    text: '',
-    resourceFeedback: feedback,
-  });
-  assert.equal(submitted.ok, true);
-  assert.equal(rustCalls[0][0], 'submitInput');
-  assert.equal(rustCalls[0][1].inputId, 'rf-in-1');
-
   const delFailed = await service.deleteBot({ workspaceId: 'w1', confirmManaged: true });
   assert.equal(delFailed.ok, false);
   assert.equal(delFailed.cleanupPending, true);
   assert.equal(delFailed.code, 'REMOVE_FAILED');
-  assert.equal(rustCalls[2][0], 'delete');
-  assert.equal(rustCalls[2][1].phase, 'finalize');
-  assert.equal(rustCalls[2][1].folderRemoved, false);
+  assert.equal(rustCalls[1][0], 'delete');
+  assert.equal(rustCalls[1][1].phase, 'finalize');
+  assert.equal(rustCalls[1][1].folderRemoved, false);
 });
 
 test('rebindFolder validates missing/taken folders, clears managed flag, syncs workspace settings, and delegates when Rust bridge is active', async t => {
@@ -1325,20 +1314,19 @@ test('Core receives runtime binding patches, explicit clears and single-input ov
   assert.equal((await service.submitInput({ workspaceId: 'w', runtimeOverride: runtime })).code, 'peer_core_not_ready');
 });
 
-test('compatibility feedback submission retains its override before forwarding to Core', async t => {
+test('compatibility feedback enters the Core first-input lock with its original input ID and no JS queue write', async t => {
   const rootDir = mkdtempSync(path.join(os.tmpdir(), 'peer-runtime-feedback-'));
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
   const calls = [];
   const queue = () => createInputQueue({ rootDir, resolveConversationId: () => 'parent' });
   const service = () => createProjectAgentApplicationService({
-    enabled: () => true, inputQueue: queue(),
+    enabled: () => true, inputQueue: queue(), resolveConversationId: () => 'parent',
     classicCoreBridge: {
       isAvailable: () => true, isProjectBotHostActive: () => true,
       projectBotSubmitInput: async request => {
         calls.push(request);
-        const input = queue().findSubmission(request.workspaceId, request.inputId);
-        assert.deepEqual(input.runtimeOverride, request.runtimeOverride);
-        return { ok: true, input };
+        assert.equal(queue().findSubmission(request.workspaceId, request.inputId), null);
+        return request.runtimeOverride.kind === 'codex' ? { ok: true } : { ok: false, code: 'CONVERSATION_RUNTIME_LOCKED' };
       },
     },
   });
@@ -1346,7 +1334,7 @@ test('compatibility feedback submission retains its override before forwarding t
   const request = {
     workspaceId: 'w', inputId: 'stable-id', text: 'Review the selection', runtimeOverride: { kind: 'codex', effort: 'high' },
     resourceFeedback: [{
-      id: 'feedback', recipient: { workspaceId: 'w', conversationId: 'parent' }, capturedAt: '2026-12-05T00:00:00Z',
+      id: 'feedback', recipient: { workspaceId: 'w', conversationId: 'parent' }, capturedAt: '2026-12-05T00:00:00.000Z',
       resource: { kind: 'document', mode: 'preview', reference: { workspaceId: 'w', path: '/repo/readme.md', kind: 'file' } },
       version: { kind: 'content', resourceId: hash, contentVersion: hash },
       excerpt: 'selected lines', selection: { kind: 'discussion' },
@@ -1355,6 +1343,9 @@ test('compatibility feedback submission retains its override before forwarding t
   assert.equal((await service().submitInput(request)).ok, true);
   assert.equal((await service().submitInput(request)).ok, true);
   assert.deepEqual(calls[0], calls[1]);
-  assert.equal((await service().submitInput({ ...request, runtimeOverride: { kind: 'peer' } })).code, 'INVALID_INPUT');
-  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[0].attachments[0].text), request.resourceFeedback);
+  assert.equal(calls[0].conversationId, 'parent');
+  assert.equal((await service().submitInput({ ...request, runtimeOverride: { kind: 'peer' } })).code, 'CONVERSATION_RUNTIME_LOCKED');
+  assert.equal((await service().submitInput({ ...request, conversationId: 'another' })).code, 'RESOURCE_FEEDBACK_RECIPIENT_CHANGED');
+  assert.equal(calls.length, 3);
 });

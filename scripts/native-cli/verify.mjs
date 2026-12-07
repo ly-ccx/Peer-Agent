@@ -11,7 +11,11 @@ import { runVerificationCommand } from './run-verification-command.mjs';
 const workspaceFeatures = 'peer-cli/test-fixtures,peer-store/test-fixtures';
 const rustShards = {
   'rust-unit': {
-    packages: ['peer-browser', 'peer-credential-helper', 'peer-protocol', 'peer-runtime', 'peer-store', 'peer-tui'],
+    packages: [
+      'peer-browser', 'peer-client-core', 'peer-computer-use', 'peer-credential-helper',
+      'peer-mobile-ffi', 'peer-protocol', 'peer-relay', 'peer-runtime', 'peer-sandbox',
+      'peer-store', 'peer-tui',
+    ],
     features: 'peer-credential-helper/test-fixtures,peer-runtime/test-fixtures,peer-store/test-fixtures',
   },
   'rust-integration-cli': {

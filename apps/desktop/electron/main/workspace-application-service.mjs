@@ -54,7 +54,6 @@ export function createWorkspaceApplicationService(options = {}) {
     options.getDefaultWorkspacePath,
     'getDefaultWorkspacePath',
   );
-  const ensureDirectory = assertFunction(options.ensureDirectory, 'ensureDirectory');
   const chooseDirectory = assertFunction(options.chooseDirectory, 'chooseDirectory');
   const setChatWorkspacePath = assertFunction(
     options.setChatWorkspacePath,
@@ -110,36 +109,7 @@ export function createWorkspaceApplicationService(options = {}) {
         created: false,
       };
     }
-    if (all?.projectAgent?.shell !== 'classic') {
-      return { id: null, path: null, name: '', created: false };
-    }
-
-    const defaultDir = getDefaultWorkspacePath();
-    let created = false;
-    if (!pathExists(defaultDir)) {
-      ensureDirectory(defaultDir);
-      created = true;
-    }
-    const name = basename(defaultDir);
-    if (!workspaces.some((workspace) => workspace.path === defaultDir)) {
-      const entry = projectRegistry.ensureForPath(defaultDir);
-      workspaces.push({
-        id: entry.workspaceId,
-        path: defaultDir,
-        name,
-        addedAt: nowIso(),
-        linkedFolders: [],
-      });
-    }
-    mergeSettings({ workspaces, activeWorkspace: defaultDir });
-    setChatWorkspacePath(defaultDir);
-    setSkillWorkspacePath(defaultDir);
-    return {
-      id: workspaces.find((workspace) => workspace.path === defaultDir)?.id,
-      path: defaultDir,
-      name,
-      created,
-    };
+    return { id: null, path: null, name: '', created: false };
   }
 
   function previewDefaultWorkspace() {

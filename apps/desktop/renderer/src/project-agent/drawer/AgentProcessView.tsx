@@ -7,11 +7,9 @@ import { PeerIcon } from '../../ui/icons';
 export function AgentProcessView({
   rounds,
   i18n,
-  outcome,
 }: {
   readonly rounds: readonly BotToolRound[];
   readonly i18n: I18nRuntime;
-  readonly outcome?: 'stopped' | 'error';
 }) {
   const entries = agentProcessEntries(rounds);
   return (
@@ -21,7 +19,7 @@ export function AgentProcessView({
       {entries.map((entry, index) => ({ entry, index })).reverse().map(({ entry, index }) => (
         <div className="bot-process-entry" key={`${entry.name}-${index}`} data-status={entry.status}>
           <div className="bot-process-heading"><PeerIcon name={entry.icon} size={15} />
-            <span>{i18n.t(entry.labelKey)}</span><span className="bot-process-status">{i18n.t(entry.name === 'post_reply' && entry.status === 'done' ? 'projectAgent.process.sent' : `projectAgent.process.${toolStepStatus(entry.status, entry.resultPreview, outcome)}`)}</span>
+            <span>{i18n.t(entry.labelKey)}</span><span className="bot-process-status">{i18n.t(entry.name === 'post_reply' && entry.status === 'done' ? 'projectAgent.process.sent' : `projectAgent.process.${toolStepStatus(entry.status, entry.resultPreview)}`)}</span>
           </div>
           {entry.summary ? <p className="bot-process-summary">{entry.summary}</p> : null}
           {entry.count !== undefined ? <p className="bot-process-summary">{i18n.t('projectAgent.process.count', { count: entry.count })}</p> : null}

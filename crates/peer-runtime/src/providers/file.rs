@@ -137,6 +137,12 @@ fn open_file(path: &Path) -> Result<std::fs::File, HostError> {
         Ok(file)
     }
 }
+pub(crate) fn matches_reviewed_file(path: &Path, expected: &str) -> bool {
+    open_file(path)
+        .and_then(|mut file| read_handle_bytes(&mut file, expected.len()))
+        .is_ok_and(|bytes| bytes == expected.as_bytes())
+}
+
 fn read_handle_bytes(file: &mut std::fs::File, limit: usize) -> Result<Vec<u8>, HostError> {
     if !file
         .metadata()

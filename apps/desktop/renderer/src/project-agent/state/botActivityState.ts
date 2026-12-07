@@ -91,8 +91,14 @@ export function replyDetailsRow(id: string | null, rows: readonly ConversationDi
 export function replyDetailsFromPage(id: string, page: { readonly ok: boolean; readonly messages?: readonly Record<string, unknown>[];
   readonly activity?: ProjectAgentActivity | null; readonly processMessageId?: string | null }): ConversationDisplayRow | undefined {
   const messages = (page.ok ? page.messages ?? [] : []).map(normalizeBotMessage).filter((message): message is BotChatMessage => message !== null);
+  const selectedId = page.processMessageId || id;
   const rows = attachBotProcesses(conversationRows(messages), messages, page.activity ?? null);
-  return replyDetailsRow(page.processMessageId || id, rows, messages);
+  const row = replyDetailsRow(selectedId, rows, messages);
+  if (row) return row;
+  // Silent predecessors have no reading-column bubble but their selected
+  // process page still carries the authoritative turn and tool rounds.
+  const turn = messages.find(message => message.kind === 'agent_turn' && message.id === selectedId);
+  return turn ? attachBotProcesses([{ type: 'message', message: turn }], messages, null)[0] : undefined;
 }
 
 /** Durable receipt, internal slices and unrelated wakes cannot answer a user input. */

@@ -4,13 +4,14 @@ use store::{LeaseChange, LeaseRequest, OutboxDelivery, OutboxMessage};
 use wire::{HostResourceKind as Resource, LeaseState};
 
 pub struct HostResourceLease<'a>(pub &'a BotBus);
-fn topic(kind: Resource) -> wire::BroadcastTopic {
-    match kind {
+fn topic(kind: Resource) -> Option<wire::BroadcastTopic> {
+    Some(match kind {
         Resource::GpuExclusive => wire::BroadcastTopic::GpuExclusive,
         Resource::HeavyBuildSlots => wire::BroadcastTopic::HeavyBuild,
         Resource::AudioRealtime => wire::BroadcastTopic::AudioExclusive,
         Resource::LocalPort(_) => wire::BroadcastTopic::PortConflict,
-    }
+        Resource::DesktopForeground => return None,
+    })
 }
 pub(super) fn notify_granted(
     tx: &BusTransaction<'_>,
@@ -92,7 +93,7 @@ fn notify_change(
             let env = Delivery {
                 kind: wire::EnvelopeKind::Broadcast,
                 mail: wire::MailKind::Question,
-                topic: Some(topic(l.resource)),
+                topic: topic(l.resource),
                 action: wire::RequestedAction::DrainAndAck,
                 correlation: &l.id,
                 parent: Some(&l.id),
@@ -170,7 +171,7 @@ impl HostResourceLease<'_> {
             } else {
                 json!({"ok":false,"code":"LEASE_CONTENTION","queued":wait})
             };
-            Ok((result, tx.active_leases()?))
+            Ok((result, tx.coordination_leases()?))
         })?;
         self.0.leases.replace(&leases);
         self.0.committed();
@@ -185,7 +186,7 @@ impl HostResourceLease<'_> {
                 notify_change(tx, &cat.0, c, at)?;
                 self.0.promote_waiters(tx, &cat.0, at)?;
             }
-            Ok((change.is_some(), tx.active_leases()?))
+            Ok((change.is_some(), tx.coordination_leases()?))
         })?;
         self.0.leases.replace(&leases);
         self.0.committed();
@@ -329,7 +330,7 @@ impl BotBus {
                 notify_change(tx, &cat.0, &c, at)?;
             }
             self.promote_waiters(tx, &cat.0, at)?;
-            tx.active_leases()
+            tx.coordination_leases()
         })?;
         self.leases.replace(&active);
         Ok(())
@@ -359,7 +360,7 @@ impl BotBus {
         w.id = wire::new_id().map_err(reject)?;
         let (ok, leases) = self
             .store
-            .transaction(|tx| Ok((tx.register_worker(&w)?, tx.active_leases()?)))?;
+            .transaction(|tx| Ok((tx.register_worker(&w)?, tx.coordination_leases()?)))?;
         self.leases.replace(&leases);
         Ok(ok.then(|| WorkerPermit {
             bus: self.clone(),
@@ -381,7 +382,7 @@ impl BotBus {
         if cache.is_some_and(|(v, due)| v == data_version && at < due) {
             return Ok(());
         }
-        let leases = self.store.transaction(|tx| tx.active_leases())?;
+        let leases = self.store.transaction(|tx| tx.coordination_leases())?;
         if leases.iter().any(|l| {
             self.dead_instance(&l.host)
                 || l.expires <= now()

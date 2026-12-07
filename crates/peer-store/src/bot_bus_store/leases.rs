@@ -45,6 +45,7 @@ impl WorkerRegistration {
             HostResourceKind::HeavyBuildSlots => {
                 matches!(tag.as_str(), "heavy" | "cargo" | "electron")
             }
+            HostResourceKind::DesktopForeground => false,
             HostResourceKind::AudioRealtime => matches!(tag.as_str(), "heavy" | "audio"),
             HostResourceKind::LocalPort(n) => {
                 tag.strip_prefix("port:")
@@ -109,6 +110,14 @@ impl BusTransaction<'_> {
             .query_map([], lease)?
             .collect::<rusqlite::Result<_>>()?)
     }
+    pub fn coordination_leases(&self) -> Result<Vec<StoredLease>> {
+        Ok(self
+            .active_leases()?
+            .into_iter()
+            .filter(|lease| lease.resource != HostResourceKind::DesktopForeground)
+            .collect())
+    }
+
     pub fn lease(&self, id: &str) -> Result<Option<StoredLease>> {
         Ok(self
             .query_row(&format!("{COLUMNS} WHERE id=?1"), [id], lease)
@@ -175,6 +184,13 @@ impl BusTransaction<'_> {
         Ok(clear)
     }
     pub fn request_lease(&self, r: &LeaseRequest<'_>) -> Result<Option<LeaseChange>> {
+        if r.resource == HostResourceKind::DesktopForeground {
+            return Err("LEASE_DESKTOP_HOST_REQUIRED".into());
+        }
+        self.reserve_lease(r)
+    }
+
+    pub(super) fn reserve_lease(&self, r: &LeaseRequest<'_>) -> Result<Option<LeaseChange>> {
         if r.ttl_ms == 0
             || r.ttl_ms > if r.approved { 1_800_000 } else { 900_000 }
             || r.resource == HostResourceKind::LocalPort(0)
@@ -290,6 +306,9 @@ impl BusTransaction<'_> {
         now: i64,
     ) -> Result<Option<LeaseChange>> {
         let l = self.lease(id)?.ok_or("LEASE_NOT_FOUND")?;
+        if l.resource == HostResourceKind::DesktopForeground {
+            return Err("LEASE_DESKTOP_QUIESCENCE_REQUIRED".into());
+        }
         if token < l.token || !matches!(l.state, LeaseState::Active | LeaseState::Draining) {
             return Ok(None);
         }
@@ -298,7 +317,12 @@ impl BusTransaction<'_> {
         }
         self.end_lease(l, "released", now).map(Some)
     }
-    fn end_lease(&self, mut l: StoredLease, state: &str, now: i64) -> Result<LeaseChange> {
+    pub(super) fn end_lease(
+        &self,
+        mut l: StoredLease,
+        state: &str,
+        now: i64,
+    ) -> Result<LeaseChange> {
         self.execute(
             "UPDATE host_leases SET state=?2 WHERE id=?1",
             params![l.id, state],
@@ -333,6 +357,10 @@ impl BusTransaction<'_> {
     ) -> Result<Vec<LeaseChange>> {
         let mut changes = Vec::new();
         for l in self.active_leases()? {
+            // TTL fences input. A dead holder alone cannot prove OS input drained.
+            if l.resource == HostResourceKind::DesktopForeground {
+                continue;
+            }
             let state = if l.state == LeaseState::Draining && now >= l.drain_until {
                 "drain_timed_out"
             } else if now >= l.expires || l.heartbeat <= now.saturating_sub(60_000) || orphan(&l) {

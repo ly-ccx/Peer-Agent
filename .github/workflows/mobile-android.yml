@@ -1,0 +1,173 @@
+name: Peer Android
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/mobile-android.yml'
+      - 'apps/mobile-android/**'
+      - 'crates/peer-mobile-ffi/**'
+      - 'crates/peer-client-core/**'
+      - 'crates/peer-relay/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-android-api28
+          cache-on-failure: true
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Read Robolectric version
+        id: robolectric
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^robolectric = .*version = "([^"]+)".*/\1/p' apps/mobile-android/gradle/libs.versions.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache Robolectric Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-${{ runner.os }}-${{ steps.robolectric.outputs.version }}-${{ hashFiles('apps/mobile-android/gradle/libs.versions.toml') }}
+      - name: Prewarm Robolectric instrumented SDKs
+        env:
+          ROBOLECTRIC_VERSION: ${{ steps.robolectric.outputs.version }}
+        shell: bash
+        run: |
+          # FrostScreensTest runs on API 34. Robolectric also loads its latest
+          # supported SDK for the compile-time resources.
+          case "$ROBOLECTRIC_VERSION" in
+            4.14.1) sdks=(14-robolectric-10818077-i7 15-robolectric-12650502-i7) ;;
+            *) echo "Update the instrumented SDKs for Robolectric $ROBOLECTRIC_VERSION" >&2; exit 1 ;;
+          esac
+          for sdk in "${sdks[@]}"; do
+            artifact="org/robolectric/android-all-instrumented/$sdk"
+            destination="$HOME/.m2/repository/$artifact"
+            jar="android-all-instrumented-$sdk.jar"
+            if [[ -s "$destination/$jar" ]]; then continue; fi
+            mkdir -p "$destination"
+            staging=$(mktemp -d "$destination/.download.XXXXXX")
+            curl_opts=(--fail --silent --show-error --location --retry 4 --retry-max-time 180 --connect-timeout 15 --max-time 90)
+            url="https://repo.maven.apache.org/maven2/$artifact/$jar"
+            curl "${curl_opts[@]}" "$url.sha512" --output "$staging/$jar.sha512"
+            curl "${curl_opts[@]}" "$url" --output "$staging/$jar"
+            (cd "$staging" && printf '%s  %s\n' "$(cat "$jar.sha512")" "$jar" | sha512sum --check)
+            mv "$staging/$jar" "$destination/$jar"
+            rm "$staging/$jar.sha512"
+            rmdir "$staging"
+          done
+      - name: Build Rust API 28 libraries and Kotlin bindings
+        env:
+          NDK_VERSION: '28.2.13676358'
+        shell: bash
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          cargo install --locked --version 4.1.2 cargo-ndk
+          cargo build --locked -p peer-mobile-ffi --features bindgen
+          ffi=apps/mobile-android/ffi/src/main
+          mkdir -p "$ffi/kotlin" "$ffi/jniLibs"
+          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output-dir "$ffi/jniLibs" \
+            build --locked --release -p peer-mobile-ffi
+          target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.so \
+            --language kotlin --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$ffi/kotlin"
+      - name: Package and verify the Android AAR
+        working-directory: apps/mobile-android
+        run: |
+          ./gradlew :ffi:assembleRelease
+          mkdir -p app/libs
+          cp ffi/build/outputs/aar/ffi-release.aar app/libs/peer-mobile-ffi.aar
+          for abi in arm64-v8a x86_64; do
+            unzip -t app/libs/peer-mobile-ffi.aar "jni/$abi/libpeer_mobile_ffi.so"
+          done
+          mkdir -p app/build/native-test
+          cp "$GITHUB_WORKSPACE/target/debug/libpeer_mobile_ffi.so" app/build/native-test/
+          curl --fail --silent --show-error --location \
+            https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar \
+            --output "$RUNNER_TEMP/jna-host.jar"
+          unzip -jo "$RUNNER_TEMP/jna-host.jar" com/sun/jna/linux-x86-64/libjnidispatch.so -d app/build/native-test
+      - name: Run Android unit and interaction tests
+        working-directory: apps/mobile-android
+        run: ./gradlew :app:testDebugUnitTest
+      - name: Verify the test receipt
+        working-directory: apps/mobile-android
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
+          for report in sorted(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")):
+              suite = ElementTree.parse(report).getroot()
+              for key in totals:
+                  totals[key] += int(suite.get(key, 0))
+              print(f'{suite.get("name")}: {suite.get("tests")} tests')
+          print(totals)
+          assert totals["tests"] > 0 and not any(totals[k] for k in ("failures", "errors", "skipped"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f'Android test cases passed: {totals["tests"]}\n')
+          PYTHON
+      - name: Render Paper and Obsidian snapshots
+        working-directory: apps/mobile-android
+        run: |
+          ./gradlew :app:recordRoborazziDebug
+          for theme in paper obsidian; do
+            for tab in colleagues conversation approvals hosts; do
+              test -s "app/build/roborazzi/${theme}-${tab}.png"
+            done
+          done
+      - name: Build and verify the Debug APK
+        working-directory: apps/mobile-android
+        run: |
+          ./gradlew :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -t "$apk" "lib/$abi/libpeer_mobile_ffi.so"
+            unzip -t "$apk" "lib/$abi/libjnidispatch.so"
+          done
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peer-android-uniffi-aar
+          path: apps/mobile-android/app/libs/peer-mobile-ffi.aar
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peer-android-debug
+          path: apps/mobile-android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: peer-android-frost-snapshots
+          path: apps/mobile-android/app/build/roborazzi/*.png
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: peer-android-test-results
+          path: apps/mobile-android/app/build/test-results/testDebugUnitTest/*.xml

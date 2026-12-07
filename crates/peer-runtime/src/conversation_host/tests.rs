@@ -1,5 +1,16 @@
 //! Actual ordinary production Host with real HTTP and original canonical Stores.
 use super::*;
+
+#[test]
+fn delegated_contract_reads_legacy_wire_without_runtime_spec() {
+    let wire = json!({
+        "sessionId":"legacy","planId":"plan-legacy","title":"Legacy task",
+        "goal":"Inspect the workspace","successCriteria":[],"readOnly":true,"followUpEpoch":0,
+    });
+    let parsed: DelegatedTaskContract = serde_json::from_value(wire).unwrap();
+    assert!(parsed.runtime_spec.is_none());
+    assert!(json!(parsed).get("runtimeSpec").is_none());
+}
 pub(super) mod batch_search;
 mod retry;
 use crate::model::{
@@ -1259,6 +1270,7 @@ fn read_only_bot_at_level(
             goal: "Report which paths contain a repository.".into(),
             read_only: true,
             turn_budget: Some(3),
+            runtime_spec: None,
             ..Default::default()
         },
     )

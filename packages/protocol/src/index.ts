@@ -1,4 +1,6 @@
+export type * from './daemon-remote-access.ts';
 export type * from './bot-bus.ts';
+export type * from './computer-use.ts';
 
 export type * from './group-chat.ts';
 export type * from './routine.ts';
@@ -1260,3 +1262,4 @@ export type { WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from
 export * from "./parent-coordination.js";
 
 export * from "./project-matter.ts";
+export * from './runtime-manifest.ts';

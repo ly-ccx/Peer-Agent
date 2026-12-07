@@ -1,0 +1,514 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Peer Runtime Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "manifestVersion": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1
+    },
+    "shortDescription": {
+      "type": "string",
+      "minLength": 1
+    },
+    "icon": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "category": {
+      "enum": [
+        "builtin",
+        "native_cli",
+        "acp",
+        "custom_acp"
+      ]
+    },
+    "transport": {
+      "enum": [
+        "peer_native",
+        "codex_app_server",
+        "claude_stream_json",
+        "acp_stdio"
+      ]
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "binaryNames": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"
+          },
+          "uniqueItems": true
+        },
+        "staticDirsUnix": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "staticDirsWin": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "versionArgs": {
+          "enum": [
+            [],
+            [
+              "--version"
+            ]
+          ]
+        },
+        "versionRegex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minVersion": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "installHint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "loginHint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "defaultAcpArgs": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "acp",
+              "--acp",
+              "--experimental-acp"
+            ]
+          },
+          "maxItems": 1
+        },
+        "windowsNpmEntry": {
+          "type": "string",
+          "pattern": "^node_modules/[a-zA-Z0-9@_/-]+(?:\\.[a-zA-Z0-9_-]+)*\\.js$"
+        }
+      },
+      "required": [
+        "binaryNames",
+        "staticDirsUnix",
+        "staticDirsWin",
+        "versionArgs",
+        "defaultAcpArgs"
+      ]
+    },
+    "acpPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verifiedVersion", "environment"],
+      "properties": {
+        "verifiedVersion": { "type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$" },
+        "environment": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 12,
+          "propertyNames": { "pattern": "^[A-Z][A-Z0-9_]{2,63}$" },
+          "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        }
+      }
+    },
+    "authModes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "enum": [
+              "builtin_provider",
+              "byos",
+              "peer_gateway"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "configDirEnv": {
+            "enum": [
+              "CODEX_HOME",
+              "CLAUDE_CONFIG_DIR",
+              "OPENCODE_CONFIG_DIR"
+            ]
+          },
+          "defaultConfigDir": {
+            "type": "string",
+            "minLength": 1
+          },
+          "gatewayProtocol": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ]
+      },
+      "minItems": 1
+    },
+    "permissionMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "readonly": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ask": {
+          "type": "string",
+          "minLength": 1
+        },
+        "auto_workspace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "full_access": {
+          "type": "string",
+          "minLength": 1
+        },
+        "legacy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "approve_edits": {
+              "const": "ask"
+            },
+            "workspace_write": {
+              "const": "auto_workspace"
+            }
+          },
+          "required": [
+            "approve_edits",
+            "workspace_write"
+          ]
+        }
+      },
+      "required": [
+        "readonly",
+        "ask",
+        "auto_workspace",
+        "full_access",
+        "legacy"
+      ]
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directChat": {
+          "type": "boolean"
+        },
+        "workerEpisode": {
+          "type": "boolean"
+        },
+        "persistentThread": {
+          "type": "boolean"
+        },
+        "midTurnCancel": {
+          "type": "boolean"
+        },
+        "approvalBridge": {
+          "type": "boolean"
+        },
+        "modelCatalog": {
+          "type": "boolean"
+        },
+        "usageAccounting": {
+          "type": "boolean"
+        },
+        "mcpInjection": {
+          "type": "boolean"
+        },
+        "nativeBrowser": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "directChat",
+        "workerEpisode",
+        "persistentThread",
+        "midTurnCancel",
+        "approvalBridge",
+        "modelCatalog",
+        "usageAccounting",
+        "mcpInjection",
+        "nativeBrowser"
+      ]
+    },
+    "settingsSchema": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "enum": [
+              "binaryPath",
+              "configDir",
+              "launchArgs",
+              "idleReleaseMinutes"
+            ]
+          },
+          "type": {
+            "enum": [
+              "path",
+              "string",
+              "stringArray",
+              "number",
+              "boolean",
+              "select"
+            ]
+          },
+          "section": {
+            "enum": [
+              "overview",
+              "permissions",
+              "diagnostics"
+            ]
+          },
+          "envVar": {
+            "enum": [
+              "CODEX_HOME",
+              "CLAUDE_CONFIG_DIR",
+              "OPENCODE_CONFIG_DIR"
+            ]
+          },
+          "default": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              }
+            ]
+          },
+          "hotReload": {
+            "const": true
+          },
+          "sensitive": {
+            "const": false
+          }
+        },
+        "required": [
+          "key",
+          "type",
+          "section",
+          "hotReload",
+          "sensitive"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "key": {
+                  "const": "binaryPath"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "const": "path"
+                }
+              },
+              "required": []
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "key": {
+                  "const": "configDir"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "const": "path"
+                }
+              },
+              "required": [
+                "envVar"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "key": {
+                  "const": "launchArgs"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "const": "stringArray"
+                },
+                "default": {
+                  "const": []
+                }
+              },
+              "required": [
+                "default"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "key": {
+                  "const": "idleReleaseMinutes"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "const": "number"
+                },
+                "default": {
+                  "const": 60
+                }
+              },
+              "required": [
+                "default"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "manifestVersion",
+    "id",
+    "displayName",
+    "shortDescription",
+    "icon",
+    "category",
+    "transport",
+    "discovery",
+    "authModes",
+    "permissionMapping",
+    "capabilities",
+    "settingsSchema"
+  ],
+  "allOf": [
+    {
+      "if": { "required": ["acpPolicy"] },
+      "then": { "properties": { "transport": { "const": "acp_stdio" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "category": {
+            "const": "builtin"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "transport": {
+            "enum": [
+              "peer_native"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "category": {
+            "const": "native_cli"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "transport": {
+            "enum": [
+              "codex_app_server",
+              "claude_stream_json"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "category": {
+            "const": "acp"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "transport": {
+            "enum": [
+              "acp_stdio"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "category": {
+            "const": "custom_acp"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "transport": {
+            "enum": [
+              "acp_stdio"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

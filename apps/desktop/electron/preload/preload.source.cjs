@@ -294,6 +294,20 @@ contextBridge.exposeInMainWorld('peerAgent', {
   installQoderSkill: (identity) => ipcRenderer.invoke('skills:qoder:install', identity || {}),
   listQoderTaxonomies: () => ipcRenderer.invoke('skills:qoder:list-taxonomies'),
   workspaceList: () => ipcRenderer.invoke('workspace:list'),
+  computerUseHotkeyStatus: () => ipcRenderer.invoke('computer-use:hotkey:status'),
+  sandboxStatus: () => ipcRenderer.invoke('sandbox:status'),
+  sandboxHooksList: () => ipcRenderer.invoke('sandbox:hooks:list'),
+  computerUse: {
+    policy: {
+      get: () => ipcRenderer.invoke('computer-use:policy:get'),
+      update: request => ipcRenderer.invoke('computer-use:policy:update', request),
+    },
+    preflight: () => ipcRenderer.invoke('computer-use:preflight'),
+    emergencyStop: () => ipcRenderer.invoke('computer-use:emergency-stop'),
+    action: {
+      execute: request => ipcRenderer.invoke('computer-use:action:execute', request),
+    },
+  },
   botBus: {
     list: () => ipcRenderer.invoke('bot-bus:list'),
     forceRelease: (input) => ipcRenderer.invoke('bot-bus:force-release', input),
@@ -314,6 +328,9 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentUpdateAccessPolicy: (params) => ipcRenderer.invoke('project-agent:update-access-policy', params),
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
   projectAgentNewConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', payload),
+  projectAgentCreateDirectConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', { ...payload, separateThread: true }),
+  projectConversationHandoffPreview: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-preview', payload),
+  projectConversationHandoffCommit: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-commit', payload),
   projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
   projectAgentGlobalPreferencesGet: () => ipcRenderer.invoke('project-agent:global-preferences-get'),
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
@@ -459,8 +476,23 @@ contextBridge.exposeInMainWorld('peerAgent', {
   workspaceSetPrimary: (params) => ipcRenderer.invoke('workspace:set-primary', params),
   workspaceInfo: (params) => ipcRenderer.invoke('workspace:info', params),
   conversationsList: (params) => ipcRenderer.invoke('conversations:list', params),
+  runtimeManifestsList: () => ipcRenderer.invoke('runtime:manifests:list'),
+  remoteAccessStatus: () => ipcRenderer.invoke('daemon-remote-access:status'),
+  remoteAccessSetConfig: params => ipcRenderer.invoke('daemon-remote-access:set-config', params),
+  remoteAccessCreatePairing: () => ipcRenderer.invoke('daemon-remote-access:create-pairing'),
+  remoteAccessConfirmPairing: params => ipcRenderer.invoke('daemon-remote-access:confirm-pairing', params),
+  remoteAccessListDevices: () => ipcRenderer.invoke('daemon-remote-access:list-devices'),
+  remoteAccessRevokeDevice: params => ipcRenderer.invoke('daemon-remote-access:revoke-device', params),
+
+  runtimeInstancesList: () => ipcRenderer.invoke('runtime:instances:list'),
+  runtimeInstancesUpsert: params => ipcRenderer.invoke('runtime:instances:upsert', params),
+  runtimeInstancesDelete: params => ipcRenderer.invoke('runtime:instances:delete', params),
+  runtimeInstancesSetDefault: params => ipcRenderer.invoke('runtime:instances:set-default', params),
+  runtimeInstancesProbe: params => ipcRenderer.invoke('runtime:instances:probe', params),
   runtimeList: () => ipcRenderer.invoke('runtime:list'),
   runtimeProbe: params => ipcRenderer.invoke('runtime:probe', params),
+  runtimePoolStatus: () => ipcRenderer.invoke('runtime:pool:status'),
+  runtimePoolRelease: params => ipcRenderer.invoke('runtime:pool:release', params),
   usageGetSnapshot: query => ipcRenderer.invoke('usage:snapshot', query),
   usageGetStats: () => ipcRenderer.invoke('usage:stats'),
   modelRoutingGet: () => ipcRenderer.invoke('model-routing:get'),
@@ -758,16 +790,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('quick-chat:open-conversation', handler);
     return () => ipcRenderer.removeListener('quick-chat:open-conversation', handler);
-  },
-  onTrayNewChat: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('tray:new-chat', handler);
-    return () => ipcRenderer.removeListener('tray:new-chat', handler);
-  },
-  onTrayMore: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('tray:more', handler);
-    return () => ipcRenderer.removeListener('tray:more', handler);
   },
   // 上报主窗口当前前台会话，供任务系统通知做同会话抑制 / 已读。
   setActiveConversation: (payload) => ipcRenderer.invoke('conversation:set-active', payload || {}),

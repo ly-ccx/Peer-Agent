@@ -67,6 +67,7 @@ pub struct ProjectTurnApproval<'a> {
     pub scope: &'a Value,
     pub suggested_rule_scope: Option<&'a peer_protocol::vault::VaultScopeConstraint>,
     pub review: Option<&'a str>,
+    pub runtime_worker: Option<peer_protocol::runtime_harness::RuntimeWorkerApprovalBinding<'a>>,
 }
 
 pub struct WorkerApproval<'a> {
@@ -604,6 +605,9 @@ impl ApprovalStore {
             row["toolCallId"] = json!(tool.tool_call_id);
             row["operationArgsDigest"] = json!(tool.operation_digest);
             row["approvalScope"] = tool.scope.clone();
+            if let Some(binding) = tool.runtime_worker {
+                row["runtimeWorker"] = json!(binding);
+            }
             if let Some(review) = tool.review {
                 row["approvalReview"] = json!(review);
             }
@@ -1188,6 +1192,7 @@ mod browser_approval_tests {
                         scope: &json!("exact origin"),
                         suggested_rule_scope: None,
                         review: None,
+                        runtime_worker: None,
                     },
                 )
                 .unwrap()

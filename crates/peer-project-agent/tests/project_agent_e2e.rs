@@ -463,6 +463,7 @@ async fn stale_approval_recovery_and_lease_handoff() {
                 }],
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -1896,6 +1897,8 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
     let (entry, profile) = host.bind_workspace(ws.path(), Some("CompactBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
 
+    host.submit_user_input(&entry.workspace_id, "old-1", "Earlier topic", None)
+        .unwrap();
     let metadata = host
         .conversations()
         .read_metadata(&conv_id)
@@ -1904,19 +1907,16 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
         .unwrap();
     kxt_history::seed_conversation(home.path(), &conv_id, metadata);
 
-    // Seed prior conversation history
-    host.conversations()
-        .append_message_idempotent(
+    assert!(matches!(
+        host.ensure_lease(&entry.workspace_id).unwrap(),
+        LeaseStatus::Acquired { .. }
+    ));
+    host.inputs()
+        .consume(
+            &entry.workspace_id,
             &conv_id,
-            &json!({
-                "id": "input-old-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "Earlier topic",
-                "createdAt": "2026-11-20T01:00:00.000Z"
-            }),
-            "2026-11-20T01:00:00.000Z",
-            None,
+            host.conversations(),
+            host.holds_lease(&entry.workspace_id),
         )
         .unwrap();
     host.conversations()
@@ -1932,6 +1932,9 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
             "2026-11-20T01:01:00.000Z",
             None,
         )
+        .unwrap();
+    host.inputs()
+        .mark_executed(&entry.workspace_id, &["old-1".into()], &[], true)
         .unwrap();
 
     let input_id = "in-compact-2";
@@ -2745,6 +2748,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                     isolation: "worktree".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,
@@ -3208,6 +3212,7 @@ async fn work_session_profile_enforces_read_only_ceiling_and_independent_verifie
         isolation: "none".into(),
         target_repo: None,
         base_ref: None,
+        runtime_spec: None,
         worker_model_selection: json!({
             "providerId": "openai",
             "modelId": "gpt-5.2"
@@ -3429,6 +3434,7 @@ async fn delegated_verifier_corrects_an_invalid_line_range_and_returns_a_verdict
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -3633,6 +3639,7 @@ async fn adr152_g03_worker_and_independent_verifier_cross_old_hard_limits() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -3814,6 +3821,7 @@ async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -4562,6 +4570,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -5761,34 +5770,20 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
         LeaseStatus::Acquired { .. }
     ));
 
-    // Seed visible messages: Chinese text + secret-bearing message
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "input-zh-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "请检查支付网关的部署日志和超时配置",
-                "createdAt": "2026-11-20T09:00:00.000Z"
-            }),
-            "2026-11-20T09:00:00.000Z",
-            None,
-        )
+    for (id, text) in [
+        ("zh-1", "请检查支付网关的部署日志和超时配置"),
+        (
+            "sec-1",
+            "deploy token sk-live-secret1234567890abcdef for staging",
+        ),
+    ] {
+        host.submit_user_input(&ws_id, id, text, None).unwrap();
+    }
+    host.inputs()
+        .consume(&ws_id, &conv_id, host.conversations(), true)
         .unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "input-sec-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "deploy token sk-live-secret1234567890abcdef for staging",
-                "createdAt": "2026-11-20T09:01:00.000Z"
-            }),
-            "2026-11-20T09:01:00.000Z",
-            None,
-        )
+    host.inputs()
+        .mark_executed(&ws_id, &["zh-1".into(), "sec-1".into()], &[], true)
         .unwrap();
 
     // Topic conflict & supersession resolution via MemoryStore
@@ -6036,6 +6031,7 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -6435,13 +6431,22 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     handlers.push(Box::new(|_| sse_text("All 43 directories were inspected.")));
     let server = start_mock_server(handlers);
     let model = mock_model(&server.endpoint);
-    for _ in 0..3 {
+    for slice_index in 0..3 {
         let slice = host
             .tick_foreground(workspace, &model, json!({}), &cancel)
             .await
             .unwrap();
         assert_eq!(slice.last_turn.unwrap().end, TurnEndKind::Yielded);
         assert!(host.inputs().has_pending(workspace));
+        let activity = host.runner().activity_for(workspace).unwrap();
+        assert_eq!(
+            activity
+                .prior_work_trace
+                .as_ref()
+                .map_or(0, |prior| prior.summary.steps),
+            slice_index * 14,
+            "the live slice exposes only its settled predecessors",
+        );
     }
     let report = host
         .tick_foreground(workspace, &model, json!({}), &cancel)
@@ -6466,6 +6471,30 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
             8 * 1024 * 1024,
         )
         .unwrap();
+    let turns: Vec<_> = history
+        .history
+        .messages
+        .iter()
+        .filter(|row| row["kind"] == "agent_turn")
+        .collect();
+    assert_eq!(turns.len(), 4);
+    let work = &turns[3]["meta"]["workTrace"];
+    assert_eq!(work["summary"]["steps"], 43);
+    assert_eq!(work["summary"]["failures"], 0);
+    assert_eq!(
+        work["startedAt"],
+        turns[0]["meta"]["diagnosticTiming"]["startedAt"]
+    );
+    for pair in turns.windows(2) {
+        assert_eq!(
+            pair[1]["meta"]["workTrace"]["previousTurnId"],
+            pair[0]["turnId"]
+        );
+    }
+    let start = peer_project_agent::parse_iso_ms(work["startedAt"].as_str().unwrap()).unwrap();
+    let end = peer_project_agent::parse_iso_ms(turns[3]["createdAt"].as_str().unwrap()).unwrap();
+    assert_eq!(work["summary"]["totalDurationMs"], end - start);
+
     let observations = history
         .history
         .messages
@@ -7314,6 +7343,7 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -7460,6 +7490,7 @@ async fn worker_exhausting_turn_budget_synthesizes_final_report_and_resolves_mul
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -7773,6 +7804,7 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -7990,6 +8022,7 @@ async fn independent_verifier_rejects_fabricated_refs_after_repair_and_records_c
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -8146,6 +8179,7 @@ async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -8450,6 +8484,7 @@ async fn command_and_model_review_session_auto_accepts_under_auto_policy() {
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({
                     "providerId": "openai",
                     "modelId": "gpt-5.2"
@@ -9073,6 +9108,7 @@ fn spawn_shell_diagnostic_worker(
                 objective_id: None,
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,
@@ -10554,6 +10590,7 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
                     isolation: "none".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,
@@ -13192,6 +13229,7 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
                 isolation: "none".into(),
                 target_repo: None,
                 base_ref: None,
+                runtime_spec: None,
                 worker_model_selection: json!({}),
             },
             true,

@@ -3,7 +3,7 @@ import path from 'node:path';
 
 /** Real settings renderer/persistence, with disposable models and no provider network. */
 export async function checkFallbackVisionLayout({ page, until, report, captureDirectory }) {
-  const navigate = async () => page.locator('.settings-nav').getByRole('button', { name: '服务商', exact: true }).click();
+  const navigate = async () => page.locator('.settings-nav').getByRole('button', { name: '模型提供商', exact: true }).click();
   await navigate();
   const row = page.locator('.llm-fallback-vision');
   const toggle = row.locator('.llm-fallback-vision-toggle');
@@ -102,10 +102,11 @@ export async function checkFallbackVisionLayout({ page, until, report, captureDi
   await page.getByRole('dialog', { name: '编辑连接', exact: true }).waitFor();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog', { name: '编辑连接', exact: true }).waitFor({ state: 'hidden' });
-  await page.locator('.llm-add-channel-btn').click();
-  await page.getByRole('dialog', { name: '添加服务', exact: true }).waitFor();
-  await page.locator('.llm-catalog-back-btn').click();
-  await page.getByRole('dialog', { name: '添加服务', exact: true }).waitFor({ state: 'hidden' });
+  await page.locator('.llm-page-heading').getByRole('button', { name: '添加服务', exact: true }).click();
+  const catalog = page.getByRole('dialog', { name: '添加服务', exact: true });
+  await catalog.waitFor();
+  await catalog.getByRole('button', { name: '返回', exact: true }).click();
+  await catalog.waitFor({ state: 'hidden' });
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   await page.locator('.settings-nav').getByRole('button', { name: '通用', exact: true }).click();

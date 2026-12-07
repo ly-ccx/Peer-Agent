@@ -365,6 +365,13 @@ pub async fn serve_daemon(
         }),
     )?;
 
+    let _remote_lifetime = shutdown.clone().drop_guard();
+    let remote_access = if let Some(access) = &engine.remote_access {
+        Some(access.start().await)
+    } else {
+        None
+    };
+
     if let Some(callback) = on_ready {
         callback(&descriptor);
     }
@@ -418,6 +425,15 @@ pub async fn serve_daemon(
         }
     };
 
+    shutdown.cancel();
+    if let Some(mut task) = remote_access
+        && tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
     engine.shutdown_and_drain().await;
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while connections.join_next().await.is_some() {}

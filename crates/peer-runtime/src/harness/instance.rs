@@ -1,0 +1,511 @@
+//! Host-side discovery, probing, and launch inputs for a frozen instance.
+use super::{
+    GenericAcpClientDriver, HarnessRole, RuntimeCatalog, RuntimeDenied, VERSION_PROBE_BUDGET,
+    claude,
+    cli_resolve::{self, ResolvedLaunch},
+    codex,
+    process::{CliEnvironment, ManagedCli},
+};
+use crate::manifest::{
+    FrozenRuntimeInstance, InstanceStoreError, ManifestCatalog, contains_secret,
+};
+use peer_protocol::{
+    runtime_harness::{
+        ApprovalBridge, RuntimeAdmissionDiagnostic, RuntimeBinding, RuntimeKind, RuntimeProbeResult,
+    },
+    runtime_manifest::*,
+};
+use std::path::{Path, PathBuf};
+
+pub fn validate_binary_override(path: &Path) -> Result<(), InstanceStoreError> {
+    cli_resolve::validate_override(path)
+        .map(|_| ())
+        .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_INVALID_BINARY"))
+}
+
+pub fn discovered_instances(snapshot: &RuntimeInstanceStoreSnapshot) -> Vec<RuntimeInstanceConfig> {
+    ManifestCatalog::list()
+        .filter(|manifest| !manifest.discovery.binary_names.is_empty())
+        .map(|manifest| (manifest, crate::manifest::preset(manifest)))
+        .filter(|(_, candidate)| {
+            !snapshot
+                .instances
+                .iter()
+                .any(|row| row.settings.instance_id == candidate.settings.instance_id)
+        })
+        .filter(|(manifest, _)| cli_resolve::discover(&manifest.discovery))
+        .map(|(_, candidate)| candidate)
+        .collect()
+}
+
+impl FrozenRuntimeInstance {
+    pub fn manifest(&self) -> &'static RuntimeManifest {
+        ManifestCatalog::get(&self.instance.settings.manifest_id).expect("validated instance")
+    }
+
+    pub fn kind(&self) -> RuntimeKind {
+        match self.manifest().transport {
+            RuntimeTransport::PeerNative => RuntimeKind::Peer,
+            RuntimeTransport::CodexAppServer => RuntimeKind::Codex,
+            RuntimeTransport::ClaudeStreamJson => RuntimeKind::ClaudeCode,
+            RuntimeTransport::AcpStdio => RuntimeKind::Acp,
+        }
+    }
+}
+
+pub(super) async fn resolve_instance(
+    instance: &FrozenRuntimeInstance,
+    probe_home: Option<&Path>,
+) -> Result<ResolvedLaunch, &'static str> {
+    let settings = &instance.instance.settings;
+    let manifest = instance.manifest();
+    crate::manifest::validate_settings(settings).map_err(|error| error.code)?;
+    let binary_path = settings.binary_path.as_deref().map(PathBuf::from);
+    let mut launch = cli_resolve::resolve_spec(&manifest.discovery, binary_path).await?;
+    let auth = manifest
+        .auth_modes
+        .iter()
+        .find(|mode| mode.id == settings.auth_mode)
+        .ok_or("runtime_auth_mode_unsupported")?;
+    if let Some(name) = &auth.config_dir_env {
+        let config = if let Some(home) = probe_home
+            .filter(|_| instance.kind() == RuntimeKind::Acp || settings.config_dir.is_none())
+        {
+            let path = home.join("engine-config");
+            std::fs::create_dir(&path).map_err(|_| "runtime_probe_directory")?;
+            Some(path)
+        } else if let Some(path) = settings.config_dir.as_deref() {
+            let path = Path::new(path);
+            if !path.is_dir() {
+                return Err("runtime_config_dir_unavailable");
+            }
+            Some(
+                path.canonicalize()
+                    .map_err(|_| "runtime_config_dir_unavailable")?,
+            )
+        } else {
+            None
+        };
+        launch.config_override = config.map(|path| (name.clone(), path));
+    }
+    Ok(launch)
+}
+
+/// A Codex launch observed and admitted through the same frozen instance.
+pub struct AdmittedCodexLaunch(pub(super) ResolvedLaunch);
+
+pub async fn admit_codex_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<AdmittedCodexLaunch, RuntimeDenied> {
+    let (probe, admission, launch) = observe_instance(instance, Some(binding)).await;
+    admission?;
+    launch.map(AdmittedCodexLaunch).ok_or(RuntimeDenied {
+        code: "runtime_instance_manifest_mismatch",
+        role: HarnessRole::Direct,
+        kind: instance.kind(),
+        version: probe.observed.version,
+        blockers: vec![],
+    })
+}
+
+pub async fn admit_claude_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<claude::AdmittedClaudeLaunch, RuntimeDenied> {
+    let mismatch = || RuntimeDenied {
+        code: "runtime_instance_manifest_mismatch",
+        role: HarnessRole::Direct,
+        kind: instance.kind(),
+        version: None,
+        blockers: vec![],
+    };
+    if instance.kind() != RuntimeKind::ClaudeCode || binding.kind != RuntimeKind::ClaudeCode {
+        return Err(mismatch());
+    }
+    let (_, admission, launch) = observe_instance(instance, Some(binding)).await;
+    admission?;
+    launch
+        .map(claude::AdmittedClaudeLaunch)
+        .ok_or_else(mismatch)
+}
+
+pub async fn admit_acp_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<(), RuntimeDenied> {
+    let (_, admission, _) = observe_instance(instance, Some(binding)).await;
+    admission
+}
+
+pub async fn admit_direct_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<(), RuntimeDenied> {
+    let (_, admission, _) = observe_instance(instance, Some(binding)).await;
+    admission
+}
+
+pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
+    observe_instance(instance, None).await.0
+}
+
+pub async fn admit_worker_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+    permissions: super::RuntimePermissionTranslator,
+) -> Result<(), RuntimeDenied> {
+    let denied = |code, capability, reason| RuntimeDenied {
+        code,
+        role: HarnessRole::Worker,
+        kind: instance.kind(),
+        version: None,
+        blockers: vec![RuntimeAdmissionDiagnostic {
+            code: code.to_owned(),
+            missing_capability: capability,
+            reason,
+        }],
+    };
+    if !instance.manifest().capabilities.worker_episode {
+        return Err(denied(
+            "runtime_worker_episode_unavailable",
+            "worker_episode".into(),
+            "The runtime manifest has no Worker episode capability.".into(),
+        ));
+    }
+    if instance.kind() == RuntimeKind::Peer {
+        return RuntimeCatalog::admit(binding, HarnessRole::Worker).await;
+    }
+    if instance.kind() == RuntimeKind::Codex
+        && permissions != super::RuntimePermissionTranslator::ReadOnly
+    {
+        return Err(denied("runtime_worker_permission_unverified", "scoped_worker_writes".into(),
+            "The observed Codex protocol does not prove that all Worker writes cross the approval bridge.".into()));
+    }
+    if !instance.manifest().capabilities.approval_bridge {
+        return Err(denied(
+            "runtime_worker_permission_unverified",
+            "approval_bridge".into(),
+            "Worker effects require a verified host approval callback.".into(),
+        ));
+    }
+    let (probe, direct, _) = observe_instance(instance, Some(binding)).await;
+    direct.map_err(|mut denial| {
+        denial.role = HarnessRole::Worker;
+        denial
+    })?;
+    if !probe.observed.capabilities.is_some_and(|caps| {
+        caps.supports_approval_bridge == ApprovalBridge::Callback
+            && caps.supports_process_tree_containment
+            && caps.supports_cancel
+    }) {
+        return Err(denied(
+            "runtime_worker_permission_unverified",
+            "approval_bridge".into(),
+            "The installed driver failed the Worker permission and stop probe.".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn observe_instance(
+    instance: &FrozenRuntimeInstance,
+    binding: Option<&RuntimeBinding>,
+) -> (
+    RuntimeInstanceProbeResult,
+    Result<(), RuntimeDenied>,
+    Option<ResolvedLaunch>,
+) {
+    let started = std::time::Instant::now();
+    let manifest = instance.manifest();
+    let kind = instance.kind();
+    let mut observed = match kind {
+        RuntimeKind::Peer => super::PeerBuiltinHarness::probe(),
+        _ => RuntimeProbeResult {
+            kind,
+            instance_id: String::new(),
+            version: None,
+            protocol: None,
+            capabilities: None,
+            diagnostic: None,
+            admission_blockers: vec![],
+        },
+    };
+    observed.instance_id = instance.instance.settings.instance_id.clone();
+    let mut installation_path = None;
+    let outcome = async {
+        if !instance.instance.settings.enabled {
+            return Err("runtime_instance_disabled");
+        }
+        if kind == RuntimeKind::Peer {
+            return Ok(None);
+        }
+        let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
+        let mut launch = resolve_instance(instance, Some(dir.path())).await?;
+        let claude_config = if kind == RuntimeKind::ClaudeCode {
+            let config = launch.config_override.take();
+            // The installed binary is checked with an empty account rather
+            // than loading the instance's live credentials or settings.
+            config
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let executable_path = launch.script.as_ref().unwrap_or(&launch.program);
+        #[cfg(unix)]
+        let executable_path = &launch.program;
+        installation_path = executable_path
+            .to_str()
+            .filter(|path| !contains_secret(path))
+            .map(str::to_owned);
+        let version = probe_version(
+            manifest,
+            &launch,
+            dir.path(),
+            &instance.instance.settings.launch_args,
+        )
+        .await?;
+        observed.version = Some(version.clone());
+        if kind == RuntimeKind::Acp {
+            let args = acp_args(instance);
+            let mut client =
+                GenericAcpClientDriver::connect(manifest, &launch, &args, dir.path(), true).await?;
+            let verified = acp_policy_matches(manifest, &client, &version);
+            observed.protocol = Some("acp_stdio".into());
+            let mut capabilities = client.capabilities(manifest, verified);
+            if verified && manifest.capabilities.model_catalog {
+                capabilities.models = client.probe_models().await;
+            }
+            observed.capabilities = Some(capabilities);
+            client.stop().await?;
+            if !verified {
+                return Err("runtime_acp_policy_unverified");
+            }
+            return Ok(None);
+        }
+        match kind {
+            RuntimeKind::ClaudeCode => {
+                claude::verify_version(&version)?;
+                claude::handshake(&launch, dir.path()).await?;
+                observed.protocol = Some("claude_stream_json".into());
+                observed.capabilities = Some(claude::capabilities());
+                launch.config_override = claude_config;
+            }
+            RuntimeKind::Codex => {
+                let (catalog, mut capabilities) = codex::inspect(&launch, dir.path()).await?;
+                capabilities.models = catalog
+                    .models
+                    .into_iter()
+                    .filter(|model| safe_catalog_id(model))
+                    .collect();
+                capabilities.efforts = catalog
+                    .shared_efforts
+                    .into_iter()
+                    .filter(|effort| safe_catalog_id(effort))
+                    .collect();
+                observed.protocol = Some("codex_app_server".into());
+                observed.capabilities = Some(capabilities);
+            }
+            _ => return Err("runtime_execution_driver_pending"),
+        }
+        // The temporary probe home never travels into production. Explicit
+        // account directories are retained for both the probe and the turn.
+        if instance.instance.settings.config_dir.is_none() {
+            launch.config_override = None;
+        }
+        Ok(Some(launch))
+    }
+    .await;
+    observed.diagnostic = outcome.as_ref().err().map(|code| (*code).to_owned());
+    let default_binding = RuntimeBinding {
+        kind,
+        acp_product_id: (kind == RuntimeKind::Acp).then(|| manifest.id.clone()),
+        instance_id: (kind == RuntimeKind::Acp)
+            .then(|| instance.instance.settings.instance_id.clone()),
+        ..RuntimeBinding::default()
+    };
+    let admission = match &outcome {
+        Err(code) => Err(RuntimeDenied {
+            code,
+            role: HarnessRole::Direct,
+            kind,
+            version: observed.version.clone(),
+            blockers: vec![],
+        }),
+        Ok(_) => RuntimeCatalog::admit_observed(
+            binding.unwrap_or(&default_binding),
+            HarnessRole::Direct,
+            Some(&observed),
+        ),
+    };
+    if let Err(denial) = &admission {
+        observed.admission_blockers.clone_from(&denial.blockers);
+    }
+    let result = RuntimeInstanceProbeResult {
+        observed,
+        manifest_id: manifest.id.clone(),
+        transport: manifest.transport,
+        installation_path,
+        elapsed_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        admitted: admission.is_ok(),
+        admission_code: admission.as_ref().err().map(|denial| denial.code.into()),
+    };
+    (result, admission, outcome.ok().flatten())
+}
+
+pub(super) fn acp_args(instance: &FrozenRuntimeInstance) -> Vec<&str> {
+    let custom = &instance.instance.settings.launch_args;
+    let args = if custom.is_empty() {
+        &instance.manifest().discovery.default_acp_args
+    } else {
+        custom
+    };
+    args.iter().map(String::as_str).collect()
+}
+
+pub(super) fn acp_policy_matches(
+    manifest: &RuntimeManifest,
+    driver: &GenericAcpClientDriver,
+    version: &str,
+) -> bool {
+    manifest
+        .acp_policy
+        .as_ref()
+        .is_some_and(|policy| policy.verified_version == version)
+        && driver.agent_matches_version(version)
+}
+
+pub(super) async fn probe_version(
+    manifest: &RuntimeManifest,
+    launch: &ResolvedLaunch,
+    dir: &Path,
+    cli_args: &[String],
+) -> Result<String, &'static str> {
+    let args = manifest
+        .discovery
+        .version_args
+        .iter()
+        .chain(cli_args.iter())
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let bytes = ManagedCli::collect(
+        launch,
+        &args,
+        dir,
+        VERSION_PROBE_BUDGET,
+        1024,
+        "runtime_invalid_version",
+        if manifest.transport == RuntimeTransport::AcpStdio {
+            CliEnvironment::Acp(None)
+        } else {
+            CliEnvironment::Native
+        },
+    )
+    .await?;
+    let output = std::str::from_utf8(&bytes).map_err(|_| "runtime_invalid_version")?;
+    let version = version_from_output(&manifest.discovery, output)?;
+    if manifest
+        .discovery
+        .min_version
+        .as_ref()
+        .is_some_and(|minimum| version_core(version) < version_core(minimum))
+    {
+        return Err("runtime_version_unsupported");
+    }
+    Ok(version.to_owned())
+}
+
+pub(super) fn launch_fingerprint(
+    instance: &FrozenRuntimeInstance,
+    launch: &ResolvedLaunch,
+    variant: serde_json::Value,
+) -> Result<String, &'static str> {
+    let settings = &instance.instance.settings;
+    let binary = launch
+        .program
+        .canonicalize()
+        .map_err(|_| "runtime_not_installed")?;
+    let stat = binary.metadata().map_err(|_| "runtime_not_installed")?;
+    #[cfg(windows)]
+    let script = &launch.script;
+    #[cfg(unix)]
+    let script = Option::<PathBuf>::None;
+    peer_protocol::javascript_json_digest(&serde_json::json!([
+        settings.manifest_id,
+        settings.auth_mode,
+        settings.launch_args,
+        settings.idle_release_minutes,
+        binary,
+        stat.len(),
+        stat.modified().ok(),
+        script,
+        launch.effective_path.to_string_lossy(),
+        launch.config_override,
+        variant,
+    ]))
+    .map_err(|_| "runtime_invalid_identity")
+}
+
+fn safe_catalog_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !contains_secret(value)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
+
+pub(super) fn version_core(version: &str) -> Option<(u64, u64, u64)> {
+    let mut segments = version.split(['-', '+']).next()?.split('.');
+    Some((
+        segments.next()?.parse().ok()?,
+        segments.next()?.parse().ok()?,
+        segments.next()?.parse().ok()?,
+    ))
+}
+
+pub(super) fn version_from_output<'a>(
+    discovery: &RuntimeDiscoverySpec,
+    output: &'a str,
+) -> Result<&'a str, &'static str> {
+    let pattern = discovery
+        .version_regex
+        .as_deref()
+        .ok_or("runtime_invalid_version")?;
+    let version = regex::Regex::new(pattern)
+        .map_err(|_| "runtime_invalid_version")?
+        .captures(output)
+        .and_then(|parts| parts.get(1))
+        .map(|value| value.as_str());
+    version
+        .filter(|version| {
+            version.len() <= 48
+                && !contains_secret(version)
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
+        })
+        .ok_or("runtime_invalid_version")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_version_probe_accepts_opencode_prefix_and_rejects_unbounded_output() {
+        let discovery = &ManifestCatalog::get("opencode").unwrap().discovery;
+        assert_eq!(
+            version_from_output(discovery, "opencode v2.4.5\n"),
+            Ok("2.4.5")
+        );
+        assert_eq!(
+            version_from_output(discovery, "v2.4.5.7"),
+            Err("runtime_invalid_version")
+        );
+        assert_eq!(
+            version_from_output(discovery, "2.4.5+sk-synthetic-test-value"),
+            Err("runtime_invalid_version")
+        );
+    }
+}

@@ -7,7 +7,6 @@ import { botSwitchViewCache, isBotDisplayInvalidation } from './botSwitchViewCac
 import { beginBotSwitchAccessRead } from './botSwitchAccess';
 import { createConversationRefresh } from './conversationRefresh';
 import { reconcileFacts } from './reconcileFacts';
-import { PROJECT_AGENT_SHELL_EVENT, projectAgentShellOf } from '../onboarding/botShell';
 import {
   applyBotRefresh,
   BOT_LIST_WIDTH_STORAGE_KEY,
@@ -46,32 +45,6 @@ export interface BotCreateResult {
   readonly ok: boolean;
   readonly code?: string;
   readonly workspaceId?: string;
-}
-
-/**
- * App 只读这个钩子。界面真值在设置里的 projectAgent.shell。
- * 还没读到设置时先进入机器人列表。
- */
-export function useBotListShell() {
-  const [active, setActive] = useState(true);
-
-  useEffect(() => {
-    let cancelled = false;
-    void clientApi.getSettings().then((settings) => {
-      if (!cancelled) setActive(projectAgentShellOf(settings) === 'bots');
-    }).catch(() => {});
-    const onShell = (event: Event) => {
-      const shell = (event as CustomEvent<string>).detail;
-      setActive(shell !== 'classic');
-    };
-    window.addEventListener(PROJECT_AGENT_SHELL_EVENT, onShell);
-    return () => {
-      cancelled = true;
-      window.removeEventListener(PROJECT_AGENT_SHELL_EVENT, onShell);
-    };
-  }, []);
-
-  return { active };
 }
 
 export function useBotList(active = true, startupFocus = true) {

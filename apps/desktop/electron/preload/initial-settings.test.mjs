@@ -52,11 +52,19 @@ test('generated preload forwards runtime bindings, one-turn overrides, explicit 
       ipcRenderer: { invoke: async (...args) => { calls.push(args); return 'receipt'; } },
     }),
   });
-  const binding = { kind: 'codex', model: 'engine-model', effort: 'high' };
+  const binding = { kind: 'codex', instanceId: 'codex-work', model: 'engine-model', effort: 'high' };
   const query = { window: '30d', timezone: 'America/New_York', includeDaily: true, localLogs: ['codex'], filters: { botId: 'local' } };
   const cases = [
     ['runtimeList', 'runtime:list'],
+    ['runtimeManifestsList', 'runtime:manifests:list'],
+    ['runtimeInstancesList', 'runtime:instances:list'],
+    ['runtimeInstancesUpsert', 'runtime:instances:upsert', { instance: { instanceId: 'codex-work' }, expectedRevision: 2 }],
+    ['runtimeInstancesDelete', 'runtime:instances:delete', { instanceId: 'codex-work', expectedRevision: 2 }],
+    ['runtimeInstancesSetDefault', 'runtime:instances:set-default', { instanceId: 'codex-work', expectedRevision: 2 }],
+    ['runtimeInstancesProbe', 'runtime:instances:probe', { all: true }],
     ['runtimeProbe', 'runtime:probe', { kind: 'codex' }],
+    ['runtimePoolStatus', 'runtime:pool:status'],
+    ['runtimePoolRelease', 'runtime:pool:release', { instanceId: 'opencode-default' }],
     ['usageGetSnapshot', 'usage:snapshot', query],
     ['projectAgentUpdateProfile', 'project-agent:update-profile', { workspaceId: 'local', runtimeBinding: binding }],
     ['projectAgentUpdateProfile', 'project-agent:update-profile', { workspaceId: 'local', runtimeBinding: null }],

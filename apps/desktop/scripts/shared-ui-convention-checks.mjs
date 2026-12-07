@@ -1,14 +1,14 @@
 import { electronTestWindowPath } from './electron-test-launch.mjs';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { mkdirSync, writeFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createConversationStore } from '@peer-agent/conversation-store';
-import { createGoalPlanStore } from '@peer-agent/runtime-node';
+import { writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { createAutomationStore } from '../electron/main/automation-store.mjs';
 
-export const sharedUiShots = ['diagnostics', 'appearance', 'automation-list', 'automation-receipt', 'automation-editor', 'classic-chat', 'classic-image-lightbox', 'classic-artifacts', 'classic-diff']
+export const sharedUiShots = ['diagnostics', 'appearance', 'automation-list', 'automation-receipt', 'automation-editor', 'bot-chat', 'bot-image-lightbox', 'evidence-deliveries', 'resource-diff']
   .flatMap(scene => [`ui-${scene}-1280-dark.png`, `ui-${scene}-760-light.png`]);
 
 export function seedUiAutomation({ home, workspacePath }) {
@@ -28,8 +28,8 @@ export function seedUiAutomation({ home, workspacePath }) {
   }, { runId: 'rc-ui-conventions-receipt', now });
 }
 
-export function seedClassicUiFixture({ home }) {
-  const workspacePath = path.join(home, 'ui-classic-workspace');
+export function seedSharedUiFixture({ home, bot }) {
+  const workspacePath = path.join(home, 'ui-resource-workspace');
   mkdirSync(workspacePath);
   const git = args => execFileSync('git', ['-C', workspacePath, ...args], { encoding: 'utf8' }).trim();
   git(['init', '-q', '-b', 'main']);
@@ -44,50 +44,51 @@ export function seedClassicUiFixture({ home }) {
   git(['mv', 'old-name.ts', 'new-name.ts']);
   writeFileSync(path.join(workspacePath, 'new-name.ts'), content.replace('item0 = 0', 'item0 = 100'));
   git(['add', '.']); commit('fixture rename');
-  const conversations = createConversationStore({ storeDir: path.join(home, 'conversations') });
-  const conversation = conversations.createConversation({ title: 'UI 规范回归 · 经典聊天', workspacePath });
-  conversations.appendMessage(conversation.id, { id: 'rc-ui-classic-user', role: 'user', content: '整理文件命名，并说明改动。', timestamp: Date.now() });
-  conversations.appendMessage(conversation.id, { id: 'rc-ui-classic-reply', role: 'assistant', content: '文件已改名为 `new-name.ts`，保留现有内容并调整第一项。\n\n本地图片：`./preview.png`\n\n请在查看进度中核对文件对照。', timestamp: Date.now() });
-  const plans = createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') });
-  const evidenceRef = 'rc-ui-classic-evidence';
-  const plan = plans.createPlan({ conversationId: conversation.id, title: 'UI 规范回归 · 文件命名', goal: '整理文件命名。', status: 'completed',
-    originWorkspacePath: workspacePath, targetWorkspacePath: workspacePath, baseCommit,
-    tasks: [{ taskId: 'rc-ui-rename', title: '整理文件命名', status: 'completed', evidenceRefs: [evidenceRef] }],
-    evidenceRefs: [evidenceRef], deliveryBinding: { repoId: 'rc-ui-fixture', targetBranch: 'main', targetBranchSource: 'workspace_head',
-      targetWorkspacePath: workspacePath, baseCommit, taskBranch: 'main', executionIsolation: 'none' } });
-  const diff = git(['diff', '--find-renames', baseCommit, 'HEAD']);
-  plans.recordEvidenceRefs({ planId: plan.planId, conversationId: conversation.id, evidenceRef,
-    userArtifacts: [{ kind: 'code-change', ref: pathToFileURL(path.join(workspacePath, 'new-name.ts')).href,
-      path: path.join(workspacePath, 'new-name.ts'), label: 'new-name.ts',
-      preview: { kind: 'code', additions: 1, deletions: 1, diffLines: diff.split('\n') } }] });
-  return { workspacePath, conversationId: conversation.id, diff, ordinaryDiff: git(['diff', '--no-renames', baseCommit, 'HEAD']) };
+  const image = readFileSync(path.join(workspacePath, 'preview.png'));
+  const imageDataUrl = 'data:image/png;base64,' + image.toString('base64');
+  if (bot) {
+    const blobDigest = createHash('sha256').update(image).digest('hex');
+    const blobs = path.join(home, 'project-runtime', bot.workspaceId, 'attachment-blobs');
+    mkdirSync(blobs, { recursive: true });
+    writeFileSync(path.join(blobs, blobDigest + '.png'), image);
+    const createdAt = new Date().toISOString();
+    writeBotShellHistory(home, bot.conversationId, [
+      { id: 'rc-ui-user', kind: 'user_input', role: 'user', content: '整理文件命名，并说明改动。', createdAt,
+        attachments: [{ id: 'rc-ui-image', kind: 'image', name: 'preview.png', mimeType: 'image/png', size: image.length, blobDigest }] },
+      { id: 'rc-ui-reply', kind: 'agent_reply', role: 'assistant', createdAt,
+        content: '文件已改名为 `new-name.ts`，保留现有内容并调整第一项。' },
+    ]);
+  }
+  return {
+    workspacePath, baseCommit,
+    diff: git(['diff', '--find-renames', baseCommit, 'HEAD']),
+    ordinaryDiff: git(['diff', '--no-renames', baseCommit, 'HEAD']),
+    imageDataUrl,
+  };
 }
 
-/** Inactive legacy surfaces: bundle the actual components without adding a product route. */
-export async function buildLegacyComponentFixture({ captureDirectory, classicFixture }) {
+/** Mount the production delivery and Diff components in an isolated window. */
+export async function buildResourceComponentFixture({ captureDirectory, uiFixture }) {
   const { build } = await import('vite');
   const desktop = fileURLToPath(new URL('..', import.meta.url));
-  const output = path.join(captureDirectory, 'legacy-components');
+  const output = path.join(captureDirectory, 'resource-components');
   const entryId = '\0ui-convention-fixture';
   const entry = `
     import React from 'react';
     import { createRoot } from 'react-dom/client';
-    import { ArtifactList } from './renderer/src/app/pages/TaskOverviewPage.tsx';
+    import { EvidenceDeliveries } from './renderer/src/project-agent/drawer/EvidenceDeliveries.tsx';
     import { DiffViewer } from './renderer/src/workbench/file-preview/DiffViewer.tsx';
     import './renderer/src/styles.css';
-    import './renderer/src/styles/classic-shell.css';
-    const artifact = { kind: 'code', ref: 'file:///fixture/new-name.ts', openPath: '/fixture/new-name.ts',
-      label: 'new-name.ts', preview: { kind: 'code', additions: 1, deletions: 1,
-        diffLines: ${JSON.stringify(classicFixture.diff.split('\n'))} } };
-    const item = { planSteps: [{ artifacts: [artifact] }] };
+    import './renderer/src/project-agent/styles/bot-drawer.css';
+    const delivery = { kind: 'image', evidenceRef: 'fixture-evidence', artifactRef: 'file:///fixture/preview.png',
+      label: 'preview.png', savedPreview: { kind: 'image', dataUrl: ${JSON.stringify(uiFixture.imageDataUrl)}, width: 320, height: 180 } };
     createRoot(document.getElementById('root')).render(React.createElement('main',
-      { className: 'task-overview-work-item', style: { margin: '32px', padding: '24px' } },
-      React.createElement('h2', null, '生产组件隔离夹具'),
-      React.createElement('p', null, '旧产物披露与 Diff 索引；不代表当前任务流程可达。'),
-      React.createElement(ArtifactList, { item }),
+      { style: { margin: '32px', padding: '24px' } },
+      React.createElement('h2', null, '交付与文件对照'),
+      React.createElement(EvidenceDeliveries, { deliveries: [delivery], isZh: true }),
       React.createElement('h3', null, '重命名文件对照'),
-      React.createElement(DiffViewer, { diffText: ${JSON.stringify(classicFixture.ordinaryDiff)}, showFileIndex: true, isZh: true }),
-      React.createElement(DiffViewer, { diffText: ${JSON.stringify(classicFixture.diff)}, isZh: true })));
+      React.createElement(DiffViewer, { diffText: ${JSON.stringify(uiFixture.ordinaryDiff)}, showFileIndex: true, isZh: true }),
+      React.createElement(DiffViewer, { diffText: ${JSON.stringify(uiFixture.diff)}, isZh: true })));
   `;
   await build({ root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error',
     plugins: [{
@@ -97,12 +98,6 @@ export async function buildLegacyComponentFixture({ captureDirectory, classicFix
         if (importer === entryId && id.startsWith('./')) return path.resolve(desktop, id);
       },
       load(id) { if (id === entryId) return entry; },
-      transform(code, id) {
-        if (id.endsWith('/TaskOverviewPage.tsx')) {
-          assert.equal(code.split('function ArtifactList(').length, 2, 'one production ArtifactList seam');
-          return code + '\nexport { ArtifactList };';
-        }
-      },
     }],
     build: { outDir: output, emptyOutDir: true, rollupOptions: { input: entryId,
       output: { entryFileNames: 'fixture.js' } } },
@@ -116,7 +111,7 @@ export async function buildLegacyComponentFixture({ captureDirectory, classicFix
 }
 
 /** Production components and isolated stores; no real scheduling or model requests. */
-export async function checkSharedUiConventions({ page, app, report, captureDirectory, classicFixture }) {
+export async function checkSharedUiConventions({ page, app, report, captureDirectory, uiFixture }) {
   const cases = [];
   // Establish the viewport before focusing an offscreen disclosure. Otherwise
   // Chromium may retain a document scroll from the initial, shorter window.
@@ -140,14 +135,14 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     }
   }
   const nav = page.locator('.settings-nav');
-  const preview = page.locator('.project-diagnostics summary');
-  await preview.focus(); await page.keyboard.press('Enter');
-  assert.equal(await preview.locator('svg').count(), 1);
-  assert.equal(await preview.evaluate(node => node.parentElement.open), true);
+  await nav.getByRole('button', { name: '更新与关于', exact: true }).click();
+  const diagnostics = page.locator('.settings-diagnostics-export');
+  const exportButton = diagnostics.getByRole('button', { name: '导出 JSON', exact: true });
+  await diagnostics.getByRole('heading', { name: '导出脱敏诊断报告' }).waitFor();
   await layouts('diagnostics', async () => {
-    await preview.focus();
-    assert.equal(await preview.evaluate(node => getComputedStyle(node).listStyleType), 'none');
-    assert.equal(await preview.evaluate(node => node === document.activeElement), true);
+    assert.equal(await diagnostics.locator('details, pre').count(), 0);
+    await exportButton.focus();
+    assert.equal(await exportButton.evaluate(node => node === document.activeElement), true);
   });
   await nav.getByRole('button', { name: '通用', exact: true }).click();
   const modes = page.getByRole('radiogroup', { name: '主题模式', exact: true });
@@ -173,7 +168,7 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   await page.locator('.ws-pins [data-entry^="bot:"]').first().click();
   const workToggle = page.locator('.bot-work-panel-toggle');
   if (await workToggle.getAttribute('aria-expanded') === 'false') await workToggle.click();
-  await page.getByRole('button', { name: '自动任务与事件提醒', exact: true }).click();
+  await page.locator('.bot-work-panel').getByRole('button', { name: '自动化与守望', exact: true }).click();
   await page.getByRole('button', { name: '管理计划', exact: true }).click();
   await page.locator('.automation-list-row').filter({ hasText: 'UI 规范回归' }).waitFor();
   await layouts('automation-list');
@@ -200,29 +195,18 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     await select.focus();
     assert.equal(await select.evaluate(node => node === document.activeElement), true);
   });
-  await page.locator('.bot-settings-button').click();
-  await nav.getByRole('button', { name: '开发者', exact: true }).click();
-  await page.getByRole('button', { name: '界面', exact: true }).click();
-  await page.getByRole('option', { name: '经典界面', exact: true }).click();
-  await nav.getByRole('button', { name: '设置', exact: true }).click();
-  await page.locator('.app-sidebar').waitFor();
-  const group = page.locator('.sidebar-workspace-row').filter({ hasText: 'UI 规范回归' }).first();
-  if (await group.getAttribute('aria-expanded') === 'false') await group.locator('.sidebar-workspace-chevron-btn').click();
-  const conversation = page.locator(`[data-conversation-id="${classicFixture.conversationId}"]`).first();
-  await conversation.click();
-  // Scope to the reading column's rendered message body: the sidebar conversation
-  // preview legitimately repeats the excerpt and breaks page-scope strict matching.
-  await page.locator('span[data-source-offsets]', { hasText: '文件已改名为' }).first().waitFor();
-  const image = page.locator('.markdown-local-image-thumb');
+  await page.locator('.bot-row').filter({ hasText: 'project-000' }).click();
+  await page.getByText('文件已改名为', { exact: false }).last().waitFor();
+  const image = page.locator('.bot-attachment-image');
   await image.waitFor();
-  await page.waitForFunction(() => document.querySelector('.markdown-local-image-thumb img')?.naturalWidth === 320);
-  await layouts('classic-chat', async () => {
+  await page.waitForFunction(() => document.querySelector('.bot-attachment-image img')?.naturalWidth === 320);
+  await layouts('bot-chat', async () => {
     assert.equal(await image.evaluate(node => getComputedStyle(node).borderRadius),
-      await image.evaluate(node => getComputedStyle(node).getPropertyValue('--ui-radius-inset').trim()),
-      'image previews use the current shared inset radius');
+      await image.evaluate(node => getComputedStyle(node).getPropertyValue('--ui-radius-control').trim()),
+      'Bot image attachments use the shared control radius');
     assert.equal(await image.locator('img').evaluate(node => node.naturalHeight), 180);
   });
-  await layouts('classic-image-lightbox', async () => {
+  await layouts('bot-image-lightbox', async () => {
     if (await page.locator('.markdown-local-image-lightbox').isVisible()) await page.keyboard.press('Escape');
     await page.locator('.markdown-local-image-lightbox').waitFor({ state: 'hidden' });
     await image.focus(); await page.keyboard.press('Enter');
@@ -235,37 +219,33 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   });
   await page.keyboard.press('Escape');
   await page.locator('.markdown-local-image-lightbox').waitFor({ state: 'hidden' });
-  const fixtureUrl = await buildLegacyComponentFixture({ captureDirectory, classicFixture });
+  const fixtureUrl = await buildResourceComponentFixture({ captureDirectory, uiFixture });
   const componentWindow = app.waitForEvent('window');
   await app.evaluate(({ app, BrowserWindow }, { url, modulePath }) => {
     const { setupElectronFixtureWindows } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
     const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
-    const window = createWindow({ width: 1280, height: 900, show: true,
+    const window = createWindow({ width: 1280, height: 900, show: false,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
     void window.loadURL(url);
   }, { url: fixtureUrl, modulePath: electronTestWindowPath });
   page = await componentWindow;
   page.on('pageerror', error => report.pageErrors.push(error.message));
-  const artifacts = page.locator('.task-artifacts-summary');
+  const artifacts = page.locator('.resource-evidence-deliveries summary');
   await artifacts.focus(); await page.keyboard.press('Enter');
   assert.equal(await artifacts.locator('svg').count(), 1);
   assert.equal(await artifacts.evaluate(node => node.parentElement.open), true);
-  await layouts('classic-artifacts', async () => {
+  await layouts('evidence-deliveries', async () => {
     await artifacts.focus();
-    await page.locator('.task-artifact-name').waitFor({ state: 'visible' });
-    await page.waitForFunction(() => {
-      const details = document.querySelector('.task-artifacts');
-      const row = details.querySelector('.task-artifact').getBoundingClientRect();
-      const outer = details.getBoundingClientRect();
-      return row.bottom < outer.bottom && outer.right <= window.innerWidth
-        && details.getAnimations({ subtree: true }).every(animation => animation.playState !== 'running');
-    });
+    const preview = page.locator('.resource-delivery-history img');
+    await preview.waitFor();
+    await page.waitForFunction(() => document.querySelector('.resource-delivery-history img')?.naturalWidth === 320);
+    assert.equal(await preview.evaluate(node => node.naturalHeight), 180);
   });
   await page.locator('.resource-adapter-notice').filter({ hasText: '元数据' }).first().waitFor();
   assert.match(await page.locator('.workbench-diff-files').last().textContent(), /rename from old-name\.ts[\s\S]*rename to new-name\.ts/);
   const file = page.locator('.diff-file-index-row').filter({ hasText: 'new-name.ts' });
   await file.waitFor();
-  await layouts('classic-diff', async () => {
+  await layouts('resource-diff', async () => {
     await page.locator('.diff-file-preview-portal').waitFor({ state: 'hidden' });
     await file.evaluate(node => node.blur());
     await file.focus();
@@ -278,5 +258,5 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     }), true);
   });
   report.sharedUiConventions = { keyboardDisclosure: true, svgSelect: true, rectangularPreviews: true, keyboardImagePreview: true, cases,
-    limits: 'Source Electron and isolated stores; paused automation receipt. Legacy artifact/Diff shots mount production components in an isolated fixture because current Goal projection no longer emits result_ready. Keyboard focus/activation checked; no OS picker, screen reader or installed build.' };
+    limits: 'Source Electron and isolated stores; paused automation receipt. Artifact and Diff shots mount the production Evidence delivery and file comparison components with isolated inputs. Keyboard focus/activation checked; no OS picker, screen reader or installed build.' };
 }

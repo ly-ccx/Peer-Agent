@@ -1,5 +1,20 @@
 /** Rust Core project.matter.* v1, used by the trusted Desktop bridge. */
 export type MatterStatus = 'pending' | 'in_progress' | 'waiting' | 'delivered' | 'cancelled';
+export type MatterWaitInput = { reason: string; wakeSource?: string | null; externalRef?: string | null };
+export type MatterWaitState = MatterWaitInput & { since: string };
+export type MatterExternalLinkInput = {
+  kind: 'pr' | 'ci' | 'wait' | 'issue' | 'deliverable' | 'url';
+  label: string;
+  url: string;
+  state: string;
+};
+export type MatterExternalLink = MatterExternalLinkInput & { updatedAt: string };
+export type MatterClosingBlocker =
+  | { kind: 'external_wait'; reason: string }
+  | { kind: 'active_run'; sessionId: string; followUpEpoch: number; state: string }
+  | { kind: 'pending_settlement' | 'pending_approval' | 'missing_acceptance' }
+  | { kind: 'pending_decision'; requestId: string }
+  | { kind: 'unmet_criterion'; criterionId: string; text: string };
 export type MatterGroup = 'needsYou' | 'active' | 'delivered' | 'cancelled';
 export type MatterCriterion = { id: string; text: string; status?: 'open' | 'met' | 'waived'; waiverReceiptRef?: string };
 export type MatterBrief = { title: string; goal: string; constraints?: readonly string[]; doneMeans: string | readonly MatterCriterion[] };
@@ -91,14 +106,23 @@ export type Matter = MatterBrief & Omit<MatterSummary, 'waitReason'> & {
   actions?: MatterActions;
   deliverables?: readonly MatterDeliverable[];
   waiting?: { reason: string; source: MatterSource } | null;
+  waitingOn?: MatterWaitState | null;
+  externalLinks?: readonly MatterExternalLink[];
   needsYouDecision?: MatterDecision | null;
   delivery?: MatterDelivery | null;
   deliveryHistory: readonly MatterDelivery[];
   historyWithheld?: boolean;
 };
+export type WorkerEvent =
+  | { readonly kind: 'text'; readonly preview: string }
+  | { readonly kind: 'tool'; readonly stepId: string; readonly name: string; readonly state: 'running' | 'completed' | 'failed' }
+  | { readonly kind: 'approval'; readonly approvalId: string };
 export type MatterRun = {
   readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
+  readonly attemptId?: string;
+  readonly workerEvents?: readonly WorkerEvent[];
   sessionId: string;
+  planId?: string;
   followUpEpoch: number;
   role: string;
   state: string;
@@ -156,7 +180,7 @@ export type MatterDetail = { matter: Matter; activities: readonly MatterActivity
   activityPage: MatterActivityPage;
   lastActivitySeq: number;
   nextActivitySeq: number | null; nextRunOffset: number | null };
-type Receipt = Target & CAS & { number: number; status: MatterStatus; seq?: number; activityId?: string; reviewId?: string | null };
+type Receipt = Target & CAS & { number: number; status: MatterStatus; seq?: number; activityId?: string; reviewId?: string | null; closingBlockers?: readonly MatterClosingBlocker[]; cancelSettling?: boolean };
 interface MatterRequests {
   list: Scope & { page?: MatterListPage };
   get: Scope & Target & { page?: MatterDetailPage };
@@ -166,6 +190,18 @@ interface MatterRequests {
   answer_decision: Write & Target & CAS & { answer: Answer };
   reopen: Write & Target & CAS & { reason: string };
   cancel: Write & Target & CAS & { reason: string };
+  set_waiting: Write & Target & CAS & { waitingOn: MatterWaitInput | null };
+  link_external: Write & Target & CAS & { link: MatterExternalLinkInput };
+  close_preview: Scope & Target;
+  handoff_runtime_preview: Scope & Target & { targetRuntime: import('./project.ts').WorkerRuntimeSpec };
+  close: Write & Target & CAS & { summary?: string } & ({ force?: false } | { force: true; forceReason: string });
+  force_close: Write & Target & CAS & { forceReason: string };
+  handoff_runtime: Scope & Target & {
+    targetRuntime: import('./project.ts').WorkerRuntimeSpec;
+    instruction?: string;
+    operationId?: string;
+    previewToken?: string;
+  };
   claim_session: Write & { claim: { sessionId: string } & ({ brief: MatterBrief } | (Target & Pick<CAS, 'revision'>)) };
   export_markdown: Scope & Target;
   resolve_deliverable: Scope & Target & { deliverableId: string };
@@ -175,8 +211,15 @@ type ReadResults = {
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
   resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
+  close_preview: Target & CAS & { closingBlockers: readonly MatterClosingBlocker[] };
+  handoff_runtime_preview: Target & Pick<CAS, 'revision'> & {
+    previewToken: string;
+    handoffPackBytes: number;
+    pack: import('./project.ts').ContextHandoffPack;
+  };
+  handoff_runtime: Receipt & { runId: string; attemptId: string; handoffPackBytes: number; run: MatterRun };
 };
-type MatterFailure = { ok: false; code: string; revision?: number; briefRevision?: number };
+type MatterFailure = { ok: false; code: string; revision?: number; briefRevision?: number; closingBlockers?: readonly MatterClosingBlocker[] };
 export type MatterResult<K extends keyof MatterRequests> = MatterFailure
   | ({ ok: true; version: 1 } & (K extends keyof ReadResults ? ReadResults[K] : Receipt));
 export type ProjectMatterRpc = <K extends keyof MatterRequests>(

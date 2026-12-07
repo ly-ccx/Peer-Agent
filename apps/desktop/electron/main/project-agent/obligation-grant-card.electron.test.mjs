@@ -42,7 +42,9 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   assert.match(await four.innerText(), /不会记录为已停止/);
   assert.match(await four.innerText(), /从日常列表移除/);
   assert.equal(await page.getByText('待核实', { exact: false }).count(), 0);
-  assert.equal(await page.locator('.bot-work-panel-toggle').getAttribute('data-needs-user'), 'true');
+  const toggle = page.locator('.bot-work-panel-toggle');
+  assert.equal(await toggle.getAttribute('data-active-matter'), 'false');
+  assert.equal(await toggle.getAttribute('data-needs-user'), 'false', 'legacy grants do not project active Matter attention');
   await page.screenshot({ path: path.join(shots, 'chat-card.png') });
   const artifact = '/opt/cursor/artifacts';
   try {
@@ -55,7 +57,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   } catch { /* evidence copy is optional */ }
 
   await openWorkPanel(page);
-  await page.locator('.bot-work-panel-toggle').click();
+  await toggle.click();
   await four.getByRole('button', { name: '确认', exact: true }).waitFor();
   assert.equal(await page.locator('.bot-work-panel').getAttribute('aria-hidden'), 'true');
   await openWorkPanel(page);
@@ -65,8 +67,12 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   await pendingRows.first().waitFor();
   assert.equal(await panel.locator('[data-group]').count(), 1);
   assert.equal(await pendingRows.count(), 4);
-  assert.match(await needsYou.locator('.bot-work-panel-group-heading').textContent(), /^需要你\s*4$/);
-  const folds = panel.locator('.bot-work-panel-foundation > details');
+  await needsYou.getByRole('heading', { name: '需要你', exact: true }).waitFor();
+  const originalCard = await four.elementHandle();
+  await panel.getByRole('button', { name: '产出与文档', exact: true }).click();
+  const directory = page.getByRole('region', { name: '产出与文档', exact: true });
+  await directory.waitFor();
+  const folds = directory.locator('.ws-project-materials > details');
   const outputs = folds.filter({ has: page.locator('summary').filter({ hasText: /^产出与变更$/ }) });
   const references = folds.filter({ has: page.locator('summary').filter({ hasText: /^参考材料/ }) });
   assert.equal(await outputs.evaluate(node => node.open), false);
@@ -74,10 +80,17 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   await outputs.locator(':scope > summary').click();
   assert.equal(await outputs.evaluate(node => node.open), true);
   assert.equal(await references.evaluate(node => node.open), false);
-  await pendingRows.first().click();
-  await page.waitForFunction(() => document.activeElement?.classList.contains('obligation-grant-card'));
   assert.equal(await panel.locator('.obligation-grant-card').count(), 0);
-  assert.equal(await outputs.evaluate(node => node.open), true);
+  assert.equal(await directory.locator('.obligation-grant-card').count(), 0);
+  assert.equal(await four.evaluate((node, before) => node === before && Boolean(node.closest('[inert]')), originalCard), true);
+  await directory.getByRole('button', { name: '返回工作现场', exact: true }).click();
+  await directory.waitFor({ state: 'detached' });
+  await openWorkPanel(page);
+  assert.equal(await four.evaluate((node, before) => node === before && !node.closest('[inert]'), originalCard), true);
+  await originalCard.dispose();
+  const grantId = await four.getAttribute('data-grant-id');
+  await pendingRows.and(page.locator(`[data-work-row=${JSON.stringify(`grant:${grantId}`)}]`)).click();
+  await page.waitForFunction(id => document.activeElement?.id === `obligation-grant-${id}`, grantId);
 
   await chat.filter({ hasText: '单独拒绝' }).getByRole('button', { name: '拒绝', exact: true }).click();
   await four.getByRole('button', { name: '确认', exact: true }).click();

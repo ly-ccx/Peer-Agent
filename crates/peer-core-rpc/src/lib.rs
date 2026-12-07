@@ -16,6 +16,7 @@ mod classic_skills;
 mod classic_streams;
 mod classic_usage;
 pub mod client;
+mod computer_use_rpc;
 pub mod daemon;
 mod external_provider;
 mod group_chat;
@@ -29,8 +30,10 @@ mod project_host;
 mod project_io;
 mod project_matter;
 pub mod protocol;
+mod remote_access_rpc;
 mod routines;
 mod runtime_rpc;
+mod sandbox_rpc;
 pub mod server;
 mod transport;
 mod vault;
@@ -38,6 +41,7 @@ mod workspace;
 
 pub use classic::{ModelLoader, ResolvedTurnModel};
 pub use client::{DaemonClient, HostRequestHandler, RawDaemonConnection};
+pub use computer_use_rpc::ComputerUseRuntimeConfig;
 pub use daemon::{
     DaemonDescriptor, DaemonOptions, DaemonReadyCallback, cleanup_stale_descriptor,
     daemon_descriptor_path, read_daemon_descriptor, resolve_daemon_endpoint, serve_daemon,

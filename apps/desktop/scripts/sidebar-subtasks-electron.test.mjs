@@ -214,7 +214,7 @@ test('detached pinned trays and list trees keep their geometry, input and naviga
 
     await row('windows').click();
     assert.deepEqual((await opened()).runs.at(-1), ['dev', 'windows']);
-    assert.equal(await page.locator('.matter-heading h2').innerText(), 'Windows NTFS 内存索引热查询优化');
+    await page.locator('.matter-ledger-cover').getByRole('heading', { name: '#176 Windows NTFS 内存索引热查询优化', exact: true }).waitFor();
     assert.equal(await row('windows').getAttribute('aria-current'), 'page');
     await dev.press('Enter');
     assert.equal(await dev.getAttribute('aria-expanded'), 'false');

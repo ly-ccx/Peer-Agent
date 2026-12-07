@@ -130,46 +130,8 @@ test('reuses an existing active workspace without persistence or synchronization
   assert.deepEqual(calls, []);
 });
 
-test('classic shell still creates the default workspace when no active path exists', () => {
-  const { service, calls, state } = createHarness({
-    workspaces: [],
-    activeWorkspace: null,
-    existingPaths: [],
-    projectAgent: { shell: 'classic' },
-  });
-
-  assert.deepEqual(service.ensureDefaultWorkspace(), {
-    id: idFor(1),
-    path: '/home/user/PeerAgent',
-    name: 'PeerAgent',
-    created: true,
-  });
-  assert.deepEqual(state, {
-    workspaces: [
-      {
-        id: idFor(1),
-        path: '/home/user/PeerAgent',
-        name: 'PeerAgent',
-        addedAt: '2026-08-01T12:00:00.000Z',
-        linkedFolders: [],
-      },
-    ],
-    activeWorkspace: '/home/user/PeerAgent',
-    projectAgent: { shell: 'classic' },
-  });
-  assert.deepEqual(calls, [
-    ['mkdir', '/home/user/PeerAgent'],
-    ['merge', {
-      workspaces: state.workspaces,
-      activeWorkspace: '/home/user/PeerAgent',
-    }],
-    ['chat-workspace', '/home/user/PeerAgent'],
-    ['skill-workspace', '/home/user/PeerAgent'],
-  ]);
-});
-
-test('bot shell and a fresh settings file do not create ~/PeerAgent', () => {
-  for (const projectAgent of [undefined, { shell: 'bots' }]) {
+test('fresh and upgraded settings do not create ~/PeerAgent', () => {
+  for (const projectAgent of [undefined, { shell: 'bots' }, { shell: 'classic' }]) {
     const { service, calls, state } = createHarness({
       workspaces: [],
       activeWorkspace: null,

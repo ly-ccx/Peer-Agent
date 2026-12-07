@@ -1,3 +1,4 @@
+import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
 import { runInteractiveValidation } from '@peer-agent/runtime-node/interactive-results';
@@ -96,8 +97,18 @@ function normalizeHostToolOutcome(executionResult) {
   return { status, output, error, artifacts };
 }
 
+async function writeRuntimeInstance(client, method, params) {
+  try {
+    return { ok: true, value: await client.request(method, params) };
+  } catch (error) {
+    if (error?.code !== -32020 && error?.code !== -32021) throw error;
+    return { ok: false, code: error.message, ...error.data };
+  }
+}
+
 export function createClassicCoreBridge({
   getClient,
+  computerUseHotkeyStatus = () => false,
   getLocalToolHost = () => null,
   broadcast = null,
   onGoalPlanChanged = null,
@@ -1398,7 +1409,9 @@ export function createClassicCoreBridge({
     switch (method) {
       case 'list': case 'get': case 'create': case 'update': case 'comment':
       case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
-      case 'resolve_deliverable':
+      case 'resolve_deliverable': case 'set_waiting': case 'link_external':
+      case 'close_preview': case 'close': case 'force_close':
+      case 'handoff_runtime_preview': case 'handoff_runtime':
         return requireClient().request(`project.matter.${method}`, { version: 1, ...params });
       default:
         return { ok: false, code: 'INVALID_INPUT' };
@@ -1476,6 +1489,14 @@ export function createClassicCoreBridge({
     const res = await requireClient().request('project.bot.hostStatus', params || {});
     applyProjectBotHostStatus(res, typeof params?.workspaceId === 'string' ? params.workspaceId : null, requestSeq, generation);
     return res;
+  }
+
+  async function projectConversationHandoffPreview(params) {
+    return requireClient().request('project.conversation.handoff.preview', params, { timeoutMs: 60_000 });
+  }
+
+  async function projectConversationHandoffCommit(params) {
+    return requireClient().request('project.conversation.handoff.commit', params, { timeoutMs: 60_000 });
   }
 
   async function projectBotNewConversation(params) {
@@ -1634,6 +1655,23 @@ export function createClassicCoreBridge({
     return requireClient().request('core.daemon.status', {});
   }
 
+  async function remoteAccess(method, params = {}) {
+    try {
+      return await requireClient().request(method, params);
+    } catch (error) {
+      const code = error?.data?.code;
+      const knownCodes = [
+        'REMOTE_ACCESS_DISABLED', 'REMOTE_ACCESS_CONFLICT', 'REMOTE_PAIRING_REJECTED',
+        'REMOTE_ACCESS_DENIED', 'REMOTE_ACCESS_UNAVAILABLE',
+      ];
+      return {
+        ok: false,
+        code: error?.code === -32602 ? 'INVALID_INPUT'
+          : knownCodes.includes(code) ? code : 'REMOTE_ACCESS_UNAVAILABLE',
+      };
+    }
+  }
+
   return Object.freeze({
     isAvailable,
     isProjectBotHostActive,
@@ -1685,7 +1723,34 @@ export function createClassicCoreBridge({
     runtimeList: async () => isAvailable()
       ? requireClient().request('runtime.list', {})
       : { schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' },
+    runtimeManifestsList: async () => requireClient().request('runtime.manifests.list', {}),
+    remoteAccessStatus: () => remoteAccess('remoteAccess.status'),
+    remoteAccessSetConfig: params => remoteAccess('remoteAccess.setConfig', params),
+    remoteAccessCreatePairing: () => remoteAccess('remoteAccess.createPairing'),
+    remoteAccessConfirmPairing: params => remoteAccess('remoteAccess.confirmPairing', params),
+    remoteAccessListDevices: () => remoteAccess('remoteAccess.listDevices'),
+    remoteAccessRevokeDevice: params => remoteAccess('remoteAccess.revokeDevice', params),
+
+    runtimeInstancesList: async () => requireClient().request('runtime.instances.list', {}),
+    runtimeInstancesUpsert: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.upsert', params),
+    runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),
+    runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
+    runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
+    computerUsePolicyGet: async () => requireClient().request('computerUse.policy.get', { version: 1 }),
+    computerUseHotkeyStatus,
+    computerUsePolicyUpdate: async ({ expectedRevision, policy }) => updateComputerUsePolicy({
+      client: requireClient(), hotkeyReady: computerUseHotkeyStatus, expectedRevision, policy,
+    }),
+    sandboxStatus: async () => requireClient().request('sandbox.status', {}),
+    sandboxHooksList: async () => requireClient().request('sandbox.hooks.list', {}),
+    computerUsePreflight: async () => requireClient().request('computerUse.preflight', { version: 1 }),
+    computerUseEmergencyStop: async () => requireClient().request('computerUse.emergencyStop', { version: 1 }),
+    computerUseActionExecute: async ({ callId, input }) => requireClient().request(
+      'computerUse.action.execute', { version: 1, callId, input },
+    ),
+    runtimePoolStatus: async () => requireClient().request('runtime.pool.status', {}),
+    runtimePoolRelease: async params => requireClient().request('runtime.pool.release', params),
     usageGetSnapshot: async query => requireClient().request('usage.snapshot', query, { timeoutMs: 60_000 }),
     getUsageStats,
     getUsageDaily,
@@ -1762,6 +1827,8 @@ export function createClassicCoreBridge({
     projectBotCreate,
     projectBotEnsureGlobal,
     projectBotNewConversation,
+    projectConversationHandoffPreview,
+    projectConversationHandoffCommit,
     projectBotGlobalPreferencesGet,
     projectBotGlobalPreferencesUpdate,
     refreshGlobalBotPreferences,

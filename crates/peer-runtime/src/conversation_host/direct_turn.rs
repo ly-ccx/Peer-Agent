@@ -131,10 +131,48 @@ impl NativeConversationRuntime {
         let bound_workspace = bot_meta["workspacePath"]
             .as_str()
             .and_then(|path| std::fs::canonicalize(path).ok());
-        if bound_workspace.as_ref() != Some(&workspace)
-            || bot_meta["role"] != "project_agent"
-            || bot_meta["workspaceId"] != options.workspace_id
-        {
+        let external_worker = self.worker_runtime.as_ref().filter(|(identity, _, _)| {
+            identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer
+        });
+        if bot_meta["role"] != "project_agent" || bot_meta["workspaceId"] != options.workspace_id {
+            return Err(HostError("conversation_scope_changed"));
+        }
+        if let Some((identity, workspace_id, _)) = external_worker {
+            let managed = self
+                .home
+                .canonicalize()
+                .map_err(|_| HostError("runtime_checkout_unverified"))?
+                .join("goal-plans/worktrees");
+            let (dev, ino) = peer_store::path_dev_ino(&workspace)
+                .map_err(|_| HostError("runtime_checkout_unverified"))?;
+            if !workspace.starts_with(managed)
+                || !workspace
+                    .join(".git")
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file())
+                || identity.worktree_id.as_deref() != Some(&format!("{dev:x}-{ino:x}"))
+                || identity.attempt_id != options.turn_id
+                || workspace_id != options.workspace_id
+                || meta["role"] != "work_session"
+                || meta["workspaceId"] != options.workspace_id
+                || meta["parentConversationId"] != bot.conversation_id
+                || bound_workspace.as_ref()
+                    != meta["workspacePath"]
+                        .as_str()
+                        .and_then(|path| std::fs::canonicalize(path).ok())
+                        .as_ref()
+                || self.delegated_contract.as_ref().is_none_or(|contract| {
+                    contract.session_id != options.conversation_id
+                        || contract.plan_id.as_deref() != Some(&identity.run_id)
+                })
+            {
+                return Err(HostError("runtime_checkout_unverified"));
+            }
+            self.delegated_write_scope
+                .as_ref()
+                .ok_or(HostError("runtime_checkout_unverified"))?
+                .check_workspace(&workspace)?;
+        } else if bound_workspace.as_ref() != Some(&workspace) {
             return Err(HostError("conversation_scope_changed"));
         }
         let context_binding = binding(&meta)?;
@@ -165,6 +203,11 @@ impl NativeConversationRuntime {
         )?;
         if self.access.follows_bot() {
             providers.add_managed_browser();
+        }
+        if external_worker.is_some()
+            && let Some(scope) = &self.delegated_write_scope
+        {
+            providers.confine_writes(scope.clone());
         }
         for provider in extra_providers {
             providers.register(provider);
@@ -216,6 +259,24 @@ impl NativeConversationRuntime {
         } else {
             store.read_execution_history(options.conversation_id)?
         };
+        use crate::sandbox_runtime::{Action, HookPhase, LifecycleIdentity, RuntimeSandboxFacade};
+        RuntimeSandboxFacade::check_hook(
+            &self.home,
+            LifecycleIdentity {
+                run: options.conversation_id,
+                attempt: options.turn_id,
+                lease: options.host_epoch,
+                effect: options.turn_id,
+            },
+            HookPhase::PreDispatch,
+            crate::sandbox_runtime::digest(workspace.as_os_str().as_encoded_bytes()),
+            Action::Dispatch,
+            cancel,
+        )
+        .map_err(HostError)?;
+        if !(options.holds_lease)() {
+            return Err(HostError("project_host_lease_changed"));
+        }
         let attempt = self
             .live
             .begin(&identity)
@@ -229,13 +290,23 @@ impl NativeConversationRuntime {
             selected_model: None,
             at: &at,
         };
-        let (run, publication) = match store.claim_project_turn_execution(
-            &expected,
-            &intent,
-            options.workspace_id,
-            &bot.conversation_id,
-            recovery.as_ref().map(|proof| &proof.stopped),
-        ) {
+        let claimed = if external_worker.is_some() {
+            store.claim_worker_tool_execution(
+                &expected,
+                &intent,
+                options.workspace_id,
+                &bot.conversation_id,
+            )
+        } else {
+            store.claim_project_turn_execution(
+                &expected,
+                &intent,
+                options.workspace_id,
+                &bot.conversation_id,
+                recovery.as_ref().map(|proof| &proof.stopped),
+            )
+        };
+        let (run, publication) = match claimed {
             Ok(claimed) => claimed,
             Err(error) => {
                 let _ = self.live.close_admission(&identity);
@@ -291,12 +362,12 @@ impl NativeConversationRuntime {
                 cognition_source: None,
                 interactive_user_input,
                 surface: ExecutionSurface::DirectTurn,
-                delegated_contract: None,
+                delegated_contract: external_worker.and(self.delegated_contract.clone()),
                 working_plan_prefix: None,
                 completion_guard_used: false,
                 pending_guard_input: None,
                 delegated_memory: None,
-                delegated_action_gate: None,
+                delegated_action_gate: external_worker.and(self.delegated_action_gate.clone()),
                 delegated_inputs: None,
                 delegated_input_seq: 0,
                 workspace_image_resolver: None,
@@ -327,6 +398,13 @@ impl NativeConversationRuntime {
 }
 
 impl DirectTurnToolExecutor<'_> {
+    pub fn reserve_external_worker(&mut self) -> Result<(), HostError> {
+        if !self.host.managed_worker() {
+            return Err(HostError("runtime_checkout_unverified"));
+        }
+        self.host.reserve_worker_checkout()
+    }
+
     pub fn projection(&self) -> &RuntimeProjection {
         &self.host.projection
     }

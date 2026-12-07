@@ -1897,24 +1897,43 @@ async fn adr152_g05_bot_creates_once_routines_and_delivers_only_nonquiet_result(
         let conversation_store = peer_store::ConversationStore::new(home.path());
         let input_anchor = input_message_id(&input).unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-        loop {
-            if conversation_store
+        let creation_turn = loop {
+            let reply = conversation_store
                 .read_committed(&conversation, None, 4 * 1024 * 1024)
-                .is_ok_and(|snapshot| {
-                    snapshot.history.messages.iter().any(|row| {
+                .ok()
+                .and_then(|snapshot| {
+                    snapshot.history.messages.into_iter().find(|row| {
                         row["kind"] == "agent_reply"
                             && row["content"] == confirmation
                             && row["replyTo"] == json!([input_anchor])
                     })
-                })
-            {
-                break;
+                });
+            if let Some(reply) = reply {
+                break reply["turnId"]
+                    .as_str()
+                    .expect("creation turn ID")
+                    .to_owned();
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "creation turn did not settle before its scheduled run"
+                "creation reply was not committed before its scheduled run"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        // Publishing the reply precedes the durable turn record and release of
+        // the foreground workspace. Do not advance the clock while it is busy.
+        let completion = format!("turn:{creation_turn}");
+        loop {
+            daemon
+                .wait_until(
+                    "presence.changed",
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    |params| params["entityId"] == bot && params["state"] == "done_recent",
+                )
+                .await;
+            if daemon.presence(&bot).await["snapshots"][0]["completionId"] == completion {
+                break;
+            }
         }
         model
             .responses

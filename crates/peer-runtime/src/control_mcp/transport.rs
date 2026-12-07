@@ -1,0 +1,254 @@
+use super::{ControlError, ControlTool, PeerControlMcpServer, tools::empty_arguments};
+use crate::gateway_bridge::loopback::{
+    HttpRequest, HttpResponse, Loopback, bearer, body, json, read_body,
+};
+use http::{Method, Response, StatusCode, header};
+use peer_protocol::{JsonLimits, decode_json_bounded};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+const MAX_MESSAGE: usize = 64 * 1024;
+const PROTOCOL_VERSION: &str = "2025-06-18";
+const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+
+pub struct ControlHttpMount {
+    server: Loopback,
+    control: PeerControlMcpServer,
+}
+
+impl ControlHttpMount {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.server.address
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("http://{}/mcp", self.local_addr())
+    }
+
+    /// Use only in the managed engine's authenticated MCP connection config.
+    pub fn bearer_token(&self) -> &str {
+        self.control.scope.bearer.expose()
+    }
+}
+
+impl Drop for ControlHttpMount {
+    fn drop(&mut self) {
+        self.control.scope.revoked.cancel();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Handshake {
+    #[default]
+    New,
+    Negotiated(&'static str),
+    Ready(&'static str),
+}
+
+impl Handshake {
+    fn version(self) -> Option<&'static str> {
+        match self {
+            Self::New => None,
+            Self::Negotiated(version) | Self::Ready(version) => Some(version),
+        }
+    }
+}
+
+impl PeerControlMcpServer {
+    pub async fn bind_http(&self) -> io::Result<ControlHttpMount> {
+        self.bind_http_scoped(&crate::CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn bind_http_scoped(
+        &self,
+        cancel: &crate::CancellationToken,
+    ) -> io::Result<ControlHttpMount> {
+        let session = Arc::new(Mutex::new(Handshake::New));
+        let control = self.clone();
+        let server = Loopback::bind_scoped(cancel, move |request| {
+            let (control, session) = (control.clone(), session.clone());
+            async move { control.http(request, &session).await }
+        })
+        .await?;
+        Ok(ControlHttpMount {
+            server,
+            control: self.clone(),
+        })
+    }
+
+    /// The launcher supplies a private pipe already bound to the managed
+    /// instance. This transport does not consume a token from the wire.
+    pub async fn serve_stdio<R, W>(&self, mut reader: R, mut writer: W) -> io::Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let session = Mutex::new(Handshake::New);
+        let mut message = Vec::new();
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(());
+            }
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let count = newline.map_or(available.len(), |end| end + 1);
+            if count > MAX_MESSAGE - message.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overlong MCP message",
+                ));
+            }
+            message.extend_from_slice(&available[..count]);
+            reader.consume(count);
+            if newline.is_some() {
+                if let Some(response) = self.rpc(&session, &message).await {
+                    writer.write_all(response.to_string().as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                    writer.flush().await?;
+                }
+                message.clear();
+            }
+        }
+    }
+
+    async fn http(&self, request: HttpRequest, session: &Mutex<Handshake>) -> HttpResponse {
+        let status = |code| {
+            Response::builder()
+                .status(code)
+                .body(body(""))
+                .expect("fixed status")
+        };
+        if request.uri().path() != "/mcp" || request.uri().query().is_some() {
+            return status(StatusCode::NOT_FOUND);
+        }
+        if !bearer(request.headers()).is_some_and(|token| self.scope.bearer.matches(token)) {
+            self.audit(None, "UNAUTHORIZED");
+            return status(StatusCode::UNAUTHORIZED);
+        }
+        if request.method() != Method::POST {
+            let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
+            response
+                .headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            return response;
+        }
+        let negotiated = session.lock().expect("MCP handshake").version();
+        if !self.scope.is_revoked()
+            && request.headers().get(PROTOCOL_HEADER).is_some_and(|value| {
+                let version = value.to_str().ok();
+                !matches!(version, Some(PROTOCOL_VERSION | COMPAT_PROTOCOL_VERSION))
+                    || negotiated.is_some_and(|agreed| version != Some(agreed))
+            })
+        {
+            return status(StatusCode::BAD_REQUEST);
+        }
+        let bytes = match read_body(request.into_body(), MAX_MESSAGE).await {
+            Ok(bytes) => bytes,
+            Err(code) => return status(code),
+        };
+        match self.rpc(session, &bytes).await {
+            Some(value) => json(StatusCode::OK, value),
+            None => status(StatusCode::ACCEPTED),
+        }
+    }
+
+    async fn rpc(&self, session: &Mutex<Handshake>, bytes: &[u8]) -> Option<Value> {
+        let error = |id, code, message| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+        let message = match decode_json_bounded(
+            bytes,
+            JsonLimits {
+                bytes: MAX_MESSAGE,
+                depth: 24,
+                nodes: 8192,
+                string_bytes: MAX_MESSAGE,
+            },
+        ) {
+            Ok(decoded) => decoded.value,
+            Err(_) => return Some(error(Value::Null, -32700, "PARSE_ERROR")),
+        };
+        let id = &message["id"];
+        let notification = message.get("id").is_none();
+        let Some(method) = message["method"].as_str().filter(|_| {
+            message["jsonrpc"] == "2.0"
+                && (notification || id.is_string() || id.is_i64() || id.is_u64())
+        }) else {
+            return Some(error(Value::Null, -32600, "INVALID_REQUEST"));
+        };
+        let fail = |kind: ControlError| error(id.clone(), -32001, kind.code());
+        if self.scope.is_revoked() {
+            self.audit(None, ControlError::ScopeRevoked.code());
+            return (!notification).then(|| fail(ControlError::ScopeRevoked));
+        }
+        if notification {
+            if method == "notifications/initialized" {
+                let mut state = session.lock().expect("MCP handshake");
+                if let Handshake::Negotiated(version) = *state {
+                    *state = Handshake::Ready(version);
+                }
+            }
+            return None;
+        }
+        let handshake = *session.lock().expect("MCP handshake");
+        let params = &message["params"];
+        let result = match method {
+            "initialize" if matches!(handshake, Handshake::New) => {
+                let protocol = match params["protocolVersion"].as_str() {
+                    Some(COMPAT_PROTOCOL_VERSION) => COMPAT_PROTOCOL_VERSION,
+                    Some(_) => PROTOCOL_VERSION,
+                    None => return Some(error(id.clone(), -32602, "INVALID_PARAMS")),
+                };
+                let mut state = session.lock().expect("MCP handshake");
+                if !matches!(*state, Handshake::New) {
+                    return Some(error(id.clone(), -32600, "INVALID_REQUEST"));
+                }
+                *state = Handshake::Negotiated(protocol);
+                json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
+            }
+            "ping" => json!({}),
+            "tools/list" | "tools/call" if !matches!(handshake, Handshake::Ready(_)) => {
+                return Some(error(id.clone(), -32002, "INITIALIZATION_REQUIRED"));
+            }
+            "tools/list" => self.list(),
+            "tools/call" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Call {
+                    name: ControlTool,
+                    #[serde(default = "empty_arguments")]
+                    arguments: Value,
+                }
+                let call = match serde_json::from_value::<Call>(params.clone()) {
+                    Ok(call) => call,
+                    Err(_) => {
+                        self.audit(None, ControlError::InvalidArguments.code());
+                        return Some(fail(ControlError::InvalidArguments));
+                    }
+                };
+                match self.execute(call.name, call.arguments).await {
+                    Ok(result) => {
+                        self.audit(Some(call.name), "RETURNED");
+                        result
+                    }
+                    Err(kind) => {
+                        self.audit(Some(call.name), kind.code());
+                        return Some(fail(kind));
+                    }
+                }
+            }
+            _ => return Some(error(id.clone(), -32601, "METHOD_NOT_FOUND")),
+        };
+        if self.scope.is_revoked() {
+            self.audit(None, ControlError::ScopeRevoked.code());
+            return Some(fail(ControlError::ScopeRevoked));
+        }
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+}

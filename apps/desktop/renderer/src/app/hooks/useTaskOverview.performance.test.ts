@@ -12,11 +12,9 @@ test('TaskOverview hook sends the current conversation scope to main', async () 
   assert.match(source, /conversationId:\s*conversationId \?\? undefined/);
 });
 
-test('ChatSurface no longer mounts TaskOverview; workbench/sidebar own the projection', async () => {
+test('ChatSurface delegates TaskOverview reads to its monitor', async () => {
   const source = await readChatSurface();
-  const sidebar = await readFile(new URL('../../chat/components/SidebarWorkbenchCounts.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /useTaskOverview\(/);
-  assert.match(sidebar, /useTaskOverview\(\{ workspacePath: null, includeTerminal: false \}\)/);
 });
 
 test('TaskOverview hook preserves the previous array when projection contents are unchanged', async () => {

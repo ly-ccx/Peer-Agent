@@ -117,9 +117,38 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, run
           limit: params?.limit,
         }));
     }),
+    owner('computer-use-ipc', (ipc) => {
+      ipc.handle('computer-use:hotkey:status', () => runtime.computerUseHotkeyStatus());
+      ipc.handle('computer-use:policy:get', () => runtime.computerUsePolicyGet());
+      ipc.handle('computer-use:policy:update', (_event, request) => runtime.computerUsePolicyUpdate(request));
+      ipc.handle('computer-use:preflight', () => runtime.computerUsePreflight());
+      ipc.handle('computer-use:emergency-stop', () => runtime.computerUseEmergencyStop());
+      ipc.handle('computer-use:action:execute', (_event, request) => runtime.computerUseActionExecute(request));
+    }),
+    owner('sandbox-ipc', (ipc) => {
+      ipc.handle('sandbox:status', () => runtime.sandboxStatus());
+      ipc.handle('sandbox:hooks:list', () => runtime.sandboxHooksList());
+    }),
     owner('runtime-ipc', (ipc) => {
-      ipc.handle('runtime:list', () => runtime.list());
-      ipc.handle('runtime:probe', (_event, params) => runtime.probe(params));
+      ipc.handle('runtime:list', () => runtime.runtimeList());
+      ipc.handle('runtime:manifests:list', () => runtime.runtimeManifestsList());
+      ipc.handle('runtime:instances:list', () => runtime.runtimeInstancesList());
+      ipc.handle('runtime:instances:upsert', (_event, params) => runtime.runtimeInstancesUpsert(params));
+      ipc.handle('runtime:instances:delete', (_event, params) => runtime.runtimeInstancesDelete(params));
+      ipc.handle('runtime:instances:set-default', (_event, params) => runtime.runtimeInstancesSetDefault(params));
+      ipc.handle('runtime:instances:probe', (_event, params) => runtime.runtimeInstancesProbe(params));
+      ipc.handle('runtime:probe', (_event, params) => runtime.runtimeProbe(params));
+      ipc.handle('runtime:pool:status', () => runtime.runtimePoolStatus());
+      ipc.handle('runtime:pool:release', (_event, params) => runtime.runtimePoolRelease(params));
+    }),
+
+    owner('daemon-remote-access-ipc', (ipc) => {
+      ipc.handle('daemon-remote-access:status', () => runtime.remoteAccessStatus());
+      ipc.handle('daemon-remote-access:set-config', (_event, params) => runtime.remoteAccessSetConfig(params));
+      ipc.handle('daemon-remote-access:create-pairing', () => runtime.remoteAccessCreatePairing());
+      ipc.handle('daemon-remote-access:confirm-pairing', (_event, params) => runtime.remoteAccessConfirmPairing(params));
+      ipc.handle('daemon-remote-access:list-devices', () => runtime.remoteAccessListDevices());
+      ipc.handle('daemon-remote-access:revoke-device', (_event, params) => runtime.remoteAccessRevokeDevice(params));
     }),
     owner('usage-ipc', (ipc) => {
       ipc.handle('usage:snapshot', (_event, query = {}) => usagePorts.snapshot(query));

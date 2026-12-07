@@ -133,6 +133,13 @@ export async function measureTyping(desktop, name) {
 
 export async function inspectSidebar(page, name) {
   await chooseBot(page, name);
+  const header = page.locator('.bot-main-head');
+  const actions = header.locator('.bot-profile');
+  await header.locator('.bot-work-panel-toggle').waitFor();
+  assert.equal(await actions.count(), 3);
+  await header.locator('.bot-cap-trigger').waitFor();
+  await header.getByRole('button', { name: '工作区', exact: true }).waitFor();
+  const headerActions = await actions.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')));
   const sidebar = page.locator('.bot-column');
   const bounds = locator => locator.evaluate(el => {
     const box = el.getBoundingClientRect();
@@ -152,7 +159,7 @@ export async function inspectSidebar(page, name) {
   assert.deepEqual(after, before);
   assert.equal(after.pinArea.overflow, 0);
   assert.equal(after.toolbar.overflow, 0);
-  return { expanded: before, collapsed, restored: after };
+  return { expanded: before, collapsed, restored: after, headerActions };
 }
 
 export function readContrast(elements) {
@@ -229,6 +236,9 @@ async function usageModal(page, capture, record) {
     contentWidth: el.querySelector('.usage-quota-content').getBoundingClientRect().width,
   }));
   assert.ok(record.modalGeometry.overflow.every(px => px <= 0), JSON.stringify(record.modalGeometry));
+  record.modalContrast = await modal.locator('.usage-quota-chart-headline strong, [role=tooltip] strong')
+    .evaluateAll(readContrast);
+  validateContrast(record.modalContrast);
   await capture('usage-dialog-expanded');
   await page.keyboard.press('Escape');
   await modal.waitFor({ state: 'hidden' });
@@ -237,22 +247,27 @@ async function usageModal(page, capture, record) {
 
 async function settingsTabs(page, record) {
   await page.locator('.bot-settings-button').click();
-  const tabs = page.locator('.settings-nav-group:has(> h2) .settings-nav-item');
-  await tabs.first().waitFor();
-  const expected = await tabs.allTextContents();
-  assert.ok(expected.length >= 13, JSON.stringify(expected));
+  const groups = page.locator('.settings-nav-group');
+  await groups.first().waitFor();
+  const sections = await groups.evaluateAll(rows => rows.map(row =>
+    [...row.querySelectorAll('[data-settings-section]')].map(tab => tab.getAttribute('data-settings-section'))));
+  assert.deepEqual(sections, [
+    ['general', 'appearance', 'instructions', 'shortcuts'],
+    ['runtimes', 'providers', 'routing', 'usage'],
+    ['rules', 'remote'],
+    ['updates', 'archived'],
+  ]);
   record.tabs = [];
-  for (const name of expected) {
-    const tab = page.locator('.settings-nav-item').getByText(name.trim(), { exact: true });
+  for (const section of sections.flat()) {
+    const tab = page.locator(`[data-settings-section="${section}"]`);
+    const name = (await tab.innerText()).trim();
     await tab.click();
-    await page.waitForFunction(label => [...document.querySelectorAll('.settings-nav-item[aria-current="page"]')]
-      .some(el => el.textContent.trim() === label), name.trim());
+    await page.locator(`[data-settings-section="${section}"][aria-current="page"]`).waitFor();
     const content = page.locator('.settings-content');
     await page.waitForFunction(() => document.querySelector('.settings-content')?.innerText.trim().length > 0);
-    record.tabs.push({ name: name.trim(), heading: (await content.locator('h1,h2,h3').allTextContents())[0] ?? null });
-
+    record.tabs.push({ name, heading: (await content.locator('h1,h2,h3').allTextContents())[0] ?? null });
   }
-  await page.locator('.settings-nav-item').getByText('使用统计', { exact: true }).click();
+  await page.locator('[data-settings-section="usage"]').click();
 }
 
 async function usageBreakdown(page, record, { narrow = false } = {}) {
@@ -318,59 +333,112 @@ async function usageBreakdown(page, record, { narrow = false } = {}) {
 }
 
 async function runtimeSettings(page, capture, record, codexVersion) {
-  await page.locator('.settings-nav-item').getByText('服务商', { exact: true }).click();
+  await page.locator('[data-settings-section="providers"]').click();
+  await page.getByRole('heading', { name: '模型提供商', exact: true }).waitFor();
+  assert.equal(await page.locator('.llm-runtime-engines, .llm-runtime-card').count(), 0);
+  record.providersSeparated = true;
+  await page.locator('[data-settings-section="runtimes"]').click();
   const engines = page.locator('.llm-runtime-engines');
   await engines.getByRole('button', { name: '检测全部', exact: true }).click();
-  const codex = engines.locator('.llm-runtime-card').filter({ hasText: 'Codex CLI' });
-  await codex.locator('.llm-runtime-status[data-state]:not([data-state="checking"])').waitFor();
-  // The action and all resulting statuses come from the packaged preload and Core.
-  await engines.getByRole('button', { name: '检测全部', exact: true }).waitFor();
-  await page.waitForFunction(() => !document.querySelector('.llm-runtime-engines .llm-runtime-status[data-state="checking"]'));
+  const codex = engines.locator('[data-runtime-instance="codex-default"]');
+  const openCode = engines.locator('[data-runtime-instance="opencode-default"]');
+  await codex.locator('.llm-runtime-status[data-state="ready"]').waitFor();
+  await openCode.locator('.llm-runtime-status[data-state="ready"]').waitFor();
+  await codex.click();
   record.text = await engines.innerText();
   record.contrast = await engines.locator('.llm-runtime-status[data-state="ready"]').evaluateAll(readContrast);
-  await capture('settings-runtime-finder-path');
   assert.match(await codex.innerText(), /就绪\s*·\s*v[\d.]+/);
   assert.ok((await codex.innerText()).includes(codexVersion));
   assert.match(await codex.innerText(), /订阅与账本/);
   assert.doesNotMatch(record.text, /额度来源\s*·\s*(combined|api_ledger|subscription|log)\b/);
   validateContrast(record.contrast);
+  record.manifests = await page.evaluate(() => window.peerAgent.runtimeManifestsList());
+  assert.ok(record.manifests.manifests.length >= 11);
+  const probeStarted = performance.now();
+  record.openCode = await page.evaluate(() => window.peerAgent.runtimeInstancesProbe({ instanceId: 'opencode-default' }));
+  record.openCodeProbeMs = performance.now() - probeStarted;
+  assert.equal(record.openCode.probes[0]?.admitted, true, JSON.stringify(record.openCode));
+  assert.ok(record.openCode.probes[0].installationPath);
+  assert.match(record.openCode.probes[0].version, /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
+  await capture('settings-runtime-finder-path');
+
+  const connect = engines.getByRole('button', { name: '接入', exact: true });
+  if (await connect.isVisible()) {
+    await connect.click();
+    await page.getByRole('button', { name: '保存并检测', exact: true }).click();
+    await engines.getByRole('button', { name: '编辑', exact: true }).waitFor();
+    await codex.locator('.llm-runtime-status[data-state="ready"]').waitFor();
+  }
+
+  const receipt = await page.evaluate(async () => {
+    const api = window.peerAgent;
+    const snapshot = await api.runtimeInstancesList();
+    const seed = [...snapshot.instances, ...snapshot.discoveredInstances].find(row => row.instanceId === 'opencode-default');
+    if (!seed) throw Error('OpenCode was not discovered through the Desktop runtime API');
+    const { instanceId: _, builtin: _builtin, createdAt: _createdAt, updatedAt: _updatedAt, ...settings } = seed;
+    const instance = { ...settings, instanceId: 'opencode-release-clone', displayName: 'OpenCode release smoke clone' };
+    const saved = await api.runtimeInstancesUpsert({ instance, expectedRevision: snapshot.revision });
+    if (!saved.ok) return { saved };
+    const conflict = await api.runtimeInstancesUpsert({ instance, expectedRevision: snapshot.revision });
+    const deletion = await api.runtimeInstancesDelete({ instanceId: instance.instanceId, expectedRevision: saved.value.revision });
+    const release = await api.runtimePoolRelease({ all: true });
+    return { saved, conflict, deletion, release };
+  });
+  assert.equal(receipt.saved.ok, true, JSON.stringify(receipt));
+  assert.equal(receipt.conflict?.code, 'RUNTIME_INSTANCE_REVISION_CONFLICT');
+  assert.equal(receipt.deletion?.ok, true, JSON.stringify(receipt));
+  assert.deepEqual(receipt.release, { releasedCount: 0, skippedBusyCount: 0 });
+  record.instances = { clone: receipt.saved.value.instance.instanceId, conflict: receipt.conflict.code,
+    deleted: receipt.deletion.ok, pool: receipt.release };
 }
 
-async function selectCodex(page) {
-  const trigger = page.locator('.bot-composer-runtime-picker button').first();
-  await trigger.click();
-  const menu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
-  await menu.getByRole('option', { name: /Codex CLI.*就绪/ }).click();
-  await page.locator('.bot-composer-runtime.has-override').waitFor();
+async function openCodexConversation(page, workspaceId) {
+  const projectThreads = () => page.evaluate(async workspace => {
+    const rows = await window.peerAgent.conversationsList({ roles: ['project_agent'], includeMessageCount: false });
+    return rows.filter(row => row.workspaceId === workspace).map(row => row.id);
+  }, workspaceId);
+  const existing = new Set(await projectThreads());
+  await page.locator('.bot-locked-runtime .pa-dropdown-trigger').click();
+  await page.getByRole('option', { name: /^使用其他引擎新开空白对话/ }).click();
+  const dialog = page.getByRole('dialog', { name: '新开空白对话' });
+  await dialog.getByRole('button', { name: '目标执行引擎' }).click();
+  await page.getByRole('option', { name: /^Codex CLI/ }).click();
+  await dialog.getByRole('button', { name: '创建空白对话' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  await page.locator('.bot-composer-runtime-picker .pa-dropdown-trigger').getByText('Codex CLI', { exact: true }).waitFor();
+  const created = (await projectThreads()).filter(id => !existing.has(id));
+  assert.equal(created.length, 1, JSON.stringify(created));
+  return created[0];
 }
 
-export async function submitCodexFromComposer(page, name, model, text) {
-  await chooseBot(page, name);
-  await selectCodex(page);
+export async function submitCodexFromComposer(page, model, text) {
   await page.getByRole('button', { name: /^引擎模型:/ }).click();
   await page.locator('.model-selection-popover').getByRole('option', { name: model, exact: true }).click();
   const editor = page.locator(composer);
   await editor.fill(text);
   await editor.press('Enter');
+  await page.locator('.bot-locked-runtime').getByRole('button', { name: /^Codex CLI.*已锁定/ }).waitFor();
 }
 
-async function composerSurface(page, name, input, capture, record) {
-  await chooseBot(page, name);
+async function composerSurface(page, name, workspaceId, input, capture, record) {
+  await chooseBot(page, name, { verifyHistory: true });
+  assert.equal(await page.locator(composer).inputValue(), input);
+  record.conversationId = await openCodexConversation(page, workspaceId);
   const editor = page.locator(composer);
-  if ((await editor.inputValue()) !== input) await editor.fill(input);
+  assert.equal(await editor.inputValue(), '');
+  await editor.fill(input);
   const picker = page.locator('.bot-composer-runtime-picker button').first();
   await picker.click();
   const menu = page.locator('.bot-composer-runtime-picker .pa-dropdown-list:visible, .bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
-  const codex = menu.getByRole('option', { name: /Codex CLI.*就绪/ });
+  const codex = menu.getByRole('option', { name: /^Codex CLI/ });
   const claude = menu.getByRole('option', { name: /Claude Code/ });
   await codex.waitFor();
   record.claude = await claude.innerText();
   record.claudeDisabled = await claude.getAttribute('aria-disabled');
   assert.equal(record.claudeDisabled, 'true');
-  assert.match(record.claude, /未.*检测到 CLI|尚未验证|仅探针|不可用/);
+  assert.match(record.claude, /未.*检测到 CLI|尚未检测|尚未验证|仅探测|不可用/);
   await codex.click();
-  await page.locator('.bot-composer-runtime.has-override').waitFor();
-  assert.match(await picker.innerText(), /Codex CLI/);
+  await picker.getByText('Codex CLI', { exact: true }).waitFor();
   assert.equal(await editor.inputValue(), input);
   const model = page.getByRole('button', { name: /^引擎模型:/ });
   record.hitTarget = await model.evaluate(el => {
@@ -388,18 +456,38 @@ async function composerSurface(page, name, input, capture, record) {
   await page.keyboard.press('Escape');
   await picker.click();
   await menu.waitFor();
+  record.contrast = await menu.locator('[role=option]:not([aria-disabled=true])').evaluateAll(readContrast);
+  validateContrast(record.contrast);
   await capture('chat-composer-runtime');
   await page.keyboard.press('Escape');
-  await page.locator('.bot-composer-runtime-clear').click();
-  assert.equal(await page.locator('.bot-composer-runtime.has-override').count(), 0);
+  await picker.click();
+  await menu.getByRole('option', { name: /^Peer 内置引擎/ }).click();
+  await picker.getByText('Peer 内置引擎', { exact: true }).waitFor();
+  assert.equal(await page.locator('.bot-composer-runtime-clear').count(), 0);
   assert.equal(await editor.inputValue(), input);
+  await picker.click();
+  await codex.click();
+  await picker.getByText('Codex CLI', { exact: true }).waitFor();
 }
 
-export async function captureDesktopTheme({ desktop, theme, name, input, codexVersion, screenshot, record, check }) {
+export async function captureDesktopTheme({ desktop, theme, name, workspaceId, input, codexVersion, screenshot, record, check }) {
   const { app, page, cdp } = desktop;
   await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+  const focus = await page.evaluate(() => {
+    const styles = getComputedStyle(document.documentElement);
+    return ['--ui-focus-color', '--ui-focus-glow', '--ui-focus-ring']
+      .map(token => [token, styles.getPropertyValue(token).trim()]);
+  });
+  record.focus = Object.fromEntries(focus);
+  await check(3, theme + ' neutral focus', async () => {
+    for (const [token, value] of focus) {
+      const channels = /^rgba\((\d+),\s*(\d+),\s*(\d+),/.exec(value)?.slice(1).map(Number);
+      assert.ok(channels && Math.max(...channels) - Math.min(...channels) <= 7, token + ' ' + value);
+    }
+  });
   const capture = async name => {
-    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win => win.isVisible())), false);
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()
+      .some(win => win.isVisible() || win.isFocused())), false);
     const viewport = await page.evaluate(async () => {
       await document.fonts.ready;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -424,9 +512,7 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
     await usageBreakdown(page, record.usage);
   });
   await check(3, theme, () => runtimeSettings(page, capture, record.runtime, codexVersion));
-  await check(6, theme, () => composerSurface(page, name, input, capture, record.composer));
   await check(3, theme, async () => {
-    await page.locator('.bot-settings-button').click();
     await page.locator('.settings-nav-item').getByText('使用统计', { exact: true }).click();
     const viewport = await page.evaluate(() => ({
       width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, mobile: false,
@@ -436,8 +522,8 @@ export async function captureDesktopTheme({ desktop, theme, name, input, codexVe
       await usageBreakdown(page, record.usage, { narrow: true });
     } finally {
       await cdp.send('Emulation.clearDeviceMetricsOverride');
-      await page.reload();
       await page.waitForFunction(width => innerWidth === width, viewport.width);
     }
   });
+  await check(6, theme, () => composerSurface(page, name, workspaceId, input, capture, record.composer));
 }

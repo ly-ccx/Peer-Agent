@@ -26,7 +26,7 @@ test('log URLs never become confirmed listeners, terminal tasks hide previous po
 });
 test('background runs share one App reader and render only in the current conversation monitor', () => {
   const entry = readFileSync(new URL('./GlobalBackgroundTasksButton.tsx', import.meta.url), 'utf8');
-  const sidebar = readFileSync(new URL('../chat/components/Sidebar.tsx', import.meta.url), 'utf8');
+  const sidebar = readFileSync(new URL('../project-agent/BotListShell.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(sidebar, /GlobalBackgroundTasksButton/);
   const header = readFileSync(new URL('../chat/components/thread/ChatHeader.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(header, /GlobalBackgroundTasksButton|BackgroundRuntimePanel/);
@@ -43,9 +43,4 @@ test('background runs share one App reader and render only in the current conver
   assert.match(chatSurface, /<div className="chat-workspace">[\s\S]*<TaskMonitorRailView/);
   assert.match(chatSurface, /chat-surface--with-monitor/);
   assert.doesNotMatch(workbench, /TaskMonitorRailView|workbench-view--monitor|id:\s*'monitor'/);
-  for (const page of ['HomePage', 'GlobalWorkbenchPage']) {
-    const source = readFileSync(new URL(`../app/pages/${page}.tsx`, import.meta.url), 'utf8');
-    assert.doesNotMatch(source, /openBackgroundThread/);
-    assert.match(source, /(?:item|i)\.source !== 'shell_background'/);
-  }
 });

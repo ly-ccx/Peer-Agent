@@ -182,6 +182,18 @@ pub(crate) fn decode(
     }
     Ok(Some(run))
 }
+/// Core-created sibling threads share the primary Bot's workspace policy.
+pub fn is_project_direct_conversation(metadata: &Value, workspace: &str, root: &str) -> bool {
+    metadata["role"] == "project_agent"
+        && metadata["workspaceId"] == workspace
+        && metadata["parentConversationId"].is_null()
+        && if metadata["id"] == root {
+            matches!(metadata["mode"].as_str(), Some("project_agent" | "chat"))
+        } else {
+            metadata["directConversationRoot"] == root && metadata["mode"] == "project_agent"
+        }
+}
+
 impl ConversationStore {
     pub fn read_conversation_execution(
         &self,
@@ -242,16 +254,38 @@ impl ConversationStore {
             expected,
             intent,
             recovery_from,
-            Some((workspace, bot_conversation)),
+            Some((workspace, bot_conversation, false)),
             None,
         )
     }
+
+    /// The supervisor owns the work session and verifies the actual checkout.
+    /// This writer rechecks the recorded Bot ownership while taking the claim.
+    pub fn claim_worker_tool_execution(
+        &self,
+        expected: &HistorySnapshot,
+        intent: &NewConversationExecution<'_>,
+        workspace: &str,
+        bot_conversation: &str,
+    ) -> Result<
+        (ConversationExecutionToken, ConversationMetadataPublication),
+        ConversationClaimFailure,
+    > {
+        self.claim_execution(
+            expected,
+            intent,
+            None,
+            Some((workspace, bot_conversation, true)),
+            None,
+        )
+    }
+
     fn claim_execution(
         &self,
         expected: &HistorySnapshot,
         intent: &NewConversationExecution<'_>,
         stopped: Option<&ConversationExecution>,
-        project: Option<(&str, &str)>,
+        project: Option<(&str, &str, bool)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<
         (ConversationExecutionToken, ConversationMetadataPublication),
@@ -275,19 +309,20 @@ impl ConversationStore {
                 return Err(StoreError::StreamStateInvalid);
             }
             let mut metadata = records.row.metadata.clone();
-            let scope_matches = if let Some((workspace, bot)) = project {
+            let scope_matches = if let Some((workspace, bot, worker)) = project {
                 let role = metadata["role"].as_str();
                 let mode = metadata["mode"].as_str();
-                let bound = match role {
-                    Some("project_agent") => {
-                        // Desktop's compatibility host created the same bound Bot as chat.
-                        id == bot
-                            && metadata["parentConversationId"].is_null()
-                            && matches!(mode, Some("project_agent" | "chat"))
+                let bound = match (worker, role) {
+                    (true, Some("work_session")) => {
+                        metadata["parentConversationId"] == bot && mode == Some("goal")
                     }
-                    Some("matter_thread" | "group_speaker" | "bus_delivery" | "routine_run") => {
-                        metadata["parentConversationId"] == bot && mode == Some("project_agent")
+                    (false, Some("project_agent")) => {
+                        is_project_direct_conversation(&metadata, workspace, bot)
                     }
+                    (
+                        false,
+                        Some("matter_thread" | "group_speaker" | "bus_delivery" | "routine_run"),
+                    ) => metadata["parentConversationId"] == bot && mode == Some("project_agent"),
                     _ => false,
                 };
                 bound

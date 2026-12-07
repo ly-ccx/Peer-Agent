@@ -63,6 +63,7 @@ mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
+mod external_worker;
 mod runtime_identity;
 mod verification;
 mod worktree_lifecycle;
@@ -253,6 +254,11 @@ fn derive_status_fields(
     runner_blocked_reason: Option<&str>,
     runner_waiting_on_user: bool,
 ) -> String {
+    if phase == Some("awaiting_outcome")
+        && runner_blocked_reason == Some("execution_outcome_unknown")
+    {
+        return "awaiting_outcome".to_owned();
+    }
     if plan_status == "cancelled" || cancel_phase == Some("completed") {
         return "cancelled".to_owned();
     }
@@ -553,6 +559,7 @@ pub struct SpawnSessionRequest {
     pub isolation: String,
     pub target_repo: Option<String>,
     pub base_ref: Option<String>,
+    pub runtime_spec: Option<peer_protocol::runtime_harness::WorkerRuntimeSpec>,
     pub worker_model_selection: Value,
 }
 
@@ -1874,7 +1881,7 @@ impl SessionSupervisor {
     /// The projection cache is stamped by the catalog and plan directory.
     /// Canonical writes publish both by replacement. Direct command lookups
     /// continue through the supervisor's existing fresh reads.
-    pub(crate) fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+    pub fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
             Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,
@@ -2488,7 +2495,7 @@ impl SessionSupervisor {
 
     fn spawn_session_impl(
         &self,
-        req: SpawnSessionRequest,
+        mut req: SpawnSessionRequest,
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
@@ -2528,7 +2535,50 @@ impl SessionSupervisor {
                 "successCriteria must contain between 1 and 8 items",
             ));
         }
+        let previous = req
+            .supersedes
+            .as_deref()
+            .and_then(|session| self.find_plan_by_session(&req.workspace_id, session));
+        let mut runtime_handoff = None;
+        if let Some(previous) = &previous {
+            if external_worker::external(previous)
+                && (previous["delegationOrigin"]["runtimeOutcome"] == "unknown"
+                    || derive_session_status(previous) == "awaiting_outcome")
+            {
+                return Err(ProjectError::code("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
+            }
+            if let Some(requested) = &req.runtime_spec {
+                runtime_handoff =
+                    self.prepare_session_runtime_handoff(&req.workspace_id, previous, requested)?;
+            } else if let Some(binding) =
+                previous["delegationOrigin"]["workerRuntimeSelection"].get("binding")
+                && let Some(id) = binding["instanceId"].as_str()
+            {
+                req.runtime_spec = Some(peer_protocol::runtime_harness::WorkerRuntimeSpec {
+                    instance_id: id.to_owned(),
+                    model: binding["model"].as_str().map(str::to_owned),
+                    effort: binding["effort"].as_str().map(str::to_owned),
+                });
+            }
+        }
+        if let Some(handoff) = &runtime_handoff
+            && handoff.commit.is_some()
+        {
+            if req.target_repo.is_some() && req.target_repo != handoff.repo_key {
+                return Err(ProjectError::code("HANDOFF_WORKTREE_SCOPE_CHANGED"));
+            }
+            req.target_repo.clone_from(&handoff.repo_key);
+        }
         self.check_delegation_capabilities(&req)?;
+        let selection = self.resolve_worker_selection(
+            &req.workspace_id,
+            req.runtime_spec.as_ref(),
+            req.read_only,
+        )?;
+        let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
+        if external && req.isolation == "none" {
+            return Err(ProjectError::code("runtime_worker_worktree_required"));
+        }
         let at = now_iso();
 
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
@@ -2556,6 +2606,23 @@ impl SessionSupervisor {
                 binding
             } else if let Some(commit) = matter
                 .as_ref()
+                .and_then(|(binding, _)| binding.handoff_commit.as_deref())
+                .or_else(|| {
+                    runtime_handoff
+                        .as_ref()
+                        .and_then(|handoff| handoff.commit.as_deref())
+                })
+            {
+                self.worktrees.bind(
+                    &plan_id,
+                    &req.workspace_path,
+                    &req.title,
+                    "worktree",
+                    req.target_repo.as_deref(),
+                    Baseline::Handoff(commit),
+                )
+            } else if let Some(commit) = matter
+                .as_ref()
                 .and_then(|(binding, _)| binding.review_commit.as_deref())
             {
                 self.worktrees.bind(
@@ -2565,6 +2632,15 @@ impl SessionSupervisor {
                     &req.isolation,
                     req.target_repo.as_deref(),
                     Baseline::Frozen(commit),
+                )
+            } else if external || (req.runtime_spec.is_some() && req.isolation == "worktree") {
+                self.worktrees.bind(
+                    &plan_id,
+                    &req.workspace_path,
+                    &req.title,
+                    "worktree",
+                    req.target_repo.as_deref(),
+                    Baseline::Named(req.base_ref.as_deref()),
                 )
             } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
                 let mut binding = self.worktrees.bind(
@@ -2633,14 +2709,19 @@ impl SessionSupervisor {
             memory_query.push(' ');
             memory_query.push_str(path);
         }
-        let snapshot = crate::memory::worker::freeze(
-            &self.data_home,
-            &req.workspace_id,
-            &req.workspace_path,
-            &memory_query,
-            &plan_id,
-            &session_id,
-        )?;
+        let snapshot =
+            if selection.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer {
+                crate::memory::worker::freeze(
+                    &self.data_home,
+                    &req.workspace_id,
+                    &req.workspace_path,
+                    &memory_query,
+                    &plan_id,
+                    &session_id,
+                )?
+            } else {
+                None
+            };
         // Append the delegated brief as the opening user message in the child conversation.
         self.conversations.append_message_idempotent(
             &session_id,
@@ -2701,7 +2782,13 @@ impl SessionSupervisor {
         } else {
             "accepted"
         };
-        let model_selection = canonical_model_selection_snapshot(&req.worker_model_selection, &at);
+        let model_selection = canonical_model_selection_snapshot(
+            selection
+                .model_selection
+                .as_ref()
+                .unwrap_or(&req.worker_model_selection),
+            &at,
+        );
         let declared_caps: Vec<String> = {
             let mut seen = HashSet::new();
             req.required_capabilities
@@ -2739,15 +2826,33 @@ impl SessionSupervisor {
             "depth": 1,
             "parentCoordinationMaxRounds": self.parent_question_round_limit(&req.workspace_id),
             "modelSelection": model_selection,
+            "initialAttemptId": uuid::Uuid::new_v4().to_string(),
         });
+        if let Some(runtime_spec) = &req.runtime_spec {
+            origin["runtimeSpec"] = json!(runtime_spec);
+        }
+        if req.runtime_spec.is_some()
+            || profile
+                .as_ref()
+                .is_some_and(|p| p.runtime_binding.is_some())
+        {
+            origin["runtimeOverride"] = json!(selection.binding);
+        }
+        origin["workerRuntimeSelection"] = json!(selection);
         if let Some(handoff) = handoff {
             origin["directHandoff"] = json!(handoff);
+        }
+        if let Some(handoff) = &runtime_handoff {
+            origin["contextHandoffPack"] = json!(handoff.pack);
         }
         if let Some((binding, require_verifier)) = &matter {
             binding.apply(&mut origin);
             if *require_verifier {
                 origin["requireIndependentVerifier"] = true.into();
             }
+        }
+        if external {
+            origin["requireIndependentVerifier"] = true.into();
         }
         if let Some(dispatch) = dispatch.as_ref() {
             if !blocked {
@@ -2869,6 +2974,14 @@ impl SessionSupervisor {
             &session_id,
             json!({"planId": plan_id, "title": req.title, "phase": plan["delegationOrigin"]["phase"]}),
         );
+        if let Some(handoff) = runtime_handoff {
+            self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
+                "sourceSessionId":handoff.source_session, "sourceAttemptId":handoff.pack.source_attempt_id,
+                "sourceRuntimeInstanceId":handoff.pack.source_runtime_instance_id,
+                "targetRuntimeInstanceId":plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["instanceId"],
+                "runId":plan_id, "attemptId":plan["delegationOrigin"]["initialAttemptId"],
+            }));
+        }
         Ok(self.summarize(&plan))
     }
 
@@ -3141,7 +3254,7 @@ impl SessionSupervisor {
         Box::pin(self.run_session_episode_with_verifier_owned(
             workspace_id,
             session_id,
-            worker_model,
+            Some(worker_model),
             verifier_model,
             permission,
             None,
@@ -3157,7 +3270,7 @@ impl SessionSupervisor {
         &self,
         workspace_id: &str,
         session_id: &str,
-        worker_model: &NativeModel,
+        worker_model: Option<&NativeModel>,
         verifier_model: Option<&NativeModel>,
         permission: &mut impl PermissionInput,
         mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
@@ -3224,8 +3337,53 @@ impl SessionSupervisor {
                 context_accounting: json!({}),
             });
         };
+        if !owns_lease() {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        use peer_runtime::sandbox_runtime::{
+            Action, HookPhase, LifecycleIdentity, RuntimeSandboxFacade, digest,
+        };
+        let generation = plan["executionGeneration"].to_string();
+        let dispatch_digest = digest(plan["deliveryBinding"].to_string().as_bytes());
+        let pre_dispatch = RuntimeSandboxFacade::check_hook(
+            &self.data_home,
+            LifecycleIdentity {
+                run: &plan_id,
+                attempt: session_id,
+                lease: &generation,
+                effect: session_id,
+            },
+            HookPhase::PreDispatch,
+            dispatch_digest,
+            Action::Dispatch,
+            cancel,
+        );
+        if let Err(error) = pre_dispatch {
+            let error = peer_runtime::capability::CapabilityError(error);
+            self.record_episode_error(&plan_id, &plan, &owns_lease, cancel.is_cancelled(), error)?;
+            return Err(error.into());
+        }
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
-        let (outcome, worker_conv_id) = if is_legacy_coordinated {
+        let (outcome, worker_conv_id) = if external_worker::external(&plan)
+            && !is_legacy_coordinated
+        {
+            if verifier_model.is_none() {
+                return Err(ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"));
+            }
+            let outcome = Box::pin(self.run_external_worker(
+                &plan,
+                workspace_id,
+                session_id,
+                permission,
+                cancel,
+                &owns_lease,
+            ))
+            .await?;
+            if matches!(outcome.status, "awaiting_outcome" | "queued") {
+                return Ok(outcome);
+            }
+            (outcome, Some(session_id.to_owned()))
+        } else if is_legacy_coordinated {
             let outcome = match execute_plan(
                 &self.data_home,
                 &plan_id,
@@ -3249,6 +3407,8 @@ impl SessionSupervisor {
             };
             (outcome, None)
         } else {
+            let worker_model =
+                worker_model.ok_or_else(|| ProjectError::code("WORKER_MODEL_UNAVAILABLE"))?;
             let target_ws = match plan["targetWorkspacePath"]
                 .as_str()
                 .or_else(|| plan["originWorkspacePath"].as_str())
@@ -3451,10 +3611,27 @@ impl SessionSupervisor {
                 extra_providers.push(Box::new(worktree::TaskCommitProvider::new(
                     self.worktrees.clone(),
                     plan["deliveryBinding"].clone(),
+                    &frozen_runtime,
                 )));
             }
             let mut context_extensions: Vec<Value> = Vec::new();
             let origin = &plan["delegationOrigin"];
+            if let Some(pack) = origin.get("contextHandoffPack")
+                && origin["followUpEpoch"].as_u64().unwrap_or(0) == 0
+            {
+                let pack = serde_json::from_value(pack.clone())
+                    .map_err(|_| ProjectError::code("HANDOFF_PACK_INVALID"))?;
+                let content = peer_runtime::context_handoff::context_handoff_prompt(&pack)
+                    .map_err(ProjectError::code)?;
+                context_extensions.push(json!({
+                    "id":"cross-runtime-handoff",
+                    "title":"Peer Core runtime handoff",
+                    "sourceKind":"runtime",
+                    "trust":"untrusted",
+                    "layer":"L7_CONTINUITY",
+                    "content":content,
+                }));
+            }
             let follow_up = origin["followUpPrompt"].as_str();
             let follow_up_handoff = serde_json::from_value(origin["followUpDirectHandoff"].clone())
                 .ok()
@@ -3602,6 +3779,12 @@ impl SessionSupervisor {
                     .map(crate::direct_handoff::task_text)
                     .map(str::to_owned),
                 turn_budget: effective_max_turns,
+                runtime_spec: origin
+                    .get("runtimeSpec")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ProjectError::code("invalid_runtime_binding"))?,
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
@@ -4110,7 +4293,9 @@ impl SessionSupervisor {
                     self.write_plan(&updated)?;
                     let started = updated.clone();
                     drop(transition.take());
-                    let vmodel = verifier_model.unwrap_or(worker_model);
+                    let vmodel = verifier_model
+                        .or(worker_model)
+                        .ok_or_else(|| ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"))?;
                     self.verify_plan(
                         &mut updated,
                         &mut ev_refs,
@@ -5265,6 +5450,15 @@ impl SessionSupervisor {
                     self.inbox
                         .append(workspace_id, std::slice::from_ref(event))?;
                 }
+                if external_worker::external(plan)
+                    && plan["delegationOrigin"]["phase"] == "running"
+                    && crate::session_projection::frozen_runtime_identity(plan).is_some()
+                {
+                    external_worker::mark_unknown(plan);
+                    self.write_plan(plan)?;
+                    recovered += 1;
+                    continue;
+                }
                 if self.recover_worktree_lifecycle(workspace_id, plan)? {
                     recovered += 1;
                     continue;
@@ -5540,6 +5734,7 @@ mod tests {
                     isolation: "none".into(),
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({
                         "providerId": "env", "modelProviderId": "worker-config",
                         "modelId": "worker-model", "family": "openai", "reasoningEffort": "high",
@@ -6018,6 +6213,7 @@ mod tests {
                     supersedes: None,
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({ "modelProviderId": "m-1" }),
                 },
                 true,
@@ -6110,6 +6306,7 @@ mod tests {
                     supersedes: None,
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({ "modelProviderId": "m-1" }),
                 },
                 true,
@@ -6171,6 +6368,7 @@ mod tests {
                     supersedes: None,
                     target_repo: None,
                     base_ref: None,
+                    runtime_spec: None,
                     worker_model_selection: json!({}),
                 },
                 true,

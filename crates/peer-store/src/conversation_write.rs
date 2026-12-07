@@ -271,6 +271,13 @@ pub(super) fn next_revision(revision: u64) -> Result<u64, StoreError> {
         .filter(|v| *v < 9_007_199_254_740_991)
         .ok_or(StoreError::HistoryLimit)
 }
+type DirectHandoff<'a> = (
+    &'a crate::HistorySnapshot,
+    &'a peer_protocol::runtime_harness::LockedConversationRuntime,
+    &'a peer_protocol::runtime_harness::ContextHandoffPack,
+    &'a str,
+);
+
 impl ConversationStore {
     pub(crate) fn write_directory(&self) -> Result<PathBuf, StoreError> {
         log::directory(&self.directory)
@@ -315,12 +322,38 @@ impl ConversationStore {
         held.publish_index(&file, &index, &version, cancel)?;
         Ok(meta)
     }
+    /// Publish a Bot-owned conversation and its source closure in the same
+    /// atomic index replacement. The source snapshot fences its body and run.
+    pub fn create_direct_conversation(
+        &self,
+        input: &NewProjectConversation<'_>,
+        root: &str,
+        candidate: &peer_protocol::runtime_harness::RuntimeBinding,
+        handoff: Option<DirectHandoff<'_>>,
+    ) -> Result<Value, StoreError> {
+        self.create_project_conversation_inner(input, None, None, Some((root, candidate, handoff)))
+    }
+
     /// Create a canonical project conversation in the shared index.
     pub fn create_project_conversation(
         &self,
         input: &NewProjectConversation<'_>,
         model: Option<&ConversationModelSelection<'_>>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<Value, StoreError> {
+        self.create_project_conversation_inner(input, model, cancel, None)
+    }
+
+    fn create_project_conversation_inner(
+        &self,
+        input: &NewProjectConversation<'_>,
+        model: Option<&ConversationModelSelection<'_>>,
+        cancel: Option<&AtomicBool>,
+        direct: Option<(
+            &str,
+            &peer_protocol::runtime_harness::RuntimeBinding,
+            Option<DirectHandoff<'_>>,
+        )>,
     ) -> Result<Value, StoreError> {
         log::check_cancel(cancel)?;
         if let Some(model) = model {
@@ -349,7 +382,12 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let held = recoverable_locks(&directory, None, cancel)?;
+        let source = direct.and_then(|(_, _, handoff)| handoff.map(|(source, _, _, _)| source));
+        let held = recoverable_locks(
+            &directory,
+            source.map(|source| source.history.conversation_id.as_str()),
+            cancel,
+        )?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
         let mut index = log::read_records(&file, cancel)?;
@@ -357,7 +395,15 @@ impl ConversationStore {
             .id
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        if index.iter().any(|row| row["id"] == id) {
+        if let Some(row) = index.iter().find(|row| row["id"] == id) {
+            if direct
+                .and_then(|(_, _, handoff)| handoff)
+                .is_some_and(|(_, _, _, key)| {
+                    row["workspaceId"] == input.workspace_id && row["handoffRequestKey"] == key
+                })
+            {
+                return Ok(row.clone());
+            }
             return Err(StoreError::VersionChanged);
         }
         let mut meta = json!({
@@ -387,6 +433,33 @@ impl ConversationStore {
         }
         if let Some(model) = model {
             model.apply(&mut meta);
+        }
+        if let Some((root, candidate, handoff)) = direct {
+            let root_meta = &index[position(&index, root)?];
+            if root_meta["workspaceId"] != input.workspace_id
+                || root_meta["role"] != "project_agent"
+            {
+                return Err(StoreError::InvalidInput);
+            }
+            meta["directConversationRoot"] = json!(root);
+            meta["runtimeCandidate"] = json!(candidate);
+            if let Some((source, locked, pack, key)) = handoff {
+                let source_id = &source.history.conversation_id;
+                let old = position(&index, source_id)?;
+                if index[old]["workspaceId"] != input.workspace_id
+                    || index[old]["role"] != "project_agent"
+                    || (source_id != root && index[old]["directConversationRoot"] != root)
+                    || !index[old]["handoffDestinationId"].is_null()
+                    || self.execution_history(source_id, true)?.source_revision
+                        != source.source_revision
+                {
+                    return Err(StoreError::VersionChanged);
+                }
+                index[old]["handoffDestinationId"] = json!(id);
+                meta["lockedRuntime"] = json!(locked);
+                meta["contextHandoffPack"] = json!(pack);
+                meta["handoffRequestKey"] = json!(key);
+            }
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());

@@ -53,10 +53,8 @@ fn run() -> io::Result<CliExit> {
                 peer_project_agent::memory::migration::MEMORY_WRITER_FLOOR
             ))?;
         }
-        #[cfg(unix)]
-        Command::ClaudePrivateHook(socket, nonce) => {
-            let result = peer_runtime::harness::run_helper(&socket, &nonce, io::stdin().lock());
-            // Always emit an explicit blocking decision on transport failure.
+        Command::ClaudePreToolUse => {
+            let result = peer_runtime::harness::run_claude_hook(io::stdin().lock());
             finish_stdout(writeln!(out, "{result}"))?;
         }
         Command::CoreStdio => {
@@ -75,6 +73,11 @@ fn run() -> io::Result<CliExit> {
             drop(out);
             return peer_cli::core_rpc::run_stop();
         }
+        Command::Daemon(options) => {
+            drop(out);
+            return peer_cli::daemon_pair::run(options);
+        }
+        Command::DaemonHelp => finish_stdout(write!(out, "{}", peer_cli::daemon_pair::USAGE))?,
         Command::Version => finish_stdout(writeln!(out, "peer {}", VERSION.trim()))?,
         Command::Help => {
             finish_stdout(write_help_template(&mut out, include_str!("root-help.txt")))?;

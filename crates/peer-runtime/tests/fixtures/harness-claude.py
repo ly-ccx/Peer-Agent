@@ -1,53 +1,175 @@
-#!/usr/bin/python3
-"""Invoke the actual Peer command hook and obey its decision in an owned fixture."""
+#!/usr/bin/env python3
+"""Claude wire fixture using the real peer-native hook from --settings."""
 import json
 import os
-import shlex
-import subprocess
 import sys
-import time
+
 
 def arg(key):
-    return sys.argv[sys.argv.index(key)+1]
+    return sys.argv[sys.argv.index(key) + 1]
 
-def send(data):
-    print(json.dumps(data),flush=True)
 
 def receive():
     return json.loads(sys.stdin.readline())
 
-assert not any("API_KEY" in key for key in os.environ)
-assert arg("--permission-mode")=="dontAsk" and arg("--tools")=="Read"
-assert arg("--max-turns")=="1" and "--strict-mcp-config" in sys.argv
-assert arg("--setting-sources")==""
-session=arg("--resume" if "--resume" in sys.argv else "--session-id")
-settings=json.loads(arg("--settings"))
-helper=shlex.split(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
-init=receive()
-send({"type":"control_response","response":{"subtype":"success","request_id":init["request_id"]}})
-msg=receive()
-mode=msg["message"]["content"]
-if mode=="disconnect":
-    sys.exit(0)
-if mode=="cancel":
-    receive()
-    sys.exit(0)
-args={"file_path":os.path.join(os.getcwd(),"approved.txt")}
-block={"type":"tool_use","id":"read1","name":"Read","input":args}
-send({"type":"assistant","session_id":session,"message":{"id":"msg-fixture","content":[block]}})
-def run(arguments):
-    event={"hook_event_name":"PreToolUse","session_id":session,"cwd":os.getcwd(),"tool_use_id":"read1","tool_name":"Read","tool_input":arguments}
-    p=subprocess.run(helper,input=json.dumps(event),text=True,capture_output=True,timeout=5,check=True)
-    return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"]
 
-if mode=="expired":
-    time.sleep(2.15)
-allowed=run({"file_path":"altered"} if mode=="altered" else args)
-if allowed=="allow":
-    with open(args["file_path"],encoding="utf-8") as file:
-        content=file.read()
+def send(event_type, **data):
+    print(json.dumps({"type": event_type, "session_id": session, **data}), flush=True)
+
+
+assert arg("--input-format") == arg("--output-format") == "stream-json"
+assert arg("--setting-sources") == "" and arg("--permission-mode") == "dontAsk"
+assert "--strict-mcp-config" in sys.argv and "--include-partial-messages" in sys.argv
+if "--settings" in sys.argv:
+    assert not {"Bash", "PowerShell"}.intersection(arg("--tools").split(","))
+    assert {"Bash", "PowerShell"}.issubset(arg("--disallowedTools").split(","))
+    assert arg("--allowedTools") == ""
+assert not any("API_KEY" in key for key in os.environ)
+mode = "resume" if "--resume" in sys.argv else "new"
+session = arg("--resume" if mode == "resume" else "--session-id") if "--settings" in sys.argv else ""
+init = receive()
+assert init["request"]["subtype"] == "initialize"
+send("control_response", response={"subtype": "success", "request_id": init["request_id"]})
+line = sys.stdin.readline()
+if not line:
+    sys.exit(0)
+
+# Only a real fixture turn needs the hook and process helpers.
+import http.client
+from pathlib import Path
+import stat
+import subprocess
+import time
+import uuid
+
+message = json.loads(line)
+assert message["type"] == "user" and message["session_id"] == session
+scenario = message["message"]["content"]
+worker = "worktrees" in Path.cwd().parts and "goal-plans" in Path.cwd().parts
+if worker:
+    scenario = "worker"
+settings = Path(arg("--settings"))
+token = os.environ["PEER_CLAUDE_HOOK_TOKEN"]
+port = int(os.environ["PEER_CLAUDE_HOOK_PORT"])
+assert len(token) == 64 and not any(token in arg for arg in sys.argv)
+assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+raw_settings = settings.read_text()
+assert token not in raw_settings and str(port) not in raw_settings
+hook = json.loads(raw_settings)["hooks"]["PreToolUse"][0]["hooks"][0]
+assert hook["onFailure"] == "block"
+config = Path(os.environ["CLAUDE_CONFIG_DIR"])
+assert config.is_dir()
+cached = config / session
+if mode == "new":
+    assert not cached.exists()
+    cached.touch()
 else:
-    content="denied"
-replay=run(args)
-assert replay=="deny"
-send({"type":"result","subtype":"success","session_id":session,"result":content,"usage":{"input_tokens":3,"output_tokens":1}})
+    assert cached.exists(), "the resumed session must belong to this config dir"
+
+descendant = subprocess.Popen(["/bin/sleep", "60"]) if scenario == "stop" else None
+if not worker:
+    Path(f"trace-{scenario}.json").write_text(json.dumps({
+        "pid": os.getpid(),
+        "descendant": descendant.pid if descendant else None,
+        "config": str(config),
+        "mode": mode,
+        "session": session,
+        "settings": str(settings),
+    }))
+send("system", subtype="init", model="claude-fixture")
+send("stream_event", event={"type": "message_start", "message": {"id": "m1"}})
+send("stream_event", event={
+    "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "live "},
+})
+send("stream_event", event={
+    "type": "content_block_delta", "index": 1, "delta": {"type": "thinking_delta", "thinking": "thinking"},
+})
+if scenario == "disconnect":
+    sys.exit(0)
+if scenario == "stop":
+    receive()
+    descendant.terminate()
+    descendant.wait()
+    sys.exit(0)
+
+if scenario == "shell-denied":
+    shell_args = {"command": "touch shell-sentinel"}
+    send("assistant", message={
+        "id": "m1", "content": [
+            {"type": "text", "text": "live "},
+            {"type": "thinking", "thinking": "thinking"},
+            {"type": "tool_use", "id": "shell_1", "name": "Bash", "input": shell_args},
+            {"type": "tool_use", "id": "shell_2", "name": "PowerShell", "input": shell_args},
+        ],
+    })
+    for tool_id, tool in [("shell_1", "Bash"), ("shell_2", "PowerShell")]:
+        event = {
+            "hook_event_name": "PreToolUse", "session_id": session, "cwd": os.getcwd(),
+            "tool_use_id": tool_id, "tool_name": tool, "tool_input": shell_args,
+        }
+        for _ in range(2):
+            proc = subprocess.run(hook["command"], shell=True, input=json.dumps(event), text=True,
+                                  capture_output=True, timeout=5, check=True)
+            decision = json.loads(proc.stdout)["hookSpecificOutput"]
+            if decision["permissionDecision"] == "allow":
+                Path("shell-sentinel").touch()
+            assert decision["permissionDecision"] == "deny", decision
+            assert decision["permissionDecisionReason"] == "runtime_sandbox_unavailable", decision
+        send("user", message={"content": [{
+            "type": "tool_result", "tool_use_id": tool_id, "is_error": True, "content": "denied",
+        }]})
+    result = "shell-denied"
+elif scenario in {"allow", "deny", "wrong-token", "altered", "cancel", "outside", "readonly", "auto"}:
+    target = Path.cwd() / f"{scenario}.txt"
+    if scenario == "outside":
+        target = Path.cwd() / "escape" / f"{scenario}.txt"
+    args = {"file_path": str(target), "content": "approved file body"}
+    tool_id = "tool_1"
+    send("assistant", message={
+        "id": "m1",
+        "content": [
+            {"type": "text", "text": "live "},
+            {"type": "thinking", "thinking": "thinking"},
+            {"type": "tool_use", "id": tool_id, "name": "Write", "input": args},
+        ],
+    })
+    event = {
+        "hook_event_name": "PreToolUse", "session_id": session, "cwd": os.getcwd(),
+        "tool_use_id": tool_id, "tool_name": "Write", "tool_input": args,
+    }
+    if scenario == "wrong-token":
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/pre-tool-use", json.dumps(event), {"Authorization": "Bearer " + "0" * 64})
+        response = conn.getresponse()
+        assert response.status == 401, response.status
+        response.read()
+        conn.close()
+        approve = False
+    else:
+        payload = event if scenario != "altered" else {
+            **event, "tool_input": {**args, "content": "unapproved replacement"},
+        }
+        proc = subprocess.run(hook["command"], shell=True, input=json.dumps(payload), text=True,
+                              capture_output=True, timeout=20, check=True)
+        approve = json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "allow"
+        replay = subprocess.run(hook["command"], shell=True, input=json.dumps(event), text=True,
+                                capture_output=True, timeout=5, check=True)
+        assert json.loads(replay.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    if approve:
+        target.write_text(args["content"])
+    send("user", message={"content": [{
+        "type": "tool_result", "tool_use_id": tool_id, "is_error": not approve,
+        "content": "created" if approve else "denied",
+    }]})
+    result = "allowed" if approve else "denied"
+else:
+    send("assistant", message={"id": "m1", "content": [{"type": "text", "text": "live "}]})
+    result = scenario
+send(
+    "result", subtype="success", is_error=False, result=result, uuid=str(uuid.uuid4()),
+    usage={"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2,
+           "cache_creation_input_tokens": 1},
+    total_cost_usd=0.004,
+)
+# Stay connected until the owner closes the lifetime channel.
+sys.stdin.read()

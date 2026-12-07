@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { releaseScale, seedDirtyData } from './pre-release-realworld-data.mjs';
-import { botActivityFeed, exerciseLiveCodex, prepareCodexHome } from './pre-release-realworld-live.mjs';
+import { botActivityFeed, descendants, exerciseLiveCodex, prepareCodexHome } from './pre-release-realworld-live.mjs';
 
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -125,6 +125,7 @@ async function readIfPresent(file) {
 async function prepareArtifact(options, output, check) {
   const branch = command('git', ['rev-parse', 'HEAD']);
   const headTree = command('git', ['rev-parse', 'HEAD^{tree}']);
+  const dirty = Boolean(command('git', ['status', '--porcelain']));
   const packagingRoot = join(repo, 'dist-electron');
   const buildIdentityFile = join(packagingRoot, 'pre-release-realworld-build.json');
   const prior = options.reuse ? JSON.parse(await readFile(buildIdentityFile, 'utf8')) : null;
@@ -170,7 +171,7 @@ async function prepareArtifact(options, output, check) {
   if (options.reuse) assert.deepEqual(prior, identity,
     'Locally built artifact no longer matches its recorded source and digests; rerun without --reuse');
   else await writeFile(buildIdentityFile, JSON.stringify(identity, null, 2));
-  const artifact = { ...identity, app, asar, binary, executable, commit: branch, headTree };
+  const artifact = { ...identity, app, asar, binary, executable, commit: branch, headTree, dirty };
   await check(1, 'artifact', async () => {
     assert.match(command('/usr/bin/file', ['-b', binary]), /Mach-O.*executable/);
     assert.match(command('/usr/bin/file', ['-b', executable]), /Mach-O.*executable/);
@@ -226,13 +227,16 @@ async function installProbeLinks(home) {
   const bin = join(home, '.local/bin');
   await mkdir(bin, { recursive: true });
   const links = {};
-  for (const cli of ['codex', 'claude']) {
-    const host = join(homedir(), '.local/bin', cli);
+  for (const [cli, directory] of [['codex', '.local/bin'], ['claude', '.local/bin'], ['opencode', '.opencode/bin']]) {
+    const host = join(homedir(), directory, cli);
     try {
       const target = await realpath(host);
       await access(target, constants.X_OK);
-      await symlink(target, join(bin, cli));
-      links[cli] = { host, target, isolatedPath: join(bin, cli) };
+      const isolatedDir = join(home, directory);
+      await mkdir(isolatedDir, { recursive: true });
+      const isolatedPath = join(isolatedDir, cli);
+      await symlink(target, isolatedPath);
+      links[cli] = { host, target, isolatedPath };
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
@@ -249,15 +253,6 @@ export function processRows(text) {
       .reduce((total, unit, index) => total + Number(unit) * [1, 60, 3600, 86400][index], 0);
     return [{ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), rssKiB: Number(rss), cpuSeconds, command }];
   });
-}
-function descendants(rows, parent) {
-  const owned = new Set([parent]);
-  let count;
-  do {
-    count = owned.size;
-    for (const row of rows) if (owned.has(row.ppid)) owned.add(row.pid);
-  } while (owned.size !== count);
-  return rows.filter(row => row.pid !== parent && owned.has(row.pid));
 }
 const processes = async () => processRows((await run('/bin/ps', ['-axww', '-o', 'pid=,ppid=,pgid=,rss=,time=,command='])).stdout);
 
@@ -414,6 +409,7 @@ async function main() {
     receipt.environment = { path: env.PATH, variables: Object.keys(env), externalCliLinks: await installProbeLinks(home) };
     receipt.artifact.peerNativeVersion = (await run(artifact.binary, ['--version'], { cwd: project, env })).stdout.trim();
     await check(1, 'package versions', async () => {
+      assert.equal(artifact.version, (await readFile(join(repo, 'VERSION'), 'utf8')).trim());
       assert.ok(receipt.artifact.peerNativeVersion.endsWith(' ' + artifact.version), JSON.stringify(receipt.artifact));
     });
     const botName = '发版项目助手';
@@ -538,7 +534,7 @@ async function main() {
         await writeFile(file, bytes, { flag: 'wx' });
         receipt.screenshots[name] = { sha256: await digest(file), width: viewport.width * 2, height: viewport.height * 2 };
       };
-      const capture = theme => captureDesktopTheme({ desktop, theme, name: botName, input,
+      const capture = theme => captureDesktopTheme({ desktop, theme, name: botName, workspaceId: bot.workspaceId, input,
         codexVersion: receipt.probes.codex?.result.version, screenshot, record: receipt.themes[theme] = {}, check });
       await capture('light');
       await desktop.page.evaluate(() => window.peerAgent.updateSettings({ appearance: { mode: 'dark' } }));
@@ -546,9 +542,10 @@ async function main() {
       await capture('dark');
       const codexModels = receipt.probes.codex?.result.capabilities?.models ?? [];
       if (codexHome && client && codexModels.length) {
-        await exerciseLiveCodex({ client, bot, models: codexModels, work: project, dataHome,
+        await exerciseLiveCodex({ client, bot, conversationId: receipt.themes.dark.composer.conversationId,
+          models: codexModels, codexExecutable: receipt.environment.externalCliLinks.codex, work: project, dataHome,
           approvalFile: join(project, 'deny-sentinel.txt'), activity, until, check, receipt,
-          submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, botName, model, text),
+          submitFromComposer: (model, text) => submitCodexFromComposer(desktop.page, model, text),
           inspectOwned: async () => descendants(await processes(), receipt.desktop.nativePid),
           inspectProcesses: processes });
       } else {
@@ -591,7 +588,8 @@ async function main() {
         assert.ok(samples.length > 0 && receipt.mainEventLoop.maxWindowP95Ms < 16, JSON.stringify(receipt.mainEventLoop));
         assert.equal(receipt.mainEventLoop.windowsOver100Ms, 0);
         assert.deepEqual(receipt.mainStalls, []);
-        assert.deepEqual(desktop.errors, []);
+        receipt.desktop.consoleAndPageErrors = [...desktop.errors];
+        assert.deepEqual(receipt.desktop.consoleAndPageErrors, []);
       });
       const rows = await processes();
       exiting = [...descendants(rows, desktop.info.pid), ...rows.filter(row =>
@@ -619,6 +617,11 @@ async function main() {
       for (const [file, screenshot] of Object.entries(receipt.screenshots)) {
         assert.equal(await digest(join(output, file)), screenshot.sha256);
       }
+    });
+    await check(10, 'clean candidate identity', async () => {
+      assert.equal(artifact.dirty, false, 'The candidate must start from a clean commit');
+      assert.equal(command('git', ['rev-parse', 'HEAD']), artifact.commit);
+      assert.equal(command('git', ['status', '--porcelain']), '', 'The candidate must remain clean throughout the gate');
     });
   } catch (error) {
     receipt.fatal = errorText(error);

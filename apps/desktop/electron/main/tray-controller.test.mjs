@@ -14,12 +14,11 @@ import {
   createTrayController,
   trayBadgeTitle,
   truncateTrayTitle,
-  workspaceShortName,
 } from './tray-controller.mjs';
 
 function liveTrayHarness(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const state = { count: 1, reads: 0, shell: 'bots', fail: false, titles: [] };
+  const state = { count: 1, reads: 0, enabled: true, fail: false, titles: [] };
   class Tray {
     setToolTip() {}
     setIgnoreDoubleClickEvents() {}
@@ -31,9 +30,8 @@ function liveTrayHarness(t) {
   const controller = createTrayController({ Tray, Menu: { buildFromTemplate: rows => rows },
     nativeImage: { createFromBuffer: () => ({ isEmpty: () => false, setTemplateImage() {} }) },
     workspaceRoot: fileURLToPath(new URL('../../../../', import.meta.url)), isPackaged: false,
-    isProjectAgentEnabled: () => true, shellMode: () => state.shell,
+    isProjectAgentEnabled: () => state.enabled,
     getNeedsYouCount: () => { state.reads++; if (state.fail) throw Error('unavailable'); return state.count; },
-    listRecentConversations: async () => [],
   });
   assert.equal(controller.isActive(), true);
   t.after(() => controller.destroy());
@@ -72,12 +70,12 @@ describe('tray badge subscription', () => {
     assert.equal(state.reads, 1, 'disposed tray may not read project facts');
   });
 
-  it('uses current shell and retains the last valid count after a failed read', async t => {
+  it('uses current badge enablement and retains the last valid count after a failed read', async t => {
     const { controller, state } = liveTrayHarness(t);
     await controller.refresh({ force: true }); state.reads = 0;
-    controller.refreshBadge(); state.shell = 'classic'; t.mock.timers.tick(100); await setImmediate();
+    controller.refreshBadge(); state.enabled = false; t.mock.timers.tick(100); await setImmediate();
     assert.equal(state.reads, 0); assert.equal(state.titles.at(-1), '');
-    state.shell = 'bots'; controller.refreshBadge(); t.mock.timers.tick(100); await setImmediate();
+    state.enabled = true; controller.refreshBadge(); t.mock.timers.tick(100); await setImmediate();
     assert.equal(state.titles.at(-1), '1');
     controller.refreshBadge(); state.fail = true; t.mock.timers.tick(100); await setImmediate();
     assert.equal(state.reads, 2); assert.equal(state.titles.at(-1), '1');
@@ -114,13 +112,6 @@ describe('truncateTrayTitle', () => {
   });
 });
 
-describe('workspaceShortName', () => {
-  it('returns basename for absolute paths', () => {
-    assert.equal(workspaceShortName('/Users/me/Documents/DEV/github/peer_agent'), 'peer_agent');
-    assert.equal(workspaceShortName(''), '');
-  });
-});
-
 describe('buildTrayMenuTemplate', () => {
   it('shows recent Automation results and returns to the exact Run', () => {
     let target = null;
@@ -138,10 +129,9 @@ describe('buildTrayMenuTemplate', () => {
     item.click();
     assert.deepEqual(target, { automationId: 'a1', runId: 'r1' });
   });
-  it('builds empty Recent state with lifecycle actions', () => {
+  it('builds empty Needs You state with lifecycle actions', () => {
     const calls = [];
     const template = buildTrayMenuTemplate({
-      recent: [],
       handlers: {
         onNewChat: () => calls.push('new'),
         onOpenApp: () => calls.push('open'),
@@ -150,8 +140,8 @@ describe('buildTrayMenuTemplate', () => {
     });
 
     const labels = template.map((item) => item.label).filter(Boolean);
-    assert.ok(labels.includes('最近任务'));
-    assert.ok(labels.includes('暂无任务'));
+    assert.ok(labels.includes('需要你'));
+    assert.ok(labels.includes('没有需要你的机器人'));
     // 无溢出时不展示「更多」
     assert.equal(labels.includes('更多'), false);
     assert.ok(labels.includes('新任务'));
@@ -179,54 +169,16 @@ describe('buildTrayMenuTemplate', () => {
     assert.deepEqual(calls, [true, 'open']);
   });
 
-  it('includes recent conversations with title and workspace subtitle', () => {
-    const opened = [];
-    const recent = [
-      { id: 'c1', title: '排查任务崩溃', workspacePath: '/ws/peer_agent' },
-      { id: 'c2', title: '为什么上下文差这么多', workspacePath: '/ws/peer-knowledge' },
-    ];
-    const template = buildTrayMenuTemplate({
-      recent,
-      handlers: {
-        onOpenConversation: (payload) => opened.push(payload),
-      },
-    });
-
-    const recentItems = template.filter((item) => String(item.id || '').startsWith('tray-recent:'));
-    assert.equal(recentItems.length, 2);
-    assert.equal(recentItems[0].label, '排查任务崩溃');
-    assert.equal(recentItems[0].sublabel, 'peer_agent');
-    assert.equal(recentItems[1].label, '为什么上下文差这么多');
-    assert.equal(recentItems[1].sublabel, 'peer-knowledge');
-    recentItems[0].click();
-    assert.deepEqual(opened[0], {
-      conversationId: 'c1',
-      workspacePath: '/ws/peer_agent',
-      source: 'tray-recent',
-    });
-  });
-
-  it('omits sublabel when conversation has no workspace path', () => {
-    const template = buildTrayMenuTemplate({
-      recent: [{ id: 'c-empty-ws', title: '无工作区会话', workspacePath: '' }],
-    });
-    const recentItems = template.filter((item) => String(item.id || '').startsWith('tray-recent:'));
-    assert.equal(recentItems.length, 1);
-    assert.equal(recentItems[0].label, '无工作区会话');
-    assert.equal(recentItems[0].sublabel, undefined);
-  });
-
   it('keeps primary recent items to TRAY_RECENT_LIMIT and puts overflow in more submenu', () => {
     const opened = [];
-    const recent = Array.from({ length: TRAY_RECENT_LIMIT + 3 }, (_, i) => ({
-      id: `c${i}`,
-      title: `会话 ${i}`,
-      workspacePath: `/ws/${i}`,
+    const needsYou = Array.from({ length: TRAY_RECENT_LIMIT + 3 }, (_, i) => ({
+      workspaceId: `c${i}`,
+      profile: { displayName: `Bot ${i}` }, state: { needsYou: 1 },
     }));
     const template = buildTrayMenuTemplate({
-      recent,
+      needsYou,
       handlers: {
-        onOpenConversation: (payload) => opened.push(payload.conversationId),
+        onOpenBot: (payload) => opened.push(payload.workspaceId),
       },
     });
     const primary = template.filter((item) => String(item.id || '').startsWith('tray-recent:'));
@@ -241,12 +193,11 @@ describe('buildTrayMenuTemplate', () => {
   });
 
   it('caps submenu overflow by TRAY_RECENT_EXPANDED_LIMIT', () => {
-    const recent = Array.from({ length: TRAY_RECENT_EXPANDED_LIMIT + 5 }, (_, i) => ({
-      id: `c${i + 1}`,
-      title: `会话 ${i + 1}`,
-      workspacePath: '/tmp/ws',
+    const needsYou = Array.from({ length: TRAY_RECENT_EXPANDED_LIMIT + 5 }, (_, i) => ({
+      workspaceId: `c${i + 1}`,
+      profile: { displayName: `Bot ${i + 1}` }, state: { needsYou: 1 },
     }));
-    const template = buildTrayMenuTemplate({ recent });
+    const template = buildTrayMenuTemplate({ needsYou });
     const primary = template.filter((item) => String(item.id || '').startsWith('tray-recent:'));
     const more = template.find((item) => item.id === 'tray-more');
     assert.equal(primary.length, TRAY_RECENT_LIMIT);
@@ -255,26 +206,24 @@ describe('buildTrayMenuTemplate', () => {
   });
 
   it('hides more submenu when total recent fits collapsed limit', () => {
-    const recent = Array.from({ length: 3 }, (_, i) => ({
-      id: `c${i + 1}`,
-      title: `会话 ${i + 1}`,
+    const needsYou = Array.from({ length: 3 }, (_, i) => ({
+      workspaceId: `c${i + 1}`,
+      profile: { displayName: `Bot ${i + 1}` }, state: { needsYou: 1 },
     }));
-    const template = buildTrayMenuTemplate({ recent });
+    const template = buildTrayMenuTemplate({ needsYou });
     assert.equal(template.some((item) => item.id === 'tray-more'), false);
   });
 });
 
 
 describe('bot shell tray', () => {
-  it('lists bots that need you and keeps the classic recent menu otherwise', () => {
+  it('lists bots that need you', () => {
     let opened = null;
     const bots = buildTrayMenuTemplate({
-      mode: 'bots',
       needsYou: [
         { workspaceId: 'quiet', profile: { displayName: '安静' }, state: { needsYou: 0 } },
         { workspaceId: 'ws-1', profile: { displayName: '发布' }, state: { needsYou: 2 } },
       ],
-      recent: [{ id: 'classic', title: '旧会话' }],
       handlers: { onOpenBot: (payload) => { opened = payload; } },
     });
     assert.equal(bots.some((item) => item.label === '需要你'), true);
@@ -286,32 +235,26 @@ describe('bot shell tray', () => {
     row.click();
     assert.deepEqual(opened, { workspaceId: 'ws-1' });
 
-    const classic = buildTrayMenuTemplate({
-      recent: [{ id: 'classic', title: '旧会话', workspacePath: '/repo' }],
-    });
-    assert.equal(classic.some((item) => item.label === '最近任务'), true);
-    assert.equal(classic.some((item) => item.label === '旧会话'), true);
-    assert.equal(classic.some((item) => item.label === '需要你'), false);
   });
 });
 
 describe('buildTrayMenuFingerprint', () => {
   it('is stable for equivalent menu inputs and changes when content changes', () => {
     const base = {
-      recent: [{ id: 'c1', title: 'A', updatedAt: 't1', workspacePath: '/x', status: 'active' }],
+      needsYou: [{ workspaceId: 'b1', profile: { displayName: 'A' }, state: { needsYou: 1 } }],
       recentAutomationRuns: [{ automationId: 'a1', runId: 'r1', automationName: 'Auto', status: 'running', summary: 's', updatedAt: 't2' }],
       automationRuntime: { activeCount: 1, globallyPaused: false },
     };
     const first = buildTrayMenuFingerprint(base);
     const second = buildTrayMenuFingerprint({
-      recent: [{ ...base.recent[0] }],
+      needsYou: [{ ...base.needsYou[0] }],
       recentAutomationRuns: [{ ...base.recentAutomationRuns[0] }],
       automationRuntime: { ...base.automationRuntime },
     });
     assert.equal(first, second);
     const changed = buildTrayMenuFingerprint({
       ...base,
-      recent: [{ ...base.recent[0], title: 'B' }],
+      needsYou: [{ ...base.needsYou[0], profile: { displayName: 'B' } }],
     });
     assert.notEqual(first, changed);
   });

@@ -1,44 +1,6 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
-import type { RuntimeCapabilities, RuntimeKind, RuntimeProbeResult } from '@peer-agent/protocol';
-import { clientApi } from '../clientApi';
+import type { RuntimeCapabilities, RuntimeKind } from '@peer-agent/protocol';
+import type { RuntimeDirectoryEntry } from './runtimeDirectoryState';
 
-type Catalog = Awaited<ReturnType<typeof clientApi.runtimeList>>;
-type Observation = { busy?: boolean; result?: RuntimeProbeResult; error?: string };
-let observations: Partial<Record<RuntimeKind, Observation>> = {};
-const listeners = new Set<() => void>();
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-function publish(kind: RuntimeKind, value: Observation) {
-  observations = { ...observations, [kind]: value };
-  for (const notify of listeners) notify();
-}
-export function useRuntimeObservations() {
-  return useSyncExternalStore(subscribe, () => observations, () => observations);
-}
-export function useRuntimeCatalog() {
-  const [catalog, setCatalog] = useState<Catalog>();
-  useEffect(() => {
-    let live = true;
-    void Promise.resolve().then(() => clientApi.runtimeList()).then(value => { if (live) setCatalog(value); }, () => {
-      if (live) setCatalog({ schemaVersion: 1, kinds: [], instances: [], diagnostic: 'peer_core_not_ready' });
-    });
-    return () => { live = false; };
-  }, []);
-  return catalog;
-}
-export async function probeRuntime(kind: RuntimeKind) {
-  if (observations[kind]?.busy) return;
-  publish(kind, { ...observations[kind], busy: true });
-  try {
-    const result = await clientApi.runtimeProbe({ kind });
-    if (result.kind !== kind) throw Error('runtime_probe_mismatch');
-    publish(kind, { result });
-  } catch {
-    publish(kind, { error: 'runtime_probe_unavailable' });
-  }
-}
 export const engineLabel = (kind: RuntimeKind, zh: boolean) =>
   ({ peer: zh ? 'Peer 内置引擎' : 'Peer Built-in', codex: 'Codex CLI', claude_code: 'Claude Code', acp: 'ACP' })[kind];
 
@@ -53,57 +15,62 @@ export function quotaSourceLabel(source: RuntimeCapabilities['quotaSource'], zh:
   return quotaSourceLabels[source]?.[zh ? 0 : 1];
 }
 
-export function engineState(observation: Observation | undefined) {
-  if (observation?.busy) return 'checking';
-  const probe = observation?.result;
-  if (probe?.admitted === true) return 'ready';
-  if (probe?.protocol && probe.admitted === false) return 'gated';
-  switch (probe?.diagnostic) {
-    case 'runtime_not_installed': return 'missing';
-    case 'runtime_spawn_failed': return 'spawnFailed';
-    case 'runtime_probe_timeout': return 'timedOut';
-    default: return observation?.error || probe ? 'unavailable' : 'unprobed';
-  }
+export function engineState(entry: RuntimeDirectoryEntry, checking = false) {
+  if (!entry.instance.enabled) return 'disabled';
+  if (checking) return 'checking';
+  const probe = entry.probe;
+  if (entry.manifest.category === 'builtin' || probe?.admitted) return 'ready';
+  if (probe?.diagnostic === 'runtime_not_installed') return 'missing';
+  if (probe?.diagnostic === 'runtime_spawn_failed') return 'spawnFailed';
+  if (probe?.diagnostic === 'runtime_probe_timeout') return 'timedOut';
+  if (probe?.protocol) return 'gated';
+  if (probe) return 'unavailable';
+  return entry.source === 'discovered' ? 'detected' : 'unprobed';
 }
 
-export function engineStatus(observation: Observation | undefined, zh: boolean) {
-  switch (engineState(observation)) {
-    case 'checking': return zh ? '检测中…' : 'Probing…';
-    case 'ready': return zh ? '就绪' : 'Ready';
-    case 'gated': {
-      const version = observation?.result?.version;
-      return zh ? `已检测到 CLI${version ? `（v${version}）` : ''} · 仅探针`
-        : `CLI detected${version ? ` (v${version})` : ''} · Probe only`;
-    }
-    case 'missing': return zh ? '未检测到 CLI' : 'CLI not detected';
-    case 'spawnFailed': return zh ? 'CLI 启动失败' : 'CLI failed to start';
-    case 'timedOut': return zh ? '检测超时' : 'Probe timed out';
-    case 'unavailable': return zh ? '不可用' : 'Unavailable';
-    default: return zh ? '尚未检测' : 'Not probed';
-  }
+export function engineStatus(entry: RuntimeDirectoryEntry, zh: boolean, checking = false) {
+  const labels = {
+    disabled: ['已停用', 'Disabled'],
+    checking: ['检测中…', 'Probing…'],
+    ready: ['就绪', 'Ready'],
+    gated: ['仅探测', 'Probe only'],
+    missing: ['未检测到 CLI', 'CLI not detected'],
+    spawnFailed: ['CLI 启动失败', 'CLI failed to start'],
+    timedOut: ['检测超时', 'Probe timed out'],
+    unavailable: ['探测失败', 'Probe failed'],
+    detected: ['已发现 · 待检测', 'Discovered · probe pending'],
+    unprobed: ['尚未检测', 'Not probed'],
+  };
+  const state = engineState(entry, checking);
+  const label = labels[state][zh ? 0 : 1];
+  return entry.probe?.version && state !== 'checking' ? `${label} · v${entry.probe.version}` : label;
 }
 
-export function engineDetails(observation: Observation | undefined, zh: boolean) {
-  if (observation?.busy) return undefined;
-  const probe = observation?.result;
-  const diagnostic = observation?.error ?? probe?.diagnostic;
-  if (diagnostic) return runtimeReason(diagnostic, zh);
-  if (probe?.admitted !== false) return undefined;
-  if (probe.admissionBlockers.length) {
-    return probe.admissionBlockers.map(blocker => runtimeReason(blocker.code, zh, blocker.reason)).join(' ');
-  }
-  return runtimeReason(probe.admissionCode ?? 'runtime_host_admission_unverified', zh);
-}
-
-export function engineSummary(observation: Observation | undefined, zh: boolean) {
-  const state = engineState(observation);
-  const status = engineStatus(observation, zh);
-  const details = engineDetails(observation, zh);
-  if (!details) return status;
-  return state === 'missing' || state === 'timedOut' ? details : `${status} · ${details}`;
+export function engineDetails(entry: RuntimeDirectoryEntry, zh: boolean) {
+  const probe = entry.probe;
+  if (!probe || probe.admitted) return undefined;
+  const diagnostic = probe.diagnostic ?? probe.admissionCode;
+  return probe.admissionBlockers.length
+    ? probe.admissionBlockers.map(blocker => runtimeReason(blocker.code, zh, blocker.reason)).join(' ')
+    : diagnostic ? runtimeReason(diagnostic, zh) : undefined;
 }
 
 const reasons: Record<string, [string, string]> = {
+  RUNTIME_INSTANCE_REVISION_CONFLICT: ['配置已在别处更新。请重新载入最新配置后再保存。', 'The configuration changed elsewhere. Reload it before saving again.'],
+  RUNTIME_INSTANCE_NOT_ADMITTED: ['Core 尚未准入此实例。请检查诊断并重新检测。', 'Core has not admitted this instance. Check diagnostics and probe again.'],
+  runtime_account_generation_changed: ['实例账号代次已变更。', 'The runtime account has changed.'],
+  CONVERSATION_RUNTIME_UNAVAILABLE: ['冻结的实例不可用。', 'The locked instance is unavailable.'],
+  CONVERSATION_RUNTIME_LOCKED: ['本对话已锁定引擎，可通过交接上下文开启新对话。', 'This chat has a locked engine. Hand off its context to start another chat.'],
+  RUNTIME_INSTANCE_NOT_FOUND: ['此实例已不存在，请选择其他引擎。', 'This instance is missing. Choose another engine.'],
+  RUNTIME_INSTANCE_INVALID_BINARY: ['请选择存在且可执行的本机文件。', 'Choose an existing executable file.'],
+  RUNTIME_INSTANCE_INVALID_CONFIG_DIR: ['请填写存在的独立配置目录。', 'Enter an existing dedicated configuration directory.'],
+  RUNTIME_INSTANCE_INVALID_PATH: ['请填写安全的绝对路径。', 'Enter a safe absolute path.'],
+  RUNTIME_INSTANCE_INVALID_LAUNCH_ARGS: ['只支持 ACP 模式参数 acp、--acp 或 --experimental-acp。', 'Use only one ACP mode argument: acp, --acp, or --experimental-acp.'],
+  RUNTIME_INSTANCE_INVALID_CONFIG: ['请检查实例名称和配置字段。', 'Check the instance name and configuration fields.'],
+  runtime_acp_policy_unverified: ['协议已握手，当前版本的权限回调尚未通过准入。', 'The protocol handshake passed. Permission callbacks for this version await admission.'],
+  runtime_version_unsupported: ['本机引擎版本低于目录要求。', 'The local engine is older than the catalog requires.'],
+  runtime_config_dir_unavailable: ['无法访问该配置目录。', 'The configuration directory is unavailable.'],
+  runtime_pool_unavailable: ['无法读取运行池，请重试。', 'The process pool is unavailable. Try again.'],
   runtime_not_installed: ['未在本机可执行路径检测到 CLI，安装后可重新检测。', 'No CLI was detected on the local executable search path. Install it, then probe again.'],
   runtime_hard_round_limit_unverified: ['尚未验证派发前的硬轮数上限。', 'The pre-dispatch round limit is unverified.'],
   runtime_tree_containment_unverified: ['尚未验证所有后代进程均可收容。', 'Containment of all descendant processes is unverified.'],

@@ -136,6 +136,10 @@ impl EffectAdmission {
 
     /// Attach a verified host process recorder to enable owned read-only subprocess
     /// commands (such as `git_query`) inside this `EffectAdmission` handle.
+    pub fn execution_owner(&self) -> Option<&Recorder> {
+        self.owner.as_ref()
+    }
+
     pub fn with_owner(mut self, owner: Recorder) -> Self {
         self.owner = Some(owner);
         self

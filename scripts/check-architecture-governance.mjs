@@ -743,7 +743,6 @@ function assertMotionPrimitivesAreCentralized() {
     'apps/desktop/renderer/src/styles/motion.css',
     'apps/desktop/renderer/src/styles/tokens.css',
     'apps/desktop/renderer/src/styles/llm-settings.css',
-    'apps/desktop/renderer/src/styles/global-workbench.css',
     'apps/desktop/renderer/src/chat/styles/chat-surface.css',
   ]);
 

@@ -53,9 +53,11 @@ impl Drop for ScopedClaim {
 }
 
 impl Host<'_> {
-    fn managed_worker(&self) -> bool {
-        self.surface == ExecutionSurface::DelegatedWork
-            && self.delegated_contract.is_some()
+    pub(super) fn managed_worker(&self) -> bool {
+        matches!(
+            self.surface,
+            ExecutionSurface::DelegatedWork | ExecutionSurface::DirectTurn
+        ) && self.delegated_contract.is_some()
             && self.access.follows_bot()
     }
 
@@ -88,11 +90,12 @@ impl Host<'_> {
     }
 
     pub(super) fn reserve_worker_checkout(&mut self) -> Result<(), HostError> {
-        if self.surface != ExecutionSurface::DelegatedWork
-            || self
-                .delegated_contract
-                .as_ref()
-                .is_none_or(|contract| contract.read_only)
+        if !self.managed_worker()
+            || (self.surface == ExecutionSurface::DelegatedWork
+                && self
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.read_only))
         {
             return Ok(());
         }
@@ -166,7 +169,7 @@ impl Host<'_> {
             return Ok(None);
         };
         let host_epoch = self.run.owner().host_id.clone();
-        if self.surface == ExecutionSurface::DirectTurn {
+        if self.surface == ExecutionSurface::DirectTurn && !self.managed_worker() {
             return Ok(Some(ExecutionResourceOwner::DirectTurn {
                 workspace_id: bot.workspace_id,
                 conversation_id: self.identity.conversation_id.clone(),
@@ -347,7 +350,14 @@ impl Host<'_> {
         }
         if needs_claim && let Some(blocker) = self.claim_effect(&grant.call, scopes)? {
             let mut outcome = EffectOutcome::not_dispatched("execution_resource_conflict");
+            let legacy_stop =
+                blocker.owner_kind == "legacy_plan" && blocker.code == "execution_stop_unconfirmed";
             outcome.output = json!({"resourceConflict": blocker});
+            if legacy_stop {
+                outcome.output["message"] = json!(
+                    "An older task is still protecting this directory because its stop was never confirmed. Nothing was dispatched. Inspect the claimId in obligationIds with inspect_execution_obligation. The user can select Review workspace protection in Desktop to review and authorize release."
+                );
+            }
             return Ok((outcome, None, false));
         }
         let receipt =

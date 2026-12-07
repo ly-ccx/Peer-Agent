@@ -257,7 +257,7 @@ test('project agent settings keep the standard level and merge quiet hours', () 
   assert.equal(kept.projectAgent.quietHours.enabled, true);
 });
 
-test('switching shells keeps workspaces and the stored developer flag', () => {
+test('updating a current policy keeps legacy settings and unrelated fields', () => {
   const initial = {
     appearance: 'dark',
     systemInstructions: 'alpha',
@@ -269,25 +269,22 @@ test('switching shells keeps workspaces and the stored developer flag', () => {
       proactivity: 'high',
       quietHours: { enabled: false, start: '22:00', end: '08:00' },
       digestTime: '18:30',
-      shell: 'bots',
+      shell: 'classic',
       shellIntroPending: true,
       shellIntroDismissed: false,
       managedRoot: '/tmp/bots',
     },
   };
   const { service, getSettings } = createHarness({ settings: structuredClone(initial) });
-  const classic = service.update({ projectAgent: { shell: 'classic' } });
-  assert.equal(classic.projectAgent.shell, 'classic');
-  assert.equal(classic.projectAgent.proactivity, 'high');
-  assert.equal(classic.projectAgent.managedRoot, '/tmp/bots');
-  assert.equal(classic.projectAgent.shellIntroPending, true);
-  assert.deepEqual(classic.workspaces, initial.workspaces);
-  assert.equal(classic.developer.projectAgentMode, true);
-  assert.equal(classic.appearance, 'dark');
-  const bots = service.update({ projectAgent: { shell: 'bots' } });
-  assert.equal(bots.projectAgent.shell, 'bots');
-  assert.deepEqual(bots.workspaces, initial.workspaces);
-  assert.equal(bots.developer.projectAgentMode, true);
+  const updated = service.update({ projectAgent: { concurrency: 3 } });
+  assert.equal(updated.projectAgent.shell, 'classic');
+  assert.equal(updated.projectAgent.proactivity, 'high');
+  assert.equal(updated.projectAgent.managedRoot, '/tmp/bots');
+  assert.equal(updated.projectAgent.shellIntroPending, true);
+  assert.deepEqual(updated.workspaces, initial.workspaces);
+  assert.equal(updated.developer.projectAgentMode, true);
+  assert.equal(updated.appearance, 'dark');
+  assert.equal(updated.projectAgent.concurrency, 3);
   assert.equal(getSettings().systemInstructions, 'alpha');
 });
 

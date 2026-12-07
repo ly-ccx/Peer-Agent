@@ -3,7 +3,7 @@ import test from 'node:test';
 import fc from 'fast-check';
 import type { MatterList, MatterSummary } from '@peer-agent/protocol';
 import { propertyOptions } from '../../../../scripts/test-support/property-options.ts';
-import { workPanelGroups, workPanelPreviewLimit, type WorkPanelLane } from './botWorkPanelState.ts';
+import { workPanelGroups, type WorkPanelLane } from './botWorkPanelState.ts';
 import { indexBotWork } from './botWorkState.ts';
 import { readDrawerSession } from './drawerState.ts';
 
@@ -60,7 +60,7 @@ test('work panel counts unique business entities before previewing five doing ro
         assert.deepEqual(new Set(ids), expected[lane]);
         assert.deepEqual(reordered[lane].map(row => row.id), ids);
       }
-      const preview = groups.doing.slice(0, workPanelPreviewLimit('doing'));
+      const preview = groups.doing.slice(0, 5);
       assert.equal(preview.length, 5);
       assert.equal(groups.doing.length - preview.length, doingCount - 5);
     }

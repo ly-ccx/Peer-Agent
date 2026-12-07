@@ -28,22 +28,22 @@ test('runtime policy rereads external changes and admits neither identity nor cr
   writeFileSync(settingsFile,JSON.stringify({schemaVersion:3,workspaces:[{id:'private-id',path:'/private/path'}],remoteAccess:{token:'secret'},apiKey:'secret',
     modelRouting:{tiers:{strong:{primary:'model-strong',fallbacks:[],secret:'secret'}},roles:{project_agent:{mode:'tier',tier:'strong',apiKey:'secret'}},secret:'secret'},
     projectAgent:{shell:'bots',concurrency:2,interactiveResults:true,managedRoot:'/private',quietHours:{enabled:true,start:'23:00',end:'06:00',apiKey:'secret'}},memory:{enabled:true,learnPreferences:true,secret:'secret'}}));
-  const first=store.getRuntimePolicy();assert.equal(first.projectAgent.shell,'bots');assert.equal(first.memory, undefined);
+  const first=store.getRuntimePolicy();assert.equal(first.projectAgent.concurrency,2);assert.equal(first.memory, undefined);
   assert.equal(first.projectAgent.interactiveResults, true);
   assert.equal(first.modelRouting.tiers.strong.primary, 'model-strong');
   assert.equal(first.modelRouting.roles.project_agent.tier, 'strong');
   assert.equal(JSON.stringify(first).includes('private'),false);assert.equal(JSON.stringify(first).includes('secret'),false);
   writeFileSync(settingsFile,JSON.stringify({schemaVersion:3,projectAgent:{shell:'classic',concurrency:1},memory:{enabled:false,learnPreferences:false}}));
-  const next=store.getRuntimePolicy();assert.equal(next.projectAgent.shell,'classic');assert.equal(next.projectAgent.concurrency,1);assert.equal(next.memory, undefined);
+  const next=store.getRuntimePolicy();assert.equal(Object.hasOwn(next.projectAgent,'shell'),false);assert.equal(next.projectAgent.concurrency,1);assert.equal(next.memory, undefined);
   assert.equal(next.projectAgent.interactiveResults, false);
-  assert.equal(first.projectAgent.shell,'bots');
+  assert.equal(first.projectAgent.concurrency,2);
 });
 
 test('200 migrated workspaces policy reads do not scan or repair Registry, while getAll still repairs identity', () => {
   mkdirSync(path.join(tmpRoot,'projects'));const registry=path.join(tmpRoot,'projects','registry.json');writeFileSync(registry,'{broken');
   writeFileSync(settingsFile,JSON.stringify({schemaVersion:3,workspaces:Array.from({length:200},(_,i)=>({path:path.join(tmpRoot,`project-${i}`)})),projectAgent:{shell:'bots'}}));
   const store=createSettingsStore({settingsFile});
-  for(let i=0;i<200;i++) assert.equal(store.getRuntimePolicy().projectAgent.shell,'bots');
+  for(let i=0;i<200;i++) assert.equal(Object.hasOwn(store.getRuntimePolicy().projectAgent,'shell'),false);
   assert.equal(readFileSync(registry,'utf8'),'{broken');assert.deepEqual(readdirSync(path.dirname(registry)),['registry.json']);
   assert.ok(store.getAll().workspaces.every(item=>typeof item.id==='string'));
   assert.equal(JSON.parse(readFileSync(registry,'utf8')).projects.length,200);
@@ -51,7 +51,7 @@ test('200 migrated workspaces policy reads do not scan or repair Registry, while
 
 test('runtime policy upgrades an older schema through existing backup and atomic migration', () => {
   const store=createSettingsStore({settingsFile});const original=JSON.stringify({schemaVersion:1,memory:{enabled:false},workspaces:[{path:tmpRoot,name:'project'}]});
-  writeFileSync(settingsFile,original);assert.equal(store.getRuntimePolicy().projectAgent.shell,'bots');
+  writeFileSync(settingsFile,original);assert.equal(Object.hasOwn(store.getRuntimePolicy().projectAgent,'shell'),false);
   const migrated=JSON.parse(readFileSync(settingsFile,'utf8'));assert.equal(migrated.schemaVersion,3);assert.ok(migrated.workspaces[0].id);
   const backup=readdirSync(tmpRoot).find(name=>name.startsWith('settings.json.bak-v1-'));assert.ok(backup);assert.equal(readFileSync(path.join(tmpRoot,backup),'utf8'),original);
   assert.equal(store.getAll().memory.enabled,false);
@@ -163,4 +163,28 @@ test('merge invokes onChange with partial and next settings and isolates listene
     { partial: { schemaVersion: 3, projectAgent: { shell: 'classic' } }, shell: 'classic' },
     { partial: { throwMe: true, appMode: 'work' }, shell: 'classic' },
   ]);
+});
+
+test('legacy Desktop shell preferences stay on disk and are absent from runtime policy', () => {
+  const legacy = {
+    schemaVersion: 3,
+    locale: 'zh-CN',
+    shellMode: 'classic',
+    projectAgent: { shell: 'classic', shellIntroPending: true, concurrency: 2 },
+    shortcuts: { sendMessage: 'mod-enter' },
+    appearance: { mode: 'dark' },
+  };
+  const original = JSON.stringify(legacy, null, 2);
+  writeFileSync(settingsFile, original);
+  const store = createSettingsStore({ settingsFile });
+
+  assert.deepEqual(store.getAll(), legacy);
+  const { projectAgent } = store.getRuntimePolicy();
+  assert.equal(projectAgent.concurrency, 2);
+  assert.equal(Object.hasOwn(projectAgent, 'shell'), false);
+  assert.equal(Object.hasOwn(projectAgent, 'shellIntroPending'), false);
+  assert.equal(readFileSync(settingsFile, 'utf8'), original);
+
+  store.merge({ locale: 'en-US' });
+  assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), { ...legacy, locale: 'en-US' });
 });

@@ -24,9 +24,12 @@ const COMMAND: &str = "local.shell.exec";
 const FILE: &str = "local.file.edit";
 const COMMAND_ALIAS: &str = "codex_review_command";
 const FILE_ALIAS: &str = "codex_review_file_change";
+pub(super) const ACP_FILE_ALIAS: &str = "acp_review_file_change";
 
 #[derive(Clone, Default)]
-pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>);
+pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>, bool, bool);
+
+type ApprovalChannels = (oneshot::Receiver<()>, oneshot::Sender<EffectOutcome>);
 
 struct Call {
     item: Value,
@@ -37,6 +40,35 @@ struct Call {
 impl CodexApprovalBridge {
     pub fn capabilities() -> [String; 2] {
         [COMMAND.into(), FILE.into()]
+    }
+
+    pub(super) fn for_acp() -> Self {
+        Self(Arc::default(), true, false)
+    }
+
+    pub(super) fn for_acp_worker() -> Self {
+        Self(Arc::default(), true, true)
+    }
+
+    pub(super) fn stage(&self, item: Value) -> Result<ApprovalChannels, &'static str> {
+        let (allowed, admission) = oneshot::channel();
+        let (outcome, settlement) = oneshot::channel();
+        let mut staged = self.0.lock().map_err(|_| "runtime_approval_unavailable")?;
+        if staged.is_some() {
+            return Err("runtime_approval_interleaved");
+        }
+        *staged = Some(Call {
+            item,
+            admitted: allowed,
+            settlement,
+        });
+        Ok((admission, outcome))
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut staged) = self.0.lock() {
+            staged.take();
+        }
     }
 
     pub async fn review(
@@ -60,13 +92,7 @@ impl CodexApprovalBridge {
             harness.resolve_direct_ticket(ticket, false).await?;
             return Ok(None);
         }
-        let (allowed, mut admission) = oneshot::channel();
-        let (outcome, settlement) = oneshot::channel();
-        *self.0.lock().map_err(|_| "runtime_approval_unavailable")? = Some(Call {
-            item: item.clone(),
-            admitted: allowed,
-            settlement,
-        });
+        let (mut admission, outcome) = self.stage(item.clone())?;
         let projection = host.projection_guard().map_err(|err| err.0)?;
         let effect = host.execute_with_id(
             id.clone(),
@@ -140,23 +166,28 @@ impl CodexApprovalBridge {
             let _ = outcome.send(result);
             Ok(Some(settled))
         }.await;
-        let cleanup = if wire.is_err() {
-            // Close the provider's settlement receiver on loss of the wire.
-            // Its journal will retain the unknown effect of any sent approval.
-            if let Ok(mut call) = self.0.lock() {
-                call.take();
-            }
+        let stop = wire.is_err();
+        if stop {
+            // An already-sent approval keeps its journaled unknown outcome
+            // when the wire disappears before a settlement.
+            self.clear();
             cancel.cancel();
-            harness.cancel_turn().await
-        } else {
-            Ok(())
-        };
-        if !effect_ended {
-            let _ = effect.await;
         }
-        if let Ok(mut call) = self.0.lock() {
-            call.take();
-        }
+        let (cleanup, ()) = tokio::join!(
+            async {
+                if stop {
+                    harness.cancel_turn().await
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if !effect_ended {
+                    let _ = effect.await;
+                }
+            },
+        );
+        self.clear();
         cleanup?;
         wire
     }
@@ -164,8 +195,15 @@ impl CodexApprovalBridge {
 
 impl CapabilityProvider for CodexApprovalBridge {
     fn manifests(&self) -> Vec<(String, Value)> {
-        [(COMMAND_ALIAS, COMMAND, "Review Codex command"), (FILE_ALIAS, FILE, "Review Codex file change")]
-            .into_iter().map(|(alias, capability, label)| (alias.into(), json!({
+        let entries: &[_] = if self.1 {
+            &[(ACP_FILE_ALIAS, FILE, "Review ACP file change")]
+        } else {
+            &[
+                (COMMAND_ALIAS, COMMAND, "Review Codex command"),
+                (FILE_ALIAS, FILE, "Review Codex file change"),
+            ]
+        };
+        entries.iter().copied().map(|(alias, capability, label)| (alias.into(), json!({
                 "capabilityId":capability,"displayName":label,"description":label,
                 "riskLevel":"L2_local_write","modeScopes":["chat"],"inputSchema":{"type":"object"},
             }))).collect()
@@ -196,10 +234,14 @@ impl CapabilityProvider for CodexApprovalBridge {
                 (ProviderPermission::Shell, Vec::new())
             }
             FILE => {
+                let managed = self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
                 let scopes = file_scopes(workspace, &args)
-                    .filter(|scopes| !scopes.iter().any(|scope| {
-                        matches!(scope, ExecutionResourceScope::File { path } if Path::new(path).starts_with(&home))
-                    }))
+                    .filter(|scopes| {
+                        !scopes.iter().any(|scope| {
+                            matches!(scope, ExecutionResourceScope::File { path }
+                            if Path::new(path).starts_with(&home) && !managed)
+                        })
+                    })
                     .ok_or(CapabilityError("runtime_scope_mismatch"))?;
                 (ProviderPermission::FileWrite, scopes)
             }
