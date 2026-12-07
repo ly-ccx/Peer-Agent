@@ -8,6 +8,8 @@ import { parseMarkdownBlocks, markdownBlockSources, type MarkdownBlock } from '.
 import { stripHistoricalLocalRecordForDisplay } from '../../state/historicalLocalRecord';
 import { stabilizeStreamingTail } from '../../state/streamingTailStabilizer.ts';
 import { openFenceBody, type MarkdownOpenSlot } from '../../state/streamingMarkdownSlot.ts';
+import { CanvasFileBlock, MathBlockView, RichCodeFence, StreamingFenceNotice } from './RichMediaBlocks.tsx';
+import { presentCodeFence } from './richMediaPolicy.ts';
 
 const HISTORICAL_PREVIEW_MARKER = '[历史长文本已从活跃上下文压缩为预览；原文没有可恢复的本地 artifact ref]';
 
@@ -136,15 +138,20 @@ const MarkdownBlockView = memo(function MarkdownBlockView({
     );
   }
   if (block.type === 'code') {
+    if (presentCodeFence(block).kind !== 'code') {
+      return <RichCodeFence language={block.language} info={block.info} content={block.content} closed={block.closed} />;
+    }
     return (
       <CopyableCodeBlock
         blockKey={`code-${index}`}
         content={block.content}
         language={block.language}
-        highlightFence={highlightFence}
+        highlightFence={highlightFence && block.closed}
       />
     );
   }
+  if (block.type === 'canvas_file') return <CanvasFileBlock file={block.file} title={block.title} />;
+  if (block.type === 'math_block') return <MathBlockView tex={block.content} />;
   if (block.type === 'quote') {
     return <blockquote>{renderInlineLines(block.content, `quote-${index}`)}</blockquote>;
   }
@@ -197,13 +204,17 @@ const ClosedMarkdownBlocks = memo(function ClosedMarkdownBlocks({
 function OpenMarkdownTail({ slot }: { readonly slot: MarkdownOpenSlot }) {
   const blocks = useMemo(
     () => (slot.openKind === 'prose' && slot.openText
-      ? parseMarkdownBlocks(stabilizeStreamingTail(slot.openText))
+      ? parseMarkdownBlocks(stabilizeStreamingTail(slot.openText), { holdTrailingRich: !slot.openText.endsWith('\n') })
       : []),
     [slot.openKind, slot.openText],
   );
   if (slot.openKind === 'fence') {
     const fence = openFenceBody(slot.openText);
     if (!fence) return null;
+    const language = fence.language?.toLowerCase();
+    if (language === 'html' || language === 'svg' || language === 'mermaid') {
+      return <StreamingFenceNotice code={fence.code} />;
+    }
     return (
       <div className="code-block-wrapper">
         <pre>

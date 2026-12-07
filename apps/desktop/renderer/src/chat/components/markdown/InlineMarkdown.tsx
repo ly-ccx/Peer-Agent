@@ -11,6 +11,8 @@ import { STREAMING_LINK_PREFIX } from '../../state/streamingTailStabilizer.ts';
 import { DocumentPreviewContext, LocalDocumentRenderingContext } from './DocumentPreviewContext';
 import { documentReferenceLocation, documentReferencePath, documentReferencesInText, isGitReferenceContext } from './documentReference';
 import { PeerIcon } from '../../../ui/icons';
+import { InlineMathView } from './RichMediaBlocks';
+import { findInlineMath } from './richMediaPolicy.ts';
 
 /**
  * 透传当前会话的 workspacePath，作为聊天消息内"相对文件路径"的解析基准。
@@ -347,9 +349,11 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
     const fontToken = findFontToken(text, cursor);
     const imageToken = findMarkdownImage(text, cursor);
     const linkToken = findMarkdownLink(text, cursor);
+    const mathToken = findInlineMath(text, cursor);
     const candidates = [
       ...(imageToken ? [{ type: 'image' as const, ...imageToken }] : []),
       ...(linkToken ? [{ type: 'link' as const, ...linkToken }] : []),
+      ...(mathToken ? [{ type: 'math' as const, start: mathToken.start, end: mathToken.end, tex: mathToken.tex }] : []),
       { type: 'code' as const, start: text.indexOf('`', cursor), marker: '`' },
       { type: 'strong' as const, start: text.indexOf('**', cursor), marker: '**' },
       { type: 'em' as const, start: findSingleStar(text, cursor), marker: '*' },
@@ -364,6 +368,12 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
 
     if (next.start > cursor) {
       nodes.push(mappedText(cursor, next.start));
+    }
+    if (next.type === 'math') {
+      nodes.push(<InlineMathView key={`${keyPrefix}-inline-${tokenIndex}`} tex={next.tex} />);
+      tokenIndex += 1;
+      cursor = next.end;
+      continue;
     }
     if (next.type === 'image') {
       const key = `${keyPrefix}-inline-${tokenIndex}`;

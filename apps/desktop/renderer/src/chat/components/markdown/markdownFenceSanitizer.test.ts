@@ -99,6 +99,18 @@ describe('sanitizeMarkdownFences', () => {
     assert.ok(types.includes('paragraph'));
   });
 
+  it('keeps a mermaid fence whose labels are Chinese', () => {
+    const input = ['```mermaid', 'flowchart LR', '  会话 --> 预览', '  预览 --> 全宽', '```', ''].join('\n');
+    const blocks = parseMarkdownBlocks(input);
+    const code = blocks.find((block) => block.type === 'code');
+    assert.equal(code?.type, 'code');
+    if (code?.type === 'code') {
+      assert.equal(code.language, 'mermaid');
+      assert.equal(code.closed, true);
+      assert.match(code.content, /会话/);
+    }
+  });
+
   it('does not strip real code fences', () => {
     const input = [
       'Here is code:',

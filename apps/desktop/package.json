@@ -41,9 +41,11 @@
     "test:property": "node --test \"renderer/src/**/*.property.test.ts\""
   },
   "dependencies": {
+    "@openuidev/react-lang": "1.0.0",
     "@peer-agent/conversation-store": "workspace:*",
     "@peer-agent/credential-helper": "workspace:*",
     "@peer-agent/i18n": "workspace:*",
+    "@peer-agent/interactive-content": "workspace:*",
     "@peer-agent/protocol": "workspace:*",
     "@peer-agent/runtime-core": "workspace:*",
     "@peer-agent/runtime-node": "workspace:*",
@@ -55,13 +57,13 @@
     "diff": "9.0.0",
     "electron-updater": "^6.8.9",
     "highlight.js": "^11.11.1",
+    "katex": "^0.19.1",
+    "mermaid": "^12.4.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "thinking-orbs": "^0.3.1",
     "vite": "^7.2.4",
-    "yaml": "^2.9.0",
-    "@openuidev/react-lang": "1.0.0",
-    "@peer-agent/interactive-content": "workspace:*"
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
     "@electron/asar": "3.4.1",

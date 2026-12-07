@@ -6,7 +6,9 @@
  * 槽位挂在文本段对象上（WeakMap），不进入可持久化字段。
  */
 import { looksLikeProseNotCode } from '../components/markdown/markdownFenceSanitizer.ts';
+import { parseFenceOpening } from '../components/markdown/markdownFenceOpening.ts';
 import { parseMarkdownBlocks, type MarkdownBlock } from '../components/markdown/markdownParser.ts';
+import { parsePeerCanvasDirective } from '../components/markdown/richMediaPolicy.ts';
 
 export interface MarkdownOpenSlot {
   readonly sourceLength: number;
@@ -46,14 +48,27 @@ function parseListLine(line: string): { ordered: boolean } | null {
   return null;
 }
 
-function isFenceOpenLine(line: string): RegExpMatchArray | null {
-  return line.trim().match(/^```([A-Za-z0-9_-]+)?\s*$/);
+function isFenceOpenLine(line: string): { language?: string } | null {
+  const opening = parseFenceOpening(line);
+  return opening ? { language: opening.language } : null;
+}
+
+function mathCloseLine(lines: readonly string[], index: number): number {
+  const trimmed = (lines[index] ?? '').trim();
+  if (/^\$\$(.+)\$\$$/.test(trimmed)) return index;
+  for (let probe = index + 1; probe < lines.length; probe += 1) {
+    const line = (lines[probe] ?? '').trim();
+    if (line === '$$' || (line.endsWith('$$') && line !== '$$')) return probe;
+  }
+  return -1;
 }
 
 function isBlockStart(line: string): boolean {
   const trimmed = line.trim();
   return Boolean(
     isFenceOpenLine(line)
+    || trimmed.startsWith('::peer-canvas')
+    || trimmed.startsWith('$$')
     || /^\s*(#{1,6})\s+/.test(line)
     || /^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)
     || trimmed.startsWith('>')
@@ -96,6 +111,27 @@ export function locateStreamingTail(source: string): StreamingTail {
       continue;
     }
 
+    if (trimmed.startsWith('::peer-canvas')) {
+      const start = starts[index] ?? 0;
+      const terminated = lineTerminated(source, index, lines.length);
+      if (!terminated || !parsePeerCanvasDirective(trimmed)) {
+        if (!terminated) return { start, kind: 'prose' };
+      } else {
+        index += 1;
+        markClosed();
+        continue;
+      }
+    }
+
+    if (trimmed.startsWith('$$')) {
+      const start = starts[index] ?? 0;
+      const closeAt = mathCloseLine(lines, index);
+      if (closeAt < 0 || !lineTerminated(source, closeAt, lines.length)) return { start, kind: 'prose' };
+      index = closeAt + 1;
+      markClosed();
+      continue;
+    }
+
     const fence = isFenceOpenLine(line);
     if (fence) {
       const fenceStart = starts[index] ?? 0;
@@ -105,7 +141,7 @@ export function locateStreamingTail(source: string): StreamingTail {
       if (index >= lines.length) {
         const body = lines.slice(fenceLine + 1).join('\n');
         if (looksLikeProseNotCode(body)) return { start: fenceStart, kind: 'prose' };
-        return { start: fenceStart, kind: 'fence', fenceLanguage: fence[1] };
+        return { start: fenceStart, kind: 'fence', fenceLanguage: fence.language };
       }
       index += 1;
       markClosed();
@@ -240,7 +276,7 @@ export function openFenceBody(openText: string): { readonly language?: string; r
   while (start < lines.length && !(lines[start] ?? '').trim()) start += 1;
   const fence = isFenceOpenLine(lines[start] ?? '');
   if (!fence) return null;
-  return { language: fence[1], code: lines.slice(start + 1).join('\n') };
+  return { language: fence.language, code: lines.slice(start + 1).join('\n') };
 }
 
 const slots = new WeakMap<object, MarkdownOpenSlot>();

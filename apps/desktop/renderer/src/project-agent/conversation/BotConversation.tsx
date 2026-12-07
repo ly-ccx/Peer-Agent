@@ -24,6 +24,7 @@ import { useBotConversation } from '../state/useBotConversation';
 import type { BotModelsControlState } from '../state/useBotModels';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { BotWorkPanel } from './BotWorkPanel';
+import { CanvasWorkspaceContext } from '../../chat/components/markdown/inlineCanvasRelay';
 import { BotConversationComposer, type CiteTaskRequest } from './BotConversationComposer';
 import { ConversationHandoffLink } from './ConversationRuntimeControls';
 import { BotSwitchScope, useSelectedBotSwitchView } from '../state/useBotSwitchView';
@@ -295,6 +296,7 @@ function BotConversationContent({
   const tailCards = global ? directCards.filter(card => card.refs?.capabilityId !== PROJECT_CREATION_CAPABILITY
     || !visibleTurns.has(card.refs.turnId) && (card.resolvedState !== 'resolved' || card.refs.turnId === lastCreationTurn)) : undefined;
   return (
+    <CanvasWorkspaceContext.Provider value={workspaceId}>
     <BrowserEvidenceContext.Provider value={onInspect ? openEvidence : null}>
     <BotInputContext.Provider value={conversation.answer}>
     <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
@@ -442,5 +444,6 @@ function BotConversationContent({
     </GlobalConciergeContext.Provider>
     </BotInputContext.Provider>
     </BrowserEvidenceContext.Provider>
+    </CanvasWorkspaceContext.Provider>
   );
 }
