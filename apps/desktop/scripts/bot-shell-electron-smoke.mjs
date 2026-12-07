@@ -745,26 +745,47 @@ const fullSuites = [
       await interaction(`search-clear-${i}`);
       await (await openBotListSearch(page)).fill('');
       await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
+      await interaction(`search-query-${i}`);
       await page.evaluate(expectedBot => {
-        globalThis.rcSearchMeasurement = new Promise((resolve, reject) => {
-          let started = null;
+        const measurement = { started: false };
+        measurement.result = new Promise(resolve => {
+          let start;
+          let timer;
           const input = document.querySelector('.bot-search');
-          const onInput = () => { started = performance.now(); };
-          const cleanup = () => { input.removeEventListener('input', onInput); observer.disconnect(); clearTimeout(timer); };
-          const observer = new MutationObserver(() => {
+          const complete = elapsed => {
+            input.removeEventListener('input', onInput);
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(elapsed);
+          };
+          const check = () => {
             const rows = document.querySelectorAll('.bot-row');
-            if (started !== null && rows.length === 1 && rows[0].querySelector('.bot-row-name')?.textContent === expectedBot) {
-              const elapsed = performance.now() - started; cleanup(); resolve(elapsed);
+            if (measurement.started && rows.length === 1 && rows[0].querySelector('.bot-row-name')?.textContent === expectedBot) {
+              complete(performance.now() - start);
             }
-          });
+          };
+          const onInput = () => {
+            if (measurement.started || input.value !== 'unique-needle') return;
+            measurement.started = true;
+            start = performance.now();
+            // Playwright scheduling time before input is outside the product measurement.
+            timer = setTimeout(() => complete(null), 5000);
+            check();
+          };
+          const observer = new MutationObserver(check);
           input.addEventListener('input', onInput);
           observer.observe(document.querySelector('.bot-list'), { subtree: true, childList: true, characterData: true });
-          const timer = setTimeout(() => { cleanup(); reject(Error('Visible full-corpus search result missing')); }, 5000);
         });
+        globalThis.rcSearchMeasurement = measurement;
       }, archiveBot ? path.basename(archiveBot.path) : 'project-000');
-      await interaction(`search-query-${i}`);
       await page.locator('.bot-search').fill('unique-needle');
-      report.searchSamples.push(await page.evaluate(() => globalThis.rcSearchMeasurement));
+      report.searchSamples.push(await page.evaluate(async () => {
+        const measurement = globalThis.rcSearchMeasurement;
+        if (!measurement.started) throw Error('Full-corpus search input event missing');
+        const elapsed = await measurement.result;
+        if (elapsed === null) throw Error('Visible full-corpus search result missing');
+        return elapsed;
+      }));
     }
     report.metrics.visibleSearch = metric('search', report.searchSamples);
     report.searchTimings = readObserved('search');
