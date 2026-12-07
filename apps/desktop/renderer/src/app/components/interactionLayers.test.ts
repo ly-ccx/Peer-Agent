@@ -25,6 +25,20 @@ test('logical parents preserve nested modal order even when child layout effects
   assert.equal(stack.top(), child); assert.equal(stack.modal(), child);
   assert.equal(stack.contains(parent, child.roots()[0]!), true);
 });
+test('a layer covered by a modal inert boundary does not take Escape or Tab', () => {
+  const stack = createInteractionLayers();
+  const dialog = node();
+  const covered = node();
+  (dialog as { closest: (selector: string) => HTMLElement | null }).closest = () => null;
+  (covered as { closest: (selector: string) => HTMLElement | null }).closest = selector => selector === '[inert]' ? covered : null;
+  const modalLayer = layer(dialog, null, true);
+  const coveredLayer = layer(covered);
+  stack.add(modalLayer);
+  stack.add(coveredLayer);
+  assert.equal(stack.top(), modalLayer);
+  assert.equal(stack.topInteractive(), modalLayer);
+  assert.equal(stack.modal(), modalLayer);
+});
 test('one outside pointer cannot dismiss the layer underneath a synchronously removed menu', () => {
   const bottom = layer(node()), top = layer(node());
   const removeBottom = interactionLayers.add(bottom), removeTop = interactionLayers.add(top);

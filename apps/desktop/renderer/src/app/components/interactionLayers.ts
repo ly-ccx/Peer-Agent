@@ -27,10 +27,14 @@ export function createInteractionLayers() {
   function ordered() {
     return [...entries].sort((a, b) => owns(a, b) ? -1 : owns(b, a) ? 1 : entries.indexOf(a) - entries.indexOf(b));
   }
+  // A modal marks the rest of the page inert. That covered surface must not take Escape or Tab.
+  function exposed(layer: InteractionLayer) {
+    return layer.roots().some(root => typeof root.closest !== 'function' || !root.closest('[inert]'));
+  }
   return {
     add(layer: InteractionLayer) { entries.push(layer); return () => { const index = entries.indexOf(layer); if (index >= 0) entries.splice(index, 1); }; },
-    top: () => ordered().at(-1),
-    topInteractive: () => ordered().filter(item => !item.passive).at(-1),
+    top: () => ordered().filter(exposed).at(-1),
+    topInteractive: () => ordered().filter(item => !item.passive && exposed(item)).at(-1),
     modal: () => ordered().filter(item => item.modal).at(-1),
     contains(layer: InteractionLayer, target: Node | null) { return direct(layer, target) || entries.some(child => owns(layer, child) && direct(child, target)); },
     roots(layer: InteractionLayer) { return entries.filter(item => item === layer || owns(layer, item)).flatMap(item => item.roots()); },

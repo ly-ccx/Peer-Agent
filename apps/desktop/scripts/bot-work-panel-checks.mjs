@@ -37,10 +37,38 @@ export async function openWorkHistory(page) {
 
 export async function taskEntry(page, session, { source = 'active' } = {}) {
   await closeCompactWorkPanel(page);
-  if (source === 'history') {
-    return workPanelSessionEntry(page, session, { source });
+  if (source === 'history') return workPanelSessionEntry(page, session, { source });
+  // The retired composer summary opened the task workspace. A decision row in the
+  // work panel locates that decision instead, so the sidebar subtask is the opener.
+  const selector = `.bot-sidebar-tasks button[data-session-id=${JSON.stringify(session.sessionId)}]`;
+  const row = page.locator(selector);
+  if (!await row.count()) {
+    const more = page.locator('.bot-sidebar-task-more');
+    if (await more.count() && await more.getAttribute('aria-expanded') !== 'true') await more.click();
   }
-  return workPanelSessionEntry(page, session, { source: 'active' });
+  await row.waitFor();
+  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+  const wasOpen = await toggle.count() > 0 && await toggle.getAttribute('aria-expanded') === 'true';
+  return new Proxy(row, {
+    get(target, prop, receiver) {
+      if (prop === 'then') return undefined;
+      if (prop === 'click') {
+        return async (options) => {
+          await target.click(options);
+          if (wasOpen) return;
+          const restore = async () => {
+            await closeCompactWorkPanel(page);
+            if (await toggle.count() && await toggle.getAttribute('aria-expanded') === 'true') await toggle.click();
+          };
+          await restore();
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await restore();
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 export async function workPanelSessionEntry(page, session, { source = 'active' } = {}) {

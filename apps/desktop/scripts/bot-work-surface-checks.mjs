@@ -119,7 +119,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   for (const [width, theme] of [[1280, 'dark'], [760, 'light']]) {
     await page.setViewportSize({ width, height: 860 });
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-    await work.scrollIntoViewIfNeeded();
+    await work.evaluate(node => node.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     const statusUsesPrimaryText = await work.locator('.bot-work-status').evaluate(node => {
       const color = getComputedStyle(node).color;
       const reference = document.createElement('span');
@@ -170,7 +170,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   for (const appearance of ['dark', 'light']) {
     await page.setViewportSize({ width: 760, height: 860 });
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
-    await work.scrollIntoViewIfNeeded();
+    await work.evaluate(node => node.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     const readability = await work.locator('.bot-work-hint').evaluate(node => {
       const luminance = rgb => {
         const values = rgb.match(/[\d.]+/g).slice(0, 3).map(Number).map(value => {

@@ -1361,9 +1361,10 @@ try {
     if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   if (inspectNativeWindow) {
-    // The startup handle can be collected during a long hidden scenario. Read the live window.
+    // The startup handle can be collected during a long hidden scenario. Read the live window,
+    // and retry a collected evaluate so a long hidden run can still report visibility.
     let lastError;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const currentWindow = await app.browserWindow(page);
         report.finalNativeWindowState = await currentWindow.evaluate(window => ({
@@ -1373,7 +1374,9 @@ try {
         break;
       } catch (error) {
         lastError = error;
-        if (attempt === 1 || !String(error?.message ?? error).includes('garbage collected')) throw error;
+        const text = String(error?.message ?? error);
+        if (attempt === 2 || !text.includes('garbage collected')) throw error;
+        await new Promise(resolve => setTimeout(resolve, 250));
       }
     }
     if (lastError) throw lastError;

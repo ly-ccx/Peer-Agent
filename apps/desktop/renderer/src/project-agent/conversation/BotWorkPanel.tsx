@@ -225,8 +225,8 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
       if (revealedFocus.current !== request.token) {
         revealedFocus.current = request.token;
         onRevealWorkPanel?.();
-        onWidePreference?.(true);
         setChoices(current => ({ ...current, wide: true, compact: true }));
+        if (wide) onWidePreference?.(true);
       }
       return;
     }
