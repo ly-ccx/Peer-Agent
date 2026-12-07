@@ -11,6 +11,8 @@ export interface ObligationGrantItem {
   readonly shortId?: string;
   readonly gaps?: readonly string[];
   readonly actions?: readonly string[];
+  readonly resourceRef?: string;
+  readonly unknownCallIds?: readonly string[];
   /** ADR 127: advisory host reconciliation facts, read fresh per list; never authorization. */
   readonly unknownOutcome?: {
     readonly policyTier: string;
@@ -95,6 +97,8 @@ export function ObligationGrantCard({ grant, submitting, blocked, i18n, onConfir
         </button>} />
       {!collapsed && <ul className="approval-card-target">{grant.items.map(item => <li key={item.sessionId}>{itemLabel(item, i18n)}
         {(item.actions || []).includes('close_claim') ? <span className="obligation-grant-release">{i18n.t('projectAgent.workPanel.obligationReleaseItem')}</span> : null}
+        {item.resourceRef && <div><code>{item.resourceRef.replace(/^(directory|file):/, '')}</code></div>}
+        {item.unknownCallIds?.length ? <div>{i18n.t('projectAgent.drawer.claimClosedUnknown', { calls: item.unknownCallIds.join(', ') })}</div> : null}
       </li>)}</ul>}
       {reconciled ? <p className="obligation-grant-reconciliation" role="status">{i18n.t(reconciled.unknownOutcome!.reconciliation!.verdict === 'no_effect_observed'
         ? 'projectAgent.workPanel.obligationVerdictNoEffect'

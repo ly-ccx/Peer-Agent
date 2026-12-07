@@ -797,7 +797,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "inspect_execution_obligation",
                 "local.delegation.inspect_execution_obligation",
-                "Inspect unsettled execution obligations, recorder liveness, resource claims, and allowed follow-up actions.",
+                "Inspect unsettled execution obligations, recorder liveness, and allowed actions. Pass a resource conflict's claimId in obligationIds to inspect a legacy claim in this conversation.",
                 json!({
                     "type": "object",
                     "properties": {

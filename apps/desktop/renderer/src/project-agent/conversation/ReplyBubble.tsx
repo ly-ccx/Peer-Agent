@@ -14,6 +14,7 @@ import { BotNarration } from './BotNarration';
 import type { BotNarrationSegment } from '../state/botNarrationState';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
 import { DirectProcess } from './DirectProcess';
+import { WorkspaceProtection } from './WorkspaceProtection';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
@@ -55,9 +56,10 @@ export function ReplyBubble({
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const parsed = parseQuietReply(stripHistoricalLocalRecordForDisplay(message.content));
-  if (parsed.isPureQuiet) return null;
+  const blockedClaim = message.directSteps?.find(step => step.blockedByLegacyClaim)?.blockedByLegacyClaim;
+  if (parsed.isPureQuiet && !blockedClaim) return null;
   const cleanContent = parsed.leadingText;
-  const displayContent = !cleanContent && message.content.trim().length > 0
+  const displayContent = !parsed.isPureQuiet && !cleanContent && message.content.trim().length > 0
     ? i18n.t('projectAgent.chat.protocolLeakFallback')
     : cleanContent;
   const cleanNarration = narration.flatMap((segment) => {
@@ -79,6 +81,7 @@ export function ReplyBubble({
       </div>
       {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, message.turnId, message.id])}
         steps={message.directSteps} i18n={i18n} beforeToggle={beforeProcessToggle} /> : null}
+      {blockedClaim && <WorkspaceProtection key={blockedClaim} workspaceId={workspaceId} claimId={blockedClaim} i18n={i18n} />}
       <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={message.meta?.evidenceRefs ?? []} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
       <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
       <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />

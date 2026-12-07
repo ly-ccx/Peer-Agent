@@ -350,7 +350,14 @@ impl Host<'_> {
         }
         if needs_claim && let Some(blocker) = self.claim_effect(&grant.call, scopes)? {
             let mut outcome = EffectOutcome::not_dispatched("execution_resource_conflict");
+            let legacy_stop =
+                blocker.owner_kind == "legacy_plan" && blocker.code == "execution_stop_unconfirmed";
             outcome.output = json!({"resourceConflict": blocker});
+            if legacy_stop {
+                outcome.output["message"] = json!(
+                    "An older task is still protecting this directory because its stop was never confirmed. Nothing was dispatched. Inspect the claimId in obligationIds with inspect_execution_obligation. The user can select Review workspace protection in Desktop to review and authorize release."
+                );
+            }
             return Ok((outcome, None, false));
         }
         let receipt =

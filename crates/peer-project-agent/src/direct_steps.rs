@@ -94,6 +94,20 @@ pub(crate) fn project(rounds: &[Value]) -> Vec<BotDirectStep> {
                 .zip(call["startedAtMs"].as_u64())
                 .and_then(|(end, start)| end.checked_sub(start));
             let summary = tool_continuity_summary(result, status == Status::Succeeded);
+            let conflict = &result["resourceConflict"];
+            let blocked_by_legacy_claim = (result["dispatchOutcome"] == "not_dispatched"
+                && result["error"] == "execution_resource_conflict"
+                && conflict["kind"] == "protection"
+                && conflict["code"] == "execution_stop_unconfirmed"
+                && conflict["ownerKind"] == "legacy_plan")
+                .then(|| conflict["claimId"].as_str())
+                .flatten()
+                .filter(|id| {
+                    id.strip_prefix("claim-").is_some_and(|hash| {
+                        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                })
+                .map(str::to_owned);
             Some(BotDirectStep {
                 tool_call_id: id.to_owned(),
                 tool: redact_continuity_text(tool, 120),
@@ -103,6 +117,7 @@ pub(crate) fn project(rounds: &[Value]) -> Vec<BotDirectStep> {
                 duration_ms,
                 result_summary: (!matches!(summary.as_str(), "" | "ok" | "failed" | "success"))
                     .then_some(summary),
+                blocked_by_legacy_claim,
             })
         })
         .collect()
@@ -141,5 +156,30 @@ mod tests {
         assert_eq!(steps[2].status, Status::Failed);
         assert_eq!(steps[2].target.as_deref(), Some("echo first"));
         assert!(!json!(steps).to_string().contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn only_not_dispatched_legacy_stop_conflicts_offer_review() {
+        let claim = format!("claim-{}", "a".repeat(64));
+        let call = |id, dispatch| {
+            json!({
+                "toolCallId": id, "name": "write_file", "effectStatus": "failed",
+                "result": {
+                    "error": "execution_resource_conflict", "dispatchOutcome": dispatch,
+                    "resourceConflict": {
+                        "kind": "protection", "ownerKind": "legacy_plan",
+                        "code": "execution_stop_unconfirmed", "claimId": claim,
+                    },
+                },
+            })
+        };
+        let steps = project(&[json!({"toolCalls": [
+            call("blocked", "not_dispatched"), call("unknown", "unknown"),
+        ]})]);
+        assert_eq!(
+            steps[0].blocked_by_legacy_claim.as_deref(),
+            Some(claim.as_str())
+        );
+        assert_eq!(steps[1].blocked_by_legacy_claim, None);
     }
 }

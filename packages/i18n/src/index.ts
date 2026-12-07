@@ -721,6 +721,11 @@ export type TranslationKey =
   | 'projectAgent.direct.actionCount'
   | 'projectAgent.direct.duration'
   | 'projectAgent.direct.succeeded'
+  | 'projectAgent.direct.legacyClaimBlocked'
+  | 'projectAgent.direct.legacyClaimReview'
+  | 'projectAgent.direct.legacyClaimRequested'
+  | 'projectAgent.direct.legacyClaimReleased'
+  | 'projectAgent.direct.legacyClaimUnavailable'
   | 'projectAgent.direct.failed'
   | 'projectAgent.direct.skipped'
   | 'projectAgent.chat.allowTask'
@@ -2978,6 +2983,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.actionCount': '{action} {count} 项',
     'projectAgent.direct.duration': '{seconds} 秒',
     'projectAgent.direct.succeeded': '已完成',
+    'projectAgent.direct.legacyClaimBlocked': '此前任务的停止尚未得到确认，工具调用被工作区保护拦截。',
+    'projectAgent.direct.legacyClaimReview': '核查工作区保护',
+    'projectAgent.direct.legacyClaimRequested': '请在授权卡上核对并确认。若还有其他旧任务占用，可再次发起核查。',
+    'projectAgent.direct.legacyClaimReleased': '这条保护已解除，可以重试原操作。',
+    'projectAgent.direct.legacyClaimUnavailable': '当前宿主无法安全解除这条保护。请在原任务所属的工作区核查执行状态。',
     'projectAgent.direct.failed': '失败',
     'projectAgent.direct.skipped': '未执行',
     'projectAgent.chat.allowTask': '本任务重复此操作',
@@ -4928,6 +4938,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.actionCount': '{action} ×{count}',
     'projectAgent.direct.duration': '{seconds}s',
     'projectAgent.direct.succeeded': 'Succeeded',
+    'projectAgent.direct.legacyClaimBlocked': 'This tool call was blocked because an earlier task’s stop could not be confirmed.',
+    'projectAgent.direct.legacyClaimReview': 'Review workspace protection',
+    'projectAgent.direct.legacyClaimRequested': 'Review and confirm the authorization card. If other old tasks still hold the directory, review again.',
+    'projectAgent.direct.legacyClaimReleased': 'This protection has been released. You can retry the original action.',
+    'projectAgent.direct.legacyClaimUnavailable': 'The host cannot safely release this protection yet. Check the execution in the workspace that owns the original task.',
     'projectAgent.direct.failed': 'Failed',
     'projectAgent.direct.skipped': 'Skipped',
     'projectAgent.chat.allowTask': 'Repeat this operation for this task',

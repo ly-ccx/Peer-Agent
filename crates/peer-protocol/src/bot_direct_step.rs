@@ -14,6 +14,9 @@ pub struct BotDirectStep {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
+    /// Opaque host claim reference from a tool that was never dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_legacy_claim: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

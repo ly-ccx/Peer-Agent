@@ -49,6 +49,8 @@ export function readDirectSteps(value: unknown): BotDirectStep[] {
       ...(typeof row.target === 'string' ? { target: row.target } : {}),
       ...(Number.isSafeInteger(row.durationMs) && row.durationMs >= 0 ? { durationMs: row.durationMs } : {}),
       ...(typeof row.resultSummary === 'string' ? { resultSummary: row.resultSummary } : {}),
+      ...(row.status === 'failed' && typeof row.blockedByLegacyClaim === 'string' && /^claim-[a-f0-9]{64}$/.test(row.blockedByLegacyClaim)
+        ? { blockedByLegacyClaim: row.blockedByLegacyClaim } : {}),
     }];
   });
 }

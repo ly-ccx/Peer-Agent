@@ -28,6 +28,8 @@ export function useObligationGrants(workspaceId: string, parentConversationId: s
         grantId: grant.grantId, status: grant.status, items: (grant.items || []).map(item => ({
           sessionId: item.sessionId, title: item.displayTitle || undefined, shortId: item.shortId || undefined, gaps: item.gaps || [],
           actions: Array.isArray(item.actions) ? item.actions.filter((action): action is string => typeof action === 'string') : [],
+          resourceRef: typeof item.resourceRef === 'string' ? item.resourceRef : undefined,
+          unknownCallIds: Array.isArray(item.unknownCallIds) ? item.unknownCallIds.filter((id): id is string => typeof id === 'string') : [],
         })),
       }));
       setGrants(previous => conversationValuesEqual(previous, nextGrants) ? previous : nextGrants);
