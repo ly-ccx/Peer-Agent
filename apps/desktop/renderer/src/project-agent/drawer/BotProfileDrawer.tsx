@@ -150,30 +150,39 @@ export function BotProfileDrawer({
     return () => { if (frame !== undefined) cancelAnimationFrame(frame); };
   }, [inspect, visible]);
   const close = () => {
-    // A live reply can become a durable message while the drawer is open.
-    // Restore its current footer, rather than a detached streaming button.
-    if (inspect?.replyId && !triggerRef.current?.isConnected) {
-      const replyId = bodyRef.current?.querySelector<HTMLElement>('[data-reply-id]')?.dataset.replyId;
+    const replyId = inspect?.replyId ?? null;
+    const opener = triggerRef.current;
+    const focusInDrawer = bodyRef.current?.contains(document.activeElement) || document.activeElement === document.body;
+    onMemory({ ...memory, open: false });
+    if (!focusInDrawer) return;
+    // The close click leaves focus on the drawer button. That button becomes
+    // inert in the same commit, and the browser may still report it on the next
+    // frame. Look up the reply's current details control after that commit.
+    const restore = () => {
+      const active = document.activeElement;
+      const stillOurs = active === document.body
+        || (bodyRef.current?.contains(active) ?? false)
+        || (active instanceof Element && active.closest('[inert]') !== null);
+      if (!stillOurs) return;
       const root = replyId
         ? document.getElementById(`bot-msg-${replyId}`)?.closest<HTMLElement>('.bot-reply, .bot-system')
         : null;
       // A finished reply replaces the streaming footer with the action bar.
-      const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button');
-      triggerRef.current = footer ?? null;
-      if (!triggerRef.current) {
-        triggerRef.current = document.querySelector<HTMLElement>('.bot-thread');
-        if (triggerRef.current) triggerRef.current.tabIndex = -1;
+      const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button') ?? null;
+      let target = footer?.isConnected ? footer : opener?.isConnected ? opener : null;
+      if (!target && replyId) {
+        target = document.querySelector<HTMLElement>('.bot-thread');
+        if (target) target.tabIndex = -1;
       }
-    }
-    const opener = triggerRef.current;
-    const focusInDrawer = bodyRef.current?.contains(document.activeElement) || document.activeElement === document.body;
-    onMemory({ ...memory, open: false });
-    if (opener && focusInDrawer) requestAnimationFrame(() => {
-      // The closing dock becomes inert before the next frame. Restore from the document only
-      // if focus has not already moved to a live control.
-      if (document.activeElement === document.body && opener.isConnected && !opener.closest('[inert]')) {
-        focusWithoutScroll(opener);
-      }
+      if (!target || !target.isConnected || target.closest('[inert]')) return;
+      triggerRef.current = target;
+      focusWithoutScroll(target);
+    };
+    requestAnimationFrame(() => {
+      restore();
+      // A skipped row can drop programmatic focus when its visibility override
+      // settles. One more frame puts it back if focus is still unowned.
+      requestAnimationFrame(restore);
     });
   };
   useBotDrawerFocus(!embedded && (independent || layout === 'push') && memory.open, bodyRef, triggerRef, close);

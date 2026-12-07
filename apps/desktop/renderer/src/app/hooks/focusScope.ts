@@ -20,10 +20,11 @@ export function focusWithoutScroll(target: HTMLElement) {
       node.style.removeProperty('contain');
     }
   };
-  // Dropping the override in the same turn can skip the row again before
-  // :focus-within takes over, and the button never becomes the active element.
-  if (touched.length > 0 && typeof document !== 'undefined' && document.activeElement === target && typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(clear);
+  // A skipped row accepts focus only while this override is present. Clearing
+  // it on a timer can drop the focus before the row is allowed to stay rendered.
+  // Hold the override until focus actually leaves.
+  if (touched.length > 0 && typeof document !== 'undefined' && document.activeElement === target) {
+    target.addEventListener('blur', clear, { once: true });
   } else clear();
 }
 

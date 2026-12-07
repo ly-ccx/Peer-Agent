@@ -64,10 +64,9 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   };
   const [originOffset, setOriginOffset] = useState(initial.current?.origin ?? 0);
   const viewportTop = top - originOffset;
-  // Open details anchors that reply once. Closing brings it back only when the
-  // reader has moved to another row, and does so before this render's window,
-  // so the details button is mounted in time to take focus. Geometry updates
-  // in between leave a wheeled position alone.
+  // Open details anchors that reply once. Later geometry, including the close
+  // itself, leaves a wheeled position alone: closing must not scroll the reply
+  // out from under the button that still has to take focus.
   const preserveId = options.preserveMessageId ?? null;
   if (preserveId) {
     if (preserveId !== heldPreserve.current) {
@@ -84,19 +83,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         }
       }
     }
-  } else if (heldPreserve.current) {
-    const id = heldPreserve.current;
-    heldPreserve.current = null;
-    const index = rows.findIndex(row => replyRowContains(row, id));
-    const key = index >= 0 ? keys[index] : undefined;
-    if (key && reading.current?.key !== key) {
-      pinned.current = false;
-      reading.current = { key, messageId: id, delta: 24 };
-      const nextTop = restoreConversationOffset(keys, offsets, reading.current, originOffset);
-      if (nextTop !== null && Math.abs(top - nextTop) >= 0.5) setTop(nextTop);
-      if (following) setFollowing(false);
-    }
-  }
+  } else if (heldPreserve.current) heldPreserve.current = null;
   const renderWindow = useMemo(() => conversationRenderWindow(rows), [rows]);
   // A saved viewport already has measured visible rows. A small overscan
   // preserves those pixels while limiting the mounted work on a return visit.

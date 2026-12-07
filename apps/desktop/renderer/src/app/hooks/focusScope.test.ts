@@ -30,3 +30,37 @@ test('focus reaches a button inside a skipped content-visibility row', () => {
   finally { globalThis.getComputedStyle = previous; }
   assert.deepEqual(writes, ['content-visibility=visible', 'contain=none', 'focus true', 'clear content-visibility', 'clear contain']);
 });
+
+test('a focused skipped row keeps its visibility override until blur', () => {
+  const writes: string[] = [];
+  let onBlur: (() => void) | undefined;
+  const row = {
+    parentElement: null,
+    style: {
+      setProperty(name: string, value: string) { writes.push(`${name}=${value}`); },
+      removeProperty(name: string) { writes.push(`clear ${name}`); },
+    },
+  };
+  const button = {
+    parentElement: row,
+    style: { setProperty() {}, removeProperty() {} },
+    focus(options: { preventScroll?: boolean }) { writes.push(`focus ${options.preventScroll}`); },
+    addEventListener(type: string, listener: () => void) {
+      writes.push(`listen ${type}`);
+      onBlur = listener;
+    },
+  };
+  const previousStyle = globalThis.getComputedStyle;
+  const previousDocument = globalThis.document;
+  globalThis.getComputedStyle = ((node: { parentElement: unknown }) => ({ contentVisibility: node === row ? 'auto' : 'visible' })) as unknown as typeof getComputedStyle;
+  globalThis.document = { activeElement: button } as unknown as Document;
+  try { focusWithoutScroll(button as unknown as HTMLElement); }
+  finally {
+    globalThis.getComputedStyle = previousStyle;
+    globalThis.document = previousDocument;
+  }
+  assert.deepEqual(writes, ['content-visibility=visible', 'contain=none', 'focus true', 'listen blur']);
+  onBlur?.();
+  assert.deepEqual(writes.at(-2), 'clear content-visibility');
+  assert.deepEqual(writes.at(-1), 'clear contain');
+});
