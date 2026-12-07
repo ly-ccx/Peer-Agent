@@ -257,6 +257,10 @@ fn resolve_commit(repo: &Path, reference: &str) -> Option<String> {
     valid_oid(&commit).then_some(commit)
 }
 
+pub(crate) fn baseline_repo_key(key: &str) -> bool {
+    key == "." || valid_repo_key(key)
+}
+
 fn valid_repo_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 256
@@ -368,7 +372,7 @@ fn current_branch(path: &Path) -> Result<Option<String>, &'static str> {
     }
 }
 
-fn safe_base_ref(reference: &str) -> bool {
+pub(crate) fn safe_base_ref(reference: &str) -> bool {
     !reference.is_empty()
         && reference.len() <= 255
         && !reference.starts_with('-')

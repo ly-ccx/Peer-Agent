@@ -107,6 +107,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
         ipc.handle('project-agent:git-branches', (_event, payload) => botGit.branches(payload));
         ipc.handle('project-agent:git-switch-branch', (_event, payload) => botGit.switchBranch(payload));
         ipc.handle('project-agent:git-create-branch', (_event, payload) => botGit.createBranch(payload));
+        ipc.handle('project-agent:git-set-default-base', (_event, payload) => botGit.setDefaultBase(payload));
       }
       ipc.handle('project-agent:list-sessions', (_event, payload) => ports.listSessions(payload));
       ipc.handle('project-agent:get-session', (_event, payload) => ports.getSession(payload));

@@ -845,6 +845,7 @@ export function registerDesktopProjectAgent({
     return profile && profile.status !== 'archived' ? workspace.realPath : undefined;
   };
   const botGit = createBotGitService({
+    dataHome,
     resolveWorkspaceRoot: resolveBotWorkspaceRoot,
     withUserDirectoryMutation: executionScheduler.withUserDirectoryMutation,
     scopeRevision: workspaceId => {

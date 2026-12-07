@@ -2599,6 +2599,14 @@ impl SessionSupervisor {
         if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
             return Err(ProjectError::code("invalid_input"));
         }
+        // Explicit baseRef wins. A stored per-repo default is used only when dispatch omits one.
+        // None keeps bind()'s existing checkout HEAD inference.
+        let dispatch_base = crate::git_baselines::resolve_dispatch_base(
+            &self.data_home,
+            &req.workspace_id,
+            req.target_repo.as_deref(),
+            req.base_ref.as_deref(),
+        );
         let delivery_binding =
             if !self.workspace_binding_current(&req.workspace_id, &req.workspace_path) {
                 let mut binding = json!({"requestedIsolation":req.isolation});
@@ -2640,7 +2648,7 @@ impl SessionSupervisor {
                     &req.title,
                     "worktree",
                     req.target_repo.as_deref(),
-                    Baseline::Named(req.base_ref.as_deref()),
+                    Baseline::Named(dispatch_base.as_deref()),
                 )
             } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
                 let mut binding = self.worktrees.bind(
@@ -2649,7 +2657,7 @@ impl SessionSupervisor {
                     &req.title,
                     "none",
                     req.target_repo.as_deref(),
-                    Baseline::Named(req.base_ref.as_deref()),
+                    Baseline::Named(dispatch_base.as_deref()),
                 );
                 binding["requestedIsolation"] = json!(req.isolation);
                 binding
@@ -2665,7 +2673,7 @@ impl SessionSupervisor {
                     &req.title,
                     &req.isolation,
                     req.target_repo.as_deref(),
-                    Baseline::Named(req.base_ref.as_deref()),
+                    Baseline::Named(dispatch_base.as_deref()),
                 )
             };
         if let Some((_, predecessor)) = retry {

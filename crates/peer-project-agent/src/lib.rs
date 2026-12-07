@@ -25,6 +25,7 @@ mod direct_handoff;
 mod direct_steps;
 pub mod directory;
 pub mod drafts;
+mod git_baselines;
 mod global_bot;
 mod global_preferences;
 pub mod group_chat;

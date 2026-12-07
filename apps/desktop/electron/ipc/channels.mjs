@@ -323,6 +323,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:git-branches',
   'project-agent:git-switch-branch',
   'project-agent:git-create-branch',
+  'project-agent:git-set-default-base',
   'project-agent:rebind-folder',
   'project-agent:search',
   'project-agent:start-familiarize',

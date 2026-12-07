@@ -179,6 +179,31 @@ pub(super) fn tree(binding: &Value) -> &Path {
 }
 
 #[test]
+fn adr144_dispatch_adopts_stored_repo_default_without_moving_the_main_checkout() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let older = init(repo);
+    git(repo, &["branch", "baseline"]);
+    let head = commit(repo, "moved main");
+    assert_ne!(older, head);
+    crate::git_baselines::write_repo_default_base(f._home.path(), &f.scope, ".", "baseline")
+        .unwrap();
+    let (_, plan) = f.spawn("worktree", None, None);
+    let binding = &plan["deliveryBinding"];
+    assert_eq!(binding["baseRef"], "baseline");
+    assert_eq!(binding["baseSha"], older);
+    assert_eq!(git(tree(binding), &["rev-parse", "HEAD"]), older);
+    assert_eq!(git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head);
+
+    let (_, explicit) = f.spawn("worktree", None, Some("main"));
+    assert_eq!(explicit["deliveryBinding"]["baseRef"], "main");
+    assert_eq!(explicit["deliveryBinding"]["baseSha"], head);
+    assert_eq!(git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
 fn adr144_preparation_waits_on_the_common_dir_without_losing_queue_order() {
     let f = Fixture::new();
     let repo = f.workspace.path();

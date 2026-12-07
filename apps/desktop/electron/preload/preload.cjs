@@ -394,6 +394,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGitBranches: (params) => ipcRenderer.invoke('project-agent:git-branches', params),
   projectAgentGitSwitchBranch: (params) => ipcRenderer.invoke('project-agent:git-switch-branch', params),
   projectAgentGitCreateBranch: (params) => ipcRenderer.invoke('project-agent:git-create-branch', params),
+  projectAgentGitSetDefaultBase: (params) => ipcRenderer.invoke('project-agent:git-set-default-base', params),
   projectAgentListSessions: (params) => ipcRenderer.invoke('project-agent:list-sessions', params),
   projectAgentGetSession: (params) => ipcRenderer.invoke('project-agent:get-session', params),
   projectAgentReadCoordinationLog: (params) => ipcRenderer.invoke('project-agent:read-coordination-log', params),
