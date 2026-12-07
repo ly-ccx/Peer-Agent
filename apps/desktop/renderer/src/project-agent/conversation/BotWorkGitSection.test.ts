@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import type { BotGitRepository } from '@peer-agent/protocol';
 import type { WorkPanelGitStatus } from '../gitStatusTypes';
+import * as matterDisplayState from '../state/matterDisplayState.ts';
 import * as workPanelState from '../state/botWorkPanelState.ts';
 import { indexBotWork } from '../state/botWorkState.ts';
 import { readDrawerSession } from '../state/drawerState.ts';
@@ -116,6 +117,7 @@ test('work panel has two direct workbench entrances and opens history inline on 
     '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop }, '../../app/state/visualMotion': {},
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => null },
+    '../state/matterDisplayState': matterDisplayState,
     '../state/botWorkPanelState': workPanelState, '../styles/bot-work-panel.css': {},
   });
   const shortcuts: string[] = [];
