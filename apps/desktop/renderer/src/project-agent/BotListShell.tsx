@@ -52,6 +52,7 @@ import { TaskExecutionDuration } from './TaskExecutionDuration';
 import { verdictStrip } from './task-workspace/verdictStrip';
 import { useTaskReport } from './state/useTaskReport';
 import { taskWorkspaceSession } from './state/taskDetailState';
+import type { WorkPanelFocusRequest } from './state/botWorkPanelState';
 import {
   canGoBack,
   canGoForward,
@@ -437,6 +438,12 @@ export function BotListShell({
     () => historyTotalOf(opened, work.available ? work.sessions : null),
     [opened, work.available, work.sessions],
   );
+  const [workFocus, setWorkFocus] = useState<WorkPanelFocusRequest | null>(null);
+  const revealWork = (workspaceId: string, sessionId: string) => {
+    if (!opened || workspaceId !== opened.workspaceId) return;
+    const matterId = work.sessions.find(session => session.sessionId === sessionId)?.matterId || undefined;
+    setWorkFocus(current => ({ token: (current?.token ?? 0) + 1, sessionId, ...(matterId ? { matterId } : {}) }));
+  };
   const liveTaskSession = useMemo(
     () => (activeTaskSessionId ? work.sessions.find((s) => s.sessionId === activeTaskSessionId) ?? null : null),
     [activeTaskSessionId, work.sessions],
@@ -791,7 +798,7 @@ export function BotListShell({
           onAttention={openBotAttention}
           onToggleExpand={(workspaceId) => setNav((current) => toggleBotExpanded(current, workspaceId))}
           onToggleMoreTasks={(workspaceId) => setNav((current) => toggleBotMoreTasks(current, workspaceId))}
-          onOpenTask={openTaskView}
+          onOpenTask={(workspaceId, sessionId) => { revealWork(workspaceId, sessionId); openTaskView(workspaceId, sessionId); }}
         />
         {list.catalog.length === 0 && list.status === 'ready' && !list.searching ? (
           <p className="bot-list-hint">{i18n.t('projectAgent.list.emptyHint')}</p>
@@ -1032,7 +1039,7 @@ export function BotListShell({
                   i18n={i18n}
                   onReplyArrived={announceReply}
                   onReplyPresenceChange={updateReplyPresence}
-                  onLocateSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
+                  onLocateSession={(sessionId) => { revealWork(opened.workspaceId, sessionId); openTaskView(opened.workspaceId, sessionId); }}
                   onTaskConversation={openTaskConversation}
                   onOpenDocuments={trigger => openDirectory('pages', trigger)}
                   onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
@@ -1061,8 +1068,8 @@ export function BotListShell({
                   onTaskContext={setTaskContext}
                   taskRequest={taskRequest?.viewIdentity === switchKey ? taskRequest : null}
                   citeRequest={citeRequest?.viewIdentity === switchKey ? citeRequest : null}
-                  activeTasks={openedActive.items}
                   historyTotal={openedHistoryTotal}
+                  focusRequest={workFocus?.token ? workFocus : null}
                   replyDetailsId={inspect?.replyId ?? null}
                   replyDetailsTarget={replyDetailsTarget}
                   expandedReplyId={detailsVisible && !inspect?.evidence ? inspect?.replyId : null}
@@ -1101,7 +1108,7 @@ export function BotListShell({
                       onCloseInspector={closeInspector}
                       onBackToBot={matterTarget ? () => openMatterView(opened.workspaceId, matterTarget) : handleBackToBotFromTask}
                       onTaskConversation={openTaskConversation}
-                      onOpenTask={(nextSessionId) => openTaskView(opened.workspaceId, nextSessionId)}
+                      onOpenTask={(nextSessionId) => { revealWork(opened.workspaceId, nextSessionId); openTaskView(opened.workspaceId, nextSessionId); }}
                       onCiteToBot={handleCiteToBot}
                       onRefreshSessions={work.reload}
                     />
@@ -1262,7 +1269,7 @@ export function BotListShell({
           inspect={inspect}
           onRestoreInspect={setInspect}
           onReplyDetailsTarget={setReplyDetailsTarget}
-          onOpenTask={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
+          onOpenTask={(sessionId) => { revealWork(opened.workspaceId, sessionId); openTaskView(opened.workspaceId, sessionId); }}
           onCloseInspect={closeInspect}
           triggerRef={drawerTriggerRef}
           i18n={i18n}

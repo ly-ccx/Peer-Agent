@@ -524,6 +524,10 @@ export type TranslationKey =
   | 'projectAgent.trace.view'
   | 'projectAgent.trace.summary'
   | 'projectAgent.trace.full'
+  | 'projectAgent.trace.partYielded'
+  | 'projectAgent.trace.partRetry'
+  | 'projectAgent.trace.partContinued'
+  | 'projectAgent.trace.loadEarlier'
   | 'projectAgent.trace.burst'
   | 'projectAgent.trace.empty'
   | 'projectAgent.trace.noSteps'
@@ -2786,7 +2790,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.search': '搜索命令、文件、报错码…',
     'projectAgent.trace.view': '过程视图',
     'projectAgent.trace.summary': '概要折叠',
-    'projectAgent.trace.full': '全部事件（DSH）',
+    'projectAgent.trace.full': '全部事件',
+    'projectAgent.trace.partYielded': '自动续跑 · 第 {n} 段',
+    'projectAgent.trace.partRetry': '重试续接 · 第 {n} 段',
+    'projectAgent.trace.partContinued': '续接过程 · 第 {n} 段',
+    'projectAgent.trace.loadEarlier': '加载更早的续跑过程',
     'projectAgent.trace.burst': '已查看 {count} 处文件或代码定义，未作修改',
     'projectAgent.trace.empty': '没有匹配的步骤',
     'projectAgent.trace.noSteps': '没有可展示的工具步骤',
@@ -4742,7 +4750,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.search': 'Search commands, files, errors…',
     'projectAgent.trace.view': 'Trace view',
     'projectAgent.trace.summary': 'Collapsed overview',
-    'projectAgent.trace.full': 'Full DSH trace',
+    'projectAgent.trace.full': 'All events',
+    'projectAgent.trace.partYielded': 'Continued · Part {n}',
+    'projectAgent.trace.partRetry': 'Retry · Part {n}',
+    'projectAgent.trace.partContinued': 'Part {n}',
+    'projectAgent.trace.loadEarlier': 'Load earlier continuation',
     'projectAgent.trace.burst': 'Explored {count} read-only targets',
     'projectAgent.trace.empty': 'No matching steps',
     'projectAgent.trace.noSteps': 'No tool steps to display',

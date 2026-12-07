@@ -40,9 +40,7 @@ export async function taskEntry(page, session, { source = 'active' } = {}) {
   if (source === 'history') {
     return workPanelSessionEntry(page, session, { source });
   }
-  const trigger = page.locator('.bot-touchbar-summary .bot-tb-status');
-  if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
-  return page.locator('.bot-touchbar-tray .bot-tray-row').filter({ has: page.getByText(session.title, { exact: true }) });
+  return workPanelSessionEntry(page, session, { source: 'active' });
 }
 
 export async function workPanelSessionEntry(page, session, { source = 'active' } = {}) {

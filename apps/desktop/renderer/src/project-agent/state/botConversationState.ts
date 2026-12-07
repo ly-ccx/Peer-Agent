@@ -76,7 +76,7 @@ export { agentFailurePresentation } from './recoveryPresentation.ts';
 export interface BotChatMeta {
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly workId?: string;
-  readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
+  readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number; readonly outcome?: 'yielded' | 'stopped' | 'error' };
   readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
   readonly workTrace?: import('@peer-agent/protocol').WorkReplyTrace;
   readonly modelLabel?: string;
@@ -734,10 +734,11 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const record = hasMeta ? raw.meta as Record<string, unknown> : {};
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
-  const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown } | undefined;
+  const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown; outcome?: unknown } | undefined;
   const startedAt = readString(timing?.startedAt);
   const durationMs = [raw.durationMs, timing?.durationMs].find((value): value is number =>
     typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  const outcome = timing?.outcome === 'yielded' || timing?.outcome === 'stopped' || timing?.outcome === 'error' ? timing.outcome : undefined;
   const modelLabel = readString(record.modelLabel) || readString(raw.modelLabel);
   const modelId = readString(record.modelId) || readString(raw.modelId);
   const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity ?? raw.runtimeIdentity);
@@ -746,9 +747,10 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
-    ...(startedAt || durationMs !== undefined ? { diagnosticTiming: {
+    ...(startedAt || durationMs !== undefined || outcome ? { diagnosticTiming: {
       ...(startedAt ? { startedAt } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(outcome ? { outcome } : {}),
     } } : {}),
     ...(record.traceSummary ? { traceSummary: readTraceSummary(record.traceSummary) } : {}),
     ...(record.workTrace ? { workTrace: readWorkReplyTrace(record.workTrace) } : {}),
