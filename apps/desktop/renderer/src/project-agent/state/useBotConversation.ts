@@ -12,6 +12,7 @@ import { questionForInput, hideAcknowledgedQuestions } from './botQuestionState'
 import { createConversationRefresh } from './conversationRefresh.ts';
 import { ConversationCatchUpRequired, conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
 import { conversationValuesEqual } from './conversationValueEquality';
+import { createBrowserFrameScheduler, createLeadingFrameBatch } from '../../chat/state/frameCoalescer.ts';
 import { mergeConversationCards, statusAfterRefreshFailure } from './conversationSections.ts';
 import { boundedConversationWindow, botSwitchViewCache, isBotDisplayInvalidation } from './botSwitchViewCache';
 import { conversationReadingMemory } from './conversationReadingMemory';
@@ -289,15 +290,26 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     refreshRef.current = () => { pausedCatchUp = false; void refresh.start(); };
     const offMessages = clientApi.onProjectAgentConversationChanged(onChange);
     const offFacts = clientApi.onProjectAgentChanged(onChange);
+    const immediateActivity = new Set(['awaiting_permission', 'settling', 'done', 'error', 'stopped', 'disposed']);
+    const activityBatch = createLeadingFrameBatch<ProjectAgentActivity>({
+      scheduler: createBrowserFrameScheduler(),
+      now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
+      isImmediate: (event) => immediateActivity.has(event.phase),
+      commit: (event) => {
+        if (!active()) return;
+        setActivity(current => mergeBotActivity(current, event, workspaceId));
+      },
+    });
     const offActivity = clientApi.onProjectAgentActivity(event => {
       if (!active() || event.workspaceId !== workspaceId || (slot?.conversationId && event.conversationId !== slot.conversationId)) return;
       activityEventRef.current += 1;
       slot?.begin('activity').commit(event);
-      setActivity(current => mergeBotActivity(current, event, workspaceId));
+      activityBatch.push(event);
       if (['awaiting_permission', 'done', 'error', 'stopped', 'disposed'].includes(event.phase)) onChange({ workspaceIds: [workspaceId] });
     });
     void refresh.start();
     return () => {
+      activityBatch.cancel();
       refresh.stop();
       cardRefresh.stop();
       pager.stop();

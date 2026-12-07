@@ -11,6 +11,17 @@
  * - 配色不在这里决定：输出标准 hljs-* class，由 CSS 变量驱动深浅色主题。
  */
 import hljs from 'highlight.js/lib/core';
+import {
+  canonicalHighlightLanguage,
+  highlightCacheKey,
+  MAX_HIGHLIGHT_CHARS,
+  readHighlightCache,
+  writeHighlightCache,
+  type HighlightedCode,
+} from './highlightBudget.ts';
+
+export type { HighlightedCode } from './highlightBudget.ts';
+export { MAX_HIGHLIGHT_CHARS } from './highlightBudget.ts';
 
 import bash from 'highlight.js/lib/languages/bash';
 import css from 'highlight.js/lib/languages/css';
@@ -124,47 +135,11 @@ export async function loadHighlightLanguage(rawLanguage: string | undefined): Pr
   return loading;
 }
 
-/** 超过该字符数的代码块不做高亮，保护流式渲染性能。 */
-const MAX_HIGHLIGHT_CHARS = 20_000;
-/** LRU 上限：聊天视图同时可见的代码块量级远小于此。 */
-const CACHE_LIMIT = 240;
-
-/** 高亮结果：html 为 null 表示调用方应回退为纯文本渲染。 */
-export interface HighlightedCode {
-  /** highlight.js 生成的、已转义的 HTML 片段；null 表示未高亮。 */
-  readonly html: string | null;
-  /** 实际命中的语言 id；未识别时为 null。 */
-  readonly language: string | null;
-}
-
 const FALLBACK: HighlightedCode = { html: null, language: null };
-
-/** Map 迭代顺序即插入顺序，用它实现简易 LRU。 */
-const cache = new Map<string, HighlightedCode>();
-
-function readCache(key: string): HighlightedCode | undefined {
-  const hit = cache.get(key);
-  if (!hit) return undefined;
-  // 命中后移到队尾，维持 LRU 顺序。
-  cache.delete(key);
-  cache.set(key, hit);
-  return hit;
-}
-
-function writeCache(key: string, value: HighlightedCode): void {
-  cache.set(key, value);
-  if (cache.size > CACHE_LIMIT) {
-    const oldest = cache.keys().next();
-    if (!oldest.done) cache.delete(oldest.value);
-  }
-}
 
 /** 归一化 Markdown 围栏语言标记：大小写、多余修饰（如 ```ts title=x）都要容错。 */
 function normalizeLanguage(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const token = raw.trim().toLowerCase().split(/[\s:,{]/, 1)[0];
-  if (!token) return null;
-  return token;
+  return canonicalHighlightLanguage(raw);
 }
 
 /**
@@ -219,7 +194,7 @@ export function highlightSourceCode(code: string, rawLanguage: string | undefine
   return highlightWithinBudget(code, rawLanguage, MAX_SOURCE_HIGHLIGHT_CHARS, false);
 }
 
-function highlightWithinBudget(code: string, rawLanguage: string | undefined, maxChars: number, cache: boolean): HighlightedCode {
+function highlightWithinBudget(code: string, rawLanguage: string | undefined, maxChars: number, useCache: boolean): HighlightedCode {
   const requested = normalizeLanguage(rawLanguage);
   if (!requested) return FALLBACK;
   if (code.length > maxChars) return FALLBACK;
@@ -234,9 +209,8 @@ function highlightWithinBudget(code: string, rawLanguage: string | undefined, ma
     return FALLBACK;
   }
   const language = definition.name?.toLowerCase() ?? requested;
-
-  const cacheKey = `${language}\u0000${code}`;
-  const cached = cache ? readCache(cacheKey) : undefined;
+  const cacheKey = highlightCacheKey(requested, code);
+  const cached = useCache ? readHighlightCache(cacheKey) : undefined;
   if (cached) return cached;
 
   try {
@@ -245,11 +219,11 @@ function highlightWithinBudget(code: string, rawLanguage: string | undefined, ma
       ? absorbTrailingNewlineIntoBlockTokens(result.value)
       : result.value;
     const value: HighlightedCode = { html, language };
-    if (cache) writeCache(cacheKey, value);
+    if (useCache) writeHighlightCache(cacheKey, value);
     return value;
   } catch {
     // 高亮失败不能影响消息可读性，直接退回纯文本。
-    if (cache) writeCache(cacheKey, FALLBACK);
+    if (useCache) writeHighlightCache(cacheKey, FALLBACK);
     return FALLBACK;
   }
 }

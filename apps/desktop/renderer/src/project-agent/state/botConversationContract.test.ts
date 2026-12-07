@@ -51,5 +51,7 @@ test('conversation refresh includes latest host cards and queues changes during 
   const hook=source('project-agent/state/useBotConversation.ts');
   assert.match(hook,/onProjectAgentChanged/);
   assert.match(hook,/createConversationRefresh/);
+  assert.match(hook,/createLeadingFrameBatch/);
+  assert.match(hook,/activityBatch\.cancel\(\)/);
   assert.doesNotMatch(hook,/appendAfterTail/);
 });

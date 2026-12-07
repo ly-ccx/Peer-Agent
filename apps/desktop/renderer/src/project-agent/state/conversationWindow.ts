@@ -25,6 +25,91 @@ export function conversationRowAt(offsets: readonly number[], top: number): numb
   return low;
 }
 
+export const CONVERSATION_LIGHT_ROW_LIMIT = 24;
+export const CONVERSATION_HEAVY_CHAR_LIMIT = 12_000;
+const HEAVY_CODE_LINES = 40;
+const LARGE_TABLE_ROWS = 8;
+
+export function conversationRowText(row: ConversationDisplayRow | BotReplyRow): string {
+  if (row.type === 'reply') {
+    const paragraphs = Array.isArray(row.paragraphs) ? row.paragraphs : [];
+    return [row.message?.content, ...paragraphs.map((paragraph) => paragraph.text), row.activity?.replyText]
+      .filter((part): part is string => typeof part === 'string' && part.length > 0)
+      .join('\n');
+  }
+  if (row.type === 'activity') return row.activity.replyText ?? '';
+  if (row.type === 'message') {
+    const narration = row.narration?.map((segment) => segment.text).filter((text): text is string => typeof text === 'string').join('\n') ?? '';
+    const content = typeof row.message?.content === 'string' ? row.message.content : '';
+    return [content, narration].filter((part) => part.length > 0).join('\n');
+  }
+  return '';
+}
+
+function contentWeight(text: string): { chars: number; heavyCodeBlocks: number; largeTables: number } {
+  let heavyCodeBlocks = 0;
+  let largeTables = 0;
+  let inFence = false;
+  let fenceLines = 0;
+  let tableRows = 0;
+  const finishTable = () => {
+    if (tableRows >= LARGE_TABLE_ROWS) largeTables += 1;
+    tableRows = 0;
+  };
+  for (const line of text.split('\n')) {
+    if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
+      if (inFence) {
+        if (fenceLines >= HEAVY_CODE_LINES) heavyCodeBlocks += 1;
+        fenceLines = 0;
+        inFence = false;
+      } else {
+        inFence = true;
+      }
+      finishTable();
+      continue;
+    }
+    if (inFence) {
+      fenceLines += 1;
+      continue;
+    }
+    if ((line.match(/\|/g) ?? []).length >= 2) {
+      tableRows += 1;
+      continue;
+    }
+    finishTable();
+  }
+  if (inFence && fenceLines >= HEAVY_CODE_LINES) heavyCodeBlocks += 1;
+  finishTable();
+  return { chars: text.length, heavyCodeBlocks, largeTables };
+}
+
+/** Light threads stay fully mounted. Heavy text, code, or tables open the window early. */
+export function measureConversationContentWeight(rows: readonly (ConversationDisplayRow | BotReplyRow)[]) {
+  let chars = 0;
+  let heavyCodeBlocks = 0;
+  let largeTables = 0;
+  for (const row of rows) {
+    const weight = contentWeight(conversationRowText(row));
+    chars += weight.chars;
+    heavyCodeBlocks += weight.heavyCodeBlocks;
+    largeTables += weight.largeTables;
+  }
+  return { chars, heavyCodeBlocks, largeTables };
+}
+
+export function conversationVirtualizeAfter(rows: readonly (ConversationDisplayRow | BotReplyRow)[]): number {
+  const weight = measureConversationContentWeight(rows);
+  if (weight.chars > CONVERSATION_HEAVY_CHAR_LIMIT || weight.heavyCodeBlocks >= 2 || weight.largeTables >= 2) return 0;
+  return CONVERSATION_LIGHT_ROW_LIMIT;
+}
+
+/** Heavy threads virtualize immediately and keep a short overscan. Light threads keep a 24-row floor. */
+export function conversationRenderWindow(rows: readonly (ConversationDisplayRow | BotReplyRow)[]) {
+  const virtualizeAfter = conversationVirtualizeAfter(rows);
+  if (virtualizeAfter === 0) return { overscan: 5, minRows: 8, virtualizeAfter };
+  return { overscan: 5, minRows: CONVERSATION_LIGHT_ROW_LIMIT, virtualizeAfter };
+}
+
 export function conversationViewport(offsets: readonly number[], top: number, height: number, { overscan = 6, minRows = 24, virtualizeAfter = 40 } = {}) {
   const count = offsets.length - 1;
   if (count <= virtualizeAfter) return { start: 0, end: count, before: 0, after: 0 };

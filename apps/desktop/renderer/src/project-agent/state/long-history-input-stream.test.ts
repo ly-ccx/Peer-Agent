@@ -298,7 +298,12 @@ test('real composer and markdown components keep long-history state local for ke
       name: 'long-history-stubs',
       setup(build: { onResolve: Function; onLoad: Function }) {
         build.onResolve({ filter: /\?raw$/ }, (args: { path: string }) => ({ path: args.path, namespace: 'raw-empty' }));
+        build.onResolve({ filter: /codeHighlightWorkerEntry/ }, () => ({ path: 'codeHighlightWorkerEntry', namespace: 'worker-stub' }));
         build.onResolve({ filter: /ResourceWorkspaceContext$/ }, () => ({ path: contextStub, namespace: 'workspace-stub' }));
+        build.onLoad({ filter: /.*/, namespace: 'worker-stub' }, () => ({
+          contents: 'export function createHighlightWorker(){ return null; }',
+          loader: 'js',
+        }));
         build.onLoad({ filter: /.*/, namespace: 'raw-empty' }, () => ({ contents: 'export default "";', loader: 'js' }));
         build.onLoad({ filter: /.*/, namespace: 'workspace-stub' }, () => ({
           contents: 'export const useResourceWorkspace = () => null; export function useBotResourceOwner() {}',

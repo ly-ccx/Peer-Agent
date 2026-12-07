@@ -1,7 +1,7 @@
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { parseQuietReply } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { stripHistoricalLocalRecordForDisplay } from '../../chat/state/historicalLocalRecord';
 import { BotSelectionQuote } from './BotSelectionQuote';
@@ -18,7 +18,7 @@ import { WorkspaceProtection } from './WorkspaceProtection';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
-export function ReplyBubble({
+export const ReplyBubble = memo(function ReplyBubble({
   actionsReady, workspaceId,
   message,
   referenceIds,
@@ -95,4 +95,4 @@ export function ReplyBubble({
         } : undefined} />
     </article>
   );
-}
+});
