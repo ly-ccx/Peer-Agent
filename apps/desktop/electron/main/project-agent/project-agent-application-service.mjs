@@ -1040,10 +1040,7 @@ export function createProjectAgentApplicationService({
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : null;
     const claimId = typeof payload.claimId === 'string' ? payload.claimId : null;
     if (!workspaceId || Boolean(sessionId) === Boolean(claimId)) return { ok: false, code: 'invalid_input' };
-    if (rustBotHostActive()) {
-      const requested = await classicCoreBridge.projectBotRequestClaimClosure({
-        workspaceId, ...(claimId ? { claimId } : { sessionId }),
-      });
+    const logRequest = (requested) => {
       appendObligationLog({
         event: 'request_claim_closure',
         workspaceId,
@@ -1054,8 +1051,17 @@ export function createProjectAgentApplicationService({
         grantId: requested?.grantId || null,
       });
       return requested;
+    };
+    if (rustBotHostActive()) {
+      try {
+        return logRequest(await classicCoreBridge.projectBotRequestClaimClosure({
+          workspaceId, ...(claimId ? { claimId } : { sessionId }),
+        }));
+      } catch {
+        return logRequest({ ok: false, code: 'request_failed' });
+      }
     }
-    if (claimId) return { ok: false, code: 'obligation_unavailable' };
+    if (claimId) return logRequest({ ok: false, code: 'obligation_unavailable' });
     if (typeof sessions?.inspectExecutionObligations !== 'function' || typeof sessions?.requestObligationAuthorization !== 'function') {
       return { ok: false, code: 'obligation_unavailable' };
     }

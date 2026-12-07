@@ -135,27 +135,40 @@ impl ExecutionObligationService<'_> {
             )
         });
         let coord_state = self.coordination.read_state(workspace_id)?;
-        let plans = self.supervisor.list_workspace_plans(workspace_id);
-        let plans: HashMap<_, _> = plans
-            .iter()
+        // Prefer the live session index, but still open the Plan file for a
+        // cancelled legacy claim when the index no longer lists it. Production
+        // protections outlive the session projection.
+        let listed: HashMap<String, Value> = self
+            .supervisor
+            .list_workspace_plans(workspace_id)
+            .into_iter()
             .filter(|plan| {
                 plan["delegationOrigin"]["parentConversationId"] == parent_conversation_id
             })
-            .filter_map(|plan| Some((plan["planId"].as_str()?, plan)))
+            .filter_map(|plan| Some((plan["planId"].as_str()?.to_owned(), plan)))
             .collect();
         let mut items = Vec::new();
+        let mut loaded = HashMap::<String, Value>::new();
         for claim in candidates {
-            let Some(plan) = claim["execution"]["planId"]
-                .as_str()
-                .and_then(|id| plans.get(id))
-            else {
+            let Some(plan_id) = claim["execution"]["planId"].as_str() else {
                 continue;
             };
-            if !matches_plan(claim, plan) {
+            let plan = if let Some(plan) = listed.get(plan_id).or_else(|| loaded.get(plan_id)) {
+                plan.clone()
+            } else if let Ok(plan) = self.supervisor.read_plan(plan_id) {
+                if plan["delegationOrigin"]["parentConversationId"] != parent_conversation_id {
+                    continue;
+                }
+                loaded.insert(plan_id.to_owned(), plan.clone());
+                plan
+            } else {
+                continue;
+            };
+            if !matches_plan(claim, &plan) {
                 continue;
             }
-            let proof = self.live_proof_for_plan(plan, &coord_state).await;
-            let item = self.build_item_view(plan, &coord_state, Some(&proof));
+            let proof = self.live_proof_for_plan(&plan, &coord_state).await;
+            let item = self.build_item_view(&plan, &coord_state, Some(&proof));
             if item["closeClaimAvailable"] != true
                 || item["resource"]["claimId"] != claim["claimId"]
             {

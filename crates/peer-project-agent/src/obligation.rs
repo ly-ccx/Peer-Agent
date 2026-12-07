@@ -993,38 +993,61 @@ impl<'a> ExecutionObligationService<'a> {
             let claim = store
                 .as_ref()
                 .and_then(|store| legacy_claims::lookup(store, workspace_id, &target_id));
-            let found = all_plans.iter().find(|plan| {
-                if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
-                    return false;
-                }
-                let sid = plan["delegationOrigin"]["sessionId"].as_str().unwrap_or("");
-                if let Some(claim) = &claim {
-                    return legacy_claims::matches_plan(claim, plan);
-                }
-                if sid == target_id {
-                    return true;
-                }
-                if let Some(obl_head) = coord_state["obligationHeads"][sid].as_str()
-                    && obl_head == target_id
-                {
-                    return true;
-                }
-                let oid = plan_operation_id(plan, plan_control(plan));
-                let computed = obligation_id_for(
-                    workspace_id,
-                    sid,
-                    plan["planId"].as_str().unwrap_or(""),
-                    &oid,
-                );
-                computed == target_id
-            });
+            let found = all_plans
+                .iter()
+                .find(|plan| {
+                    if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
+                        return false;
+                    }
+                    let sid = plan["delegationOrigin"]["sessionId"].as_str().unwrap_or("");
+                    if let Some(claim) = &claim {
+                        return legacy_claims::matches_plan(claim, plan);
+                    }
+                    if sid == target_id {
+                        return true;
+                    }
+                    if let Some(obl_head) = coord_state["obligationHeads"][sid].as_str()
+                        && obl_head == target_id
+                    {
+                        return true;
+                    }
+                    let oid = plan_operation_id(plan, plan_control(plan));
+                    let computed = obligation_id_for(
+                        workspace_id,
+                        sid,
+                        plan["planId"].as_str().unwrap_or(""),
+                        &oid,
+                    );
+                    computed == target_id
+                })
+                .cloned()
+                .or_else(|| {
+                    // Legacy unproven claims can outlive the session index. Open
+                    // the Plan file named by the claim (or by a claim that still
+                    // names this session) so Desktop review and confirm still
+                    // settle the owning bot conversation.
+                    let related = if let Some(claim) = claim.as_ref() {
+                        claim.clone()
+                    } else {
+                        store.as_ref()?.snapshot().ok()?.into_iter().find(|row| {
+                            row["workspaceId"] == workspace_id
+                                && row["execution"]["sessionId"].as_str() == Some(target_id.as_str())
+                                && legacy_claims::is_unproven(row)
+                        })?
+                    };
+                    let plan_id = related["execution"]["planId"].as_str()?;
+                    let plan = self.supervisor.read_plan(plan_id).ok()?;
+                    (plan["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
+                        && legacy_claims::matches_plan(&related, &plan))
+                    .then_some(plan)
+                });
             match found {
                 Some(plan)
                     if parent_conv_id.is_none_or(|pcid| {
                         plan["delegationOrigin"]["parentConversationId"].as_str() == Some(pcid)
                     }) =>
                 {
-                    out.push(Ok((target_id, plan.clone())));
+                    out.push(Ok((target_id, plan)));
                 }
                 _ if claim.is_some() => out.push(Err(json!({
                     "id": target_id,
@@ -1568,12 +1591,32 @@ impl<'a> ExecutionObligationService<'a> {
                 }));
                 continue;
             }
-            let Some(plan) = all_plans.iter().find(|p| {
-                p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
-                    && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
-                    && p["delegationOrigin"]["parentConversationId"].as_str()
+            let plan = all_plans
+                .iter()
+                .find(|p| {
+                    p["delegationOrigin"]["sessionId"].as_str() == Some(sid)
+                        && p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
+                        && p["delegationOrigin"]["parentConversationId"].as_str()
+                            == Some(parent_conv_id)
+                })
+                .cloned()
+                .or_else(|| {
+                    let store = ExecutionResourceStore::open_existing(self.data_home).ok()?;
+                    let related = store.snapshot().ok()?.into_iter().find(|row| {
+                        row["workspaceId"] == workspace_id
+                            && row["execution"]["sessionId"].as_str() == Some(sid)
+                            && legacy_claims::is_unproven(&row)
+                    })?;
+                    let plan = self
+                        .supervisor
+                        .read_plan(related["execution"]["planId"].as_str()?)
+                        .ok()?;
+                    (plan["delegationOrigin"]["parentConversationId"].as_str()
                         == Some(parent_conv_id)
-            }) else {
+                        && legacy_claims::matches_plan(&related, &plan))
+                    .then_some(plan)
+                });
+            let Some(plan) = plan else {
                 results.push(json!({
                     "sessionId": sid,
                     "result": "rejected",
@@ -1583,8 +1626,8 @@ impl<'a> ExecutionObligationService<'a> {
             };
 
             let cur_state = self.coordination.read_state(workspace_id)?;
-            let live_proof = self.live_proof_for_plan(plan, &cur_state).await;
-            let current = self.build_item_view(plan, &cur_state, Some(&live_proof));
+            let live_proof = self.live_proof_for_plan(&plan, &cur_state).await;
+            let current = self.build_item_view(&plan, &cur_state, Some(&live_proof));
             if current["evidenceRevision"] != bound["evidenceRevision"] {
                 let conflict = current["claimRevision"] != bound["claimRevision"]
                     || current["controlRevision"] != bound["controlRevision"];
@@ -1662,7 +1705,7 @@ impl<'a> ExecutionObligationService<'a> {
                     }));
                     continue;
                 }
-                let Some(host_plan) = host_resource_plan_from_plan(plan) else {
+                let Some(host_plan) = host_resource_plan_from_plan(&plan) else {
                     results.push(json!({
                         "sessionId": sid,
                         "result": "rejected",

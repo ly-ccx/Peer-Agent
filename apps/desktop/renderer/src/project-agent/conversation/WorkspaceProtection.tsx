@@ -2,6 +2,14 @@ import { useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { clientApi } from '../../clientApi';
 
+function focusGrantCard(grantId: string) {
+  const card = document.getElementById(`obligation-grant-${grantId}`);
+  if (!card) return false;
+  card.scrollIntoView({ block: 'nearest' });
+  card.focus({ preventScroll: true });
+  return true;
+}
+
 export function WorkspaceProtection({ workspaceId, claimId, i18n }: {
   readonly workspaceId: string;
   readonly claimId: string;
@@ -13,8 +21,19 @@ export function WorkspaceProtection({ workspaceId, claimId, i18n }: {
     setStatus('loading');
     try {
       const result = await clientApi.projectAgentRequestClaimClosure({ workspaceId, claimId });
-      setStatus(result?.ok ? 'requested' :
-        (result?.code || result?.error) === 'claim_already_released' ? 'released' : 'failed');
+      if (result?.ok) {
+        setStatus('requested');
+        const grantId = typeof result.grantId === 'string' ? result.grantId : '';
+        if (grantId) {
+          // The dock card may arrive on the obligationGrants notification after this return.
+          if (!focusGrantCard(grantId)) {
+            window.setTimeout(() => { focusGrantCard(grantId); }, 50);
+            window.setTimeout(() => { focusGrantCard(grantId); }, 250);
+          }
+        }
+        return;
+      }
+      setStatus((result?.code || result?.error) === 'claim_already_released' ? 'released' : 'failed');
     } catch {
       setStatus('failed');
     }

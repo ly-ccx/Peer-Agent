@@ -2513,6 +2513,169 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
 }
 
 #[tokio::test]
+async fn legacy_claim_closure_survives_missing_session_index() {
+    // Production still holds unproven reconciling claims after cancelled Plans
+    // drop out of the session index. Desktop review must open the Plan file.
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("ws-legacy-index");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    init_committed_task_repo(&ws_dir);
+
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let (entry, prof) = host.bind_workspace(&ws_dir, Some("Legacy Index Bot")).unwrap();
+    let ws_id = entry.workspace_id;
+    let conv_id = prof.agent_conversation_id.unwrap();
+    let policies = PolicyStore::new(&home);
+    let at = "2026-11-20T10:00:00.000Z";
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, at, None)
+        .unwrap();
+    policies.read_or_register(&ws_id, at).unwrap();
+    host.ensure_lease(&ws_id).unwrap();
+    host.submit_user_input(&ws_id, "in-index", "Recover missing index", None)
+        .unwrap();
+    host.inputs()
+        .consume(&ws_id, &conv_id, host.conversations(), true)
+        .unwrap();
+
+    let spawned = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: ws_id.clone(),
+                workspace_path: ws_dir.clone(),
+                parent_conversation_id: conv_id.clone(),
+                anchor_message_ids: vec![input_message_id("in-index").unwrap()],
+                input_id: "in-index".into(),
+                surface: "desktop".into(),
+                title: "Missing Index Closure".into(),
+                brief: "Close after index drop".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: Vec::new(),
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("c1".into()),
+                    kind: "file-exists".into(),
+                    description: "ok".into(),
+                    command: None,
+                    path: Some("Cargo.toml".into()),
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "none".into(),
+                target_repo: None,
+                base_ref: None,
+                runtime_spec: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+    host.supervisor()
+        .control_session(&ws_id, &spawned.session_id, "cancel", "stop", true)
+        .unwrap();
+    let plan = host
+        .supervisor()
+        .find_plan_by_session(&ws_id, &spawned.session_id)
+        .unwrap();
+    let host_plan = host_resource_plan_from_plan(&plan).unwrap();
+    let unproven = format!("unproven:{ws_id}");
+    let mut rstore = ExecutionResourceStore::initialize(&home, None).unwrap();
+    rstore
+        .reserve(
+            &host_plan,
+            ResourceReservation {
+                host_epoch: &unproven,
+                scopes: &[],
+                record_conflict: false,
+            },
+            "2026-11-20T10:00:00.000Z",
+        )
+        .unwrap();
+    rstore
+        .activate(&host_plan, &unproven, "2026-11-20T10:00:01.000Z")
+        .unwrap();
+    rstore
+        .protect(
+            &host_plan,
+            Some(&unproven),
+            None,
+            "reconciling",
+            &[],
+            "2026-11-20T10:00:02.000Z",
+        )
+        .unwrap();
+    let claim_id = rstore.claims_for(&host_plan).unwrap().pop().unwrap()["claimId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plan_id = plan["planId"].as_str().unwrap().to_owned();
+    assert!(
+        host.supervisor()
+            .list_workspace_plans(&ws_id)
+            .iter()
+            .any(|row| row["planId"] == plan_id)
+    );
+    // Drop the session index entry while keeping the Plan file on disk.
+    fs::write(home.join("goal-plans/index.jsonl"), "{}\n").unwrap();
+    assert!(
+        !host
+            .supervisor()
+            .list_workspace_plans(&ws_id)
+            .iter()
+            .any(|row| row["planId"] == plan_id)
+    );
+    assert!(host.supervisor().read_plan(&plan_id).is_ok());
+
+    host.release_all_leases();
+    drop(host);
+
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({ "enabled": true, "heartbeatIntervalMs": 60 }),
+        )
+        .await;
+    let req = client
+        .call(
+            "project.bot.requestClaimClosure",
+            json!({ "workspaceId": ws_id, "claimId": claim_id }),
+        )
+        .await;
+    assert_eq!(req["ok"], true, "request without session index failed: {req}");
+    let grant_id = req["grantId"].as_str().unwrap();
+    let conf = client
+        .call(
+            "project.bot.decideObligation",
+            json!({
+                "workspaceId": ws_id,
+                "grantId": grant_id,
+                "decision": "confirm",
+            }),
+        )
+        .await;
+    assert_eq!(conf["ok"], true, "confirm without session index failed: {conf}");
+    assert_eq!(conf["items"][0]["result"], "applied", "{conf}");
+    assert_eq!(
+        ExecutionResourceStore::open_existing(&home)
+            .unwrap()
+            .claim(&claim_id)
+            .unwrap()
+            .unwrap()["state"],
+        "released"
+    );
+    client.shutdown(handle).await;
+}
+
+#[tokio::test]
 async fn takeover_host_and_external_yield_handoff() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
