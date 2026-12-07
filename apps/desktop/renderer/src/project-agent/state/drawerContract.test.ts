@@ -21,7 +21,8 @@ test('关闭抽屉时把焦点还给触发按钮', () => {
   assert.match(drawer, /useBotDrawerFocus\([\s\S]*bodyRef, triggerRef, close/);
   assert.match(drawer, /restoreFocusRef=\{triggerRef\}/);
   assert.match(source('project-agent/drawer/useBotDrawerFocus.ts'), /useFocusScope\(body, active, \{ trap: false, restore: trigger/);
-  assert.match(source('app/hooks/useFocusScope.ts'), /previous\?\.isConnected[\s\S]*previous\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(source('app/hooks/useFocusScope.ts'), /previous\?\.isConnected[\s\S]*focusWithoutScroll\(previous\)/);
+  assert.match(source('app/hooks/focusScope.ts'), /target\.focus\(\{ preventScroll: true \}\)/);
   assert.match(source('project-agent/drawer/useBotDrawerFocus.ts'), /body\.current\?\.contains\(target\)[\s\S]*close\.current\(\)/);
   assert.match(drawer, /from '\.\.\/\.\.\/app\/components\/Drawer'/);
 });

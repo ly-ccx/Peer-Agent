@@ -1,3 +1,25 @@
+/** A skipped content-visibility ancestor cannot take focus until it is rendered. */
+export function focusWithoutScroll(target: HTMLElement) {
+  const touched: HTMLElement[] = [];
+  if (typeof getComputedStyle === 'function') {
+    let node: HTMLElement | null = target;
+    while (node) {
+      const visibility = getComputedStyle(node).contentVisibility;
+      if (visibility === 'auto' || visibility === 'hidden') {
+        node.style.setProperty('content-visibility', 'visible');
+        node.style.setProperty('contain', 'none');
+        touched.push(node);
+      }
+      node = node.parentElement;
+    }
+  }
+  target.focus({ preventScroll: true });
+  for (const node of touched) {
+    node.style.removeProperty('content-visibility');
+    node.style.removeProperty('contain');
+  }
+}
+
 /** Native Tab ordering within a modal; null means the browser may advance normally. */
 export function focusBoundary<T>(items: readonly T[], active: T | null, backwards: boolean): T | null {
   if (!items.length) return null;

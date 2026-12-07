@@ -8,7 +8,7 @@ import { useMotionSettled } from '../../app/hooks/useMotionSettled';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotProfile } from '@peer-agent/protocol';
 import { useCallback, useEffect, useState, useRef, type RefObject } from 'react';
-import { collectFocusable } from '../../app/hooks/focusScope';
+import { collectFocusable, focusWithoutScroll } from '../../app/hooks/focusScope';
 import { useBotDrawerFocus } from './useBotDrawerFocus';
 import { Drawer } from '../../app/components/Drawer';
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
@@ -167,7 +167,7 @@ export function BotProfileDrawer({
       // The closing dock becomes inert before the next frame. Restore from the document only
       // if focus has not already moved to a live control.
       if (document.activeElement === document.body && opener.isConnected && !opener.closest('[inert]')) {
-        opener.focus({ preventScroll: true });
+        focusWithoutScroll(opener);
       }
     });
   };

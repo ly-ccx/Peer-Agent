@@ -22,7 +22,7 @@ const skippedByContentVisibility = (element: Element | null): boolean => {
 
 /** Geometry/reading only. Navigation memory is bounded and never persists conversation facts. */
 export function useConversationWindow(rows: readonly BotConversationViewRow[], highlightedId: string | null, highlightRequestId: number, followRequestId = 0,
-  options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean; historyRevision?: number;
+  options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean; historyRevision?: number; preserveMessageId?: string | null;
     rememberReading?: (anchorId?: string) => void; canRememberReading?: () => boolean; onFollowLatest?: () => void; locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean> }) {
   const initial = useRef(conversationReadingMemory.read(options.identity));
   const firstFrame = useRef(Boolean(initial.current?.viewportHeight));
@@ -225,11 +225,21 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     const node = scrollerRef.current;
     if (!node) return;
     if (!isVisibleScroller(node)) { hidden.current = true; return; }
+    const preserveId = latest.current.preserveMessageId;
+    if (preserveId) {
+      const index = rows.findIndex(row => replyRowContains(row, preserveId));
+      const key = index >= 0 ? keys[index] : undefined;
+      if (key && reading.current?.key !== key) {
+        pinned.current = false;
+        reading.current = { key, messageId: preserveId, delta: 24 };
+        setFollowing(false);
+      }
+    }
     const wasHidden = hidden.current;
     hidden.current = false;
     if (wasHidden && locateHighlighted(node)) return;
     reconcilePosition(node, offsets, wasHidden);
-  }, [keys, offsets, height, options.historyRevision]);
+  }, [keys, offsets, height, options.historyRevision, options.preserveMessageId, rows]);
 
   useLayoutEffect(() => {
     const node = scrollerRef.current;
