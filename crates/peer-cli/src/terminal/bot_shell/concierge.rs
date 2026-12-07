@@ -74,6 +74,7 @@ fn receipt(record: &Value, decisions: &HashMap<String, String>) -> Option<Receip
                 .zip(record["startedAtMs"].as_u64())
                 .and_then(|(end, start)| end.checked_sub(start)),
             result_summary: Some(summary.to_owned()),
+            blocked_by_legacy_claim: None,
         },
         open_target,
         evidence: evidence.map(str::to_owned),

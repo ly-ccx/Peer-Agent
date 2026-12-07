@@ -338,12 +338,15 @@ impl ExecutionResourceStore {
     pub fn snapshot(&self) -> Result<Vec<Value>, ResourceError> {
         self.read(|c| claims(c, None))
     }
+    pub fn claim(&self, id: &str) -> Result<Option<Value>, ResourceError> {
+        self.read(|c| Ok(claims(c, Some(id))?.pop()))
+    }
     pub fn claims_for(&self, p: &HostResourcePlan) -> Result<Vec<Value>, ResourceError> {
         p.check()?;
         Ok(self
             .snapshot()?
             .into_iter()
-            .filter(|c| same(&c["execution"], &p.execution))
+            .filter(|c| c["workspaceId"] == p.workspace_id && same(&c["execution"], &p.execution))
             .collect())
     }
     pub fn has_claim(&self, p: &HostResourcePlan) -> Result<bool, ResourceError> {

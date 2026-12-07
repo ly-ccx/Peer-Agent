@@ -1038,19 +1038,24 @@ export function createProjectAgentApplicationService({
     if (!open()) return disabled();
     const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : null;
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : null;
-    if (!workspaceId || !sessionId) return { ok: false, code: 'invalid_input' };
+    const claimId = typeof payload.claimId === 'string' ? payload.claimId : null;
+    if (!workspaceId || Boolean(sessionId) === Boolean(claimId)) return { ok: false, code: 'invalid_input' };
     if (rustBotHostActive()) {
-      const requested = await classicCoreBridge.projectBotRequestClaimClosure({ workspaceId, sessionId });
+      const requested = await classicCoreBridge.projectBotRequestClaimClosure({
+        workspaceId, ...(claimId ? { claimId } : { sessionId }),
+      });
       appendObligationLog({
         event: 'request_claim_closure',
         workspaceId,
         sessionId,
+        ...(claimId ? { claimId } : {}),
         ok: requested?.ok === true,
         code: requested?.ok === true ? null : requested?.error || requested?.code || 'request_failed',
         grantId: requested?.grantId || null,
       });
       return requested;
     }
+    if (claimId) return { ok: false, code: 'obligation_unavailable' };
     if (typeof sessions?.inspectExecutionObligations !== 'function' || typeof sessions?.requestObligationAuthorization !== 'function') {
       return { ok: false, code: 'obligation_unavailable' };
     }

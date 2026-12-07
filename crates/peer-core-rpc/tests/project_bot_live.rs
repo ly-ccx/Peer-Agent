@@ -2,17 +2,19 @@ use peer_core_rpc::{CoreServerConfig, ModelLoader, PROTOCOL_VERSION, ResolvedTur
 use peer_project_agent::{
     BotProfileStore, InputQueue, NativeProjectHost, SpawnCriterion, SpawnSessionRequest,
     build_session_report, host_resource_plan_from_plan, input_message_id,
-    project_completion_review_for_plan, reconcile_unknown_outcome, sha256_hex,
+    project_completion_review_for_plan, sha256_hex,
 };
 use peer_protocol::{
     HostSurface, LocalAccessLevel, javascript_json_digest, javascript_json_string,
 };
 use peer_runtime::{
     CancellationToken,
+    conversation_host::{ConversationAccess, DirectTurnOptions, NativeConversationRuntime},
     model::{
-        ModelConfig, NativeModel,
+        ModelConfig, ModelToolCall, NativeModel,
         wire::{ChatDialect, GenerationOptions, Wire},
     },
+    session_host::{LocalPermissionDecision, PermissionInput},
 };
 use peer_store::{
     AcquireLease, ApprovalStore, DirectoryLock, ExecutionResourceStore, HostIdentity,
@@ -22,7 +24,9 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Command,
     sync::{
         Arc,
@@ -2210,6 +2214,12 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
     let ws_id = entry.workspace_id;
     let conv_id = prof.agent_conversation_id.unwrap();
+    let policies = PolicyStore::new(&home);
+    let at = "2026-11-20T10:00:00.000Z";
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, at, None)
+        .unwrap();
+    policies.read_or_register(&ws_id, at).unwrap();
     host.ensure_lease(&ws_id).unwrap();
     host.submit_user_input(&ws_id, "in-o1", "Run write task", None)
         .unwrap();
@@ -2263,12 +2273,23 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .find_plan_by_session(&ws_id, &spawned.session_id)
         .unwrap();
     let host_plan = host_resource_plan_from_plan(&plan).unwrap();
+    assert_eq!(
+        host_plan.execution.execution_epoch,
+        format!(
+            "legacy:{}:{}",
+            plan["planId"].as_str().unwrap(),
+            plan["delegationOrigin"]["executionGeneration"]
+                .as_str()
+                .unwrap()
+        )
+    );
+    let unproven = format!("unproven:{ws_id}");
     let mut rstore = ExecutionResourceStore::initialize(&home, None).unwrap();
     rstore
         .reserve(
             &host_plan,
             ResourceReservation {
-                host_epoch: "epoch-1",
+                host_epoch: &unproven,
                 scopes: &[],
                 record_conflict: false,
             },
@@ -2276,32 +2297,86 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .unwrap();
     rstore
-        .activate(&host_plan, "epoch-1", "2026-11-20T10:00:01.000Z")
+        .activate(&host_plan, &unproven, "2026-11-20T10:00:01.000Z")
         .unwrap();
     rstore
         .protect(
             &host_plan,
-            Some("epoch-1"),
-            Some("op-1"),
-            "draining",
-            &[String::from("call-u1")],
+            Some(&unproven),
+            None,
+            "reconciling",
+            &[],
             "2026-11-20T10:00:02.000Z",
         )
         .unwrap();
     let claim = rstore.claims_for(&host_plan).unwrap().pop().unwrap();
     let claim_id = claim["claimId"].as_str().unwrap().to_owned();
-    let work = json!({
-        "budget": {
-            "uncertainDispatches": [{
-                "toolCallId": "call-u1",
-                "capabilityId": "local.file.write"
-            }]
-        }
-    });
-    let recon = reconcile_unknown_outcome(&home, &plan, &claim_id, Some(&work))
+    let inspection = host
+        .obligation_service()
+        .inspect_async(&ws_id, Some(&conv_id), &[], std::slice::from_ref(&claim_id))
         .await
         .unwrap();
-    assert_eq!(recon["ok"], true);
+    assert_eq!(inspection["items"][0]["resource"]["claimId"], claim_id);
+    let foreign_parent = host
+        .obligation_service()
+        .inspect_async(
+            &ws_id,
+            Some("other-conversation"),
+            &[],
+            std::slice::from_ref(&claim_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_parent["items"][0]["error"],
+        "host_reconciliation_required"
+    );
+
+    struct ApproveWrite;
+    impl PermissionInput for ApproveWrite {
+        fn decide<'a>(
+            &'a mut self,
+            _prompt: Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+            Box::pin(async { LocalPermissionDecision::Approve })
+        }
+    }
+    let runtime =
+        NativeConversationRuntime::new(&home, ConversationAccess::for_bot(&home, &ws_id).unwrap());
+    let allowlist = ["local.file.write".to_owned()];
+    let cancel = CancellationToken::new();
+    let options = |turn_id| DirectTurnOptions {
+        workspace_id: &ws_id,
+        workspace: &ws_dir,
+        conversation_id: &conv_id,
+        turn_id,
+        host_epoch: "test-host",
+        holds_lease: &|| true,
+        allowlist: &allowlist,
+    };
+    let write = || ModelToolCall {
+        name: "write_file".into(),
+        arguments: json!({"path": "verified-write.txt", "content": "recovered"}),
+        native_chat: None,
+    };
+    let mut actor = ApproveWrite;
+    let mut turn = runtime
+        .begin_direct_turn(options("blocked-write"), &mut actor, None, &cancel)
+        .await
+        .unwrap();
+    let blocked = turn.execute(write()).await.unwrap();
+    assert_eq!(
+        blocked.result["output"]["resourceConflict"]["claimId"],
+        claim_id
+    );
+    assert_eq!(
+        blocked.result["evidence"]["dispatchOutcome"],
+        "not_dispatched"
+    );
+    assert!(!ws_dir.join("verified-write.txt").exists());
+    turn.finish().await.unwrap();
+
     host.release_all_leases();
     drop(host);
 
@@ -2312,6 +2387,35 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
             json!({ "enabled": true, "heartbeatIntervalMs": 60 }),
         )
         .await;
+
+    // An outstanding handle still protects this directory.
+    let handle_fact =
+        |state| json!({"handleId":"live-effect","toolCallId":"call-live","state":state});
+    rstore
+        .mark_handle(
+            &host_plan,
+            &handle_fact("active"),
+            "2026-11-20T10:00:03.000Z",
+        )
+        .unwrap();
+    let live = client
+        .call(
+            "project.bot.requestClaimClosure",
+            json!({"workspaceId": ws_id, "claimId": claim_id}),
+        )
+        .await;
+    assert_eq!(live["code"], "claim_not_closeable");
+    assert_eq!(
+        rstore.claim(&claim_id).unwrap().unwrap()["state"],
+        "reconciling"
+    );
+    rstore
+        .mark_handle(
+            &host_plan,
+            &handle_fact("ended"),
+            "2026-11-20T10:00:04.000Z",
+        )
+        .unwrap();
 
     // 1. Request closure -> revoke
     let req1 = client
@@ -2350,13 +2454,13 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         })
         .await;
 
-    // 2. Re-request closure -> confirm
+    // 2. Review from the blocked reply -> confirm
     let req2 = client
         .call(
             "project.bot.requestClaimClosure",
             json!({
                 "workspaceId": ws_id,
-                "sessionId": spawned.session_id,
+                "claimId": claim_id,
             }),
         )
         .await;
@@ -2365,6 +2469,10 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         "second requestClaimClosure failed: {req2}"
     );
     let grant2 = req2["grantId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rstore.claim(&claim_id).unwrap().unwrap()["state"],
+        "reconciling"
+    );
 
     let conf = client
         .call(
@@ -2377,6 +2485,11 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .await;
     assert_eq!(conf["ok"], true, "decideObligation confirm failed: {conf}");
+    assert_eq!(conf["items"][0]["result"], "applied", "{conf}");
+    assert_eq!(
+        rstore.claim(&claim_id).unwrap().unwrap()["state"],
+        "released"
+    );
     client
         .wait_for_notification(Duration::from_secs(3), "obligationGrants confirm", |n| {
             n["method"] == "project.bot.obligationGrants"
@@ -2386,6 +2499,17 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .await;
 
     client.shutdown(handle).await;
+    let mut turn = runtime
+        .begin_direct_turn(options("recovered-write"), &mut actor, None, &cancel)
+        .await
+        .unwrap();
+    let wrote = turn.execute(write()).await.unwrap();
+    assert_eq!(wrote.result["status"], "success", "{:?}", wrote.result);
+    turn.finish().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("verified-write.txt")).unwrap(),
+        "recovered"
+    );
 }
 
 #[tokio::test]

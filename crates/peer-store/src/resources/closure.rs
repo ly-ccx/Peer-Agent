@@ -179,7 +179,7 @@ fn apply_closure(
     let mut claim = claims::claims(c, Some(request.claim_id))?
         .pop()
         .ok_or(ResourceError::ClaimMissing)?;
-    if !same(&claim["execution"], &plan.execution) {
+    if claim["workspaceId"] != plan.workspace_id || !same(&claim["execution"], &plan.execution) {
         return Err(ResourceError::ClaimScope);
     }
     let closure_id = format!(
