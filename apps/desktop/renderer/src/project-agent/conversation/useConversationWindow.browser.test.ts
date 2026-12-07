@@ -9,7 +9,7 @@ import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPol
 import { createStreamingScrollScheduler } from '../../chat/state/streamingScrollScheduler.ts';
 import { isImeKey } from '../../chat/state/compositionGuard.ts';
 
-function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
+function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geometry?: { skipped?: boolean; rowHeight?: number }) {
   const effects: (() => void | (() => void))[] = [];
   const layoutEffects: (() => void | (() => void))[] = [];
   const frames = new Map<number, () => void>();
@@ -30,7 +30,7 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
   const resizeCallbacks = new Set<(entries?: unknown) => void>();
   const observed = new Set<{ dataset?: { conversationRow?: string } }>();
   let rowRectReads = 0;
-  let rowHeight = 72, paragraphOffset = 40;
+  let rowHeight = geometry?.rowHeight ?? 72, paragraphOffset = 40;
   const states: unknown[] = [];
   const modules: Record<string, unknown> = {
     react: {
@@ -57,7 +57,7 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
   const source = readFileSync(new URL('./useConversationWindow.ts', import.meta.url), 'utf8');
   runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
     exports, window: browser, requestAnimationFrame: browser.requestAnimationFrame,
-    cancelAnimationFrame: browser.cancelAnimationFrame, setTimeout, clearTimeout,
+    cancelAnimationFrame: browser.cancelAnimationFrame, setTimeout, clearTimeout, queueMicrotask,
     ResizeObserver: class {
       readonly callback: (entries?: unknown) => void;
       constructor(callback: (entries?: unknown) => void) { this.callback = callback; resizeCallbacks.add(callback); }
@@ -76,6 +76,7 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
     scrollHeight: rows.length ? rows.length * 72 : 1040, clientHeight: 320, clientWidth: 800,
     getBoundingClientRect: () => ({ top: 0 }),
     querySelectorAll: () => rows.map((_row, index) => ({ dataset: { conversationRow: `m${index}` },
+      ...(geometry?.skipped === undefined ? {} : { checkVisibility: () => geometry.skipped === false }),
       getBoundingClientRect: () => {
         rowRectReads += 1;
         return { top: index * rowHeight - scrollTop, bottom: (index + 1) * rowHeight - scrollTop, height: rowHeight };
@@ -302,4 +303,21 @@ test('hiding while reading history preserves the reading anchor and restores it 
   mounted.dispose();
   assert.equal(mounted.memory.read('clicked-bot')?.top, 2904, 'leaving while hidden keeps last visible top');
   assert.equal(mounted.memory.read('clicked-bot')?.anchor?.key, 'm40');
+});
+
+test('content-visibility skipped rows keep the last rendered height out of the placeholder', () => {
+  const rows = Array.from({ length: 4 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
+  const mounted = mountConversation(rows, undefined, { skipped: true, rowHeight: 240 });
+  assert.equal(mounted.view.rowBlockSize('m0'), 72);
+  mounted.emitEntries(320);
+  mounted.flush();
+  assert.equal(mounted.view.rowBlockSize('m0'), 72, 'a skipped resize entry stays out of the virtual window');
+  mounted.dispose();
+});
+
+test('a rendered conversation row publishes its border-box height', () => {
+  const rows = Array.from({ length: 4 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
+  const mounted = mountConversation(rows, undefined, { skipped: false, rowHeight: 240 });
+  assert.equal(mounted.view.rowBlockSize('m0'), 240);
+  mounted.dispose();
 });

@@ -13,6 +13,13 @@ const sourceId = (row: BotConversationViewRow | undefined) => row?.type === 'rep
 const isVisibleScroller = (node: HTMLDivElement | null): node is HTMLDivElement =>
   node !== null && node.isConnected !== false && node.clientWidth > 0 && node.clientHeight > 0;
 
+/** A skipped settled row reports its intrinsic placeholder, not the box the window stored. */
+const skippedByContentVisibility = (element: Element | null): boolean => {
+  const node = element as HTMLElement | null;
+  return node !== null && typeof node.checkVisibility === 'function'
+    && node.checkVisibility({ contentVisibilityAuto: true }) === false;
+};
+
 /** Geometry/reading only. Navigation memory is bounded and never persists conversation facts. */
 export function useConversationWindow(rows: readonly BotConversationViewRow[], highlightedId: string | null, highlightRequestId: number, followRequestId = 0,
   options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean; historyRevision?: number;
@@ -37,6 +44,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const gesture = useRef<{ active: boolean; direction: Direction }>({ active: false, direction: 'unknown' });
   const gestureTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), touchY = useRef<number | null>(null);
   const [revision, setRevision] = useState(0);
+  const layoutPasses = useRef(0);
+  const layoutPassReset = useRef(false);
   const referenceRequest = useRef(0);
   const latest = useRef(options); latest.current = options;
   const previousKeys = useRef<readonly string[]>([]);
@@ -252,21 +261,17 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       setHeight(current => current === height ? current : height);
       setOriginOffset(current => Math.abs(current - offset) < 0.5 ? current : offset);
       const tailNode = tailRef.current;
-      let changed = false;
+      const stagedRows = new Map<string, number>();
+      let stagedTail: number | undefined;
       const applyTail = (measured: number) => {
-        if (Math.abs(tailHeight.current - measured) > 0.5) {
-          tailHeight.current = measured;
-          changed = true;
-        }
+        if (Math.abs(tailHeight.current - measured) > 0.5) stagedTail = measured;
       };
       const applyRow = (key: string, measured: number) => {
-        if (measured > 0 && Math.abs((heights.current.get(key) ?? -1) - measured) > 0.5) {
-          heights.current.set(key, measured);
-          changed = true;
-        }
+        if (measured > 0 && Math.abs((heights.current.get(key) ?? -1) - measured) > 0.5) stagedRows.set(key, measured);
       };
       if (entries && entries.length > 0) {
         for (const entry of entries) {
+          if (skippedByContentVisibility(entry.target)) continue;
           const block = entry.borderBoxSize?.[0]?.blockSize;
           const measured = typeof block === 'number' ? block : entry.contentRect?.height ?? 0;
           if (tailNode && entry.target === tailNode) {
@@ -277,13 +282,29 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
           if (key) applyRow(key, measured);
         }
       } else {
-        applyTail(tailNode?.getBoundingClientRect().height ?? 0);
+        if (tailNode && !skippedByContentVisibility(tailNode)) applyTail(tailNode.getBoundingClientRect().height);
         for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) {
+          if (skippedByContentVisibility(row)) continue;
           applyRow(row.dataset.conversationRow!, row.getBoundingClientRect().height);
         }
       }
-      if (changed) setRevision(value => value + 1);
-      if (wasHidden) revealCallbacks.current(node, changed, restoredByReflow);
+      // Each published height can move the mounted window and re-enter this
+      // layout effect. Real rows settle in a few passes. Past that, keep the
+      // last published boxes: a deferred publish shifts the row the reader is on.
+      const changed = stagedRows.size > 0 || stagedTail !== undefined;
+      let published = false;
+      if (changed && layoutPasses.current < 24) {
+        stagedRows.forEach((measured, key) => heights.current.set(key, measured));
+        if (stagedTail !== undefined) tailHeight.current = stagedTail;
+        layoutPasses.current += 1;
+        published = true;
+        if (!layoutPassReset.current) {
+          layoutPassReset.current = true;
+          queueMicrotask(() => { layoutPasses.current = 0; layoutPassReset.current = false; });
+        }
+        setRevision(value => value + 1);
+      }
+      if (wasHidden) revealCallbacks.current(node, published, restoredByReflow);
     };
     measure();
     let measureFrame: number | null = null;

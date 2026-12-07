@@ -344,8 +344,11 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
     metrics[name] = dimensions;
     assert.equal(dimensions.rect.width, 824);
     assert.ok(dimensions.rect.height >= 516 && dimensions.rect.height <= 760, JSON.stringify(dimensions));
-    assert.equal(dimensions.rect.x + dimensions.rect.width / 2, dimensions.viewport.width / 2);
-    assert.equal(dimensions.rect.y + dimensions.rect.height / 2, dimensions.viewport.height / 2);
+    // Grid centering lands on a device pixel. A fractional modal height can sit
+    // a fraction of a CSS pixel off the mathematical center.
+    const centerDelta = (start, size, space) => Math.abs(start + size / 2 - space / 2);
+    assert.ok(centerDelta(dimensions.rect.x, dimensions.rect.width, dimensions.viewport.width) < 0.5, JSON.stringify(dimensions.rect));
+    assert.ok(centerDelta(dimensions.rect.y, dimensions.rect.height, dimensions.viewport.height) < 0.5, JSON.stringify(dimensions.rect));
     assert.deepEqual(dimensions.shellBorder, [1, 1, 1, 1]);
     assert.equal(dimensions.rail, 218);
     assert.equal(dimensions.radius, dimensions.modalRadiusToken);
