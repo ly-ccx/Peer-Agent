@@ -1689,7 +1689,7 @@ impl<'a> ExecutionObligationService<'a> {
                     let related = store.snapshot().ok()?.into_iter().find(|row| {
                         row["workspaceId"] == workspace_id
                             && row["execution"]["sessionId"].as_str() == Some(sid)
-                            && legacy_claims::is_unproven(&row)
+                            && legacy_claims::is_unproven(row)
                     })?;
                     let plan = self
                         .supervisor
