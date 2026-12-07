@@ -37,6 +37,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const gesture = useRef<{ active: boolean; direction: Direction }>({ active: false, direction: 'unknown' });
   const gestureTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), touchY = useRef<number | null>(null);
   const [revision, setRevision] = useState(0);
+  const measureBurst = useRef(0);
   const referenceRequest = useRef(0);
   const latest = useRef(options); latest.current = options;
   const previousKeys = useRef<readonly string[]>([]);
@@ -227,6 +228,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   useLayoutEffect(() => {
     const node = scrollerRef.current;
     if (!node) return;
+    const pendingRevision = { current: false };
     const measure = (entries?: readonly ResizeObserverEntry[]) => {
       if (!isVisibleScroller(node)) { hidden.current = true; return; }
       const wasHidden = hidden.current;
@@ -282,7 +284,16 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
           applyRow(row.dataset.conversationRow!, row.getBoundingClientRect().height);
         }
       }
-      if (changed) setRevision(value => value + 1);
+      // A hover or newly mounted row can change the window, which re-enters this
+      // layout effect. A handful of synchronous passes settles ordinary geometry.
+      // Past that, publish on the next frame so the update cannot exhaust React.
+      if (changed) {
+        if (measureBurst.current >= 6) pendingRevision.current = true;
+        else {
+          measureBurst.current += 1;
+          setRevision(value => value + 1);
+        }
+      }
       if (wasHidden) revealCallbacks.current(node, changed, restoredByReflow);
     };
     measure();
@@ -297,11 +308,16 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         measureFrame = null;
         const batch = queued;
         const full = measureAll;
+        const publish = pendingRevision.current;
         queued = [];
         measureAll = false;
+        pendingRevision.current = false;
+        measureBurst.current = 0;
         measure(full || batch.length === 0 ? undefined : batch);
+        if (publish && pendingRevision.current === false && measureBurst.current === 0) setRevision(value => value + 1);
       });
     };
+    if (pendingRevision.current) scheduleMeasure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => scheduleMeasure(entries));
     observer?.observe(node); if (tailRef.current) observer?.observe(tailRef.current, { box: 'border-box' });
     const olderControl = originRef.current?.previousElementSibling;

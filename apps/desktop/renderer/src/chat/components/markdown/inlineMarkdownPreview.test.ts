@@ -10,6 +10,7 @@ import { DocumentPreviewContext, LocalDocumentRenderingContext } from './Documen
 import * as references from './documentReference.ts';
 import * as links from './inlineMarkdownLinks.ts';
 import * as stabilizer from '../../state/streamingTailStabilizer.ts';
+import * as richMediaPolicy from './richMediaPolicy.ts';
 
 function load(overrides: Record<string, unknown> = {}) {
   const modules: Record<string, unknown> = {
@@ -22,6 +23,8 @@ function load(overrides: Record<string, unknown> = {}) {
     '../../state/streamingTailStabilizer.ts': stabilizer,
     './DocumentPreviewContext': { DocumentPreviewContext, LocalDocumentRenderingContext },
     './documentReference': references,
+    './RichMediaBlocks': { InlineMathView: () => null },
+    './richMediaPolicy.ts': richMediaPolicy,
     '../../../ui/icons': { PeerIcon: () => React.createElement('svg') },
   };
   Object.assign(modules, overrides);

@@ -13,6 +13,7 @@ const CHANNELS = [
   'project-agent:read-access-policy',
   'project-agent:update-access-policy',
   'project-agent:read-avatar',
+  'project-agent:read-inline-canvas',
   'project-agent:create',
   'project-agent:update-profile',
   'project-agent:rebind-folder',
@@ -123,15 +124,15 @@ test('project-agent-ipc 注册全部项目代理通道', () => {
 test('每个通道把载荷交给应用服务，创建和改档案带上发送方', async () => {
   const { handlers, calls } = harness();
   const sender = { id: 7 };
+  const canvasChannel = 'project-agent:read-inline-canvas';
+  assert.deepEqual(await handlers.get(canvasChannel)({ sender, senderFrame: {} }, { workspaceId: 'w', file: 'a.html' }), { ok: false, code: 'SCOPE_DENIED' });
+  assert.deepEqual(await handlers.get(canvasChannel)({ sender }, { channel: canvasChannel }), { ok: false, code: 'INVALID_INPUT' });
   for (const channel of CHANNELS) {
+    if (channel === canvasChannel) continue;
     const payload = { channel };
-    if (channel === 'project-agent:create' || channel === 'project-agent:update-profile') {
-      await handlers.get(channel)({ sender }, payload);
-    } else {
-      await handlers.get(channel)({ sender }, payload);
-    }
+    await handlers.get(channel)({ sender }, payload);
   }
-  assert.equal(calls.length, CHANNELS.length);
+  assert.equal(calls.length, CHANNELS.length - 1);
   assert.deepEqual(calls.find(row => row[0] === 'create'), ['create', { channel: 'project-agent:create' }, sender]);
   assert.deepEqual(calls.find(row => row[0] === 'update-profile'), ['update-profile', { channel: 'project-agent:update-profile' }, sender]);
   assert.deepEqual(calls.find(row => row[0] === 'rebind-folder'), ['rebind-folder', { channel: 'project-agent:rebind-folder' }, sender]);

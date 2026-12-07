@@ -119,6 +119,8 @@ test('work panel has two direct workbench entrances and opens history inline on 
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => null },
     '../state/matterDisplayState': matterDisplayState,
     '../state/botWorkPanelState': workPanelState, '../styles/bot-work-panel.css': {},
+    '../../chat/components/markdown/inlineCanvasRelay': { closeInlineCanvasRelay: noop, useInlineCanvasRelay: () => null },
+    '../../chat/components/markdown/RichMediaBlocks': { InlineCanvasPopout: () => null },
   });
   const shortcuts: string[] = [];
   const all = elements(BotWorkPanel({

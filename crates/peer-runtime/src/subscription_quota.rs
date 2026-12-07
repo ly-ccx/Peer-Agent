@@ -267,8 +267,11 @@ fn extract_reset(v: &Value) -> Option<String> {
 fn positive_seconds(value: Option<&Value>) -> Option<i64> {
     value
         .and_then(|item| {
-            item.as_i64()
-                .or_else(|| item.as_f64().filter(|n| n.is_finite()).map(|n| n.floor() as i64))
+            item.as_i64().or_else(|| {
+                item.as_f64()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.floor() as i64)
+            })
         })
         .filter(|seconds| *seconds > 0)
 }
@@ -594,7 +597,10 @@ mod tests {
         assert_eq!(windows[0].window, "5h");
         assert_eq!(windows[0].remaining_percent, 0);
         let five = parse_reset_unix(windows[0].resets_at.as_deref().unwrap()).unwrap();
-        assert!((five - soon).abs() <= 2, "5h window must use its own short reset");
+        assert!(
+            (five - soon).abs() <= 2,
+            "5h window must use its own short reset"
+        );
         assert_eq!(windows[1].window, "weekly");
         let weekly = parse_reset_unix(windows[1].resets_at.as_deref().unwrap()).unwrap();
         assert!(weekly - now > 2 * 24 * 3600);

@@ -48,6 +48,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     '../state/taskConversationState': { taskConversationContext: () => null },
     '../botCatParts': { resolveCatTheme: () => ({ accent: '#55bac7' }) },
     './BotInputContext': { BotInputContext: { Provider: component('Provider') } },
+    '../../chat/components/markdown/inlineCanvasRelay': { CanvasWorkspaceContext: { Provider: component('CanvasProvider') } },
   };
   const exports: Record<string, any> = {};
   const source = readFileSync(new URL('./BotConversation.tsx', import.meta.url), 'utf8');
@@ -70,7 +71,9 @@ test('conversation siblings keep distinct identities while loading, recovering a
     const mounted = exports.BotConversation({ workspaceId, ...surfaces, profile: {}, modelControls: { views: {} },
       avatar: { kind: 'generated', color: 'lake' }, i18n: { locale: 'zh-CN', t: (key: string) => key } });
     assert.equal(mounted.key, workspaceId);
-    const tree = mounted.type(mounted.props);
+    const canvas = mounted.type(mounted.props);
+    assert.equal(canvas.type, component('CanvasProvider'));
+    const tree = canvas.props.children;
     assert.equal(tree.type, component('EvidenceProvider'));
     const [materials, panel] = tree.props.children.props.children.props.children;
     if (projectMaterialsTarget) {

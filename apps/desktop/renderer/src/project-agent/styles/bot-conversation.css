@@ -111,15 +111,17 @@
   padding-bottom: var(--motion-layout-space);
 }
 
-/* Settled history rows skip offscreen style and layout. Hover, focus, and
-   open menus drop containment so tooltips and popovers are not clipped. */
+/* Settled history rows skip offscreen style and layout. Focus and open menus
+   drop containment so popovers are not clipped. Hover must not: the cursor
+   sits on the row being measured, and a hover-sized border box feeds back
+   into the virtual window until React stops the update. */
 .bot-thread-row[data-settled="true"] {
   content-visibility: auto;
   contain: layout style;
   contain-intrinsic-block-size: auto var(--row-intrinsic-size, 72px);
 }
 
-.bot-thread-row[data-settled="true"]:is(:hover, :focus-within),
+.bot-thread-row[data-settled="true"]:focus-within,
 .bot-thread-row[data-settled="true"]:has([aria-expanded="true"]),
 .bot-thread-row[data-settled="true"]:has([data-failed]),
 .bot-thread-row[data-settled="true"]:has([data-copied]),

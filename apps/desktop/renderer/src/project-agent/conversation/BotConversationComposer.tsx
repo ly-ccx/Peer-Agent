@@ -85,6 +85,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   modelUpdating,
   waitingForModel,
   readOnly = false,
+  sendLocked = false,
   unavailable = false,
   gitEnabled,
   taskRequest,
@@ -107,6 +108,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   readonly modelUpdating: boolean;
   readonly waitingForModel?: boolean;
   readonly readOnly?: boolean;
+  readonly sendLocked?: boolean;
   readonly unavailable?: boolean;
   readonly gitEnabled: boolean;
   readonly taskRequest: TaskConversationRequest | null;
@@ -160,6 +162,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       ready={ready}
       waitingForModel={waitingForModel}
       readOnly={readOnly}
+      sendLocked={sendLocked}
       unavailable={unavailable}
       i18n={i18n}
       botName={label}
@@ -228,16 +231,21 @@ export function BotConversationComposer({
     effort: lockedPreference?.effort ?? threadRuntime.runtimeCandidate?.effort,
   } : undefined;
   const requestedRuntime = fixedBinding ?? activeRuntime ?? threadRuntime?.runtimeCandidate ?? profile.runtimeBinding;
-  const readOnly = threadRuntime?.runtimeState === 'legacy_mixed_readonly' || Boolean(threadRuntime?.handoffDestinationId);
+  const handedOff = Boolean(threadRuntime?.handoffDestinationId);
+  const legacyReadonly = threadRuntime?.runtimeState === 'legacy_mixed_readonly';
+  const preserved = handedOff || legacyReadonly;
+  // Only a carried-forward thread is preserved history. An unverified legacy
+  // thread still keeps a local draft; the host rejects a new send.
+  const readOnly = handedOff;
   const unavailable = threadRuntime?.runtimeState === 'unavailable';
   const global = isGlobalBotProfile(profile);
   const defaultId = global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId;
   const row = findRuntime(directory.entries, requestedRuntime, defaultId);
   const chosenRuntime = requestedRuntime ?? (row ? bindingForRuntime(row) : undefined);
   const runtimeKind = chosenRuntime?.kind ?? 'peer';
-  const runtimeReady = !unavailable && !readOnly && (row ? runtimeSelectable(row) && (!global || runtimeKind === 'peer') : !requestedRuntime);
-  // A preserved or frozen thread refuses input. That is not "waiting for a model".
-  const historyLocked = readOnly || unavailable;
+  const runtimeReady = !unavailable && !preserved && (row ? runtimeSelectable(row) && (!global || runtimeKind === 'peer') : !requestedRuntime);
+  // A preserved, legacy, or frozen thread is not "waiting for a model".
+  const historyLocked = preserved || unavailable;
   const awaitingModel = !historyLocked && (
     runtimePending || !threadRuntime || (runtimeKind === 'peer' ? Boolean(waitingForModel) : !runtimeReady)
   );
@@ -314,7 +322,7 @@ export function BotConversationComposer({
           : <EmptyConversationEngine session={session} directory={directory} shown={row} i18n={i18n}
             pending={runtimePending || !threadRuntime} global={global} onPending={setRuntimePending} onOpenRuntimes={onOpenRuntimes} />}
       </div>
-      {!readOnly && (chosenRuntime && chosenRuntime.kind !== 'peer' ? <RuntimeModelPicker
+      {!preserved && (chosenRuntime && chosenRuntime.kind !== 'peer' ? <RuntimeModelPicker
         binding={chosenRuntime}
         name={row ? runtimeDisplayName(row, i18n.locale.startsWith('zh')) : chosenRuntime.instanceId ?? chosenRuntime.kind}
         capabilities={row?.probe?.capabilities}
@@ -344,7 +352,7 @@ export function BotConversationComposer({
     row,
     threadRuntime,
     lockedRuntime,
-    readOnly,
+    preserved,
     openThreadAction,
     zh,
     runtimeReady,
@@ -394,6 +402,7 @@ export function BotConversationComposer({
       gitEnabled={!isGlobalBotProfile(profile)}
       waitingForModel={awaitingModel}
       readOnly={readOnly}
+      sendLocked={legacyReadonly}
       unavailable={unavailable}
       label={label}
       i18n={i18n}

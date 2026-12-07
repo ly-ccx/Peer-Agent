@@ -79,7 +79,7 @@ const { BotComposer } = loadComponent<typeof import('./BotComposer')>('./BotComp
 const i18n = createI18n('zh-CN');
 const draft = { text: '还想补一句', quote: null, attachments: [] as const };
 
-function markup(extra: { waitingForModel?: boolean; readOnly?: boolean; unavailable?: boolean }) {
+function markup(extra: { waitingForModel?: boolean; readOnly?: boolean; unavailable?: boolean; sendLocked?: boolean }) {
   return renderToStaticMarkup(createElement(BotComposer, {
     i18n,
     botName: 'Peer',
@@ -123,6 +123,12 @@ test('read-only and unavailable history never render the model-wait status', () 
   assert.doesNotMatch(open, /等待模型就绪/);
   assert.doesNotMatch(tag(open, /<button\b[^>]*type="submit"[^>]*>/), /disabled/);
   assert.doesNotMatch(tag(open, /<textarea\b[^>]*>/), /disabled|readOnly/);
+
+  const legacy = markup({ sendLocked: true, waitingForModel: true });
+  const legacyInput = tag(legacy, /<textarea\b[^>]*>/);
+  assert.doesNotMatch(legacyInput, /disabled|readOnly/);
+  assert.doesNotMatch(legacy, /等待模型就绪/);
+  assert.match(tag(legacy, /<button\b[^>]*type="submit"[^>]*>/), /disabled=""/);
 });
 
 test('composer runtime dropdown drops the global 200px floor and the read-only notice shares the composer column', () => {
@@ -141,6 +147,8 @@ test('composer runtime dropdown drops the global 200px floor and the read-only n
   assert.ok(awaiting, composer);
   assert.doesNotMatch(awaiting[1], /\breadOnly\b|\bunavailable\b/);
   assert.match(composer, /waitingForModel=\{awaitingModel\}/);
+  assert.match(composer, /const readOnly = handedOff/);
+  assert.match(composer, /sendLocked=\{legacyReadonly\}/);
   assert.match(composer, /readOnly=\{readOnly\}/);
   assert.match(composer, /unavailable=\{unavailable\}/);
 });
