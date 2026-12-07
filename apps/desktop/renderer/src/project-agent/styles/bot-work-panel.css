@@ -122,7 +122,7 @@
   }
 }
 .bot-main[data-matter-phase="full"] .bot-main-head { display: none; }
-.bot-work-panel-stack { position: relative; flex: 1; min-height: 0; }
+.bot-work-panel-stack { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .bot-work-panel-view {
   position: absolute;
   inset: 0;
