@@ -118,8 +118,15 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const detailOpen = matterPhase !== 'overview';
   const open = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
   const chooseOpen = (value: boolean) => {
-    if (wide && onWidePreference) onWidePreference(value);
-    else setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: value }));
+    // Dismissing clears both layouts. A wide visit used to leave the compact
+    // choice set, so the next narrow window popped the overlay scrim back up.
+    if (!value) {
+      onWidePreference?.(false);
+      setChoices({ wide: false, compact: false });
+      return;
+    }
+    if (wide && onWidePreference) onWidePreference(true);
+    setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true }));
   };
   const zh = i18n.locale.startsWith('zh');
   const waitingMatter = matters.value?.active.find(row => row.status === 'waiting')
@@ -225,7 +232,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
       if (revealedFocus.current !== request.token) {
         revealedFocus.current = request.token;
         onRevealWorkPanel?.();
-        setChoices(current => ({ ...current, wide: true, compact: true }));
+        setChoices(current => ({ ...current, wide: true, ...(wide ? {} : { compact: true }) }));
         if (wide) onWidePreference?.(true);
       }
       return;
