@@ -1361,9 +1361,22 @@ try {
     if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   if (inspectNativeWindow) {
-    report.finalNativeWindowState = await nativeWindow.evaluate(window => ({
-      visible: window.isVisible(), focused: window.isFocused(),
-    }));
+    // The startup handle can be collected during a long hidden scenario. Read the live window.
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const currentWindow = await app.browserWindow(page);
+        report.finalNativeWindowState = await currentWindow.evaluate(window => ({
+          visible: window.isVisible(), focused: window.isFocused(),
+        }));
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt === 1 || !String(error?.message ?? error).includes('garbage collected')) throw error;
+      }
+    }
+    if (lastError) throw lastError;
     assert.deepEqual(report.finalNativeWindowState, { visible: false, focused: false });
   }
   }
