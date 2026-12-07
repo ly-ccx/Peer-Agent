@@ -1142,6 +1142,15 @@
   margin-top: 6px;
 }
 
+/* Status lines sit in the same centered column as the composer, with no frame. */
+.bot-convo > .bot-thread-error {
+  align-self: center;
+  box-sizing: border-box;
+  width: var(--bot-column-width);
+  min-width: 0;
+  margin: 8px var(--bot-column-gutter) 0;
+}
+
 .bot-composer {
   display: flex;
   flex-direction: column;
@@ -1246,6 +1255,10 @@
 .bot-composer textarea::placeholder {
   color: var(--graphite-soft);
   opacity: 1;
+}
+
+.bot-composer textarea[readonly] {
+  caret-color: transparent;
 }
 
 .bot-composer-bar {

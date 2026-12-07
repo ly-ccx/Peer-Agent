@@ -84,6 +84,8 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   i18n,
   modelUpdating,
   waitingForModel,
+  readOnly = false,
+  unavailable = false,
   gitEnabled,
   taskRequest,
   onDraftPrepared,
@@ -104,6 +106,8 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   readonly i18n: I18nRuntime;
   readonly modelUpdating: boolean;
   readonly waitingForModel?: boolean;
+  readonly readOnly?: boolean;
+  readonly unavailable?: boolean;
   readonly gitEnabled: boolean;
   readonly taskRequest: TaskConversationRequest | null;
   readonly onDraftPrepared: (id: number) => void;
@@ -155,6 +159,8 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       onDraftChange={session.edit}
       ready={ready}
       waitingForModel={waitingForModel}
+      readOnly={readOnly}
+      unavailable={unavailable}
       i18n={i18n}
       botName={label}
       resourceRecipientConversationId={agentConversationId}
@@ -230,6 +236,11 @@ export function BotConversationComposer({
   const chosenRuntime = requestedRuntime ?? (row ? bindingForRuntime(row) : undefined);
   const runtimeKind = chosenRuntime?.kind ?? 'peer';
   const runtimeReady = !unavailable && !readOnly && (row ? runtimeSelectable(row) && (!global || runtimeKind === 'peer') : !requestedRuntime);
+  // A preserved or frozen thread refuses input. That is not "waiting for a model".
+  const historyLocked = readOnly || unavailable;
+  const awaitingModel = !historyLocked && (
+    runtimePending || !threadRuntime || (runtimeKind === 'peer' ? Boolean(waitingForModel) : !runtimeReady)
+  );
   const probeId = row && row.manifest.category !== 'builtin' && row.source !== 'catalog' && !row.probe ? row.instance.instanceId : undefined;
   useEffect(() => {
     if (probeId) void probeRuntimeDirectory([probeId]);
@@ -381,7 +392,9 @@ export function BotConversationComposer({
       predictionEligible={predictionEligible && runtimeKind === 'peer'}
       ready={statusState.ready}
       gitEnabled={!isGlobalBotProfile(profile)}
-      waitingForModel={runtimePending || readOnly || unavailable || !threadRuntime || (runtimeKind === 'peer' ? waitingForModel : !runtimeReady)}
+      waitingForModel={awaitingModel}
+      readOnly={readOnly}
+      unavailable={unavailable}
       label={label}
       i18n={i18n}
       modelUpdating={runtimeKind === 'peer' && modelControls.busy}
