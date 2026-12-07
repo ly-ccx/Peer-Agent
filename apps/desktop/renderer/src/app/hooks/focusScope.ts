@@ -14,10 +14,17 @@ export function focusWithoutScroll(target: HTMLElement) {
     }
   }
   target.focus({ preventScroll: true });
-  for (const node of touched) {
-    node.style.removeProperty('content-visibility');
-    node.style.removeProperty('contain');
-  }
+  const clear = () => {
+    for (const node of touched) {
+      node.style.removeProperty('content-visibility');
+      node.style.removeProperty('contain');
+    }
+  };
+  // Dropping the override in the same turn can skip the row again before
+  // :focus-within takes over, and the button never becomes the active element.
+  if (touched.length > 0 && typeof document !== 'undefined' && document.activeElement === target && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(clear);
+  } else clear();
 }
 
 /** Native Tab ordering within a modal; null means the browser may advance normally. */
