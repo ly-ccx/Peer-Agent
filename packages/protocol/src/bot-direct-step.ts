@@ -11,4 +11,5 @@ export interface BotDirectStep {
   readonly target?: string;
   readonly durationMs?: number;
   readonly resultSummary?: string;
+  readonly blockedByLegacyClaim?: string;
 }

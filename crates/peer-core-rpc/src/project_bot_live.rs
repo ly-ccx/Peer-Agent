@@ -1305,18 +1305,19 @@ pub async fn handle_request_claim_closure(
         .get("sessionId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !is_valid_workspace_id(workspace_id) || session_id.trim().is_empty() {
+    let claim_id = params["claimId"].as_str().filter(|id| !id.is_empty());
+    if !is_valid_workspace_id(workspace_id) || (session_id.trim().is_empty() == claim_id.is_none())
+    {
         return Ok(ok_fail("invalid_input"));
     }
     let host = ctx.project_host.host();
-    if host
+    let Some(profile) = host
         .profiles()
         .read(workspace_id)
         .filter(BotProfile::is_active)
-        .is_none()
-    {
+    else {
         return Ok(ok_fail("claim_not_found"));
-    }
+    };
     if ensure_lease_for_mutation(ctx, workspace_id).is_err() {
         return Ok(ok_fail("obligation_unavailable"));
     }
@@ -1325,6 +1326,26 @@ pub async fn handle_request_claim_closure(
     }
 
     let svc = host.obligation_service();
+    if let Some(claim_id) = claim_id {
+        let Some(parent) = profile.agent_conversation_id.as_deref() else {
+            return Ok(ok_fail("obligation_unavailable"));
+        };
+        let requested = match svc
+            .request_legacy_claim_closure(workspace_id, parent, claim_id)
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => return Ok(ok_fail(err.code)),
+        };
+        if requested["ok"] == true {
+            ctx.project_host.emit_obligation_grants(json!({
+                "workspaceId": workspace_id,
+                "grantId": requested["grantId"],
+            }));
+            ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+        }
+        return Ok(requested);
+    }
     let inspected = match svc
         .inspect_async(workspace_id, None, &[session_id.to_owned()], &[])
         .await
