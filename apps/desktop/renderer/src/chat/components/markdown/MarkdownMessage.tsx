@@ -190,48 +190,28 @@ const MarkdownBlockView = memo(function MarkdownBlockView({
   return <p>{renderInlineLines(block.content, `paragraph-${index}`, offsets)}</p>;
 });
 
-/** 已闭合块的引用不变时整列跳过。流式期间只有开放尾部会换引用。 */
-const ClosedMarkdownBlocks = memo(function ClosedMarkdownBlocks({
-  blocks,
-}: {
-  readonly blocks: readonly MarkdownBlock[];
-}) {
-  return blocks.map((block, index) => (
-    <MarkdownBlockView key={`closed-${index}`} block={block} index={index} highlightFence />
-  ));
-});
+/** 开放尾收口后仍占原来的序号，视图必须用同一套 key，否则前一段会整段重挂。 */
+function proseTailBlocks(slot: MarkdownOpenSlot): readonly MarkdownBlock[] {
+  if (slot.openKind !== 'prose' || !slot.openText) return [];
+  return parseMarkdownBlocks(stabilizeStreamingTail(slot.openText), {
+    holdTrailingRich: !slot.openText.endsWith('\n'),
+  });
+}
 
-function OpenMarkdownTail({ slot }: { readonly slot: MarkdownOpenSlot }) {
-  const blocks = useMemo(
-    () => (slot.openKind === 'prose' && slot.openText
-      ? parseMarkdownBlocks(stabilizeStreamingTail(slot.openText), { holdTrailingRich: !slot.openText.endsWith('\n') })
-      : []),
-    [slot.openKind, slot.openText],
-  );
-  if (slot.openKind === 'fence') {
-    const fence = openFenceBody(slot.openText);
-    if (!fence) return null;
-    const language = fence.language?.toLowerCase();
-    if (language === 'html' || language === 'svg' || language === 'mermaid') {
-      return <StreamingFenceNotice code={fence.code} />;
-    }
-    return (
-      <div className="code-block-wrapper">
-        <pre>
-          <code data-language={fence.language}>{fence.code}</code>
-        </pre>
-      </div>
-    );
+function OpenFenceTail({ slot }: { readonly slot: MarkdownOpenSlot }) {
+  const fence = openFenceBody(slot.openText);
+  if (!fence) return null;
+  const language = fence.language?.toLowerCase();
+  if (language === 'html' || language === 'svg' || language === 'mermaid') {
+    return <StreamingFenceNotice code={fence.code} />;
   }
-  if (blocks.length === 0) return null;
-  return blocks.map((block, index) => (
-    <MarkdownBlockView
-      key={`open-${index}`}
-      block={block}
-      index={index}
-      highlightFence={false}
-    />
-  ));
+  return (
+    <div className="code-block-wrapper">
+      <pre>
+        <code data-language={fence.language}>{fence.code}</code>
+      </pre>
+    </div>
+  );
 }
 
 function slotMatchesContent(slot: MarkdownOpenSlot, content: string): boolean {
@@ -252,28 +232,36 @@ function MarkdownMessageImpl({ content, selectionSource, openSlot }: {
     ? openSlot
     : null;
   const blocks = streamingSlot ? null : parseMarkdownBlocks(sanitized);
-  if (!streamingSlot && (!blocks || blocks.length === 0)) return null;
+  const tail = useMemo(
+    () => (streamingSlot ? proseTailBlocks(streamingSlot) : []),
+    [streamingSlot],
+  );
+  const closed = streamingSlot ? streamingSlot.closed : blocks ?? [];
+  const fence = streamingSlot?.openKind === 'fence' ? streamingSlot : null;
+  if (closed.length === 0 && tail.length === 0 && !fence) return null;
 
+  // 同一次渲染里的块必须落在同一条列表。分开 map 会变成两个片段，
+  // 段落从开放尾收进闭合前缀时，React 会把它当成新节点。
+  const rendered = [
+    ...closed.map((block, index) => ({ block, index, open: false })),
+    ...tail.map((block, index) => ({ block, index: closed.length + index, open: true })),
+  ];
   return (
     <div className="markdown-content" data-selection-source={sanitized === content && sourceMatches ? source.text : undefined}>
-      {streamingSlot ? (
-        <>
-          <ClosedMarkdownBlocks blocks={streamingSlot.closed} />
-          <OpenMarkdownTail slot={streamingSlot} />
-        </>
-      ) : blocks?.map((block, index) => {
-        const offsets = sanitized === content && sourceMatches
-          ? markdownBlockSources.get(block)?.offsets.map((offset) => source.start + offset) : undefined;
+      {rendered.map(item => {
+        const offsets = !item.open && !streamingSlot && sanitized === content && sourceMatches
+          ? markdownBlockSources.get(item.block)?.offsets.map((offset) => source.start + offset) : undefined;
         return (
           <MarkdownBlockView
-            key={`block-${index}`}
-            block={block}
-            index={index}
+            key={`block-${item.index}`}
+            block={item.block}
+            index={item.index}
             offsets={offsets}
-            highlightFence
+            highlightFence={!item.open}
           />
         );
       })}
+      {fence ? <OpenFenceTail key="open-fence" slot={fence} /> : null}
     </div>
   );
 }

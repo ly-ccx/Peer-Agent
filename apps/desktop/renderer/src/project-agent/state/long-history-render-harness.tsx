@@ -35,6 +35,7 @@ export interface LongHistoryRenderResult {
   readonly draft: string;
   readonly tail: string;
   readonly closedStable: boolean;
+  readonly paragraphKept: boolean;
   readonly writes: number;
   readonly submits: number;
   readonly composition: { readonly draftDuring: string; readonly writesDuring: number; readonly committed: string;
@@ -103,6 +104,27 @@ function messages(): BotChatMessage[] {
     rows.push(message);
   }
   return rows;
+}
+
+const FIRST_PARAGRAPH = '我先看看项目的整体情况，整理好后告诉你重点。';
+const SECOND_PARAGRAPH = '项目把界面和本地执行分开了，我再确认它们如何连接。';
+
+/** 空行把第一段收进闭合块时，已经出现的段落节点必须还是原来那个。 */
+export async function paragraphStaysMounted(): Promise<boolean> {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const open = advanceMarkdownOpenSlot(null, FIRST_PARAGRAPH);
+  const split = advanceMarkdownOpenSlot(open, `${FIRST_PARAGRAPH}\n\n${SECOND_PARAGRAPH}`);
+  const find = (text: string) => [...host.querySelectorAll('p')].find(node => node.textContent === text) ?? null;
+  await act(async () => { root.render(<MarkdownMessage content={FIRST_PARAGRAPH} openSlot={open} />); });
+  const before = find(FIRST_PARAGRAPH);
+  await act(async () => { root.render(<MarkdownMessage content={`${FIRST_PARAGRAPH}\n\n${SECOND_PARAGRAPH}`} openSlot={split} />); });
+  const after = find(FIRST_PARAGRAPH);
+  const kept = before !== null && before === after && find(SECOND_PARAGRAPH) !== null;
+  await act(async () => { root.unmount(); });
+  host.parentNode?.removeChild(host);
+  return kept;
 }
 
 export async function runLongHistoryScenario(): Promise<LongHistoryRenderResult> {
@@ -258,6 +280,7 @@ export async function runLongHistoryScenario(): Promise<LongHistoryRenderResult>
     draft: draftBeforeComposition.text,
     tail: stream.tail,
     closedStable: stream.slot.closed === initialClosed,
+    paragraphKept: await paragraphStaysMounted(),
     writes: writes.length,
     submits,
     composition: { draftDuring, writesDuring, committed, writesAfter: writes.length - writesBeforeComposition, commits,

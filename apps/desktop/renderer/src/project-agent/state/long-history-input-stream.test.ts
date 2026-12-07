@@ -316,7 +316,7 @@ test('real composer and markdown components keep long-history state local for ke
     history: number; window: number; domRows: number; historyRendersAtRest: number; historyRendersAfterKeys: number;
     fullScans: number; tailUpdates: number; markdownAtRest: number; markdownAfterChunks: number;
     keyMs: number; chunkMs: number; draft: string; tail: string;
-    closedStable: boolean; writes: number; submits: number;
+    closedStable: boolean; paragraphKept: boolean; writes: number; submits: number;
     composition: { draftDuring: string; writesDuring: number; committed: string; writesAfter: number; commits: number; afterCancel: string };
   }> } };
   const sandbox = {
@@ -356,6 +356,7 @@ test('real composer and markdown components keep long-history state local for ke
   assert.equal(calls.some(name => name.startsWith('llm')), false);
   assert.equal(result.tail.endsWith('一点'), true);
   assert.equal(result.closedStable, true);
+  assert.equal(result.paragraphKept, true);
   assert.ok(result.chunkMs < 800, `small chunks ${result.chunkMs.toFixed(1)}ms`);
   assert.ok(result.writes >= 1);
 });
