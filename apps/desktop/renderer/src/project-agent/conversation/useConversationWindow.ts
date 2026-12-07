@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { replyRowContains, type BotConversationViewRow } from '../state/botReplyContinuity';
-import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationRenderWindow, restoreConversationOffset } from '../state/conversationWindow';
+import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationRenderWindow, restoreConversationOffset, includeFocusedConversationRow } from '../state/conversationWindow';
 import { conversationReadingMemory, type ReadingAnchor } from '../state/conversationReadingMemory';
 import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPolicy';
 import { createStreamingScrollScheduler } from '../../chat/state/streamingScrollScheduler';
@@ -87,8 +87,11 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const renderWindow = useMemo(() => conversationRenderWindow(rows), [rows]);
   // A saved viewport already has measured visible rows. A small overscan
   // preserves those pixels while limiting the mounted work on a return visit.
-  const view = conversationViewport(offsets, Math.max(0, viewportTop), height,
+  const geometric = conversationViewport(offsets, Math.max(0, viewportTop), height,
     firstFrame.current ? { overscan: 1, minRows: 6, virtualizeAfter: 12 } : renderWindow);
+  const focusedRow = typeof document === 'undefined' || typeof Element === 'undefined' || !(document.activeElement instanceof Element)
+    ? null : document.activeElement.closest<HTMLElement>('[data-conversation-row]');
+  const view = includeFocusedConversationRow(geometric, keys, offsets, focusedRow?.dataset.conversationRow);
   const updateTop = (value: number) => {
     lastTop.current = value;
     setTop(current => Math.abs(current - value) < 0.5 ? current : value);
@@ -106,10 +109,25 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   };
   const saveOnLeave = useRef(persist); saveOnLeave.current = persist;
   useLayoutEffect(() => () => saveOnLeave.current(), [options.identity]);
+  const focusedRowIn = (node: HTMLElement) => {
+    if (typeof document === 'undefined' || typeof Element === 'undefined' || !(document.activeElement instanceof Element)) return null;
+    const row = document.activeElement.closest<HTMLElement>('[data-conversation-row]');
+    const key = row?.dataset.conversationRow;
+    return row && key && node.contains(row) && keys.includes(key) ? row : null;
+  };
   const remember = () => {
     const node = scrollerRef.current;
     if (!isVisibleScroller(node) || !keys.length) return;
     const viewportTop = node.getBoundingClientRect().top;
+    const focused = focusedRowIn(node);
+    if (focused?.dataset.conversationRow) {
+      const key = focused.dataset.conversationRow;
+      const index = keys.indexOf(key);
+      const delta = focused.getBoundingClientRect().top - viewportTop;
+      reading.current = { key, delta, messageId: sourceId(rows[index]) ?? sourceId(rows[index + 1]) };
+      resizePoint.current = { row: focused, element: focused, delta };
+      return;
+    }
     const candidate = [...node.querySelectorAll<HTMLElement>('[data-conversation-row]')].find(row => row.getBoundingClientRect().bottom > viewportTop);
     const visible = candidate && candidate.getBoundingClientRect().top < viewportTop + node.clientHeight ? candidate : undefined;
     const index = visible ? keys.indexOf(visible.dataset.conversationRow!) : conversationRowAt(offsets, Math.max(0, node.scrollTop - origin()));
@@ -184,6 +202,17 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     return true;
   };
   const reconcilePosition = (node: HTMLDivElement, currentOffsets = offsets, forceFollow = false) => {
+    // A focused reply has to stay the anchor. Restoring an older row first
+    // would scroll that button out of the window and drop the focus.
+    if (!pinned.current && isVisibleScroller(node)) {
+      const focused = focusedRowIn(node);
+      const key = focused?.dataset.conversationRow;
+      if (focused && key) {
+        const index = keys.indexOf(key);
+        reading.current = { key, delta: focused.getBoundingClientRect().top - node.getBoundingClientRect().top,
+          messageId: sourceId(rows[index]) ?? sourceId(rows[index + 1]) };
+      }
+    }
     if (pinned.current) {
       if (forceFollow) node.scrollTop = node.scrollHeight;
       requestFollow();

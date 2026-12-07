@@ -159,24 +159,26 @@ export function BotProfileDrawer({
     // inert in the same commit, and the browser may still report it on the next
     // frame. Look up the reply's current details control after that commit.
     const restore = () => {
+      if (replyId) {
+        const root = document.getElementById(`bot-msg-${replyId}`)?.closest<HTMLElement>('.bot-reply, .bot-system');
+        // A finished reply replaces the streaming footer with the action bar.
+        const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button') ?? null;
+        let target: HTMLElement | null = footer?.isConnected ? footer : null;
+        if (!target) {
+          target = document.querySelector<HTMLElement>('.bot-thread');
+          if (target) target.tabIndex = -1;
+        }
+        if (!target || !target.isConnected || target.closest('[inert]') || document.activeElement === target) return;
+        triggerRef.current = target;
+        focusWithoutScroll(target);
+        return;
+      }
       const active = document.activeElement;
       const stillOurs = active === document.body
         || (bodyRef.current?.contains(active) ?? false)
         || (active instanceof Element && active.closest('[inert]') !== null);
-      if (!stillOurs) return;
-      const root = replyId
-        ? document.getElementById(`bot-msg-${replyId}`)?.closest<HTMLElement>('.bot-reply, .bot-system')
-        : null;
-      // A finished reply replaces the streaming footer with the action bar.
-      const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button') ?? null;
-      let target = footer?.isConnected ? footer : opener?.isConnected ? opener : null;
-      if (!target && replyId) {
-        target = document.querySelector<HTMLElement>('.bot-thread');
-        if (target) target.tabIndex = -1;
-      }
-      if (!target || !target.isConnected || target.closest('[inert]')) return;
-      triggerRef.current = target;
-      focusWithoutScroll(target);
+      if (!stillOurs || !opener?.isConnected || opener.closest('[inert]')) return;
+      focusWithoutScroll(opener);
     };
     requestAnimationFrame(() => {
       restore();

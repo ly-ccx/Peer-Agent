@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationVirtualizeAfter, restoreConversationOffset } from './conversationWindow.ts';
+import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationVirtualizeAfter, restoreConversationOffset, includeFocusedConversationRow } from './conversationWindow.ts';
 import { normalizeBotMessage } from './botConversationState.ts';
 
 test('the provisional input and durable receipt share one row identity', () => {
@@ -69,4 +69,17 @@ test('newly measured heights before an anchor adjust position without changing i
   const estimated = restoreConversationOffset(keys, conversationOffsets(keys, new Map()), anchor)!;
   const measured = restoreConversationOffset(keys, conversationOffsets(keys, new Map([['10', 800], ['150', 36]])), anchor)!;
   assert.equal(measured - estimated, 800 - 72 + 36 - 72);
+});
+
+test('a focused row just outside the window stays mounted, and a distant one does not pull the slice', () => {
+  const keys = Array.from({ length: 400 }, (_, index) => String(index));
+  const offsets = conversationOffsets(keys, new Map());
+  const view = conversationViewport(offsets, offsets[200]!, 600);
+  const near = includeFocusedConversationRow(view, keys, offsets, String(view.start - 2));
+  assert.equal(near.start, view.start - 2);
+  assert.equal(near.end, view.end);
+  assert.equal(includeFocusedConversationRow(view, keys, offsets, String(view.start + 1)).start, view.start);
+  const far = includeFocusedConversationRow(view, keys, offsets, '10');
+  assert.equal(far.start, view.start);
+  assert.equal(far.end, view.end);
 });

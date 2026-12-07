@@ -124,3 +124,17 @@ export function restoreConversationOffset(keys: readonly string[], offsets: read
   const index = keys.indexOf(anchor.key);
   return index < 0 ? null : Math.max(0, origin + offsets[index]! - anchor.delta);
 }
+
+/** Keep a focused row mounted when a reflow moves the geometric window by a few rows. */
+export function includeFocusedConversationRow<T extends { start: number; end: number; before: number; after: number }>(
+  view: T, keys: readonly string[], offsets: readonly number[], focusedKey: string | undefined, slack = 24,
+): T {
+  if (!focusedKey) return view;
+  const index = keys.indexOf(focusedKey);
+  if (index < 0 || (index >= view.start && index < view.end)) return view;
+  if (index < view.start - slack || index >= view.end + slack) return view;
+  const start = Math.min(view.start, index);
+  const end = Math.max(view.end, index + 1);
+  const count = offsets.length - 1;
+  return { ...view, start, end, before: offsets[start] ?? 0, after: (offsets[count] ?? 0) - (offsets[end] ?? 0) };
+}
