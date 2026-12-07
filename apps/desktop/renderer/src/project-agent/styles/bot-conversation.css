@@ -1259,6 +1259,14 @@
   flex-wrap: wrap;
 }
 
+@media (min-width: 1280px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar {
+    flex-wrap: nowrap;
+  }
+}
+
 .bot-composer-actions {
   display: flex;
   flex: 1 1 auto;
@@ -1438,7 +1446,21 @@
 
 .bot-composer-leading { display: flex; flex: none; align-items: center; gap: 8px; min-width: 0; }
 .bot-composer-leading p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bot-composer-bar .bot-attach-button { color: var(--graphite-soft); padding: 6px; border: 0; border-radius: var(--ui-radius-control); background: transparent; flex: none; }
+.bot-composer-bar .bot-composer-leading :is(.bot-attach-button, .bot-access-picker > button, .bot-branch-trigger) {
+  box-sizing: border-box;
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+}
+.bot-composer-bar .bot-composer-leading .bot-attach-button {
+  width: 28px;
+  padding: 0;
+  color: var(--graphite-soft);
+  flex: none;
+}
 .bot-composer-bar .bot-attach-button:hover:not(:disabled) { background: var(--control-fill); color: var(--graphite-base); }
 .bot-composer.is-file-drop { border-color: var(--graphite-soft); }
 .bot-file-drop-hint { position: absolute; inset: 0; border-radius: inherit; display: grid; place-items: center; background: var(--paper-base); pointer-events: none; z-index: 2; }

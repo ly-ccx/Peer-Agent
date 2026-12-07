@@ -335,9 +335,6 @@ function BotConversationContent({
         workspaceId={workspaceId} botName={label} workspacePath={modelControls.path} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
         onOpenEvidence={openEvidence} onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
-      <ConversationHandoffLink origin={conversation.threadRuntime?.lockedRuntime?.handoffOrigin}
-        destination={conversation.threadRuntime?.handoffDestinationId}
-        zh={i18n.locale.startsWith('zh')} onOpen={onOpenThread} />
       {!connectInline ? <BotInputDeliveryControl workspaceId={workspaceId} actionsReady={conversation.deliveryVerified} blocker={conversation.inputDelivery.deliveryBlocker ?? null}
         i18n={i18n} reload={conversation.reload} openSettings={onOpenProviders} /> : null}
       {recoveryShown ? <BotRecoveryControl key={workspaceId} workspaceId={workspaceId} status={conversation.runtimeRecovery} settled={!recoveryNeeded}
@@ -362,6 +359,9 @@ function BotConversationContent({
         </div>
       ) : (
         <BotMessageList key={`thread:${workspaceId}`} ready={conversation.status === 'ready'} locateMessage={conversation.locateMessage}
+          leading={<ConversationHandoffLink origin={conversation.threadRuntime?.lockedRuntime?.handoffOrigin}
+            destination={conversation.threadRuntime?.handoffDestinationId}
+            zh={i18n.locale.startsWith('zh')} onOpen={onOpenThread} />}
           workspaceId={workspaceId}
           readingIdentity={conversation.readingIdentity}
           historyRevision={conversation.historyRevision}

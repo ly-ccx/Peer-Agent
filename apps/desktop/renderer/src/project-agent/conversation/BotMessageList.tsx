@@ -69,6 +69,7 @@ export function BotMessageList({
   focusTaskRequest = null,
   trailing = null,
   emptyContent,
+  leading = null,
 }: {
   readonly workspaceId: string;
   readonly readingIdentity?: string;
@@ -107,6 +108,8 @@ export function BotMessageList({
   /** Sits with the latest line. Kept inside the thread so the unused scroll area cannot open a gap above it. */
   readonly emptyContent?: ReactNode;
   readonly trailing?: ReactNode;
+  /** First item in the scroller. It moves with the thread instead of pinning above it. */
+  readonly leading?: ReactNode;
 }) {
   const activeReplyActivity = useMemo(
     () => rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null)),
@@ -200,6 +203,7 @@ export function BotMessageList({
         }
       }}
     >
+      {leading}
       {hasOlder ? (
         <button className="bot-thread-older" type="button" disabled={loadingOlder} onClick={() => void loadOlder()}>
           {i18n.t(olderError ? 'projectAgent.chat.olderFailed' : loadingOlder ? 'projectAgent.chat.loadingOlder' : 'projectAgent.chat.loadOlder')}

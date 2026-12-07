@@ -20,12 +20,18 @@ import { createRoot } from 'react-dom/client';
 import { createI18n } from '@peer-agent/i18n';
 import { BotWorkPanel } from './renderer/src/project-agent/conversation/BotWorkPanel.tsx';
 import { ReplyDetails } from './renderer/src/project-agent/conversation/ReplyDetails.tsx';
+import { BotMessageList } from './renderer/src/project-agent/conversation/BotMessageList.tsx';
+import { ConversationHandoffLink } from './renderer/src/project-agent/conversation/ConversationRuntimeControls.tsx';
+import { BotComposer } from './renderer/src/project-agent/conversation/BotComposer.tsx';
+import { BotAccessControl } from './renderer/src/project-agent/BotAccessControl.tsx';
+import { BotBranchPill } from './renderer/src/project-agent/conversation/BotBranchPill.tsx';
 import { indexBotWork } from './renderer/src/project-agent/state/botWorkState.ts';
 import { replyDetailsFromPage } from './renderer/src/project-agent/state/botActivityState.ts';
 import './renderer/src/styles.css';
 import './renderer/src/project-agent/styles/bot-list.css';
 import './renderer/src/project-agent/styles/bot-conversation.css';
 import './renderer/src/project-agent/styles/persistent-workspace.css';
+import './renderer/src/project-agent/styles/conversation-runtime.css';
 
 const i18n = createI18n('zh-CN');
 const workIndex = indexBotWork([], true);
@@ -83,11 +89,54 @@ function Trace() {
   </div>;
 }
 
+function HandoffScroll() {
+  const origin = {
+    sourceConversationId: 'source-chat',
+    sourceTitle: '发布说明',
+    sourceInstanceId: 'codex-local',
+    sourceKind: 'codex',
+    packBytes: 2400,
+    createdAt: '2026-12-07T00:00:00Z',
+  };
+  const rows = Array.from({ length: 40 }, (_, index) => ({
+    type: 'separator', id: 'sep-' + index, at: '2026-12-07T00:00:00Z', proactive: false,
+    label: '正文第 ' + (index + 1) + ' 行，用来把交接条滚出视口。',
+  }));
+  return <div className="bot-shell" style={{ height: '100vh' }}>
+    <main className="bot-main">
+      <div className="bot-convo">
+        <BotMessageList workspaceId="bot" avatar={{ kind: 'generated', shape: 'circle', color: 'lake' }} label="Peer"
+          avatarMood="idle" rows={rows} ready workIndex={workIndex} locateMessage={async () => false} i18n={i18n}
+          onJump={() => {}} onRetry={() => {}} onLocateSession={() => {}}
+          leading={<ConversationHandoffLink origin={origin} zh onOpen={() => {}} />} />
+      </div>
+    </main>
+  </div>;
+}
+
+function ComposerBar() {
+  const [draft, setDraft] = useState({ text: '', quote: null, attachments: [] });
+  return <div className="bot-shell" style={{ height: '100vh' }}>
+    <main className="bot-main">
+      <div className="bot-convo">
+        <div style={{ flex: 1 }} />
+        <BotComposer i18n={i18n} botName="Peer" draft={draft}
+          onDraftChange={patch => setDraft(current => ({ ...current, ...patch }))}
+          ready quote="" onQuoteRemove={() => {}} onSend={() => {}}
+          permissionControls={onSaving => <BotAccessControl workspaceId="bot" i18n={i18n} onSavingChange={onSaving} />}
+          branchPill={<BotBranchPill workspaceId="bot" i18n={i18n} />}
+          modelControls={<div className="bot-model-toolbar"><span>Peer 内置</span><span>默认模型</span></div>} />
+      </div>
+    </main>
+  </div>;
+}
+
 const params = new URLSearchParams(location.search);
 if (params.get('theme') === 'dark') document.documentElement.dataset.theme = 'dark';
 else delete document.documentElement.dataset.theme;
-const view = params.get('view') === 'trace' ? 'trace' : 'plan';
-createRoot(document.getElementById('root')).render(view === 'trace' ? <Trace /> : <Plan open={params.get('open') === '1'} />);
+const view = params.get('view') ?? 'plan';
+const root = document.getElementById('root');
+createRoot(root).render(view === 'trace' ? <Trace /> : view === 'handoff' ? <HandoffScroll /> : view === 'composer' ? <ComposerBar /> : <Plan open={params.get('open') === '1'} />);
 `;
 
 function installFixtureApi() {
@@ -126,6 +175,34 @@ function installFixtureApi() {
     },
     async getShortcutStatus() {
       return { bindings: { toggleDrawer: { accelerator: 'CommandOrControl+Shift+P', isDefault: true } }, sendMessage: 'enter' };
+    },
+    async getSettings() {
+      return { workspaces: [], inputPrediction: null };
+    },
+    async projectAgentReadAccessPolicy() {
+      return {
+        ok: true, inherited: false,
+        policy: {
+          workspaceId: 'bot', conversationId: 'conv', accessLevel: 'ask_before_local',
+          revision: 1, updatedAt: '2026-12-07T00:00:00Z', source: 'local_ui',
+        },
+      };
+    },
+    async projectAgentUpdateAccessPolicy(request) {
+      return { ok: true, inherited: false, policy: { ...request, conversationId: 'conv', updatedAt: '2026-12-07T00:00:00Z', source: 'local_ui' } };
+    },
+    async projectAgentGitOverview() {
+      return {
+        ok: true, mode: 'single',
+        repos: [{
+          repoKey: 'repo', name: 'grunt', branch: 'main', detached: false, unborn: false,
+          headShort: 'abc1234', upstream: 'origin/main', defaultRef: 'refs/heads/main', compareRef: 'origin/main',
+          ahead: 0, behind: 0, changedCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, clean: true,
+        }],
+      };
+    },
+    async projectAgentGitBranches() {
+      return { ok: true, current: 'main', defaultRef: 'refs/heads/main', localBranches: ['main'], remoteBranches: [] };
     },
     onProjectMatterChanged: () => unsubscribe,
     onProjectAgentChanged: () => unsubscribe,
@@ -231,6 +308,75 @@ async function measurePlan(page, expanded) {
   }, expanded);
 }
 
+async function measureHandoff(page) {
+  await page.waitForFunction(() => document.body.innerText.includes('承接自「发布说明」'), null, { timeout: 15000 });
+  const facts = await page.evaluate(() => {
+    const bar = document.querySelector('.bot-handoff-origin');
+    const scroller = bar?.closest('.bot-thread');
+    if (!bar || !scroller) return { missing: true };
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true, cancelable: true }));
+    scroller.scrollTop = 0;
+    const beforeTop = bar.getBoundingClientRect().top;
+    const beforeScroll = scroller.scrollTop;
+    scroller.scrollTop = beforeScroll + 180;
+    const afterTop = bar.getBoundingClientRect().top;
+    const afterScroll = scroller.scrollTop;
+    scroller.scrollTop = 0;
+    const style = getComputedStyle(bar);
+    return {
+      position: style.position,
+      firstItem: scroller.firstElementChild === bar,
+      insideScroller: true,
+      beforeTop,
+      afterTop,
+      scrollDelta: afterScroll - beforeScroll,
+      topDelta: beforeTop - afterTop,
+      text: bar.innerText,
+    };
+  });
+  await page.waitForFunction(() => {
+    const bar = document.querySelector('.bot-handoff-origin');
+    const top = bar?.getBoundingClientRect().top ?? -1;
+    return top >= 0 && top < 240;
+  }, null, { timeout: 15000 });
+  return facts;
+}
+
+async function measureComposer(page) {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.waitForFunction(() => {
+    const access = document.querySelector('.bot-access-picker > button');
+    return document.querySelector('button.bot-branch-trigger') && access && access.disabled === false;
+  }, null, { timeout: 15000 });
+  return page.evaluate(() => {
+    const bar = document.querySelector('.bot-composer-bar');
+    const leading = document.querySelector('.bot-composer-leading');
+    const actions = document.querySelector('.bot-composer-actions');
+    const barStyle = getComputedStyle(bar);
+    const leadingBox = leading.getBoundingClientRect();
+    const actionsBox = actions.getBoundingClientRect();
+    const controls = [...leading.querySelectorAll('.bot-attach-button, .bot-access-picker > button, button.bot-branch-trigger')].map(node => {
+      const style = getComputedStyle(node);
+      return {
+        name: node.className,
+        height: style.height,
+        radius: style.borderRadius,
+        borderWidth: style.borderTopWidth,
+        background: style.backgroundColor,
+      };
+    });
+    return {
+      viewportWidth: window.innerWidth,
+      flexWrap: barStyle.flexWrap,
+      actionsWrap: getComputedStyle(actions).flexWrap,
+      leadingWrap: getComputedStyle(leading).flexWrap,
+      singleLine: leadingBox.bottom > actionsBox.top,
+      barHeight: bar.getBoundingClientRect().height,
+      controls,
+    };
+  });
+}
+
 async function measureTrace(page) {
   await page.waitForFunction(() => document.body.innerText.includes('自动续跑 · 第 2 段') && document.body.innerText.includes('全部事件'), null, { timeout: 15000 });
   return page.evaluate(() => {
@@ -247,12 +393,16 @@ async function measureTrace(page) {
 }
 
 const shots = [
-  { file: '01-plan-b-expanded-paper.png', view: 'plan', theme: 'light', open: '1' },
-  { file: '02-plan-b-expanded-obsidian.png', view: 'plan', theme: 'dark', open: '1' },
-  { file: '03-plan-b-collapsed-paper.png', view: 'plan', theme: 'light', open: '0' },
-  { file: '04-plan-b-collapsed-obsidian.png', view: 'plan', theme: 'dark', open: '0' },
-  { file: '05-continuous-trace-paper.png', view: 'trace', theme: 'light', open: '0' },
-  { file: '06-continuous-trace-obsidian.png', view: 'trace', theme: 'dark', open: '0' },
+  { file: '01-plan-b-expanded-paper.png', view: 'plan', theme: 'light', open: '1', width: 1440 },
+  { file: '02-plan-b-expanded-obsidian.png', view: 'plan', theme: 'dark', open: '1', width: 1440 },
+  { file: '03-plan-b-collapsed-paper.png', view: 'plan', theme: 'light', open: '0', width: 1440 },
+  { file: '04-plan-b-collapsed-obsidian.png', view: 'plan', theme: 'dark', open: '0', width: 1440 },
+  { file: '05-continuous-trace-paper.png', view: 'trace', theme: 'light', open: '0', width: 1440 },
+  { file: '06-continuous-trace-obsidian.png', view: 'trace', theme: 'dark', open: '0', width: 1440 },
+  { file: '07-handoff-scroll-paper.png', view: 'handoff', theme: 'light', open: '0', width: 1280 },
+  { file: '08-handoff-scroll-obsidian.png', view: 'handoff', theme: 'dark', open: '0', width: 1280 },
+  { file: '09-composer-bar-1280-paper.png', view: 'composer', theme: 'light', open: '0', width: 1280 },
+  { file: '10-composer-bar-1280-obsidian.png', view: 'composer', theme: 'dark', open: '0', width: 1280 },
 ];
 
 const built = await mkdtemp(path.join(tmpdir(), 'item228-'));
@@ -273,8 +423,12 @@ try {
     for (const shot of shots) {
       const url = pathToFileURL(path.join(built, 'index.html'));
       url.search = new URLSearchParams({ view: shot.view, theme: shot.theme, open: shot.open }).toString();
+      await page.setViewportSize({ width: shot.width, height: 900 });
       await page.goto(url.href);
-      const facts = shot.view === 'trace' ? await measureTrace(page) : await measurePlan(page, shot.open === '1');
+      const facts = shot.view === 'trace' ? await measureTrace(page)
+        : shot.view === 'handoff' ? await measureHandoff(page)
+        : shot.view === 'composer' ? await measureComposer(page)
+        : await measurePlan(page, shot.open === '1');
       const imagePath = path.join(outputDir, shot.file);
       await page.screenshot({ path: imagePath, animations: 'disabled' });
       const bytes = await readFile(imagePath);
@@ -301,15 +455,32 @@ try {
           if (!String(facts.badgeShadow).includes('1.5px')) problems.push('badge ring ' + facts.badgeShadow);
           if (facts.panelHidden !== 'true') problems.push('panel not collapsed');
         }
-      } else if (!facts.textHasPart || !facts.textHasAllEvents || facts.textHasDsh || facts.textHasOther || facts.textHasJump) {
+      } else if (shot.view === 'trace' && (!facts.textHasPart || !facts.textHasAllEvents || facts.textHasDsh || facts.textHasOther || facts.textHasJump)) {
         problems.push(JSON.stringify(facts));
+      } else if (shot.view === 'handoff') {
+        if (facts.position === 'sticky' || facts.position === 'fixed') problems.push('handoff position ' + facts.position);
+        if (facts.beforeTop < 0) problems.push('handoff started offscreen ' + facts.beforeTop);
+        if (!facts.firstItem || !facts.insideScroller) problems.push('handoff is not the first scroller item');
+        if (facts.scrollDelta < 100) problems.push('scroller did not move ' + facts.scrollDelta);
+        if (Math.abs(facts.topDelta - facts.scrollDelta) > 1) problems.push('handoff did not scroll with content ' + JSON.stringify(facts));
+      } else if (shot.view === 'composer') {
+        if (facts.viewportWidth !== 1280) problems.push('viewport ' + facts.viewportWidth);
+        if (facts.flexWrap !== 'nowrap' || facts.actionsWrap !== 'nowrap' || facts.leadingWrap !== 'nowrap' || !facts.singleLine) {
+          problems.push('composer wrapped ' + JSON.stringify(facts));
+        }
+        if (facts.controls.length < 3) problems.push('leading controls ' + facts.controls.length);
+        for (const control of facts.controls) {
+          if (control.height !== '28px' || control.radius !== '8px' || control.borderWidth !== '0px' || control.background !== 'rgba(0, 0, 0, 0)') {
+            problems.push('control ' + JSON.stringify(control));
+          }
+        }
       }
       if (problems.length) throw new Error(shot.file + ': ' + problems.join('; ') + ' ' + JSON.stringify(facts));
     }
     const lines = [
       '# Item #228 visual evidence',
       '',
-      'Captured from production renderer components in a hidden, unfocused Electron window. The profile is a temporary directory, so this does not touch the owner’s live app data. The work panel and reply-process views are the real components, mounted with a three-matter list and a two-slice yielded reply.',
+      'Captured from production renderer components in a hidden, unfocused Electron window. The profile is a temporary directory, so this does not touch the owner’s live app data. The work panel and reply-process views are the real components, mounted with a three-matter list and a two-slice yielded reply. The handoff shots mount the real message list with the cross-engine bar as its first item. The composer shots mount the real composer bar at a 1280px viewport.',
       '',
       '## DOM assertions',
       '',
