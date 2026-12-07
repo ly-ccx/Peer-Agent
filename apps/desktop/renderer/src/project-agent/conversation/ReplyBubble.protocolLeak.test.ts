@@ -29,7 +29,7 @@ function loadReplyBubble() {
 
   const dependencies: Record<string, unknown> = {
     '@peer-agent/protocol': { parseQuietReply },
-    react: { useRef: (current: unknown) => ({ current }) },
+    react: { useRef: (current: unknown) => ({ current }), memo: (component: unknown) => component },
     'react/jsx-runtime': jsxRuntime,
     '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: stubComponent('MarkdownMessage') },
     '../../chat/state/historicalLocalRecord': { stripHistoricalLocalRecordForDisplay },
@@ -164,7 +164,7 @@ function loadContinuousAndNarration() {
   };
 
   const dependencies: Record<string, unknown> = {
-    react: { useRef: (current: unknown) => ({ current }) },
+    react: { useRef: (current: unknown) => ({ current }), memo: (component: unknown) => component },
     'react/jsx-runtime': jsxRuntime,
     '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: stubComponent('MarkdownMessage') },
     '../../chat/state/historicalLocalRecord': { stripHistoricalLocalRecordForDisplay },

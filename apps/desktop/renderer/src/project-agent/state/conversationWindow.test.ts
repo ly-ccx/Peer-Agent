@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, restoreConversationOffset } from './conversationWindow.ts';
+import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationVirtualizeAfter, restoreConversationOffset } from './conversationWindow.ts';
 import { normalizeBotMessage } from './botConversationState.ts';
 
 test('the provisional input and durable receipt share one row identity', () => {
@@ -44,6 +44,23 @@ test('prepending across 200 rows retains the same message and viewport offset', 
   assert.equal(after - before, prefix.reduce((n, key) => n + heights.get(key)!, 0));
   assert.ok(conversationViewport(offsets, after - 52, 660).end > 50);
   assert.equal(restoreConversationOffset(keys, offsets, { key: 'missing', delta: 0 }), null);
+});
+
+test('light threads stay mounted and heavy threads open the window', () => {
+  const message = (id: string, content: string) => ({ type: 'message' as const, message: normalizeBotMessage({ id, kind: 'agent_reply', role: 'assistant', content })! });
+  const light = Array.from({ length: 20 }, (_, index) => message(String(index), '短句'));
+  assert.equal(conversationVirtualizeAfter(light), 24);
+  assert.equal(conversationViewport(conversationOffsets(light.map(row => row.message.id), new Map()), 0, 800, { virtualizeAfter: conversationVirtualizeAfter(light) }).end, 20);
+  const bulky = [message('bulk', 'x'.repeat(12_001))];
+  assert.equal(conversationVirtualizeAfter(bulky), 0);
+  const fence = (count: number) => `\`\`\`ts\n${Array.from({ length: count }, (_, index) => `const n${index} = ${index};`).join('\n')}\n\`\`\``;
+  assert.equal(conversationVirtualizeAfter([message('one', fence(40)), message('two', fence(40))]), 0);
+  const table = ['| a | b |', '| --- | --- |', ...Array.from({ length: 8 }, (_, index) => `| ${index} | ${index} |`)].join('\n');
+  assert.equal(conversationVirtualizeAfter([message('t1', table), message('t2', table)]), 0);
+  const thirty = Array.from({ length: 30 }, (_, index) => message(`l${index}`, '轻'));
+  const offsets = conversationOffsets(thirty.map((_, index) => String(index)), new Map());
+  const view = conversationViewport(offsets, 0, 400, { overscan: 5, minRows: 24, virtualizeAfter: conversationVirtualizeAfter(thirty) });
+  assert.ok(view.end < 30);
 });
 
 test('newly measured heights before an anchor adjust position without changing its identity', () => {

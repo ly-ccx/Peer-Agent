@@ -27,7 +27,9 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
   };
   const memory = createConversationReadingMemory();
   if (snapshot) memory.save('clicked-bot', snapshot);
-  const resizeCallbacks = new Set<() => void>();
+  const resizeCallbacks = new Set<(entries?: unknown) => void>();
+  const observed = new Set<{ dataset?: { conversationRow?: string } }>();
+  let rowRectReads = 0;
   let rowHeight = 72, paragraphOffset = 40;
   const states: unknown[] = [];
   const modules: Record<string, unknown> = {
@@ -57,9 +59,9 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
     exports, window: browser, requestAnimationFrame: browser.requestAnimationFrame,
     cancelAnimationFrame: browser.cancelAnimationFrame, setTimeout, clearTimeout,
     ResizeObserver: class {
-      readonly callback: () => void;
-      constructor(callback: () => void) { this.callback = callback; resizeCallbacks.add(callback); }
-      observe() {}
+      readonly callback: (entries?: unknown) => void;
+      constructor(callback: (entries?: unknown) => void) { this.callback = callback; resizeCallbacks.add(callback); }
+      observe(target: { dataset?: { conversationRow?: string } }) { observed.add(target); }
       disconnect() { resizeCallbacks.delete(this.callback); }
     },
     require(id: string) { if (id in modules) return modules[id]; throw Error('Unexpected dependency: ' + id); },
@@ -74,7 +76,10 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
     scrollHeight: rows.length ? rows.length * 72 : 1040, clientHeight: 320, clientWidth: 800,
     getBoundingClientRect: () => ({ top: 0 }),
     querySelectorAll: () => rows.map((_row, index) => ({ dataset: { conversationRow: `m${index}` },
-      getBoundingClientRect: () => ({ top: index * rowHeight - scrollTop, bottom: (index + 1) * rowHeight - scrollTop, height: rowHeight }),
+      getBoundingClientRect: () => {
+        rowRectReads += 1;
+        return { top: index * rowHeight - scrollTop, bottom: (index + 1) * rowHeight - scrollTop, height: rowHeight };
+      },
       querySelectorAll: () => [{ getBoundingClientRect: () => ({ top: index * rowHeight + paragraphOffset - scrollTop,
         bottom: index * rowHeight + paragraphOffset + 32 - scrollTop, height: 32 }) }] })),
     addEventListener(type: string, listener: () => void, options?: { capture?: boolean }) {
@@ -104,6 +109,15 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
       resizeCallbacks.forEach(measure => measure());
     },
     get requested() { return requested; }, get cancelled() { return cancelled; },
+    get rowRectReads() { return rowRectReads; },
+    emitEntries(blockSize: number) {
+      const entries = [...observed].filter(target => target.dataset?.conversationRow).map(target => ({
+        target,
+        borderBoxSize: [{ blockSize }],
+        contentRect: { height: blockSize },
+      }));
+      resizeCallbacks.forEach(measure => measure(entries));
+    },
     flush() { const pending = [...frames.values()]; frames.clear(); pending.forEach(frame => frame()); },
     dispose() { cleanups.reverse().forEach(cleanup => { if (typeof cleanup === 'function') cleanup(); }); },
   };
@@ -144,6 +158,17 @@ test('mounting and leaving a conversation invoke frame APIs with their browser r
   mounted.dispose();
   assert.equal(mounted.cancelled, 2);
   assert.equal(mounted.frames.size, 0, 'leaving the conversation releases the pending native frame');
+});
+
+test('ResizeObserver size entries do not read every visible row', () => {
+  const rows = Array.from({ length: 8 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
+  const mounted = mountConversation(rows);
+  mounted.flush();
+  const before = mounted.rowRectReads;
+  mounted.emitEntries(96);
+  mounted.flush();
+  assert.equal(mounted.rowRectReads, before, 'entry path skips getBoundingClientRect on conversation rows');
+  mounted.dispose();
 });
 
 test('ResizeObserver coalesces notifications into one geometry pass and cancels it on leave', () => {

@@ -2,6 +2,7 @@ import { GlobalConciergeTurn } from './GlobalConciergeTurn';
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { referencesForReplyParagraph } from '../state/botResourceReference';
 import { useRef } from 'react';
+import { useStreamingMarkdownSlot } from '../../chat/state/useStreamingMarkdownSlot';
 import { parseQuietReply } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
@@ -53,6 +54,8 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     }
     return [];
   });
+  const liveParagraph = running ? cleanParagraphs.at(-1) : undefined;
+  const liveSlot = useStreamingMarkdownSlot(liveParagraph?.id ?? '', liveParagraph?.text ?? '', Boolean(liveParagraph));
   const detailsId = running ? reply.activity?.turnId : message?.id ?? reply.activity?.turnId ?? reply.aliases.at(-1);
   const openDetails = detailsId && onOpenDetails ? () => onOpenDetails(detailsId) : undefined;
   const trace = running ? undefined : traceFooter(reply);
@@ -73,7 +76,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       {index === 0 ? <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} /> : null}
       <div className="bot-reply-text" ref={isAgentReply && index === cleanParagraphs.length - 1 ? body : undefined}>
         <ReplyResourceContext references={referencesForReplyParagraph(paragraph.id, reply.messages, reply.activity)}>
-          <MarkdownMessage content={paragraph.text} />
+          <MarkdownMessage content={paragraph.text} openSlot={paragraph.id === liveParagraph?.id ? liveSlot : null} />
         </ReplyResourceContext>
       </div>
     </div>)}

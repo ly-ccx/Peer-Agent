@@ -216,6 +216,8 @@ export function BotMessageList({
       {scroll.view.before > 0 ? <div className="bot-thread-spacer" style={{ height: scroll.view.before }} /> : null}
       {scroll.visibleRows.map((row) => (
         <ConversationRowView key={conversationRowKey(row)} rowKey={conversationRowKey(row)}
+          settled={!(row.type === 'reply' && replyRowRunning(row))}
+          intrinsicSize={scroll.rowBlockSize(conversationRowKey(row))}
           entering={!previousRows.current.keys.has(conversationRowKey(row)) && row.type === 'message'
             && row.message.kind === 'user_input' && (['sending', 'received'].includes(row.message.pending ?? '') || followingNewInput)}
           className={`bot-thread-row${row.type === 'message' && isRetiredRecovery(row.message.cards) && !row.narration?.length ? ' is-recovery-history' : ''}`}>
@@ -253,7 +255,7 @@ export function BotMessageList({
           /></>
         ) : row.message.kind === 'agent_turn' ? (
           <article className="bot-reply" id={`bot-msg-${row.message.id}`}>
-            <BotNarration segments={row.narration ?? []} />
+            <BotNarration segments={row.narration ?? []} live={isActivityRunning(row.activity ?? null)} />
             <ReplyContext i18n={i18n} onOpenDetails={onOpenDetails ? () => onOpenDetails(row.message.id) : undefined} />
           </article>
         ) : row.message.kind === 'agent_activity' ? (
@@ -364,7 +366,7 @@ function SystemCard({
     <div className={`bot-system${welcome ? ' bot-system-welcome' : ''}${highlighted ? ' is-anchored' : ''}`} id={`bot-msg-${message.id}`}>
       {welcome ? <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood} /> : null}
       <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} />
-      <BotNarration segments={narration} />
+      <BotNarration segments={narration} live={isActivityRunning(activity ?? null)} />
       {retired ? <RecoveryHistory messageKey={agentFailurePresentation(cards[0]).messageKey} createdAt={message.createdAt} highlighted={highlighted} i18n={i18n} onOpenDetails={onOpenDetails} />
         : <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />}
       {!welcome && !retired && (activity || processRounds?.length || cards.some(card => card.kind === 'agent_stopped' || card.kind === 'agent_unavailable')) ?

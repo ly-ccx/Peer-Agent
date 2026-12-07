@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { DocumentPreviewContext, LocalDocumentRenderingContext } from './DocumentPreviewContext.ts';
 import * as references from './documentReference.ts';
 import * as links from './inlineMarkdownLinks.ts';
+import * as stabilizer from '../../state/streamingTailStabilizer.ts';
 
 function load(overrides: Record<string, unknown> = {}) {
   const modules: Record<string, unknown> = {
@@ -18,6 +19,7 @@ function load(overrides: Record<string, unknown> = {}) {
     '../../../workbench/WorkbenchContext': { useWorkbenchOptional: () => null },
     '../../state/localImagePreview': { isLocalImagePath: () => false },
     './inlineMarkdownLinks': links,
+    '../../state/streamingTailStabilizer.ts': stabilizer,
     './DocumentPreviewContext': { DocumentPreviewContext, LocalDocumentRenderingContext },
     './documentReference': references,
     '../../../ui/icons': { PeerIcon: () => React.createElement('svg') },

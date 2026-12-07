@@ -1,11 +1,12 @@
 import { PeerIcon } from '../../../ui/icons';
 import { CopyButton } from '../../../ui/CopyButton';
-import { memo, useCallback, useMemo, useState } from 'react';
-import { useHighlightLanguages } from './useHighlightLanguages';
-import { highlightClosedCode } from './codeHighlighter';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { planClosedCodeHighlight, type HighlightedCode } from './highlightBudget.ts';
+import { requestClosedCodeHighlight } from './codeHighlightWorkerClient.ts';
 import { renderInlineLines } from './InlineMarkdown';
 import { parseMarkdownBlocks, markdownBlockSources, type MarkdownBlock } from './markdownParser';
 import { stripHistoricalLocalRecordForDisplay } from '../../state/historicalLocalRecord';
+import { stabilizeStreamingTail } from '../../state/streamingTailStabilizer.ts';
 import { openFenceBody, type MarkdownOpenSlot } from '../../state/streamingMarkdownSlot.ts';
 
 const HISTORICAL_PREVIEW_MARKER = '[历史长文本已从活跃上下文压缩为预览；原文没有可恢复的本地 artifact ref]';
@@ -65,26 +66,38 @@ function CopyableCodeBlock({ content, language, blockKey, highlightFence = true 
 }
 
 /**
- * 代码内容渲染：命中语法高亮时输出 hljs token HTML，否则回退纯文本。
- *
- * useMemo + 模块级 LRU 双层缓存。未闭合围栏不调用高亮，避免把生长中的源码写进缓存。
+ * 闭合代码块：缓存命中同步出高亮，未命中先上纯文本，再由 Worker 回填。
+ * 未闭合围栏不派发。纯文本与高亮共用同一套 pre/code 度量，避免高度跳动。
  */
 function CodeBlockContent({ content, language, highlightFence = true }: {
   readonly content: string;
   readonly language?: string;
   readonly highlightFence?: boolean;
 }) {
-  const languageRevision = useHighlightLanguages();
-  const highlighted = useMemo(
-    () => highlightClosedCode(content, language, highlightFence),
-    [content, language, languageRevision, highlightFence],
+  const plan = useMemo(
+    () => planClosedCodeHighlight(content, language, highlightFence),
+    [content, language, highlightFence],
   );
+  const [paint, setPaint] = useState<{ key: string; value: HighlightedCode } | null>(null);
+  useEffect(() => {
+    if (plan.action !== 'dispatch') return undefined;
+    const key = plan.key;
+    return requestClosedCodeHighlight(content, language, (value) => {
+      setPaint(current => current?.key === key && current.value === value ? current : { key, value });
+    });
+  }, [plan, content, language]);
+  const highlighted = plan.action === 'ready'
+    ? plan.value
+    : plan.action === 'dispatch' && paint?.key === plan.key
+      ? paint.value
+      : null;
 
   // dangerouslySetInnerHTML 的输入来自 highlight.js，已对源码做 HTML 转义，
   // 只包含 <span class="hljs-*"> 结构；未高亮时走纯文本分支，绝不注入原始内容。
-  if (highlighted.html !== null) {
+  if (highlighted?.html) {
     return (
       <code
+        key="highlighted"
         className={`hljs${highlighted.language ? ` language-${highlighted.language}` : ''}`}
         data-language={highlighted.language ?? language}
         dangerouslySetInnerHTML={{ __html: highlighted.html }}
@@ -92,7 +105,7 @@ function CodeBlockContent({ content, language, highlightFence = true }: {
     );
   }
 
-  return <code data-language={language}>{content}</code>;
+  return <code key="plain" data-language={language}>{content}</code>;
 }
 
 const MarkdownBlockView = memo(function MarkdownBlockView({
@@ -183,7 +196,9 @@ const ClosedMarkdownBlocks = memo(function ClosedMarkdownBlocks({
 
 function OpenMarkdownTail({ slot }: { readonly slot: MarkdownOpenSlot }) {
   const blocks = useMemo(
-    () => (slot.openKind === 'prose' && slot.openText ? parseMarkdownBlocks(slot.openText) : []),
+    () => (slot.openKind === 'prose' && slot.openText
+      ? parseMarkdownBlocks(stabilizeStreamingTail(slot.openText))
+      : []),
     [slot.openKind, slot.openText],
   );
   if (slot.openKind === 'fence') {

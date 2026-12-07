@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { replyRowContains, type BotConversationViewRow } from '../state/botReplyContinuity';
-import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, restoreConversationOffset } from '../state/conversationWindow';
+import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationRenderWindow, restoreConversationOffset } from '../state/conversationWindow';
 import { conversationReadingMemory, type ReadingAnchor } from '../state/conversationReadingMemory';
 import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPolicy';
 import { createStreamingScrollScheduler } from '../../chat/state/streamingScrollScheduler';
@@ -56,10 +56,11 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   };
   const [originOffset, setOriginOffset] = useState(initial.current?.origin ?? 0);
   const viewportTop = top - originOffset;
+  const renderWindow = useMemo(() => conversationRenderWindow(rows), [rows]);
   // A saved viewport already has measured visible rows. A small overscan
   // preserves those pixels while limiting the mounted work on a return visit.
   const view = conversationViewport(offsets, Math.max(0, viewportTop), height,
-    firstFrame.current ? { overscan: 1, minRows: 6, virtualizeAfter: 12 } : undefined);
+    firstFrame.current ? { overscan: 1, minRows: 6, virtualizeAfter: 12 } : renderWindow);
   const updateTop = (value: number) => {
     lastTop.current = value;
     setTop(current => Math.abs(current - value) < 0.5 ? current : value);
@@ -226,7 +227,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   useLayoutEffect(() => {
     const node = scrollerRef.current;
     if (!node) return;
-    const measure = () => {
+    const measure = (entries?: readonly ResizeObserverEntry[]) => {
       if (!isVisibleScroller(node)) { hidden.current = true; return; }
       const wasHidden = hidden.current;
       hidden.current = false;
@@ -250,35 +251,69 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       const offset = origin();
       setHeight(current => current === height ? current : height);
       setOriginOffset(current => Math.abs(current - offset) < 0.5 ? current : offset);
-      const tail = tailRef.current?.getBoundingClientRect().height ?? 0;
-      let changed = Math.abs(tailHeight.current - tail) > 0.5; tailHeight.current = tail;
-      for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) {
-        const key = row.dataset.conversationRow!, measured = row.getBoundingClientRect().height;
-        if (measured > 0 && Math.abs((heights.current.get(key) ?? -1) - measured) > 0.5) { heights.current.set(key, measured); changed = true; }
+      const tailNode = tailRef.current;
+      let changed = false;
+      const applyTail = (measured: number) => {
+        if (Math.abs(tailHeight.current - measured) > 0.5) {
+          tailHeight.current = measured;
+          changed = true;
+        }
+      };
+      const applyRow = (key: string, measured: number) => {
+        if (measured > 0 && Math.abs((heights.current.get(key) ?? -1) - measured) > 0.5) {
+          heights.current.set(key, measured);
+          changed = true;
+        }
+      };
+      if (entries && entries.length > 0) {
+        for (const entry of entries) {
+          const block = entry.borderBoxSize?.[0]?.blockSize;
+          const measured = typeof block === 'number' ? block : entry.contentRect?.height ?? 0;
+          if (tailNode && entry.target === tailNode) {
+            applyTail(measured);
+            continue;
+          }
+          const key = (entry.target as HTMLElement | null)?.dataset?.conversationRow;
+          if (key) applyRow(key, measured);
+        }
+      } else {
+        applyTail(tailNode?.getBoundingClientRect().height ?? 0);
+        for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) {
+          applyRow(row.dataset.conversationRow!, row.getBoundingClientRect().height);
+        }
       }
       if (changed) setRevision(value => value + 1);
       if (wasHidden) revealCallbacks.current(node, changed, restoredByReflow);
     };
     measure();
     let measureFrame: number | null = null;
-    const scheduleMeasure = () => {
+    let queued: ResizeObserverEntry[] = [];
+    let measureAll = false;
+    const scheduleMeasure = (entries?: readonly ResizeObserverEntry[]) => {
+      if (entries && entries.length > 0) queued.push(...entries);
+      else measureAll = true;
       if (measureFrame !== null) return;
       measureFrame = window.requestAnimationFrame(() => {
         measureFrame = null;
-        measure();
+        const batch = queued;
+        const full = measureAll;
+        queued = [];
+        measureAll = false;
+        measure(full || batch.length === 0 ? undefined : batch);
       });
     };
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleMeasure);
-    observer?.observe(node); if (tailRef.current) observer?.observe(tailRef.current);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => scheduleMeasure(entries));
+    observer?.observe(node); if (tailRef.current) observer?.observe(tailRef.current, { box: 'border-box' });
     const olderControl = originRef.current?.previousElementSibling;
     if (olderControl) observer?.observe(olderControl);
-    for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) observer?.observe(row);
-    node.addEventListener('load', scheduleMeasure, true); window.addEventListener('resize', scheduleMeasure);
+    for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) observer?.observe(row, { box: 'border-box' });
+    const scheduleFullMeasure = () => scheduleMeasure();
+    node.addEventListener('load', scheduleFullMeasure, true); window.addEventListener('resize', scheduleFullMeasure);
     return () => {
       observer?.disconnect();
       if (measureFrame !== null) window.cancelAnimationFrame(measureFrame);
-      node.removeEventListener('load', scheduleMeasure, true);
-      window.removeEventListener('resize', scheduleMeasure);
+      node.removeEventListener('load', scheduleFullMeasure, true);
+      window.removeEventListener('resize', scheduleFullMeasure);
     };
   }, [keys, view.start, view.end, options.hasOlder]);
 
@@ -329,7 +364,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     gestureTimer.current = setTimeout(() => { gesture.current.active = false; }, 120);
     if (direction !== 'down') { pinned.current = false; setFollowing(false); remember(); persist(); }
   };
-  return { scrollerRef, originRef, tailRef, view, visibleRows: rows.slice(view.start, view.end), following, followLatest, restoreStatus, restoreReading, referenceStatus, locateReference, navigationEpoch: navigationEpoch.current,
+  return { scrollerRef, originRef, tailRef, view, visibleRows: rows.slice(view.start, view.end), rowBlockSize: (key: string) => heights.current.get(key) ?? 72, following, followLatest, restoreStatus, restoreReading, referenceStatus, locateReference, navigationEpoch: navigationEpoch.current,
     onWheel: (event: React.WheelEvent<HTMLElement>) => { if (event.deltaY) userGesture(event.deltaY < 0 ? 'up' : 'down'); },
     onTouchStart: (event: React.TouchEvent<HTMLElement>) => { touchY.current = event.touches[0]?.clientY ?? null; userGesture('unknown'); },
     onTouchMove: (event: React.TouchEvent<HTMLElement>) => { const y = event.touches[0]?.clientY; if (y !== undefined && touchY.current !== null) userGesture(y > touchY.current ? 'up' : 'down'); touchY.current = y ?? null; },

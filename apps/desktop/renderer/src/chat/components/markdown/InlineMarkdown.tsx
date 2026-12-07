@@ -7,6 +7,7 @@ import {
   loadLocalImageDataUrl,
 } from '../../state/localImagePreview';
 import { findMarkdownImage, findMarkdownLink, safeExternalHref } from './inlineMarkdownLinks';
+import { STREAMING_LINK_PREFIX } from '../../state/streamingTailStabilizer.ts';
 import { DocumentPreviewContext, LocalDocumentRenderingContext } from './DocumentPreviewContext';
 import { documentReferenceLocation, documentReferencePath, documentReferencesInText, isGitReferenceContext } from './documentReference';
 import { PeerIcon } from '../../../ui/icons';
@@ -388,6 +389,12 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
     if (next.type === 'link') {
       const key = `${keyPrefix}-inline-${tokenIndex}`;
       const label = renderInlineMarkdown(next.label, `${key}-label`, undefined, false);
+      if (next.destination.startsWith(STREAMING_LINK_PREFIX)) {
+        nodes.push(<span key={key} className="markdown-streaming-link">{label}</span>);
+        tokenIndex += 1;
+        cursor = next.end;
+        continue;
+      }
       const externalHref = safeExternalHref(next.destination);
       if (externalHref) {
         nodes.push(

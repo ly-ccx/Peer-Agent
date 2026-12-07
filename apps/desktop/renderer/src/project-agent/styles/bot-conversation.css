@@ -111,6 +111,24 @@
   padding-bottom: var(--motion-layout-space);
 }
 
+/* Settled history rows skip offscreen style and layout. Hover, focus, and
+   open menus drop containment so tooltips and popovers are not clipped. */
+.bot-thread-row[data-settled="true"] {
+  content-visibility: auto;
+  contain: layout style;
+  contain-intrinsic-block-size: auto var(--row-intrinsic-size, 72px);
+}
+
+.bot-thread-row[data-settled="true"]:is(:hover, :focus-within),
+.bot-thread-row[data-settled="true"]:has([aria-expanded="true"]),
+.bot-thread-row[data-settled="true"]:has([data-failed]),
+.bot-thread-row[data-settled="true"]:has([data-copied]),
+.bot-thread-row[data-settled="true"]:has(.bot-message-actions[data-pinned="true"]),
+.bot-thread-row[data-settled="true"].motion-enter-layout {
+  content-visibility: visible;
+  contain: none;
+}
+
 /* A one-line status follows the message it belongs to. It does not take a full paragraph gap. */
 .bot-thread-row:has(> .bot-agent-activity),
 .bot-thread-row:has(> .bot-separator),
