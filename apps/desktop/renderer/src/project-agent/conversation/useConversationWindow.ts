@@ -35,6 +35,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const heights = useRef(new Map(initial.current?.heights)), tailHeight = useRef(0);
   const pinned = useRef(!highlightedId && (initial.current?.following ?? true));
   const reading = useRef<ReadingAnchor | null>(highlightedId ? null : initial.current?.anchor ?? null);
+  const heldPreserve = useRef<string | null>(null);
   const resizePoint = useRef<{ row: HTMLElement; element: HTMLElement; delta: number } | null>(null);
   const measuredWidth = useRef(initial.current?.viewportWidth ?? 0);
   const hidden = useRef(false);
@@ -226,15 +227,19 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     if (!node) return;
     if (!isVisibleScroller(node)) { hidden.current = true; return; }
     const preserveId = latest.current.preserveMessageId;
-    if (preserveId) {
+    // Anchor once when details open so the reply stays mounted. Later geometry
+    // updates must not pull a reader back; a wheel while details are open owns
+    // the position, including while the reply is still streaming.
+    if (preserveId && preserveId !== heldPreserve.current) {
       const index = rows.findIndex(row => replyRowContains(row, preserveId));
       const key = index >= 0 ? keys[index] : undefined;
-      if (key && reading.current?.key !== key) {
+      if (key) {
+        heldPreserve.current = preserveId;
         pinned.current = false;
         reading.current = { key, messageId: preserveId, delta: 24 };
         setFollowing(false);
       }
-    }
+    } else if (!preserveId) heldPreserve.current = null;
     const wasHidden = hidden.current;
     hidden.current = false;
     if (wasHidden && locateHighlighted(node)) return;
