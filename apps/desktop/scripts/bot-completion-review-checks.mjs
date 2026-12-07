@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { projectCards } from '../../../packages/runtime-node/src/project-agent/card-projection.mjs';
@@ -17,6 +18,7 @@ export async function checkBotCompletionReview({ page, until, report, captureDir
   // This setup is optional because the preceding scroll can settle at the tail.
   // Resolve the button and invoke its handler in one renderer turn.
   await page.evaluate(() => document.querySelector('button.bot-thread-latest')?.click());
+  await closeCompactWorkPanel(page);
   const obsolete = projectCards(initial.workspaceId, { confirmations: [{ sessionId: 'completion-fixture', summary: '核对项目' }] })[0];
   send([asMessage(obsolete)]);
   const old = page.locator('[data-card-id="card:confirm_result:completion-fixture"]');

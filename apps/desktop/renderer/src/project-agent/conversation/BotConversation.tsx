@@ -72,6 +72,7 @@ function BotConversationContent({
   onOpenAutomations,
   wideWorkPanelPreference,
   onWideWorkPanelPreference,
+  onDismissWorkFocus,
   onOpenProviders,
   onOpenRuntimes,
   hasModel = false,
@@ -128,6 +129,7 @@ function BotConversationContent({
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
   readonly wideWorkPanelPreference?: boolean;
   readonly onWideWorkPanelPreference?: (open: boolean) => void;
+  readonly onDismissWorkFocus?: () => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
   readonly hasModel?: boolean;
@@ -303,7 +305,7 @@ function BotConversationContent({
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
       obligationGrants={obligations.grants} onOpenDocuments={onOpenDocuments} onOpenAutomations={onOpenAutomations}
-      widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference}
+      widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference} onDismissWorkFocus={onDismissWorkFocus}
       archiveTotal={historyTotal} focusRequest={focusRequest}
       onOpenBot={() => onTaskConversation({})} onOpenTask={onOpenWorkSession ?? onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}

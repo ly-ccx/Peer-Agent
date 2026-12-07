@@ -32,7 +32,7 @@ interface BoardActions {
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
 export function BotWorkPanel({ workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
-  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, archiveTotal = 0, focusRequest, children, onCloseMatterPane, onRevealWorkPanel, matterDetail, matterDetailFull = false, ...actions }: BoardActions & {
+  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, archiveTotal = 0, focusRequest, onDismissWorkFocus, children, onCloseMatterPane, onRevealWorkPanel, matterDetail, matterDetailFull = false, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly suppressed?: boolean;
   readonly covered?: boolean;
@@ -56,6 +56,8 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   readonly obligationGrants: readonly ObligationGrantView[];
   readonly archiveTotal?: number;
   readonly focusRequest?: WorkPanelFocusRequest | null;
+  /** Clears a reveal after the user dismisses the panel, so a later mount does not pop it open. */
+  readonly onDismissWorkFocus?: () => void;
   readonly children: ReactNode;
   readonly matterDetail?: ReactNode;
   readonly matterDetailFull?: boolean;
@@ -142,12 +144,27 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   }, [open, ledgerId, waitingMatter?.revision, ledger.reload, ledger.snapshot]);
   const refreshLedger = () => { void ledger.reload(); void matters.reload(); };
   const overlayVisible = !wide && (open || paintedMode === 'compact');
+  // A compact row hands the panel back when the task closes. An explicit dismiss does not.
+  const handoff = useRef(false);
+  const returning = useRef<{ id: string; top: number; navigated: boolean; conversationRequestId?: number } | null>(null);
+  const revealedFocus = useRef(0);
+  const focusedToken = useRef(0);
   const close = () => {
+    const navigating = handoff.current;
+    handoff.current = false;
+    if (!navigating) {
+      returning.current = null;
+      if (focusRequest) {
+        focusedToken.current = focusRequest.token;
+        revealedFocus.current = focusRequest.token;
+      }
+      onDismissWorkFocus?.();
+    }
     trigger.current?.focus({ preventScroll: true });
     chooseOpen(false);
   };
   const leave = (action: () => void) => {
-    if (!wide) close();
+    if (!wide) { handoff.current = true; close(); }
     action();
   };
   useLayoutEffect(() => {
@@ -189,7 +206,6 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const needsYou = activeMatters.some(row => row.lane === 'needsYou');
   const [lastSelected, setLastSelected] = useState<string | null>(null);
   const selectedId = selectedMatterId ? `matter:${selectedMatterId}` : selectedSessionId ? `session:${selectedSessionId}` : lastSelected;
-  const returning = useRef<{ id: string; top: number; navigated: boolean; conversationRequestId?: number } | null>(null);
   const previous = useRef(new Map<string, string>());
   const [unread, setUnread] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => {
@@ -223,8 +239,6 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     if (row?.getClientRects().length) row.focus({ preventScroll: true });
     else root.querySelector<HTMLElement>('.bot-work-panel-group-heading')?.focus({ preventScroll: true });
   }, [selectedMatterId, selectedSessionId, conversationRequestId, open, wide]);
-  const revealedFocus = useRef(0);
-  const focusedToken = useRef(0);
   useLayoutEffect(() => {
     const request = focusRequest;
     if (!request || request.token === focusedToken.current) return;

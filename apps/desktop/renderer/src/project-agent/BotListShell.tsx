@@ -1046,6 +1046,7 @@ export function BotListShell({
                   onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
                   wideWorkPanelPreference={wideWorkPanelPreference}
                   onWideWorkPanelPreference={setWideWorkPanelPreference}
+                  onDismissWorkFocus={() => setWorkFocus(null)}
                   onOpenProviders={onOpenProviders}
                   onOpenRuntimes={onOpenRuntimes}
                   hasModel={hasModel}

@@ -25,6 +25,19 @@ export async function closeCompactWorkPanel(page) {
   if (await overlay.count()) await overlay.locator('.matter-icon-button').click();
 }
 
+/** Closes a panel a sidebar task open left over the thread. A dismiss stays dismissed. */
+async function dismissWorkPanel(page) {
+  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await closeCompactWorkPanel(page);
+    const openPanel = page.locator('.bot-work-panel[aria-hidden="false"]');
+    if (await openPanel.count() && await toggle.count() && await toggle.getAttribute('aria-expanded') === 'true') await toggle.click();
+    const blocking = page.locator('.bot-work-panel-scrim[data-motion-open="true"], .bot-work-panel[aria-hidden="false"]');
+    if (!await blocking.count()) return;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+}
+
 export async function openWorkHistory(page) {
   await openWorkPanel(page);
   const archive = page.locator('.bot-work-panel .bot-work-panel-archive');
@@ -47,22 +60,14 @@ export async function taskEntry(page, session, { source = 'active' } = {}) {
     if (await more.count() && await more.getAttribute('aria-expanded') !== 'true') await more.click();
   }
   await row.waitFor();
-  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
-  const wasOpen = await toggle.count() > 0 && await toggle.getAttribute('aria-expanded') === 'true';
   return new Proxy(row, {
     get(target, prop, receiver) {
       if (prop === 'then') return undefined;
       if (prop === 'click') {
         return async (options) => {
           await target.click(options);
-          if (wasOpen) return;
-          const restore = async () => {
-            await closeCompactWorkPanel(page);
-            if (await toggle.count() && await toggle.getAttribute('aria-expanded') === 'true') await toggle.click();
-          };
-          await restore();
-          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-          await restore();
+          // The retired summary opened the task without leaving the ledger over the thread.
+          await dismissWorkPanel(page);
         };
       }
       const value = Reflect.get(target, prop, receiver);
