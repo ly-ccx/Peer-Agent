@@ -2465,7 +2465,9 @@ async fn legacy_claim_closure_survives_missing_session_index() {
 
     let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
         .unwrap();
-    let (entry, prof) = host.bind_workspace(&ws_dir, Some("Legacy Index Bot")).unwrap();
+    let (entry, prof) = host
+        .bind_workspace(&ws_dir, Some("Legacy Index Bot"))
+        .unwrap();
     let ws_id = entry.workspace_id;
     let conv_id = prof.agent_conversation_id.unwrap();
     let policies = PolicyStore::new(&home);
@@ -2590,7 +2592,10 @@ async fn legacy_claim_closure_survives_missing_session_index() {
             json!({ "workspaceId": ws_id, "claimId": claim_id }),
         )
         .await;
-    assert_eq!(req["ok"], true, "request without session index failed: {req}");
+    assert_eq!(
+        req["ok"], true,
+        "request without session index failed: {req}"
+    );
     assert_eq!(req["status"], "released", "{req}");
     assert_eq!(
         ExecutionResourceStore::open_existing(&home)

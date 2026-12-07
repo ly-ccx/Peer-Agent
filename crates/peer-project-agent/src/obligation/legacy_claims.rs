@@ -223,7 +223,10 @@ impl ExecutionObligationService<'_> {
                 .ok()
                 .and_then(|store| lookup(&store, workspace_id, claim_id));
             return Err(ProjectError::code(
-                if fresh.as_ref().is_some_and(|claim| claim["state"] == "released") {
+                if fresh
+                    .as_ref()
+                    .is_some_and(|claim| claim["state"] == "released")
+                {
                     "claim_already_released"
                 } else {
                     "claim_not_closeable"

@@ -1059,7 +1059,8 @@ impl<'a> ExecutionObligationService<'a> {
                     } else {
                         store.as_ref()?.snapshot().ok()?.into_iter().find(|row| {
                             row["workspaceId"] == workspace_id
-                                && row["execution"]["sessionId"].as_str() == Some(target_id.as_str())
+                                && row["execution"]["sessionId"].as_str()
+                                    == Some(target_id.as_str())
                                 && legacy_claims::is_unproven(row)
                         })?
                     };
@@ -1368,8 +1369,7 @@ impl<'a> ExecutionObligationService<'a> {
                 actions_are_host_close_only(&item["actions"]) && host_may_issue_claim_closure(item)
             });
         if host_issued {
-            let confirmed =
-                self.confirm_grant(workspace_id, Some(parent_conv_id), &grant_id)?;
+            let confirmed = self.confirm_grant(workspace_id, Some(parent_conv_id), &grant_id)?;
             let grant_items = confirmed["grant"]["items"]
                 .as_array()
                 .cloned()
@@ -2512,8 +2512,14 @@ mod tests {
             "recorderProof": "unproven",
             "outcome": {},
         })));
-        assert!(actions_are_host_close_only(&json!(["close_claim", "acknowledge_unknown"])));
-        assert!(!actions_are_host_close_only(&json!(["retire_follow_up", "close_claim"])));
+        assert!(actions_are_host_close_only(&json!([
+            "close_claim",
+            "acknowledge_unknown"
+        ])));
+        assert!(!actions_are_host_close_only(&json!([
+            "retire_follow_up",
+            "close_claim"
+        ])));
     }
 
     #[test]

@@ -218,7 +218,11 @@ async fn item199_batch_search_large_history() {
     assert!(stats.checks < 100, "admission checks: {}", stats.checks);
     // CI runners are slower than local SSD hosts; keep the bound tight enough to
     // catch algorithmic regressions without flaking on shared macOS agents.
-    assert!(stats.elapsed < Duration::from_secs(5), "elapsed={:?}", stats.elapsed);
+    assert!(
+        stats.elapsed < Duration::from_secs(5),
+        "elapsed={:?}",
+        stats.elapsed
+    );
     assert!(stats.scans <= 1);
 }
 
