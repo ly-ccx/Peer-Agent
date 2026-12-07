@@ -1040,6 +1040,7 @@ export function BotListShell({
                   onReplyArrived={announceReply}
                   onReplyPresenceChange={updateReplyPresence}
                   onLocateSession={(sessionId) => { revealWork(opened.workspaceId, sessionId); openTaskView(opened.workspaceId, sessionId); }}
+                  onOpenWorkSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
                   onOpenDocuments={trigger => openDirectory('pages', trigger)}
                   onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
@@ -1108,7 +1109,7 @@ export function BotListShell({
                       onCloseInspector={closeInspector}
                       onBackToBot={matterTarget ? () => openMatterView(opened.workspaceId, matterTarget) : handleBackToBotFromTask}
                       onTaskConversation={openTaskConversation}
-                      onOpenTask={(nextSessionId) => { revealWork(opened.workspaceId, nextSessionId); openTaskView(opened.workspaceId, nextSessionId); }}
+                      onOpenTask={(nextSessionId) => openTaskView(opened.workspaceId, nextSessionId)}
                       onCiteToBot={handleCiteToBot}
                       onRefreshSessions={work.reload}
                     />
@@ -1269,7 +1270,7 @@ export function BotListShell({
           inspect={inspect}
           onRestoreInspect={setInspect}
           onReplyDetailsTarget={setReplyDetailsTarget}
-          onOpenTask={(sessionId) => { revealWork(opened.workspaceId, sessionId); openTaskView(opened.workspaceId, sessionId); }}
+          onOpenTask={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
           onCloseInspect={closeInspect}
           triggerRef={drawerTriggerRef}
           i18n={i18n}

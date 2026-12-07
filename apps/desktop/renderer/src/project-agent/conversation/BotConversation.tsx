@@ -67,6 +67,7 @@ function BotConversationContent({
   onReplyArrived,
   onReplyPresenceChange,
   onLocateSession,
+  onOpenWorkSession,
   onOpenDocuments,
   onOpenAutomations,
   wideWorkPanelPreference,
@@ -121,6 +122,8 @@ function BotConversationContent({
   readonly onReplyArrived?: (workspaceId: string) => void;
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
+  /** Opens a task that was chosen inside the work panel. Does not reopen that panel. */
+  readonly onOpenWorkSession?: (sessionId: string) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
   readonly wideWorkPanelPreference?: boolean;
@@ -302,12 +305,12 @@ function BotConversationContent({
       obligationGrants={obligations.grants} onOpenDocuments={onOpenDocuments} onOpenAutomations={onOpenAutomations}
       widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference}
       archiveTotal={historyTotal} focusRequest={focusRequest}
-      onOpenBot={() => onTaskConversation({})} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
+      onOpenBot={() => onTaskConversation({})} onOpenTask={onOpenWorkSession ?? onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {
         const context = taskConversationContext(workspaceId, sessionId, conversation.messages, workIndex);
         if (context?.messageId && context.question) onTaskConversation({ messageId: context.messageId, cardId: context.question.cardId });
-        else onLocateSession(sessionId);
+        else (onOpenWorkSession ?? onLocateSession)(sessionId);
       }}
       onOpenGrant={grantId => {
         const grant = thread.current?.querySelector<HTMLElement>(`#${CSS.escape(`obligation-grant-${grantId}`)}`);
