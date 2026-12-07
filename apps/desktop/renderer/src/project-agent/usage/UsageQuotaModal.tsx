@@ -10,6 +10,7 @@ import {
   formatTokens, hasQuotaAlert, localLogOff, needsBudgetSetup, quotaItems, quotaTone, timestamp,
   type QuotaItem, type QuotaTone, type UsagePeriod, type UsageScope,
 } from './usageQuotaModel';
+import { QuotaCardMeta } from './quotaCardMeta';
 import { channelFailed, useUsageQuotaRead } from './useUsageQuotaRead';
 import './usage-quota-modal.css';
 
@@ -88,11 +89,12 @@ function AccountGauge({ item, t, locale, name, now }: {
     const reset = resetLabel(item.reset, now);
     return <Gauge title={title} percent={item.remaining} tone={tone}
       description={[title, item.channel !== name ? item.channel : '', item.metadata, actuallyObserved].filter(Boolean).join(' · ')}
-      detail={<>
-        <strong className="usage-quota-state"><i aria-hidden="true" />{status}</strong>
-        {reset && !staleLabel && <span className="usage-quota-reset"><PeerIcon name="refresh" size={10} />{reset}</span>}
-        {staleLabel}
-      </>} />;
+      detail={<QuotaCardMeta
+        status={status}
+        reset={reset && !staleLabel ? reset : undefined}
+        resetTitle={t('projectAgent.usageQuota.resetRemaining')}
+        trailing={staleLabel}
+      />} />;
   }
 
   if (item.kind === 'budget') {
@@ -105,7 +107,7 @@ function AccountGauge({ item, t, locale, name, now }: {
         : t('projectAgent.usageQuota.quotaPending');
     return <Gauge title={title} percent={item.remaining} tone={tone}
       description={`${title} · ${status} · ${detail}`}
-      detail={<><strong className="usage-quota-state"><i aria-hidden="true" />{status}</strong><span>{detail}</span></>} />;
+      detail={<QuotaCardMeta status={status} trailing={<span>{detail}</span>} />} />;
   }
 
   const title = `${item.channel} · ${t(item.kind === 'balance' ? 'projectAgent.usageQuota.balance' : 'projectAgent.usageQuota.spend')}`;
