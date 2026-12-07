@@ -30,15 +30,6 @@ function render({ surface, toolbar, width, scale }) {
       <button type="submit">↑</button>
     </div>`}
   </form>`;
-  const botToolbar = `<div class="bot-touchbar-strip bot-touchbar-summary" role="toolbar">
-    <div class="bot-tb-left"><button class="bot-tb-status" type="button"><span class="bot-tb-status-text">2 个任务 · 1 个运行中</span></button></div>
-    <div class="bot-tb-right"><button class="bot-tb-chip${expanded ? ' is-open' : ''}" aria-expanded="${expanded}" type="button">
-      <svg width="13" height="13" aria-hidden="true"><circle cx="6" cy="6" r="5"/></svg><span>历史任务</span><span class="bot-tb-count">2</span>
-    </button></div>
-  </div>`;
-  const botTray = `<section class="bot-touchbar-tray" aria-label="历史任务"><header class="bot-tray-head">
-    <span class="bot-tray-title">Bot · 历史任务</span><button type="button" class="bot-tray-close">×</button>
-  </header><div class="bot-tray-list"><div class="bot-tray-empty">共 2 条已收口记录</div></div></section>`;
   const chatToolbar = `<div class="composer-chrome-row"><div class="composer-chrome-left">
     ${toolbar === 'absent' ? '' : `<div class="goal-investigation-anchor"><div class="goal-panel goal-panel--docked${expanded ? ' goal-panel--expanded' : ''}">
       <button type="button" class="goal-panel-toggle" aria-expanded="${expanded}"><span class="goal-panel-toggle-active">
@@ -54,8 +45,7 @@ function render({ surface, toolbar, width, scale }) {
     body { margin: 0; font-family: Arial, sans-serif; }
   </style>
   <main style="width:${width + (bot ? 56 + (toolbar === 'absent' ? 0 : 2) : surface === 'home' ? 144 : 48)}px; margin: 240px auto 0">
-    ${bot ? `<div class="bot-convo">${toolbar === 'absent' ? form : `<div class="bot-composer-shell"><div class="bot-composer-unit${expanded ? ' is-tray-open' : ''}">
-      ${expanded ? botTray : ''}${botToolbar}${form}</div></div>`}</div>` : `<div class="chat-composer-wrap${surface === 'home' ? ' chat-composer-wrap--empty-home' : ''}">${chatToolbar}${form}</div>`}
+    ${bot ? `<div class="bot-convo">${form}</div>` : `<div class="chat-composer-wrap${surface === 'home' ? ' chat-composer-wrap--empty-home' : ''}">${chatToolbar}${form}</div>`}
   </main>`;
 }
 
@@ -98,7 +88,7 @@ try {
     }, hint);
     const { before, after, form, field, textarea, button, actions, topPanels } = result;
     assert.equal(form.width, width, `${name}: fixture must exercise the requested composer width`);
-    const panelCount = toolbar === 'absent' ? 0 : surface === 'bot' && toolbar === 'expanded' ? 2 : 1;
+    const panelCount = surface === 'bot' || toolbar === 'absent' ? 0 : 1;
     assert.equal(topPanels.length, panelCount, `${name}: expected toolbar/tray state`);
     for (const panel of topPanels) {
       assert.ok(panel.height > 0 && panel.bottom <= button.top, `${name}: suggestion overlaps toolbar/tray`);

@@ -1,6 +1,6 @@
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { CopyButton } from '../../ui/CopyButton';
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { ProjectAgentToolPreview } from '@peer-agent/protocol';
 import { Overlay } from '../../app/components/Overlay';
@@ -9,7 +9,8 @@ import { toolPreviewText } from '../drawer/agentProcess';
 import type { ConversationDisplayRow } from '../state/botConversationState';
 import { isActivityRunning } from '../state/botActivityState';
 import { replyActivityLabel } from '../state/replyActivityLabel';
-import { replyTrace, traceDuration, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceStep } from '../state/replyTraceState';
+import { stitchReplyTraces, type ReplyTraceMark } from '../state/continuousReplyTrace';
+import { traceDuration, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
 import '../styles/bot-process.css';
 import '../styles/bot-reply-trace.css';
 
@@ -32,16 +33,21 @@ export function useTraceClock(running: boolean) {
   return now;
 }
 
-export function BotProcess({ row, botName, workspacePath, i18n, disclosure }: {
+export function BotProcess({ row, segments, earlier = false, onLoadEarlier, botName, workspacePath, i18n, disclosure }: {
   readonly row: Exclude<ConversationDisplayRow, { type: 'separator' }>;
+  readonly segments?: readonly Exclude<ConversationDisplayRow, { type: 'separator' }>[];
+  readonly earlier?: boolean;
+  readonly onLoadEarlier?: () => void;
   readonly botName: string;
   readonly workspacePath?: string;
   readonly i18n: I18nRuntime;
   readonly disclosure: ProcessDisclosure;
 }) {
-  const running = isActivityRunning(row.activity ?? null);
+  const source = segments?.length ? segments : [row];
+  const running = source.some(item => isActivityRunning(item.activity ?? null));
   const now = useTraceClock(running);
-  const trace = replyTrace(row, now, workspacePath);
+  const stitched = useMemo(() => stitchReplyTraces(source, now, workspacePath), [source, now, workspacePath]);
+  const trace = stitched.trace;
   const hasProcess = running || trace.steps.length > 0 || Boolean(trace.phase);
   const [wide, setWide] = useState(false);
   const [filter, setFilter] = useState<TraceFilter>('all');
@@ -51,7 +57,7 @@ export function BotProcess({ row, botName, workspacePath, i18n, disclosure }: {
     : trace.phase === 'stopped' ? i18n.t('projectAgent.process.stopped')
       : trace.phase === 'error' || trace.steps.some(step => step.failed) ? i18n.t('projectAgent.trace.issues')
         : i18n.t('projectAgent.process.done');
-  const panel = { trace, botName, running, status, i18n, disclosure, filter, setFilter, query, setQuery };
+  const panel = { trace, marks: stitched.marks, earlier, onLoadEarlier, botName, running, status, i18n, disclosure, filter, setFilter, query, setQuery };
   if (!hasProcess) return <TraceHeader {...panel} />;
   return <>
     <TracePanel {...panel} onExpand={() => setWide(true)} expandRef={trigger} />
@@ -64,6 +70,9 @@ export function BotProcess({ row, botName, workspacePath, i18n, disclosure }: {
 
 interface TraceControls {
   readonly trace: ReplyTrace;
+  readonly marks?: readonly ReplyTraceMark[];
+  readonly earlier?: boolean;
+  readonly onLoadEarlier?: () => void;
   readonly botName: string;
   readonly running: boolean;
   readonly status: string;
@@ -104,8 +113,27 @@ export function TracePulse({ active }: { readonly active: boolean }) {
   return <PeerIcon name="statusDot" size={8} className="bot-trace-dot" data-active={active} />;
 }
 
+function TracePartRule({ mark, i18n }: { readonly mark: ReplyTraceMark; readonly i18n: I18nRuntime }) {
+  const key = mark.reason === 'yielded' ? 'projectAgent.trace.partYielded'
+    : mark.reason === 'retry' ? 'projectAgent.trace.partRetry' : 'projectAgent.trace.partContinued';
+  const meta = [mark.steps ? i18n.t('projectAgent.trace.steps', { count: mark.steps }) : '',
+    mark.durationMs !== undefined ? traceDuration(mark.durationMs) : ''].filter(Boolean).join(' · ');
+  return <div className="bot-trace-part" data-trace-part={mark.segment}>
+    <span>{i18n.t(key, { n: mark.segment })}{meta ? <small>{meta}</small> : null}</span>
+  </div>;
+}
+
+function tracePartMark(row: TraceRow, marks: readonly ReplyTraceMark[], shown: Set<number>, i18n: I18nRuntime): ReactNode {
+  const segment = row.kind === 'burst' ? row.steps[0]?.segment : row.segment;
+  if (segment === undefined) return null;
+  const mark = marks.find(item => item.segment === segment + 1);
+  if (!mark || shown.has(mark.segment)) return null;
+  shown.add(mark.segment);
+  return <TracePartRule key={`part:${mark.segment}`} mark={mark} i18n={i18n} />;
+}
+
 function TracePanel(props: TraceControls) {
-  const { trace, i18n, filter, setFilter, query, setQuery, wide, disclosure } = props;
+  const { trace, marks = [], earlier, onLoadEarlier, i18n, filter, setFilter, query, setQuery, wide, disclosure } = props;
   const [full, setFull] = useState(Boolean(wide));
   const [selected, select] = useState<{ readonly id: string } | null>(null);
   const stream = useRef<HTMLDivElement>(null);
@@ -133,6 +161,7 @@ function TracePanel(props: TraceControls) {
   return <section className="bot-turn-process bot-trace-panel" aria-label={i18n.t('projectAgent.process.heading')}>
     <TraceHeader {...props} />
     <div className="bot-trace-body" ref={stream}>
+      {earlier && onLoadEarlier ? <button type="button" className="bot-trace-earlier" onClick={onLoadEarlier}>{i18n.t('projectAgent.trace.loadEarlier')}</button> : null}
       {counts[0] ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
         {FILTERS.map((item, index) => index === 0 || counts[index] > 0 ? <button type="button" key={item}
           data-filter={item} aria-pressed={item === filter} onClick={() => { select(null); setFilter(item); }}>{labels[index]}</button> : null)}
@@ -146,19 +175,28 @@ function TracePanel(props: TraceControls) {
           <button type="button" aria-pressed={full} onClick={() => setFull(true)}>{i18n.t('projectAgent.trace.full')}</button>
         </div>
       </div> : null}
-      {rows.length ? <div className="bot-trace-stream">{rows.map(row => row.kind === 'burst'
-        ? <details key={row.id} className="bot-trace-burst" open={disclosure.open[row.id] ?? false}
-          onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(row.id, event.currentTarget.open); }}>
-          <summary className="bot-trace-row">
-            <span className="bot-trace-offset">{traceOffset(trace.started, row.steps[0].started)}</span>
-            <PeerIcon name="chevronDown" size={13} />
-            <span className="bot-trace-burst-label">{i18n.t('projectAgent.trace.burst', { count: row.steps.length })}</span>
-            <span className="bot-trace-duration">{row.steps.every(step => step.duration !== undefined)
-              ? traceDuration(row.steps.reduce((sum, step) => sum + (step.duration ?? 0), 0), true) : null}</span>
-          </summary>
-          {row.steps.map(step => <TraceRow key={step.id} step={step} trace={trace} disclosure={disclosure} i18n={i18n} />)}
-        </details>
-        : <TraceRow key={row.id} step={row} trace={trace} disclosure={disclosure} i18n={i18n} picked={row.id === selected?.id} />)}</div>
+      {rows.length ? <div className="bot-trace-stream">{(() => {
+        const shown = new Set<number>();
+        const nodes = rows.flatMap(row => {
+          const mark = tracePartMark(row, marks, shown, i18n);
+          const body = row.kind === 'burst'
+            ? <details key={row.id} className="bot-trace-burst" open={disclosure.open[row.id] ?? false}
+              onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(row.id, event.currentTarget.open); }}>
+              <summary className="bot-trace-row">
+                <span className="bot-trace-offset">{traceOffset(trace.started, row.steps[0].started)}</span>
+                <PeerIcon name="chevronDown" size={13} />
+                <span className="bot-trace-burst-label">{i18n.t('projectAgent.trace.burst', { count: row.steps.length })}</span>
+                <span className="bot-trace-duration">{row.steps.every(step => step.duration !== undefined)
+                  ? traceDuration(row.steps.reduce((sum, step) => sum + (step.duration ?? 0), 0), true) : null}</span>
+              </summary>
+              {row.steps.map(step => <TraceRow key={step.id} step={step} trace={trace} disclosure={disclosure} i18n={i18n} />)}
+            </details>
+            : <TraceRow key={row.id} step={row} trace={trace} disclosure={disclosure} i18n={i18n} picked={row.id === selected?.id} />;
+          return mark ? [mark, body] : [body];
+        });
+        const rest = marks.filter(mark => !shown.has(mark.segment)).map(mark => <TracePartRule key={`part:${mark.segment}`} mark={mark} i18n={i18n} />);
+        return [...nodes, ...rest];
+      })()}</div>
         : <p className="bot-trace-note">{i18n.t(filter !== 'all' || query ? 'projectAgent.trace.empty'
           : props.running ? 'projectAgent.process.awaitingContent' : 'projectAgent.trace.noSteps')}</p>}
     </div>

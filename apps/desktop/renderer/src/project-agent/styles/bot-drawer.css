@@ -127,6 +127,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   padding: 16px;
   gap: 12px;
   overflow: auto;
+  scrollbar-gutter: stable;
 }
 
 .bot-drawer-head,

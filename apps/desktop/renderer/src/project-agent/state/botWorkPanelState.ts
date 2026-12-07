@@ -7,6 +7,29 @@ import type { DrawerSession } from './drawerState';
 
 export const BOT_WORK_PANEL_MIN_WIDTH = 740;
 
+/** Loaded page length versus the catalog total. A plus appears only when more rows exist and the catalog has not already named the total. */
+export function workArchiveCount(loaded: number, knownTotal: number, incomplete: boolean): string {
+  const total = Math.max(loaded, Math.max(0, knownTotal));
+  if (incomplete && knownTotal <= loaded) return `${loaded}+`;
+  return String(total);
+}
+
+/** Active matters win. A pending-only board still carries a count so the collapsed toggle is not silent. */
+export function workPanelBadgeCount(activeCount: number, pendingCount: number): number {
+  if (activeCount > 0) return activeCount;
+  return Math.max(0, pendingCount);
+}
+
+export function workPanelBadgeText(count: number): string {
+  return count > 99 ? '99+' : String(Math.max(0, count));
+}
+
+export interface WorkPanelFocusRequest {
+  readonly token: number;
+  readonly sessionId?: string;
+  readonly matterId?: string;
+}
+
 export interface BotWorkMaterial {
   readonly id: string;
   readonly label: string;

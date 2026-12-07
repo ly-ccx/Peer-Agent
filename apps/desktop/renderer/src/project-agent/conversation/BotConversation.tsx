@@ -12,6 +12,8 @@ import { PeerIcon } from '../../ui/icons/PeerIcon';
 import type { BotInspect } from '../drawer/agentProcess';
 import type { BotAvatarMood } from '../state/botAvatarState';
 import { relatedReplyDetailIds, replyRowContains, replyRowMood, replyRowRunning, type BotReplyRow } from '../state/botReplyContinuity';
+import { previousReplyTurnId } from '../state/continuousReplyTrace.ts';
+import { useContinuousReplyTrace } from '../state/useContinuousReplyTrace.ts';
 import { useLiveToolReveal } from './useLiveToolReveal';
 import { quoteRefsFor } from '../state/botConversationState';
 import { replyDetailsRow } from '../state/botActivityState';
@@ -25,7 +27,8 @@ import { BotWorkPanel } from './BotWorkPanel';
 import { BotConversationComposer, type CiteTaskRequest } from './BotConversationComposer';
 import { ConversationHandoffLink } from './ConversationRuntimeControls';
 import { BotSwitchScope, useSelectedBotSwitchView } from '../state/useBotSwitchView';
-import type { SidebarTaskEntry, MatterTarget } from '../state/botNavigationState';
+import type { MatterTarget } from '../state/botNavigationState';
+import type { WorkPanelFocusRequest } from '../state/botWorkPanelState';
 import { BotMessageList } from './BotMessageList';
 import { GlobalConciergeContext } from './GlobalConciergeContext';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
@@ -64,10 +67,12 @@ function BotConversationContent({
   onReplyArrived,
   onReplyPresenceChange,
   onLocateSession,
+  onOpenWorkSession,
   onOpenDocuments,
   onOpenAutomations,
   wideWorkPanelPreference,
   onWideWorkPanelPreference,
+  onDismissWorkFocus,
   onOpenProviders,
   onOpenRuntimes,
   hasModel = false,
@@ -98,8 +103,8 @@ function BotConversationContent({
   matterDetailFull = false,
   selectedMatterId,
   onOpenMatter,
-  activeTasks = [],
   historyTotal = 0,
+  focusRequest = null,
   citeRequest = null,
   onRefreshWork,
   activeConversationId,
@@ -118,10 +123,13 @@ function BotConversationContent({
   readonly onReplyArrived?: (workspaceId: string) => void;
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
+  /** Opens a task that was chosen inside the work panel. Does not reopen that panel. */
+  readonly onOpenWorkSession?: (sessionId: string) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
   readonly wideWorkPanelPreference?: boolean;
   readonly onWideWorkPanelPreference?: (open: boolean) => void;
+  readonly onDismissWorkFocus?: () => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
   readonly hasModel?: boolean;
@@ -152,8 +160,8 @@ function BotConversationContent({
   readonly matterDetailFull?: boolean;
   readonly selectedMatterId: string | null;
   readonly onOpenMatter: (target: MatterTarget) => void;
-  readonly activeTasks?: readonly SidebarTaskEntry[];
   readonly historyTotal?: number;
+  readonly focusRequest?: WorkPanelFocusRequest | null;
   readonly citeRequest?: CiteTaskRequest | null;
   readonly onRefreshWork: () => Promise<void>;
   readonly activeConversationId?: string;
@@ -217,11 +225,13 @@ function BotConversationContent({
   const detailsKey = detailsRow?.type === 'activity' ? detailsRow.activity.turnId
     : detailsRow?.type === 'message' ? detailsRow.message.turnId ?? detailsRow.message.id : replyDetailsId ?? '';
   const relatedReply = conversation.viewRows.find(row => row.type === 'reply' && replyRowContains(row, replyDetailsId));
-  const relatedTurns = new Set(relatedReply?.type === 'reply' ? relatedReplyDetailIds(relatedReply, detailsKey) : []);
   const loadedDetail = details.row;
-  const previousSlice = loadedDetail?.type === 'activity' ? loadedDetail.activity.priorWorkTrace?.previousTurnId
-    : loadedDetail?.type === 'message' ? (loadedDetail.processTurn ?? loadedDetail.message).meta.workTrace?.previousTurnId : undefined;
-  if (previousSlice && previousSlice !== detailsKey) relatedTurns.add(previousSlice);
+  const previousSlice = previousReplyTurnId(loadedDetail);
+  const seedIds = relatedReply?.type === 'reply' ? [...relatedReplyDetailIds(relatedReply, detailsKey)] : [];
+  if (previousSlice && previousSlice !== detailsKey && !seedIds.includes(previousSlice)) seedIds.push(previousSlice);
+  const replyChain = useContinuousReplyTrace({
+    workspaceId, conversationId: activeConversationId, currentId: replyDetailsId, current: loadedDetail, seedIds,
+  });
   const [detailsOpen, setDetailsOpen] = useState<Record<string, Record<string, boolean>>>({});
   const detailsDisclosure = { open: detailsOpen[detailsKey] ?? { main: true }, toggle: (key: string, value: boolean) => {
     setDetailsOpen(current => current[detailsKey]?.[key] === value ? current : {
@@ -295,13 +305,14 @@ function BotConversationContent({
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
       obligationGrants={obligations.grants} onOpenDocuments={onOpenDocuments} onOpenAutomations={onOpenAutomations}
-      widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference}
-      onOpenBot={() => onTaskConversation({})} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
+      widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference} onDismissWorkFocus={onDismissWorkFocus}
+      archiveTotal={historyTotal} focusRequest={focusRequest}
+      onOpenBot={() => onTaskConversation({})} onOpenTask={onOpenWorkSession ?? onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {
         const context = taskConversationContext(workspaceId, sessionId, conversation.messages, workIndex);
         if (context?.messageId && context.question) onTaskConversation({ messageId: context.messageId, cardId: context.question.cardId });
-        else onLocateSession(sessionId);
+        else (onOpenWorkSession ?? onLocateSession)(sessionId);
       }}
       onOpenGrant={grantId => {
         const grant = thread.current?.querySelector<HTMLElement>(`#${CSS.escape(`obligation-grant-${grantId}`)}`);
@@ -318,14 +329,12 @@ function BotConversationContent({
         <PeerIcon name="plus" size={16} />
       </button>, newConversationTarget) : null}
       {replyDetailsId && replyDetailsTarget ? createPortal(<BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
-        fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
+        fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row}
+        segments={replyChain.segments.map(segment => segment.row)} earlier={Boolean(replyChain.earlierTurnId)} onLoadEarlier={replyChain.loadEarlier}
+        loading={details.loading && replyChain.segments.length === 0}
         workspaceId={workspaceId} botName={label} workspacePath={modelControls.path} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
-        relatedTurns={[...relatedTurns]} onOpenRelatedReply={id => onInspect?.({ replyId: id, fromReplyId: replyDetailsId, evidence: null, rounds: null })}
         onOpenEvidence={openEvidence} onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
-      <ConversationHandoffLink origin={conversation.threadRuntime?.lockedRuntime?.handoffOrigin}
-        destination={conversation.threadRuntime?.handoffDestinationId}
-        zh={i18n.locale.startsWith('zh')} onOpen={onOpenThread} />
       {!connectInline ? <BotInputDeliveryControl workspaceId={workspaceId} actionsReady={conversation.deliveryVerified} blocker={conversation.inputDelivery.deliveryBlocker ?? null}
         i18n={i18n} reload={conversation.reload} openSettings={onOpenProviders} /> : null}
       {recoveryShown ? <BotRecoveryControl key={workspaceId} workspaceId={workspaceId} status={conversation.runtimeRecovery} settled={!recoveryNeeded}
@@ -350,6 +359,9 @@ function BotConversationContent({
         </div>
       ) : (
         <BotMessageList key={`thread:${workspaceId}`} ready={conversation.status === 'ready'} locateMessage={conversation.locateMessage}
+          leading={<ConversationHandoffLink origin={conversation.threadRuntime?.lockedRuntime?.handoffOrigin}
+            destination={conversation.threadRuntime?.handoffDestinationId}
+            zh={i18n.locale.startsWith('zh')} onOpen={onOpenThread} />}
           workspaceId={workspaceId}
           readingIdentity={conversation.readingIdentity}
           historyRevision={conversation.historyRevision}
@@ -420,7 +432,7 @@ function BotConversationContent({
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />
       <BotConversationComposer key={`composer:${workspaceId}`} workspaceId={workspaceId}
         conversation={conversation} profile={profile} waitingForModel={waitingForModel} modelControls={modelControls} label={label} i18n={i18n} taskRequest={taskRequest}
-        activeTasks={activeTasks} historyTotal={historyTotal} citeRequest={citeRequest} onOpenTask={onLocateSession} onOpenRuntimes={onOpenRuntimes}
+        citeRequest={citeRequest} onOpenTask={onLocateSession} onOpenRuntimes={onOpenRuntimes}
         onOpenThread={id => onOpenThread(id, true)}
         onJump={messageId => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }} />
     </div>

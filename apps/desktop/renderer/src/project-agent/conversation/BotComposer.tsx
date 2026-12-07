@@ -35,9 +35,6 @@ export function BotComposer({
   onDraftPrepared,
   resourceRecipientConversationId,
   predictionContext,
-  touchBar,
-  touchBarTray,
-  trayOpen = false,
   onOpenTaskRef,
 }: {
   readonly predictionContext?: { readonly workspaceId: string; readonly conversationId: string; readonly version: string; readonly eligible: boolean; readonly quoteMessageId?: string };
@@ -62,9 +59,6 @@ export function BotComposer({
   readonly modelUpdating?: boolean;
   readonly draftRequest?: { readonly id: number; readonly text: string } | null;
   readonly onDraftPrepared?: (id: number) => void;
-  readonly touchBar?: ReactNode;
-  readonly touchBarTray?: ReactNode;
-  readonly trayOpen?: boolean;
   readonly onOpenTaskRef?: (sessionId: string) => void;
 }) {
   const text = draft.text;
@@ -91,7 +85,7 @@ export function BotComposer({
     send: displayShortcut(SEND_SHORTCUTS[sendMessage]),
     newline: displayShortcut(sendMessage === 'enter' ? 'Shift+Enter' : 'Enter'),
   });
-  useStopReplyShortcut(onStop, generating && !stopping && !trayOpen, textareaRef);
+  useStopReplyShortcut(onStop, generating && !stopping, textareaRef);
   const prediction = useInputPrediction({ textareaRef, text, setText, surface: 'desktop_bot',
     workspaceId: predictionContext?.workspaceId ?? '', conversationId: predictionContext?.conversationId ?? '',
     contextVersion: predictionContext?.version ?? '', quoteMessageId: predictionContext?.quoteMessageId,
@@ -236,14 +230,5 @@ export function BotComposer({
     </form>
   );
 
-  if (!touchBar) return form;
-  return (
-    <div className="bot-composer-shell">
-      <div className={`bot-composer-unit${trayOpen ? ' is-tray-open' : ''}`}>
-        {touchBarTray}
-        {touchBar}
-        {form}
-      </div>
-    </div>
-  );
+  return form;
 }

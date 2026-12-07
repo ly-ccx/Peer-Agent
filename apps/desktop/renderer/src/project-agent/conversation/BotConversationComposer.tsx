@@ -14,17 +14,13 @@ import type { TaskConversationRequest } from '../state/taskConversationState';
 import type { useBotConversation } from '../state/useBotConversation';
 import type { BotModelsControlState } from '../state/useBotModels';
 import { useInputRecoveryState } from '../state/useInputRecovery';
-import type { SidebarTaskEntry } from '../state/botNavigationState';
 import { BotAccessControl } from '../BotAccessControl';
 import { RuntimeModelPicker } from '../RuntimeModelPicker';
 import { BotModelControls } from '../BotModelControls';
 import { BotComposer } from './BotComposer';
 import { ConversationRuntimeDialog, LockedConversationMenu, type ThreadAction } from './ConversationRuntimeControls';
 import { BotBranchPill } from './BotBranchPill';
-import { ComposerTouchBar } from './ComposerTouchBar';
-import { TouchBarTray, type TouchBarTrayMode } from './TouchBarTray';
 import { InputRecoveryNotice } from './InputRecoveryNotice';
-import '../styles/bot-touchbar.css';
 
 export interface CiteTaskRequest {
   readonly id: number;
@@ -93,9 +89,6 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   onDraftPrepared,
   permissionControls,
   modelControls,
-  touchBar,
-  touchBarTray,
-  trayOpen,
   taskRefLimit,
   onOpenTask,
   onJump,
@@ -116,9 +109,6 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   readonly onDraftPrepared: (id: number) => void;
   readonly permissionControls: (onSavingChange: (saving: boolean) => void) => ReactNode;
   readonly modelControls: ReactNode;
-  readonly touchBar: ReactNode;
-  readonly touchBarTray: ReactNode;
-  readonly trayOpen: boolean;
   readonly taskRefLimit: boolean;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly onJump: (messageId: string) => void;
@@ -182,9 +172,6 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       onStop={handleStop}
       onQuoteRemove={handleQuoteRemove}
       onOpenTaskRef={onOpenTask}
-      trayOpen={trayOpen}
-      touchBar={touchBar}
-      touchBarTray={touchBarTray}
       onSend={onSend}
     />
   </>;
@@ -200,8 +187,6 @@ export function BotConversationComposer({
   label,
   i18n,
   taskRequest,
-  activeTasks = [],
-  historyTotal = 0,
   citeRequest = null,
   onOpenTask,
   onJump,
@@ -216,8 +201,6 @@ export function BotConversationComposer({
   readonly label: string;
   readonly i18n: I18nRuntime;
   readonly taskRequest: TaskConversationRequest | null;
-  readonly activeTasks?: readonly SidebarTaskEntry[];
-  readonly historyTotal?: number;
   readonly citeRequest?: CiteTaskRequest | null;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly onJump: (messageId: string) => void;
@@ -252,9 +235,6 @@ export function BotConversationComposer({
     if (probeId) void probeRuntimeDirectory([probeId]);
   }, [probeId]);
   const statusState = useInputRecoveryState(session, composerStatusKeys);
-  const [trayMode, setTrayMode] = useState<TouchBarTrayMode>(null);
-  const activeTriggerRef = useRef<HTMLButtonElement>(null);
-  const historyTriggerRef = useRef<HTMLButtonElement>(null);
   const [taskRefLimit, setTaskRefLimit] = useState(false);
   const handledCiteIdRef = useRef<number>(0);
 
@@ -282,16 +262,8 @@ export function BotConversationComposer({
   }, [citeRequest, appendTaskRef]);
 
   useEffect(() => {
-    setTrayMode(null);
     setTaskRefLimit(false);
   }, [workspaceId]);
-
-  const toggleTray = useCallback((mode: Exclude<TouchBarTrayMode, null>) => {
-    setTrayMode((current) => (current === mode ? null : mode));
-  }, []);
-
-  const closeTray = useCallback(() => setTrayMode(null), []);
-  const trayTriggerRef = trayMode === 'active' ? activeTriggerRef : historyTriggerRef;
 
   const predictionVersion = useMemo(() => {
     let lastId = '';
@@ -374,34 +346,6 @@ export function BotConversationComposer({
     i18n,
   ]);
 
-  const touchBar = useMemo(() => (
-    <ComposerTouchBar
-      kind="bot"
-      activeTasks={activeTasks}
-      historyTotal={historyTotal}
-      trayMode={trayMode}
-      i18n={i18n}
-      activeTriggerRef={activeTriggerRef}
-      historyTriggerRef={historyTriggerRef}
-      onToggleTray={toggleTray}
-    />
-  ), [activeTasks, historyTotal, trayMode, i18n, toggleTray]);
-
-  const touchBarTray = useMemo(() => (trayMode ? (
-    <TouchBarTray
-      mode={trayMode}
-      workspaceId={workspaceId}
-      botName={label}
-      activeTasks={activeTasks}
-      historyTotalHint={historyTotal}
-      i18n={i18n}
-      triggerRef={trayTriggerRef}
-      onClose={closeTray}
-      onOpenTask={(sessionId) => onOpenTask?.(sessionId)}
-      onCiteTask={(ref) => appendTaskRef(ref)}
-    />
-  ) : null), [trayMode, workspaceId, label, activeTasks, historyTotal, i18n, trayTriggerRef, closeTray, onOpenTask, appendTaskRef]);
-
   const handleDraftPrepared = useCallback((id: number) => {
     if (taskRequest?.id === id && taskRequest.messageId && taskRequest.taskTitle) {
       session.edit({ quote: { messageId: taskRequest.messageId, text: taskRequest.taskTitle } });
@@ -422,9 +366,6 @@ export function BotConversationComposer({
         : (zh ? '此对话保留为只读历史' : 'This conversation is available as read-only history')}
       {threadRuntime?.runtimeDiagnostic ? ` · ${runtimeReason(threadRuntime.runtimeDiagnostic, zh)}` : ''}
     </p>}
-    {trayMode ? (
-      <div className="bot-tray-scrim" aria-hidden="true" onClick={closeTray} />
-    ) : null}
     <InputRecoveryNotice state={statusState} session={session} i18n={i18n} />
     {conversation.restoredNotice ? (
       <div className="bot-thread-feedback" role="status">
@@ -448,9 +389,6 @@ export function BotConversationComposer({
       onDraftPrepared={handleDraftPrepared}
       permissionControls={permissionControls}
       modelControls={modelControlsNode}
-      touchBar={touchBar}
-      touchBarTray={touchBarTray}
-      trayOpen={trayMode !== null}
       taskRefLimit={taskRefLimit}
       onOpenTask={onOpenTask}
       onJump={onJump}

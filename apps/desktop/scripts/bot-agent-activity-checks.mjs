@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {readFileSync, writeFileSync, renameSync} from 'node:fs';
 import {scrollToBotMessage} from './bot-reply-details-checks.mjs';
+import {closeCompactWorkPanel} from './bot-work-panel-checks.mjs';
 
 /** Actual production renderer and task navigation over explicit isolated host facts. */
 export async function checkBotAgentActivity({page, until, report, captureDirectory, commandFile}) {
@@ -61,5 +62,6 @@ export async function checkBotAgentActivity({page, until, report, captureDirecto
       taskDestination: true, humanWaitDistinct: true, verificationProgress: true, fits: true});
   }
   writeFileSync(commandFile + '.next', JSON.stringify({...initial, seq: command.seq + 1})); renameSync(commandFile + '.next', commandFile);
+  await closeCompactWorkPanel(page);
   report.agentActivity = {cases, scope: 'Production renderer and IPC with explicit isolated Agent facts; communication/Runner execution tested separately'};
 }
