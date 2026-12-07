@@ -1665,16 +1665,18 @@ export function createLlmConfigStore({
         );
       } else {
         const start = Date.now();
+        // 错误文本在源头脱敏：API Key 与自定义 Header 值，截断之前完成。
+        const secrets = connectionTestSecrets(apiKey, item.customHeaders);
         try {
           const resolved = resolveChannel({ ...item, apiKey });
           if (resolved.wire === 'anthropic-messages') {
-            result = await testAnthropic(resolved, item.model, start, providerFetch, apiKey);
+            result = await testAnthropic(resolved, item.model, start, providerFetch, secrets);
           } else if (resolved.wire === 'openai-responses') {
-            result = await testOpenAIResponses(resolved, item.model, start, providerFetch, apiKey);
+            result = await testOpenAIResponses(resolved, item.model, start, providerFetch, secrets);
           } else if (resolved.wire === 'gemini') {
-            result = await testGemini(resolved, item.model, start, providerFetch, apiKey);
+            result = await testGemini(resolved, item.model, start, providerFetch, secrets);
           } else {
-            result = await testOpenAI(resolved, item.model, start, providerFetch, apiKey);
+            result = await testOpenAI(resolved, item.model, start, providerFetch, secrets);
           }
           result = enrichTestResultWithDiagnostics(result, {
             ...diagnosticContext,
@@ -1684,7 +1686,7 @@ export function createLlmConfigStore({
           result = enrichTestResultWithDiagnostics(
             {
               success: false,
-              error: redactTestCredential(err?.message || 'Connection failed', apiKey),
+              error: redactTestCredential(err?.message || 'Connection failed', secrets),
               latencyMs: Date.now() - start,
             },
             {
@@ -1902,11 +1904,28 @@ export function createLlmConfigStore({
     refreshOAuthTokens, testConnection, completePrompt, backfillMissingPricingFromModelsDev };
 }
 
-function redactTestCredential(text, key) {
-  return text.replaceAll(key, '[redacted]');
+// 连接测试的错误文本在源头脱敏的取值：API Key 与自定义 Header 值。
+// 自定义 Header 明文落盘、不走 Vault，网关常用它传令牌，所以与 API Key 同等对待。
+// 短于该长度的 Header 值不替换，避免把 default 这类普通取值从报错里抹掉。
+const MIN_HEADER_SECRET_LENGTH = 8;
+
+function connectionTestSecrets(apiKey, customHeaders) {
+  const headerValues = customHeaders && typeof customHeaders === 'object'
+    ? Object.values(customHeaders).map((value) => String(value ?? ''))
+    : [];
+  // 长的先替换，避免一个值是另一个值的前缀时留下残余。
+  return [apiKey, ...headerValues.filter((value) => value.length >= MIN_HEADER_SECRET_LENGTH)]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
 }
 
-async function testOpenAI(resolved, model, start, fetchImpl, apiKey) {
+function redactTestCredential(text, secrets) {
+  let output = text;
+  for (const value of secrets) output = output.replaceAll(value, '[redacted]');
+  return output;
+}
+
+async function testOpenAI(resolved, model, start, fetchImpl, secrets) {
   const url = resolved.endpoint;
   const res = await fetchImpl(url, {
     method: 'POST',
@@ -1921,13 +1940,13 @@ async function testOpenAI(resolved, model, start, fetchImpl, apiKey) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testOpenAIResponses(resolved, model, start, fetchImpl, apiKey) {
+async function testOpenAIResponses(resolved, model, start, fetchImpl, secrets) {
   const res = await fetchImpl(resolved.endpoint, {
     method: 'POST',
     headers: resolved.headers,
@@ -1942,13 +1961,13 @@ async function testOpenAIResponses(resolved, model, start, fetchImpl, apiKey) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testAnthropic(resolved, model, start, fetchImpl, apiKey) {
+async function testAnthropic(resolved, model, start, fetchImpl, secrets) {
   const url = resolved.endpoint;
   const res = await fetchImpl(url, {
     method: 'POST',
@@ -1963,13 +1982,13 @@ async function testAnthropic(resolved, model, start, fetchImpl, apiKey) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testGemini(resolved, model, start, fetchImpl, apiKey) {
+async function testGemini(resolved, model, start, fetchImpl, secrets) {
   const res = await fetchImpl(resolved.testEndpoint || resolved.endpoint, {
     method: 'POST',
     headers: resolved.headers,
@@ -1986,7 +2005,7 @@ async function testGemini(resolved, model, start, fetchImpl, apiKey) {
       const gemini = classifyGemini429(text);
       return { success: false, error: gemini.errorCategory, ...gemini, latencyMs };
     }
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   await res.json().catch(() => ({}));
   return { success: true, model, latencyMs };

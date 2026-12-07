@@ -768,8 +768,10 @@ export interface LlmProviderConfigView extends LlmProviderConfig {
 }
 
 // ── Provider 多模型（父子）模型 ─────────────────────────────────────────────
-// 一个 provider（父）共享鉴权与接入信息（apiKey / baseUrl / OAuth），
-// 其下挂多个模型（子），每个模型各自持有模型级参数（上下文/定价/推理/自定义 Header）。
+// 一个 provider（父）共享鉴权与接入信息（apiKey / baseUrl / OAuth / customHeaders），
+// 其下挂多个模型（子），每个模型各自持有模型级参数（上下文/定价/推理）。
+// customHeaders 是连接级配置：按渠道单份保存、组内模型共享，打平后的每条记录读到的是同一份；
+// 它只在连接表单编辑，不属于模型级参数。
 // 存储层以此父子结构落盘，但 listProviders() 仍向下游打平成 provider×model 组合
 // （复合 id = groupId::modelId），以最小化聊天路由 / 凭证解析 / 聊天区的改动面。
 
