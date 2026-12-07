@@ -85,6 +85,7 @@ const replyDetailsAudit = replyTraceAudit || replyDetailsOnly;
 const hiddenWorkPanelAudit = workPanelAudit;
 const hiddenReplyDetailsAudit = replyDetailsAudit && process.env.CI !== 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1';
 const assertHidden = l1Smoke || l2Shard || l2Focused || process.env.PEER_SMOKE_ASSERT_HIDDEN === '1';
+const offscreen = process.platform === 'linux' && (l2Shard || l2Focused);
 const inspectNativeWindow = assertHidden || hiddenReplyDetailsAudit || hiddenWorkPanelAudit;
 const checkConsole = assertHidden || workPanelAudit || l1Smoke || replyDetailsAudit;
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
@@ -337,11 +338,13 @@ if (oversizedCiWindow) {
   assert.equal(isolatedMain.split(windowSeam).length, 2, 'exact production main window assembly seam required');
   isolatedMain = isolatedMain.replace(windowSeam, `${windowSeam}\n    enableLargerThanScreen: true,`);
 }
-// macOS CI can throttle paints on the product window. The effort sampler still
-// reads real layout; it needs the renderer timers to keep running while focused.
+// Hidden Linux windows under Xvfb can receive compositor frames at 1 Hz
+// despite backgroundThrottling=false. Render L2 offscreen so the real wheel,
+// layout, animation, and screenshot checks can advance without mapping a window.
 const throttleSeam = 'webviewTag: true,';
 assert.equal(isolatedMain.split(throttleSeam).length, 2, 'exact main window webPreferences seam required');
-isolatedMain = isolatedMain.replace(throttleSeam, 'webviewTag: true,\n      backgroundThrottling: false,');
+isolatedMain = isolatedMain.replace(throttleSeam,
+  `${throttleSeam}\n      backgroundThrottling: false,${offscreen ? '\n      offscreen: true,' : ''}`);
 if (botModelFixtures.length) {
   const catalogueSeam = 'listModels: () => llmConfigStore.listProviders(),';
   assert.equal(isolatedMain.split(catalogueSeam).length, 2, 'exact production catalogue assembly seam required');
@@ -604,7 +607,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   sourceDirty: Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: source, encoding: 'utf8' }).trim()),
   synthetic: true, scale: fixture.scale, platform: process.platform, startedAt: new Date().toISOString(),
   validationMode: mode.kind, catalogPerfEnforced,
-  ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
+  ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [], offscreen } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
 if (checkConsole) report.consoleErrors = [];
 if (args.includes('--streaming')) {
