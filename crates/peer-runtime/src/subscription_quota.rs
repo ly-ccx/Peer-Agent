@@ -188,26 +188,8 @@ async fn fetch_windows(
             )
             .await?;
             let val = decode_bounded_json(&bytes).ok_or("invalid_vendor_response")?;
-            let limits = val
-                .get("rate_limit")
-                .or_else(|| val.get("rateLimit"))
-                .ok_or("invalid_vendor_response")?;
-            let mut windows = Vec::new();
-            for (snake, camel) in [
-                ("primary_window", "primaryWindow"),
-                ("secondary_window", "secondaryWindow"),
-            ] {
-                if let Some(window) = limits.get(snake).or_else(|| limits.get(camel)) {
-                    let payload = json!({"plan_type":val.get("plan_type").or_else(||val.get("planType")),"rate_limit":{"primary_window":window}});
-                    if let Some(mut parsed) = parse_chatgpt_usage(provider_id, &payload) {
-                        parsed.window = snake.to_owned();
-                        windows.push(parsed);
-                    }
-                }
-            }
-            (!windows.is_empty())
-                .then_some(windows)
-                .ok_or("invalid_vendor_response")
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            chatgpt_windows_from_payload(provider_id, &val, now)
         }
         "oauth_grok" => {
             let headers = vec![
@@ -280,6 +262,112 @@ fn extract_reset(v: &Value) -> Option<String> {
     v.as_f64()
         .filter(|n| n.is_finite() && *n > 0.0)
         .map(|n| n.floor().to_string())
+}
+
+fn positive_seconds(value: Option<&Value>) -> Option<i64> {
+    value
+        .and_then(|item| {
+            item.as_i64()
+                .or_else(|| item.as_f64().filter(|n| n.is_finite()).map(|n| n.floor() as i64))
+        })
+        .filter(|seconds| *seconds > 0)
+}
+
+fn limit_window_seconds(window: &Value) -> Option<i64> {
+    positive_seconds(
+        window
+            .get("limit_window_seconds")
+            .or_else(|| window.get("limitWindowSeconds")),
+    )
+}
+
+fn window_name_from_limit(seconds: Option<i64>, slot: &str) -> String {
+    match seconds {
+        Some(seconds) if seconds <= 6 * 3600 => "5h".to_owned(),
+        Some(seconds) if seconds <= 48 * 3600 => "daily".to_owned(),
+        Some(seconds) if seconds <= 10 * 24 * 3600 => "weekly".to_owned(),
+        Some(_) => "monthly".to_owned(),
+        None => slot.to_owned(),
+    }
+}
+
+fn parse_reset_unix(value: &str) -> Option<i64> {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    if let Ok(date) = OffsetDateTime::parse(value, &Rfc3339) {
+        return Some(date.unix_timestamp());
+    }
+    let seconds = value.parse::<i64>().ok()?;
+    Some(if seconds >= 100_000_000_000 {
+        seconds / 1000
+    } else {
+        seconds
+    })
+}
+
+/// Keep a reset only when it belongs to this window. A 7-day absolute reset
+/// copied onto a 5-hour window is dropped in favor of `reset_after_seconds`.
+fn plausible_window_reset(window: &Value, limit: Option<i64>, now: i64) -> Option<String> {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let raw = window
+        .get("reset_at")
+        .or_else(|| window.get("resetAt"))
+        .and_then(extract_reset);
+    let horizon = limit.map(|seconds| seconds.saturating_add(3600));
+    let absolute = raw.as_deref().and_then(parse_reset_unix);
+    let absolute_ok = match (absolute, horizon) {
+        (Some(at), Some(max)) => at > now && at - now <= max,
+        (Some(at), None) => at > now,
+        _ => false,
+    };
+    if absolute_ok {
+        return raw.as_deref().and_then(normalized_reset).or(raw);
+    }
+    let after = positive_seconds(
+        window
+            .get("reset_after_seconds")
+            .or_else(|| window.get("resetAfterSeconds")),
+    )?;
+    if horizon.is_some_and(|max| after > max) {
+        return None;
+    }
+    OffsetDateTime::from_unix_timestamp(now.saturating_add(after))
+        .ok()?
+        .format(&Rfc3339)
+        .ok()
+}
+
+fn chatgpt_windows_from_payload(
+    provider_id: &str,
+    val: &Value,
+    now: i64,
+) -> Result<Vec<SubscriptionQuotaSnapshot>, &'static str> {
+    let limits = val
+        .get("rate_limit")
+        .or_else(|| val.get("rateLimit"))
+        .ok_or("invalid_vendor_response")?;
+    let mut windows = Vec::new();
+    for (snake, camel) in [
+        ("primary_window", "primaryWindow"),
+        ("secondary_window", "secondaryWindow"),
+    ] {
+        if let Some(window) = limits.get(snake).or_else(|| limits.get(camel)) {
+            let payload = json!({
+                "plan_type": val.get("plan_type").or_else(|| val.get("planType")),
+                "rate_limit": { "primary_window": window }
+            });
+            if let Some(mut parsed) = parse_chatgpt_usage(provider_id, &payload) {
+                let limit = limit_window_seconds(window);
+                parsed.window = window_name_from_limit(limit, snake);
+                parsed.resets_at = plausible_window_reset(window, limit, now);
+                windows.push(parsed);
+            }
+        }
+    }
+    if windows.is_empty() {
+        Err("invalid_vendor_response")
+    } else {
+        Ok(windows)
+    }
 }
 
 pub(crate) fn parse_chatgpt_usage(
@@ -478,6 +566,50 @@ mod tests {
         let grok = parse_grok_grpc_web("p-grok", &framed).unwrap();
         assert_eq!(grok.remaining_percent, 65);
         assert_eq!(grok.used_percent, 35);
+    }
+
+    #[test]
+    fn codex_windows_keep_their_own_resets() {
+        use time::OffsetDateTime;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let soon = now + 2 * 3600 + 14 * 60;
+        let weekish = now + 2 * 24 * 3600 + 20 * 3600;
+        let payload = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 100,
+                    "limit_window_seconds": 18000,
+                    "reset_at": now + 7 * 24 * 3600,
+                    "reset_after_seconds": 2 * 3600 + 14 * 60
+                },
+                "secondary_window": {
+                    "used_percent": 62,
+                    "limit_window_seconds": 604800,
+                    "reset_at": weekish
+                }
+            }
+        });
+        let windows = chatgpt_windows_from_payload("codex", &payload, now).unwrap();
+        assert_eq!(windows[0].window, "5h");
+        assert_eq!(windows[0].remaining_percent, 0);
+        let five = parse_reset_unix(windows[0].resets_at.as_deref().unwrap()).unwrap();
+        assert!((five - soon).abs() <= 2, "5h window must use its own short reset");
+        assert_eq!(windows[1].window, "weekly");
+        let weekly = parse_reset_unix(windows[1].resets_at.as_deref().unwrap()).unwrap();
+        assert!(weekly - now > 2 * 24 * 3600);
+
+        let swapped = json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 10,
+                    "limit_window_seconds": 604800,
+                    "reset_at": weekish
+                }
+            }
+        });
+        let named = chatgpt_windows_from_payload("codex", &swapped, now).unwrap();
+        assert_eq!(named[0].window, "weekly");
     }
 
     #[test]

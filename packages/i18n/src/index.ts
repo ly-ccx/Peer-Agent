@@ -330,6 +330,29 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.unknownPrice'
   | 'projectAgent.usageQuota.dayTotal'
   | 'projectAgent.usageQuota.localOnly'
+  | 'projectAgent.usageQuota.channelOverview'
+  | 'projectAgent.usageQuota.channelHint'
+  | 'projectAgent.usageQuota.channelSection'
+  | 'projectAgent.usageQuota.backOverview'
+  | 'projectAgent.usageQuota.effectiveAvailability'
+  | 'projectAgent.usageQuota.availableBalance'
+  | 'projectAgent.usageQuota.remainingBudget'
+  | 'projectAgent.usageQuota.summaryLimited'
+  | 'projectAgent.usageQuota.summaryExhausted'
+  | 'projectAgent.usageQuota.summaryTight'
+  | 'projectAgent.usageQuota.summaryHealthyWindows'
+  | 'projectAgent.usageQuota.summaryFullWindows'
+  | 'projectAgent.usageQuota.summaryHealthyPools'
+  | 'projectAgent.usageQuota.summaryBalance'
+  | 'projectAgent.usageQuota.summaryBudgetHealthy'
+  | 'projectAgent.usageQuota.moreWindows'
+  | 'projectAgent.usageQuota.noChannelLedger'
+  | 'projectAgent.usageQuota.drillHint'
+  | 'projectAgent.usageQuota.loadingQuotas'
+  | 'projectAgent.usageQuota.emptyQuotas'
+  | 'projectAgent.usageQuota.balanceMark'
+  | 'projectAgent.usageQuota.budgetMark'
+  | 'projectAgent.usageQuota.dailyWindow'
   | 'projectAgent.list.columnResize'
   | 'projectAgent.list.backToBots'
   | 'projectAgent.list.close'
@@ -2597,6 +2620,29 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.unknownPrice': '未定价',
     'projectAgent.usageQuota.dayTotal': '当日合计',
     'projectAgent.usageQuota.localOnly': '用量统计仅本机留存',
+    'projectAgent.usageQuota.channelOverview': '渠道额度总览',
+    'projectAgent.usageQuota.channelHint': '一渠道一卡 · {count} 个活跃渠道 · 短板优先排序',
+    'projectAgent.usageQuota.channelSection': '渠道与引擎',
+    'projectAgent.usageQuota.backOverview': '返回总览',
+    'projectAgent.usageQuota.effectiveAvailability': '综合可用',
+    'projectAgent.usageQuota.availableBalance': '可用余额',
+    'projectAgent.usageQuota.remainingBudget': '剩余预算',
+    'projectAgent.usageQuota.summaryLimited': '受限于 {label} · {reset} 后恢复',
+    'projectAgent.usageQuota.summaryExhausted': '受限于 {label} · 额度已耗尽',
+    'projectAgent.usageQuota.summaryTight': '{label}偏紧 · 剩余 {percent}%',
+    'projectAgent.usageQuota.summaryHealthyWindows': '额度充足 · {count} 个窗口均健康',
+    'projectAgent.usageQuota.summaryFullWindows': '额度充足 · {count} 个周期窗口满额',
+    'projectAgent.usageQuota.summaryHealthyPools': '额度充足 · {count} 个子池均健康',
+    'projectAgent.usageQuota.summaryBalance': '余额充足 · 剩余 {amount}',
+    'projectAgent.usageQuota.summaryBudgetHealthy': '额度充足 · 月度预算健康',
+    'projectAgent.usageQuota.moreWindows': '+{count} 更多',
+    'projectAgent.usageQuota.noChannelLedger': '该渠道暂无独立费用流水',
+    'projectAgent.usageQuota.drillHint': '单渠道明细 · 全部时间窗与子池统一计量',
+    'projectAgent.usageQuota.loadingQuotas': '正在读取配额…',
+    'projectAgent.usageQuota.emptyQuotas': '暂无渠道配额',
+    'projectAgent.usageQuota.balanceMark': '余额',
+    'projectAgent.usageQuota.budgetMark': '本月',
+    'projectAgent.usageQuota.dailyWindow': '每日窗口',
     'projectAgent.list.columnResize': '调整列表宽度',
     'projectAgent.list.backToBots': '返回机器人',
     'projectAgent.list.close': '关闭',
@@ -4557,6 +4603,29 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.unknownPrice': 'Unpriced',
     'projectAgent.usageQuota.dayTotal': 'Daily total',
     'projectAgent.usageQuota.localOnly': 'Usage stays on this device',
+    'projectAgent.usageQuota.channelOverview': 'Channel quotas',
+    'projectAgent.usageQuota.channelHint': 'One card per channel · {count} active · tightest first',
+    'projectAgent.usageQuota.channelSection': 'Channels',
+    'projectAgent.usageQuota.backOverview': 'Back to overview',
+    'projectAgent.usageQuota.effectiveAvailability': 'Available',
+    'projectAgent.usageQuota.availableBalance': 'Available balance',
+    'projectAgent.usageQuota.remainingBudget': 'Budget left',
+    'projectAgent.usageQuota.summaryLimited': 'Limited by {label} · restores in {reset}',
+    'projectAgent.usageQuota.summaryExhausted': 'Limited by {label} · allowance used up',
+    'projectAgent.usageQuota.summaryTight': '{label} is tight · {percent}% left',
+    'projectAgent.usageQuota.summaryHealthyWindows': 'Allowance healthy · {count} windows',
+    'projectAgent.usageQuota.summaryFullWindows': 'Allowance full · {count} windows',
+    'projectAgent.usageQuota.summaryHealthyPools': 'Allowance healthy · {count} pools',
+    'projectAgent.usageQuota.summaryBalance': 'Balance healthy · {amount} left',
+    'projectAgent.usageQuota.summaryBudgetHealthy': 'Monthly budget is healthy',
+    'projectAgent.usageQuota.moreWindows': '+{count} more',
+    'projectAgent.usageQuota.noChannelLedger': 'This channel has no separate spend ledger',
+    'projectAgent.usageQuota.drillHint': 'Channel detail · every window and pool',
+    'projectAgent.usageQuota.loadingQuotas': 'Reading quotas…',
+    'projectAgent.usageQuota.emptyQuotas': 'No channel quotas yet',
+    'projectAgent.usageQuota.balanceMark': 'Balance',
+    'projectAgent.usageQuota.budgetMark': 'This month',
+    'projectAgent.usageQuota.dailyWindow': 'Daily window',
     'projectAgent.list.columnResize': 'Resize the bot list',
     'projectAgent.list.backToBots': 'Back to bots',
     'projectAgent.list.close': 'Close',

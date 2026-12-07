@@ -73,7 +73,9 @@ test('quota surfaces that show reset time do not keep a raw refresh glyph', () =
   ].map(read).join('\n');
   assert.equal(rawGlyph.test(sources), false);
   assert.match(read('./quotaCardMeta.tsx'), /name="clock"/);
-  assert.match(read('./UsageQuotaModal.tsx'), /QuotaCardMeta/);
+  assert.match(read('./UsageQuotaModal.tsx'), /name="refresh" size=\{12\}/);
+  assert.match(read('./quota-channel-card.css'), /font-variant-numeric:\s*tabular-nums/);
+  assert.doesNotMatch(read('./UsageQuotaModal.tsx'), /QuotaCardMeta/);
   assert.doesNotMatch(read('./UsageQuotaModal.tsx'), /name="refresh" size=\{10\}/);
 });
 
