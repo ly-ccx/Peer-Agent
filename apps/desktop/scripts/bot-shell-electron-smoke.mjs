@@ -33,6 +33,7 @@ import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
+import { checkConnectionCustomHeaders } from './connection-custom-headers-checks.mjs';
 import { checkBotComposerLayout } from './bot-composer-layout-checks.mjs';
 import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
 import { checkConversationTypography } from './bot-conversation-typography-checks.mjs';
@@ -1291,6 +1292,7 @@ try {
   } else if (args.includes('--fallback-vision-only')) {
     await page.locator('.bot-settings-button').click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
   } else if (updaterOnly) {
     await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home,
       captureDirectory: artifactDirectory ?? root, visualAudit: updaterVisualAudit });

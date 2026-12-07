@@ -1,4 +1,5 @@
-import { emptyForm, descriptorFor, defaultAuthMethod, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
+import { emptyForm, descriptorFor, defaultAuthMethod, isAdvancedFieldError, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
+import { ConnectionCustomHeadersField } from './ConnectionCustomHeadersField';
 import { ManualModelConnection } from './ManualModelConnection';
 import './settings-section-header.css';
 import '../../styles/llm-settings.css';
@@ -519,6 +520,12 @@ export function LlmSettingsPanel({
   };
   const guardProviderClose = useProviderFormGuard(form, showForm, saving || Boolean(oauthBusyId), closeProviderForm);
 
+  // 报错指向折叠在「高级设置」里的字段时先展开，否则用户看不到该改哪里。
+  const showFormError = (message: string) => {
+    setFormError(message);
+    if (collapseOfficialAdvanced && isAdvancedFieldError(message)) setShowAdvancedFields(true);
+  };
+
   const handleSave = async () => {
     if (saveLock.current) return;
     saveLock.current = true; setSaving(true);
@@ -577,7 +584,7 @@ export function LlmSettingsPanel({
 
       await refresh();
     } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : 'Save failed');
+      showFormError(err instanceof Error ? err.message : 'Save failed');
     } finally {
       saveLock.current = false; setSaving(false);
     }
@@ -1169,7 +1176,9 @@ export function LlmSettingsPanel({
                 <PeerIcon name="close" size={14} />
               </button>
             </header>
-            <fieldset className="llm-form llm-modal-body ui-form-fields" disabled={saving || Boolean(oauthBusyId)}>
+            {/* 滚动由这层 div 承担：Chromium 里 fieldset 设了 overflow 也不会滚动，表单长过面板时末尾字段够不到。 */}
+            <div className="llm-modal-body">
+            <fieldset className="llm-form ui-form-fields llm-form-in-modal" disabled={saving || Boolean(oauthBusyId)}>
 
           <>
           {!hideChannelPicker ? (
@@ -1314,15 +1323,19 @@ export function LlmSettingsPanel({
                             </small>
                           ) : null}
                         </label>
+                        <ConnectionCustomHeadersField form={form} setForm={setForm} i18n={i18n} />
                       </div>
                     </div>
                   </div>
                 </div>
               ) : (
-                <label>
-                  <span>Base URL</span>
-                  <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'} value={form.baseUrl} onChange={(e) => { setRepairField(undefined); setForm((prev) => ({ ...prev, baseUrl: e.target.value })); }} />
-                </label>
+                <>
+                  <label>
+                    <span>Base URL</span>
+                    <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'} value={form.baseUrl} onChange={(e) => { setRepairField(undefined); setForm((prev) => ({ ...prev, baseUrl: e.target.value })); }} />
+                  </label>
+                  <ConnectionCustomHeadersField form={form} setForm={setForm} i18n={i18n} />
+                </>
               )}
             </>
           )}
@@ -1330,6 +1343,7 @@ export function LlmSettingsPanel({
 
           {formError ? <p className="llm-form-error" role="alert">{friendlyTestError(formError, i18n.locale)}</p> : null}
             </fieldset>
+            </div>
             <div className="llm-modal-footer">
             <button type="button" className="llm-modal-cancel ui-button" onClick={requestClose}>
               {i18n.locale === 'zh-CN' ? '取消' : 'Cancel'}
@@ -1339,7 +1353,7 @@ export function LlmSettingsPanel({
               className="primary ui-button is-primary"
               onClick={() => {
                 if (formValidationError) {
-                  setFormError(formValidationError);
+                  showFormError(formValidationError);
                   return;
                 }
                 void handleSave();

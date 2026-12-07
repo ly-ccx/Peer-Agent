@@ -480,8 +480,10 @@
   outline: none;
   border-color: var(--graphite-base);
 }
+/* Field hints are explanatory copy, including the plain-text warning on custom headers:
+   keep them readable (>= 4.5:1) on the modal and on the darker inset of the advanced panel. */
 .llm-field-hint {
-  color: var(--graphite-mute);
+  color: var(--graphite-soft);
   font-size: 0.7rem;
   line-height: 1.45;
 }
@@ -973,15 +975,20 @@
   color: var(--graphite-base);
 }
 
-/* body：复用 .llm-form 的表单布局，但在 modal 语境下中和其卡片外观并接管滚动 */
-.llm-form.llm-modal-body {
+/* body：这层 div 接管滚动。Chromium 里 fieldset 设了 overflow 也不会滚动，不能让它当滚动容器。 */
+.llm-modal-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: var(--space-5) var(--space-6);
+}
+
+/* 内层 fieldset 保留表单布局与原生禁用语义，在 modal 语境下中和 .llm-form 的卡片外观 */
+.llm-form.llm-form-in-modal {
   border: none;
   border-radius: 0;
   background: transparent;
+  padding: 0;
 }
 
 .llm-modal-footer {
