@@ -158,7 +158,7 @@ export const copy = {
   'download.title': ["Install Peer.", "安装 Peer。"],
   'download.body': ["Choose the 0.1 Project Bot preview or the 0.0.18 stable release. Back up your Peer data before upgrading.", "选择 0.1 项目 Bot 预览版或 0.0.18 稳定版。升级前备份 Peer 数据。"],
   'release.preview': ["Project Bot preview", "项目 Bot 预览版"],
-  'release.preview.ver': ["v0.1.0-rc.54 guide", "v0.1.0-rc.54 指南"],
+  'release.preview.ver': ["v0.1.0-rc.55 guide", "v0.1.0-rc.55 指南"],
   'release.preview.body': ["Use Peer, Project Bots and Matters on Desktop or in the native terminal. The native iOS and Android betas connect to a paired desktop host. Check the release notes for what each build includes.", "可在桌面端或原生终端使用 Peer、项目 Bot 与任务书。原生 iOS 和 Android Beta 可连接已配对的桌面宿主。各安装包包含的功能以发布说明为准。"],
   'release.preview.action': ['Open preview downloads', '下载 0.1 预览版'],
   'release.preview.note': ["Back up ~/.peer-agent before upgrading. Use the same version for Desktop and the native terminal.", "升级前备份 ~/.peer-agent。桌面端与原生终端请使用同一版本。"],

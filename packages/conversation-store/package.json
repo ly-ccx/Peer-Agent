@@ -1,6 +1,6 @@
 {
   "name": "@peer-agent/conversation-store",
-  "version": "0.1.0-rc.54",
+  "version": "0.1.0-rc.55",
   "private": true,
   "type": "module",
   "types": "./dist/index.d.ts",
