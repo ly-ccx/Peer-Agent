@@ -513,6 +513,7 @@ export type TranslationKey =
   | 'projectAgent.chat.quoteRemove'
   | 'projectAgent.chat.protocolLeakFallback'
   | 'projectAgent.chat.placeholder'
+  | 'projectAgent.chat.readOnlyHistory'
   | 'projectAgent.chat.attach'
   | 'projectAgent.chat.previewAttachment'
   | 'projectAgent.chat.removeAttachment'
@@ -2803,6 +2804,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.quoteRemove': '取消引用',
     'projectAgent.chat.protocolLeakFallback': '该回复仅包含无效的工具调用格式，已自动隐藏。请重试或继续追问。',
     'projectAgent.chat.placeholder': '给 {name} 发消息',
+    'projectAgent.chat.readOnlyHistory': '此对话已保留为只读历史，可从上方打开承接对话或从右下角新开对话',
     'projectAgent.chat.attach': '添加文件或图片',
     'projectAgent.chat.previewAttachment': '预览图片',
     'projectAgent.chat.removeAttachment': '移除附件',
@@ -4786,6 +4788,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.quoteRemove': 'Remove quote',
     'projectAgent.chat.protocolLeakFallback': 'This reply contained only invalid tool-call markup and was hidden. Please retry or ask again.',
     'projectAgent.chat.placeholder': 'Message {name}',
+    'projectAgent.chat.readOnlyHistory': 'This conversation is kept as read-only history. Open the continued chat above, or start a new chat from the lower right.',
     'projectAgent.chat.attach': 'Attach files or images',
     'projectAgent.chat.previewAttachment': 'Preview image',
     'projectAgent.chat.removeAttachment': 'Remove attachment',

@@ -19,6 +19,8 @@ export function BotComposer({
   i18n,
   botName,
   draft, onDraftChange, ready, waitingForModel,
+  readOnly = false,
+  unavailable = false,
   quote,
   quoteSource,
   onQuoteLocate,
@@ -45,6 +47,10 @@ export function BotComposer({
   readonly onDraftChange: (patch: Partial<InputDraftValue>) => void;
   readonly ready: boolean;
   readonly waitingForModel?: boolean;
+  /** Preserved history. Not a model-readiness wait. */
+  readonly readOnly?: boolean;
+  /** Frozen runtime cannot take input. Not a model-readiness wait. */
+  readonly unavailable?: boolean;
   readonly quote: string;
   readonly quoteSource?: string | null;
   readonly onQuoteLocate?: () => void;
@@ -77,7 +83,11 @@ export function BotComposer({
   const resourceRecipientChanged = !!resourceRecipientConversationId && !!draft.resourceFeedback?.some(row => row.recipient.conversationId !== resourceRecipientConversationId);
   const hasContent = Boolean(trimmed) || uploads.attachments.length > 0 || taskRefs.length > 0 || !!draft.resourceFeedback?.some(row => row.resource.kind === 'interactive' || row.selection.kind === 'design');
   const tooLong = trimmed.length > 100_000;
-  const prompt = i18n.t('projectAgent.chat.placeholder', { name: botName });
+  const inputLocked = readOnly || unavailable;
+  const showModelWait = Boolean(waitingForModel) && !inputLocked;
+  const prompt = readOnly
+    ? i18n.t('projectAgent.chat.readOnlyHistory')
+    : i18n.t('projectAgent.chat.placeholder', { name: botName });
   const modelWaitId = useId();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { sendMessage } = useDesktopShortcuts();
@@ -89,20 +99,20 @@ export function BotComposer({
   const prediction = useInputPrediction({ textareaRef, text, setText, surface: 'desktop_bot',
     workspaceId: predictionContext?.workspaceId ?? '', conversationId: predictionContext?.conversationId ?? '',
     contextVersion: predictionContext?.version ?? '', quoteMessageId: predictionContext?.quoteMessageId,
-    eligible: !!predictionContext?.eligible && ready && !waitingForModel && !generating && !modelUpdating && !permissionSaving
+    eligible: !!predictionContext?.eligible && ready && !showModelWait && !inputLocked && !generating && !modelUpdating && !permissionSaving
       && !uploads.reading && !uploads.attachments.length && !draft.resourceFeedback?.length && !resourceRecipientChanged });
   useLayoutEffect(() => {
-    if (!draftRequest || !ready) return;
+    if (!draftRequest || !ready || inputLocked) return;
     // Preparing a follow-up never sends it, discards attachments or replaces an existing draft.
     if (!text.trim() && uploads.attachments.length === 0) {
       setText(draftRequest.text);
       onDraftPrepared?.(draftRequest.id);
     }
     textareaRef.current?.focus();
-  }, [draftRequest?.id, ready]);
+  }, [draftRequest?.id, ready, inputLocked]);
 
   function send() {
-    if (!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.isReading()
+    if (!ready || showModelWait || inputLocked || resourceRecipientChanged || !hasContent || tooLong || uploads.isReading()
       || modelUpdating || permissionSaving || composition.active() || prediction.isEditingComposition()) return;
     prediction.invalidate();
     onSend();
@@ -112,7 +122,7 @@ export function BotComposer({
     <form
       className={`bot-composer${dragging ? ' is-file-drop' : ''}`}
       onDragOver={event => {
-        if (!event.dataTransfer.types.includes('Files')) return;
+        if (inputLocked || !event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = 'copy';
         setDragging(true);
@@ -124,7 +134,7 @@ export function BotComposer({
         if (!event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
         setDragging(false);
-        if (!ready) return;
+        if (!ready || inputLocked) return;
         uploads.add(Array.from(event.dataTransfer.files));
         textareaRef.current?.focus();
       }}
@@ -178,9 +188,10 @@ export function BotComposer({
         <textarea
           ref={textareaRef}
           value={prediction.editorText}
-          disabled={!ready}
+          disabled={!ready || inputLocked}
+          readOnly={readOnly}
           rows={1}
-          placeholder={prediction.isPresented ? '' : prompt}
+          placeholder={prediction.isPresented && !readOnly ? '' : prompt}
           aria-label={prompt}
           title={sendHint}
           aria-invalid={tooLong}
@@ -213,18 +224,18 @@ export function BotComposer({
       <div className="bot-composer-bar">
         <div className="bot-composer-leading">
           <button type="button" className="bot-attach-button" aria-label={i18n.t('projectAgent.chat.attach')}
-            title={i18n.t('projectAgent.chat.attach')} disabled={!ready} onClick={() => fileInput.current?.click()}><PeerIcon name="plus" size={18} /></button>
+            title={i18n.t('projectAgent.chat.attach')} disabled={!ready || inputLocked} onClick={() => fileInput.current?.click()}><PeerIcon name="plus" size={18} /></button>
           {!modelControls ? <p>{sendHint}</p> : null}
           {permissionControls?.(setPermissionSaving)}
           {branchPill}
         </div>
         <div className="bot-composer-actions">
-          {waitingForModel ? <span className="bot-model-wait" id={modelWaitId} role="status">
+          {showModelWait ? <span className="bot-model-wait" id={modelWaitId} role="status">
             {i18n.t('globalBot.connect.waiting')}
           </span> : null}
           {modelControls}
           {generating ? <button type="button" className="bot-stop-response" disabled={stopping} title={`${i18n.t('projectAgent.chat.stopHint')} (${displayShortcut(FIXED_SHORTCUTS.stop)})`} aria-label={i18n.t(stopping ? 'projectAgent.chat.stopping' : 'projectAgent.chat.stop')} onClick={onStop}><PeerIcon name="stop" size={15} /></button> : null}
-          {!generating || hasContent ? <button type="submit" disabled={!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.reading || modelUpdating || permissionSaving} aria-label={i18n.t('projectAgent.chat.send')} title={i18n.t(waitingForModel ? 'globalBot.connect.waiting' : 'projectAgent.chat.send')} aria-describedby={waitingForModel ? modelWaitId : undefined}><PeerIcon name="send" size={17} /></button> : null}
+          {!generating || hasContent ? <button type="submit" disabled={!ready || showModelWait || inputLocked || resourceRecipientChanged || !hasContent || tooLong || uploads.reading || modelUpdating || permissionSaving} aria-label={i18n.t('projectAgent.chat.send')} title={i18n.t(showModelWait ? 'globalBot.connect.waiting' : 'projectAgent.chat.send')} aria-describedby={showModelWait ? modelWaitId : undefined}><PeerIcon name="send" size={17} /></button> : null}
         </div>
       </div>
     </form>
