@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createWorkPanelGitRead } from '@peer-agent/runtime-node/git-read';
 import { presentWorkPanelGit, summarizeWorkPanelGit } from './work-panel-git-status.mjs';
@@ -83,12 +83,53 @@ function defaultBranch(repo) {
   return optionalGit(repo.directory, ['symbolic-ref', '--quiet', `${REMOTE}origin/HEAD`], repo);
 }
 
-async function availableBranches(repo) {
-  const output = await runGit(repo.directory, ['for-each-ref', '--format=%(refname)%09%(symref)', LOCAL, REMOTE], repo);
+async function listRefs(repo) {
+  const output = await runGit(repo.directory, ['for-each-ref', '--format=%(refname)%09%(committerdate:unix)%09%(symref)', LOCAL, REMOTE], repo);
   return output.split('\n').flatMap(line => {
-    const [ref, symbolic] = line.split('\t');
-    return ref && !symbolic ? [ref] : [];
+    if (!line) return [];
+    const [ref, date, symbolic] = line.split('\t');
+    if (!ref || symbolic) return [];
+    const kind = ref.startsWith(LOCAL) ? 'local' : ref.startsWith(REMOTE) ? 'remote' : '';
+    if (!kind) return [];
+    const committerDate = Number(date);
+    return [{ ref, name: refLabel(ref), kind, committerDate: Number.isFinite(committerDate) ? committerDate : 0 }];
   });
+}
+
+async function availableBranches(repo) {
+  return (await listRefs(repo)).map(row => row.ref);
+}
+
+function basesFile(home, workspaceId) {
+  return home && isScopeKey(workspaceId) ? join(home, 'projects', workspaceId, 'git-default-bases.json') : '';
+}
+
+async function readBases(home, workspaceId) {
+  const file = basesFile(home, workspaceId);
+  if (!file) return {};
+  try {
+    const raw = await readFile(file, 'utf8');
+    if (raw.length > 65536) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed?.schemaVersion !== 1 || !parsed.bases || typeof parsed.bases !== 'object' || Array.isArray(parsed.bases)) return {};
+    const bases = {};
+    for (const [key, value] of Object.entries(parsed.bases)) {
+      if ((key === '.' || isChildRepoKey(key)) && isSafeRef(value)) bases[key] = value;
+    }
+    return bases;
+  } catch { return {}; }
+}
+
+async function writeBase(home, workspaceId, repoKey, baseRef) {
+  const file = basesFile(home, workspaceId);
+  if (!file) throw fail('resource_unavailable');
+  const bases = await readBases(home, workspaceId);
+  if (Object.keys(bases).length >= 32 && !Object.hasOwn(bases, repoKey)) throw fail('git_unavailable');
+  bases[repoKey] = baseRef;
+  await mkdir(join(home, 'projects', workspaceId), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  await writeFile(temp, `${JSON.stringify({ schemaVersion: 1, bases })}\n`);
+  await rename(temp, file);
 }
 
 async function resolveCommit(repo, ref) {
@@ -167,7 +208,7 @@ function remember(cache, key, value) {
 /** @typedef {import('@peer-agent/protocol').BotGitMutation} BotGitMutation */
 
 export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMutation,
-  scopeRevision = () => '', clock = Date.now }) {
+  scopeRevision = () => '', clock = Date.now, dataHome = '' }) {
   if (typeof withUserDirectoryMutation !== 'function') throw new TypeError('Git mutation requires resource admission');
   const readStatus = createWorkPanelGitRead({ timeoutMs: 3000, maxBytes: 512 * 1024 });
   const mutations = new Set();
@@ -364,7 +405,9 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
         return [{ repoKey: repo.repoKey, name: repo.name, ...observation.overview }];
       });
       if (repositories.length && !repos.length) return { ok: false, code: fallbackError };
-      return { ok: true, mode: !repos.length ? 'none' : repos[0].repoKey === '.' ? 'single' : 'multi', repos };
+      const bases = await readBases(dataHome, payload.workspaceId);
+      return { ok: true, mode: !repos.length ? 'none' : repos[0].repoKey === '.' ? 'single' : 'multi', repos,
+        ...(Object.keys(bases).length ? { defaultBases: bases } : {}) };
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
@@ -391,13 +434,14 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
     try {
       const { root, assertCurrent } = await scope(payload, 'repoKey');
       const repo = await repository(root, payload.repoKey);
-      const [refs, branch, defaultRef] = await Promise.all([
-        availableBranches(repo), optionalGit(repo.directory, ['symbolic-ref', '--quiet', 'HEAD'], repo), defaultBranch(repo),
+      const [listed, branch, defaultRef] = await Promise.all([
+        listRefs(repo), optionalGit(repo.directory, ['symbolic-ref', '--quiet', 'HEAD'], repo), defaultBranch(repo),
       ]);
       await assertCurrent();
       return { ok: true, current: refLabel(branch), defaultRef: refLabel(defaultRef),
-        localBranches: refs.filter(ref => ref.startsWith(LOCAL)).map(refLabel),
-        remoteBranches: refs.filter(ref => ref.startsWith(REMOTE)).map(refLabel) };
+        localBranches: listed.filter(row => row.kind === 'local').map(row => row.name),
+        remoteBranches: listed.filter(row => row.kind === 'remote').map(row => row.name),
+        candidates: listed.map(({ name, kind, committerDate }) => ({ name, kind, committerDate })) };
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
@@ -457,7 +501,22 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
-  return { overview, branches, readGitStatus, containsDocumentWorktree,
+  /** @returns {Promise<import('@peer-agent/protocol').BotGitSetBaseResult>} */
+  async function setDefaultBase(payload) {
+    try {
+      const { root, assertCurrent } = await scope(payload, 'repoKey', 'baseRef');
+      if (!isSafeRef(payload.baseRef)) throw fail('invalid_start_point');
+      const repo = await repository(root, payload.repoKey);
+      const listed = await listRefs(repo);
+      const hit = listed.find(row => row.name === payload.baseRef || row.ref === payload.baseRef);
+      if (!hit || !await resolveCommit(repo, hit.ref)) throw fail('invalid_start_point');
+      await assertCurrent();
+      await writeBase(dataHome, payload.workspaceId, payload.repoKey, hit.name);
+      return { ok: true, baseRef: hit.name };
+    } catch (error) { return { ok: false, code: operationError(error) }; }
+  }
+
+  return { overview, branches, readGitStatus, containsDocumentWorktree, setDefaultBase,
     invalidateWorkspace(workspaceId) {
       const previous = scopes.get(workspaceId);
       if (previous) invalidate(previous.root);

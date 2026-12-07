@@ -735,25 +735,39 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
     )
     .await;
     assert_eq!(sent["ok"], true, "{sent}");
+    let unexpected_snapshot = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let record_unexpected = unexpected_snapshot.clone();
     let ticket = timeout(Duration::from_secs(8), async {
         loop {
             let reply = remote(&mut channel, &mut wire, RemoteRequest::SyncSnapshot).await;
-            let RemoteResponse::Snapshot(snapshot) = reply else {
-                panic!("no approval snapshot")
-            };
-            if let Some(approval) = snapshot.entities.into_iter().find_map(|row| match row {
-                D3Entity::Approval(approval) if approval.workspace_id == workspace => {
-                    Some(approval)
+            if let RemoteResponse::Snapshot(snapshot) = reply {
+                if let Some(approval) = snapshot.entities.into_iter().find_map(|row| match row {
+                    D3Entity::Approval(approval) if approval.workspace_id == workspace => {
+                        Some(approval)
+                    }
+                    _ => None,
+                }) {
+                    return approval;
                 }
-                _ => None,
-            }) {
-                break approval;
+            } else if let Ok(mut recorded) = record_unexpected.lock() {
+                *recorded = serde_json::to_string(&reply).unwrap_or_default();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("waiting for the real approval");
+    .unwrap_or_else(|_| {
+        let last = unexpected_snapshot
+            .lock()
+            .ok()
+            .map(|recorded| recorded.clone())
+            .filter(|recorded| !recorded.is_empty());
+        panic!(
+            "waiting for the real approval{}",
+            last.map(|reply| format!("; last non-snapshot reply: {reply}"))
+                .unwrap_or_default()
+        )
+    });
     let pushed = remote(
         &mut channel,
         &mut wire,

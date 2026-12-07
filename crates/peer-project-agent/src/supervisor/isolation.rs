@@ -291,9 +291,22 @@ impl SessionSupervisor {
             let target_repo = target_repo
                 .or_else(|| prior["repoKey"].as_str())
                 .or_else(|| prior["isolationDiagnostic"]["repoInput"].as_str());
-            let base_ref = base_ref
+            let recorded = base_ref
                 .or_else(|| prior["pendingBaseRef"].as_str())
-                .or_else(|| prior["baseRef"].as_str());
+                .or_else(|| prior["baseRef"].as_str())
+                .map(str::trim)
+                .filter(|reference| !reference.is_empty());
+            let stored = if recorded.is_none() {
+                crate::git_baselines::read_repo_default_base(
+                    &self.data_home,
+                    &workspace_id,
+                    target_repo.unwrap_or("."),
+                )
+            } else {
+                None
+            };
+            let chosen = recorded.map(str::to_owned).or(stored);
+            let base_ref = chosen.as_deref();
             let base = review_commit
                 .or_else(|| prior["pendingReviewCommit"].as_str())
                 .map_or(Baseline::Named(base_ref), Baseline::Frozen);
