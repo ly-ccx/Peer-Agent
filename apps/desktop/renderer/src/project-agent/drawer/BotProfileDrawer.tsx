@@ -154,7 +154,12 @@ export function BotProfileDrawer({
     // Restore its current footer, rather than a detached streaming button.
     if (inspect?.replyId && !triggerRef.current?.isConnected) {
       const replyId = bodyRef.current?.querySelector<HTMLElement>('[data-reply-id]')?.dataset.replyId;
-      if (replyId) triggerRef.current = document.querySelector<HTMLButtonElement>(`#${CSS.escape(`bot-msg-${replyId}`)} .bot-reply-context > button`);
+      const root = replyId
+        ? document.getElementById(`bot-msg-${replyId}`)?.closest<HTMLElement>('.bot-reply, .bot-system')
+        : null;
+      // A finished reply replaces the streaming footer with the action bar.
+      const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button');
+      triggerRef.current = footer ?? null;
       if (!triggerRef.current) {
         triggerRef.current = document.querySelector<HTMLElement>('.bot-thread');
         if (triggerRef.current) triggerRef.current.tabIndex = -1;
