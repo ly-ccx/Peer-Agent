@@ -890,12 +890,15 @@ async fn d3_live_approval_binds_revision_and_nonce_and_stop_cancels_the_running_
         "Core did not confirm the direct turn was stopped: {}",
         serde_json::to_string(&response).unwrap()
     );
+    let acknowledged_after = start.elapsed();
     timeout_at(
         start + Duration::from_millis(500),
         model.disconnected.notified(),
     )
     .await
-    .expect("fixture HTTP stream did not close after Stop");
+    .unwrap_or_else(|_| {
+        panic!("fixture HTTP stream did not close after Stop (Core ack in {acknowledged_after:?})")
+    });
     let elapsed = start.elapsed();
     assert!(elapsed <= Duration::from_millis(500), "{elapsed:?}");
     println!(

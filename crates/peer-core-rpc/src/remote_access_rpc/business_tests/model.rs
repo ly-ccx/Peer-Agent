@@ -4,7 +4,7 @@ use peer_runtime::model::{
     ModelConfig, NativeModel,
     wire::{ChatDialect, GenerationOptions, Wire},
 };
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read, Write};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -97,13 +97,19 @@ impl FixtureModel {
                                     body.len(),
                                 );
                                 socket.write_all(response.as_bytes()).await.unwrap();
-                                let mut buffer = [0;1];
-                                let closed = socket.read(&mut buffer).await;
-                                if matches!(closed, Ok(0)) || closed.is_err_and(|error| {
-                                    matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
-                                }) {
-                                    on_disconnect.notify_one();
-                                }
+                                // An external streaming provider has its own socket loop.
+                                // Keep it independent of Core's test reactor on Windows.
+                                let socket = socket.into_inner().into_std().unwrap();
+                                tokio::task::spawn_blocking(move || {
+                                    let closed = wait_for_peer_disconnect(socket);
+                                    if matches!(closed, Ok(0)) || closed.as_ref().is_err_and(|error| {
+                                        matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe)
+                                    }) {
+                                        on_disconnect.notify_one();
+                                    } else {
+                                        eprintln!("fixture SSE peer did not disconnect: {closed:?}");
+                                    }
+                                }).await.unwrap();
                                 return;
                             }
                             let packet = json!({"id":"fixture-write","choices":[{
@@ -128,6 +134,27 @@ impl FixtureModel {
             loader,
             disconnected,
             task,
+        }
+    }
+}
+
+fn wait_for_peer_disconnect(mut socket: std::net::TcpStream) -> io::Result<usize> {
+    socket.set_nonblocking(false)?;
+    let heartbeat = Duration::from_millis(25);
+    socket.set_read_timeout(Some(heartbeat))?;
+    socket.set_write_timeout(Some(heartbeat))?;
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let mut byte = [0; 1];
+    loop {
+        match socket.read(&mut byte) {
+            Err(error)
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                    && std::time::Instant::now() < deadline =>
+            {
+                // SSE comments keep the stream live without adding model deltas.
+                socket.write_all(b"8\r\n: ping\n\n\r\n")?;
+            }
+            result => return result,
         }
     }
 }
