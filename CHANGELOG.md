@@ -13,6 +13,7 @@ All notable changes to Peer Agent are tracked here.
 - 电脑操控加入单窗口白名单、敏感应用保护、浏览器优先路由和全局急停（`⌘⇧.` / `Ctrl+Shift+.`）。默认关闭，执行助手待实机验收。
 - 原生 iOS 与 Android Beta 通过共享 Rust 内核同步对话、审批及运行状态。桌面远程访问默认关闭，启用后支持扫码配对、端到端加密直连或可选中继，以及设备吊销。配对目标为 3 秒。真机硬件、完整线程级离线发送和正式 APNs/FCM 投递待后续验证或交付。
 - 恢复 OpenCode Go 三个额度窗口，改进配置锁恢复与重试，修复 Windows 主题保存冲突。同步双语 README、官网指南和站点更新日志。
+- Item #221、#578。受阻回复中的「核查工作区保护」支持分批确认并释放可安全解除的旧目录 Claim，保留结果未知的调用。
 
 ### Highlights (English)
 
@@ -23,6 +24,7 @@ All notable changes to Peer Agent are tracked here.
 - Computer Use adds a single-window allowlist, sensitive-app protection, browser-first routing and a global emergency stop (`⌘⇧.` / `Ctrl+Shift+.`). It is off by default while the helper awaits physical-machine acceptance.
 - Native iOS and Android betas use a shared Rust core for conversations, approvals and run state. Desktop Remote Access is off by default. Once enabled it supports QR pairing, end-to-end encrypted direct or optional relayed connections, and device revocation. Pairing targets three seconds. Hardware acceptance, full per-thread offline sending and production APNs/FCM delivery are pending.
 - Restore three OpenCode Go quota windows, improve configuration-lock recovery and retry, and fix Windows theme saves. Update the bilingual README, website guide and website changelog.
+- Item #221, #578. Use **Review workspace protection** on a blocked reply to confirm and release eligible old directory claims in batches. Calls with unknown outcomes remain on record.
 
 ## 0.1.0-rc.53 - 2026-12-06
 
