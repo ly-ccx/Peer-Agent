@@ -76,6 +76,15 @@ test('keeps neutral focus and preserves independent status and selection marks',
   assert.deepEqual(checkUiSource('view.css', source), []);
 });
 
+test('rejects strokes on segmented tracks and active segments', () => {
+  for (const source of [
+    '.appearance-segmented button.active { border: 1px solid var(--chrome-keycap-border); }',
+    '.mcp-segment__btn.is-active { border-color: var(--chrome-hairline); border-style: solid; border-width: 1px; }',
+    '.workbench-diff-segmented { border: 1px solid transparent; }',
+  ]) assert.match(checkUiSource('view.css', source)[0], /solid fill without a stroke/);
+  assert.deepEqual(checkUiSource('view.css', '.appearance-segmented button.active { border: none; background: var(--segment-active-bg); }'), []);
+});
+
 test('rejects visible borders on menu items, quiet actions and audited badges', () => {
   for (const [selector, declaration] of [
     ['.llm-catalog-item.is-selected', 'border-color: var(--chrome-hairline)'],

@@ -903,8 +903,9 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   z-index: -1;
   inset: 3px auto 3px 3px;
   width: calc((100% - 6px) / var(--segment-count, 1));
-  background: var(--paper-sheet);
-  border: 1px solid transparent;
+  background: var(--segment-active-bg);
+  border: none;
+  box-shadow: var(--segment-active-shadow);
   border-radius: calc(var(--ui-radius-control) - 3px);
   transform: translateX(calc(var(--segment-index, 0) * 100%));
   transition: transform var(--za-motion-fast) var(--za-ease-standard);

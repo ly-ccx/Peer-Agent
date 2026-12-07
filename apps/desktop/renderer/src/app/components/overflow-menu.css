@@ -30,28 +30,53 @@
   flex-direction: column;
   padding: 4px;
   border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-control);
-  background: var(--paper-sheet);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-raised);
+  box-shadow: var(--shadow-popover);
 }
 .pa-overflow-menu button {
   display: block;
   width: 100%;
   text-align: left;
-  padding: var(--space-2) var(--space-3);
+  padding: 7px 10px;
   border: 0;
-  border-radius: var(--ui-radius-control);
+  border-radius: var(--ui-radius-chip);
   background: transparent;
+  box-shadow: none;
   color: var(--graphite-base);
   font-size: 0.78rem;
   cursor: pointer;
   white-space: nowrap;
 }
-.pa-overflow .pa-overflow-menu button[role="menuitem"]:focus-visible { outline: none; }
-.pa-overflow-menu button:is(:hover, :focus-visible):not(:disabled) {
-  background: var(--chrome-hover);
+/* Beat ancestor button frames such as .llm-group-actions button and .ws-dialog button. */
+.pa-overflow-menu > button[role='menuitem'] {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  border-radius: var(--ui-radius-chip);
+  padding: 7px 10px;
+  width: 100%;
+  text-align: left;
 }
-.pa-overflow-menu button.danger {
+.pa-overflow .pa-overflow-menu button[role="menuitem"]:focus-visible { outline: none; }
+.pa-overflow-menu > button[role='menuitem']:focus:not(:focus-visible) { outline: none; }
+.pa-overflow-menu button:is(:hover, :focus-visible):not(:disabled),
+.pa-overflow-menu > button[role='menuitem']:is(:hover, :focus-visible):not(:disabled) {
+  border: 0;
+  box-shadow: none;
+  background: var(--menu-item-hover);
+}
+.pa-overflow-menu button.danger,
+.pa-overflow-menu > button[role='menuitem'].danger {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--state-danger);
+}
+.pa-overflow-menu > button[role='menuitem'].danger:is(:hover, :focus-visible):not(:disabled) {
+  border: 0;
+  box-shadow: none;
+  background: var(--menu-item-hover);
   color: var(--state-danger);
 }
 .pa-overflow-menu button:disabled {

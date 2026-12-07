@@ -317,13 +317,13 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 .ws-paper > section {
   margin-block: 20px;
 }
-.ws-paper button:where(:not(.peer-switch)),
-.ws-bot-rules button:not(.matter-text-button),
-.ws-actions button,
-.ws-dialog button,
-.ws-composer button,
-.ws-line button,
-.ws-events > button,
+.ws-paper button:where(:not(.peer-switch)):not([role='menuitem']),
+.ws-bot-rules button:not(.matter-text-button):not([role='menuitem']),
+.ws-actions button:not([role='menuitem']),
+.ws-dialog button:not([role='menuitem']),
+.ws-composer button:not([role='menuitem']),
+.ws-line button:not([role='menuitem']),
+.ws-events > button:not([role='menuitem']),
 .ws-origin {
   border: 1px solid var(--chrome-hairline);
   background: var(--paper-raised);

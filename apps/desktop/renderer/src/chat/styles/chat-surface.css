@@ -3776,14 +3776,15 @@
   animation: motion-enter-rise var(--za-motion-fast) var(--za-ease-out) both;
 }
 
-.chat-header-menu-item {
+.chat-header-menu .chat-header-menu-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border: none;
-  border-radius: var(--ui-radius-row);
+  box-shadow: none;
+  border-radius: var(--ui-radius-chip);
   background: transparent;
   color: var(--graphite-base);
   font-size: 0.78rem;
@@ -3792,8 +3793,10 @@
   transition: background var(--za-motion-fast);
 }
 
-.chat-header-menu-item:hover {
-  background: var(--chrome-hover);
+.chat-header-menu .chat-header-menu-item:hover {
+  border: none;
+  box-shadow: none;
+  background: var(--menu-item-hover);
 }
 
 .chat-header-menu-item:disabled {
@@ -3805,8 +3808,10 @@
   color: var(--state-danger);
 }
 
-.chat-header-menu-item.danger:hover {
-  background: var(--state-error-bg, rgba(220, 38, 38, 0.06));
+.chat-header-menu .chat-header-menu-item.danger:hover {
+  border: none;
+  box-shadow: none;
+  background: var(--menu-item-hover);
 }
 
 .chat-header-menu-item-label {
@@ -4328,14 +4333,15 @@ button.chat-header-cap-item:focus-visible {
 }
 
 /* 模型项 */
-.pa-cascading-item {
+:is(.pa-cascading-menu-panel, .pa-cascading-submenu) .pa-cascading-item {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border: none;
-  border-radius: var(--ui-radius-control-compact);
+  box-shadow: none;
+  border-radius: var(--ui-radius-chip);
   background: transparent;
   color: var(--graphite-base);
   font-size: 0.76rem;
@@ -4345,9 +4351,11 @@ button.chat-header-cap-item:focus-visible {
   transition: background var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard);
 }
 
-.pa-cascading-item:hover:not(.disabled),
-.pa-cascading-item.active:not(.disabled) {
-  background: var(--chrome-sunken);
+:is(.pa-cascading-menu-panel, .pa-cascading-submenu) .pa-cascading-item:hover:not(.disabled),
+:is(.pa-cascading-menu-panel, .pa-cascading-submenu) .pa-cascading-item.active:not(.disabled) {
+  border: none;
+  box-shadow: none;
+  background: var(--menu-item-hover);
 }
 
 /* 未配置 Key 的模型：置灰不可选 */

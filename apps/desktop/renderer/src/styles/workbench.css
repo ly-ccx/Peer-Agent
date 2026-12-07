@@ -641,10 +641,10 @@
   .workbench-diff-segmented {
     display: inline-flex;
     align-items: center;
-    padding: 2px;
+    padding: 3px;
     gap: 2px;
-    background: var(--control-fill);
-    border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
+    background: var(--segment-track);
+    border: none;
     border-radius: var(--ui-radius-control);
     -webkit-app-region: no-drag;
   }
@@ -653,8 +653,9 @@
     font-size: var(--ui-font-meta, 12px);
     color: var(--graphite-mute);
     background: transparent;
-    border: 1px solid transparent;
-    border-radius: var(--ui-radius-chip);
+    border: none;
+    box-shadow: none;
+    border-radius: calc(var(--ui-radius-control) - 3px);
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--za-motion-fast), color var(--za-motion-fast);
@@ -663,10 +664,10 @@
     color: var(--graphite-base);
   }
   .workbench-diff-segment.is-active {
-    color: var(--graphite-base);
-    background: var(--ui-surface-raised, var(--paper-raised));
-    border-color: var(--ui-border-subtle, var(--chrome-hairline));
-    box-shadow: none;
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    border: none;
+    box-shadow: var(--segment-active-shadow);
   }
   .workbench-diff-segment:focus-visible {
     outline: var(--ui-focus-width) solid var(--ui-focus-color);
@@ -1252,23 +1253,26 @@
     background: var(--paper-raised);
     box-shadow: var(--ui-shadow-menu, 0 8px 28px rgba(0, 0, 0, 0.12));
   }
-  .browser-overflow-item {
+  .browser-overflow-menu .browser-overflow-item {
     display: flex;
     width: 100%;
     align-items: center;
     gap: 8px;
     min-height: 32px;
-    padding: 6px 10px;
+    padding: 7px 10px;
     border: none;
-    border-radius: var(--ui-radius-control);
+    box-shadow: none;
+    border-radius: var(--ui-radius-chip);
     background: transparent;
     color: var(--graphite-base);
     font-size: var(--ui-font-control, 13px);
     text-align: left;
     cursor: pointer;
   }
-  .browser-overflow-item:hover:not(:disabled) {
-    background: var(--ui-surface-hover, var(--chrome-hover));
+  .browser-overflow-menu .browser-overflow-item:hover:not(:disabled) {
+    border: none;
+    box-shadow: none;
+    background: var(--menu-item-hover);
   }
   .browser-overflow-item:disabled {
     opacity: 0.45;
