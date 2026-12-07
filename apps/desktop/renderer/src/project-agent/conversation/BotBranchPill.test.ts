@@ -144,6 +144,8 @@ test('an active managed worktree opens its task and the popover cannot switch th
   assert.match(body, /正在运行的工作树/);
   assert.match(body, /默认起点基线/);
   assert.match(body, /不改动主工作区当前分支/);
+  assert.match(body, /平台托管隔离/);
+  assert.doesNotMatch(body, /ADR 144/);
   assert.doesNotMatch(body, /新分支名|新建并切换|本地分支/);
   click(view.render().find(element => element.props.className === 'bot-worktree-row'));
   assert.deepEqual(view.opened, ['task-1']);
@@ -161,4 +163,20 @@ test('an active managed worktree opens its task and the popover cannot switch th
   assert.deepEqual(view.switches, []);
   assert.equal(view.render().find(element => element.props.className === 'bot-baseline-row')?.props['aria-expanded'], false);
   view.dismiss();
+});
+
+test('active worktree status stays on one line and the footer does not name an ADR', () => {
+  const css = readFileSync(new URL('../styles/bot-branch-pill.css', import.meta.url), 'utf8');
+  const side = css.match(/\.bot-worktree-side\s*\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(side, /display:\s*inline-flex/);
+  assert.match(side, /align-items:\s*center/);
+  assert.match(side, /flex-shrink:\s*0/);
+  assert.match(side, /gap:\s*4px/);
+  assert.match(side, /white-space:\s*nowrap/);
+  assert.match(css, /\.bot-worktree-copy\s*\{[^}]*min-width:\s*0/);
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  assert.equal(zh.t('projectAgent.git.footAdr'), '平台托管隔离');
+  assert.equal(en.t('projectAgent.git.footAdr'), 'Managed isolation');
+  assert.doesNotMatch(`${zh.t('projectAgent.git.footAdr')}\n${en.t('projectAgent.git.footAdr')}`, /ADR\s*144/);
 });

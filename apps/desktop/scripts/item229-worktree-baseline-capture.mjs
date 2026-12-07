@@ -162,6 +162,28 @@ try {
           boxShadow: popoverStyle.boxShadow,
         },
         focusColor: getComputedStyle(document.documentElement).getPropertyValue('--ui-focus-color').trim(),
+        changeLine: (() => {
+          const side = document.querySelector('.bot-worktree-side');
+          const label = side?.querySelector('span');
+          const icon = side?.querySelector('svg');
+          if (!side || !label || !icon) return null;
+          const labelBox = label.getBoundingClientRect();
+          const iconBox = icon.getBoundingClientRect();
+          const sideStyle = getComputedStyle(side);
+          const centerDelta = Math.abs((labelBox.top + labelBox.height / 2) - (iconBox.top + iconBox.height / 2));
+          const textLines = label.getClientRects().length;
+          return {
+            text: label.textContent,
+            textLines,
+            whiteSpace: sideStyle.whiteSpace,
+            display: sideStyle.display,
+            flexShrink: sideStyle.flexShrink,
+            labelHeight: labelBox.height,
+            iconHeight: iconBox.height,
+            centerDelta,
+            singleLineSameHeight: textLines === 1 && centerDelta <= 1 && iconBox.left >= labelBox.right - 1 && iconBox.top < labelBox.bottom,
+          };
+        })(),
         rects: {
           popover: popover.getBoundingClientRect().toJSON(),
           trigger: button.getBoundingClientRect().toJSON(),
@@ -175,7 +197,8 @@ try {
     assert.match(measured.text, /正在运行的工作树/);
     assert.match(measured.text, /默认起点基线/);
     assert.match(measured.text, /不改动主工作区当前分支/);
-    assert.match(measured.text, /ADR 144 托管隔离/);
+    assert.match(measured.text, /平台托管隔离/);
+    assert.doesNotMatch(measured.text, /ADR 144/);
     assert.equal(measured.calls.length, 0);
     assert.equal(triggerDefault.height, '28px');
     assert.equal(triggerDefault.borderRadius, '8px');
@@ -194,6 +217,10 @@ try {
       assert.match(triggerDefault.text, /1 个工作树/);
       assert.equal(triggerDefault.liveDot, true);
       assert.match(measured.text, /6 处改动/);
+      assert.equal(measured.changeLine?.text, '6 处改动');
+      assert.equal(measured.changeLine?.singleLineSameHeight, true);
+      assert.equal(measured.changeLine?.textLines, 1);
+      assert.ok(measured.changeLine.centerDelta <= 1);
       assert.match(measured.text, /1 个托管隔离/);
     } else {
       assert.match(triggerDefault.text, /2 个仓库/);
@@ -236,7 +263,10 @@ try {
     '',
   ];
   for (const row of evidence) {
-    lines.push(`### ${row.name}`, '', `- SHA-256: \`${row.sha256}\``, `- 主题: \`${row.theme}\`，窗口可见: \`${row.visibility.visible}\`，窗口聚焦: \`${row.visibility.focused}\``, `- 触发器默认文案: \`${row.triggerDefault.text.replaceAll('\n', ' ')}\``, `- 触发器默认计算样式: height \`${row.triggerDefault.height}\`，radius \`${row.triggerDefault.borderRadius}\`，border \`${row.triggerDefault.borderTopWidth}\`，background \`${row.triggerDefault.backgroundColor}\`，font \`${row.triggerDefault.fontSize}\` / \`${row.triggerDefault.fontWeight}\``, `- 展开后触发器: height \`${row.trigger.height}\`，border \`${row.trigger.borderTopWidth}\`，background \`${row.trigger.backgroundColor}\``, `- 搜索框计算样式: outline \`${row.search.outlineStyle}\` \`${row.search.outlineWidth}\`，border \`${row.search.borderTopWidth}\`，shadow layers \`${row.search.shadowLayers}\`，box-shadow \`${row.search.boxShadow}\``, `- 焦点色 token: \`${row.focusColor}\``, `- 弹窗 radius \`${row.popover.borderRadius}\`，background \`${row.popover.backgroundColor}\`，shadow \`${row.popover.boxShadow}\``, `- 截图像素: ${row.clip.width * 2}×${row.clip.height * 2}`, `- checkout/create 调用: ${row.calls.length}`, '');
+    const changeLine = row.changeLine
+      ? `6 处改动与箭头单行同高: \`${row.changeLine.singleLineSameHeight}\`（textLines \`${row.changeLine.textLines}\`，centerDelta \`${row.changeLine.centerDelta}\`，label \`${row.changeLine.labelHeight}px\`，icon \`${row.changeLine.iconHeight}px\`，white-space \`${row.changeLine.whiteSpace}\`）`
+      : '6 处改动与箭头单行同高: 本帧无活跃工作树行';
+    lines.push(`### ${row.name}`, '', `- SHA-256: \`${row.sha256}\``, `- 主题: \`${row.theme}\`，窗口可见: \`${row.visibility.visible}\`，窗口聚焦: \`${row.visibility.focused}\``, `- 触发器默认文案: \`${row.triggerDefault.text.replaceAll('\n', ' ')}\``, `- 触发器默认计算样式: height \`${row.triggerDefault.height}\`，radius \`${row.triggerDefault.borderRadius}\`，border \`${row.triggerDefault.borderTopWidth}\`，background \`${row.triggerDefault.backgroundColor}\`，font \`${row.triggerDefault.fontSize}\` / \`${row.triggerDefault.fontWeight}\``, `- 展开后触发器: height \`${row.trigger.height}\`，border \`${row.trigger.borderTopWidth}\`，background \`${row.trigger.backgroundColor}\``, `- 搜索框计算样式: outline \`${row.search.outlineStyle}\` \`${row.search.outlineWidth}\`，border \`${row.search.borderTopWidth}\`，shadow layers \`${row.search.shadowLayers}\`，box-shadow \`${row.search.boxShadow}\``, `- 焦点色 token: \`${row.focusColor}\``, `- 弹窗 radius \`${row.popover.borderRadius}\`，background \`${row.popover.backgroundColor}\`，shadow \`${row.popover.boxShadow}\``, `- ${changeLine}`, `- 弹窗全文不含 ADR 144: \`${!row.text.includes('ADR 144')}\``, `- 截图像素: ${row.clip.width * 2}×${row.clip.height * 2}`, `- checkout/create 调用: ${row.calls.length}`, '');
   }
   writeFileSync(`${output}/evidence.md`, `${lines.join('\n')}\n`);
   console.log(evidence.map(row => `${row.name} ${row.sha256}`).join('\n'));
