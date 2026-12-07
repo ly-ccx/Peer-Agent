@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MatterSummary } from '@peer-agent/protocol';
-import { MatterBadge } from '../matter/MatterPrimitives';
+import { deriveMatterDisplayState, matterDisplayKey } from '../state/matterDisplayState';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
 import { MatterLedgerControls } from '../matter/MatterLedgerControls';
 import { useMatterList } from '../matter/matterState';
@@ -33,7 +33,7 @@ interface BoardActions {
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
 export function BotWorkPanel({ workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
-  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, children, onCloseMatterPane, onRevealWorkPanel, ...actions }: BoardActions & {
+  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, children, onCloseMatterPane, onRevealWorkPanel, matterDetail, matterDetailFull = false, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly suppressed?: boolean;
   readonly covered?: boolean;
@@ -56,6 +56,8 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   readonly onRefreshWork: () => Promise<void>;
   readonly obligationGrants: readonly ObligationGrantView[];
   readonly children: ReactNode;
+  readonly matterDetail?: ReactNode;
+  readonly matterDetailFull?: boolean;
 }) {
   const switchSlot = useBotSwitchSlot(workspaceId);
   const id = useId();
@@ -111,7 +113,9 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const current = [...groups.needsYou, ...groups.doing];
   const activeMatters = current.filter(row => row.matterId);
   const otherCurrent = current.filter(row => !row.matterId);
-  const open = !suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true);
+  const matterPhase = matterDetail ? (matterDetailFull ? 'full' : 'detail') : 'overview';
+  const detailOpen = matterPhase !== 'overview';
+  const open = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
   const chooseOpen = (value: boolean) => {
     if (wide && onWidePreference) onWidePreference(value);
     else setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: value }));
@@ -255,15 +259,20 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
         returning.current = null;
         close();
         onCloseMatterPane?.();
-      } else if (open) close();
+      } else if (open) {
+        if (detailOpen) onCloseMatterPane?.();
+        close();
+      }
       else { onRevealWorkPanel?.(); explicitFocus.current = true; chooseOpen(true); }
     }}><PeerIcon name="listPanel" size={14} />{activeMatters.length ? <span className="bot-work-panel-notice" aria-hidden="true" /> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
-      data-motion-open={open} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
+      data-motion-open={open} data-matter-phase={matterPhase} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }
       }}>
+      <div className="bot-work-panel-stack">
+      <div className="bot-work-panel-view is-overview" inert={detailOpen || undefined} aria-hidden={detailOpen || undefined}>
       <header className="bot-work-panel-head">
         <div className="bot-work-panel-heading">
           <PeerIcon name="listPanel" size={15} />
@@ -310,13 +319,21 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
           renderClassic={query => !global && workspacePath && <ClassicWorkHistory workspaceId={workspaceId}
             workspacePath={workspacePath} query={query} i18n={i18n} />} />
       </div>
+      </div>
+      <div className="bot-work-panel-view is-detail" inert={!detailOpen || undefined} aria-hidden={!detailOpen || undefined}>
+        {matterDetail}
+      </div>
+      </div>
     </aside>;
-  return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
+  return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide} data-matter-phase={matterPhase}>
     {(!suppressed || onCloseMatterPane) && (headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>)}
     <div className="bot-work-primary">
       {!selectedMatterId && !selectedSessionId && !suppressed && (matters.value?.needsYou.length || matters.value?.active.length) ? <div className="ws-matter-capsules">
-        {[...matters.value!.needsYou,...matters.value!.active].map(matter => <button key={matter.matterId} className="matter-chip" onClick={() => onOpenMatter({ ...matter, focusDecision: matter.needsYou })}>
-          <CraftedObjectIcon kind="matter" size={15} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> <PeerIcon name="chevronRight" size={12} /></button>)}
+        {[...matters.value!.needsYou,...matters.value!.active].map(matter => {
+          const display = deriveMatterDisplayState(matter);
+          return <button key={matter.matterId} className="matter-chip" data-status={display} onClick={() => onOpenMatter({ ...matter, focusDecision: display === 'attention' })}>
+            <CraftedObjectIcon kind="matter" size={15} />#{matter.number} {matter.title} · <span data-status={display}>{i18n.t(matterDisplayKey(display))}</span> <PeerIcon name="chevronRight" size={12} /></button>;
+        })}
       </div> : null}{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}

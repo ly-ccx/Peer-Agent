@@ -2,13 +2,14 @@ use super::*;
 use crate::{SessionSupervisor, provider::TurnExecutionState};
 use peer_protocol::memory::MemoryRef;
 
-pub(crate) const CAPABILITIES: [&str; 6] = [
+pub(crate) const CAPABILITIES: [&str; 7] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
     "local.matter.comment_matter",
     "local.matter.dispatch_matter_run",
     "local.matter.list_matters",
     "local.matter.read_matter",
+    "local.matter.cancel_empty_draft_matter",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -86,7 +87,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
     let definitions = [
         (
             "create_matter",
-            "Create the dossier for new work requiring verified delivery, multiple turns, or delegation. Reuse the existing Matter for the same goal. For a direct-work dossier, continue in its own thread. Ordinary short replies, lookups and short direct work stay in main chat.",
+            "Create the dossier for new work requiring verified delivery, multiple turns, or delegation. Reuse an active Matter with the same title and goal, or the same source message and title; the host returns that Matter with deduplicated set. For a direct-work dossier, continue in its own thread. Ordinary short replies, lookups and short direct work stay in main chat.",
             json!({"brief":brief}),
             &["brief"][..],
         ),
@@ -134,6 +135,12 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
             "Read the current Matter brief, Run identities, evidence and review progress.",
             json!({"matterId":text}),
             &["matterId"],
+        ),
+        (
+            "cancel_empty_draft_matter",
+            "Cancel a pending Matter that has never started: no Runs, no pending decision, and no external claim. A Matter that has started, is waiting, needs the user, or has an external effect still requires the user to cancel it.",
+            json!({"matterId":text,"reason":text}),
+            &["matterId", "reason"],
         ),
     ];
     definitions.into_iter().zip(CAPABILITIES).map(|((name, description, properties, required), id)| {
@@ -185,11 +192,33 @@ impl MatterService {
             actor: Actor::MainBot(source),
             memory_refs: &authorization.memory_refs,
         };
+        if capability == "local.matter.cancel_empty_draft_matter" {
+            let commit = self.cancel_empty_draft(&op, string("matterId")?, string("reason")?)?;
+            state.matter_changes.push(commit.receipt.clone());
+            return Ok(commit.receipt);
+        }
         let result = if capability == "local.matter.create_matter" {
             if authorization.allow_untracked_dispatch {
                 return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
             }
-            if !authorization.can_create || authorization.target.is_some() {
+            let brief: Brief = parse(args["brief"].clone())?;
+            if let Some((target_id, _)) = authorization.target.clone() {
+                if let Some(existing) = self.matching_open_matter(
+                    &workspace,
+                    &brief,
+                    source,
+                    authorization.group_origin.as_ref(),
+                )? && existing["matterId"].as_str() == Some(target_id.as_str())
+                {
+                    let receipt = duplicate_receipt(&existing);
+                    let revision = receipt["revision"].as_u64().ok_or_else(invalid)?;
+                    state.matter.target = Some((target_id, revision));
+                    state.matter_changes.push(receipt.clone());
+                    return Ok(receipt);
+                }
+                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+            }
+            if !authorization.can_create {
                 return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
             }
             let origin = authorization
@@ -207,7 +236,7 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("GROUP_ORIGIN_UNAVAILABLE"));
             }
-            self.create_with_origin(&op, parse(args["brief"].clone())?, origin, group_origin)?
+            self.create_with_origin(&op, brief, origin, group_origin)?
         } else {
             let id = string("matterId")?;
             let revision = args["revision"].as_u64().ok_or_else(invalid)?;

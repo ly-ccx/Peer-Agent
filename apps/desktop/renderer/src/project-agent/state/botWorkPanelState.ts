@@ -2,6 +2,7 @@ import type { BotDocumentReference, ProjectAgentActivity, MatterList, MatterSumm
 import type { BotChatMessage, ConversationDisplayRow } from './botConversationState';
 import type { BotWorkIndex } from './botWorkState';
 import { isActivityRunning } from './botActivityState.ts';
+import { deriveMatterDisplayState, type MatterDisplayState } from './matterDisplayState.ts';
 import type { DrawerSession } from './drawerState';
 
 export const BOT_WORK_PANEL_MIN_WIDTH = 740;
@@ -24,7 +25,7 @@ export function workPanelActivity(rows: readonly ConversationDisplayRow[]): Proj
 }
 
 export type WorkPanelLane = 'needsYou' | 'doing' | 'closed';
-export type WorkPanelStatus = 'attention' | 'running' | 'waiting' | 'delivered' | 'failed' | 'cancelled';
+export type WorkPanelStatus = MatterDisplayState | 'failed';
 
 interface WorkPanelGrant {
   readonly grantId: string;
@@ -195,10 +196,11 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     const decision = linkedDecisions.get(matter.matterId);
     const needsYou = matter.needsYou;
     const closed = matter.status === 'delivered' || matter.status === 'cancelled';
+    const display = deriveMatterDisplayState(matter);
     rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, matterNumber: matter.number, title: matter.title,
       timestamp: decision && time(decision.timestamp) > time(matter.lastEffectiveChangeAt) ? decision.timestamp : matter.lastEffectiveChangeAt,
-      lane: needsYou ? 'needsYou' : closed ? 'closed' : 'doing',
-      status: needsYou ? 'attention' : closed ? matter.status as 'delivered' | 'cancelled' : matter.status === 'in_progress' ? 'running' : 'waiting',
+      lane: display === 'attention' ? 'needsYou' : closed ? 'closed' : 'doing',
+      status: display,
       target: { kind: 'matter', matter } });
     if (decision && !needsYou) {
       const { session, target, timestamp } = decision;

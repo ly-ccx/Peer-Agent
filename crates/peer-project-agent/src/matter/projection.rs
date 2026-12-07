@@ -97,18 +97,30 @@ fn slice(
     let next = has_next
         .then(|| Cursor::from_row(scope, key, rows.last()?))
         .flatten();
-    Ok((rows.iter().map(row_summary).collect(), next))
+    let items = rows
+        .iter()
+        .map(|row| row_summary(read, row))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((items, next))
 }
 
-fn row_summary(doc: &Value) -> Value {
-    json!({
+fn row_summary(read: Option<&MatterRead<'_>>, doc: &Value) -> Result<Value> {
+    let id = doc["matterId"].as_str().unwrap_or("");
+    let (run_count, latest_host_status) = match read {
+        Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
+        _ => (0, None),
+    };
+    Ok(json!({
         "matterId": doc["matterId"], "number":doc["number"], "title":doc["title"],
         "revision":doc["revision"], "briefRevision":doc["briefRevision"],
         "status":doc["status"], "needsYou":doc["needsYou"],
         "waitReason":doc["waiting"]["reason"], "cancelReason":doc["cancelReason"],
         "cancelSettling":doc["cancelSettling"], "lastEffectiveChangeAt":doc["lastEffectiveChangeAt"],
         "deliveredAt":doc["delivery"]["deliveredAt"],
-    })
+        "pendingDecision": unresolved_decision(doc),
+        "runCount": run_count,
+        "latestRunHostStatus": latest_host_status,
+    }))
 }
 
 impl MatterService {

@@ -252,7 +252,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   assert.equal(await active.locator('[data-crafted-kind="matter"]').count(), 2);
   await capture('obsidian-workpanel-active-matters.png');
   await active.filter({ hasText: ledgerTitle }).click();
-  const detail = page.locator('.ws-matter .matter-detail');
+  const detail = page.locator('.bot-work-panel .matter-detail, .ws-matter .matter-detail');
   await detail.locator('[data-matter-decision]').waitFor();
   await page.waitForFunction(() => document.activeElement?.hasAttribute('data-matter-decision'));
   await detail.locator('.matter-ledger-run').nth(1).waitFor();
@@ -271,7 +271,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   const composer = detail.locator('.matter-composer textarea');
   await composer.fill('保留分栏切换前的草稿');
   await page.getByRole('button', { name: '全宽', exact: true }).click();
-  assert.equal(await page.locator('.ws-matter').getAttribute('data-full'), 'true');
+  assert.equal(await page.locator('.matter-detail-layer, .ws-matter').first().getAttribute('data-full'), 'true');
   await page.getByRole('button', { name: '分栏', exact: true }).click();
   assert.equal(await composer.inputValue(), '保留分栏切换前的草稿');
   await composer.fill('');

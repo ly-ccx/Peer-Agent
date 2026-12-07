@@ -94,6 +94,8 @@ function BotConversationContent({
   newConversationTarget = null,
   taskWorkspace,
   matterPane,
+  matterDetail,
+  matterDetailFull = false,
   selectedMatterId,
   onOpenMatter,
   activeTasks = [],
@@ -146,6 +148,8 @@ function BotConversationContent({
   readonly newConversationTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
   readonly matterPane?: ReactNode;
+  readonly matterDetail?: ReactNode;
+  readonly matterDetailFull?: boolean;
   readonly selectedMatterId: string | null;
   readonly onOpenMatter: (target: MatterTarget) => void;
   readonly activeTasks?: readonly SidebarTaskEntry[];
@@ -286,7 +290,7 @@ function BotConversationContent({
     <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
     {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
       rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
-    <BotWorkPanel suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
+    <BotWorkPanel suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
       headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}

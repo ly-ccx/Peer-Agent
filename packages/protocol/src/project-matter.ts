@@ -70,6 +70,12 @@ export type MatterSummary = {
   cancelReason: string | null;
   cancelSettling: boolean;
   lastEffectiveChangeAt: string;
+  /** Unresolved decision on the list row. Absent on older projections. */
+  pendingDecision?: boolean;
+  /** Runs recorded for this Matter. Absent means the row did not carry a count, which displays as not started. */
+  runCount?: number;
+  /** Newest run host status. Runs are listed newest first when the full run list is present. */
+  latestRunHostStatus?: string | null;
 };
 export type MatterDecisionDraft = {
   context: string;

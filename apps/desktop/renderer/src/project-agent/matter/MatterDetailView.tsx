@@ -11,6 +11,7 @@ import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterTime } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
+import { deriveMatterDisplayState, matterDisplayKey } from '../state/matterDisplayState';
 
 import { MatterLedgerControls } from './MatterLedgerControls';
 import { MatterLedgerDecision, matterLedgerDecisions } from './MatterLedgerDecision';
@@ -162,7 +163,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
           <button className="matter-ghost" type="button" onClick={refresh}>{isZh ? '刷新' : 'Refresh'}</button>
         </div> : null}
         {detail && matter ? <>
-          <MatterCover matter={matter} runs={detail.runs} botName={host} isZh={isZh} onOrigin={onOrigin}
+          <MatterCover matter={matter} runs={detail.runs} botName={host} isZh={isZh} i18n={i18n} onOrigin={onOrigin}
             onEvidence={onEvidence} action={statusAction && !change ? <button type="button" className="matter-text-button"
               disabled={busy} onClick={() => setChange(statusAction)}>{statusActionLabel}</button> : null} createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt} />
           <section className="matter-ledger-section">
@@ -231,59 +232,47 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
       </div>
     </div>
     {matter ? <form className="matter-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-      <label htmlFor={`matter-input-${matterId}`}>{activeMode === 'comment'
-        ? (isZh ? '静默备注 · 仅记录在任务书' : 'Silent note · recorded in this matter')
-        : activeMode === 'decision' ? (isZh ? '自由回答 · 提交你的决定' : 'Free answer · submit your decision')
-        : (isZh ? `发给 ${host} · 任务书 #${matter.number}（不污染主聊天）` : `To ${host} · Matter #${matter.number} (separate from main chat)`)}</label>
-      {quote ? <p>#{quote.seq} {quote.body}<button type="button" className="matter-text-button"
+      {quote ? <p className="matter-composer-quote">#{quote.seq} {quote.body}<button type="button" className="matter-text-button"
         onClick={() => setQuote(null)} aria-label={isZh ? '移除引用' : 'Remove quote'}><PeerIcon name="close" size={12} /></button></p> : null}
-      <div className="matter-composer-input">
-        <textarea id={`matter-input-${matterId}`} ref={textarea} rows={1} maxLength={activeMode === 'decision' ? 2000 : 12000} value={draft}
+      <div className="matter-composer-card">
+        <textarea id={`matter-input-${matterId}`} className="matter-composer-field" ref={textarea} rows={1} maxLength={activeMode === 'decision' ? 2000 : 12000} value={draft}
+          aria-label={activeMode === 'comment'
+            ? (isZh ? '静默备注 · 仅记录在任务书' : 'Silent note · recorded in this matter')
+            : activeMode === 'decision' ? (isZh ? '自由回答 · 提交你的决定' : 'Free answer · submit your decision')
+            : (isZh ? `发给 ${host} · 任务书 #${matter.number}（不污染主聊天）` : `To ${host} · Matter #${matter.number} (separate from main chat)`)}
           onChange={event => setDraft(event.target.value)} onCompositionStart={event => composition.start(event.currentTarget)} onCompositionEnd={event => composition.end(event.currentTarget)}
           onKeyUp={event => composition.keyUp(event.nativeEvent)}
           onKeyDown={event => {
             if (event.key !== 'Enter' || event.shiftKey || composition.keyDown(event.nativeEvent)) return;
             event.preventDefault(); void send();
           }} placeholder={activeMode==='comment' ? (isZh?'添加备注，机器人不会收到提醒…':'Add a note without waking the Bot…') : activeMode==='decision' ? (isZh ? '输入你的决定…' : 'Type your decision…') : (isZh ? '输入内容…' : 'Write a message…')} />
-        <button className="matter-ghost" type="button" aria-pressed={activeMode === 'comment'}
-          onClick={() => setMode(activeMode === 'message' ? 'comment' : 'message')}>
-          {activeMode === 'message' ? (isZh ? '静默备注' : 'Silent note') : (isZh ? '发给机器人' : 'Message Bot')}
-        </button>
-        <button className="matter-ghost matter-keycap" type="submit"
-          disabled={busy || !draft.trim() || actions?.[activeMode === 'message' ? 'send' : activeMode === 'comment' ? 'comment' : 'answer'] === false}>
-          {isZh ? '发送' : 'Send'}
-        </button>
+        <div className="matter-composer-bar">
+          <span className="matter-composer-hint">{activeMode === 'decision'
+            ? (isZh ? '提交你的决定' : 'Submit your decision')
+            : activeMode === 'comment'
+              ? (isZh ? '备注只留在本任务书' : 'Note stays on this Matter')
+              : (isZh ? '仅作用于本任务书' : 'Only this Matter')}</span>
+          {activeMode !== 'decision' ? <button className="matter-composer-note" type="button" aria-pressed={activeMode === 'comment'}
+            onClick={() => setMode(activeMode === 'message' ? 'comment' : 'message')}>
+            {activeMode === 'message' ? (isZh ? '静默备注' : 'Silent note') : (isZh ? '发给机器人' : 'Message Bot')}
+          </button> : <span />}
+          <button className="matter-composer-send" type="submit" aria-label={isZh ? '发送' : 'Send'}
+            disabled={busy || !draft.trim() || actions?.[activeMode === 'message' ? 'send' : activeMode === 'comment' ? 'comment' : 'answer'] === false}>
+            <PeerIcon name="arrowUp" size={14} />
+          </button>
+        </div>
       </div>
       {error ? <p className="matter-error" role="alert">{isZh ? '输入已保留，可以刷新后重试' : 'Draft kept. Refresh and retry.'}</p> : null}
     </form> : null}
   </main>;
 }
 
-function matterStatus(matter: Matter, runs: readonly MatterRun[]) {
-  if (matter.needsYou) return 'decision';
-  if (matter.status !== 'in_progress' && matter.status !== 'pending') return matter.status;
-  if (runs.some(run => run.state === 'running' || run.hostStatus === 'queued')) return matter.status;
-  if (runs.some(run => run.hostStatus === 'result_ready')) return 'review';
-  return runs.length && runs.every(run => ['blocked', 'failed', 'verification_failed'].includes(run.hostStatus ?? run.state)) ? 'blocked' : matter.status;
-}
-
-const statusCopy = {
-  decision: ['需要你拍板', 'Needs your decision'],
-  pending: ['待处理', 'Pending'],
-  in_progress: ['进行中', 'In progress'],
-  waiting: ['等待中', 'Waiting'],
-  review: ['待验收', 'Awaiting review'],
-  delivered: ['已完成交付', 'Delivered'],
-  cancelled: ['已取消', 'Cancelled'],
-  blocked: ['执行受阻', 'Execution blocked'],
-} as const;
-
-function MatterCover({ matter, runs, botName, isZh, onOrigin, onEvidence, createdAt, action }: {
-  matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; createdAt?: string; action: React.ReactNode;
+function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action }: {
+  matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
   onOrigin?: (message: string, groupId?: string) => void;
   onEvidence: OpenMatterEvidence;
 }) {
-  const status = matterStatus(matter, runs);
+  const status = deriveMatterDisplayState({ ...matter, runs });
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -300,7 +289,7 @@ function MatterCover({ matter, runs, botName, isZh, onOrigin, onEvidence, create
     <header className="matter-ledger-cover">
       <div><CraftedObjectIcon kind="matter" size={23} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
       <div className="matter-ledger-meta">
-        <span className="matter-ledger-status" data-status={status}>{statusCopy[status][isZh ? 0 : 1]}</span>
+        <span className="matter-ledger-status" data-status={status}>{i18n.t(matterDisplayKey(status))}</span>
         <span>{isZh ? '主持' : 'Host'} {botName}</span>
         {message && onOrigin && <button className="matter-text-button" type="button" onClick={() => onOrigin(message, groupId)}>
           {groupId ? (isZh ? '群聊来源' : 'Group origin') : (isZh ? '主对话' : 'Main chat')}
@@ -338,7 +327,7 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, ac
 }) {
   const zh = i18n.locale.startsWith('zh');
   const deliveries = [...(matter.delivery ? [matter.delivery] : []), ...[...matter.deliveryHistory].reverse()];
-  const status = matterStatus(matter, runs);
+  const status = deriveMatterDisplayState({ ...matter, runs });
   const remaining = matter.review?.briefRevision === matter.briefRevision ? matter.review.remainingCriteria : undefined;
   const openPulls = (matter.deliverables ?? []).filter(item => item.kind === 'pr' && item.validity === 'available'
     && item.sourceRef.observedState === 'open');

@@ -449,6 +449,76 @@ fn matter_id(doc: &Value) -> Result<&str> {
     doc["matterId"].as_str().ok_or_else(invalid)
 }
 
+fn normalize_matter_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn matter_anchor(doc: &Value) -> Option<&str> {
+    doc["originMessageId"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let origin = &doc["origin"];
+            (origin["kind"] == "message")
+                .then(|| origin["ref"].as_str())
+                .flatten()
+        })
+}
+
+/// Oldest active Matter whose normalized title and goal match, or whose source anchor and title match.
+fn find_duplicate(
+    tx: &MatterRead<'_>,
+    brief: &Brief,
+    source: &str,
+    group: Option<&GroupMatterOrigin>,
+) -> Result<Option<Value>> {
+    let title = normalize_matter_text(&brief.title);
+    let goal = normalize_matter_text(&brief.goal);
+    let anchor = group.map(|item| item.message_id.as_str()).unwrap_or(source);
+    for doc in tx.open_matters()? {
+        let same_title = doc["title"]
+            .as_str()
+            .is_some_and(|value| normalize_matter_text(value) == title);
+        let same_goal = doc["goal"]
+            .as_str()
+            .is_some_and(|value| normalize_matter_text(value) == goal);
+        if (same_title && same_goal) || (same_title && matter_anchor(&doc) == Some(anchor)) {
+            return Ok(Some(doc));
+        }
+    }
+    Ok(None)
+}
+
+fn duplicate_receipt(doc: &Value) -> Value {
+    json!({
+        "ok": true, "version": VERSION, "workspaceId": doc["workspaceId"],
+        "matterId": doc["matterId"], "number": doc["number"], "revision": doc["revision"],
+        "briefRevision": doc["briefRevision"], "status": doc["status"],
+        "deduplicated": true,
+        "message": "Reused the active Matter with the same title and goal.",
+    })
+}
+
+fn empty_draft(tx: &MatterRead<'_>, doc: &Value) -> Result<bool> {
+    let id = matter_id(doc)?;
+    let (count, _) = tx.run_summary_signal(id)?;
+    let links = doc
+        .get("externalLinks")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    Ok(doc["status"] == "pending"
+        && count == 0
+        && doc["needsYou"] != true
+        && !unresolved_decision(doc)
+        && !links
+        && !tx.has_matter_claim(id)?
+        && !tx.has_unsettled_execution(id)?)
+}
+
 fn checked(tx: &MatterRead<'_>, id: &str, versions: MatterVersions) -> Result<Value> {
     let doc = tx.get(id)?;
     MatterWrite::verify(&doc, versions)?;
@@ -577,6 +647,11 @@ impl MatterService {
             json!(["create", brief, origin])
         };
         self.mutate(op, &fingerprint, |tx| {
+            if let Actor::MainBot(source) = op.actor
+                && let Some(existing) = find_duplicate(tx, &brief, source, group_origin)?
+            {
+                return Ok(duplicate_receipt(&existing));
+            }
             let (mut doc, activity) = op.create(tx, &brief, origin)?;
             if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor) {
                 doc["originChatId"] = json!(chat);
@@ -1025,6 +1100,52 @@ impl MatterService {
                 Ok(receipt(&doc, &activity))
             },
         )
+    }
+
+    fn matching_open_matter(
+        &self,
+        scope: &str,
+        brief: &Brief,
+        source: &str,
+        group: Option<&GroupMatterOrigin>,
+    ) -> Result<Option<Value>> {
+        self.read(scope, |read| match read {
+            Some(read) => find_duplicate(read, brief, source, group),
+            None => Ok(None),
+        })
+    }
+
+    /// Bot cleanup of a never-started draft. Anything that has run, is waiting, needs a person, or has a claim stays with the user.
+    fn cancel_empty_draft(
+        &self,
+        op: &Operation<'_>,
+        id: &str,
+        reason: &str,
+    ) -> Result<MatterCommit> {
+        if !matches!(op.actor, Actor::MainBot(_)) {
+            return Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"));
+        }
+        validate_text(reason, MAX_TEXT)?;
+        validate_key(id)?;
+        self.mutate(op, &json!(["cancel_empty_draft", id, reason]), |tx| {
+            let mut doc = tx.get(id)?;
+            if !empty_draft(tx, &doc)? {
+                return Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"));
+            }
+            let versions = current_versions(&doc);
+            doc["cancelReason"] = json!(reason);
+            finalize_cancel(&mut doc)?;
+            let activity = op.record(
+                tx,
+                &doc,
+                "cancelled",
+                reason,
+                json!({"emptyDraft": true, "reason": reason}),
+            )?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            Ok(receipt(&doc, &activity))
+        })
     }
 
     pub fn cancel(

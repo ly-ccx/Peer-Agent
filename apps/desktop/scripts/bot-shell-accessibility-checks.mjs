@@ -81,7 +81,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
     const rect = node.getBoundingClientRect(), avatar = node.querySelector('.bot-avatar').getBoundingClientRect();
     return { height: rect.height, avatarCenterOffset: Math.abs((rect.top + rect.bottom) / 2 - (avatar.top + avatar.bottom) / 2) };
   });
-  assert.ok(header.height <= 53 && header.height >= 52, 'conversation header keeps a compact 52px content height');
+  assert.ok(header.height <= 47 && header.height >= 46, 'conversation header keeps a compact 46px content height');
   assert.ok(header.avatarCenterOffset <= 1, 'avatar remains vertically centered');
   checks.push('compact conversation header labels Bot settings and enters configuration directly');
   await page.keyboard.press('End');

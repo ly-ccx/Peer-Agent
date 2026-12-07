@@ -192,11 +192,13 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
         onChange={event => setEditing({ ...editing, state: event.target.value })} /></label>
       <button className="matter-thin-button is-keycap" type="submit" disabled={busy}>{zh ? '保存外链' : 'Save link'}</button>
     </form>}
-    {active && <div className="matter-thin-actions">
-      <button ref={handoffButton} className="matter-thin-button is-subtle" type="button" disabled={!frozen || closing}
-        onClick={() => setHandoff(true)}>{zh ? '交接给其他引擎…' : 'Hand off to another engine…'}</button>
-      <button ref={closeButton} className="matter-thin-button" type="button" aria-expanded={closing} disabled={busy}
-        onClick={() => closing ? returnToMatter() : setClosing(true)}>{zh ? '结案…' : 'Close matter…'}</button>
+    {active && <div className="matter-ledger-actions">
+      <button ref={handoffButton} className="matter-ledger-action" type="button" disabled={!frozen || closing}
+        onClick={() => setHandoff(true)}>{zh ? '交接引擎…' : 'Hand off engine…'}</button>
+      <button ref={closeButton} className="matter-ledger-action" type="button" aria-expanded={closing} disabled={busy}
+        onClick={() => closing ? returnToMatter() : setClosing(true)}>{runs.some(run => run.hostStatus === 'result_ready')
+          ? (zh ? '验收结案…' : 'Accept and close…')
+          : (zh ? '结案…' : 'Close…')}</button>
     </div>}
     {closing && active && <section className="matter-thin-guard" aria-label={zh ? '结案门禁' : 'Closing requirements'}>
       {blockers?.length ? <>

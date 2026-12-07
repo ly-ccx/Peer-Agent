@@ -20,10 +20,9 @@ function ruleBody(css: string, selector: string) {
   return match[1];
 }
 
-test('the Bot conversation and resource Workbench use the same opaque paper token', () => {
-  const paper = /background:\s*var\(--paper-sheet\);/;
-  assert.match(ruleBody(botCss, '.bot-main'), paper);
-  assert.match(ruleBody(resourceCss, '.resource-workspace'), paper);
+test('the conversation card uses raised paper and the resource Workbench stays on sheet paper', () => {
+  assert.match(ruleBody(botCss, '.bot-main'), /background:\s*var\(--paper-raised\);/);
+  assert.match(ruleBody(resourceCss, '.resource-workspace'), /background:\s*var\(--paper-sheet\);/);
   const standalone = ruleBody(workbenchCss, '.workbench-panel');
   assert.match(standalone, /background:\s*var\(--chrome-canvas\);/);
   assert.doesNotMatch(standalone, /background:\s*transparent;/);
