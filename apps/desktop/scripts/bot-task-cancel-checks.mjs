@@ -146,7 +146,7 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await detail.getByRole('button', { name: /^确认\s+取消任务书$/ }).click();
   await detail.locator('.matter-ledger-status[data-status="cancelled"]').waitFor();
   await detail.locator('.matter-ledger-feed').getByText('验证用户主动取消', { exact: true }).waitFor();
-  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await page.locator('.bot-work-panel .matter-ledger-bar, .ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
   const matterArchive = await openWorkHistory(page);
   await matterArchive.locator(matterRow).and(page.locator('[data-status="cancelled"]')).waitFor();
   assert.equal(await page.locator('[data-work-matters]').locator(matterRow).count(), 0);

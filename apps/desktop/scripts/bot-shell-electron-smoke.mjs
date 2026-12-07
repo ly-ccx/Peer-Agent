@@ -1090,8 +1090,8 @@ async function runL1Smoke() {
   const panel = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
   await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
   await page.locator('.matter-detail .matter-composer').waitFor();
-  await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
-  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await page.locator('.bot-work-panel[data-matter-phase="detail"]').waitFor();
+  await page.locator('.bot-work-panel .matter-ledger-bar').getByRole('button', { name: '关闭任务书', exact: true }).click();
   await composer.waitFor();
   report.checks.push('five seeded Bots and the built-in Global Bot, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
