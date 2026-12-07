@@ -191,9 +191,12 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n, on
             <span className="bot-worktree-title"><bdi className="bot-worktree-repo">{row.repoName}</bdi><bdi className="bot-worktree-branch">{row.branch}</bdi></span>
             <span className="bot-worktree-meta">{i18n.t(row.live ? 'projectAgent.git.baseMeta' : 'projectAgent.git.waitMeta', { ref: row.baseRef || '—' })}</span>
           </span>
-          <span className="bot-worktree-side">{row.changedCount
-            ? i18n.t('projectAgent.git.changes', { count: row.changedCount })
-            : i18n.t('projectAgent.git.view')}</span>
+          <span className="bot-worktree-side">
+            <span>{row.changedCount
+              ? i18n.t('projectAgent.git.changes', { count: row.changedCount })
+              : i18n.t('projectAgent.git.view')}</span>
+            <PeerIcon name="chevronRight" size={12} />
+          </span>
         </button>) : <p className="bot-worktree-empty">{i18n.t('projectAgent.git.idleNote')}</p>}
       </section>
       <section className="bot-branch-section">

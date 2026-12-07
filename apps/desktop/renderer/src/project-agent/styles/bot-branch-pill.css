@@ -149,7 +149,7 @@
 .bot-worktree-empty,
 .bot-baseline-drawer p { font-size: var(--ui-font-caption); }
 .bot-worktree-meta { display: block; margin-top: 1px; }
-.bot-worktree-side { flex: none; }
+.bot-worktree-side { flex: none; gap: 2px; }
 .bot-worktree-empty { margin: 0; padding: 6px 8px 4px; line-height: 1.5; }
 
 .bot-baseline-name { flex: 1; font-size: var(--ui-font-meta); font-weight: 500; }
