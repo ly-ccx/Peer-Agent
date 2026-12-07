@@ -118,7 +118,11 @@
 .bot-thread-row[data-settled="true"] {
   content-visibility: auto;
   contain: layout style;
-  contain-intrinsic-block-size: auto var(--row-intrinsic-size, 72px);
+  /* The stored row size is the border box and already includes this row's
+     trailing gap. contain-intrinsic-size is the content box, so the gap stays
+     outside it. Counting the gap twice makes the placeholder taller than the
+     rendered row and walks the virtual window. */
+  contain-intrinsic-block-size: auto calc(var(--row-intrinsic-size, 72px) - var(--motion-layout-space, 16px));
 }
 
 .bot-thread-row[data-settled="true"]:focus-within,

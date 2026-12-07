@@ -57,7 +57,7 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geo
   const source = readFileSync(new URL('./useConversationWindow.ts', import.meta.url), 'utf8');
   runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
     exports, window: browser, requestAnimationFrame: browser.requestAnimationFrame,
-    cancelAnimationFrame: browser.cancelAnimationFrame, setTimeout, clearTimeout, queueMicrotask,
+    cancelAnimationFrame: browser.cancelAnimationFrame, setTimeout, clearTimeout,
     ResizeObserver: class {
       readonly callback: (entries?: unknown) => void;
       constructor(callback: (entries?: unknown) => void) { this.callback = callback; resizeCallbacks.add(callback); }

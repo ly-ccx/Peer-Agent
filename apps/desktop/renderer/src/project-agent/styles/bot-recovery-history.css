@@ -1,4 +1,4 @@
-.bot-thread-row.is-recovery-history { padding-bottom: 8px; }
+.bot-thread-row.is-recovery-history { --motion-layout-space: 8px; padding-bottom: 8px; }
 .bot-recovery-history { max-width: min(680px, 100%); color: var(--graphite-soft); }
 .bot-recovery-history > summary {
   display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%;

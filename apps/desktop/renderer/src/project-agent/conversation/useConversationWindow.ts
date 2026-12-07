@@ -44,8 +44,6 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const gesture = useRef<{ active: boolean; direction: Direction }>({ active: false, direction: 'unknown' });
   const gestureTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), touchY = useRef<number | null>(null);
   const [revision, setRevision] = useState(0);
-  const layoutPasses = useRef(0);
-  const layoutPassReset = useRef(false);
   const referenceRequest = useRef(0);
   const latest = useRef(options); latest.current = options;
   const previousKeys = useRef<readonly string[]>([]);
@@ -261,13 +259,18 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       setHeight(current => current === height ? current : height);
       setOriginOffset(current => Math.abs(current - offset) < 0.5 ? current : offset);
       const tailNode = tailRef.current;
-      const stagedRows = new Map<string, number>();
-      let stagedTail: number | undefined;
+      let changed = false;
       const applyTail = (measured: number) => {
-        if (Math.abs(tailHeight.current - measured) > 0.5) stagedTail = measured;
+        if (Math.abs(tailHeight.current - measured) > 0.5) {
+          tailHeight.current = measured;
+          changed = true;
+        }
       };
       const applyRow = (key: string, measured: number) => {
-        if (measured > 0 && Math.abs((heights.current.get(key) ?? -1) - measured) > 0.5) stagedRows.set(key, measured);
+        if (measured > 0 && Math.abs((heights.current.get(key) ?? -1) - measured) > 0.5) {
+          heights.current.set(key, measured);
+          changed = true;
+        }
       };
       if (entries && entries.length > 0) {
         for (const entry of entries) {
@@ -288,23 +291,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
           applyRow(row.dataset.conversationRow!, row.getBoundingClientRect().height);
         }
       }
-      // Each published height can move the mounted window and re-enter this
-      // layout effect. Real rows settle in a few passes. Past that, keep the
-      // last published boxes: a deferred publish shifts the row the reader is on.
-      const changed = stagedRows.size > 0 || stagedTail !== undefined;
-      let published = false;
-      if (changed && layoutPasses.current < 24) {
-        stagedRows.forEach((measured, key) => heights.current.set(key, measured));
-        if (stagedTail !== undefined) tailHeight.current = stagedTail;
-        layoutPasses.current += 1;
-        published = true;
-        if (!layoutPassReset.current) {
-          layoutPassReset.current = true;
-          queueMicrotask(() => { layoutPasses.current = 0; layoutPassReset.current = false; });
-        }
-        setRevision(value => value + 1);
-      }
-      if (wasHidden) revealCallbacks.current(node, published, restoredByReflow);
+      if (changed) setRevision(value => value + 1);
+      if (wasHidden) revealCallbacks.current(node, changed, restoredByReflow);
     };
     measure();
     let measureFrame: number | null = null;

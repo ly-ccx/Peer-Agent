@@ -119,6 +119,7 @@ test('phase 1 streaming and long-thread budget', () => {
   assert.match(css, /content-visibility:\s*auto/);
   assert.match(css, /content-visibility:\s*visible/);
   assert.match(css, /\.bot-thread-row\[data-settled="true"\]:focus-within/);
+  assert.match(css, /contain-intrinsic-block-size:\s*auto calc\(var\(--row-intrinsic-size, 72px\) - var\(--motion-layout-space, 16px\)\)/);
   assert.doesNotMatch(css, /\.bot-thread-row\[data-settled="true"\]:is\(:hover/);
   const reply = readFileSync(new URL('../conversation/ContinuousReply.tsx', import.meta.url), 'utf8');
   const narration = readFileSync(new URL('../conversation/BotNarration.tsx', import.meta.url), 'utf8');
