@@ -89,6 +89,25 @@ function note(problem) {
   evidence.problems.push(problem);
 }
 
+function assertCopyRows(rows, label) {
+  if (!rows?.length) {
+    note(`${label} copy buttons missing`);
+    return;
+  }
+  for (const row of rows) {
+    const rowDisplay = row.display === 'inline-flex' || row.display === 'flex';
+    if (!rowDisplay || row.direction !== 'row' || row.nowrap !== 'nowrap' || row.shrink !== '0' || row.gap !== '4px' || !row.sameRow) {
+      note(`${label} copy wrapped ${JSON.stringify(row)}`);
+    }
+  }
+}
+
+function summarizeCopy(rows) {
+  if (!rows?.length) return 'missing';
+  const aligned = rows.filter((row) => row.sameRow && row.direction === 'row' && row.nowrap === 'nowrap').length;
+  return `${aligned}/${rows.length} 同行`;
+}
+
 async function backgrounds(page) {
   const frames = page.frames().filter((frame) => frame !== page.mainFrame());
   const colors = [];
@@ -140,6 +159,22 @@ try {
   if (!mermaidReady && pageErrors.length) note(pageErrors.slice(0, 4).join(' | '));
   await page.evaluate(() => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    globalThis.copyRows = (root) => [...(root?.querySelectorAll('button.peer-canvas-action') ?? [])].flatMap((button) => {
+      const icon = button.querySelector('svg');
+      const label = [...button.querySelectorAll('span')].find((node) => node.textContent?.trim());
+      if (!icon || !label) return [];
+      const style = getComputedStyle(button);
+      const iconBox = icon.getBoundingClientRect();
+      const labelBox = label.getBoundingClientRect();
+      return [{
+        display: style.display,
+        direction: style.flexDirection,
+        nowrap: style.whiteSpace,
+        shrink: style.flexShrink,
+        gap: style.columnGap,
+        sameRow: Math.abs((iconBox.top + iconBox.height / 2) - (labelBox.top + labelBox.height / 2)) <= 3 && labelBox.left > iconBox.left,
+      }];
+    });
   });
 
   const measure = () => {
@@ -147,6 +182,7 @@ try {
     const style = active ? getComputedStyle(active) : null;
     const frame = document.querySelector('#scene-rich iframe');
     const heights = [...document.querySelectorAll('#scene-rich [data-peer-canvas-height]')].map((node) => Number(node.getAttribute('data-peer-canvas-height')));
+    const copy = copyRows(document.querySelector('#scene-rich'));
     return {
       segment: style ? {
         borderTopWidth: style.borderTopWidth,
@@ -158,6 +194,7 @@ try {
       referrer: frame ? frame.getAttribute('referrerpolicy') : null,
       heights,
       iframeCount: document.querySelectorAll('#scene-rich iframe').length,
+      copy,
     };
   };
   evidence.paper.measured = await page.evaluate(measure);
@@ -165,6 +202,7 @@ try {
   if (evidence.paper.measured.segment?.borderTopWidth !== '0px') note(`paper segment border ${evidence.paper.measured.segment?.borderTopWidth}`);
   if (evidence.paper.measured.sandbox !== 'allow-scripts') note(`sandbox ${evidence.paper.measured.sandbox}`);
   if (!evidence.paper.measured.heights.some((height) => height > 80 && height <= 1600)) note(`resize heights ${evidence.paper.measured.heights.join(',')}`);
+  assertCopyRows(evidence.paper.measured.copy, 'paper');
   await page.locator('#scene-rich').screenshot({ path: path.join(shots, files.richPaper), animations: 'disabled' });
 
   const paperBackground = evidence.paper.backgrounds.find((color) => color.startsWith('rgb'));
@@ -193,26 +231,47 @@ try {
     oversizeIframes: document.querySelectorAll('#scene-edges [data-peer-fence="oversize"] iframe').length,
     streamingText: document.querySelector('#scene-edges [data-peer-fence="streaming"]')?.textContent ?? '',
     oversizeText: document.querySelector('#scene-edges [data-peer-fence="oversize"]')?.textContent ?? '',
+    copy: copyRows(document.querySelector('#scene-edges')),
   }));
   if (!evidence.edges.sourceVisible) note('source toggle did not show source');
   if (evidence.edges.streamingIframes !== 0) note(`streaming iframes ${evidence.edges.streamingIframes}`);
   if (evidence.edges.oversizeIframes !== 0) note(`oversize iframes ${evidence.edges.oversizeIframes}`);
   if (!evidence.edges.streamingText.includes('正在生成中')) note('streaming status missing');
   if (!evidence.edges.oversizeText.includes('512 KB')) note('oversize notice missing');
+  assertCopyRows(evidence.edges.copy, 'edges');
   await page.locator('#scene-edges').screenshot({ path: path.join(shots, files.edges), animations: 'disabled' });
 
   await page.waitForSelector('#scene-popout iframe');
   await page.locator('#scene-popout button', { hasText: '全宽' }).click();
   await page.waitForSelector('#scene-popout [data-peer-popout] iframe');
-  evidence.popout.paper = await page.evaluate(() => ({
-    title: document.querySelector('#scene-popout [data-peer-popout] .peer-canvas-title')?.textContent ?? '',
-    note: document.querySelector('#scene-popout .peer-canvas-popout-note')?.textContent ?? '',
-    iframes: document.querySelectorAll('#scene-popout iframe').length,
-    sandbox: document.querySelector('#scene-popout [data-peer-popout] iframe')?.getAttribute('sandbox') ?? '',
-  }));
+  evidence.popout.paper = await page.evaluate(() => {
+    const popout = document.querySelector('#scene-popout [data-peer-popout]');
+    const embed = popout?.querySelector('[data-peer-canvas-embed]');
+    const embedStyle = embed ? getComputedStyle(embed) : null;
+    const nested = popout?.querySelector('.peer-canvas-card');
+    const nestedStyle = nested ? getComputedStyle(nested) : null;
+    return {
+      heading: popout?.querySelector('.peer-canvas-popout-title')?.textContent ?? '',
+      note: popout?.querySelector('.peer-canvas-popout-note')?.textContent ?? '',
+      iframes: document.querySelectorAll('#scene-popout iframe').length,
+      sandbox: popout?.querySelector('iframe')?.getAttribute('sandbox') ?? '',
+      nestedCards: popout?.querySelectorAll('.peer-canvas-card').length ?? -1,
+      nestedBorder: nestedStyle?.borderTopWidth ?? '0px',
+      embedBorder: embedStyle ? `${embedStyle.borderTopWidth}/${embedStyle.borderLeftWidth}` : 'missing',
+      fullWidthButtons: [...(popout?.querySelectorAll('button') ?? [])].filter((button) => button.textContent?.includes('全宽')).length,
+      copy: copyRows(popout),
+      threadCopy: copyRows(document.querySelector('#scene-popout .adr-thread')),
+    };
+  });
   if (evidence.popout.paper.iframes < 2) note(`popout relay iframes ${evidence.popout.paper.iframes}`);
   if (evidence.popout.paper.sandbox !== 'allow-scripts') note(`popout sandbox ${evidence.popout.paper.sandbox}`);
   if (!evidence.popout.paper.note.includes('同一画布')) note('popout note missing');
+  if (evidence.popout.paper.nestedCards !== 0) note(`popout nested cards ${evidence.popout.paper.nestedCards}`);
+  if (evidence.popout.paper.nestedBorder !== '0px') note(`popout nested border ${evidence.popout.paper.nestedBorder}`);
+  if (evidence.popout.paper.embedBorder !== '0px/0px') note(`popout embed border ${evidence.popout.paper.embedBorder}`);
+  if (evidence.popout.paper.fullWidthButtons !== 0) note(`popout repeated full-width buttons ${evidence.popout.paper.fullWidthButtons}`);
+  assertCopyRows(evidence.popout.paper.copy, 'popout');
+  assertCopyRows(evidence.popout.paper.threadCopy, 'popout thread');
   await page.locator('#scene-popout').screenshot({ path: path.join(shots, files.popoutPaper), animations: 'disabled' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -267,6 +326,8 @@ const lines = [
   `- Obsidian 沙箱背景: ${(evidence.obsidian.backgrounds ?? []).join(' | ') || 'missing'}`,
   `- 流式围栏 iframe: ${evidence.edges?.streamingIframes ?? 'missing'}；超限围栏 iframe: ${evidence.edges?.oversizeIframes ?? 'missing'}`,
   `- 全宽接力 iframe 数: ${evidence.popout?.paper?.iframes ?? 'missing'}；沙箱: ${evidence.popout?.paper?.sandbox ?? 'missing'}`,
+  `- 复制按钮单行: paper ${summarizeCopy(evidence.paper.measured?.copy)}；edges ${summarizeCopy(evidence.edges?.copy)}；popout ${summarizeCopy(evidence.popout?.paper?.copy)}`,
+  `- 右侧全宽内重复全宽按钮: ${evidence.popout?.paper?.fullWidthButtons ?? 'missing'}；嵌套内卡: ${evidence.popout?.paper?.nestedCards ?? 'missing'}；嵌入边框: ${evidence.popout?.paper?.embedBorder ?? 'missing'}`,
   '',
   '## SHA-256',
   '',

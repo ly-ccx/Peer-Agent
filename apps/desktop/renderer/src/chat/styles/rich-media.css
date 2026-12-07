@@ -82,6 +82,12 @@
 }
 
 .peer-canvas-action {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--graphite-soft);
@@ -194,6 +200,19 @@
 .peer-mermaid-stage svg {
   max-width: 100%;
   height: auto;
+}
+
+.peer-canvas-embed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  border: none;
+  background: transparent;
+}
+
+.peer-canvas-embed > .peer-canvas-tools {
+  justify-content: flex-end;
 }
 
 .peer-canvas-popout {

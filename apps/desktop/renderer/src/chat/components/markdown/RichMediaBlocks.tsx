@@ -209,7 +209,7 @@ function SandboxSurface({ html, title, poolId, priority = false, mount = 'pool' 
   );
 }
 
-export function CanvasPreview({ html, title, file, bytes, poolId, priority = false, mount = 'pool', zh, onPopout }: {
+export function CanvasPreview({ html, title, file, bytes, poolId, priority = false, mount = 'pool', zh, inWorkPanel = false, onPopout }: {
   readonly html: string;
   readonly title: string;
   readonly file?: string;
@@ -218,6 +218,8 @@ export function CanvasPreview({ html, title, file, bytes, poolId, priority = fal
   readonly priority?: boolean;
   readonly mount?: 'pool' | 'always';
   readonly zh?: boolean;
+  /** 右侧工作现场里平铺，不再套一层卡片顶栏。 */
+  readonly inWorkPanel?: boolean;
   readonly onPopout?: () => void;
 }) {
   const chinese = useZh(zh);
@@ -228,33 +230,40 @@ export function CanvasPreview({ html, title, file, bytes, poolId, priority = fal
     openInlineCanvasRelay(relay);
     onPopout?.();
   };
+  const tools = <>
+    <Segmented
+      label={chinese ? '预览或源码' : 'Preview or source'}
+      value={mode}
+      onChange={(next) => setMode(next === 'source' ? 'source' : 'preview')}
+      options={[
+        { id: 'preview', label: chinese ? '预览' : 'Preview' },
+        { id: 'source', label: chinese ? '源码' : 'Source' },
+      ]}
+    />
+    <CopyButton text={html} zh={chinese} showLabel className="peer-canvas-action" />
+    {inWorkPanel ? null : <button type="button" className="peer-canvas-action" onClick={popout}>{chinese ? '全宽' : 'Full width'}</button>}
+  </>;
+  const stage = mode === 'preview'
+    ? <SandboxSurface html={html} title={title} poolId={id} priority={priority} mount={mount} />
+    : <pre className="peer-canvas-source"><FenceSource content={html} language={file?.endsWith('.svg') ? 'svg' : 'html'} closed /></pre>;
+  const footer = mode === 'preview' ? (
+    <footer className="peer-canvas-footer">
+      <span className="peer-canvas-status"><i className="peer-canvas-dot" aria-hidden="true" />{chinese ? '独立隔离预览 · 离线无外网 · 主题实时同步' : 'Isolated offline preview · no network · theme stays in sync'}</span>
+      <span>{chinese ? `自动适配高度 · ${formatKb(bytes)}` : `Height follows the content · ${formatKb(bytes)}`}</span>
+    </footer>
+  ) : null;
+  if (inWorkPanel) {
+    return (
+      <div className="peer-canvas-embed" data-peer-canvas-embed>
+        <div className="peer-canvas-tools">{tools}</div>
+        {stage}
+        {footer}
+      </div>
+    );
+  }
   return (
-    <CardChrome
-      title={title}
-      file={file}
-      tools={<>
-        <Segmented
-          label={chinese ? '预览或源码' : 'Preview or source'}
-          value={mode}
-          onChange={(next) => setMode(next === 'source' ? 'source' : 'preview')}
-          options={[
-            { id: 'preview', label: chinese ? '预览' : 'Preview' },
-            { id: 'source', label: chinese ? '源码' : 'Source' },
-          ]}
-        />
-        <CopyButton text={html} zh={chinese} showLabel className="peer-canvas-action" />
-        <button type="button" className="peer-canvas-action" onClick={popout}>{chinese ? '全宽' : 'Full width'}</button>
-      </>}
-      footer={mode === 'preview' ? (
-        <footer className="peer-canvas-footer">
-          <span className="peer-canvas-status"><i className="peer-canvas-dot" aria-hidden="true" />{chinese ? '独立隔离预览 · 离线无外网 · 主题实时同步' : 'Isolated offline preview · no network · theme stays in sync'}</span>
-          <span>{chinese ? `自动适配高度 · ${formatKb(bytes)}` : `Height follows the content · ${formatKb(bytes)}`}</span>
-        </footer>
-      ) : null}
-    >
-      {mode === 'preview'
-        ? <SandboxSurface html={html} title={title} poolId={id} priority={priority} mount={mount} />
-        : <pre className="peer-canvas-source"><FenceSource content={html} language={file?.endsWith('.svg') ? 'svg' : 'html'} closed /></pre>}
+    <CardChrome title={title} file={file} tools={tools} footer={footer}>
+      {stage}
     </CardChrome>
   );
 }
@@ -281,12 +290,17 @@ function useCanvasFile(file: string) {
   return state;
 }
 
-export function CanvasFileBlock({ file, title, zh }: { readonly file: string; readonly title?: string; readonly zh?: boolean }) {
+export function CanvasFileBlock({ file, title, zh, inWorkPanel = false }: {
+  readonly file: string;
+  readonly title?: string;
+  readonly zh?: boolean;
+  readonly inWorkPanel?: boolean;
+}) {
   const chinese = useZh(zh);
   const loaded = useCanvasFile(file);
   const label = title || file.split(/[\\/]/).pop() || file;
   if (loaded.status === 'ready' && loaded.html) {
-    return <CanvasPreview html={loaded.html} title={label} file={file} bytes={loaded.bytes ?? utf8ByteLength(loaded.html)} zh={chinese} />;
+    return <CanvasPreview html={loaded.html} title={label} file={file} bytes={loaded.bytes ?? utf8ByteLength(loaded.html)} zh={chinese} inWorkPanel={inWorkPanel} />;
   }
   if (loaded.status === 'oversize') {
     return (
@@ -429,7 +443,9 @@ export function InlineCanvasPopout({ title, file, html, bytes, onClose, zh }: {
       </header>
       <p className="peer-canvas-popout-note">{zh ? '同一画布直接接力 · 无需重新生成' : 'Same canvas, opened here without rewriting the file'}</p>
       {file ? <span className="peer-canvas-file">{file}</span> : null}
-      {html ? <CanvasPreview html={html} title={title} file={file} bytes={bytes} poolId={`popout:${title}:${file ?? bytes}`} priority mount="pool" zh={zh} /> : file ? <CanvasFileBlock file={file} title={title} zh={zh} /> : null}
+      {html
+        ? <CanvasPreview html={html} title={title} file={file} bytes={bytes} poolId={`popout:${title}:${file ?? bytes}`} priority mount="pool" zh={zh} inWorkPanel />
+        : file ? <CanvasFileBlock file={file} title={title} zh={zh} inWorkPanel /> : null}
     </div>
   );
 }

@@ -190,6 +190,24 @@ test('inline math ignores currency, escapes, and code spans', async () => {
   assert.equal(await renderKatexHtml('\\htmlClass{x}{y}', false), null);
 });
 
+test('canvas toolbar copy stays on one row and the work panel does not nest another card', () => {
+  const css = readFileSync(new URL('../../styles/rich-media.css', import.meta.url), 'utf8');
+  const action = css.slice(css.indexOf('.peer-canvas-action {'), css.indexOf('.peer-canvas-action:hover'));
+  assert.match(action, /display:\s*inline-flex/);
+  assert.match(action, /flex-direction:\s*row/);
+  assert.match(action, /align-items:\s*center/);
+  assert.match(action, /gap:\s*4px/);
+  assert.match(action, /white-space:\s*nowrap/);
+  assert.match(action, /flex-shrink:\s*0/);
+  const blocks = readFileSync(new URL('./RichMediaBlocks.tsx', import.meta.url), 'utf8');
+  const preview = blocks.slice(blocks.indexOf('export function CanvasPreview'), blocks.indexOf('function useCanvasFile'));
+  assert.match(preview, /inWorkPanel \? null : <button/);
+  assert.match(preview, /data-peer-canvas-embed/);
+  const popout = blocks.slice(blocks.indexOf('export function InlineCanvasPopout'));
+  assert.match(popout, /inWorkPanel \/>/);
+  assert.equal(popout.includes('peer-canvas-card'), false);
+});
+
 test('the desktop window policy stays local for workers, fonts, and frames', () => {
   const html = readFileSync(new URL('../../../../../index.html', import.meta.url), 'utf8');
   assert.match(html, /worker-src 'self' blob:/);
