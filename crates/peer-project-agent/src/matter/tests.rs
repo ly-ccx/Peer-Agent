@@ -810,6 +810,23 @@ fn main_bot_can_cancel_only_a_never_started_empty_draft() {
     let listed = service.list(scope, &ListPage::default()).unwrap();
     assert_eq!(listed["active"][0]["runCount"], 1);
     assert_eq!(listed["active"][0]["latestRunHostStatus"], "result_ready");
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                started_id,
+                "run-claimed",
+                1,
+                &json!({
+                    "sessionId":"run-claimed","followUpEpoch":1,"executionMode":"write","role":"worker",
+                    "state":"settled","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["runCount"], 2);
+    assert!(listed["active"][0]["latestRunHostStatus"].is_null());
     assert!(matches!(
         service.execute_tool(
             &supervisor,

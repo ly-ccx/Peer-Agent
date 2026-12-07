@@ -851,15 +851,17 @@ impl MatterRead<'_> {
             params![self.scope, id],
             |row| row.get(0),
         )?;
-        let latest: Option<String> = self
+        // A claimed or queued run may omit hostStatus. NULL is a missing signal, not a read failure.
+        let latest = self
             .db
             .query_row(
                 "SELECT json_extract(document,'$.hostStatus') FROM matter_runs
              WHERE scope=?1 AND matter_id=?2 ORDER BY rowid DESC LIMIT 1",
                 params![self.scope, id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<String>>(0),
             )
-            .optional()?;
+            .optional()?
+            .flatten();
         Ok((u64::try_from(count).unwrap_or(0), latest))
     }
 

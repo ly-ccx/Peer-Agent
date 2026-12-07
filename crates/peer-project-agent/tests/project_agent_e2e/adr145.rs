@@ -12,6 +12,7 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "bash",
         "batch_search",
         "broadcast_to_bots",
+        "cancel_empty_draft_matter",
         "comment_matter",
         "create_matter",
         "create_page",
