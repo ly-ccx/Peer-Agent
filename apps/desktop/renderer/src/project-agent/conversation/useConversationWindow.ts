@@ -83,7 +83,27 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         }
       }
     }
-  } else if (heldPreserve.current) heldPreserve.current = null;
+  } else if (heldPreserve.current) {
+    const id = heldPreserve.current;
+    heldPreserve.current = null;
+    const index = rows.findIndex(row => replyRowContains(row, id));
+    const key = index >= 0 ? keys[index] : undefined;
+    if (key) {
+      const viewTop = Math.max(0, viewportTop);
+      const start = offsets[index] ?? 0;
+      const end = offsets[index + 1] ?? start;
+      // The close layout restores whatever anchor it has. If this reply is
+      // still on screen, keep that anchor so the details button is not
+      // scrolled out before focus returns to it.
+      const onScreen = end > viewTop - 480 && start < viewTop + Math.max(height, 1) + 480;
+      if (onScreen) {
+        pinned.current = false;
+        const delta = reading.current?.key === key ? reading.current.delta : Math.max(0, start - viewTop);
+        reading.current = { key, messageId: id, delta };
+        if (following) setFollowing(false);
+      }
+    }
+  }
   const renderWindow = useMemo(() => conversationRenderWindow(rows), [rows]);
   // A saved viewport already has measured visible rows. A small overscan
   // preserves those pixels while limiting the mounted work on a return visit.

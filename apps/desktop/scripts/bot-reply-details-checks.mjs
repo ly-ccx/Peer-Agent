@@ -150,11 +150,16 @@ export async function closeReplyDetails(page) {
   await settleBotLayout(page);
   // Cancelling work in the scrolled tail can unmount the original reply. The
   // existing drawer contract then returns focus to the thread with preventScroll.
-  assert.equal(await page.evaluate(({ mounted, selector }) => {
+  const restored = await page.evaluate(({ mounted, selector }) => {
     const focused = document.activeElement;
-    return focused?.matches(`${selector}, .bot-recovery-history-body > button`)
-      || !mounted && focused?.matches('.bot-thread');
-  }, { mounted: mountedTrigger, selector: REPLY_DETAILS_BUTTON }), true, 'close restores the current details button, or the thread when its original reply was virtualized away');
+    const ok = Boolean(focused?.matches(`${selector}, .bot-recovery-history-body > button`)
+      || !mounted && focused?.matches('.bot-thread'));
+    const description = focused instanceof Element
+      ? `${focused.tagName}.${focused.className}#${focused.id}`
+      : String(focused);
+    return { ok, description, mounted };
+  }, { mounted: mountedTrigger, selector: REPLY_DETAILS_BUTTON });
+  assert.equal(restored.ok, true, `close restores the current details button, or the thread when its original reply was virtualized away (mounted=${restored.mounted} active=${restored.description})`);
 }
 
 /** Reveal through real pointer movement after virtual-row and footer measurement. */
