@@ -648,6 +648,7 @@ fn project_worker_runtime_projection_excludes_all_matter_writes() {
         "update_matter",
         "comment_matter",
         "dispatch_matter_run",
+        "cancel_empty_draft_matter",
     ] {
         assert!(worker.capability(name).is_none());
         assert!(
@@ -657,4 +658,172 @@ fn project_worker_runtime_projection_excludes_all_matter_writes() {
         );
         assert!(bot.capability(name).is_some());
     }
+}
+
+fn bot_turn(scope: &str) -> crate::provider::TurnExecutionState {
+    crate::provider::TurnExecutionState {
+        workspace_id: scope.into(),
+        conversation_id: "conversation-1".into(),
+        turn_id: "turn-1".into(),
+        matter: tools::TurnMatterAuthorization {
+            source: Some("input-1".into()),
+            can_create: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn create_brief_args(title: &str, goal: &str) -> Value {
+    json!({"brief":{"title":title,"goal":goal,"doneMeans":[{"id":"old","text":"Old files remain readable"}]}})
+}
+
+#[test]
+fn main_bot_reuses_an_active_matter_with_the_same_title_and_goal() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let scope = "matter-dedup";
+    let mut state = bot_turn(scope);
+    let first = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create-1",
+            &create_brief_args("Preserve project settings", "Fix restart persistence"),
+        )
+        .unwrap();
+    let second = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create-2",
+            &create_brief_args(
+                "  Preserve   Project Settings ",
+                "fix   restart persistence",
+            ),
+        )
+        .unwrap();
+    assert_eq!(second["deduplicated"], true);
+    assert_eq!(second["matterId"], first["matterId"]);
+    assert_eq!(
+        service.list(scope, &ListPage::default()).unwrap()["active"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        service.execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create-3",
+            &create_brief_args("A different dossier", "Another goal"),
+        ),
+        Err(MatterError::Rejected("MATTER_TARGET_FROZEN"))
+    ));
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["runCount"], 0);
+    assert!(listed["active"][0]["latestRunHostStatus"].is_null());
+    assert_eq!(listed["active"][0]["pendingDecision"], false);
+}
+
+#[test]
+fn main_bot_can_cancel_only_a_never_started_empty_draft() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let scope = "matter-empty-cancel";
+    let mut state = bot_turn(scope);
+    let created = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create",
+            &create_brief_args("Empty draft", "Nothing has started"),
+        )
+        .unwrap();
+    let id = created["matterId"].as_str().unwrap();
+    let user = Operation {
+        scope,
+        id: "user-cancel",
+        actor: Actor::User,
+        memory_refs: &[],
+    };
+    assert!(matches!(
+        service.cancel_empty_draft(&user, id, "users use cancel"),
+        Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"))
+    ));
+    let cancelled = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.cancel_empty_draft_matter",
+            "cleanup",
+            &json!({"matterId": id, "reason": "duplicate empty draft"}),
+        )
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["matterId"], id);
+    let matter = service.get(scope, id, &DetailPage::default()).unwrap();
+    assert_eq!(matter["matter"]["status"], "cancelled");
+    assert_eq!(matter["matter"]["cancelReason"], "duplicate empty draft");
+    assert!(
+        matter["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|activity| activity["kind"] == "cancelled"
+                && activity["body"] == "duplicate empty draft")
+    );
+
+    let mut started = bot_turn("matter-started-cancel");
+    let scope = "matter-started-cancel";
+    let created = service
+        .execute_tool(
+            &supervisor,
+            &mut started,
+            "local.matter.create_matter",
+            "create",
+            &create_brief_args("Started work", "A run already exists"),
+        )
+        .unwrap();
+    let started_id = created["matterId"].as_str().unwrap();
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                started_id,
+                "run-id",
+                0,
+                &json!({
+                    "sessionId":"run-id","followUpEpoch":0,"executionMode":"write","role":"worker",
+                    "state":"settled","hostStatus":"result_ready","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["runCount"], 1);
+    assert_eq!(listed["active"][0]["latestRunHostStatus"], "result_ready");
+    assert!(matches!(
+        service.execute_tool(
+            &supervisor,
+            &mut started,
+            "local.matter.cancel_empty_draft_matter",
+            "cleanup",
+            &json!({"matterId": started_id, "reason": "should stay with the user"}),
+        ),
+        Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"))
+    ));
+    assert_eq!(
+        service
+            .get(scope, started_id, &DetailPage::default())
+            .unwrap()["matter"]["status"],
+        "pending"
+    );
 }

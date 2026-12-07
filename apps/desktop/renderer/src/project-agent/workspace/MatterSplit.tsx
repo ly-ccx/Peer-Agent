@@ -1,5 +1,5 @@
 import { TaskCancellationProvider } from '../state/TaskCancellation';
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from '../drawer/EvidenceView';
 import { readDrawerSession } from '../state/drawerState';
@@ -19,6 +19,7 @@ export function MatterSplit({
   full,
   onFull,
   hidden,
+  embedded = false,
   onBack,
   onClose,
   onRun,
@@ -30,6 +31,7 @@ export function MatterSplit({
   target: PageMatterRef & { focusDecision?: boolean };
   full: boolean;
   hidden: boolean;
+  embedded?: boolean;
   onBack: () => void;
   onFull: () => void;
   onClose: () => void;
@@ -81,40 +83,41 @@ export function MatterSplit({
     }}
     onRun={run => { if (matter) onRun(matter, run); }}
   />;
-  return (
-    <aside className="ws-matter" data-full={full} hidden={hidden} onKeyDown={event => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event.nativeEvent)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (evidence) closeEvidence();
-      else onClose();
-    }}>
-      <header className="ws-actions matter-ledger-bar">
-        <nav aria-label={zh ? '当前位置' : 'Breadcrumb'}>
-          <button type="button" ref={back} onClick={onBack}><PeerIcon name="chevronLeft" size={13} />
-            {zh ? '工作现场' : 'Work panel'}</button>
-          <span aria-hidden="true">/</span>
-          <span>{zh ? '任务书' : 'Matter'}{matter && ` #${matter.number}`}</span>
-        </nav>
-        <button type="button" onClick={onFull}>
-          {full ? (zh ? '分栏' : 'Split view') : (zh ? '全宽' : 'Full width')}
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event.nativeEvent)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (evidence) closeEvidence();
+    else onClose();
+  };
+  const body = <>
+    <header className="ws-actions matter-ledger-bar">
+      <nav aria-label={zh ? '当前位置' : 'Breadcrumb'}>
+        <button type="button" ref={back} onClick={onBack}><PeerIcon name="chevronLeft" size={13} />
+          {zh ? '工作现场' : 'Work panel'}</button>
+        <span aria-hidden="true">/</span>
+        <span>{zh ? '任务书' : 'Matter'}{matter && ` #${matter.number}`}</span>
+      </nav>
+      <button type="button" onClick={onFull}>
+        {full ? (zh ? '分栏' : 'Split view') : (zh ? '全宽' : 'Full width')}
+      </button>
+      <button type="button" onClick={onClose} aria-label={zh ? '关闭任务书' : 'Close dossier'}>
+        <PeerIcon name="close" size={14} />
+      </button>
+    </header>
+    {evidence && (
+      <section>
+        <button className="matter-text-button" onClick={closeEvidence}>
+          {zh ? '返回任务书' : 'Back to dossier'}
         </button>
-        <button type="button" onClick={onClose} aria-label={zh ? '关闭任务书' : 'Close dossier'}>
-          <PeerIcon name="close" size={14} />
-        </button>
-      </header>
-      {evidence && (
-        <section>
-          <button className="matter-text-button" onClick={closeEvidence}>
-            {zh ? '返回任务书' : 'Back to dossier'}
-          </button>
-          <EvidenceView evidence={evidence} task={evidence.task} workspaceId={target.workspaceId} i18n={i18n} />
-        </section>
-      )}
-      {work ? pane : <TaskCancellationProvider workspaceId={target.workspaceId} onRefresh={async () => {
-        sessions.refresh();
-        await read.reload();
-      }}>{pane}</TaskCancellationProvider>}
-    </aside>
-  );
+        <EvidenceView evidence={evidence} task={evidence.task} workspaceId={target.workspaceId} i18n={i18n} />
+      </section>
+    )}
+    {work ? pane : <TaskCancellationProvider workspaceId={target.workspaceId} onRefresh={async () => {
+      sessions.refresh();
+      await read.reload();
+    }}>{pane}</TaskCancellationProvider>}
+  </>;
+  if (embedded) return <div className="matter-detail-layer" data-full={full} onKeyDown={onKeyDown}>{body}</div>;
+  return <aside className="ws-matter" data-full={full} hidden={hidden} onKeyDown={onKeyDown}>{body}</aside>;
 }

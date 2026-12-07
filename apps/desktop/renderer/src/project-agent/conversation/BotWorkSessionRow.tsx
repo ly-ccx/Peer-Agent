@@ -1,17 +1,41 @@
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
-import type { I18nRuntime } from '@peer-agent/i18n';
+import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { formatDrawerSessionStatus } from '../state/drawerState';
+import { matterDisplayKey, type MatterDisplayState } from '../state/matterDisplayState';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
 
 const paths: Record<WorkPanelStatus, React.ReactNode> = {
   attention: <><path d="M8 5.2v3.2" /><circle cx="8" cy="10.8" r=".7" fill="currentColor" stroke="none" /></>,
   running: <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none" />,
+  review: null,
+  blocked: null,
   waiting: <path d="M8 4.8V8l2 1.4" />,
+  idle: null,
   delivered: <path d="m5.6 8.2 1.6 1.6 3.3-3.5" />,
   failed: <path d="m6 6 4 4m0-4-4 4" />,
   cancelled: <path d="M5.5 8h5" />,
 };
+
+const sessionStatusKey: Record<WorkPanelStatus, TranslationKey> = {
+  attention: 'projectAgent.workPanel.row.attention',
+  running: 'projectAgent.workPanel.row.running',
+  review: 'projectAgent.workPanel.matter.review',
+  blocked: 'projectAgent.workPanel.matter.blocked',
+  waiting: 'projectAgent.workPanel.row.waiting',
+  idle: 'projectAgent.workPanel.matter.idle',
+  delivered: 'projectAgent.workPanel.row.delivered',
+  failed: 'projectAgent.workPanel.row.failed',
+  cancelled: 'projectAgent.workPanel.row.cancelled',
+};
+
+function matterState(status: WorkPanelStatus): MatterDisplayState {
+  return status === 'failed' ? 'blocked' : status;
+}
+
+export function workPanelStatusKey(row: Pick<WorkPanelRow, 'status' | 'matterNumber'>): TranslationKey {
+  return row.matterNumber !== undefined ? matterDisplayKey(matterState(row.status)) : sessionStatusKey[row.status];
+}
 
 export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, i18n, onOpen }: {
   row: WorkPanelRow;
@@ -23,13 +47,12 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   onOpen: (row: WorkPanelRow) => void;
 }) {
   const relative = workPanelRelativeTime(row.timestamp, now, Boolean(i18n.locale?.startsWith('zh')));
-  const status = i18n.t(`projectAgent.workPanel.row.${row.status}`);
+  const status = i18n.t(sessionStatusKey[row.status]);
   const detail = row.session ? formatDrawerSessionStatus(row.session, i18n, row.session.statusLabel || status) : status;
   const signal = row.status === 'attention' || !unread ? null
     : i18n.t(row.status === 'failed' ? 'projectAgent.workPanel.unreadFailure' : 'projectAgent.workPanel.unreadProgress');
   const isMatter = row.matterNumber !== undefined;
-  const zh = i18n.locale.startsWith('zh');
-  const matterStatus = row.status === 'attention' ? (zh ? '待你拍板' : 'Needs your decision') : status;
+  const matterStatus = i18n.t(matterDisplayKey(matterState(row.status)));
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
     { hour: '2-digit', minute: '2-digit' }) : relative;
   const title = isMatter ? `#${row.matterNumber} ${row.title}` : row.title || status;

@@ -726,6 +726,10 @@ export function BotListShell({
     setNav(current => pruneDeletedWorkspace(current, openedWorkspaceId));
   }, [openedWorkspaceId]);
 
+  const matterHosted = Boolean(
+    split && opened && !group && !visibleUtility && !pageOverride && !splitRun
+    && opened.workspaceId === split.workspaceId,
+  );
   const sidebarTools = <BotSidebarTools i18n={i18n} collapsed={sidebarHidden}
     toggleRef={sidebarToggle} searchRef={searchTriggerRef} createRef={createTrigger}
     canGoBack={canGoBack(nav)} canGoForward={canGoForward(nav)}
@@ -854,7 +858,7 @@ export function BotListShell({
           }}
         />
       </aside>
-      <section hidden={!!split && full && !splitRun && !pageOverride} className="bot-main" tabIndex={-1} aria-label={opened?.profile.displayName ?? i18n.t('projectAgent.list.mainEmptyTitle')}>
+      <section hidden={!!split && full && !splitRun && !pageOverride && !matterHosted} data-matter-phase={matterHosted ? (full ? 'full' : 'detail') : 'overview'} className="bot-main" tabIndex={-1} aria-label={opened?.profile.displayName ?? i18n.t('projectAgent.list.mainEmptyTitle')}>
         {pageOverride ? (
           <div className="bot-main-page">
             <button type="button" className="bot-back" onClick={onClosePage}>
@@ -982,7 +986,21 @@ export function BotListShell({
                 <BotConversation
                   workIndex={work.index}
                   onRefreshWork={work.reload}
-                  suppressWorkPanel={!!split}
+                  suppressWorkPanel={!!split && !matterHosted}
+                  matterDetail={matterHosted && split ? <MatterSplit embedded target={split} full={full} hidden={false} onBack={() => {
+                    setSplit(null);
+                    requestAnimationFrame(() => {
+                      const toggle = document.querySelector<HTMLButtonElement>('.bot-main-head .bot-work-panel-toggle');
+                      if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click();
+                    });
+                  }} botName={opened.profile.displayName} onFull={() => setFull(!full)} onClose={closeMatter} i18n={i18n}
+                    work={work.index} onOrigin={(messageId, groupId) => {
+                      if (groupId) { selectGroup(groupId); setOriginMessage(messageId); return; }
+                      openBotView(split.workspaceId);
+                      setAttentionFocus({ workspaceId: split.workspaceId, messageId, requestId: --attentionRequestRef.current,
+                        notificationRequestId: notificationFocus?.requestId ?? null });
+                    }} onRun={(matter, run) => { setSplitRun(true); openTaskView(split.workspaceId, run.sessionId, { matter, run }); }} /> : undefined}
+                  matterDetailFull={matterHosted && full}
                   coverWorkPanel={currentDrawerMemory.open && !inspect}
                   onRevealWorkPanel={() => {
                     if (currentDrawerMemory.open && !inspect) setDrawerMemory(closeDrawer);
@@ -1210,7 +1228,7 @@ export function BotListShell({
             onOpenConversation={onOpenConversation} />}
         />}
       </section>
-      {split && !pageOverride && <MatterSplit key={split.workspaceId+':'+split.matterId} target={split} full={full} hidden={splitRun} onBack={() => {
+      {split && !pageOverride && !matterHosted && <MatterSplit key={split.workspaceId+':'+split.matterId} target={split} full={full} hidden={splitRun} onBack={() => {
           if (visibleUtility || group) openBotView(split.workspaceId);
           else setSplit(null);
           requestAnimationFrame(() => {

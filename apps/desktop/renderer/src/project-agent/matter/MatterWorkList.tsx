@@ -1,6 +1,6 @@
 import { useEffect, useState, type Ref, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { BotWorkSessionRow } from '../conversation/BotWorkSessionRow';
+import { BotWorkSessionRow, workPanelStatusKey } from '../conversation/BotWorkSessionRow';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
 
@@ -88,7 +88,7 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
             <span className="bot-work-history-chain-title">{row.title}</span>
             <span className="bot-work-history-chain-meta">
               <span className="bot-work-status-dot" data-status={row.status} aria-hidden="true" />
-              {i18n.t(`projectAgent.workPanel.row.${row.status}`)} · {i18n.t('projectAgent.workPanel.attempts', { count: attempts.length })}
+              {i18n.t(workPanelStatusKey(row))} · {i18n.t('projectAgent.workPanel.attempts', { count: attempts.length })}
               <PeerIcon name="chevronDown" size={12} />
             </span>
           </summary>

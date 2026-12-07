@@ -776,7 +776,7 @@
   min-width: 0;
   min-height: 0;
   margin: 8px 8px 8px 0;
-  background: var(--paper-sheet);
+  background: var(--paper-raised);
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-panel);
   box-shadow: var(--shadow-card);
@@ -955,9 +955,10 @@
   gap: 10px;
   align-items: center;
   flex: none;
-  min-height: 52px;
+  height: 46px;
+  min-height: 46px;
   padding: 0 27px;
-  background: var(--paper-sheet);
+  background: transparent;
   border-bottom: 1px solid var(--chrome-hairline);
   -webkit-app-region: drag;
 }
@@ -1715,6 +1716,7 @@ html[data-vibrancy='true'] :is(.bot-main, .resource-workspace) {
   border-radius: var(--ui-radius-panel);
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
 }
+html[data-vibrancy='true'] .bot-main { background: var(--paper-raised); }
 
 /* 6px 命中区居中放在侧栏的右内边距内。 */
 html[data-vibrancy='true'] .bot-column:not(.is-collapsed) > .bot-column-resizer {

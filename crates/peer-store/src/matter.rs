@@ -834,6 +834,43 @@ impl MatterRead<'_> {
             params![self.scope, id], |r| r.get(0),
         )?)
     }
+
+    /// Active (not delivered or cancelled) Matters in this scope, oldest number first.
+    pub fn open_matters(&self) -> MatterStoreResult<Vec<Value>> {
+        let mut stmt = self.db.prepare(
+            "SELECT document FROM matters WHERE scope=?1 AND status NOT IN ('delivered','cancelled')
+             ORDER BY number ASC, matter_id ASC",
+        )?;
+        documents(stmt.query_map(params![self.scope], |row| row.get(0))?)
+    }
+
+    /// Run count and the latest recorded host status. Latest follows insertion order.
+    pub fn run_summary_signal(&self, id: &str) -> MatterStoreResult<(u64, Option<String>)> {
+        let count: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM matter_runs WHERE scope=?1 AND matter_id=?2",
+            params![self.scope, id],
+            |row| row.get(0),
+        )?;
+        let latest: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(document,'$.hostStatus') FROM matter_runs
+             WHERE scope=?1 AND matter_id=?2 ORDER BY rowid DESC LIMIT 1",
+                params![self.scope, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok((u64::try_from(count).unwrap_or(0), latest))
+    }
+
+    /// A Worker session still claims this Matter, so cancelling it is not an empty-draft cleanup.
+    pub fn has_matter_claim(&self, id: &str) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_session_owners WHERE scope=?1 AND matter_id=?2)",
+            params![self.scope, id],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 fn documents(
