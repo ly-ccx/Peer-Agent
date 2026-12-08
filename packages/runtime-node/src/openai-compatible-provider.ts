@@ -1,5 +1,6 @@
 import { parseProviderHttpErrorText, readProviderHttpError, safeProviderErrorLabel } from './provider-http-error.mjs';
 import { stripOpenAIMessageName } from './provider-encoders/request-encoder.mjs';
+import { usesMaxCompletionTokens } from './provider-encoders/openai-completion-tokens.mjs';
 import type {
   ModelMessage,
   ModelProvider,
@@ -69,7 +70,9 @@ export function encodeOpenAICompatibleRequest(request: ModelProviderRequest): st
       parameters: tool.parameters ?? { type: 'object', properties: {} },
     } })) } : {}),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
-    ...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
+    ...(request.maxOutputTokens === undefined ? {} : {
+      [usesMaxCompletionTokens(request.model) ? 'max_completion_tokens' : 'max_tokens']: request.maxOutputTokens,
+    }),
     ...(!request.reasoningEffort || request.reasoningEffort === 'default' ? {} : { reasoning_effort: request.reasoningEffort }),
   });
 }

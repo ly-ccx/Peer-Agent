@@ -535,6 +535,7 @@ export type LlmDiagnosticErrorCategory =
   | 'permission_denied'
   | 'model_not_found'
   | 'protocol_mismatch'
+  | 'request_incompatible'
   | 'capability_mismatch'
   | 'local_runtime_stopped'
   | 'timeout'

@@ -2139,3 +2139,136 @@ test('connection diagnostics redact an echoed credential before truncating the r
   assert.equal(result.error.includes(apiKey.slice(0, 15)), false);
   assert.equal(readFileSync(configFile, 'utf8').includes(apiKey.slice(0, 15)), false);
 }));
+
+test('OpenAI connection probes use max_completion_tokens and a responses minimum of 16', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ model: 'gpt-6.2-sol' }), { status: 200 });
+    },
+  });
+  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'o3-mini']) {
+    calls.length = 0;
+    const provider = store.addProvider({
+      provider: 'openai',
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      baseUrl: 'https://api.openai.com/v1',
+      model,
+    });
+    const result = await store.testConnection(provider.id);
+    assert.equal(result.success, true, model);
+    assert.equal(calls[0].body.max_completion_tokens, 16, model);
+    assert.equal(calls[0].body.max_tokens, undefined, model);
+  }
+
+  calls.length = 0;
+  const responses = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'sk-test',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-6.2-astra',
+    wireOverride: 'openai-responses',
+  });
+  assert.equal((await store.testConnection(responses.id)).success, true);
+  assert.equal(calls[0].url, 'https://api.openai.com/v1/responses');
+  assert.equal(calls[0].body.max_output_tokens, 16);
+}));
+
+test('unknown OpenAI models retry once when max_tokens is rejected', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.max_tokens) {
+        return new Response(JSON.stringify({
+          error: {
+            message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            type: 'invalid_request_error',
+            param: 'max_tokens',
+          },
+        }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ model: body.model, choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'sk-secret-value',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'future-gateway-model',
+  });
+  const tested = await store.testConnection(provider.id);
+  assert.equal(tested.success, true);
+  assert.equal(calls[0].max_tokens, 1);
+  assert.equal(calls[1].max_completion_tokens, 16);
+  assert.equal(calls.length, 2);
+
+  calls.length = 0;
+  const completed = await store.completePrompt({ id: provider.id, prompt: 'say hi' });
+  assert.equal(completed.success, true);
+  assert.equal(completed.text, 'ok');
+  assert.equal(calls[0].max_tokens >= 64, true);
+  assert.equal(calls[0].temperature, 0.2);
+  assert.equal(calls[1].max_completion_tokens, calls[0].max_tokens);
+  assert.equal(calls[1].temperature, 0.2);
+  assert.equal(calls.length, 2);
+}));
+
+test('completePrompt omits temperature for models that use max_completion_tokens', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'done' } }] }), { status: 200 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'sk-test',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-6.2-sol',
+  });
+  const result = await store.completePrompt({ id: provider.id, prompt: 'say hi', maxTokens: 80 });
+  assert.equal(result.success, true);
+  assert.equal(calls[0].max_completion_tokens, 80);
+  assert.equal(calls[0].max_tokens, undefined);
+  assert.equal(calls[0].temperature, undefined);
+}));
+
+test('completePrompt drops a rejected temperature on one retry and still redacts secrets', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const apiKey = 'sk-temperature-secret';
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.temperature !== undefined) {
+        return new Response(`Unsupported parameter: 'temperature' is not supported. key ${apiKey}`, { status: 400 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'plain' } }] }), { status: 200 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey,
+    baseUrl: 'https://gateway.example/v1',
+    model: 'legacy-chat',
+  });
+  const result = await store.completePrompt({ id: provider.id, prompt: 'say hi' });
+  assert.equal(result.success, true);
+  assert.equal(result.text, 'plain');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].temperature, undefined);
+  assert.equal(calls[1].max_tokens, calls[0].max_tokens);
+}));

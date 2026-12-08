@@ -569,44 +569,56 @@ impl PreparedRequest<'_> {
         let mut request_identity = None;
         let mut phase = Connect;
         let mut response_metadata = None;
+        // Set only when a single HTTP 400 names the other token-limit field.
+        let mut adapted_body: Option<Value> = None;
         let read = async {
-            let send_request = async {
-                match &model.compatibility {
-                    Some(adapter) => adapter.send(model, &self.bytes, cancel, &admit).await,
-                    None => {
-                        let request = model
-                            .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
-                            .await?
-                            .body(self.bytes.clone());
-                        send_admitted(request, &admit).await
-                    }
-                }
-            };
+            let mut outbound = self.bytes.clone();
+            let mut param_retried = false;
             request_identity = model.pricing.group_id.as_ref().and_then(|_| {
                 let at = time::OffsetDateTime::now_utc()
                     .format(&time::format_description::well_known::Rfc3339)
                     .ok()?;
                 Some((uuid::Uuid::new_v4().to_string(), at))
             });
-            let mut response = tokio::time::timeout(model.deadline, send_request)
-                .await
-                .map_err(|_| ModelError::new("model_timeout").at(Headers))??;
-            let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|header| header.to_str().ok())
-                .and_then(|raw| retry::retry_after_ms(raw, time::OffsetDateTime::now_utc()));
-            response_metadata = Some((status, retry_after));
-            phase = Headers;
-            if let Some(error) = ModelError::http_access_rejection(status) {
-                return Err(error);
-            }
-            if status == 407 {
-                return Err(ModelError::new("model_http_rejected"));
-            }
-            phase = FirstByte;
-            if !response.status().is_success() {
+            let mut response = loop {
+                phase = Connect;
+                let send_request = async {
+                    match &model.compatibility {
+                        Some(adapter) => adapter.send(model, &outbound, cancel, &admit).await,
+                        None => {
+                            let request = model
+                                .request_builder(
+                                    model.endpoint.clone(),
+                                    "text/event-stream",
+                                    cancel,
+                                )
+                                .await?
+                                .body(outbound.clone());
+                            send_admitted(request, &admit).await
+                        }
+                    }
+                };
+                let mut response = tokio::time::timeout(model.deadline, send_request)
+                    .await
+                    .map_err(|_| ModelError::new("model_timeout").at(Headers))??;
+                let status = response.status().as_u16();
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|raw| retry::retry_after_ms(raw, time::OffsetDateTime::now_utc()));
+                response_metadata = Some((status, retry_after));
+                phase = Headers;
+                if let Some(error) = ModelError::http_access_rejection(status) {
+                    return Err(error);
+                }
+                if status == 407 {
+                    return Err(ModelError::new("model_http_rejected"));
+                }
+                phase = FirstByte;
+                if response.status().is_success() {
+                    break response;
+                }
                 let read_error = async {
                     let mut body = Vec::new();
                     while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
@@ -621,12 +633,28 @@ impl PreparedRequest<'_> {
                 let body = tokio::time::timeout(model.deadline, read_error)
                     .await
                     .map_err(|_| ModelError::new("model_timeout"))??;
+                if !param_retried
+                    && model.wire == wire::Wire::Chat
+                    && let Some(next) = wire::adapt_chat_completion_rejection(
+                        adapted_body.as_ref().unwrap_or(&self.body),
+                        status,
+                        &String::from_utf8_lossy(&body),
+                    )
+                {
+                    outbound = bytes::Bytes::from(
+                        serde_json::to_vec(&next)
+                            .map_err(|_| ModelError::new("model_request_invalid"))?,
+                    );
+                    adapted_body = Some(next);
+                    param_retried = true;
+                    continue;
+                }
                 return Err(if model.is_official_gemini() && status == 429 {
                     ModelError::gemini_429(&body)
                 } else {
                     ModelError::http(status, &body)
                 });
-            }
+            };
             if !sse_content_type_allowed(response.headers()) {
                 return Err(ModelError::new("model_content_type_invalid").at(Headers));
             }
@@ -665,7 +693,7 @@ impl PreparedRequest<'_> {
                 }
             }
             final_observation = decoder.observed_usage();
-            spend_facts = decoder.spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(adapted_body.as_ref().unwrap_or(&self.body));
             let mut turn = stream
                 .take()
                 .expect("one request decoder")
@@ -699,7 +727,7 @@ impl PreparedRequest<'_> {
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
         if let Some(decoder) = &stream {
-            spend_facts = decoder.spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(adapted_body.as_ref().unwrap_or(&self.body));
         }
         let request_spend =
             request_identity
