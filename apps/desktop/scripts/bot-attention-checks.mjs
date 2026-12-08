@@ -70,7 +70,9 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   const globalButton = page.locator('.bot-sidebar-attention').and(page.getByRole('button', { name: /^待你处理 \d+ 项$/ }));
   await globalButton.click(); await panel.waitFor();
   await panel.getByRole('alert').waitFor();
-  await panel.getByRole('button', { name: '重新读取', exact: true }).click();
+  // The sheet also refreshes 100ms after a host change. The entrance animation
+  // keeps this button unstable until that refresh removes it, so click now.
+  await panel.getByRole('button', { name: '重新读取', exact: true }).click({ force: true });
   await until(() => panel.locator('.bot-attention-group').count(), n => n === 2);
   assert.equal(await panel.locator('.bot-attention-group').count(), 2);
   await panel.locator('[data-attention-id="card:question:reply:attention-current"]').getByRole('button', { name: '查看原文并处理', exact: true }).click();

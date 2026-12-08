@@ -36,6 +36,9 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   const pinned = useRef(!highlightedId && (initial.current?.following ?? true));
   const reading = useRef<ReadingAnchor | null>(highlightedId ? null : initial.current?.anchor ?? null);
   const heldPreserve = useRef<string | null>(null);
+  // Close must not apply the offset model. A drawer dismiss changes the thread
+  // height, and that later commit would scroll a still-mounted details button away.
+  const preserveScroll = useRef(false);
   const resizePoint = useRef<{ row: HTMLElement; element: HTMLElement; delta: number } | null>(null);
   const measuredWidth = useRef(initial.current?.viewportWidth ?? 0);
   const hidden = useRef(false);
@@ -69,6 +72,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   // out from under the button that still has to take focus.
   const preserveId = options.preserveMessageId ?? null;
   if (preserveId) {
+    preserveScroll.current = false;
     if (preserveId !== heldPreserve.current) {
       const index = rows.findIndex(row => replyRowContains(row, preserveId));
       const key = index >= 0 ? keys[index] : undefined;
@@ -88,20 +92,24 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     heldPreserve.current = null;
     const index = rows.findIndex(row => replyRowContains(row, id));
     const key = index >= 0 ? keys[index] : undefined;
-    if (key) {
-      const viewTop = Math.max(0, viewportTop);
-      const start = offsets[index] ?? 0;
-      const end = offsets[index + 1] ?? start;
-      // The close layout restores whatever anchor it has. If this reply is
-      // still on screen, keep that anchor so the details button is not
-      // scrolled out before focus returns to it.
-      const onScreen = end > viewTop - 480 && start < viewTop + Math.max(height, 1) + 480;
-      if (onScreen) {
-        pinned.current = false;
-        const delta = reading.current?.key === key ? reading.current.delta : Math.max(0, start - viewTop);
-        reading.current = { key, messageId: id, delta };
-        if (following) setFollowing(false);
-      }
+    const button = key && typeof document !== 'undefined'
+      ? document.getElementById(`bot-msg-${id}`)?.closest('.bot-reply, .bot-system')
+        ?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button')
+      : null;
+    // The close layout restores the current anchor. A mounted details button
+    // has to stay mounted until focus returns, so this commit must not scroll.
+    if (key && button?.isConnected) {
+      const scroller = scrollerRef.current;
+      const row = button.closest<HTMLElement>('[data-conversation-row]');
+      const viewportTop = scroller?.getBoundingClientRect().top ?? 0;
+      const delta = row ? row.getBoundingClientRect().top - viewportTop
+        : (reading.current?.key === key ? reading.current.delta : 0);
+      pinned.current = false;
+      pendingRestore.current = null;
+      reading.current = { key, messageId: id, delta };
+      if (row && scroller) resizePoint.current = { row, element: button, delta: button.getBoundingClientRect().top - viewportTop };
+      preserveScroll.current = true;
+      if (following) setFollowing(false);
     }
   }
   const renderWindow = useMemo(() => conversationRenderWindow(rows), [rows]);
@@ -146,7 +154,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     }) ?? visible;
     resizePoint.current = visible && point ? { row: visible, element: point, delta: point.getBoundingClientRect().top - viewportTop } : null;
   };
-  const cancelRestore = () => { resizePoint.current = null; pendingRestore.current = null; restoration.current++; setRestoreStatus('none'); };
+  const cancelRestore = () => { preserveScroll.current = false; resizePoint.current = null; pendingRestore.current = null; restoration.current++; setRestoreStatus('none'); };
   const followLatest = () => {
     navigationEpoch.current++;
     referenceRequest.current++; setReferenceStatus('none');
@@ -210,6 +218,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     if (pinned.current) {
       if (forceFollow) node.scrollTop = node.scrollHeight;
       requestFollow();
+    } else if (reading.current && preserveScroll.current && !pendingRestore.current) {
+      return;
     } else if (reading.current) {
       const anchor = pendingRestore.current ?? reading.current;
       if (!keys.includes(anchor.key) && anchor.messageId) {
@@ -245,7 +255,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     };
   }, []);
   useEffect(() => () => {
-    clearTimeout(gestureTimer.current); restoration.current++; referenceRequest.current++;
+    clearTimeout(gestureTimer.current);
+    restoration.current++; referenceRequest.current++;
   }, []);
   const previousFollow = useRef(followRequestId);
   useLayoutEffect(() => {

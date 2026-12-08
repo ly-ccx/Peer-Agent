@@ -26,6 +26,26 @@
 .bot-model-error { margin: 4px 0; color: var(--graphite-soft); font-size: var(--ui-font-control); }
 .bot-composer-actions .bot-model-toolbar { flex: 0 0 auto; flex-wrap: wrap; }
 .bot-composer-actions .bot-model-control { min-width: 0; max-width: 100%; }
+/* At the normal 1280 window the push drawer is open and the bar does not wrap.
+   A shrinkable name then ellipsizes on macOS (measured 77px box, 99px text).
+   The composer control keeps the full model name. */
+.bot-composer-bar .bot-model-toolbar .bot-model-control,
+.bot-composer-bar .bot-model-toolbar .bot-model-picker,
+.bot-composer-bar .bot-model-toolbar .model-selection-trigger {
+  flex: none;
+  width: max-content;
+  min-width: max-content;
+  max-width: 100%;
+}
+.bot-composer-bar .bot-model-toolbar .pa-cascading-value,
+.bot-composer-bar .bot-model-toolbar .model-selection-trigger-label {
+  flex: none;
+  width: max-content;
+  max-width: none;
+  min-width: max-content;
+  overflow: visible;
+  text-overflow: clip;
+}
 .bot-composer-bar .bot-model-control-row { gap: 2px; }
 .bot-composer-leading > p { display: none; }
 @media (max-width: 600px) {
