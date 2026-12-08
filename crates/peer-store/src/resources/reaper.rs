@@ -250,7 +250,7 @@ fn legacy_reason(claim: &Value, mode: &Mode<'_>) -> Option<&'static str> {
         Mode::Boot { recorder_alive, .. } => recorder_alive,
         Mode::Abandoned => &recorder_not_alive,
     };
-    if claim_recorder_alive(claim, alive) || live_open_handle(claim, alive) {
+    if claim_recorder_alive(claim, alive) || live_open_handle(claim, mode, alive) {
         return None;
     }
     match mode {
@@ -366,14 +366,25 @@ fn claim_recorder_alive(claim: &Value, alive: &dyn Fn(&RecordedProcess<'_>) -> b
     found.iter().any(alive)
 }
 
-fn live_open_handle(claim: &Value, alive: &dyn Fn(&RecordedProcess<'_>) -> bool) -> bool {
+fn live_open_handle(
+    claim: &Value,
+    mode: &Mode<'_>,
+    alive: &dyn Fn(&RecordedProcess<'_>) -> bool,
+) -> bool {
     open_handles(claim).any(|handle| {
         let mut found = Vec::new();
         collect_recorders(handle, &mut found);
         if let Some(metadata) = handle.get("metadata") {
             collect_recorders(metadata, &mut found);
         }
-        found.is_empty() || found.iter().any(alive)
+        match mode {
+            // The previous process is gone. A handle counts only when it names
+            // a process this boot can still prove is the same one.
+            Mode::Boot { .. } => found.iter().any(alive),
+            // This process is still running. A handle with no pid is a writer
+            // we have not finished; one whose recorded process is dead is not.
+            Mode::Abandoned => found.is_empty() || found.iter().any(alive),
+        }
     })
 }
 

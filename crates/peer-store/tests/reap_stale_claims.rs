@@ -257,7 +257,7 @@ fn live_worker_blocks_with_the_holder_then_yields_after_finish() {
 }
 
 #[test]
-fn boot_keeps_a_proven_recorder_and_an_unproven_open_handle() {
+fn boot_keeps_a_proven_live_recorder_and_reaps_unrecorded_handles() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let alive_dir = dir(root.path(), "alive");
@@ -334,13 +334,52 @@ fn boot_keeps_a_proven_recorder_and_an_unproven_open_handle() {
         store.claim(&alive_id).unwrap().unwrap()["state"],
         "reconciling"
     );
+    for id in [&dead_id, &handle_id] {
+        let released = store.claim(id).unwrap().unwrap();
+        assert_eq!(released["state"], "released", "{released}");
+        assert_eq!(released["releaseReason"], "host_restarted_auto_reaped");
+        assert!(store.has_closure(&plan_for_claim(&released)).unwrap());
+    }
+    let recovered = hold(&mut store, direct("restarted", NEW_EPOCH), &handle_dir);
+    store.finish_owned(&recovered, AT).unwrap();
     assert_eq!(
-        store.claim(&handle_id).unwrap().unwrap()["state"],
+        store.claim(&alive_id).unwrap().unwrap()["state"],
         "reconciling"
     );
-    let dead = store.claim(&dead_id).unwrap().unwrap();
-    assert_eq!(dead["state"], "released");
-    assert_eq!(dead["releaseReason"], "host_restarted_auto_reaped");
+}
+
+#[test]
+fn abandoned_reap_keeps_an_open_handle_that_has_no_pid() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = dir(root.path(), "live-handle");
+    let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+    let id = reserve(&mut store, &path, "live-handle", "this-host");
+    store
+        .protect(
+            &plan(&path, "live-handle"),
+            Some("this-host"),
+            None,
+            "reconciling",
+            &[],
+            AT,
+        )
+        .unwrap();
+    store
+        .mark_handle(
+            &plan(&path, "live-handle"),
+            &serde_json::json!({
+                "handleId": "open",
+                "toolCallId": "call-open",
+                "state": "active"
+            }),
+            AT,
+        )
+        .unwrap();
+
+    store.reap_abandoned_claims(AT).unwrap();
+
+    assert_eq!(store.claim(&id).unwrap().unwrap()["state"], "reconciling");
 }
 
 fn plan_for_claim(claim: &serde_json::Value) -> HostResourcePlan {
