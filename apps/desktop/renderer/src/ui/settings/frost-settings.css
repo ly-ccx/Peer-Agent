@@ -1,7 +1,7 @@
 /* Frost settings: paper groups and A × G sidebar/control hierarchy. */
 .settings-page { --settings-panel-max-width: 920px; --settings-group-inset: 18px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
 .settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); }
-.settings-content { --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
+.settings-content { --settings-panel-max-width: 920px; --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
 .settings-content > :is(.general-panel, .appearance-panel, .system-instructions-panel, .llm-settings-panel, .settings-panel, .remote-access-panel, .settings-provider-page) {
   width: 100%; max-width: var(--settings-panel-max-width); margin: 0 auto;
   box-sizing: border-box; padding: 32px 32px 28px; gap: 18px;
@@ -146,10 +146,13 @@ html[data-vibrancy='true'] .settings-content {
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
 }
 
-/* The paper itself supplies the only outer edge on the streamlined settings pages. */
+/* The paper itself supplies the only outer edge on the streamlined settings pages.
+   Reading width stays on the content token: settings-page.css later sets 1040px on .settings-page. */
 .settings-content > .settings-flat-page {
-  max-width: 792px;
-  margin-inline: 0;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--settings-panel-max-width, 920px);
+  margin-inline: auto;
   padding: 28px 36px 40px;
   gap: 20px;
 }

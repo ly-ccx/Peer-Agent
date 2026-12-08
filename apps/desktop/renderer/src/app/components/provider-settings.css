@@ -32,30 +32,32 @@
 .settings-content .settings-provider-page .llm-provider-group + .llm-provider-group { border-top: 1px solid var(--chrome-hairline); }
 .settings-content .settings-provider-page .llm-provider-group.is-highlight { background: var(--paper-hover); animation: none; }
 .settings-content .settings-provider-page .llm-group-header {
-  display: flex; flex-direction: row; align-items: center; gap: 14px; min-height: 58px;
+  display: flex; flex-flow: row nowrap; align-items: center; gap: 12px; min-width: 0; min-height: 58px;
   padding: 10px 0; border: 0; border-radius: 0; background: transparent;
 }
 /* Whole-row hover/expanded highlight; the header spans the full row width. */
 .settings-content .settings-provider-page .llm-provider-group:is(:has(.llm-group-toggle:hover), :has(.llm-group-toggle[aria-expanded='true'])) > .llm-group-header { background: var(--paper-hover); }
-.settings-content .settings-provider-page .llm-group-toggle { flex: 1; align-self: stretch; gap: 18px; text-align: left; }
-.settings-content .settings-provider-page .llm-group-toggle > .llm-brand-icon { width: 32px; height: 32px; border: 0; border-radius: var(--ui-radius-control); box-shadow: none; }
-.settings-content .settings-provider-page .llm-service-copy { display: grid; gap: 3px; min-width: 0; }
+.settings-content .settings-provider-page .llm-group-toggle {
+  display: flex; flex: 1 1 auto; align-items: center; align-self: stretch; gap: 12px; min-width: 0; text-align: left;
+}
+.settings-content .settings-provider-page .llm-group-toggle > .llm-brand-icon { flex: none; width: 32px; height: 32px; border: 0; border-radius: var(--ui-radius-control); box-shadow: none; }
+.settings-content .settings-provider-page .llm-service-copy { display: grid; flex: 1 1 auto; gap: 3px; min-width: 0; }
 .settings-content .settings-provider-page .llm-service-copy strong {
   font-size: .875rem; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere;
 }
 .settings-content .settings-provider-page .llm-group-count { font-size: .75rem; line-height: 1.45; color: var(--graphite-soft); }
-.settings-content .settings-provider-page .llm-group-caret { opacity: 0; transition: transform var(--za-motion-medium), opacity var(--za-motion-fast); }
+.settings-content .settings-provider-page .llm-group-caret { flex: none; opacity: 0; transition: transform var(--za-motion-medium), opacity var(--za-motion-fast); }
 .settings-content .settings-provider-page .llm-group-toggle:is(:hover, :focus-visible) .llm-group-caret,
 .settings-content .settings-provider-page .llm-group-toggle[aria-expanded='true'] .llm-group-caret { opacity: 1; }
 .settings-content .settings-provider-page .llm-group-header > .llm-connection-status {
-  display: inline-flex; align-items: center; gap: 8px; flex: none; font-size: .8125rem;
+  display: inline-flex; align-items: center; gap: 8px; flex: none; margin-inline-start: 0; font-size: .8125rem;
   color: var(--graphite-soft); white-space: nowrap;
 }
 .llm-service-status-dot { fill: currentColor; }
 .settings-provider-page .tone-ok .llm-service-status-dot { color: var(--state-success); }
 .settings-provider-page .tone-warn .llm-service-status-dot { color: var(--state-warn); }
 .settings-provider-page .tone-bad .llm-service-status-dot { color: var(--state-danger); }
-.settings-content .settings-provider-page .llm-group-actions { margin: 0; }
+.settings-content .settings-provider-page .llm-group-actions { flex: none; margin: 0; }
 .settings-content .settings-provider-page .llm-group-actions .pa-overflow-trigger {
   display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0;
   border-radius: var(--ui-radius-control); background: transparent; color: var(--graphite-soft);

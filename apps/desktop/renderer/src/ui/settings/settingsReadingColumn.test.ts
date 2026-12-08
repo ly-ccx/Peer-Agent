@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+const frost = readFileSync(new URL('./frost-settings.css', import.meta.url), 'utf8');
+const providers = readFileSync(new URL('../../app/components/provider-settings.css', import.meta.url), 'utf8');
+
+function block(css: string, selector: string) {
+  const start = css.indexOf(selector);
+  assert.notEqual(start, -1, selector);
+  const open = css.indexOf('{', start);
+  const close = css.indexOf('}', open);
+  return css.slice(open + 1, close);
+}
+
+test('settings reading column is centered at the Frost width', () => {
+  const page = block(frost, '.settings-content > .settings-flat-page {');
+  assert.match(page, /width:\s*100%/);
+  assert.match(page, /max-width:\s*var\(--settings-panel-max-width,\s*920px\)/);
+  assert.match(page, /margin-inline:\s*auto/);
+  assert.doesNotMatch(page, /margin-inline:\s*0/);
+  assert.doesNotMatch(page, /max-width:\s*792px/);
+  const narrow = frost.match(/@container settings \(max-width: 620px\) \{([\s\S]*?)\n\}/);
+  assert.ok(narrow);
+  assert.match(narrow[1]!, /\.settings-content > \.settings-flat-page \{ padding-inline: var\(--space-5\)/);
+});
+
+test('provider row text absorbs free space so the disclosure sits with the status', () => {
+  const copy = block(providers, '.settings-content .settings-provider-page .llm-service-copy {');
+  assert.match(copy, /flex:\s*1 1 auto/);
+  assert.match(copy, /min-width:\s*0/);
+  const caret = block(providers, '.settings-content .settings-provider-page .llm-group-caret {');
+  assert.match(caret, /flex:\s*none/);
+  const status = block(providers, '.settings-content .settings-provider-page .llm-group-header > .llm-connection-status {');
+  assert.match(status, /flex:\s*none/);
+  const actions = block(providers, '.settings-content .settings-provider-page .llm-group-actions {');
+  assert.match(actions, /flex:\s*none/);
+});
