@@ -116,6 +116,7 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   './TaskEvidenceInspector': { TaskEvidenceInspector: () => null },
   './TaskWorkingPlanStrip': workingPlanStrip,
   './frozenTaskModel': { frozenTaskModel: () => null },
+  './taskFailureReason': await import('./task-workspace/taskFailureReason.ts'),
   '../styles/bot-task-workspace.css': {},
   '../styles/bot-touchbar.css': {},
 });

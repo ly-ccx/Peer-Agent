@@ -903,7 +903,10 @@ export function BotListShell({
                 botName={opened.profile.displayName} matter={matterTarget} run={currentRun} session={currentRunSession}
                 isZh={isZh} titleId={taskTitleId} onBot={() => openBotView(opened.workspaceId)}
                 onMatter={() => splitRun ? returnToSplit() : openMatterView(opened.workspaceId, matterTarget)}
-                onEvidence={currentRun && !historicalRun ? () => openInspectorTab('verdict') : undefined} />
+                onEvidence={currentRun && !historicalRun ? toggleInspector : undefined}
+                inspectorOpen={inspectorOpen}
+                inspectorId={taskInspectorId}
+                detailsButtonRef={inspectorButtonRef} />
               : activeTaskSessionId ? (
                 <>
                   <nav className="bot-main-crumbs" aria-label={isZh ? '当前位置' : 'Breadcrumb'}>
