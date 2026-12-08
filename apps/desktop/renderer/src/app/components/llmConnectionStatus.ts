@@ -15,13 +15,14 @@ export type ModelConnectionBadge = {
   readonly tone: 'bad' | 'warn' | 'good' | 'neutral';
 };
 
-export function modelConnectionBadge(state: LlmConnectionState | undefined, zh: boolean): ModelConnectionBadge {
+export function modelConnectionBadge(state: LlmConnectionState | undefined, zh: boolean): ModelConnectionBadge | null {
   switch (state) {
-    case 'available': return { text: zh ? '已就绪' : 'Ready', tone:'good' };
-    case 'unavailable': return { text: zh ? '连接失败' : 'Connection failed', tone:'bad' };
-    case 'disabled': return { text: zh ? '已停用' : 'Disabled', tone:'neutral' };
-    case 'checking': return { text: zh ? '验证中' : 'Checking', tone:'neutral' };
-    default: return { text: zh ? '需验证' : 'Needs verification', tone:'warn' };
+    case 'available': return { text: zh ? '已连通' : 'Connected', tone: 'good' };
+    case 'unavailable': return { text: zh ? '连接异常' : 'Connection issue', tone: 'bad' };
+    case 'needs_attention': return { text: zh ? '连接异常' : 'Connection issue', tone: 'warn' };
+    case 'disabled': return { text: zh ? '已停用' : 'Disabled', tone: 'neutral' };
+    case 'checking': return { text: zh ? '测试中…' : 'Testing…', tone: 'neutral' };
+    default: return null;
   }
 }
 

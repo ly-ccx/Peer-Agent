@@ -63,12 +63,19 @@ describe('aggregateGroupConnectionState', () => {
 });
 
 describe('modelConnectionBadge', () => {
-  it('distinguishes readiness, failed connections and unverified models', () => {
-    assert.deepEqual(modelConnectionBadge('available', true), {text:'已就绪', tone:'good'});
-    assert.deepEqual(modelConnectionBadge('unavailable', true), {text:'连接失败', tone:'bad'});
-    for (const state of [undefined, 'draft', 'pending_verification', 'needs_attention'] as const)
-      assert.deepEqual(modelConnectionBadge(state, true), {text:'需验证', tone:'warn'});
-    assert.equal(modelConnectionBadge('disabled', false).text, 'Disabled');
+  it('leaves untested models quiet in both locales', () => {
+    for (const state of [undefined, 'draft', 'pending_verification'] as const) {
+      assert.equal(modelConnectionBadge(state, true), null);
+      assert.equal(modelConnectionBadge(state, false), null);
+    }
+  });
+
+  it('reports actual test and connection states', () => {
+    assert.deepEqual(modelConnectionBadge('available', true), { text: '已连通', tone: 'good' });
+    assert.deepEqual(modelConnectionBadge('unavailable', true), { text: '连接异常', tone: 'bad' });
+    assert.deepEqual(modelConnectionBadge('needs_attention', true), { text: '连接异常', tone: 'warn' });
+    assert.deepEqual(modelConnectionBadge('checking', true), { text: '测试中…', tone: 'neutral' });
+    assert.equal(modelConnectionBadge('disabled', false)?.text, 'Disabled');
   });
 });
 

@@ -7,6 +7,9 @@ const read = (path: string) => readFile(new URL(path, root), 'utf8');
 
 const settingsFiles = [
   'LlmSettingsPanel.tsx',
+  'ConfiguredModelRow.tsx',
+  'ModelConnectionFeedback.tsx',
+  'ProviderDirectory.tsx',
   'ModelCatalogDialog.tsx',
   'ModelSettingsDialog.tsx',
   'McpSettingsPanel.tsx',
@@ -30,7 +33,8 @@ test('LLM settings back / plus / close controls use PeerIcon instead of characte
   assert.match(panel, /<PeerIcon name="back"/);
   assert.match(panel, /<PeerIcon name="plus"/);
   assert.match(panel, /<PeerIcon name="close"/);
-  assert.match(panel, /<svg/);
+  assert.match(panel, /<PeerIcon name="refresh"/);
+  assert.doesNotMatch(panel, /<svg/);
   assert.equal(panel.includes('← 返回'), false);
   assert.equal(panel.includes('← Back'), false);
   assert.equal(panel.includes('＋'), false);

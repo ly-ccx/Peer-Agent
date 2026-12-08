@@ -56,7 +56,7 @@ try {
     console.error('STARTUP_FAILURE', page.url(), await page.locator('body').innerText());
     throw error;
   });
-  await page.getByRole('button', { name: 'Add service', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Add provider', exact: true }).first().click();
   await page.getByText('OpenAI 兼容', { exact: true }).click();
   await page.getByLabel('Base URL', { exact: true }).fill(baseUrl);
   // No real secret and no external model endpoint is used.
