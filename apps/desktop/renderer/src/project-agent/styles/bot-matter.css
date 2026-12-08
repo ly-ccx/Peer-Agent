@@ -425,6 +425,50 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-cover h2 { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
 .matter-ledger-cover code { color: var(--graphite-soft); font: 500 12px var(--font-mono); }
 .matter-ledger-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; color: var(--graphite-soft); font-size: 12px; }
+.matter-ledger-meta .matter-ledger-cancel {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-sunken);
+  color: var(--graphite-base);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.matter-ledger-meta .matter-ledger-cancel:hover { background: var(--paper-hover); }
+.matter-status-confirm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--ui-radius-row);
+  background: var(--paper-sunken);
+}
+.matter-status-confirm p { margin: 0; flex: 1 1 100%; color: var(--graphite-base); font-size: 12.5px; line-height: 1.45; }
+.matter-status-confirm-go { margin-inline-start: auto; }
+.matter-status-confirm-go,
+.matter-status-confirm-back {
+  border: 0;
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: var(--ui-radius-control-compact);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.matter-status-confirm-go { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); }
+.matter-status-confirm-back { background: transparent; color: var(--graphite-base); }
+.matter-status-confirm-back:hover { background: var(--paper-hover); }
+.matter-status-confirm button:disabled { opacity: .6; cursor: default; }
 .matter-ledger-meta .matter-text-button { min-height: 22px; }
 .matter-ledger-status { display: inline-flex; align-items: center; gap: var(--space-1); font-weight: 600; color: var(--graphite-base); }
 .matter-ledger-status::before { content: ''; width: 6px; height: 6px; background: var(--graphite-soft); border-radius: var(--ui-radius-circle); box-sizing: border-box; }

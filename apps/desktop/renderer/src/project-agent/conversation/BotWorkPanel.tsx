@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Reac
 import { createPortal } from 'react-dom';
 import type { MatterSummary } from '@peer-agent/protocol';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
+import { matterQuickCancelRequest } from '../matter/collaboration';
 import { MatterLedgerControls } from '../matter/MatterLedgerControls';
 import { useMatterList } from '../matter/matterState';
 import { useResourceRead } from '../../ui/resources/useResourceState';
@@ -362,7 +363,19 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
           onRefresh={refreshLedger} showTitle />}
         {ledger.error && <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={refreshLedger} i18n={i18n} />}
         <MatterWorkList matters={activeMatters} count={matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
-          active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow} />
+          active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow}
+          onQuickCancel={async row => {
+            if (row.target.kind !== 'matter') return false;
+            const matter = row.target.matter;
+            try {
+              const result = await clientApi.projectMatter(matterQuickCancelRequest({
+                workspaceId, matterId: matter.matterId, revision: matter.revision, briefRevision: matter.briefRevision,
+                reason: '', isZh: zh, operationId: crypto.randomUUID(),
+              }));
+              if (result.ok) await matters.reload();
+              return result.ok;
+            } catch { return false; }
+          }} />
         {waiting && <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>}
         <section className="bot-work-panel-foundation">
           <header className="bot-work-panel-section-head"><h3>{i18n.t('projectAgent.workPanel.workbench')}</h3></header>

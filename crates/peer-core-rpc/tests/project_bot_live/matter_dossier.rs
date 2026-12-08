@@ -579,10 +579,6 @@ async fn matter_ledger_wait_links_close_and_handoff_use_the_core_rpc() {
             .iter()
             .any(|blocker| blocker["kind"] == "unmet_criterion")
     );
-    let missing = client
-        .call("project.matter.force_close", close.clone())
-        .await;
-    assert_eq!(missing["code"], "FORCE_CLOSE_REASON_REQUIRED", "{missing}");
     let close_preview = client
         .call("project.matter.close_preview", close.clone())
         .await;
@@ -591,11 +587,6 @@ async fn matter_ledger_wait_links_close_and_handoff_use_the_core_rpc() {
         "{close_preview}"
     );
     let mut force = close;
-    force["forceReason"] = "short".into();
-    let short = client
-        .call("project.matter.force_close", force.clone())
-        .await;
-    assert_eq!(short["code"], "FORCE_CLOSE_REASON_REQUIRED", "{short}");
     force["forceReason"] = "The CI report belongs to a superseded change.".into();
     let forced = client
         .call("project.matter.force_close", force.clone())

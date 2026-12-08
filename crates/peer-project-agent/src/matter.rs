@@ -334,6 +334,9 @@ pub(super) fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| invalid())
 }
 
+const USER_CANCEL_REASON: &str = "用户手动取消";
+const USER_REOPEN_REASON: &str = "用户手动重开";
+
 fn validate_text(text: &str, limit: usize) -> Result<()> {
     if text.trim().is_empty()
         || text.len() > limit
@@ -1089,6 +1092,11 @@ impl MatterService {
         versions: MatterVersions,
         reason: &str,
     ) -> Result<MatterCommit> {
+        let reason = if reason.trim().is_empty() {
+            USER_REOPEN_REASON
+        } else {
+            reason
+        };
         validate_text(reason, MAX_TEXT)?;
         let op = Operation {
             scope,
@@ -1186,6 +1194,11 @@ impl MatterService {
         versions: MatterVersions,
         reason: &str,
     ) -> Result<MatterCommit> {
+        let reason = if reason.trim().is_empty() {
+            USER_CANCEL_REASON
+        } else {
+            reason
+        };
         validate_text(reason, MAX_TEXT)?;
         let op = Operation {
             scope,

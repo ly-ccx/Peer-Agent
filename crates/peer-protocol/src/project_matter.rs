@@ -257,17 +257,33 @@ pub fn derive_matter_lifecycle(
     if latest.and_then(|run| run["hostStatus"].as_str()) == Some("result_ready") {
         return (MatterLifecycleState::InReview, None);
     }
+    // A stopped run is not a live execution. WaitingInput without a role keeps
+    // it out of Working; the desktop maps the failed host status to blocked.
+    if latest.is_some_and(run_stopped) {
+        return (MatterLifecycleState::WaitingInput, None);
+    }
     let run_state = latest.and_then(|run| run["state"].as_str());
     if status == "in_progress"
         || matches!(run_state, Some("running" | "queued"))
         || matches!(
             latest.and_then(|run| run["hostStatus"].as_str()),
-            Some("running" | "failed" | "verification_failed" | "blocked")
+            Some("running")
         )
     {
         return (MatterLifecycleState::Working, None);
     }
     (MatterLifecycleState::Queued, None)
+}
+
+/// `failed`, `verification_failed`, and `blocked` are terminal for the latest run.
+fn run_stopped(run: &serde_json::Value) -> bool {
+    matches!(
+        run["hostStatus"].as_str(),
+        Some("failed" | "verification_failed" | "blocked")
+    ) || matches!(
+        run["state"].as_str(),
+        Some("failed" | "verification_failed" | "blocked")
+    )
 }
 
 fn unresolved_owner_decision(doc: &serde_json::Value) -> bool {
@@ -367,6 +383,47 @@ mod lifecycle_tests {
                 &json!({"status":"in_progress"}),
                 &[json!({"hostStatus":"running"})],
                 &[json!({"kind":"question","blocking":true,"seq":2})]
+            ),
+            (
+                MatterLifecycleState::WaitingInput,
+                Some(MatterWaitingOn::ParentBot)
+            )
+        );
+    }
+
+    #[test]
+    fn a_stopped_run_is_not_working_and_a_draft_without_runs_stays_queued() {
+        let pending = json!({"status":"pending"});
+        assert_eq!(
+            derive_matter_lifecycle(&pending, &[], &[]),
+            (MatterLifecycleState::Queued, None)
+        );
+        for host_status in ["failed", "verification_failed", "blocked"] {
+            let stopped = derive_matter_lifecycle(
+                &json!({"status":"in_progress"}),
+                &[json!({"hostStatus": host_status, "state": "settled"})],
+                &[],
+            );
+            assert_ne!(stopped.0, MatterLifecycleState::Working, "{host_status}");
+            assert_eq!(stopped, (MatterLifecycleState::WaitingInput, None));
+        }
+        assert_eq!(
+            derive_matter_lifecycle(&pending, &[json!({"state":"blocked"})], &[],),
+            (MatterLifecycleState::WaitingInput, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(
+                &json!({"status":"in_progress"}),
+                &[json!({"hostStatus":"running","state":"running"})],
+                &[],
+            ),
+            (MatterLifecycleState::Working, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(
+                &json!({"status":"in_progress"}),
+                &[json!({"hostStatus":"failed"})],
+                &[json!({"kind":"question","blocking":true,"seq":4})]
             ),
             (
                 MatterLifecycleState::WaitingInput,

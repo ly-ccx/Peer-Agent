@@ -96,11 +96,12 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
   const display = deriveMatterDisplayState(matter);
   if (!isMatterLifecycleState(matter.lifecycleState)) return { display, labelKey: matterDisplayKey(display) };
   const waiting = collaborationWaitingOn(matter.waitingOn);
+  const unstarted = matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter);
   return {
     display,
     lifecycle: matter.lifecycleState,
-    labelKey: LIFECYCLE_KEYS[matter.lifecycleState],
-    hintKey: matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
+    labelKey: display === 'blocked' ? matterDisplayKey('blocked') : unstarted ? matterDisplayKey('idle') : LIFECYCLE_KEYS[matter.lifecycleState],
+    hintKey: display !== 'blocked' && matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
   };
 }
 
@@ -114,18 +115,49 @@ function unresolvedDecision(matter: MatterDisplayInput): boolean {
   return Boolean(decision?.requestId && !decision.answerReceiptId && decision.settledAt == null);
 }
 
+function recordedRunCount(matter: MatterDisplayInput): number {
+  return matter.runCount ?? matter.runs?.length ?? 0;
+}
+
+function latestSignal(matter: MatterDisplayInput): string | null {
+  return matter.latestRunHostStatus ?? matter.runs?.[0]?.hostStatus ?? matter.runs?.[0]?.state ?? null;
+}
+
+function hostFailed(matter: MatterDisplayInput): boolean {
+  if (failedHost(matter.latestRunHostStatus) || failedHost(matter.runs?.[0]?.hostStatus) || failedHost(matter.runs?.[0]?.state)) return true;
+  return (matter.runs?.length ?? 0) > 0 && matter.runs!.every(run => failedHost(run.hostStatus ?? run.state));
+}
+
+/** A pending Matter with no run and no open decision has not started. */
+function isUnstartedMatterDraft(matter: MatterDisplayInput): boolean {
+  if (matter.needsYou || unresolvedDecision(matter)) return false;
+  if (matter.status !== 'pending') return false;
+  return recordedRunCount(matter) === 0 && !latestSignal(matter);
+}
+
 /**
  * Terminals first, then a person, then a live run, then a real external wait.
  * `pending` is not a wait: a finished run is review or blocked, and a draft with no run is idle.
+ * A failed host is blocked even when an older lifecycle projection still says working.
  * The latest run is `runs[0]` because the host lists runs newest first.
  */
 export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisplayState {
   if (isMatterLifecycleState(matter.lifecycleState)) {
-    return lifecycleDisplayState(matter.lifecycleState, collaborationWaitingOn(matter.waitingOn));
+    const waiting = collaborationWaitingOn(matter.waitingOn);
+    if (matter.lifecycleState === 'done' || matter.lifecycleState === 'cancelled' || matter.lifecycleState === 'in_review') {
+      return lifecycleDisplayState(matter.lifecycleState, waiting);
+    }
+    if (matter.lifecycleState === 'waiting_input' && (waiting === 'parent_bot' || waiting === 'external')) return 'waiting';
+    const person = Boolean(matter.needsYou || unresolvedDecision(matter));
+    if (matter.lifecycleState === 'waiting_input' && waiting === 'owner' && (person || !hostFailed(matter))) return 'attention';
+    if (hostFailed(matter)) return 'blocked';
+    if (matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter)) return 'idle';
+    return lifecycleDisplayState(matter.lifecycleState, waiting);
   }
   if (matter.status === 'delivered') return 'delivered';
   if (matter.status === 'cancelled') return 'cancelled';
   if (matter.needsYou || unresolvedDecision(matter)) return 'attention';
+  if (hostFailed(matter)) return 'blocked';
   if (matter.status === 'in_progress') return 'running';
   if (matter.status === 'waiting') return 'waiting';
   const runCount = matter.runCount ?? matter.runs?.length ?? 0;

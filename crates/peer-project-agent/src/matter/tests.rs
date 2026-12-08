@@ -937,6 +937,145 @@ fn record_worker_delivery_registers_report_and_diff_sha256() {
     assert_eq!(report_bytes, output.as_bytes());
 }
 
+#[test]
+fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "cancel-blank", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let scope = entry.workspace_id.as_str();
+    let open = |operation: &str| {
+        let created = service.create_user(scope, operation, brief()).unwrap();
+        (
+            created.receipt["matterId"].as_str().unwrap().to_owned(),
+            created.receipt["revision"].as_u64().unwrap(),
+            created.receipt["briefRevision"].as_u64().unwrap(),
+        )
+    };
+    let (draft_id, draft_revision, draft_brief) = open("create-draft");
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["lifecycleState"], "queued");
+    assert_eq!(listed["active"][0]["runCount"], 0);
+    let cancelled = service
+        .cancel(
+            scope,
+            "cancel-draft",
+            &draft_id,
+            versions(draft_revision, draft_brief),
+            "   ",
+        )
+        .unwrap();
+    assert_eq!(cancelled.receipt["status"], "cancelled");
+    assert_eq!(
+        service
+            .get(scope, &draft_id, &DetailPage::default())
+            .unwrap()["matter"]["cancelReason"],
+        "用户手动取消"
+    );
+
+    let (failed_id, failed_revision, failed_brief) = open("create-failed");
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                &failed_id,
+                "run-failed",
+                0,
+                &json!({
+                    "sessionId":"run-failed","followUpEpoch":0,"executionMode":"write","role":"worker",
+                    "state":"settled","hostStatus":"failed","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let failed = service
+        .get(scope, &failed_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(failed["matter"]["lifecycleState"], "waiting_input");
+    assert_ne!(failed["matter"]["lifecycleState"], "working");
+    assert!(failed["matter"].get("waitingOn").is_none());
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    let row = listed["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["matterId"] == failed_id)
+        .unwrap();
+    assert_eq!(row["lifecycleState"], "waiting_input");
+    assert_eq!(row["latestRunHostStatus"], "failed");
+    assert_eq!(row["runCount"], 1);
+    let cancelled = service
+        .cancel(
+            scope,
+            "cancel-failed",
+            &failed_id,
+            versions(failed_revision, failed_brief),
+            "",
+        )
+        .unwrap();
+    assert_eq!(cancelled.receipt["status"], "cancelled");
+
+    let (active_id, active_revision, active_brief) = open("create-active");
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                &active_id,
+                "run-live",
+                0,
+                &json!({
+                    "sessionId":"run-live","followUpEpoch":0,"executionMode":"write","role":"worker",
+                    "state":"running","hostStatus":"running","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let active = service
+        .get(scope, &active_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(active["matter"]["lifecycleState"], "working");
+    let cancelled = service
+        .cancel(
+            scope,
+            "cancel-active",
+            &active_id,
+            versions(active_revision, active_brief),
+            "Cancelled by user",
+        )
+        .unwrap();
+    assert_ne!(cancelled.receipt["status"], "cancelled");
+    let settling = service
+        .get(scope, &active_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(settling["matter"]["cancelReason"], "Cancelled by user");
+    assert_eq!(settling["matter"]["cancelSettling"], true);
+
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let (force_id, force_revision, force_brief) = open("create-force");
+    let forced = service
+        .close_user(
+            &supervisor,
+            scope,
+            "force-blank",
+            &force_id,
+            versions(force_revision, force_brief),
+            CloseInput {
+                summary: None,
+                force: true,
+                force_reason: Some("  ".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(forced.receipt["status"], "cancelled");
+    assert_eq!(
+        service
+            .get(scope, &force_id, &DetailPage::default())
+            .unwrap()["matter"]["cancelReason"],
+        "用户手动结案"
+    );
+}
+
 fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
     relative
         .split('/')

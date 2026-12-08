@@ -4,7 +4,7 @@ import { BotWorkSessionRow, workPanelStatusKey } from '../conversation/BotWorkSe
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { workArchiveCount, workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
 
-export function MatterWorkList({ matters, count, current, loading, available, active, selectedId, unread, i18n, more, onOpen }: {
+export function MatterWorkList({ matters, count, current, loading, available, active, selectedId, unread, i18n, more, onOpen, onQuickCancel }: {
   matters: readonly WorkPanelRow[];
   count: number;
   current: readonly WorkPanelRow[];
@@ -16,6 +16,7 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
   i18n: I18nRuntime;
   more?: () => void;
   onOpen: (row: WorkPanelRow) => void;
+  onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
 }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -24,14 +25,14 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, [active]);
-  const row = (item: WorkPanelRow) => <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
-    selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} />;
+  const row = (item: WorkPanelRow, quick = false) => <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
+    selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} onQuickCancel={quick ? onQuickCancel : undefined} />;
   return <>
     <section className="bot-work-panel-section" data-work-matters>
       <header className="bot-work-panel-section-head"><h3>{i18n.t('projectAgent.workPanel.matters')}</h3>
         {available && <span>{i18n.t('projectAgent.workPanel.activeMatters', { count })}</span>}
       </header>
-      <div className="bot-work-panel-rows">{matters.map(row)}</div>
+      <div className="bot-work-panel-rows">{matters.map(item => row(item, true))}</div>
       {available && !matters.length && <div className="bot-work-panel-empty">
         <strong><CraftedObjectIcon kind="matter" size={18} />{i18n.t('projectAgent.workPanel.noActiveMatters')}</strong>
         <p>{i18n.t('projectAgent.workPanel.matterHint')}</p>
@@ -42,7 +43,7 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
       const visible = current.filter(item => item.lane === lane);
       return visible.length > 0 && <section className="bot-work-panel-section" key={lane} data-group={lane}>
         <header className="bot-work-panel-section-head"><h3>{i18n.t(`projectAgent.workPanel.${lane}`)}</h3></header>
-        <div className="bot-work-panel-rows">{visible.map(row)}</div>
+        <div className="bot-work-panel-rows">{visible.map(item => row(item))}</div>
       </section>;
     })}
   </>;

@@ -1,8 +1,10 @@
+import { useState } from 'react';
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { formatDrawerSessionStatus } from '../state/drawerState';
 import { matterDisplayKey, matterPresentation, type MatterDisplayState } from '../state/matterDisplayState';
+import { canQuickCancelMatter } from '../matter/collaboration';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
 
 const paths: Record<WorkPanelStatus, React.ReactNode> = {
@@ -37,7 +39,7 @@ export function workPanelStatusKey(row: Pick<WorkPanelRow, 'status' | 'matterNum
   return row.matterNumber !== undefined ? matterDisplayKey(matterState(row.status)) : sessionStatusKey[row.status];
 }
 
-export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, i18n, onOpen }: {
+export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, i18n, onOpen, onQuickCancel }: {
   row: WorkPanelRow;
   now: number;
   selected?: boolean;
@@ -45,6 +47,7 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   absoluteTime?: boolean;
   i18n: I18nRuntime;
   onOpen: (row: WorkPanelRow) => void;
+  onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
 }) {
   const relative = workPanelRelativeTime(row.timestamp, now, Boolean(i18n.locale?.startsWith('zh')));
   const status = i18n.t(sessionStatusKey[row.status]);
@@ -58,11 +61,8 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
     { hour: '2-digit', minute: '2-digit' }) : relative;
   const title = isMatter ? `#${row.matterNumber} ${row.title}` : row.title || status;
-  return <button type="button" className="bot-work-panel-row"
-    data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
-    data-status={row.status} aria-current={selected ? 'true' : undefined}
-    aria-label={[title, isMatter ? matterStatus : detail, matterHint, signal, stamp].filter(Boolean).join(' · ')} title={[title, detail, matterHint].filter(Boolean).join('\n')}
-    onClick={() => onOpen(row)}>
+  const quickCancel = isMatter && onQuickCancel && row.target.kind === 'matter' && canQuickCancelMatter(row.target.matter);
+  const body = <>
     {isMatter ? <CraftedObjectIcon kind="matter" size={17} /> : <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
@@ -73,5 +73,36 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {!isMatter && relative ? <time dateTime={row.timestamp} title={new Date(row.timestamp).toLocaleString(i18n.locale)}>{stamp}</time> : null}
+  </>;
+  if (quickCancel && row.matterNumber !== undefined) return <div className="bot-work-panel-row bot-work-matter-row"
+    data-matter-row={row.matterId} data-status={row.status} aria-current={selected ? 'true' : undefined}>
+    <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
+      aria-label={[title, matterStatus, matterHint, signal, stamp].filter(Boolean).join(' · ')} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+      onClick={() => onOpen(row)}>{body}</button>
+    <MatterQuickClose number={row.matterNumber} isZh={Boolean(i18n.locale?.startsWith('zh'))} onCancel={() => onQuickCancel(row)} />
+  </div>;
+  return <button type="button" className="bot-work-panel-row"
+    data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
+    data-status={row.status} aria-current={selected ? 'true' : undefined}
+    aria-label={[title, isMatter ? matterStatus : detail, matterHint, signal, stamp].filter(Boolean).join(' · ')} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+    onClick={() => onOpen(row)}>{body}</button>;
+}
+
+function MatterQuickClose({ number, isZh, onCancel }: { number: number; isZh: boolean; onCancel: () => Promise<boolean> }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (!open) return <button type="button" className="bot-work-matter-close" title={isZh ? '取消任务书' : 'Cancel matter'}
+    aria-label={isZh ? `取消任务书 #${number}` : `Cancel matter #${number}`}
+    onClick={event => { event.stopPropagation(); setOpen(true); }}>
+    <PeerIcon name="close" size={13} />
   </button>;
+  return <div className="bot-work-matter-confirm" role="group" aria-label={isZh ? `确认取消 #${number}？` : `Cancel #${number}?`}
+    onClick={event => event.stopPropagation()}>
+    <span>{isZh ? `确认取消 #${number}？` : `Cancel #${number}?`}</span>
+    <button type="button" disabled={busy} onClick={() => setOpen(false)}>{isZh ? '返回' : 'Back'}</button>
+    <button type="button" className="is-confirm" disabled={busy} onClick={() => {
+      setBusy(true);
+      void onCancel().then(ok => { if (!ok) { setBusy(false); return; } setOpen(false); });
+    }}>{isZh ? '确认取消' : 'Confirm cancel'}</button>
+  </div>;
 }

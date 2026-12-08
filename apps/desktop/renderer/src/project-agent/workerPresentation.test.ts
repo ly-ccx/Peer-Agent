@@ -19,6 +19,7 @@ import { formatBotListTime } from './state/botListState.ts';
 import { sidebarSubtaskOwner } from './state/sidebarSubtasks.ts';
 import * as drawerState from './state/drawerState.ts';
 import * as matterDisplayState from './state/matterDisplayState.ts';
+import { canQuickCancelMatter } from './matter/collaboration.ts';
 import * as workPanelState from './state/botWorkPanelState.ts';
 import * as agentActivityState from './state/agentActivityState.ts';
 import * as protocol from '@peer-agent/protocol';
@@ -81,6 +82,7 @@ const { BotWorkSessionRow } = loadComponent<{ BotWorkSessionRow: typeof WorkPane
   '../state/drawerState': drawerState,
   '../state/botWorkPanelState': workPanelState,
   '../state/matterDisplayState': matterDisplayState,
+  '../matter/collaboration': { canQuickCancelMatter },
 });
 const composerImports = {
   '../../ui/icons': icons,

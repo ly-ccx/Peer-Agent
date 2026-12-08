@@ -7,6 +7,7 @@ import { runtimeDisplayName } from '../../settings/runtimeDirectoryState';
 import { PeerIcon } from '../../ui/icons';
 import { MatterHandoffDialog } from './MatterHandoffDialog';
 import { createMatterOperationIds } from './matterState';
+import { matterForceCloseReason } from './collaboration';
 
 const linkKinds = [
   ['pr', 'PR'], ['issue', 'Issue'], ['url', 'URL'], ['ci', 'CI'],
@@ -76,8 +77,6 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
   }, closing && active);
   const blockers = extraBlockers?.revision === preview.value?.revision && extraBlockers
     ? extraBlockers.items : preview.value?.closingBlockers;
-  const canForceClose = Array.from(reason.trim()).length >= 6;
-
   function returnToMatter() {
     setClosing(false);
     setExtraBlockers(undefined);
@@ -87,10 +86,9 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
   async function submitClose() {
     const reviewed = preview.value;
     if (lock.current || !reviewed || reviewed.revision !== matter.revision || !blockers) return;
-    if (blockers.length && !canForceClose) return;
     const version = { ...scope, revision: reviewed.revision, briefRevision: reviewed.briefRevision };
     const payload = blockers.length
-      ? { ...version, method: 'force_close' as const, forceReason: reason.trim() }
+      ? { ...version, method: 'force_close' as const, forceReason: matterForceCloseReason(reason, zh) }
       : { ...version, method: 'close' as const };
     lock.current = true;
     setBusy(true);
@@ -206,8 +204,8 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
           {zh ? `结案门禁：仍有 ${blockers.length} 项未闭合` : `${blockers.length} outstanding closing requirements`}</strong>
         <ul>{blockers.map((blocker, index) => <li key={`${blocker.kind}:${index}`}>{blockerText(blocker, zh)}</li>)}</ul>
         <p>{zh ? '强制结案会将原因和当前阻塞快照一并归档。' : 'Force closing archives the reason and the current blockers.'}</p>
-        <textarea aria-label={zh ? '强制结案原因' : 'Reason for force closing'} value={reason} required maxLength={4096}
-          placeholder={zh ? '填写强制结案原因（必填，至少 6 字）…' : 'Enter a reason (at least 6 characters)…'}
+        <textarea aria-label={zh ? '强制结案原因（选填）' : 'Reason for force closing (optional)'} value={reason} maxLength={4096}
+          placeholder={zh ? '原因选填，留空记为「用户手动结案」' : 'Optional. Blank is recorded as “Closed by user”.'}
           onChange={event => setReason(event.target.value)} />
       </> : <p role="status">{preview.error
         ? (zh ? '暂时无法核对结案条件' : 'Unable to check closing requirements')
@@ -216,7 +214,7 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
       <div className="matter-thin-actions is-end">
         <button className="matter-thin-button" type="button" disabled={busy} onClick={returnToMatter}>{zh ? '返回' : 'Back'}</button>
         {preview.error && <button className="matter-thin-button" type="button" onClick={() => void preview.reload()}>{zh ? '重试' : 'Retry'}</button>}
-        <button className="matter-thin-button is-keycap" type="button" disabled={busy || !preview.value || (!!blockers?.length && !canForceClose)}
+        <button className="matter-thin-button is-keycap" type="button" disabled={busy || !preview.value}
           onClick={() => void submitClose()}>{blockers?.length ? (zh ? '强制结案' : 'Force close') : (zh ? '确认结案' : 'Confirm closure')}</button>
       </div>
     </section>}

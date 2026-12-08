@@ -66,3 +66,33 @@ test('authoritative lifecycle and waiting role stay aligned across list, card an
   assert.equal(dossierWait.hintKey, undefined);
   assert.equal(matterPresentation(matter({ status: 'pending' })).labelKey, 'projectAgent.workPanel.matter.idle');
 });
+
+test('a failed run stays blocked when lifecycle still says working', () => {
+  for (const latestRunHostStatus of ['failed', 'verification_failed', 'blocked']) {
+    const failed = matter({ status: 'in_progress', lifecycleState: 'working', runCount: 1, latestRunHostStatus });
+    assert.equal(deriveMatterDisplayState(failed), 'blocked');
+    const presented = matterPresentation(failed);
+    assert.equal(presented.display, 'blocked');
+    assert.equal(presented.labelKey, 'projectAgent.workPanel.matter.blocked');
+    assert.equal(presented.hintKey, undefined);
+  }
+  const stopped = matter({ status: 'pending', lifecycleState: 'waiting_input', runCount: 1, runs: [{ hostStatus: 'failed' }] });
+  assert.equal(deriveMatterDisplayState(stopped), 'blocked');
+  assert.equal(matterPresentation(stopped).labelKey, 'projectAgent.workPanel.matter.blocked');
+  const asked = matter({
+    status: 'in_progress', lifecycleState: 'waiting_input', waitingOn: 'parent_bot', runCount: 1, latestRunHostStatus: 'failed',
+  });
+  assert.equal(deriveMatterDisplayState(asked), 'waiting');
+  assert.equal(matterPresentation(asked).hintKey, 'projectAgent.workPanel.lifecycle.wait.parent_bot');
+});
+
+test('a draft with no run is not started instead of queued', () => {
+  const draft = matter({ status: 'pending', lifecycleState: 'queued', runCount: 0, latestRunHostStatus: null });
+  assert.equal(deriveMatterDisplayState(draft), 'idle');
+  const presented = matterPresentation(draft);
+  assert.equal(presented.display, 'idle');
+  assert.equal(presented.labelKey, 'projectAgent.workPanel.matter.idle');
+  const owed = matterPresentation(matter({ status: 'pending', lifecycleState: 'queued', needsYou: true, runCount: 0 }));
+  assert.equal(owed.display, 'idle');
+  assert.equal(owed.labelKey, 'projectAgent.workPanel.lifecycle.queued');
+});
