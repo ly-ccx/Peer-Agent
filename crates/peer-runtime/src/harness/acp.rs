@@ -121,7 +121,7 @@ impl GenericAcpClientDriver {
         cwd: &Path,
         probe: bool,
     ) -> Result<Self, &'static str> {
-        if manifest.transport != RuntimeTransport::AcpStdio || args.is_empty() {
+        if manifest.transport != RuntimeTransport::AcpStdio {
             return Err("runtime_acp_transport_unavailable");
         }
         let cli = ManagedCli::spawn_acp(launch, args, cwd, probe, manifest.acp_policy.as_ref())

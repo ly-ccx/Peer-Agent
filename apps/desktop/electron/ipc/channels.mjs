@@ -431,6 +431,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'runtime:instances:probe',
   'runtime:instances:set-default',
   'runtime:instances:upsert',
+  'runtime:install',
   'runtime:list',
   'runtime:manifests:list',
   'runtime:pool:release',
@@ -522,6 +523,7 @@ const EVENT_CHANNELS = Object.freeze([
   // Task and Bot notifications still route here. Keep the existing wire name.
   'quick-chat:open-conversation',
   'runtime:event',
+  'runtime:install-progress',
   'shortcuts:action',
   'shortcuts:changed',
   'tray:navigate',

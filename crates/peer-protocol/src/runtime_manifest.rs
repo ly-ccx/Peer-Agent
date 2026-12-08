@@ -37,6 +37,36 @@ pub struct RuntimeManifest {
     pub permission_mapping: RuntimePermissionProjection,
     pub capabilities: RuntimeDeclaredCapabilities,
     pub settings_schema: Vec<RuntimeSettingFieldSpec>,
+    /// Host-projected one-click install summary. Absent on the embedded catalog
+    /// so the cross-platform digest stays stable; directory responses fill it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_install: Option<ManagedInstallSummary>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedInstallKind {
+    Binary,
+    Npm,
+    Uvx,
+}
+
+/// What the desktop needs to explain a managed install. Download URLs stay in Core.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedInstallSummary {
+    pub supported: bool,
+    pub kind: ManagedInstallKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_command: Option<String>,
 }
 
 /// Transport negotiation alone does not attest that actions require a callback.

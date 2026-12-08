@@ -493,6 +493,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   runtimeInstancesProbe: params => ipcRenderer.invoke('runtime:instances:probe', params),
   runtimeList: () => ipcRenderer.invoke('runtime:list'),
   runtimeProbe: params => ipcRenderer.invoke('runtime:probe', params),
+  runtimeInstall: params => ipcRenderer.invoke('runtime:install', params),
   runtimePoolStatus: () => ipcRenderer.invoke('runtime:pool:status'),
   runtimePoolRelease: params => ipcRenderer.invoke('runtime:pool:release', params),
   usageGetSnapshot: query => ipcRenderer.invoke('usage:snapshot', query),
@@ -799,6 +800,11 @@ contextBridge.exposeInMainWorld('peerAgent', {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('runtime:event', handler);
     return () => ipcRenderer.removeListener('runtime:event', handler);
+  },
+  onRuntimeInstallProgress: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('runtime:install-progress', handler);
+    return () => ipcRenderer.removeListener('runtime:install-progress', handler);
   },
   traySnapshot: () => ipcRenderer.invoke('tray:snapshot'),
   trayAct: (action) => ipcRenderer.invoke('tray:act', action),

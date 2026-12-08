@@ -270,6 +270,8 @@ const unavailableApi: ClientApi = {
   runtimeInstancesProbe: unavailableMethod('runtimeInstancesProbe'),
   runtimeList: unavailableMethod('runtimeList'),
   runtimeProbe: unavailableMethod('runtimeProbe'),
+  runtimeInstall: unavailableMethod('runtimeInstall'),
+  onRuntimeInstallProgress: unavailableMethod('onRuntimeInstallProgress'),
   runtimePoolStatus: unavailableMethod('runtimePoolStatus'),
   runtimePoolRelease: unavailableMethod('runtimePoolRelease'),
   usageGetSnapshot: unavailableMethod('usageGetSnapshot'),

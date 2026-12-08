@@ -1,7 +1,9 @@
 //! The immutable directory travels with the binary. Instance configuration is
 //! read independently on each admission and never changes a frozen selection.
 mod acp_registry;
+pub(crate) mod install_plan;
 mod instances;
+pub use install_plan::attach_managed_install;
 pub use instances::{
     FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore, check_revision, find_enabled,
     preset,

@@ -2,6 +2,7 @@
 // failure and pool-lifecycle fixtures substitute a CLI executable.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -31,7 +32,7 @@ const report = {
 };
 await mkdir(output, { recursive: true });
 
-async function fixture(test, messages = 0) {
+async function fixture(test, messages = 0, extraEnv = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'peer-runtime-center-'));
   const home = path.join(root, 'home');
   const data = path.join(root, 'data');
@@ -61,6 +62,7 @@ async function fixture(test, messages = 0) {
       PEER_ELECTRON_SHOW_WINDOW: process.env.PEER_ELECTRON_SHOW_WINDOW ?? '0',
       PEER_AGENT_HOME: data, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_CORE_BINARY_PATH: core,
       PEER_CREDENTIAL_HELPER_PATH: vault, PEER_WORKSPACE_ROOT: bot.path,
+      ...extraEnv,
     };
     app = await launchElectronTest({ args: [entry], cwd: desktop, env, timeout: 30_000 });
     const page = await app.firstWindow();
@@ -580,8 +582,158 @@ async function wizardCases({ page, home, invoke, settingsTab, desktopShot }) {
   report.checks.push('Full desktop wizard verifies SVG brands, 30 px controls, search and filters, reduced motion, focus restoration, one-click admission, default receipt, and retry of a conflicted draft that cannot be admitted.');
 }
 
+function serveArchive(bytes, pauseMs) {
+  const server = createServer((request, response) => {
+    response.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Length': bytes.length,
+      Connection: 'close',
+    });
+    if (!pauseMs) {
+      response.end(bytes);
+      return;
+    }
+    let offset = 0;
+    const chunk = 128 * 1024;
+    const timer = setInterval(() => {
+      if (offset >= bytes.length) {
+        clearInterval(timer);
+        response.end();
+        return;
+      }
+      response.write(bytes.subarray(offset, offset + chunk));
+      offset += chunk;
+    }, pauseMs);
+    request.on('close', () => clearInterval(timer));
+  });
+  return new Promise(resolve => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({ server, url: `http://127.0.0.1:${port}/agy.zip` });
+    });
+  });
+}
+
+async function buildInstallArchive(mode) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'peer-one-click-fixture-'));
+  const scriptPath = path.join(root, 'agy_acp_server.par');
+  const padPath = path.join(root, 'pad.bin');
+  const zipPath = path.join(root, 'agy.zip');
+  // Probe spawn clears the environment, so the login outcome is part of the package.
+  await writeFile(scriptPath, `#!/usr/bin/python3
+import json, sys
+if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print("agy 1.5.2")
+    raise SystemExit(0)
+mode = ${JSON.stringify(mode)}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        message = json.loads(raw)
+    except json.JSONDecodeError:
+        continue
+    if message.get("method") != "initialize":
+        continue
+    if mode == "login":
+        payload = {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32000, "message": "sign-in required"}}
+    else:
+        payload = {"jsonrpc": "2.0", "id": message.get("id"), "result": {"protocolVersion": 1, "agentInfo": {"version": "1.5.2"}, "info": {"version": "1.5.2"}}}
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+`, { mode: 0o755 });
+  await writeFile(padPath, Buffer.alloc(2 * 1024 * 1024, 7));
+  execFileSync('zip', ['-0', '-q', '-j', zipPath, scriptPath, padPath]);
+  const bytes = await readFile(zipPath);
+  return { root, bytes, digest: sha256(bytes) };
+}
+
+async function oneClickEvidence() {
+  const ready = await buildInstallArchive('ready');
+  const login = await buildInstallArchive('login');
+  const fast = await serveArchive(ready.bytes, 0);
+  const slow = await serveArchive(ready.bytes, 180);
+  const loginServer = await serveArchive(login.bytes, 0);
+  const override = (url, digest) => ({
+    PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK: '1',
+    PEER_RUNTIME_INSTALL_OVERRIDE_URL: url,
+    PEER_RUNTIME_INSTALL_OVERRIDE_SHA256: digest,
+  });
+  const openAntigravity = async page => {
+    await page.locator('.bot-settings-button').click();
+    await page.locator('[data-settings-section="runtimes"]').click();
+    await page.getByRole('button', { name: '接入引擎', exact: true }).click();
+    const wizard = page.getByRole('dialog', { name: '接入执行引擎' });
+    await wizard.getByRole('textbox', { name: '搜索执行引擎' }).fill('antigravity');
+    await wizard.locator('button[data-manifest-id="antigravity_acp"]').click();
+    await wizard.getByRole('button', { name: '一键安装并接入', exact: true }).waitFor();
+    const text = await wizard.innerText();
+    assert.match(text, /尚未检测到本机 CLI，可直接一键安装到 Peer 受管目录/);
+    assert.match(text, /将从官方源下载并隔离部署（v1\.5\.2/);
+    assert.doesNotMatch(text, /agy_acp_server\.par/);
+    assert.equal(await wizard.locator('button, summary').evaluateAll(nodes => nodes
+      .some(node => /[×▸✓→←⌄]/u.test(node.textContent ?? ''))), false);
+    return wizard;
+  };
+  try {
+    await fixture(async ({ page, desktopShot }) => {
+      const wizard = await openAntigravity(page);
+      await theme(page, 'light');
+      await desktopShot('01-step2-antigravity-paper.png', wizard);
+      await theme(page, 'dark');
+      await desktopShot('02-step2-antigravity-obsidian.png', wizard);
+      await wizard.getByRole('button', { name: '一键安装并接入', exact: true }).click();
+      await wizard.getByText('引擎已安装，协议握手已完成', { exact: true }).waitFor({ timeout: 30_000 });
+      await desktopShot('05-step3-installed-ready-obsidian.png', wizard);
+      await theme(page, 'light');
+      await desktopShot('04-step3-installed-ready-paper.png', wizard);
+    }, 0, override(fast.url, ready.digest));
+    const failed = await serveArchive(Buffer.from('not-a-package'), 0);
+    await fixture(async ({ page, desktopShot }) => {
+      await theme(page, 'dark');
+      const wizard = await openAntigravity(page);
+      await wizard.getByRole('button', { name: '一键安装并接入', exact: true }).click();
+      await wizard.getByRole('button', { name: '重试安装', exact: true }).waitFor();
+      await wizard.getByRole('button', { name: '返回修改或手动配置', exact: true }).waitFor();
+      assert.match(await wizard.locator('.runtime-wizard-error').innerText(), /下载|校验|解压|安装/);
+      await desktopShot('07-step3-install-failed-obsidian.png', wizard);
+      report.checks.push('A failed official download stays on the retry step with a Chinese reason.');
+    }, 0, override(failed.url, ready.digest)).finally(() => failed.server.close());
+    await fixture(async ({ page, desktopShot }) => {
+      await theme(page, 'dark');
+      const wizard = await openAntigravity(page);
+      await wizard.getByRole('button', { name: '一键安装并接入', exact: true }).click();
+      await wizard.getByText(/\d+\.\d+ \/ \d+\.\d+ MB/).waitFor();
+      const fill = await wizard.locator('.runtime-wizard-meter > b').evaluate(node => getComputedStyle(node).backgroundColor);
+      const channels = fill.match(/\d+/g)?.map(Number) ?? [];
+      assert.equal(channels.length >= 3, true, fill);
+      const [red, green, blue] = channels;
+      assert.ok(Math.max(red, green, blue) - Math.min(red, green, blue) < 28, fill);
+      await desktopShot('03-step3-installing-progress-obsidian.png', wizard);
+    }, 0, override(slow.url, ready.digest));
+    await fixture(async ({ page, desktopShot }) => {
+      await theme(page, 'dark');
+      const wizard = await openAntigravity(page);
+      await wizard.getByRole('button', { name: '一键安装并接入', exact: true }).click();
+      await wizard.getByRole('status').getByText('引擎已安装完成，还差一步完成登录', { exact: true }).waitFor({ timeout: 30_000 });
+      await wizard.getByRole('button', { name: '登录好了，重新探测', exact: true }).waitFor();
+      await wizard.getByRole('button', { name: '先保留配置，稍后再登', exact: true }).waitFor();
+      await desktopShot('06-step3-needs-login-obsidian.png', wizard);
+    }, 0, override(loginServer.url, login.digest));
+  } finally {
+    fast.server.close();
+    slow.server.close();
+    loginServer.server.close();
+    await rm(ready.root, { recursive: true, force: true });
+    await rm(login.root, { recursive: true, force: true });
+  }
+}
+
 try {
-  if (process.env.PEER_RUNTIME_WIZARD_ONLY === '1') {
+  if (process.env.PEER_ONE_CLICK_INSTALL_EVIDENCE === '1') {
+    await oneClickEvidence();
+  } else if (process.env.PEER_RUNTIME_WIZARD_ONLY === '1') {
     await fixture(wizardCases);
   } else {
     if (process.env.PEER_PLAN_B_ONLY !== '1') await fixture(failureCases);

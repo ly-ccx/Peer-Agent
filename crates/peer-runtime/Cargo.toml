@@ -26,6 +26,10 @@ zeroize = "1.8.2"
 time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 uuid = { version = "=1.18.1", features = ["v4"] }
 reqwest = { version = "=0.12.24", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "brotli", "deflate"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+tar = "=0.4.44"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+bzip2 = "=0.5.2"
 sha2.workspace = true
 subtle = "=2.6.1"
 sha1 = "=0.10.7"

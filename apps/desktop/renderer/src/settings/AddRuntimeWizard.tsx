@@ -1,5 +1,5 @@
-import { useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
-import type { RuntimeInstanceProbeResult, RuntimeInstanceSettings } from '@peer-agent/protocol';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import type { RuntimeInstallProgress, RuntimeInstallResult, RuntimeInstanceProbeResult, RuntimeInstanceSettings } from '@peer-agent/protocol';
 import { MotionDetails } from '../app/components/MotionDetails';
 import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
@@ -7,6 +7,9 @@ import { Switch } from '../ui/boolean-controls';
 import { CopyButton } from '../ui/CopyButton';
 import { PeerIcon } from '../ui/icons';
 import { engineDetails, runtimeReason } from './runtimeCatalog';
+import {
+  ManagedInstallAction, ManagedInstallOffer, ManagedInstallSteps, installResultCopy, needsRuntimeLogin, specificLoginHint,
+} from './managedInstallWizard';
 import { runtimeFieldLabels } from './RuntimeEngineDetail';
 import { EngineMark, EngineState, isLocal, RuntimeWizardCatalog } from './RuntimeWizardCatalog';
 import { newRuntimeInstance, runtimeProtocol, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
@@ -23,10 +26,10 @@ const PRESET_INSTALL_COMMANDS = new Map([
   ['qwen_code', 'npm install -g @qwen-code/qwen-code'],
 ]);
 
-function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open, onProbe, onBack, onSubmit }: {
+function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open, manualOpen, onProbe, onBack, onSubmit, onInstall }: {
   entry: RuntimeDirectoryEntry; draft: RuntimeInstanceSettings; setDraft: (value: RuntimeInstanceSettings) => void;
-  zh: boolean; busy: boolean; checking: boolean; open: boolean;
-  onProbe: () => void; onBack: () => void; onSubmit: (event: FormEvent) => void;
+  zh: boolean; busy: boolean; checking: boolean; open: boolean; manualOpen: boolean;
+  onProbe: () => void; onBack: () => void; onSubmit: (event: FormEvent) => void; onInstall: () => void;
 }) {
   const { manifest } = entry;
   const custom = manifest.category === 'custom_acp';
@@ -37,23 +40,29 @@ function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open,
   const command = registryCommand ?? PRESET_INSTALL_COMMANDS.get(manifest.id);
   const missingPath = !manifest.discovery.binaryNames.length;
   const automaticPath = entry.probe?.installationPath ?? manifest.discovery.binaryNames[0];
+  const managed = !custom && manifest.managedInstall?.supported ? manifest.managedInstall : undefined;
+  const customPath = Boolean(draft.binaryPath?.trim());
+  const oneClick = Boolean(managed && !local && !customPath);
   return <form className="runtime-wizard-configuration" onSubmit={onSubmit}>
     <div className="runtime-wizard-hero">
       <EngineMark entry={entry} />
       <div><strong>{manifest.displayName}</strong><small>{runtimeProtocol[manifest.transport]}</small></div>
       <EngineState entry={entry} zh={zh} />
     </div>
-    {!local && !custom && <section className="runtime-wizard-install">
-      <div>
-        <span>{registryCommand ? (zh ? '按官方分发指引安装或启动 ACP，再填写本机可执行文件路径。' : 'Use the official distribution command, then enter the local executable path.')
-          : (zh ? '安装引擎并完成本机登录后，重新探测。' : 'Install and sign in to the engine, then probe again.')}</span>
-        {!missingPath && <button type="button" className="ui-button is-ghost" disabled={busy || checking} onClick={onProbe}>
-          {checking ? (zh ? '正在探测…' : 'Probing…') : (zh ? '重新探测' : 'Probe again')}</button>}
-      </div>
-      {command ? <div className="runtime-wizard-command"><code>{command}</code>
-        <CopyButton text={command} zh={zh} showLabel className="ui-button is-ghost" /></div>
-        : hint && <p>{hint}</p>}
-    </section>}
+    {!local && !custom && (managed
+      ? <ManagedInstallOffer install={managed} zh={zh} busy={busy} checking={checking} manualOpen={manualOpen} onProbe={onProbe}
+        onOpenWebsite={url => void clientApi.openBrowserExternal(url)} />
+      : <section className="runtime-wizard-install">
+        <div>
+          <span>{registryCommand ? (zh ? '按官方分发指引安装或启动 ACP，再填写本机可执行文件路径。' : 'Use the official distribution command, then enter the local executable path.')
+            : (zh ? '安装引擎并完成本机登录后，重新探测。' : 'Install and sign in to the engine, then probe again.')}</span>
+          {!missingPath && <button type="button" className="ui-button is-ghost" disabled={busy || checking} onClick={onProbe}>
+            {checking ? (zh ? '正在探测…' : 'Probing…') : (zh ? '重新探测' : 'Probe again')}</button>}
+        </div>
+        {command ? <div className="runtime-wizard-command"><code>{command}</code>
+          <CopyButton text={command} zh={zh} showLabel className="ui-button is-ghost" /></div>
+          : hint && <p>{hint}</p>}
+      </section>)}
     <label className="runtime-wizard-field"><span>{zh ? '实例名称' : 'Instance name'}</span>
       <input className="ui-input" data-wizard-name required maxLength={160} value={draft.displayName}
         onChange={event => setDraft({ ...draft, displayName: event.target.value })} /></label>
@@ -88,8 +97,10 @@ function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open,
     <footer className="runtime-wizard-footer">
       <span>{auth?.id === 'byos' ? (zh ? '接入时沿用本机 CLI 登录态' : 'Uses the existing CLI sign-in') : auth?.label}</span>
       <div><button type="button" className="ui-button is-ghost" disabled={busy} onClick={onBack}>{zh ? '上一步' : 'Back'}</button>
-        <button type="submit" className="ui-button is-primary" disabled={busy || !draft.displayName.trim() || (missingPath && !draft.binaryPath?.trim())}>
-          {zh ? '测试并接入' : 'Test and connect'}</button></div>
+        {oneClick
+          ? <ManagedInstallAction zh={zh} disabled={busy || !draft.displayName.trim()} onClick={onInstall} />
+          : <button type="submit" className="ui-button is-primary" disabled={busy || !draft.displayName.trim() || (missingPath && !draft.binaryPath?.trim())}>
+            {zh ? '测试并接入' : 'Test and connect'}</button>}</div>
     </footer>
   </form>;
 }
@@ -125,9 +136,17 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
   const [busy, setBusy] = useState(false);
   const [makeDefault, setMakeDefault] = useState(false);
   const [error, setError] = useState<string>();
+  const [flow, setFlow] = useState<'connect' | 'install'>('connect');
+  const [progress, setProgress] = useState<RuntimeInstallProgress>();
+  const [installError, setInstallError] = useState<Extract<RuntimeInstallResult, { ok: false }>>();
+  const [cachedInstall, setCachedInstall] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const pending = useRef(false);
+  const generation = useRef(0);
+  const mounted = useRef(true);
   const stage = useRef<HTMLDivElement>(null);
   const entry = entries.find(row => row.instance.instanceId === selected?.instance.instanceId) ?? selected;
+  useEffect(() => () => { mounted.current = false; generation.current += 1; }, []);
 
   useLayoutEffect(() => {
     const clip = stage.current;
@@ -158,6 +177,11 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
     setMakeDefault(false);
     setProbe(undefined);
     setError(undefined);
+    setFlow('connect');
+    setProgress(undefined);
+    setInstallError(undefined);
+    setCachedInstall(false);
+    setManualOpen(false);
     if (quick) void save(next, revision);
     else setStep(2);
   }
@@ -168,12 +192,14 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
     setBusy(true);
     setError(undefined);
     try { await operation(); }
-    catch { setError('peer_core_not_ready'); }
-    finally { pending.current = false; setBusy(false); }
+    catch { if (mounted.current) setError('peer_core_not_ready'); }
+    finally { pending.current = false; if (mounted.current) setBusy(false); }
   }
 
   async function save(value: RuntimeInstanceSettings, expectedRevision: number) {
     await run(async () => {
+      setFlow('connect');
+      setInstallError(undefined);
       setProbe(undefined);
       setStep(3);
       const result = await clientApi.runtimeInstancesUpsert({ instance: value, expectedRevision });
@@ -185,6 +211,68 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
       await refreshAfterRuntimeWrite();
       const observed = await probeRuntimeDirectory([id]);
       setProbe(observed?.find(item => item.instanceId === id));
+    });
+  }
+
+  async function install(forceReinstall = false) {
+    if (!draft) return;
+    const token = ++generation.current;
+    const operationId = crypto.randomUUID();
+    const manifestId = draft.manifestId;
+    setFlow('install');
+    setInstallError(undefined);
+    setError(undefined);
+    setProbe(undefined);
+    setSaved(undefined);
+    setCachedInstall(false);
+    setProgress({ operationId, manifestId, phase: 'preparing' });
+    setStep(3);
+    await run(async () => {
+      const off = clientApi.onRuntimeInstallProgress(event => {
+        if (generation.current !== token || event.operationId !== operationId) return;
+        setProgress(event);
+        if (event.detail === '已命中受管缓存') setCachedInstall(true);
+      });
+      try {
+        const result = await clientApi.runtimeInstall({ manifestId, operationId, forceReinstall });
+        if (generation.current !== token) return;
+        if (!result.ok) {
+          setInstallError(result);
+          setProgress(current => current ? { ...current, phase: 'failed', detail: result.message } : current);
+          return;
+        }
+        setCachedInstall(result.alreadyInstalled);
+        const next = {
+          ...draft,
+          displayName: draft.displayName.trim(),
+          binaryPath: result.binaryPath,
+          launchArgs: [],
+          configDir: draft.configDir?.trim() || undefined,
+        };
+        const savedResult = await clientApi.runtimeInstancesUpsert({ instance: next, expectedRevision: baseRevision });
+        if (generation.current !== token) return;
+        if (!savedResult.ok) { setError(savedResult.code); return; }
+        const id = savedResult.value.instance.instanceId;
+        setSaved(savedResult.value.instance);
+        setDraft(savedResult.value.instance);
+        setBaseRevision(savedResult.value.revision);
+        onSaved(id);
+        await refreshAfterRuntimeWrite();
+        const observed = await probeRuntimeDirectory([id]);
+        if (generation.current !== token) return;
+        setProbe(observed?.find(item => item.instanceId === id));
+        setProgress(current => current ? { ...current, phase: 'done' } : current);
+      } finally {
+        off();
+      }
+    });
+  }
+
+  async function reprobe() {
+    if (!saved) return;
+    await run(async () => {
+      const observed = await probeRuntimeDirectory([saved.instanceId]);
+      setProbe(observed?.find(item => item.instanceId === saved.instanceId));
     });
   }
 
@@ -232,7 +320,7 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
   const ready = configuredInAttempt && probe?.admitted;
   const conflict = error === 'RUNTIME_INSTANCE_REVISION_CONFLICT';
   return <Overlay ariaLabel={title} panelClassName="runtime-wizard" backdropClassName="runtime-wizard-backdrop"
-    onClose={onClose} restoreFocusRef={trigger} onRequestClose={() => !pending.current}>
+    onClose={onClose} restoreFocusRef={trigger} onRequestClose={() => { generation.current += 1; return true; }}>
     {({ requestClose }) => <>
       <header className="runtime-wizard-header">
         {step > 1 && <button type="button" className="ui-button is-ghost is-icon" aria-label={zh ? '上一步' : 'Back'}
@@ -244,14 +332,16 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
             aria-current={step === index + 1 ? 'step' : undefined} data-done={step > index + 1}>
             {index + 1} {label}</li>)}</ol></div>
         <button type="button" className="ui-button is-ghost is-icon" aria-label={zh ? '关闭' : 'Close'}
-          disabled={busy} onClick={requestClose}><PeerIcon name="close" size={16} /></button>
+          onClick={requestClose}><PeerIcon name="close" size={16} /></button>
       </header>
       <div className="runtime-wizard-stage" data-step={step} ref={stage}>
         <div {...pane(1)}><RuntimeWizardCatalog catalog={catalog} entries={entries} zh={zh} disabled={busy}
           select={row => choose(row)} quickEnable={row => choose(row, true)} /></div>
         {entry && draft && <div {...pane(2)}>
           <WizardConfiguration key={draft.instanceId} entry={entry} draft={draft} setDraft={setDraft} zh={zh} busy={busy}
-            checking={checking.has(entry.instance.instanceId)} open={entry.manifest.category === 'custom_acp' || !entry.manifest.discovery.binaryNames.length}
+            checking={checking.has(entry.instance.instanceId)} manualOpen={manualOpen}
+            open={entry.manifest.category === 'custom_acp' || !entry.manifest.discovery.binaryNames.length}
+            onInstall={() => void install()}
             onProbe={() => void run(async () => {
               await probeRuntimeDirectory([entry.instance.instanceId]);
               await refreshAfterRuntimeWrite();
@@ -264,15 +354,31 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
         </div>}
         <div {...pane(3)}>
           <p className="runtime-wizard-result" tabIndex={-1} data-wizard-result role="status">
-            {busy && !saved ? (zh ? '正在保存实例…' : 'Saving instance…')
+            {flow === 'install'
+              ? installResultCopy(installError ? 'failed' : needsRuntimeLogin(probe) ? 'login' : ready ? 'ready'
+                : saved && probe && (probe.protocol || probe.diagnostic === 'runtime_acp_policy_unverified') ? 'handshake' : 'working', zh)
+              : busy && !saved ? (zh ? '正在保存实例…' : 'Saving instance…')
               : ready ? (zh ? '引擎已接入，可用于新对话。' : 'Connected and available for new chats.')
               : saved ? (zh ? '配置已保存。' : 'Configuration saved.')
               : (zh ? '配置尚未确认保存。' : 'The configuration save is unconfirmed.')}
           </p>
-          <ProbeChecklist probe={probe} busy={busy} zh={zh} />
-          {saved && !busy && !probe?.admitted && <p role="status">{probe && entry
+          {flow === 'install'
+            ? <ManagedInstallSteps zh={zh} progress={progress} failed={Boolean(installError)} cached={cachedInstall}
+              probing={busy && !probe} probe={probe} />
+            : <ProbeChecklist probe={probe} busy={busy} zh={zh} />}
+          {flow === 'install' && needsRuntimeLogin(probe) && !busy && <section className="runtime-wizard-install">
+            <p>{zh ? '完成官方登录后，再探测一次即可接入。' : 'Sign in with the official account, then probe again.'}</p>
+            {specificLoginHint(entry?.manifest.managedInstall?.loginHint) && <p>{specificLoginHint(entry?.manifest.managedInstall?.loginHint)}</p>}
+            {entry?.manifest.managedInstall?.website && <button type="button" className="ui-button is-ghost"
+              onClick={() => void clientApi.openBrowserExternal(entry.manifest.managedInstall!.website!)}>
+              {zh ? '打开官网' : 'Open website'}</button>}
+          </section>}
+          {saved && !busy && !probe?.admitted && flow !== 'install' && <p role="status">{probe && entry
             ? engineDetails({ ...entry, probe }, zh)
             : runtimeReason('runtime_probe_unavailable', zh)}</p>}
+          {flow === 'install' && saved && !busy && !probe?.admitted && !needsRuntimeLogin(probe) && probe && entry && <p role="status">
+            {engineDetails({ ...entry, probe }, zh)}</p>}
+          {installError && <div className="runtime-wizard-error" role="alert">{installError.message}</div>}
           {error && <div className="runtime-wizard-error" role="alert">{runtimeReason(error, zh)}
             {conflict && <button type="button" className="ui-button is-ghost" onClick={() => void reload()}>
               {zh ? '重载最新配置' : 'Reload latest configuration'}</button>}</div>}
@@ -282,10 +388,22 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
               onCheckedChange={checked => { setMakeDefault(checked); setError(undefined); }} />
           </div>}
           <footer className="runtime-wizard-footer">
-            <button type="button" className="ui-button is-ghost" disabled={busy || conflict || !draft}
-              onClick={() => { setError(undefined); setStep(2); }}>{zh ? '修改配置' : 'Edit configuration'}</button>
-            <button type="button" className="ui-button is-primary" disabled={!saved || busy || (makeDefault && (!ready || conflict))}
-              onClick={() => finish(requestClose)}>{zh ? '完成' : 'Done'}</button>
+            {flow === 'install' && installError ? <>
+              <button type="button" className="ui-button is-ghost" onClick={() => { setManualOpen(true); setInstallError(undefined); setStep(2); }}>
+                {zh ? '返回修改或手动配置' : 'Back to manual setup'}</button>
+              <button type="button" className="ui-button is-primary" disabled={busy} onClick={() => void install(true)}>
+                {zh ? '重试安装' : 'Retry install'}</button>
+            </> : flow === 'install' && needsRuntimeLogin(probe) ? <>
+              <button type="button" className="ui-button is-ghost" onClick={requestClose}>
+                {zh ? '先保留配置，稍后再登' : 'Keep this setup and sign in later'}</button>
+              <button type="button" className="ui-button is-primary" disabled={busy} onClick={() => void reprobe()}>
+                {zh ? '登录好了，重新探测' : 'Signed in, probe again'}</button>
+            </> : <>
+              <button type="button" className="ui-button is-ghost" disabled={busy || conflict || !draft}
+                onClick={() => { setError(undefined); setStep(2); }}>{zh ? '修改配置' : 'Edit configuration'}</button>
+              <button type="button" className="ui-button is-primary" disabled={!saved || busy || (makeDefault && (!ready || conflict))}
+                onClick={() => finish(requestClose)}>{zh ? '完成' : 'Done'}</button>
+            </>}
           </footer>
         </div>
       </div>

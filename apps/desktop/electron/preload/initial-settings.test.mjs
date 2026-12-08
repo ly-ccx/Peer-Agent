@@ -63,6 +63,7 @@ test('generated preload forwards runtime bindings, one-turn overrides, explicit 
     ['runtimeInstancesSetDefault', 'runtime:instances:set-default', { instanceId: 'codex-work', expectedRevision: 2 }],
     ['runtimeInstancesProbe', 'runtime:instances:probe', { all: true }],
     ['runtimeProbe', 'runtime:probe', { kind: 'codex' }],
+    ['runtimeInstall', 'runtime:install', { manifestId: 'antigravity_acp' }],
     ['runtimePoolStatus', 'runtime:pool:status'],
     ['runtimePoolRelease', 'runtime:pool:release', { instanceId: 'opencode-default' }],
     ['usageGetSnapshot', 'usage:snapshot', query],

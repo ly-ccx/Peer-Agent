@@ -1676,6 +1676,7 @@ impl ServerContext {
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
             "runtime.manifests.list" => crate::runtime_rpc::manifests(params),
+            "runtime.install" => crate::runtime_rpc::install(self, params).await,
             "runtime.list" => crate::runtime_rpc::list(params),
             "runtime.probe" => crate::runtime_rpc::probe(self, params).await,
             "classic.usage.stats" => classic_usage::handle_stats(self, params).await,

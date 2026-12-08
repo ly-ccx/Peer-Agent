@@ -38,6 +38,21 @@ test('catalog and setup form render an additional engine from its manifest', asy
     assert.match(editor, /Executable/);
     assert.match(editor, /ACP launch arguments/);
     assert.match(editor, /Idle release threshold/);
+    const { ManagedInstallOffer, ManagedInstallAction, ManagedInstallSteps } = await vite.ssrLoadModule('/renderer/src/settings/managedInstallWizard.tsx');
+    const offer = renderToStaticMarkup(createElement(ManagedInstallOffer, {
+      install: { supported: true, kind: 'binary', version: '1.5.2', website: 'https://antigravity.google/docs/ide/extensions' },
+      zh: true, busy: false, checking: false, manualOpen: false, onProbe() {},
+    }));
+    const action = renderToStaticMarkup(createElement(ManagedInstallAction, { zh: true, disabled: false, onClick() {} }));
+    const progress = renderToStaticMarkup(createElement(ManagedInstallSteps, {
+      zh: true, failed: false, cached: false, probing: false,
+      progress: { operationId: 'op', manifestId: 'antigravity_acp', phase: 'downloading', downloadedBytes: 13002342, totalBytes: 29360128, percent: 44 },
+    }));
+    assert.match(offer, /尚未检测到本机 CLI，可直接一键安装到 Peer 受管目录/);
+    assert.match(offer, /将从官方源下载并隔离部署（v1\.5\.2/);
+    assert.match(action, /一键安装并接入/);
+    assert.match(progress, /12\.4 \/ 28\.0 MB · 44%/);
+    assert.doesNotMatch(`${offer}${action}${progress}`, /agy_acp_server\.par|#[0-9a-f]{3,8}|blue/i);
   } finally {
     await vite.close();
   }
