@@ -119,6 +119,17 @@ async function fixture(test, messages = 0, extraEnv = {}) {
 const engines = page => page.locator('.llm-runtime-engines');
 const card = (page, id) => page.locator(`[data-runtime-instance="${id}"]`);
 const status = (page, id, kind) => card(page, id).locator(`.llm-runtime-status[data-state="${kind}"]`);
+async function detailAction(page, name) {
+  const header = page.locator('.runtime-detail-actions');
+  const direct = header.getByRole('button', { name, exact: true });
+  if (await direct.count()) {
+    await direct.click();
+    return;
+  }
+  const menu = page.locator('.runtime-detail-menu-pop');
+  if (!(await menu.isVisible())) await header.getByRole('button', { name: '更多操作', exact: true }).click();
+  await menu.getByRole('menuitem', { name, exact: true }).click();
+}
 const theme = (page, mode) => page.evaluate(mode => { document.documentElement.dataset.theme = mode; }, mode);
 const closeSettings = async page => {
   await page.locator('.settings-nav-header button').click();
@@ -129,14 +140,13 @@ async function failureCases({ page, home, settingsTab }) {
   await settingsTab('runtimes');
   const codex = card(page, 'codex-default');
   await codex.click();
-  const probe = page.getByRole('button', { name: '重新检测', exact: true });
   const bin = path.join(home, '.local/bin');
   const binary = path.join(bin, 'codex');
   await mkdir(bin, { recursive: true });
   for (const [script, state] of [[null, 'missing'],
     ['#!/peer-fixture-missing-runtime-dependency\n', 'spawnFailed'], ['#!/bin/sh\nexec /bin/sleep 10\n', 'timedOut']]) {
     if (script) await writeFile(binary, script, { mode: 0o700 });
-    await probe.click();
+    await detailAction(page, '重新检测');
     await status(page, 'codex-default', state).waitFor();
   }
   const template = await readFile(path.join(source, 'crates/peer-core-rpc/tests/fixtures/runtime-probe-codex.sh'), 'utf8');
@@ -146,13 +156,13 @@ async function failureCases({ page, home, settingsTab }) {
     '    while read -r request; do :; done', '',
   ].join('\n')));
   await chmod(binary, 0o700);
-  await probe.click();
+  await detailAction(page, '重新检测');
   await status(page, 'codex-default', 'gated').waitFor();
   const receipt = await page.locator('.runtime-detail-note').innerText();
   assert.match(receipt, /thread resume/);
   assert.match(receipt, /approval callbacks/);
   assert.match(receipt, /引擎模型列表/);
-  assert.equal(await page.getByRole('button', { name: '设为新对话默认引擎' }).isDisabled(), true);
+  assert.equal(await page.getByRole('button', { name: '设为新对话默认', exact: true }).isDisabled(), true);
   report.checks.push('Codex missing, spawn failure, timeout, and handshake-only are distinct and fail closed.');
 }
 
@@ -225,7 +235,7 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   }
   await theme(page, 'dark');
 
-  await page.getByRole('button', { name: '克隆账号' }).click();
+  await detailAction(page, '克隆账号');
   const clone = page.getByRole('dialog', { name: '克隆账号实例' });
   await clone.getByRole('textbox', { name: '实例名称' }).fill('Codex · 工作号');
   await clone.getByRole('textbox', { name: /隔离配置目录/ }).fill(root);
@@ -261,7 +271,7 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   assert.deepEqual(afterRelease.slots.map(slot => [slot.instanceId, slot.state]), [['open-qa-busy', 'busy']]);
 
   await card(page, 'open-qa-idle').click();
-  await page.getByRole('button', { name: '删除实例', exact: true }).click();
+  await detailAction(page, '删除实例');
   await page.getByRole('button', { name: '确认删除' }).click();
   await page.getByText('实例已删除，Peer Core 成为全局默认。', { exact: true }).waitFor();
   assert.equal((await invoke('runtimeInstancesList')).defaultInstanceId, 'peer-builtin');

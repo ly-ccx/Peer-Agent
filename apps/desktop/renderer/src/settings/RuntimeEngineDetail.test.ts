@@ -14,10 +14,17 @@ import { newRuntimeInstance, type RuntimeDirectoryEntry } from './runtimeDirecto
 import * as runtimeDirectoryState from './runtimeDirectoryState.ts';
 
 function loadDetail() {
-  const exports: { formatReasoningEfforts?: (efforts: readonly string[], zh: boolean) => string; RuntimeEngineDetail?: (props: {
-    entry: RuntimeDirectoryEntry; zh: boolean; isDefault: boolean; checking: boolean;
-    actions: null; globalDefault: string; modelCount: number;
-  }) => ReactNode } = {};
+  const exports: {
+    formatReasoningEfforts?: (efforts: readonly string[], zh: boolean) => string;
+    runtimeCliMissing?: (entry: RuntimeDirectoryEntry) => boolean;
+    runtimeOffersManagedInstall?: (entry: RuntimeDirectoryEntry) => boolean;
+    RuntimeDetailMenu?: (props: { zh: boolean; items: readonly { key: string; label: string; danger?: boolean; separatorBefore?: boolean; onSelect: () => void }[]; defaultOpen?: boolean }) => ReactNode;
+    RuntimeEngineDetail?: (props: {
+      entry: RuntimeDirectoryEntry; zh: boolean; isDefault: boolean; checking: boolean;
+      actions: ReactNode; globalDefault: ReactNode; modelCount: number;
+      onOpenProviders?: () => void; onInstall?: () => void; onChoosePath?: () => void;
+    }) => ReactNode;
+  } = {};
   const compiled = ts.transpileModule(readFileSync(new URL('./RuntimeEngineDetail.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -28,15 +35,22 @@ function loadDetail() {
       if (id === 'react/jsx-runtime') return jsxRuntime;
       if (id.startsWith('./runtimeCatalog')) return runtimeCatalog;
       if (id.startsWith('./runtimeDirectoryState')) return runtimeDirectoryState;
+      if (id.includes('ExecutorIcon')) return {
+        ExecutorIcon: (props: { manifestId?: string }) => createElement('span', { 'data-executor-icon': props.manifestId ?? '' }),
+        executorKindFromRuntime: () => 'acp',
+      };
+      if (id.includes('/ui/icons')) return { PeerIcon: () => createElement('span', { 'data-peer-icon': '1' }) };
+      if (id.includes('useInteractionLayer')) return { useInteractionLayer() { return undefined; } };
       throw new Error(`Unexpected import ${id}`);
     },
   });
   assert.equal(typeof exports.formatReasoningEfforts, 'function');
   assert.equal(typeof exports.RuntimeEngineDetail, 'function');
+  assert.equal(typeof exports.RuntimeDetailMenu, 'function');
   return exports as Required<typeof exports>;
 }
 
-const { formatReasoningEfforts, RuntimeEngineDetail } = loadDetail();
+const { formatReasoningEfforts, RuntimeEngineDetail, RuntimeDetailMenu, runtimeCliMissing, runtimeOffersManagedInstall } = loadDetail();
 
 test('reasoning efforts stay in fixed order and use short Chinese labels', () => {
   const scrambled = ['high', 'low', 'medium', 'xhigh', 'max', 'minimal'];
@@ -90,15 +104,76 @@ test('runtime detail shows ordered Chinese reasoning efforts', () => {
   assert.doesNotMatch(html, /high · low · medium · xhigh/);
 });
 
-test('runtime engine stylesheet drops the stacked rules', () => {
+test('runtime engine stylesheet fills the sheet and quiets the detail', () => {
   const css = readFileSync(new URL('./runtime-engines.css', import.meta.url), 'utf8');
   assert.equal(css.includes('border-bottom'), false);
   assert.equal(css.includes('border-block'), false);
-  assert.match(css, /\.runtime-detail dl \{[^}]*display: grid;[^}]*gap: 14px;[^}]*margin: 16px 0 0;/s);
-  assert.match(css, /grid-template-columns: 7\.5rem minmax\(0, 1fr\)/);
-  assert.match(css, /\.runtime-grid \{[^}]*gap: 28px;[^}]*padding-top: 4px;[^}]*border: 0;/s);
+  assert.equal(css.includes('max-width: 66rem'), false);
+  assert.equal(css.includes('border: 1px solid var(--chrome-hairline)'), false);
+  assert.match(css, /max-width:\s*none/);
+  assert.match(css, /grid-template-columns:\s*276px minmax\(0, 1fr\)/);
+  assert.match(css, /white-space:\s*nowrap/);
+  assert.match(css, /\.runtime-stat-grid \{[^}]*repeat\(3, minmax\(0, 1fr\)\)/s);
+  assert.match(css, /grid-template-columns:\s*128px minmax\(0, 1fr\)/);
+  assert.match(css, /\.runtime-grid \{[^}]*gap: 28px;[^}]*border: 0;/s);
   assert.match(css, /\.runtime-detail-tabs \{[^}]*background: var\(--control-fill\);/s);
   assert.match(css, /button\[aria-selected="true"\] \{[^}]*background: var\(--paper-raised\);/s);
   assert.match(css, /\.llm-runtime-card\[aria-pressed="true"\] \{ background: var\(--paper-raised\); box-shadow: none; \}/);
+  assert.match(css, /\.runtime-editor-form :is\(input, select, textarea\) \{[^}]*border:\s*0;/s);
   assert.doesNotMatch(css, /\.runtime-catalog-list li \{[^}]*border-block/s);
+});
+
+test('overview uses a full-width summary and keeps probed facts', () => {
+  const manifest = loadManifestCatalog().find(item => item.id === 'peer');
+  assert.ok(manifest);
+  const entry: RuntimeDirectoryEntry = { manifest, instance: newRuntimeInstance(manifest), source: 'configured' };
+  const html = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
+    entry, zh: true, isDefault: true, checking: false, modelCount: 13, actions: null, globalDefault: '设为新对话默认',
+    onOpenProviders() {},
+  }));
+  assert.match(html, /runtime-stat-grid/);
+  assert.match(html, /当前全局默认/);
+  assert.match(html, /Peer Core · 订阅与账本/);
+  assert.match(html, /已连接 13 个模型/);
+  assert.match(html, /查看模型提供商/);
+  assert.match(html, /零外部 CLI 依赖/);
+  assert.equal((html.match(/runtime-detail-actions/g) ?? []).length, 1);
+});
+
+test('a missing managed CLI offers install without a four-button header', () => {
+  const base = loadManifestCatalog().find(item => item.id === 'codex');
+  assert.ok(base);
+  const manifest = { ...base, managedInstall: { supported: true, kind: 'npm' as const } };
+  const entry: RuntimeDirectoryEntry = { manifest, instance: newRuntimeInstance(manifest), source: 'catalog' };
+  assert.equal(runtimeCliMissing(entry), true);
+  assert.equal(runtimeOffersManagedInstall(entry), true);
+  const html = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
+    entry, zh: true, isDefault: false, checking: false, modelCount: 0, actions: 'PRIMARY', globalDefault: '设为新对话默认',
+    onInstall() {}, onChoosePath() {},
+  }));
+  assert.match(html, /未在本机可执行路径检测到 CLI，可一键安装到 Peer 受管目录或手动指定路径/);
+  assert.match(html, /一键安装/);
+  assert.match(html, /指定路径/);
+  assert.match(html, /设为新对话默认/);
+  assert.match(html, /PRIMARY/);
+});
+
+test('secondary engine actions stay in the overflow menu and remain buttons', () => {
+  const html = renderToStaticMarkup(createElement(RuntimeDetailMenu, {
+    zh: true, defaultOpen: true, items: [
+      { key: 'probe', label: '重新检测', onSelect() {} },
+      { key: 'edit', label: '编辑配置', onSelect() {} },
+      { key: 'clone', label: '克隆账号', onSelect() {} },
+      { key: 'delete', label: '删除实例', danger: true, separatorBefore: true, onSelect() {} },
+    ],
+  }));
+  assert.match(html, /aria-label="更多操作"/);
+  assert.match(html, /role="menu"/);
+  assert.match(html, /role="separator"/);
+  assert.match(html, /重新检测/);
+  assert.match(html, /编辑配置/);
+  assert.match(html, /克隆账号/);
+  assert.match(html, /删除实例/);
+  assert.match(html, /is-danger/);
+  assert.equal((html.match(/role="menuitem"/g) ?? []).length, 4);
 });
