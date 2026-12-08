@@ -155,31 +155,52 @@ struct Numstat {
 }
 
 fn parse_numstat(bytes: &[u8]) -> Vec<Numstat> {
-    bytes
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-        .filter_map(|record| {
-            let text = String::from_utf8_lossy(record);
-            let mut parts = text.split('\t');
-            let insertions = parts.next().unwrap_or("");
-            let deletions = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("").to_owned();
-            if path.is_empty() {
-                return None;
-            }
-            let binary = insertions == "-" || deletions == "-";
-            Some(Numstat {
-                path,
-                insertions: if binary {
-                    None
-                } else {
-                    insertions.parse().ok()
-                },
-                deletions: if binary { None } else { deletions.parse().ok() },
-                binary,
-            })
-        })
-        .collect()
+    // `--numstat -z -M` emits `added\tdeleted\tpath\0`, except a rename, which
+    // emits `added\tdeleted\t\0old\0new\0`. The empty third field is not a
+    // missing record; the next two NUL fields are the paths.
+    let mut rest = bytes;
+    let mut stats = Vec::new();
+    while !rest.is_empty() {
+        let Some(end) = rest.iter().position(|byte| *byte == 0) else {
+            break;
+        };
+        let record = &rest[..end];
+        rest = &rest[end + 1..];
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let mut parts = text.split('\t');
+        let insertions = parts.next().unwrap_or("").to_owned();
+        let deletions = parts.next().unwrap_or("").to_owned();
+        let mut path = parts.next().unwrap_or("").to_owned();
+        if path.is_empty() {
+            let Some(old_end) = rest.iter().position(|byte| *byte == 0) else {
+                break;
+            };
+            rest = &rest[old_end + 1..];
+            let Some(new_end) = rest.iter().position(|byte| *byte == 0) else {
+                break;
+            };
+            path = String::from_utf8_lossy(&rest[..new_end]).into_owned();
+            rest = &rest[new_end + 1..];
+        }
+        if path.is_empty() {
+            continue;
+        }
+        let binary = insertions == "-" || deletions == "-";
+        stats.push(Numstat {
+            path,
+            insertions: if binary {
+                None
+            } else {
+                insertions.parse().ok()
+            },
+            deletions: if binary { None } else { deletions.parse().ok() },
+            binary,
+        });
+    }
+    stats
 }
 
 fn parse_name_status(bytes: &[u8]) -> Vec<DiffFileEntry> {
@@ -340,11 +361,29 @@ mod tests {
     }
 
     #[test]
+    fn numstat_rename_keeps_insertions_on_the_new_path() {
+        let raw = b"3\t1\tplain.txt\x001\t2\t\x00old name.txt\x00new name.txt\x00";
+        let stats = parse_numstat(raw);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].path, "plain.txt");
+        assert_eq!(stats[0].insertions, Some(3));
+        assert_eq!(stats[0].deletions, Some(1));
+        assert_eq!(stats[1].path, "new name.txt");
+        assert_eq!(stats[1].insertions, Some(1));
+        assert_eq!(stats[1].deletions, Some(2));
+        assert!(!stats[1].binary);
+    }
+
+    #[test]
     fn structured_diff_keeps_unicode_space_rename_untracked_and_binary_paths() {
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "-b", "main"]);
         git(repo.path(), &["config", "core.autocrlf", "false"]);
-        std::fs::write(repo.path().join("a.txt"), "hello\n").unwrap();
+        std::fs::write(
+            repo.path().join("a.txt"),
+            "hello world\nline two\nline three\n",
+        )
+        .unwrap();
         git(repo.path(), &["add", "a.txt"]);
         git(repo.path(), &["commit", "-m", "base"]);
         let base = String::from_utf8(
@@ -361,6 +400,11 @@ mod tests {
         std::fs::write(repo.path().join("my file.txt"), "spaced\n").unwrap();
         std::fs::write(repo.path().join("data.bin"), [0_u8, 1, 2, 255]).unwrap();
         git(repo.path(), &["mv", "a.txt", "b.txt"]);
+        std::fs::write(
+            repo.path().join("b.txt"),
+            "hello world\nline two\nline three\nchanged\n",
+        )
+        .unwrap();
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-m", "changes"]);
         std::fs::write(repo.path().join("新文件.txt"), "untracked\n").unwrap();
@@ -380,6 +424,8 @@ mod tests {
         let renamed = diff.files.iter().find(|file| file.path == "b.txt").unwrap();
         assert_eq!(renamed.status, "R");
         assert_eq!(renamed.previous_path.as_deref(), Some("a.txt"));
+        assert_eq!(renamed.insertions, Some(1));
+        assert_eq!(renamed.deletions, Some(0));
         let binary = diff
             .files
             .iter()

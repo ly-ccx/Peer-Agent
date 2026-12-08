@@ -144,6 +144,12 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
     let (Some(matter_id), Some(run_id)) = (matter_id, run_id) else {
         return;
     };
+    let scope = plan["workspaceId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| plan["delegationOrigin"]["workspaceId"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
     let files = MatterFiles::new(home);
     let version = plan["delegationOrigin"]["reportVersion"]
         .as_u64()
@@ -156,6 +162,13 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
             plan["delegationOrigin"]["reportVersion"] = json!(version);
             if let Some(origin) = plan["delegationOrigin"].as_object_mut() {
                 origin.remove("reportError");
+            }
+            if let Some(scope) = scope.as_deref()
+                && let Err(error) = register_written(
+                    home, scope, &matter_id, &run_id, "report", version, &written,
+                )
+            {
+                plan["delegationOrigin"]["reportRegisterError"] = json!(error);
             }
         }
         Err(error) => {
@@ -182,6 +195,13 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
                     "truncated": diff.truncated,
                     "diffPath": written.relative_path,
                 });
+                if let Some(scope) = scope.as_deref()
+                    && let Err(error) = register_written(
+                        home, scope, &matter_id, &run_id, "diff", version, &written,
+                    )
+                {
+                    plan["delegationOrigin"]["diffRegisterError"] = json!(error);
+                }
             }
             Err(error) => {
                 plan["delegationOrigin"]["diffError"] = json!(error.to_string());
@@ -247,6 +267,33 @@ pub(crate) fn page_report(full: &str, offset: u64, max_chars: u64) -> (String, u
         .collect();
     let shown = text.chars().count() as u64;
     (text, total, offset.saturating_add(shown) < total)
+}
+
+fn register_written(
+    home: &Path,
+    scope: &str,
+    matter_id: &str,
+    run_id: &str,
+    kind: &str,
+    version: u64,
+    written: &WrittenArtifact,
+) -> std::result::Result<(), String> {
+    MatterStore::new(home)
+        .register_matter_artifact(
+            scope,
+            MatterArtifactRecord {
+                matter_id: matter_id.to_owned(),
+                kind: kind.to_owned(),
+                run_id: run_id.to_owned(),
+                version: i64::try_from(version).unwrap_or(i64::MAX),
+                relative_path: written.relative_path.clone(),
+                sha256: written.sha256.clone(),
+                bytes: i64::try_from(written.bytes).unwrap_or(i64::MAX),
+                created_at: crate::now_iso(),
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
 }
 
 fn map_file(field: &'static str, error: MatterFileError) -> MatterError {

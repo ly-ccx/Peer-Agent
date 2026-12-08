@@ -892,3 +892,53 @@ fn lifecycle_projection_and_long_report_page_without_loss() {
         })
     ));
 }
+
+#[test]
+fn record_worker_delivery_registers_report_and_diff_sha256() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "artifacts", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let created = service
+        .create_user(&entry.workspace_id, "create-art", brief())
+        .unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    let output = "Checks passed\n第二行\n";
+    let mut plan = json!({
+        "workspaceId": entry.workspace_id,
+        "delegationOrigin": {"matterId": id, "sessionId": "run-1"}
+    });
+    super::record_worker_delivery(home.path(), &mut plan, output);
+    assert!(plan["delegationOrigin"].get("reportError").is_none());
+    assert!(
+        plan["delegationOrigin"]
+            .get("reportRegisterError")
+            .is_none()
+    );
+    assert!(plan["delegationOrigin"].get("diffError").is_none());
+    assert!(plan["delegationOrigin"].get("diffRegisterError").is_none());
+    let artifacts = peer_store::matter::MatterStore::new(home.path())
+        .latest_matter_artifacts(&entry.workspace_id, id)
+        .unwrap();
+    let report = artifacts.iter().find(|row| row.kind == "report").unwrap();
+    let diff = artifacts.iter().find(|row| row.kind == "diff").unwrap();
+    let root = home.path().join("project-runtime").join("matters").join(id);
+    let report_bytes = std::fs::read(join_relative(&root, &report.relative_path)).unwrap();
+    let diff_bytes = std::fs::read(join_relative(&root, &diff.relative_path)).unwrap();
+    assert_eq!(report.sha256, crate::sha256_hex(&report_bytes));
+    assert_eq!(diff.sha256, crate::sha256_hex(&diff_bytes));
+    assert_eq!(report.run_id, "run-1");
+    assert_eq!(diff.run_id, "run-1");
+    assert_eq!(report.relative_path, "runs/run-1/report.md");
+    assert_eq!(diff.relative_path, "runs/run-1/diff.json");
+    assert_eq!(report.bytes, report_bytes.len() as i64);
+    assert_eq!(diff.bytes, diff_bytes.len() as i64);
+    assert_eq!(report_bytes, output.as_bytes());
+}
+
+fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}

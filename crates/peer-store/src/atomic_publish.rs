@@ -2,8 +2,12 @@
 //!
 //! Unix publishes with mode `0o600` inside a `0o700` parent, fsyncs the file,
 //! renames over the destination, then fsyncs the parent directory. Windows
-//! retries sharing violations and, when a plain rename refuses to replace an
-//! existing file, finishes with `MoveFileEx(REPLACE_EXISTING)`.
+//! retries sharing violations on both the first rename and `MoveFileEx`. When
+//! a plain rename refuses to replace an existing file, `MoveFileEx` uses
+//! `REPLACE_EXISTING` and the destination is flushed. winsafe 0.0.25 types
+//! `MOVEFILE` as an ordinary constant, so `REPLACE_EXISTING | WRITE_THROUGH`
+//! does not compile, and combining them needs unsafe `from_raw`. This crate
+//! forbids unsafe. A failed replace deletes the kept temporary file.
 
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path, thread, time::Duration};
@@ -76,22 +80,53 @@ fn replace_existing(temp: NamedTempFile, path: &Path) -> io::Result<()> {
         .keep()
         .map_err(|_| io::Error::other("private file rename lost the temporary path"))?;
     drop(file);
+    let moved = move_replacing(&temp_path, path);
+    if moved.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    moved
+}
+
+fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let mut retries = 0u32;
+    loop {
+        match move_replacing_once(from, to) {
+            Ok(()) => break,
+            Err(error) if crate::lock::windows_lock_conflict(&error) && retries < 20 => {
+                retries += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The temporary name is already gone. Flush the destination here so a
+        // sharing violation does not retry `MoveFileEx` against a missing source.
+        fs::File::open(to)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn move_replacing_once(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use winsafe::{MoveFileEx, co::MOVEFILE};
-        let (Some(from), Some(to)) = (temp_path.to_str(), path.to_str()) else {
+        let (Some(from_text), Some(to_text)) = (from.to_str(), to.to_str()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "private file path is not Unicode",
             ));
         };
-        MoveFileEx(from, Some(to), MOVEFILE::REPLACE_EXISTING)
+        // `MOVEFILE` is an ordinary winsafe constant, so
+        // `REPLACE_EXISTING | WRITE_THROUGH` does not compile.
+        MoveFileEx(from_text, Some(to_text), MOVEFILE::REPLACE_EXISTING)
             .map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))?;
-        Ok(())
+        return Ok(());
     }
     #[cfg(not(windows))]
     {
-        fs::rename(temp_path, path)
+        fs::rename(from, to)
     }
 }
 
