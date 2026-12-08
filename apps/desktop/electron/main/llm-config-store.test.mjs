@@ -1140,6 +1140,62 @@ test('API key connection test uses the shared Desktop provider transport', async
   assert.equal(JSON.parse(calls[0].init.body).model, 'gpt-test');
 }));
 
+test('connection test sends custom headers and redacts their values like the API key', async () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (url, init) => {
+      calls.push({ url, init });
+      return new Response('tenant token tenant-secret-value-42 rejected for key rc-api-key-secret-1; tenant=default', { status: 403 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'rc-api-key-secret-1',
+    baseUrl: 'https://gateway.example/v1',
+    model: 'gateway-model',
+    customHeaders: { 'X-Tenant-Token': 'tenant-secret-value-42', 'X-Gateway-Project': 'default' },
+  });
+
+  const result = await store.testConnection(provider.id);
+
+  assert.equal(result.success, false);
+  assert.equal(calls[0].init.headers['X-Tenant-Token'], 'tenant-secret-value-42');
+  assert.equal(calls[0].init.headers['X-Gateway-Project'], 'default');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer rc-api-key-secret-1');
+  // Header 值与 API Key 同样在源头脱敏；default 这类短取值保持可读。
+  const redacted = 'HTTP 403: tenant token [redacted] rejected for key [redacted]; tenant=default';
+  assert.equal(result.error, redacted);
+  assert.equal(result.diagnostic.sanitizedDetail, redacted);
+  const storedDiagnostic = store.listProviders().find((item) => item.id === provider.id).lastDiagnostic;
+  assert.equal(JSON.stringify(storedDiagnostic).includes('tenant-secret-value-42'), false);
+}));
+
+test('connection test redacts a header value before truncating the error text', async () => withStore(async ({ configFile }) => {
+  // 远端回显的正文在 200 字处被截断，截断点落在 Header 值内部。
+  const secret = 'tenant-secret-value-42';
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async () => new Response(`${'x'.repeat(180)}${secret}${'y'.repeat(40)}`, { status: 403 }),
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'rc-api-key-secret-1',
+    baseUrl: 'https://gateway.example/v1',
+    model: 'gateway-model',
+    customHeaders: { 'X-Tenant-Token': secret },
+  });
+
+  const error = (await store.testConnection(provider.id)).error;
+
+  assert.equal(error.length, 'HTTP 403: '.length + 200);
+  assert.equal(error.includes('tenant-sec'), false);
+  // 180 + 10（[redacted]）+ 10 = 200：先替换再截断，长度不变且不留下半截值。
+  assert.equal(error, `HTTP 403: ${'x'.repeat(180)}[redacted]${'y'.repeat(10)}`);
+}));
+
 test('legacy provider updates also update channel identity when channelId is omitted', () => withStore(({ configFile }) => {
   const store = createLlmConfigStore({ configFile });
   const provider = store.addProvider({

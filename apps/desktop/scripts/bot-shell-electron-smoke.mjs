@@ -33,6 +33,7 @@ import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
+import { checkConnectionCustomHeaders } from './connection-custom-headers-checks.mjs';
 import { checkBotComposerLayout } from './bot-composer-layout-checks.mjs';
 import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
 import { checkConversationTypography } from './bot-conversation-typography-checks.mjs';
@@ -991,7 +992,12 @@ const fullSuites = [
     await page.locator(BOT_DETAIL_CLOSE).click();
     report.checks.push('Bot settings opens configuration directly');
     await page.locator('.bot-settings-button').click();
-    if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    // The release packet (product-regression.mjs) captures through this mode: the connection
+    // header flow must run here too, or the release gate never sees it.
+    if (args.includes('--accessibility')) {
+      await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+      await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
+    }
     assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
@@ -1291,6 +1297,7 @@ try {
   } else if (args.includes('--fallback-vision-only')) {
     await page.locator('.bot-settings-button').click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
   } else if (updaterOnly) {
     await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home,
       captureDirectory: artifactDirectory ?? root, visualAudit: updaterVisualAudit });

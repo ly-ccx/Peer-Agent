@@ -36,7 +36,7 @@ test('full registry retains the CI check calls and active inline assertions', ()
     'NativeBotStop', 'NativeBotWork', 'BotWorkSurfaces', 'BotWindowMaterial', 'BotTaskCancellation',
     'BotTaskWorkspace', 'BotTaskDetails', 'BotLifecycleGates', 'BotCoordination', 'BotComposerLayout',
     'BotAccessPolicy', 'BotCompletionReview', 'Typography', 'BotHistoryMotion', 'BotMemoryPolicy',
-    'FallbackVisionLayout', 'NativeClassicImage', 'BotShellAccessibility', 'BotUserReceipt',
+    'FallbackVisionLayout', 'ConnectionCustomHeaders', 'NativeClassicImage', 'BotShellAccessibility', 'BotUserReceipt',
     'BotAttention', 'BotShellDiagnostics',
   ];
   assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
