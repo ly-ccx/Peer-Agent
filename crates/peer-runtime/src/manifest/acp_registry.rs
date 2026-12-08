@@ -1,8 +1,7 @@
 //! Official ACP Registry rows projected into the same manifests the TypeScript loader builds.
 use peer_protocol::runtime_manifest::*;
 use serde::Deserialize;
-use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const VERSION_REGEX: &str =
     r"(?:^|\s)v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s|$)";
@@ -40,9 +39,32 @@ struct Agent {
     #[serde(default)]
     description: String,
     #[serde(default)]
-    distribution: Map<String, Value>,
+    distribution: Distribution,
 }
 
+#[derive(Default, Deserialize)]
+struct Distribution {
+    npx: Option<Package>,
+    uvx: Option<Package>,
+    #[serde(default)]
+    binary: BTreeMap<String, Binary>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    package: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Binary {
+    cmd: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Default)]
 struct Launch {
     command: Option<String>,
     acp: Option<String>,
@@ -127,18 +149,11 @@ fn normalize(
     } else {
         description
     };
-    let npx = runner("npx", agent.distribution.get("npx"));
-    let uvx = runner("uvx", agent.distribution.get("uvx"));
-    let binary = agent
-        .distribution
-        .get("binary")
-        .and_then(Value::as_object)
-        .and_then(preferred_binary);
-    let binary_args = binary.map(read_args).unwrap_or_default();
-    let extracted = binary
-        .and_then(|entry| entry.get("cmd"))
-        .and_then(Value::as_str)
-        .and_then(command_basename);
+    let npx = runner("npx", agent.distribution.npx.as_ref());
+    let uvx = runner("uvx", agent.distribution.uvx.as_ref());
+    let binary = preferred_binary(&agent.distribution.binary);
+    let binary_args = binary.map_or(&[][..], |item| item.args.as_slice());
+    let extracted = binary.and_then(|item| command_basename(&item.cmd));
     let mut binary_names = Vec::new();
     for name in known_cli(&agent.id)
         .iter()
@@ -150,62 +165,98 @@ fn normalize(
             binary_names.push(name);
         }
     }
-    let hinted = command_args(&binary_args);
     let binary_command = extracted.as_ref().map(|name| {
         let mut parts = vec![name.clone()];
-        parts.extend(hinted);
+        parts.extend_from_slice(command_args(binary_args));
         parts.join(" ")
     });
-    let install_hint = npx.command.clone().or(uvx.command.clone()).or_else(|| {
-        binary_command.map(|command| format!("Install {display_name}. Command: {command}"))
-    });
-    let install_hint = install_hint
+    let install_hint = npx
+        .command
+        .or(uvx.command)
+        .or_else(|| {
+            binary_command.map(|command| format!("Install {display_name}. Command: {command}"))
+        })
         .unwrap_or_else(|| format!("Install {display_name} from its official distribution."));
-    let default_acp = npx.acp.or(uvx.acp).or_else(|| single_acp(&binary_args));
-    let discovered = !binary_names.is_empty();
-    let value = serde_json::json!({
-        "manifestVersion": 1,
-        "id": id,
-        "displayName": display_name,
-        "shortDescription": short,
-        "icon": id,
-        "category": "acp",
-        "transport": "acp_stdio",
-        "discovery": {
-            "binaryNames": binary_names,
-            "staticDirsUnix": if discovered { unix } else { &[] },
-            "staticDirsWin": if discovered { windows } else { &[] },
-            "versionArgs": ["--version"],
-            "versionRegex": VERSION_REGEX,
-            "installHint": install_hint,
-            "loginHint": "Use the agent's native sign-in flow.",
-            "defaultAcpArgs": default_acp.map(|arg| vec![arg]).unwrap_or_default(),
+    let default_acp = npx.acp.or(uvx.acp).or_else(|| single_acp(binary_args));
+    let installed_candidates = !binary_names.is_empty();
+    RuntimeManifest {
+        manifest_version: 1,
+        icon: id.clone(),
+        id,
+        display_name,
+        short_description: short,
+        category: RuntimeCategory::Acp,
+        transport: RuntimeTransport::AcpStdio,
+        discovery: RuntimeDiscoverySpec {
+            binary_names,
+            static_dirs_unix: if installed_candidates {
+                unix.to_vec()
+            } else {
+                vec![]
+            },
+            static_dirs_win: if installed_candidates {
+                windows.to_vec()
+            } else {
+                vec![]
+            },
+            version_args: vec!["--version".into()],
+            version_regex: Some(VERSION_REGEX.into()),
+            min_version: None,
+            install_hint: Some(install_hint),
+            login_hint: Some("Use the agent's native sign-in flow.".into()),
+            default_acp_args: default_acp.into_iter().collect(),
+            windows_npm_entry: None,
         },
-        "authModes": [{ "id": "byos", "label": "Native account" }],
-        "permissionMapping": {
-            "readonly": "Verified read-only tool set and write denial.",
-            "ask": "Core approval via ACP permission callbacks.",
-            "auto_workspace": "ACP callback checks current workspace grants.",
-            "full_access": "Core approval bridge with Vault exclusions and high-risk gates.",
-            "legacy": { "approve_edits": "ask", "workspace_write": "auto_workspace" }
+        auth_modes: vec![RuntimeAuthModeSpec {
+            id: RuntimeAuthMode::Byos,
+            label: "Native account".into(),
+            config_dir_env: None,
+            default_config_dir: None,
+            gateway_protocol: None,
+        }],
+        acp_policy: None,
+        permission_mapping: RuntimePermissionProjection {
+            readonly: "Verified read-only tool set and write denial.".into(),
+            ask: "Core approval via ACP permission callbacks.".into(),
+            auto_workspace: "ACP callback checks current workspace grants.".into(),
+            full_access: "Core approval bridge with Vault exclusions and high-risk gates.".into(),
+            legacy: RuntimeLegacyPermissionMapping {
+                approve_edits: RuntimePermissionLevel::Ask,
+                workspace_write: RuntimePermissionLevel::AutoWorkspace,
+            },
         },
-        "capabilities": {
-            "directChat": true,
-            "workerEpisode": true,
-            "persistentThread": true,
-            "midTurnCancel": true,
-            "approvalBridge": true,
-            "modelCatalog": true,
-            "usageAccounting": true,
-            "mcpInjection": true,
-            "nativeBrowser": false
+        capabilities: RuntimeDeclaredCapabilities {
+            direct_chat: true,
+            worker_episode: true,
+            persistent_thread: true,
+            mid_turn_cancel: true,
+            approval_bridge: true,
+            model_catalog: true,
+            usage_accounting: true,
+            mcp_injection: true,
+            native_browser: false,
         },
-        "settingsSchema": [
-            { "key": "binaryPath", "type": "path", "section": "overview", "hotReload": true, "sensitive": false },
-            { "key": "idleReleaseMinutes", "type": "number", "section": "diagnostics", "hotReload": true, "sensitive": false, "default": 60 }
-        ]
-    });
-    serde_json::from_value(value).unwrap_or_else(|error| panic!("{id}: {error}"))
+        settings_schema: vec![
+            RuntimeSettingFieldSpec {
+                key: RuntimeSettingKey::BinaryPath,
+                field_type: RuntimeSettingType::Path,
+                section: RuntimeSettingSection::Overview,
+                hot_reload: true,
+                sensitive: false,
+                env_var: None,
+                default: None,
+            },
+            RuntimeSettingFieldSpec {
+                key: RuntimeSettingKey::IdleReleaseMinutes,
+                field_type: RuntimeSettingType::Number,
+                section: RuntimeSettingSection::Diagnostics,
+                hot_reload: true,
+                sensitive: false,
+                env_var: None,
+                default: Some(RuntimeSettingDefault::Number(IDLE_RELEASE_MINUTES.into())),
+            },
+        ],
+    }
 }
 
 fn known_cli(id: &str) -> &'static [&'static str] {
@@ -222,60 +273,27 @@ fn known_cli(id: &str) -> &'static [&'static str] {
     }
 }
 
-fn runner(kind: &str, value: Option<&Value>) -> Launch {
-    let Some(value) = value else {
-        return Launch {
-            command: None,
-            acp: None,
-        };
+fn runner(kind: &str, package: Option<&Package>) -> Launch {
+    let Some(package) = package.filter(|spec| command_token(&spec.package)) else {
+        return Launch::default();
     };
-    let Some(package) = value.get("package").and_then(Value::as_str) else {
-        return Launch {
-            command: None,
-            acp: None,
-        };
-    };
-    if !command_token(package) {
-        return Launch {
-            command: None,
-            acp: None,
-        };
-    }
-    let args = read_args(value);
     let mut parts = if kind == "npx" {
-        vec!["npx".to_owned(), "-y".to_owned(), package.to_owned()]
+        vec!["npx", "-y", package.package.as_str()]
     } else {
-        vec!["uvx".to_owned(), package.to_owned()]
+        vec!["uvx", package.package.as_str()]
     };
-    parts.extend(command_args(&args));
+    parts.extend(command_args(&package.args).iter().map(String::as_str));
     Launch {
         command: Some(parts.join(" ")),
-        acp: single_acp(&args),
+        acp: single_acp(&package.args),
     }
 }
 
-fn preferred_binary(binary: &Map<String, Value>) -> Option<&Value> {
+fn preferred_binary(binary: &BTreeMap<String, Binary>) -> Option<&Binary> {
     PLATFORMS
         .iter()
         .find_map(|key| binary.get(*key))
-        .or_else(|| {
-            let mut keys: Vec<_> = binary.keys().collect();
-            keys.sort();
-            keys.first().and_then(|key| binary.get(*key))
-        })
-}
-
-fn read_args(value: &Value) -> Vec<String> {
-    value
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|args| {
-            args.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+        .or_else(|| binary.values().next())
 }
 
 fn single_acp(args: &[String]) -> Option<String> {
@@ -287,11 +305,11 @@ fn single_acp(args: &[String]) -> Option<String> {
     }
 }
 
-fn command_args(args: &[String]) -> Vec<String> {
+fn command_args(args: &[String]) -> &[String] {
     if args.iter().all(|arg| command_token(arg)) {
-        args.to_vec()
+        args
     } else {
-        Vec::new()
+        &[]
     }
 }
 
@@ -304,7 +322,8 @@ fn command_token(value: &str) -> bool {
 
 fn command_basename(cmd: &str) -> Option<String> {
     let base = cmd.rsplit(['/', '\\']).next().unwrap_or("");
-    let name = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+    let name = if base.len() > 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe")
+    {
         &base[..base.len() - 4]
     } else {
         base
