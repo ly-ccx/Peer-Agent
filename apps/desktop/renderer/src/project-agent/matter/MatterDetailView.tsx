@@ -239,7 +239,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               </button>
             </div>
           </div> : null}
-          {stalled ? <div className="matter-role-bar is-owner">
+          {stalled ? <div className="matter-role-bar is-stalled">
             <div>
               <strong><PeerIcon name="warning" size={14} />{isZh ? '上次执行在确认完成前中断' : 'The last run stopped before completion'}</strong>
               <span>{isZh ? '尚未生成交付报告，可重新执行或直接取消任务书' : 'There is no delivery report yet. Run it again or cancel the matter.'}</span>
@@ -269,7 +269,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             {read.pendingInputsErrorCode && <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p>}
           </section>
           <details className="matter-fold matter-ledger-section matter-ledger-links">
-            <summary><PeerIcon name="chevronRight" size={13} /><span>{isZh ? '执行信息与外链' : 'Run details and links'}</span></summary>
+            <summary><span className="matter-fold-label"><PeerIcon name="chevronRight" size={13} /><span>{isZh ? '执行信息与外链' : 'Run details and links'}</span></span></summary>
             <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
               zh={isZh} onRefresh={() => void read.reload()} />
             <MatterObjects activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}

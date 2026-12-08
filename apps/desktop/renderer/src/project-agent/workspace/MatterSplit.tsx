@@ -1,5 +1,5 @@
 import { TaskCancellationProvider } from '../state/TaskCancellation';
-import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from '../drawer/EvidenceView';
 import { readDrawerSession } from '../state/drawerState';
@@ -70,7 +70,33 @@ export function MatterSplit({
   const [menu, setMenu] = useState(false);
   const [handoff, setHandoff] = useState(false);
   const menuButton = useRef<HTMLButtonElement>(null);
+  const menuPanel = useRef<HTMLDivElement>(null);
   const paneAsk = useRef<(() => void) | null>(null);
+  const closeMenu = () => {
+    setMenu(false);
+    menuButton.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (!menu) return undefined;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (menuButton.current?.contains(target) || menuPanel.current?.contains(target)) return;
+      closeMenu();
+    };
+    const onEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onEscape);
+    };
+  }, [menu]);
   const review = matter ? matterPresentation({ ...matter, runs: read.value?.runs ?? [] }).display === 'review' : false;
   const handoffFrom = read.value?.runs[0]?.runtimeIdentity?.runtimeInstanceId ?? '';
   async function exportMarkdown() {
@@ -116,6 +142,7 @@ export function MatterSplit({
   />;
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event.nativeEvent)) return;
+    if (menu) return;
     event.preventDefault();
     event.stopPropagation();
     if (evidence) closeEvidence();
@@ -133,7 +160,7 @@ export function MatterSplit({
         <button type="button" ref={menuButton} aria-expanded={menu} aria-label={zh ? '更多操作' : 'More actions'} onClick={() => setMenu(open => !open)}>
           <PeerIcon name="ellipsis" size={15} />
         </button>
-        {menu && matter ? <div className="matter-ledger-menu" role="menu">
+        {menu && matter ? <div className="matter-ledger-menu" role="menu" ref={menuPanel}>
           <button type="button" role="menuitem" onClick={() => void exportMarkdown()}><PeerIcon name="fileText" size={14} />{zh ? '导出 Markdown' : 'Export Markdown'}</button>
           <button type="button" role="menuitem" disabled={!handoffFrom} onClick={() => { setMenu(false); setHandoff(true); }}><PeerIcon name="refresh" size={14} />{zh ? '交接执行引擎' : 'Hand off engine'}</button>
           {review ? <button type="button" role="menuitem" onClick={() => void closeNow()}><PeerIcon name="check" size={14} />{zh ? '提前标记完成' : 'Mark done early'}</button> : null}
