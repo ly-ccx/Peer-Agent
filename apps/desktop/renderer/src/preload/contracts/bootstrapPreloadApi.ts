@@ -1,5 +1,5 @@
 import type { DaemonRemoteAccessRpc, DaemonRemoteAccessFailure } from '@peer-agent/protocol';
-import type { RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
+import type { RuntimeInstallProgress, RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
 import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
 import type {
@@ -1305,6 +1305,8 @@ export interface BootstrapPreloadApi {
   readonly runtimePoolStatus: () => Promise<import('@peer-agent/protocol').RuntimePoolStatus>;
   readonly runtimePoolRelease: (params: import('@peer-agent/protocol').RuntimePoolReleaseInput) => Promise<import('@peer-agent/protocol').RuntimePoolReleaseResult>;
   readonly runtimeProbe: (params: { kind: import('@peer-agent/protocol').RuntimeKind }) => Promise<import('@peer-agent/protocol').RuntimeProbeResult>;
+  readonly runtimeInstall: (params: RuntimeManifestRpc['runtime.install']['params']) => Promise<RuntimeManifestRpc['runtime.install']['result']>;
+  readonly onRuntimeInstallProgress: (listener: (payload: RuntimeInstallProgress) => void) => () => void;
   readonly usageGetSnapshot: (query: import('@peer-agent/protocol').UnifiedUsageQuery) => Promise<import('@peer-agent/protocol').UnifiedUsageSnapshot>;
   readonly usageGetStats: () => Promise<UsageStatsSnapshot>;
   readonly modelRoutingGet: () => Promise<ModelRoutingView>;

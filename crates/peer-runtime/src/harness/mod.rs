@@ -16,6 +16,11 @@ pub use claude::{
 mod checkout;
 pub use checkout::WorkerCheckout;
 mod cli_resolve;
+mod installer;
+pub use installer::{
+    install_managed_runtime, ArchiveOverride, HostTools, InstallProgress, InstallReceipt,
+    ManagedInstallRequest,
+};
 mod codex;
 mod codex_approval;
 pub use codex_approval::CodexApprovalBridge;

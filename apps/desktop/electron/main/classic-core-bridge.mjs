@@ -443,6 +443,11 @@ export function createClassicCoreBridge({
       return;
     }
 
+    if (method === 'runtime.install.progress') {
+      broadcast?.('runtime:install-progress', params ?? {});
+      return;
+    }
+
     if (method === 'project.bot.obligationGrants') {
       broadcast?.('project-agent:obligation-grants', params ?? {});
       return;
@@ -1737,6 +1742,7 @@ export function createClassicCoreBridge({
     runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),
     runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
     runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
+    runtimeInstall: async params => requireClient().request('runtime.install', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
     computerUsePolicyGet: async () => requireClient().request('computerUse.policy.get', { version: 1 }),
     computerUseHotkeyStatus,

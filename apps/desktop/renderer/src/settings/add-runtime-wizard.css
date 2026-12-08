@@ -215,7 +215,34 @@
   background: var(--control-fill);
 }
 .runtime-wizard-install { background: var(--state-warning-soft); color: var(--graphite-base); font-size: var(--ui-font-meta); }
-.runtime-wizard-install > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.runtime-wizard-install > div { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); }
+.runtime-wizard-install strong { display: block; font-size: var(--ui-font-control); font-weight: 600; }
+.runtime-wizard-install p { margin-top: var(--space-1); }
+.runtime-wizard-manual > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  list-style: none;
+  cursor: pointer;
+}
+.runtime-wizard-manual > summary::-webkit-details-marker { display: none; }
+.runtime-wizard-manual > summary svg { transition: transform var(--za-motion-fast) var(--za-ease-out); }
+.runtime-wizard-manual[open] > summary svg { transform: rotate(90deg); }
+.runtime-wizard-manual-body { display: grid; justify-items: start; gap: var(--space-2); margin-top: var(--space-2); }
+.runtime-wizard-progress { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.runtime-wizard-progress li { display: grid; gap: var(--space-1); }
+.runtime-wizard-progress li > span { display: flex; align-items: center; gap: var(--space-2); }
+.runtime-wizard-progress [data-state="done"] svg { color: var(--state-success); }
+.runtime-wizard-progress [data-state="failed"] svg { color: var(--state-danger); }
+.runtime-wizard-progress small { color: var(--graphite-soft); font-size: var(--ui-font-meta); }
+.runtime-wizard-meter {
+  display: block;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--ui-radius-pill);
+  background: var(--control-fill);
+}
+.runtime-wizard-meter > b { display: block; height: 100%; background: var(--graphite-base); }
 .runtime-wizard-command code { overflow-wrap: anywhere; user-select: text; font-size: var(--ui-font-meta); }
 .runtime-wizard-field { display: grid; gap: var(--space-1); font-size: var(--ui-font-control); }
 .runtime-wizard-field .ui-input { box-sizing: border-box; width: 100%; min-width: 0; }

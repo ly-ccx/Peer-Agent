@@ -259,6 +259,20 @@
         "nativeBrowser"
       ]
     },
+    "managedInstall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supported", "kind"],
+      "properties": {
+        "supported": { "type": "boolean" },
+        "kind": { "enum": ["binary", "npm", "uvx"] },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "website": { "type": "string", "pattern": "^https://[^\\s]+$" },
+        "loginHint": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "manualCommand": { "type": "string", "minLength": 1, "maxLength": 400 }
+      }
+    },
     "settingsSchema": {
       "type": "array",
       "items": {

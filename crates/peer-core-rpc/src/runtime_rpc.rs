@@ -114,8 +114,80 @@ pub(super) async fn usage(
 
 pub(super) fn manifests(params: Value) -> Result<Value, RpcError> {
     no_params(params)?;
-    let manifests: Vec<_> = ManifestCatalog::list().collect();
+    let manifests: Vec<_> = ManifestCatalog::list()
+        .map(|manifest| {
+            let mut manifest = manifest.clone();
+            peer_runtime::manifest::attach_managed_install(&mut manifest);
+            manifest
+        })
+        .collect();
     Ok(json!({ "schemaVersion": 1, "manifests": manifests }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InstallInput {
+    manifest_id: String,
+    #[serde(default)]
+    operation_id: Option<String>,
+    #[serde(default)]
+    force_reinstall: bool,
+}
+
+pub(super) async fn install(
+    ctx: &crate::server::ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let input: InstallInput = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("invalid runtime install"))?;
+    if input.manifest_id.trim().is_empty() {
+        return Err(RpcError::invalid_params("manifestId is required"));
+    }
+    let operation_id = input
+        .operation_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let peer = ctx.peer.clone();
+    let forward = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let Ok(payload) = serde_json::to_value(&event) else {
+                continue;
+            };
+            let _ = peer.notify("runtime.install.progress", payload).await;
+        }
+    });
+    let receipt = peer_runtime::harness::install_managed_runtime(
+        peer_runtime::harness::ManagedInstallRequest {
+            data_home: ctx.config.data_home.clone(),
+            manifest_id: input.manifest_id,
+            operation_id,
+            force_reinstall: input.force_reinstall,
+            allow_loopback: std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK").ok().as_deref()
+                == Some("1"),
+            archive_override: archive_override_from_env(),
+            tools: None,
+        },
+        move |event| {
+            let _ = tx.send(event);
+        },
+    )
+    .await;
+    let _ = forward.await;
+    serde_json::to_value(receipt)
+        .map_err(|_| RpcError::internal_error("runtime install serialization failed"))
+}
+
+fn archive_override_from_env() -> Option<peer_runtime::harness::ArchiveOverride> {
+    if std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let url = std::env::var("PEER_RUNTIME_INSTALL_OVERRIDE_URL").ok()?;
+    let sha256 = std::env::var("PEER_RUNTIME_INSTALL_OVERRIDE_SHA256").ok()?;
+    if url.is_empty() || sha256.is_empty() {
+        return None;
+    }
+    Some(peer_runtime::harness::ArchiveOverride { url, sha256 })
 }
 
 pub(super) async fn instances(

@@ -267,6 +267,11 @@ impl ManagedCli {
             if let CliEnvironment::Acp(Some(policy)) = environment {
                 c.envs(&policy.environment);
             }
+            if matches!(environment, CliEnvironment::Acp(_)) {
+                for (key, value) in super::installer::managed_marker_env(&launch.program) {
+                    c.env(key, value);
+                }
+            }
             if let Some((name, path)) = &launch.config_override {
                 c.env(name, path);
             }

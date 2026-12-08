@@ -236,6 +236,7 @@ fn normalize(
             mcp_injection: true,
             native_browser: false,
         },
+        managed_install: None,
         settings_schema: vec![
             RuntimeSettingFieldSpec {
                 key: RuntimeSettingKey::BinaryPath,

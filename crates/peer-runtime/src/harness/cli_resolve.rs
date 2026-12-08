@@ -514,6 +514,49 @@ fn check_discovery(discovery: &RuntimeDiscoverySpec) -> Result<(), &'static str>
     }
 }
 
+/// Locate npm, node, or uv using the same PATH, version-manager, and Homebrew dirs as CLI discovery.
+pub(crate) fn locate_host_tool(name: &str) -> Option<PathBuf> {
+    let base = EngineCli::Codex.discovery();
+    let spec = RuntimeDiscoverySpec {
+        binary_names: vec![name.to_owned()],
+        static_dirs_unix: base.static_dirs_unix.clone(),
+        static_dirs_win: base.static_dirs_win.clone(),
+        version_args: Vec::new(),
+        default_acp_args: Vec::new(),
+        version_regex: None,
+        min_version: None,
+        install_hint: None,
+        login_hint: None,
+        windows_npm_entry: None,
+    };
+    let context = ResolveContext::from_host();
+    let mut path = context.fast_path(&spec);
+    #[cfg(unix)]
+    {
+        if let Ok(found) = path.locate(&spec) {
+            return Some(found);
+        }
+        path.extend(shell::observed_path(&context));
+        if let Ok(found) = path.locate(&spec) {
+            return Some(found);
+        }
+        context.add_nvm_fallback(&spec, &mut path, true);
+        path.locate(&spec).ok()
+    }
+    #[cfg(windows)]
+    {
+        for dir in &path.dirs {
+            for candidate in [format!("{name}.exe"), format!("{name}.cmd"), name.to_owned()] {
+                let file = dir.join(&candidate);
+                if file.is_file() {
+                    return Some(file);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub(super) fn refresh_shell_path() {
     #[cfg(unix)]
     shell::refresh();

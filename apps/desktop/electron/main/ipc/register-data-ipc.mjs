@@ -138,6 +138,7 @@ export function createDataIpcRegistrations({ conversations, promptSnapshots, run
       ipc.handle('runtime:instances:set-default', (_event, params) => runtime.runtimeInstancesSetDefault(params));
       ipc.handle('runtime:instances:probe', (_event, params) => runtime.runtimeInstancesProbe(params));
       ipc.handle('runtime:probe', (_event, params) => runtime.runtimeProbe(params));
+      ipc.handle('runtime:install', (_event, params) => runtime.runtimeInstall(params));
       ipc.handle('runtime:pool:status', () => runtime.runtimePoolStatus());
       ipc.handle('runtime:pool:release', (_event, params) => runtime.runtimePoolRelease(params));
     }),
