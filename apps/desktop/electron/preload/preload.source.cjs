@@ -800,4 +800,17 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.on('runtime:event', handler);
     return () => ipcRenderer.removeListener('runtime:event', handler);
   },
+  traySnapshot: () => ipcRenderer.invoke('tray:snapshot'),
+  trayAct: (action) => ipcRenderer.invoke('tray:act', action),
+  trayLayout: (payload) => ipcRenderer.send('tray:layout', payload),
+  onTraySnapshotChanged: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('tray:snapshot-changed', handler);
+    return () => ipcRenderer.removeListener('tray:snapshot-changed', handler);
+  },
+  onTrayNavigate: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('tray:navigate', handler);
+    return () => ipcRenderer.removeListener('tray:navigate', handler);
+  },
 });

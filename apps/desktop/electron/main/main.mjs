@@ -15,7 +15,7 @@ import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
 import { silentElectronTest, hideElectronTestDock, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { installPageCanvasHost } from './page-canvas-host.mjs';
-import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
+import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
@@ -109,6 +109,9 @@ import { createProviderConfigurationApplicationService } from './provider-config
 import { createProviderAccessApplicationService } from './provider-access-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
 import { createTrayController } from './tray-controller.mjs';
+import { createTrayPopoverController } from './tray-popover-window.mjs';
+import { buildTrayPopoverSnapshot, countWorkingBots } from './tray-popover-model.mjs';
+import { createTrayIpcRegistrations } from './ipc/register-tray-ipc.mjs';
 import { clearPendingTask, peekPendingTask, readAndClearPendingTask, writePendingTask } from './pending-task-store.mjs';
 import {
   buildAnthropicToolsFromModelProjection,
@@ -687,6 +690,12 @@ let projectAgentDirectory = {
   workspaceIdForConversation: () => '',
 };
 let trayController = null;
+let trayPopoverController = null;
+const trayBridge = {
+  snapshot: () => trayPopoverController?.snapshot?.() ?? buildTrayPopoverSnapshot({}),
+  act: (action) => trayPopoverController?.act?.(action) ?? { ok: false },
+  layout: (payload) => trayPopoverController?.layout?.(payload),
+};
 let desktopLifecycleBinding = null;
 const stopGoalPlanChangeSubscription = bindExternalGoalPlanChanges({
   goalPlanStore,
@@ -753,6 +762,9 @@ function broadcastToAllWindows(channel, payload) {
     if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
   }
   if (channel === 'project-agent:changed') trayController?.refreshBadge();
+  if (channel === 'project-agent:changed' || channel === 'automations:changed') {
+    void trayPopoverController?.publish?.();
+  }
 }
 
 function getPeerAgentMainWindow() {
@@ -878,8 +890,90 @@ function openTrayNewChat() {
   sendMainWindowChannel('shortcuts:action', 'newConversation');
 }
 
+async function readTrayPopoverSnapshot() {
+  const locale = settingsStore.getAll()?.locale || 'zh-CN';
+  let bots = [];
+  try {
+    const listed = await projectAgentDirectory.listTrayBots?.();
+    bots = Array.isArray(listed) ? listed : [];
+  } catch (error) {
+    console.warn('[tray] bot roster failed:', error);
+  }
+  let automationRuntime = { activeCount: 0, globallyPaused: false };
+  try {
+    automationRuntime = {
+      ...(await automationRuntimeOwner.runtimeState()),
+      activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
+    };
+  } catch (error) {
+    console.warn('[tray] automation snapshot failed:', error);
+  }
+  return buildTrayPopoverSnapshot({ bots, automationRuntime, locale });
+}
+
+async function handleTrayPopoverAction(action) {
+  switch (action?.action) {
+    case 'open-main':
+      showOrCreateMainWindow();
+      return { ok: true };
+    case 'open-bot':
+      return { ok: openBotFromSurfacing({ workspaceId: action.workspaceId }) };
+    case 'open-automations':
+      openAutomationRunFromNotification({});
+      return { ok: true };
+    case 'toggle-automations':
+      await automationApplicationService.setRuntimePaused({ paused: action.paused !== false });
+      return { ok: true };
+    case 'ask-peer': {
+      let bots = [];
+      try {
+        const listed = await projectAgentDirectory.listTrayBots?.();
+        bots = Array.isArray(listed) ? listed : [];
+      } catch {
+        bots = [];
+      }
+      const globalBot = bots.find((bot) => bot?.profile?.kind === 'global');
+      if (globalBot?.workspaceId) openBotFromSurfacing({ workspaceId: globalBot.workspaceId });
+      else showOrCreateMainWindow();
+      return { ok: true };
+    }
+    case 'quota':
+      sendMainWindowChannel('tray:navigate', { kind: 'quota' });
+      return { ok: true };
+    case 'settings':
+      sendMainWindowChannel('tray:navigate', { kind: 'settings' });
+      return { ok: true };
+    case 'quit':
+      app.quit();
+      return { ok: true };
+    default:
+      return { ok: false };
+  }
+}
+
 function createAppTrayController() {
-  return createTrayController({
+  const popover = createTrayPopoverController({
+    BrowserWindow,
+    screen,
+    preloadPath: path.join(__dirname, '../preload/preload.cjs'),
+    rendererLocation: getTrustedRendererLocation(),
+    registerWindow: (record) => trustedWindowRegistry.registerWindow(record),
+    getSnapshot: readTrayPopoverSnapshot,
+    onAction: handleTrayPopoverAction,
+  });
+  const controller = createTrayController({
+    popover,
+    powerMonitor,
+    systemPreferences,
+    getLocale: () => settingsStore.getAll()?.locale || 'zh-CN',
+    getWorkingCount: async () => {
+      try {
+        const listed = await projectAgentDirectory.listTrayBots?.();
+        return countWorkingBots(Array.isArray(listed) ? listed : []);
+      } catch {
+        return 0;
+      }
+    },
     Tray,
     Menu,
     nativeImage,
@@ -913,6 +1007,7 @@ function createAppTrayController() {
         });
       },
       onOpenBot: (payload) => openBotFromSurfacing(payload),
+      onOpenSettings: () => sendMainWindowChannel('tray:navigate', { kind: 'settings' }),
       onQuit: () => {
         app.quit();
       },
@@ -921,6 +1016,13 @@ function createAppTrayController() {
     listNeedsYouBots: () => projectAgentDirectory.listNeedsYouBots?.(),
     getNeedsYouCount: () => projectAgentDirectory.readNeedsYouCount?.() ?? 0,
   });
+  if (!controller.isActive()) {
+    popover.destroy();
+    trayPopoverController = null;
+    return controller;
+  }
+  trayPopoverController = popover;
+  return controller;
 }
 
 function showTaskSystemNotification({ title, body, onClick }) {
@@ -2165,6 +2267,7 @@ function registerDesktopIpcHost() {
   return registerIpcOwners({
   ipc: ipcMain,
   registrations: [
+    ...createTrayIpcRegistrations({ bridge: trayBridge }),
     ...createBotBusIpcRegistrations({ getClient: () => peerCoreClient }),
     ...createInputPredictionIpcRegistrations({ prediction: inputPrediction }),
     ...createDesktopIpcRegistrations({
@@ -3982,6 +4085,7 @@ async function startDesktopAffordances() {
       for (const dispose of [
         () => stopAutoUpdater(),
         () => trayController?.destroy?.(),
+        () => { trayPopoverController = null; },
         () => { projectAgentNotifier = null; },
       ]) {
         try {

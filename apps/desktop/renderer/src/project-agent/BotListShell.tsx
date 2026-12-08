@@ -249,6 +249,17 @@ export function BotListShell({
   const settingsButton = useRef<HTMLButtonElement>(null);
   const usageButton = useRef<HTMLButtonElement>(null);
   const [usageModalOpen, setUsageModalOpen] = useState(false);
+  const onOpenSettingsRef = useRef(onOpenSettings);
+  const onClosePageRef = useRef(onClosePage);
+  onOpenSettingsRef.current = onOpenSettings;
+  onClosePageRef.current = onClosePage;
+  useEffect(() => clientApi.onTrayNavigate((payload) => {
+    if (payload?.kind === 'settings') onOpenSettingsRef.current();
+    else if (payload?.kind === 'quota') {
+      onClosePageRef.current();
+      setUsageModalOpen(true);
+    }
+  }), []);
   const [usageAlert, setUsageAlert] = useState(false);
   const [busTimelineReveal, setBusTimelineReveal] = useState(0);
   const botNames = useMemo(() => new Map(list.catalog.map(bot => [bot.workspaceId, bot.profile.displayName])), [list.catalog]);

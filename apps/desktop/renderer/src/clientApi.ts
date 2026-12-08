@@ -435,6 +435,11 @@ const unavailableApi: ClientApi = {
   onOpenConversationFromNotification: unavailableMethod('onOpenConversationFromNotification'),
   setActiveConversation: unavailableMethod('setActiveConversation'),
   onRuntimeEvent: unavailableMethod('onRuntimeEvent'),
+  traySnapshot: unavailableMethod('traySnapshot'),
+  trayAct: unavailableMethod('trayAct'),
+  trayLayout: unavailableMethod('trayLayout'),
+  onTraySnapshotChanged: () => () => {},
+  onTrayNavigate: () => () => {},
 };
 
 export const clientApi: ClientApi = window.peerAgent ?? unavailableApi;

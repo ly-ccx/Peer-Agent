@@ -6,6 +6,7 @@ const MAIN_WINDOW_ONLY = Object.freeze(['main']);
 const ALL_APP_WINDOW_ROLES = Object.freeze([
   'main',
   'permission-drag-float',
+  'tray-popover',
 ]);
 
 function allowedWindowRolesFor(channel, rendererToMain) {
@@ -15,6 +16,7 @@ function allowedWindowRolesFor(channel, rendererToMain) {
   if (channel.startsWith('interactive-results:')) return Object.freeze(['main', 'resource']);
   if (channel.startsWith('resource-window:')) return ['resource-window:open', 'resource-window:history', 'resource-window:restore', 'resource-window:forget', 'resource-window:return-ack'].includes(channel) ? MAIN_WINDOW_ONLY : Object.freeze(['resource']);
   if (channel === 'settings:get-sync') return ALL_APP_WINDOW_ROLES;
+  if (channel.startsWith('tray:')) return Object.freeze(['tray-popover']);
   const roles = ['main'];
   if (
     channel === 'browser:start-app-drag'
@@ -448,6 +450,8 @@ const INVOKE_CHANNELS = Object.freeze([
   'workspace:set-active',
   'workspace:set-primary',
   'workspace:update',
+  'tray:act',
+  'tray:snapshot',
 ]);
 
 const SEND_SYNC_CHANNELS = Object.freeze([
@@ -460,6 +464,7 @@ const SEND_SYNC_CHANNELS = Object.freeze([
 
 const SEND_CHANNELS = Object.freeze([
   'browser:fda-drag-float-dragging',
+  'tray:layout',
 ]);
 
 const EVENT_CHANNELS = Object.freeze([
@@ -519,6 +524,8 @@ const EVENT_CHANNELS = Object.freeze([
   'runtime:event',
   'shortcuts:action',
   'shortcuts:changed',
+  'tray:navigate',
+  'tray:snapshot-changed',
   'updater:event',
   'window:fullscreen-changed',
   'workspaces:changed',

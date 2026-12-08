@@ -26,11 +26,14 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { SettingsPage } from './app/components/deferredPanels';
 import { useDesktopShortcutHandler } from './app/state/desktopShortcuts';
 import { ConversationSearchPalette, type ProjectSearchHit } from './chat/components/ConversationSearchPalette';
+import { TrayPopoverApp } from './tray/TrayPopoverApp';
 
 type AppPage = 'chat' | 'automations' | 'tools' | 'settings';
 
 export function App() {
-  const windowView = new URLSearchParams(window.location.search).get('window');
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('surface') === 'tray-popover') return <TrayPopoverApp />;
+  const windowView = params.get('window');
   if (windowView === 'browser-resource') return <NativeBrowserWindow />;
   if (windowView === 'resource') return <ResourceEditAppFrame><NativeResourceWindow /></ResourceEditAppFrame>;
 
