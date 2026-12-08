@@ -188,3 +188,20 @@ test('legacy Desktop shell preferences stay on disk and are absent from runtime 
   store.merge({ locale: 'en-US' });
   assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), { ...legacy, locale: 'en-US' });
 });
+
+test('runtime policy retains engine-aware targets without widening the settings projection', () => {
+  const store = createSettingsStore({ settingsFile });
+  const target = { runtimeId: 'codex-default', modelId: 'gpt-5.4', reasoningEffort: 'high' };
+  writeFileSync(settingsFile, JSON.stringify({
+    schemaVersion: 3,
+    modelRouting: {
+      tiers: { strong: { primaryTarget: { ...target, apiKey: 'secret' }, fallbackTargets: [{ modelId: 'local-provider' }] } },
+      roles: { verifier: { mode: 'fixed', target, savedAutoPool: ['local-provider'] } },
+    },
+  }));
+  const routing = store.getRuntimePolicy().modelRouting;
+  assert.deepEqual(routing.tiers.strong.primaryTarget, target);
+  assert.deepEqual(routing.tiers.strong.fallbackTargets, [{ runtimeId: 'local:peer', modelId: 'local-provider' }]);
+  assert.deepEqual(routing.roles.verifier, { mode: 'fixed', target, savedAutoPool: ['local-provider'] });
+  assert.ok(!JSON.stringify(routing).includes('secret'));
+});

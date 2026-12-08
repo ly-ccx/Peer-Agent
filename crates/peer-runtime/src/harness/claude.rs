@@ -46,7 +46,7 @@ const FLAGS: &[&str] = &[
     "--disable-slash-commands",
 ];
 
-async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
+async fn initialize(cli: &mut ManagedCli) -> Result<Value, &'static str> {
     let request = uuid::Uuid::new_v4().to_string();
     let result = tokio::time::timeout(Duration::from_secs(2), async {
         cli.send(
@@ -59,7 +59,8 @@ async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
             let reply: serde_json::Value =
                 serde_json::from_slice(&cli.line(64 * 1024).await.ok()?).ok()?;
             if reply["type"] == "control_response" && reply["response"]["request_id"] == request {
-                return (reply["response"]["subtype"] == "success").then_some(());
+                return (reply["response"]["subtype"] == "success")
+                    .then(|| reply["response"]["response"].clone());
             }
         }
         None
@@ -79,7 +80,10 @@ pub(super) fn verify_version(version: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) async fn handshake(launch: &ResolvedLaunch, home: &Path) -> Result<(), &'static str> {
+pub(super) async fn handshake(
+    launch: &ResolvedLaunch,
+    home: &Path,
+) -> Result<Vec<peer_protocol::model_routing::RoutingRuntimeModel>, &'static str> {
     let args = [FLAGS, &["--tools", "", "--permission-mode", "dontAsk"]].concat();
     let mut cli = ManagedCli::spawn(launch, &args, home, home)
         .await
@@ -88,7 +92,32 @@ pub(super) async fn handshake(launch: &ResolvedLaunch, home: &Path) -> Result<()
     cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
         .await
         .map_err(|_| "runtime_stop_unconfirmed")?;
-    result
+    Ok(result?["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model["value"]
+                .as_str()
+                .filter(|id| super::instance::safe_catalog_id(id))?;
+            let levels = model["supportedEffortLevels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|effort| super::instance::safe_catalog_id(effort))
+                .map(str::to_owned)
+                .collect();
+            Some(peer_protocol::model_routing::RoutingRuntimeModel {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                family: "anthropic".into(),
+                supports_vision: model["supportsVision"] == true,
+                reasoning_effort_levels: levels,
+                default_reasoning_effort: None,
+            })
+        })
+        .collect())
 }
 
 pub(super) fn capabilities() -> RuntimeCapabilities {

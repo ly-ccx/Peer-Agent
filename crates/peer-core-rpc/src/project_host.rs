@@ -1752,28 +1752,23 @@ impl ProjectHostRuntime {
             .child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let profile = self.host.profiles().read(workspace_id);
-        let model = if has_role_model_config(
+        let configured = has_role_model_config(
             &self.data_home,
             "verifier",
             profile.as_ref().and_then(|p| p.model_policy.as_ref()),
-        ) {
-            match self
-                .load_model_for_role(workspace_id, "verifier", &cancel)
+        );
+        let model = if configured {
+            self.load_model_for_role(workspace_id, "verifier", &cancel)
                 .await
-            {
-                Ok((m, _)) => m,
-                Err(_) => self
-                    .prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
-                    .await
-                    .map(|(m, _)| m)
-                    .map_err(|_| peer_project_agent::ProjectError::code("MODEL_UNAVAILABLE"))?,
-            }
+                .ok()
         } else {
-            self.prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
-                .await
-                .map(|(m, _)| m)
-                .map_err(|_| peer_project_agent::ProjectError::code("MODEL_UNAVAILABLE"))?
+            Some(
+                self.prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
+                    .await
+                    .map_err(|_| ProjectError::code("MODEL_UNAVAILABLE"))?,
+            )
         };
+        let model = model.map(|(model, _)| model);
         let host = Arc::clone(&self.host);
         let ws = workspace_id.to_owned();
         let focus_owned = focus.map(str::to_owned);
@@ -1784,7 +1779,7 @@ impl ProjectHostRuntime {
             runtime.block_on(host.supervisor().reverify_session(
                 plan,
                 focus_owned.as_deref(),
-                &model,
+                model.as_ref(),
                 &cancel,
                 || host.holds_lease_generation(&ws, &epoch),
             ))
@@ -1842,7 +1837,13 @@ impl ProjectHostRuntime {
                         .profiles()
                         .read(workspace_id)
                         .is_some_and(|p| p.runtime_binding.is_some());
+                let profile = self.host.profiles().read(workspace_id);
                 if verifier_model.is_none()
+                    && !has_role_model_config(
+                        &self.data_home,
+                        "verifier",
+                        profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                    )
                     && rebound
                     && !plan["delegationOrigin"]["coordinationBinding"].is_object()
                 {

@@ -265,3 +265,63 @@ test('unrelated model-routing saves cannot enable the optional input predictor',
   const configured = { mode: 'fixed', modelProviderId: textModel.id };
   assert.deepEqual(resolveStoredModelRouting({ roles: { input_predictor: configured } }, [textModel]).roles.input_predictor, configured);
 });
+
+test('routes instance-scoped models with individual effort and prefers a different verifier engine', () => {
+  const codex = {
+    instanceId: 'codex-default', ready: true,
+    models: [{ id: 'gpt-5.4', family: 'openai', reasoningEffortLevels: ['high', 'xhigh'] }],
+  };
+  const review = {
+    instanceId: 'claude-default', ready: true,
+    models: [{ id: 'sonnet', family: 'anthropic', reasoningEffortLevels: ['medium'] }],
+  };
+  const routing = { tiers: { strong: {
+    primaryTarget: { runtimeId: codex.instanceId, modelId: 'gpt-5.4', reasoningEffort: 'xhigh' },
+    fallbackTargets: [{ runtimeId: review.instanceId, modelId: 'sonnet', reasoningEffort: 'medium' }, { modelId: textModel.id }],
+  } } };
+  const input = { providers: [textModel], runtimes: [codex, review], routing };
+  const worker = resolveRoleRoute({ ...input, role: 'session_worker' });
+  assert.equal(worker.selection.runtimeId, codex.instanceId);
+  assert.equal(worker.selection.reasoningEffort, 'xhigh');
+  const verifier = resolveRoleRoute({ ...input, role: 'verifier', workerModel: worker.selection });
+  assert.equal(verifier.selection.runtimeId, review.instanceId);
+  assert.equal(verifier.selection.reasoningEffort, 'medium');
+  assert.equal(verifier.crossSource, 'engine');
+  const unavailable = resolveRoleRoute({ ...input, role: 'session_worker', runtimes: [{ ...codex, ready: false }, review] });
+  assert.equal(unavailable.selection.runtimeId, review.instanceId);
+  const unknownModel = resolveRoleRoute({ ...input, role: 'session_worker', runtimes: [{ ...codex, models: [] }, review] });
+  assert.equal(unknownModel.selection.runtimeId, review.instanceId);
+});
+
+test('lightweight roles use only Peer backups and recover to the default Peer provider', () => {
+  const codex = {
+    instanceId: 'codex-default', ready: true,
+    models: [{ id: 'gpt-5.4', family: 'openai', reasoningEffortLevels: ['xhigh'] }],
+  };
+  for (const [fallbackTargets, expected] of [
+    [[{ modelId: visionModel.id }], visionModel.id],
+    [[], textModel.id],
+  ]) {
+    const result = resolveRoleRoute({
+      role: 'compactor',
+      providers: [visionModel, textModel],
+      runtimes: [codex],
+      routing: {
+        tiers: { strong: { primaryTarget: { runtimeId: codex.instanceId, modelId: 'gpt-5.4', reasoningEffort: 'xhigh' }, fallbackTargets } },
+        roles: { compactor: { mode: 'tier', tier: 'strong' } },
+      },
+    });
+    assert.equal(result.selection.modelProviderId, expected);
+    assert.equal(result.peerCoreFallback, true);
+    assert.equal(result.selection.reasoningEffort, undefined);
+  }
+});
+
+test('the vision tier excludes external models without a vision declaration', () => {
+  const result = resolveRoleRoute({
+    role: 'visual_verifier', providers: [visionModel],
+    runtimes: [{ instanceId: 'external', ready: true, models: [{ id: 'text', family: 'a', supportsVision: false }] }],
+    routing: { tiers: { vision: { primaryTarget: { runtimeId: 'external', modelId: 'text' }, fallbackTargets: [{ modelId: visionModel.id }] } } },
+  });
+  assert.equal(result.selection.modelProviderId, visionModel.id);
+});

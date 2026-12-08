@@ -374,6 +374,8 @@ pub struct RuntimeInstanceProbeResult {
     pub elapsed_ms: Option<u64>,
     pub admitted: bool,
     pub admission_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_models: Vec<crate::model_routing::RoutingRuntimeModel>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

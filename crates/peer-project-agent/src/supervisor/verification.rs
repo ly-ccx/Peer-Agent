@@ -179,18 +179,16 @@ impl SessionSupervisor {
         ev_refs: &mut HashSet<String>,
         verifier_run_id: &str,
         focus: Option<&str>,
-        model: &NativeModel,
+        model: Option<&NativeModel>,
         cancel: &CancellationToken,
     ) {
         let child = cancel.child_token();
         let _cancel_on_drop = child.clone().drop_guard();
-        let interactive_bridge = self.interactive_bridge();
-        let interactive_enabled = self.is_interactive_publishing_available();
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ProjectError::code("CANCELLED")),
-            result = tokio::time::timeout(VERIFIER_TIMEOUT, Box::pin(run_independent_verifier_with_interactive(
-                &self.data_home, updated, ev_refs, focus, model, interactive_bridge, interactive_enabled, &child,
+            result = tokio::time::timeout(VERIFIER_TIMEOUT, Box::pin(self.execute_routed_verification(
+                updated, ev_refs, verifier_run_id, focus, model, &child,
             ))) => result.unwrap_or_else(|_| Err(ProjectError::code("verifier_timeout"))),
         };
         child.cancel();
@@ -206,7 +204,7 @@ impl SessionSupervisor {
         }
 
         updated["delegationOrigin"]["verifierConversationId"] = Value::Null;
-        updated["delegationOrigin"]["verifierModel"] = json!(model.model_id());
+        updated["delegationOrigin"]["verifierModel"] = json!(model.map(NativeModel::model_id));
         updated["delegationOrigin"]["sameFamilyAsWorker"] = Value::Null;
         updated["modelReviews"] = json!([]);
         updated["modelReviewSourceRevision"] = Value::Null;
@@ -352,6 +350,82 @@ impl SessionSupervisor {
         Self::finish_verifier_run(updated, status, None);
     }
 
+    async fn execute_routed_verification(
+        &self,
+        plan: &Value,
+        evidence: &HashSet<String>,
+        run_id: &str,
+        focus: Option<&str>,
+        legacy: Option<&NativeModel>,
+        cancel: &CancellationToken,
+    ) -> Result<VerifierOutcome, ProjectError> {
+        use peer_runtime::model_catalog::{RoutedRoleTarget, resolve_role_target};
+        let origin = &plan["delegationOrigin"];
+        let workspace = origin["workspaceId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let profile = self.profiles.read_strict(workspace)?;
+        let policy = profile
+            .as_ref()
+            .and_then(|profile| profile.model_policy.as_ref());
+        let mut worker = origin["modelSelection"]["worker"].clone();
+        let binding = &origin["workerRuntimeSelection"]["binding"];
+        if let Some(instance) = binding["instanceId"].as_str()
+            && matches!(
+                binding["kind"].as_str(),
+                Some("codex" | "claude_code" | "acp")
+            )
+        {
+            worker["runtimeId"] = json!(instance);
+            worker["family"] = json!(match binding["kind"].as_str() {
+                Some("codex") => "openai",
+                Some("claude_code") => "anthropic",
+                _ => origin["workerRuntimeSelection"]["manifestId"]
+                    .as_str()
+                    .unwrap_or("unknown"),
+            });
+        }
+        let route = resolve_role_target(&self.data_home, "verifier", policy, Some(&worker))
+            .map_err(|error| ProjectError::new(error.code, error.detail))?;
+        let model = match route {
+            Some(RoutedRoleTarget::External {
+                binding,
+                family,
+                instance,
+            }) => {
+                return Box::pin(self.run_external_verifier(
+                    plan, evidence, run_id, focus, binding, family, instance, cancel,
+                ))
+                .await;
+            }
+            Some(RoutedRoleTarget::Peer(selection)) => Some(
+                peer_runtime::model_config::load_model(
+                    &self.data_home,
+                    &selection.selection,
+                    cancel,
+                )
+                .await
+                .map_err(|error| ProjectError::code(error.code))?,
+            ),
+            None => None,
+        };
+        let model = model
+            .as_ref()
+            .or(legacy)
+            .ok_or_else(|| ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"))?;
+        Box::pin(run_independent_verifier_with_interactive(
+            &self.data_home,
+            plan,
+            evidence,
+            focus,
+            model,
+            self.interactive_bridge(),
+            self.is_interactive_publishing_available(),
+            cancel,
+        ))
+        .await
+    }
+
     pub(super) fn finish_verifier_run(plan: &mut Value, status: &str, error: Option<&str>) {
         let conversation = plan["delegationOrigin"]["verifierConversationId"].clone();
         let model = plan["delegationOrigin"]["verifierModel"].clone();
@@ -420,11 +494,11 @@ impl SessionSupervisor {
         );
     }
 
-    pub async fn reverify_session(
+    pub async fn reverify_session<'a>(
         &self,
         plan: Value,
         focus: Option<&str>,
-        model: &NativeModel,
+        model: impl Into<Option<&'a NativeModel>>,
         cancel: &CancellationToken,
         holds_lease: impl Fn() -> bool,
     ) -> Result<Value, ProjectError> {
@@ -504,7 +578,7 @@ impl SessionSupervisor {
             &mut refs,
             &run_id,
             focus,
-            model,
+            model.into(),
             guard.token(),
         )
         .await;

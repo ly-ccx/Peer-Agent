@@ -743,7 +743,7 @@ pub fn decode_verifier_report(text: &str) -> Option<VerifierReport> {
     })
 }
 
-struct DenyEscalationPermission;
+pub(crate) struct DenyEscalationPermission;
 
 /// Returns `true` only for read-only `local.git.query` requests reading standard
 /// system/user Git config, ignore, or attributes files (e.g. macOS
@@ -815,7 +815,7 @@ enum RepairFeedback {
     },
 }
 
-fn collect_conversation_evidence_refs(
+pub(crate) fn collect_conversation_evidence_refs(
     evidence_store: &ToolProvenance,
     conversation_id: &str,
     allowed_refs: &mut HashSet<String>,
@@ -871,7 +871,7 @@ fn prioritized_allowed_refs(
     out
 }
 
-fn build_verifier_prompt(
+pub(crate) fn build_verifier_prompt(
     plan: &Value,
     allowed_refs: &HashSet<String>,
     focus: Option<&str>,

@@ -63,6 +63,7 @@ test('an invalid selection is surfaced in the same row without competing with pr
 test('the panel uses the same feedback element before its cards without parallel warning or retry rows', () => {
   const panel = readFileSync(new URL('./ModelRoutingPanel.tsx', import.meta.url), 'utf8');
   assert.equal((panel.match(/<ModelRoutingFeedback\b/g) ?? []).length, 1);
-  assert.match(panel, /\{feedback\}\s*<SettingsGroup/);
+  assert.ok(panel.indexOf('<ModelRoutingFeedback') < panel.indexOf('<section className="routing-section-block"'));
+  assert.doesNotMatch(panel, /<SettingsGroup\b/);
   assert.doesNotMatch(panel, /<FormFeedback\b|settings-warning|forms\.(retry|discard|pendingSelection)/);
 });
