@@ -72,7 +72,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
     report, captureDirectory, highEffort: model.reasoningEffortLevels.at(-1), scope: 'composer' });
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.bot-brain-tab').isVisible(), true);
-  await page.locator('.model-selection-popover').waitFor({ state: 'detached' });
+  await page.locator('.model-selection-popover[data-surface-state="open"]').waitFor({ state: 'detached' });
   await page.screenshot({ path: path.join(captureDirectory, 'surface-drawer-effort-wide.png') });
   await page.locator(BOT_DETAIL_CLOSE).click();
   await until(() => page.locator(BOT_DETAIL_SURFACE).count(), count => count === 0);

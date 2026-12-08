@@ -277,9 +277,9 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await countReads(), readsAfter, 'Closing settings must unregister pool reads');
   report.checks.push('The mounted pool responds to conversation changes. After closing settings, the same event issues zero pool reads.');
-  const locked = page.locator('.bot-locked-runtime .pa-dropdown-trigger');
+  const locked = page.locator('.bot-locked-runtime .unified-runtime-trigger');
   await locked.click();
-  const lockedMenu = page.locator('.bot-locked-runtime.pa-dropdown-menu');
+  const lockedMenu = page.locator('.unified-runtime-pop[data-surface-state="open"]');
   await lockedMenu.getByRole('option', { name: /交接上下文/ }).waitFor();
   assert.equal(await lockedMenu.getByRole('option', { name: /^Codex CLI/ }).count(), 0);
   await page.keyboard.press('Escape');
@@ -346,10 +346,11 @@ async function planBCases({ page, bot, root, invoke, desktopShot }) {
   const picker = page.getByRole('button', { name: '对话引擎', exact: true });
   const editor = page.locator('.bot-composer textarea');
   await picker.click();
-  const engineMenu = page.locator('.bot-composer-runtime-picker.pa-dropdown-menu');
+  await page.getByRole('button', { name: /切换（/ }).click();
+  const engineMenu = page.locator('.unified-runtime-pop[data-surface-state="open"][data-view="engines"]');
   const codexRow = engineMenu.getByRole('option', { name: /^Codex CLI/ });
   await codexRow.waitFor();
-  await page.waitForFunction(() => Array.from(document.querySelectorAll('.bot-composer-runtime-picker.pa-dropdown-menu [role=option]'))
+  await page.waitForFunction(() => Array.from(document.querySelectorAll('.unified-runtime-pop[data-view="engines"] [role=option]'))
     .some(row => row.textContent.includes('Codex CLI') && row.getAttribute('aria-disabled') !== 'true'));
   await picture('obsidian-empty-composer-engine-picker.png', engineMenu, '.pa-dropdown-heading, [role=option]:not([aria-disabled="true"]) .pa-dropdown-item-label');
   await codexRow.click();
@@ -387,7 +388,7 @@ async function planBCases({ page, bot, root, invoke, desktopShot }) {
   const draft = '未发送的源对话草稿';
   await editor.fill(draft);
   await locked.click();
-  const lockedMenu = page.locator('.bot-locked-runtime.pa-dropdown-menu');
+  const lockedMenu = page.locator('.unified-runtime-pop[data-surface-state="open"]');
   await picture('obsidian-locked-thread-menu.png', lockedMenu, '.pa-dropdown-heading, .pa-dropdown-item-label, .pa-dropdown-item-hint');
   assert.ok(await lockedMenu.locator('[role=option]').evaluateAll(options => options.every(option => getComputedStyle(option).borderTopWidth === '0px')));
   await lockedMenu.getByRole('option', { name: /交接上下文到其他引擎/ }).click();

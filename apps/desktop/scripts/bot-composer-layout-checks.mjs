@@ -21,7 +21,7 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
     if (await workPanel.getAttribute('aria-expanded') === 'true') await workPanel.click();
     await waitForWorkPanelMotion(page);
   };
-  await composer.locator('.bot-composer-runtime-picker .pa-dropdown-trigger').waitFor();
+  await composer.locator('.unified-runtime-trigger').waitFor();
   const cases = [];
   const measure = () => composer.evaluate(node => {
     const box = el => { const { left, right, top, bottom, width, height } = el.getBoundingClientRect(); return { left, right, top, bottom, width, height }; };
@@ -99,11 +99,10 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   await composer.locator('.bot-attachment-remove').click();
   await input.fill('');
   await composer.locator('.bot-attach-button').focus();
-  const model = composer.locator('.bot-model-picker > .model-selection-trigger');
+  const model = composer.locator('.unified-runtime-trigger');
   for (const selector of [
     '.bot-access-picker > button',
-    '.bot-composer-runtime-picker .pa-dropdown-trigger',
-    '.bot-model-picker > .model-selection-trigger',
+    '.bot-composer .unified-runtime-trigger',
   ]) {
     const control = composer.locator(selector);
     assert.equal(await control.isVisible(), true, selector);

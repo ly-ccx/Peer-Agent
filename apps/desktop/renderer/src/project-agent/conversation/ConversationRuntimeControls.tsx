@@ -72,7 +72,7 @@ export function LockedConversationMenu({ thread, row, global, zh, onAction }: {
   />;
 }
 
-export function ConversationRuntimeDialog({ action, thread, workspaceId, global, zh, restoreFocusRef, onClose, onOpenThread }: {
+export function ConversationRuntimeDialog({ action, thread, workspaceId, global, zh, restoreFocusRef, onClose, onOpenThread, preferredTargetId }: {
   action: ThreadAction;
   thread: DirectConversationRuntime;
   workspaceId: string;
@@ -81,12 +81,14 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, global,
   restoreFocusRef: RefObject<HTMLElement | null>;
   onClose: () => void;
   onOpenThread: (id: string) => void;
+  /** Engine chosen in the unified capsule before this dialog opens. */
+  preferredTargetId?: string;
 }) {
   const { entries } = useRuntimeDirectory();
   const eligible = entries.filter(row => row.source === 'configured' && runtimeSelectable(row)
     && (!global || row.manifest.category === 'builtin')
     && (global || row.instance.instanceId !== thread.lockedRuntime?.instanceId));
-  const [selection, setSelection] = useState('');
+  const [selection, setSelection] = useState(preferredTargetId ?? '');
   const target = eligible.find(row => row.instance.instanceId === selection) ?? eligible[0];
   const targetId = target?.instance.instanceId ?? '';
   const sourceId = thread.conversationId;

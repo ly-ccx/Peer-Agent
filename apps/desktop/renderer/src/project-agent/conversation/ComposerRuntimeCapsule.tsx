@@ -1,0 +1,237 @@
+import type { I18nRuntime } from '@peer-agent/i18n';
+import type { DirectConversationRuntime, ProjectModelPolicy, RuntimeBinding } from '@peer-agent/protocol';
+import type { ProjectInputRecovery } from '@peer-agent/runtime-core';
+import { useMemo } from 'react';
+import { isEffortLevel, type EffortLevel } from '../../chat/state/preferences';
+import { engineState, engineStatus, runtimeReason } from '../../settings/runtimeCatalog';
+import {
+  bindingForRuntime, runtimeDisplayName, runtimeProtocol, runtimeSelectable, type RuntimeDirectoryEntry,
+} from '../../settings/runtimeDirectoryState';
+import { configureDiscoveredRuntime, probeAvailableRuntimes, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
+import { findSelectionModel, modelEffortLevels, supportsComposerFastMode } from '../../ui/model-picker/modelSelection';
+import { botPanelGroups } from '../BotModelControls';
+import { BotModelFeedback } from '../BotModelFeedback';
+import { executorKindFromRuntime, type ExecutorKind } from '../ExecutorIcon';
+import { botFixedModelPolicy, botInheritModelPolicy, botConfiguredModelSelection } from '../state/botModelControls';
+import { botModelPolicyKey } from '../state/botModelState';
+import type { BotModelsControlState } from '../state/useBotModels';
+import { UnifiedRuntimeModelCapsule } from './UnifiedRuntimeModelCapsule';
+import type { ThreadAction } from './ConversationRuntimeControls';
+import type { CapsuleCommit, CapsuleEngineChoice, CapsuleModelChoice, CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
+
+const ROLE = 'project_agent';
+
+function externalEffortLevels(efforts: readonly string[] | undefined): EffortLevel[] {
+  const declared = (efforts ?? []).filter(isEffortLevel);
+  if (!declared.length) return [];
+  const levels: EffortLevel[] = ['default', ...declared.filter(level => level !== 'default')];
+  return levels.length > 1 ? levels : [];
+}
+
+function runtimeModels(entry: RuntimeDirectoryEntry | undefined, zh: boolean): CapsuleModelChoice[] {
+  return [
+    { id: ':runtime-default', label: zh ? '引擎默认模型' : 'Engine default model', defaultModel: true },
+    ...(entry?.probe?.capabilities?.models ?? []).map(model => ({ id: model, label: model })),
+  ];
+}
+
+function engineSubtitle(entry: RuntimeDirectoryEntry, zh: boolean) {
+  const ready = engineState(entry) === 'ready';
+  return [runtimeProtocol[entry.manifest.transport], entry.probe?.version ? `v${entry.probe.version}` : '', ready ? '' : engineStatus(entry, zh)]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+export function ComposerRuntimeCapsule({
+  session, directory, threadRuntime, row, binding, runtimeReady, global, preserved, generating,
+  policy, modelControls, i18n, zh, onPending, onOpenRuntimes, onOpenThread, onRequestDialog,
+}: {
+  readonly session: ProjectInputRecovery;
+  readonly directory: ReturnType<typeof useRuntimeDirectory>;
+  readonly threadRuntime?: DirectConversationRuntime | null;
+  readonly row?: RuntimeDirectoryEntry;
+  readonly binding?: RuntimeBinding;
+  readonly runtimeReady: boolean;
+  readonly global: boolean;
+  readonly preserved: boolean;
+  readonly generating: boolean;
+  readonly policy?: ProjectModelPolicy | null;
+  readonly modelControls: BotModelsControlState;
+  readonly i18n: I18nRuntime;
+  readonly zh: boolean;
+  readonly onPending: (pending: boolean) => void;
+  readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
+  readonly onOpenThread?: (conversationId: string) => void;
+  readonly onRequestDialog: (action: ThreadAction, engineId?: string) => void;
+}) {
+  const view = modelControls.views.project_agent;
+  const isPeer = !binding || binding.kind === 'peer';
+  const groups = useMemo(() => botPanelGroups(
+    modelControls.models,
+    view,
+    zh,
+    i18n.t('projectAgent.model.defaults'),
+    i18n.t('projectAgent.policy.inherit'),
+    tier => i18n.t(`modelRouting.tier.${tier}`),
+  ), [i18n, modelControls.models, view, zh]);
+  const selection = botConfiguredModelSelection(policy, ROLE, modelControls.models, view)
+    ?? (view?.resolution.ok ? view.resolution.selection : undefined);
+  const peerModel = modelControls.models.find(item => item.id === selection?.modelProviderId);
+  const effortValue = selection?.reasoningEffort ?? peerModel?.defaultReasoningEffort;
+  const setting = policy?.overrides?.[ROLE];
+  const selectedPeerId = !setting ? 'inherit' : setting.mode === 'tier' ? `tier:${setting.tier}` : setting.mode === 'fixed' ? setting.modelProviderId : peerModel?.id ?? 'inherit';
+  const peerLabel = setting?.mode === 'tier'
+    ? i18n.t(`modelRouting.tier.${setting.tier}`)
+    : (peerModel?.label ?? i18n.t('projectAgent.model.unavailable'));
+  const peerEffort: EffortLevel = isEffortLevel(effortValue) ? effortValue : 'default';
+  const fastMode = setting?.fastMode ?? (view?.resolution.ok ? view.resolution.selection.fastMode === true : false);
+  const found = findSelectionModel(groups, selectedPeerId);
+  const modelGroups: readonly CapsuleModelGroup[] = isPeer
+    ? groups.map(group => ({
+      id: group.id,
+      label: group.label,
+      models: group.models.map(model => ({ id: model.id, label: model.label, disabled: model.disabled })),
+    }))
+    : [{ id: 'runtime', label: row ? runtimeDisplayName(row, zh) : binding?.instanceId ?? '', models: runtimeModels(row, zh) }];
+  const currentId = row?.instance.instanceId ?? binding?.instanceId ?? (global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId);
+  const engines = useMemo(() => directory.entries.filter(entry => {
+    const listed = (entry.source !== 'catalog' || entry.manifest.category === 'native_cli') && (!global || entry.manifest.category === 'builtin');
+    return listed || entry.instance.instanceId === currentId;
+  }).map((entry): CapsuleEngineChoice => {
+    const next = bindingForRuntime(entry);
+    const builtin = entry.manifest.category === 'builtin';
+    const models = builtin
+      ? groups.flatMap(group => group.models.map(model => ({ id: model.id, label: model.label, disabled: model.disabled })))
+      : runtimeModels(entry, zh);
+    const kind: ExecutorKind = executorKindFromRuntime(next.kind, entry.manifest.id);
+    return {
+      id: entry.instance.instanceId,
+      name: runtimeDisplayName(entry, zh),
+      subtitle: engineSubtitle(entry, zh),
+      kind,
+      ready: engineState(entry) === 'ready',
+      selectable: runtimeSelectable(entry),
+      modelCount: models.filter(model => !model.disabled).length,
+      models,
+      searchText: [entry.instance.displayName, entry.manifest.displayName, entry.manifest.id, runtimeProtocol[entry.manifest.transport]].join(' '),
+    };
+  }), [currentId, directory.entries, global, groups, zh]);
+  const current = engines.find(engine => engine.id === currentId);
+  const engineName = current?.name ?? (row ? runtimeDisplayName(row, zh) : 'Peer Core');
+  const externalDefault = !isPeer && !binding?.model;
+  const externalEffort = isEffortLevel(binding?.effort) ? binding.effort : 'default';
+  const effortLevels = isPeer ? modelEffortLevels(found?.model) : externalEffortLevels(row?.probe?.capabilities?.efforts);
+  const handedOff = Boolean(threadRuntime?.handoffDestinationId);
+  const locked = Boolean(threadRuntime && threadRuntime.runtimeState !== 'empty');
+  const pendingRole = Boolean(modelControls.pending
+    && botModelPolicyKey({ overrides: { [ROLE]: modelControls.pending.overrides?.[ROLE] } })
+      !== botModelPolicyKey({ overrides: { [ROLE]: policy?.overrides?.[ROLE] } }));
+  const feedback = isPeer && (pendingRole || modelControls.readError || !modelControls.loaded || !modelControls.models.length)
+    ? <BotModelFeedback state={modelControls} i18n={i18n} showLoading={false} showSaving={false} />
+    : undefined;
+
+  async function ensureConfigured(engineId: string) {
+    const entry = directory.entries.find(item => item.instance.instanceId === engineId);
+    if (!entry) return runtimeReason('RUNTIME_INSTANCE_NOT_FOUND', zh);
+    if (entry.source !== 'discovered') return undefined;
+    onPending(true);
+    try {
+      const failure = await configureDiscoveredRuntime(entry);
+      return failure ? runtimeReason(failure, zh) : undefined;
+    } catch {
+      return runtimeReason('peer_core_not_ready', zh);
+    } finally {
+      onPending(false);
+    }
+  }
+
+  function changeModel(id: string) {
+    if (id === 'inherit') return modelControls.save(botInheritModelPolicy(policy, ROLE));
+    if (id.startsWith('tier:')) {
+      const tier = id.slice(5) as 'strong' | 'fast' | 'economy' | 'vision';
+      return modelControls.save({ ...policy, overrides: { ...policy?.overrides, [ROLE]: { mode: 'tier', tier } } });
+    }
+    const next = modelControls.models.find(item => item.id === id);
+    if (next && view?.eligibleModelIds.includes(id)) return modelControls.save(botFixedModelPolicy(policy, ROLE, next, effortValue, fastMode));
+    return undefined;
+  }
+
+  async function onCommit(action: CapsuleCommit) {
+    if (action.type === 'open') {
+      onOpenThread?.(action.conversationId);
+      return undefined;
+    }
+    if (action.type === 'dialog') {
+      if (action.engineId) {
+        const failure = await ensureConfigured(action.engineId);
+        if (failure) return failure;
+      }
+      onRequestDialog(action.action, action.engineId);
+      return undefined;
+    }
+    if (action.type === 'model') {
+      if (isPeer) {
+        await changeModel(action.modelId);
+        return undefined;
+      }
+      if (!binding) return undefined;
+      session.edit({ runtimeOverride: { ...binding, model: action.modelId === ':runtime-default' ? undefined : action.modelId } });
+      return undefined;
+    }
+    const failure = await ensureConfigured(action.engineId);
+    if (failure) return failure;
+    const entry = directory.entries.find(item => item.instance.instanceId === action.engineId);
+    if (!entry) return runtimeReason('RUNTIME_INSTANCE_NOT_FOUND', zh);
+    const next = bindingForRuntime(entry);
+    if (next.kind === 'peer') {
+      session.edit({ runtimeOverride: next });
+      if (action.modelId) await changeModel(action.modelId);
+      return undefined;
+    }
+    const model = action.modelId && action.modelId !== ':runtime-default' ? action.modelId : undefined;
+    session.edit({ runtimeOverride: { ...next, ...(model ? { model } : {}) } });
+    return undefined;
+  }
+
+  return <UnifiedRuntimeModelCapsule
+    engines={engines}
+    currentEngineId={currentId}
+    modelGroups={modelGroups}
+    selectedModelId={isPeer ? selectedPeerId : binding?.model ?? ':runtime-default'}
+    modelLabel={isPeer ? peerLabel : binding?.model ?? (zh ? '引擎默认模型' : 'Engine default model')}
+    externalDefault={externalDefault}
+    engineName={engineName}
+    kind={current?.kind ?? executorKindFromRuntime(binding?.kind, binding?.acpProductId)}
+    effort={isPeer ? peerEffort : externalEffort}
+    effortLevels={effortLevels}
+    onEffortChange={effortLevels.length > 1 ? (isPeer
+      ? level => {
+        if (!peerModel || !view?.eligibleModelIds.includes(peerModel.id)) return undefined;
+        return modelControls.save(botFixedModelPolicy(policy, ROLE, peerModel, level, fastMode));
+      }
+      : level => {
+        if (!binding) return undefined;
+        session.edit({ runtimeOverride: { ...binding, effort: level === 'default' ? undefined : level } });
+        return undefined;
+      }) : undefined}
+    fastMode={fastMode}
+    fastAvailable={isPeer && supportsComposerFastMode(found?.model.authMethod)}
+    onFastModeChange={isPeer ? enabled => {
+      if (!peerModel || !view?.eligibleModelIds.includes(peerModel.id)) return undefined;
+      return modelControls.save(botFixedModelPolicy(policy, ROLE, peerModel, effortValue, enabled));
+    } : undefined}
+    locked={locked}
+    history={preserved}
+    allowHandoff={locked && !global && !handedOff}
+    globalBot={global}
+    destinationId={threadRuntime?.handoffDestinationId ?? undefined}
+    selectionEnabled={runtimeReady && !preserved && !generating}
+    disabled={generating || !threadRuntime}
+    busy={isPeer && modelControls.busy}
+    zh={zh}
+    feedback={feedback}
+    onCommit={onCommit}
+    onManage={trigger => onOpenRuntimes?.(trigger)}
+    onOpened={() => { if (directory.entries.some(entry => entry.manifest.category !== 'builtin')) void probeAvailableRuntimes(); }}
+  />;
+}

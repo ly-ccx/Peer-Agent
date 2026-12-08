@@ -1,9 +1,6 @@
 import { runtimeReason } from '../../settings/runtimeCatalog';
-import { bindingForRuntime, findRuntime, runtimeDisplayName, runtimeSelectable, type RuntimeDirectoryEntry } from '../../settings/runtimeDirectoryState';
-import { configureDiscoveredRuntime, probeRuntimeDirectory, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
-import { RuntimeEnginePicker } from '../RuntimeEnginePicker';
-import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
-import type { ProjectInputRecovery } from '@peer-agent/runtime-core';
+import { bindingForRuntime, findRuntime, runtimeSelectable } from '../../settings/runtimeDirectoryState';
+import { probeRuntimeDirectory, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef, type RuntimeBinding } from '@peer-agent/protocol';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
@@ -15,10 +12,9 @@ import type { useBotConversation } from '../state/useBotConversation';
 import type { BotModelsControlState } from '../state/useBotModels';
 import { useInputRecoveryState } from '../state/useInputRecovery';
 import { BotAccessControl } from '../BotAccessControl';
-import { RuntimeModelPicker } from '../RuntimeModelPicker';
-import { BotModelControls } from '../BotModelControls';
 import { BotComposer } from './BotComposer';
-import { ConversationRuntimeDialog, LockedConversationMenu, type ThreadAction } from './ConversationRuntimeControls';
+import { ComposerRuntimeCapsule } from './ComposerRuntimeCapsule';
+import { ConversationRuntimeDialog, type ThreadAction } from './ConversationRuntimeControls';
 import { BotBranchPill } from './BotBranchPill';
 import { InputRecoveryNotice } from './InputRecoveryNotice';
 
@@ -27,51 +23,6 @@ export interface CiteTaskRequest {
   readonly ref: InputDraftTaskRef;
   readonly prefillText?: string;
 }
-
-const EmptyConversationEngine = memo(function EmptyConversationEngine({ session, directory, shown, i18n, pending, global, onPending, onOpenRuntimes }: {
-  readonly session: ProjectInputRecovery;
-  readonly directory: ReturnType<typeof useRuntimeDirectory>;
-  readonly shown?: RuntimeDirectoryEntry;
-  readonly i18n: I18nRuntime;
-  readonly pending: boolean;
-  readonly global: boolean;
-  readonly onPending: (pending: boolean) => void;
-  readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
-}) {
-  const toolbar = useRef<HTMLDivElement>(null);
-  const [error, setError] = useState('');
-  const zh = i18n.locale.startsWith('zh');
-  const trigger = () => toolbar.current?.querySelector<HTMLButtonElement>('.pa-dropdown-trigger') ?? undefined;
-  async function select(row: RuntimeDirectoryEntry) {
-    setError('');
-    const next = bindingForRuntime(row);
-    if (row.source === 'discovered') {
-      onPending(true);
-      try {
-        const failure = await configureDiscoveredRuntime(row);
-        if (failure) { setError(failure); return; }
-      } catch {
-        setError('peer_core_not_ready');
-        return;
-      } finally {
-        onPending(false);
-      }
-    }
-    if (session.getSnapshot().draft.runtimeOverride?.instanceId !== next.instanceId) {
-      session.edit({ runtimeOverride: next });
-    }
-  }
-  return <div ref={toolbar} className="bot-composer-runtime" aria-busy={pending}>
-    <RuntimeEnginePicker entries={global ? directory.entries.filter(row => row.manifest.category === 'builtin') : directory.entries}
-      defaultId={global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId}
-      selected={shown} zh={zh} compact pending={pending}
-      prefix={shown && shown.manifest.category !== 'builtin'
-        ? <ExecutorIcon kind={executorKindFromRuntime(bindingForRuntime(shown).kind, shown.manifest.icon)} size={14} />
-        : undefined}
-      onSelect={row => void select(row)} onManage={onOpenRuntimes ? () => onOpenRuntimes(trigger()) : undefined} />
-    {error && <span className="bot-runtime-picker-error" role="alert">{runtimeReason(error, zh)}</span>}
-  </div>;
-});
 
 const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   workspaceId,
@@ -306,43 +257,37 @@ export function BotConversationComposer({
   );
 
   const [threadAction, setThreadAction] = useState<ThreadAction>();
+  const [preferredTargetId, setPreferredTargetId] = useState<string>();
   const engineControl = useRef<HTMLDivElement>(null);
   const runtimeTrigger = useRef<HTMLElement | null>(null);
   const zh = i18n.locale.startsWith('zh');
-  const openThreadAction = useCallback((action: ThreadAction) => {
-    runtimeTrigger.current = engineControl.current?.querySelector('.pa-dropdown-trigger') ?? null;
+  const requestDialog = useCallback((action: ThreadAction, engineId?: string) => {
+    runtimeTrigger.current = engineControl.current?.querySelector('button') ?? null;
+    setPreferredTargetId(engineId);
     setThreadAction(action);
   }, []);
 
   const modelControlsNode = useMemo(() => (
-    <div className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
-      <div ref={engineControl} className={threadRuntime?.runtimeState !== 'empty' ? 'bot-composer-runtime' : undefined}>
-        {threadRuntime && threadRuntime.runtimeState !== 'empty'
-          ? <LockedConversationMenu thread={threadRuntime} row={lockedRuntime ? row : undefined} global={global} zh={zh} onAction={openThreadAction} />
-          : <EmptyConversationEngine session={session} directory={directory} shown={row} i18n={i18n}
-            pending={runtimePending || !threadRuntime} global={global} onPending={setRuntimePending} onOpenRuntimes={onOpenRuntimes} />}
-      </div>
-      {!preserved && (chosenRuntime && chosenRuntime.kind !== 'peer' ? <RuntimeModelPicker
+    <div ref={engineControl} className="bot-model-toolbar" aria-busy={!modelControls.loaded && modelControls.reading}>
+      <ComposerRuntimeCapsule
+        session={session}
+        directory={directory}
+        threadRuntime={threadRuntime}
+        row={row}
         binding={chosenRuntime}
-        name={row ? runtimeDisplayName(row, i18n.locale.startsWith('zh')) : chosenRuntime.instanceId ?? chosenRuntime.kind}
-        capabilities={row?.probe?.capabilities}
-        compact
-        zh={i18n.locale.startsWith('zh')}
-        disabled={!runtimeReady || runtimePending}
-        onChange={runtimeOverride => session.edit({ runtimeOverride })}
-      /> : <BotModelControls
-        role="project_agent"
-        compact
+        runtimeReady={runtimeReady}
+        global={global}
+        preserved={preserved}
+        generating={conversation.generating}
         policy={profile.modelPolicy}
-        models={modelControls.models}
-        view={modelControls.views.project_agent}
-        activeSelection={conversation.activeModelSelection}
-        busy={modelControls.busy}
-        replying={conversation.generating}
-        feedback={modelControls}
+        modelControls={modelControls}
         i18n={i18n}
-        onChange={policy => modelControls.save(policy)}
-      />)}
+        zh={zh}
+        onPending={setRuntimePending}
+        onOpenRuntimes={onOpenRuntimes}
+        onOpenThread={onOpenThread}
+        onRequestDialog={requestDialog}
+      />
     </div>
   ), [
     session,
@@ -351,16 +296,14 @@ export function BotConversationComposer({
     directory,
     row,
     threadRuntime,
-    lockedRuntime,
     preserved,
-    openThreadAction,
+    requestDialog,
     zh,
     runtimeReady,
-    runtimePending,
     global,
     onOpenRuntimes,
+    onOpenThread,
     chosenRuntime,
-    conversation.activeModelSelection,
     conversation.generating,
     i18n,
   ]);
@@ -379,7 +322,8 @@ export function BotConversationComposer({
   return <>
     {threadAction && threadRuntime && onOpenThread && <ConversationRuntimeDialog
       action={threadAction} thread={threadRuntime} workspaceId={workspaceId} global={global} zh={zh}
-      restoreFocusRef={runtimeTrigger} onClose={() => setThreadAction(undefined)} onOpenThread={onOpenThread} />}
+      preferredTargetId={preferredTargetId}
+      restoreFocusRef={runtimeTrigger} onClose={() => { setThreadAction(undefined); setPreferredTargetId(undefined); }} onOpenThread={onOpenThread} />}
     {(unavailable || readOnly) && <p className="bot-thread-error" role="status">
       {unavailable ? (zh ? '冻结的实例不可用' : 'The locked instance is unavailable')
         : (zh ? '此对话保留为只读历史' : 'This conversation is available as read-only history')}
