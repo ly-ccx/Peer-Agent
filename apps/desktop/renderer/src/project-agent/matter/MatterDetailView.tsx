@@ -1,6 +1,6 @@
 import { MatterEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -12,6 +12,7 @@ import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterTime } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
 import { deriveMatterDisplayState, matterPresentation } from '../state/matterDisplayState';
+import { matterCancelConfirmCopy, matterCancelReason, matterForceCloseReason, matterHasLiveRun, revisionOperationId, submitMatterRevision } from './collaboration';
 
 import { MatterDossier } from './MatterDossier';
 import { MatterLedgerControls } from './MatterLedgerControls';
@@ -42,13 +43,14 @@ const milestoneKinds = new Set([
   'matter_reviewed', 'deliverable_linked', 'matter_force_closed', 'external_linked', 'matter_waiting', 'external_progress', 'brief_updated', 'status_changed', 'run_dispatch_rejected', 'run_settled',
 ]);
 
-export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence }: {
+export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef }: {
   workspaceId: string; matterId: string; focusDecision?: boolean;
   dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string;
   read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean; botName?: string;
   onOrigin?: (messageId: string, groupId?: string) => void;
   onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence;
+  askCancelRef?: { current: (() => void) | null };
 }) {
   const detail = read.value;
   const matter = detail?.matter;
@@ -62,7 +64,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [change, setChange] = useState<'reopen' | 'cancel' | null>(null);
-  const [reason, setReason] = useState('');
+  const [revisionOpen, setRevisionOpen] = useState(false);
   const operation = useRef(createMatterOperationIds());
   const lifecycle = useRef(createMatterOperationIds());
   const submitLock = useRef(false);
@@ -132,15 +134,16 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   }
 
   async function changeStatus() {
-    if (!matter || !change || !reason.trim() || submitLock.current) return;
-    const payload = { method: change, workspaceId, matterId, revision: matter.revision, reason: reason.trim() };
+    if (!matter || !change || submitLock.current) return;
+    const reason = change === 'cancel' ? matterCancelReason('', isZh) : (isZh ? '用户手动重开' : 'Reopened by user');
+    const payload = { method: change, workspaceId, matterId, revision: matter.revision, reason };
     submitLock.current = true;
     setBusy(true); setError('');
     try {
       const result = await clientApi.projectMatter({ ...payload, operationId: lifecycle.current.for(payload) });
       if (!result.ok) { setError(result.code); return; }
       lifecycle.current.clear();
-      setChange(null); setReason('');
+      setChange(null);
       await read.reload();
     } catch { setError('MATTER_UNAVAILABLE'); }
     finally { submitLock.current = false; setBusy(false); }
@@ -153,12 +156,52 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const [showEarlierDecisions, setShowEarlierDecisions] = useState(false);
   const latestDecision = decisionRows.at(-1)?.[0];
   const actions = matter?.actions;
+  const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
+  const botReview = presented?.display === 'review';
+  const ownerWait = presented?.display === 'attention';
+  const stalled = presented?.display === 'blocked' || presented?.display === 'idle';
+  const canCancel = Boolean(matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
+  useEffect(() => {
+    if (!askCancelRef) return undefined;
+    askCancelRef.current = canCancel ? () => setChange(current => current === 'cancel' ? null : 'cancel') : null;
+    return () => { askCancelRef.current = null; };
+  }, [askCancelRef, canCancel]);
   const statusAction = matter && (actions?.reopen ?? matter.status === 'delivered') ? 'reopen'
-    : matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)) ? 'cancel' : null;
-  const statusActionLabel = statusAction === 'reopen' ? (isZh ? '重开' : 'Reopen') : (isZh ? '取消任务书' : 'Cancel matter');
+    : canCancel && !botReview && !ownerWait ? 'cancel' : null;
+  async function closeNow() {
+    if (!matter || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const preview = await clientApi.projectMatter({ method: 'close_preview', workspaceId, matterId });
+      if (!preview.ok) { setError(preview.code); return; }
+      const blockers = preview.closingBlockers ?? [];
+      const version = { workspaceId, matterId, revision: preview.revision, briefRevision: preview.briefRevision, operationId: crypto.randomUUID() };
+      const result = blockers.length
+        ? await clientApi.projectMatter({ ...version, method: 'force_close', forceReason: matterForceCloseReason('', isZh) })
+        : await clientApi.projectMatter({ ...version, method: 'close' });
+      if (!result.ok) { setError(result.code); return; }
+      setRevisionOpen(false);
+      await read.reload();
+    } catch { setError('MATTER_UNAVAILABLE'); }
+    finally { submitLock.current = false; setBusy(false); }
+  }
+  async function rerun() {
+    if (!matter || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    try {
+      await clientApi.projectAgentSubmitInput({
+        workspaceId, matterId, inputId: crypto.randomUUID(), surface: 'desktop',
+        text: isZh ? '请重新执行这项任务书。' : 'Please run this matter again.',
+      });
+    } finally { submitLock.current = false; setBusy(false); }
+  }
   const refresh = () => { setError(''); void read.reload(); };
   const copy = error || read.error;
   return <main className="matter-detail" hidden={hidden} aria-label={target ?? (isZh ? '任务书' : 'Matter')}>
+    {matter && change ? <MatterStatusConfirm kind={change} number={matter.number} live={matterHasLiveRun(detail?.runs ?? [])} isZh={isZh} busy={busy} onConfirm={() => void changeStatus()} onDismiss={() => setChange(null)} /> : null}
     <div ref={scroll} className="matter-detail-scroll">
       <div className="matter-detail-body">
         {copy ? <div className="matter-feedback" role="status">
@@ -167,9 +210,47 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
         </div> : null}
         {detail && matter ? <>
           <MatterCover workspaceId={workspaceId} matter={matter} runs={detail.runs} botName={host} isZh={isZh} i18n={i18n} onOrigin={onOrigin}
-            dossier={dossier} diffPath={diffPath} onRefresh={refresh}
-            onEvidence={onEvidence} action={statusAction && !change ? <button type="button" className="matter-text-button"
-              disabled={busy} onClick={() => setChange(statusAction)}>{statusActionLabel}</button> : null} createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt} />
+            dossier={dossier} diffPath={diffPath} onRefresh={refresh} criteriaOpen={stalled}
+            onEvidence={onEvidence} hideRevision={botReview || ownerWait}
+            action={botReview ? <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
+              onClick={() => setRevisionOpen(open => !open)}>{isZh ? '补充修改意见' : 'Add a revision note'}</button>
+              : statusAction === 'cancel' ? <button type="button" className="matter-ledger-cancel" aria-expanded={change === 'cancel'} disabled={busy}
+                onClick={() => setChange(current => current === 'cancel' ? null : 'cancel')}>
+                <PeerIcon name="close" size={13} />{isZh ? '取消任务书' : 'Cancel matter'}
+              </button>
+              : statusAction === 'reopen' ? <button type="button" className="matter-ledger-cancel" disabled={busy}
+                onClick={() => setChange('reopen')}>{isZh ? '重开' : 'Reopen'}</button> : null}
+            createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
+            notice={<>
+          {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
+          {botReview ? <div className="matter-role-bar">
+            <strong><PeerIcon name="clock" size={14} />{isZh ? `${host} 正在审阅报告与代码改动` : `${host} is reviewing the report and changes`}</strong>
+            <span>{isZh ? '无需你手动验收，审阅通过后将自动结案并在主对话汇报（如需提前收口可在右上角菜单点击「提前标记完成」）' : 'You do not accept it by hand. It closes automatically after review, and the host reports back in the main chat.'}</span>
+          </div> : null}
+          {ownerWait ? <div className="matter-role-bar is-owner">
+            <strong><PeerIcon name="warning" size={14} />{isZh ? `${host} 请你最终确认` : `${host} is asking you to confirm`}</strong>
+            <span>{matter.waitingOn?.reason || matter.waiting?.reason || (isZh ? '请确认是否可以结案。' : 'Confirm whether this matter can close.')}</span>
+            <div className="matter-role-actions">
+              <button type="button" className="matter-role-go" disabled={busy} onClick={() => void closeNow()}>
+                <PeerIcon name="check" size={13} />{isZh ? '确认完成并结案' : 'Confirm and close'}
+              </button>
+              <button type="button" className="matter-ledger-cancel" disabled={busy} onClick={() => setRevisionOpen(open => !open)}>
+                {isZh ? '退回修改' : 'Send back'}
+              </button>
+            </div>
+          </div> : null}
+          {stalled ? <div className="matter-role-bar is-stalled">
+            <div>
+              <strong><PeerIcon name="warning" size={14} />{isZh ? '上次执行在确认完成前中断' : 'The last run stopped before completion'}</strong>
+              <span>{isZh ? '尚未生成交付报告，可重新执行或直接取消任务书' : 'There is no delivery report yet. Run it again or cancel the matter.'}</span>
+            </div>
+            <button type="button" className="matter-role-go" disabled={busy} onClick={() => void rerun()}>{isZh ? '重新执行' : 'Run again'}</button>
+          </div> : null}
+          {stalled && detail.runs[0] ? <button type="button" className="matter-run-row" onClick={() => onRun(detail.runs[0])}>
+            <span><b>{isZh ? '执行记录' : 'Run'}</b></span>
+            <span>{isZh ? '查看现场' : 'Open the run'}<PeerIcon name="chevronRight" size={13} /></span>
+          </button> : null}
+            </>} />
           <section className="matter-ledger-section">
             {decisionRows.map(([id, card]) => (id === decision?.requestId || id === latestDecision || showEarlierDecisions) &&
               <MatterLedgerDecision key={id} card={card} isZh={isZh} disabled={busy || actions?.answer === false}
@@ -181,15 +262,14 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               {showEarlierDecisions ? (isZh ? '收起较早的决定' : 'Hide earlier decisions') : (isZh ? '查看较早的决定' : 'Show earlier decisions')}
             </button>}
             <MatterStateDetails workspaceId={workspaceId} matter={matter} runs={detail.runs} i18n={i18n} error={error}
-              change={change} actionLabel={statusActionLabel} reason={reason} busy={busy} onDismiss={() => setChange(null)} onReason={setReason} onSubmit={() => void changeStatus()}
               onEvidence={onEvidence} onRecovery={() => { setMode('message'); textarea.current?.focus({ preventScroll: true }); }} />
             {!hidden && <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
             <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId} blocker={read.deliveryBlocker ?? null}
               i18n={i18n} reload={() => void read.reload()} />
             {read.pendingInputsErrorCode && <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p>}
           </section>
-          <section className="matter-ledger-section matter-ledger-links">
-            <h3>{isZh ? '关联执行与外链' : 'Runs and links'}</h3>
+          <details className="matter-fold matter-ledger-section matter-ledger-links">
+            <summary><span className="matter-fold-label"><PeerIcon name="chevronRight" size={13} /><span>{isZh ? '执行信息与外链' : 'Run details and links'}</span></span></summary>
             <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
               zh={isZh} onRefresh={() => void read.reload()} />
             <MatterObjects activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
@@ -197,7 +277,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                 focusRestore.current = { run: matterRunKey(run), top: scroll.current?.scrollTop ?? 0 };
                 onRun(run);
               }} onEvidence={onEvidence} i18n={i18n} loadMore={detail.nextRunOffset !== null ? () => void read.loadRuns() : undefined} />
-          </section>
+          </details>
           <section className="matter-ledger-section">
             <h3>{isZh ? '关键进展' : 'Milestones'}</h3>
             <ol className="matter-ledger-feed">
@@ -271,8 +351,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   </main>;
 }
 
-function MatterCover({ workspaceId, matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action, dossier, diffPath, onRefresh }: {
+function MatterCover({ workspaceId, matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action, criteriaOpen, hideRevision, notice, dossier, diffPath, onRefresh }: {
   workspaceId: string; matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
+  criteriaOpen: boolean; hideRevision: boolean; notice?: ReactNode;
   dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string; onRefresh: () => void;
   onOrigin?: (message: string, groupId?: string) => void;
   onEvidence: OpenMatterEvidence;
@@ -309,9 +390,12 @@ function MatterCover({ workspaceId, matter, runs, botName, isZh, i18n, onOrigin,
         {action}
       </div>
     </header>
-    <section className="matter-ledger-section">
-      <header className="matter-ledger-heading"><h3>{isZh ? '完成标准' : 'Done means'}</h3>
-        <span>{met} / {criteria.length} {isZh ? '已验' : 'verified'}</span></header>
+    {notice}
+    <details className="matter-fold matter-ledger-section" open={criteriaOpen}>
+      <summary>
+        <span className="matter-fold-label"><PeerIcon name="chevronRight" size={13} /><span>{isZh ? '完成标准' : 'Done means'}</span></span>
+        <span>{met} / {criteria.length} {isZh ? '已验' : 'verified'}</span>
+      </summary>
       <ul className="matter-ledger-criteria">{criteria.map(item => {
         const verification = reviewed.get(item.id);
         const refs = verification?.status === item.status ? verification?.evidenceRefs ?? [] : [];
@@ -324,16 +408,75 @@ function MatterCover({ workspaceId, matter, runs, botName, isZh, i18n, onOrigin,
           </button>)}
         </li>;
       })}</ul>
-    </section>
-    <MatterDossier workspaceId={workspaceId} matter={matter} isZh={isZh}
+    </details>
+    <MatterDossier workspaceId={workspaceId} matter={matter} isZh={isZh} hideRevision={hideRevision}
       dossier={dossier} diffPath={diffPath} onRefresh={onRefresh} />
   </>;
 }
 
-function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, actionLabel, reason, busy, onDismiss, onReason, onSubmit, onEvidence, onRecovery }: {
-  workspaceId: string; matter: Matter; runs: readonly MatterRun[]; i18n: I18nRuntime; error: string; busy: boolean;
-  change: 'reopen' | 'cancel' | null; actionLabel: string; reason: string;
-  onDismiss: () => void; onReason: (value: string) => void; onSubmit: () => void;
+function MatterRevisionDrawer({ workspaceId, matterId, revision, isZh, owner, busy, onClose, onAccepted }: {
+  workspaceId: string; matterId: string; revision: number; isZh: boolean; owner: boolean; busy: boolean;
+  onClose: () => void; onAccepted: () => void;
+}) {
+  const [body, setBody] = useState('');
+  const [note, setNote] = useState('');
+  const operation = useRef(revisionOperationId());
+  const expected = useRef(revision);
+  async function submit() {
+    const text = body.trim();
+    if (!text) return;
+    const draft = { body: text, mustFix: [] as string[], operationId: operation.current, expectedRevision: expected.current };
+    const result = await submitMatterRevision(async current => clientApi.projectMatter({
+      method: 'request_revision', workspaceId, matterId,
+      expectedRevision: current.expectedRevision, body: current.body, mustFix: current.mustFix, operationId: current.operationId,
+    }), draft);
+    if (result.status === 'accepted') {
+      setBody('');
+      operation.current = revisionOperationId();
+      onAccepted();
+      onClose();
+      return;
+    }
+    if (result.status === 'conflict' && typeof result.revision === 'number') expected.current = result.revision;
+    setNote(result.status === 'conflict' ? (isZh ? '任务书已更新，请再发送一次。' : 'The Matter changed. Send it again.') : result.code);
+  }
+  return <form className="matter-revision-drawer" onSubmit={event => { event.preventDefault(); void submit(); }}>
+    <textarea value={body} maxLength={8000} aria-label={isZh ? '修改意见' : 'Revision note'}
+      placeholder={owner
+        ? (isZh ? '写下需要改的地方，提交后主持机器人会继续修改…' : 'Describe what should change…')
+        : (isZh ? '如你也想插手提改动意见，直接输入并发送，原执行引擎会在同一工作树继续改…' : 'Add a note and the same engine will keep working in this tree…')}
+      onChange={event => setBody(event.target.value)} />
+    <div className="matter-revision-actions">
+      <button type="button" className="matter-ledger-cancel" onClick={onClose}>{isZh ? '收起' : 'Close'}</button>
+      <button type="submit" className="matter-role-go" disabled={busy || !body.trim()}>{owner ? (isZh ? '发回修改' : 'Send back') : (isZh ? '发送修改意见' : 'Send note')}</button>
+    </div>
+    {note ? <p role="status">{note}</p> : null}
+  </form>;
+}
+
+function MatterStatusConfirm({ kind, number, live, isZh, busy, onConfirm, onDismiss }: {
+  kind: 'reopen' | 'cancel'; number: number; live: boolean; isZh: boolean; busy: boolean;
+  onConfirm: () => void; onDismiss: () => void;
+}) {
+  const copy = kind === 'cancel'
+    ? matterCancelConfirmCopy(number, live, isZh)
+    : { title: isZh ? `确认重开任务书 #${number}？` : `Reopen matter #${number}?`, detail: isZh ? '无需填写理由' : 'No reason is required.' };
+  return <div className="matter-status-confirm" role="group" aria-label={copy.title}>
+    <div>
+      <p>{copy.title}</p>
+      <small>{copy.detail}</small>
+    </div>
+    <div className="matter-status-confirm-actions">
+      <button type="button" className="matter-status-confirm-back" disabled={busy} onClick={onDismiss}>{isZh ? '返回' : 'Back'}</button>
+      <button type="button" className="matter-status-confirm-go" disabled={busy} onClick={onConfirm}>
+        {kind === 'cancel' ? (isZh ? '确认取消' : 'Confirm cancel') : (isZh ? '确认重开' : 'Confirm reopen')}
+      </button>
+    </div>
+  </div>;
+}
+
+function MatterStateDetails({ workspaceId, matter, runs, i18n, error, onEvidence, onRecovery }: {
+  workspaceId: string; matter: Matter; runs: readonly MatterRun[]; i18n: I18nRuntime; error: string;
   onEvidence: OpenMatterEvidence; onRecovery: () => void;
 }) {
   const zh = i18n.locale.startsWith('zh');
@@ -349,19 +492,12 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, ac
     error.startsWith('DELIVERY_') ? error : null,
   ].filter(Boolean);
   return <>
-    {matter.waiting && matter.waiting.source.ref !== matter.needsYouDecision?.requestId && <div className="matter-ledger-banner" data-tone="wait">
+    {matter.waiting && status !== 'attention' && matter.waiting.source.ref !== matter.needsYouDecision?.requestId && <div className="matter-ledger-banner" data-tone="wait">
       <strong>{zh ? '等待中' : 'Waiting'}</strong><p>{matter.waiting.reason}</p>
     </div>}
     {status !== 'delivered' && reasons.length > 0 && <div className="matter-ledger-banner" data-tone="warning" role="status">
       <strong>{zh ? '结项前待核对' : 'Before closing'}</strong>
       {reasons.map(reason => <p key={reason}>{reason}</p>)}
-    </div>}
-    {status === 'blocked' && <div className="matter-ledger-banner" data-tone="warning">
-      <strong>{zh ? '执行受阻' : 'Execution blocked'}</strong>
-      <p>{zh ? '展开关联执行可查看失败原因和各次记录。' : 'Open the linked runs for failure details and attempt records.'}</p>
-      {matter.actions?.send !== false && <button className="matter-text-button" type="button" onClick={onRecovery}>
-        {zh ? '联系主持机器人' : 'Message the host Bot'}
-      </button>}
     </div>}
     {matter.cancelReason && <p>{matter.cancelReason}</p>}
     {deliveries.map((delivery, index) => {
@@ -375,10 +511,5 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, ac
           onOpen={ref => onEvidence(ref, undefined, task)} context={{ workspaceId, matterId: matter.matterId, task }} />
       </div>;
     })}
-    {change && <form className="matter-actions" onSubmit={event => { event.preventDefault(); onSubmit(); }}>
-      <input aria-label={zh ? '原因' : 'Reason'} value={reason} onChange={event => onReason(event.target.value)} maxLength={1000} required autoFocus />
-      <button type="submit" className="matter-ghost" disabled={busy || !reason.trim()}>{zh ? '确认' : 'Confirm'} {actionLabel}</button>
-      <button type="button" className="matter-text-button" onClick={onDismiss}>{zh ? '返回' : 'Back'}</button>
-    </form>}
   </>;
 }

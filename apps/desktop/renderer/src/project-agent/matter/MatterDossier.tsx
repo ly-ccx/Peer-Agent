@@ -5,17 +5,23 @@ import { MarkdownDocument } from '../../workbench/file-preview/MarkdownDocument'
 import { PeerIcon } from '../../ui/icons';
 import { isMatterLifecycleState } from '../state/matterDisplayState';
 import {
+  artifactEmptyCopy,
+  artifactFailureCopy,
+  diffArtifactPath,
   diffLinePrefix,
   diffLines,
+  diffSummaryReadable,
   eventKindLabel,
   eventRoleLabel,
   formatBytes,
+  matterDossierVisible,
+  matterRevisionVisible,
   mergeMatterEvents,
   mustFixItems,
   openTimelineArtifact,
   parseDiffDocument,
   readMatterArtifact,
-  resolveReportPath,
+  reportReadTarget,
   revisionOperationId,
   submitMatterRevision,
   type ArtifactText,
@@ -25,18 +31,24 @@ import {
 type Tab = 'report' | 'diff' | 'timeline';
 type ReportSource = 'report' | 'spec';
 
-export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, onRefresh }: {
+export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, onRefresh, hideRevision = false }: {
   workspaceId: string;
   matter: Matter;
   isZh: boolean;
   dossier?: 'report' | 'spec' | 'diff' | 'timeline';
   diffPath?: string;
   onRefresh: () => void;
+  hideRevision?: boolean;
 }) {
   const [tab, setTab] = useState<Tab>(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
   const [source, setSource] = useState<ReportSource>(dossier === 'spec' ? 'spec' : 'report');
-  const [filePath, setFilePath] = useState(diffPath ?? '');
+  const [filePath, setFilePath] = useState(diffPath && !diffPath.endsWith('diff.json') ? diffPath : '');
+  const [diffDocument, setDiffDocument] = useState(diffPath?.endsWith('diff.json') ? diffPath : '');
   const [reportPath, setReportPath] = useState<string | undefined>();
+  useEffect(() => {
+    if (diffPath?.endsWith('diff.json')) setDiffDocument(diffPath);
+    else if (diffPath) setFilePath(diffPath);
+  }, [diffPath]);
   useEffect(() => {
     if (!dossier) return;
     setTab(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
@@ -44,10 +56,10 @@ export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, on
       setSource(dossier === 'spec' ? 'spec' : 'report');
       setReportPath(undefined);
     }
-    if (diffPath) setFilePath(diffPath);
-  }, [dossier, diffPath]);
+  }, [dossier]);
   const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;
   const terminal = lifecycle === 'done' || lifecycle === 'cancelled' || matter.status === 'delivered' || matter.status === 'cancelled';
+  if (!matterDossierVisible(matter)) return null;
   return <section className="matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
     <div className="matter-dossier-tabs" role="tablist" aria-label={isZh ? '交付材料' : 'Delivery'}>
       {([
@@ -59,16 +71,16 @@ export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, on
     </div>
     {tab === 'report' ? <ReportPane workspaceId={workspaceId} matter={matter} isZh={isZh} source={source} reportPath={reportPath}
       onSource={next => { setSource(next); setReportPath(undefined); }} /> : null}
-    {tab === 'diff' ? <DiffPane workspaceId={workspaceId} matter={matter} isZh={isZh} selected={filePath} onSelect={setFilePath} /> : null}
+    {tab === 'diff' ? <DiffPane workspaceId={workspaceId} matter={matter} isZh={isZh} documentPath={diffDocument} selected={filePath} onSelect={setFilePath} /> : null}
     {tab === 'timeline' ? <TimelinePane workspaceId={workspaceId} matter={matter} isZh={isZh} onOpen={path => {
       const opened = openTimelineArtifact(path);
       setTab(opened.tab);
       if (opened.source) setSource(opened.source);
       setReportPath(opened.reportPath);
-      if (opened.diffPath) setFilePath(opened.diffPath);
+      if (opened.diffPath) setDiffDocument(opened.diffPath);
     }} /> : null}
-    <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
-      active={!terminal} isZh={isZh} onAccepted={onRefresh} />
+    {matterRevisionVisible(matter) && !hideRevision ? <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
+      active={!terminal} isZh={isZh} onAccepted={onRefresh} /> : null}
   </section>;
 }
 
@@ -76,24 +88,29 @@ function ReportPane({ workspaceId, matter, isZh, source, reportPath, onSource }:
   workspaceId: string; matter: Matter; isZh: boolean; source: ReportSource; reportPath?: string;
   onSource: (source: ReportSource) => void;
 }) {
-  const path = resolveReportPath({
+  const target = reportReadTarget({
     source, reportPath,
-    latestReport: matter.latestReportArtifact?.relativePath,
-    spec: matter.specArtifact?.relativePath,
+    specArtifact: matter.specArtifact,
+    latestReportArtifact: matter.latestReportArtifact,
   });
-  const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq);
+  const path = 'read' in target ? target.read : '';
+  const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq, path.length > 0);
+  const kind = source === 'spec' ? 'spec' : 'report';
+  const failure = loaded?.error ? artifactFailureCopy(loaded.error, kind, isZh) : null;
   return <div className="matter-dossier-pane">
     <div className="matter-dossier-meta">
       <div className="matter-source-switch" role="group" aria-label={isZh ? '报告来源' : 'Report source'}>
         <button type="button" aria-pressed={source === 'report'} onClick={() => onSource('report')}>report.md</button>
         <button type="button" aria-pressed={source === 'spec'} onClick={() => onSource('spec')}>{isZh ? '对照 spec.md' : 'Compare spec.md'}</button>
       </div>
-      <span>{path}{loaded?.totalBytes ? ` · ${formatBytes(loaded.totalBytes)}` : ''}</span>
+      {loaded?.totalBytes ? <span>{formatBytes(loaded.totalBytes)}</span> : null}
     </div>
     <div className="matter-report-doc" data-matter-report-doc>
-      {loaded?.error ? <p role="status">{isZh ? '这份材料暂时读不出来。' : 'This document could not be read.'} ({loaded.error})</p>
-        : <MarkdownDocument isZh={isZh} content={loaded?.text ?? ''} emptyLabel={isZh ? '文档为空。' : 'The document is empty.'}
-          copyLabel={isZh ? '复制' : 'Copy'} copiedLabel={isZh ? '已复制' : 'Copied'} />}
+      {!path ? <p role="status">{artifactEmptyCopy(kind, isZh)}</p>
+        : failure ? <p role="status">{failure}</p>
+        : loaded?.error ? <p role="status">{isZh ? '这份材料暂时读不出来。' : 'This document could not be read.'} ({loaded.error})</p>
+        : loaded ? <MarkdownDocument isZh={isZh} content={loaded.text} emptyLabel={isZh ? '文档为空。' : 'The document is empty.'}
+          copyLabel={isZh ? '复制' : 'Copy'} copiedLabel={isZh ? '已复制' : 'Copied'} /> : null}
     </div>
     {loaded?.truncated ? <button type="button" className="matter-text-button" onClick={() => loaded.more()}>
       {isZh ? '继续加载剩余内容' : 'Load the rest'}
@@ -101,11 +118,19 @@ function ReportPane({ workspaceId, matter, isZh, source, reportPath, onSource }:
   </div>;
 }
 
-function DiffPane({ workspaceId, matter, isZh, selected, onSelect }: {
-  workspaceId: string; matter: Matter; isZh: boolean; selected: string; onSelect: (path: string) => void;
+function DiffPane({ workspaceId, matter, isZh, documentPath, selected, onSelect }: {
+  workspaceId: string; matter: Matter; isZh: boolean; documentPath: string; selected: string; onSelect: (path: string) => void;
 }) {
-  const path = matter.latestDiffArtifact?.relativePath || 'diff.json';
-  const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq);
+  const path = diffArtifactPath({ explicitPath: documentPath, latestDiffArtifact: matter.latestDiffArtifact }) ?? '';
+  const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq, path.length > 0);
+  const failure = loaded?.error ? artifactFailureCopy(loaded.error, 'diff', isZh) : null;
+  if (!path) {
+    const note = diffSummaryReadable(matter.diffSummary)
+      ? (isZh ? '这次没有可逐文件展开的代码改动。' : 'There is no file-level diff to open.')
+      : artifactEmptyCopy('diff', isZh);
+    return <div className="matter-dossier-pane"><p className="matter-diff-note" role="status">{note}</p></div>;
+  }
+  if (failure) return <div className="matter-dossier-pane"><p className="matter-diff-note" role="status">{failure}</p></div>;
   const parsed = loaded?.text ? parseDiffDocument(loaded.text) : null;
   const summary = matter.diffSummary;
   const quiet = summary && summary.diffStatus !== 'ready' && summary.diffStatus !== 'ok';
@@ -247,10 +272,14 @@ export function MatterRevisionForm({ workspaceId, matterId, revision, active, is
   </form>;
 }
 
-function useArtifact(workspaceId: string, matterId: string, relativePath: string, token: number | undefined) {
+function useArtifact(workspaceId: string, matterId: string, relativePath: string, token: number | undefined, enabled: boolean) {
   const [value, setValue] = useState<ArtifactText & { error?: string; more: () => void } | null>(null);
   const budget = useRef(256 * 1024);
   useEffect(() => {
+    if (!enabled || !relativePath) {
+      setValue(null);
+      return;
+    }
     let live = true;
     budget.current = 256 * 1024;
     const load = (limit: number) => {
@@ -265,6 +294,6 @@ function useArtifact(workspaceId: string, matterId: string, relativePath: string
     };
     load(budget.current);
     return () => { live = false; };
-  }, [workspaceId, matterId, relativePath, token]);
+  }, [workspaceId, matterId, relativePath, token, enabled]);
   return value;
 }

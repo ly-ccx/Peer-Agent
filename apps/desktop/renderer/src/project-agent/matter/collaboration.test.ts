@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  artifactEmptyCopy,
+  artifactFailureCopy,
+  canQuickCancelMatter,
+  diffArtifactPath,
+  matterCancelConfirmCopy,
+  matterCancelReason,
+  matterDossierVisible,
+  matterForceCloseReason,
+  matterHasLiveRun,
+  matterQuickCancelRequest,
+  matterRevisionVisible,
   mergeMatterEvents,
   openTimelineArtifact,
   parseDiffDocument,
   readMatterArtifact,
+  reportReadTarget,
   resolveReportPath,
   submitMatterRevision,
   type RevisionDraft,
@@ -100,4 +112,41 @@ test('diff.json without a ready status is not presented as zero changes', () => 
   const ready = parseDiffDocument('{"diffStatus":"ready","files":[{"path":"a.ts","status":"M","insertions":2,"deletions":1}]}');
   assert.equal(ready.files[0]?.status, 'M');
   assert.equal(parseDiffDocument('not-json').diffStatus, 'unavailable');
+});
+
+test('cancel and force close never require typed text', () => {
+  assert.equal(matterCancelReason('', true), '用户手动取消');
+  assert.equal(matterCancelReason('   ', false), 'Cancelled by user');
+  assert.equal(matterCancelReason(' 已说清 ', true), '已说清');
+  assert.equal(matterForceCloseReason('', true), '用户手动结案');
+  assert.equal(matterForceCloseReason(' ', false), 'Closed by user');
+  assert.equal(matterCancelConfirmCopy(3, false, true).title, '确认取消任务书 #3？');
+  assert.equal(matterCancelConfirmCopy(3, true, true).detail, '将立即移入历史归档，无需填写理由');
+  assert.equal(matterHasLiveRun([{ hostStatus: 'failed', state: 'settled' }]), false);
+  assert.equal(matterHasLiveRun([{ hostStatus: 'running', state: 'running' }]), true);
+  const request = matterQuickCancelRequest({
+    workspaceId: 'ws', matterId: 'm', revision: 2, briefRevision: 1, reason: '', isZh: true, operationId: 'op',
+  });
+  assert.equal(request.method, 'cancel');
+  assert.equal(request.reason, '用户手动取消');
+  assert.equal(request.briefRevision, 1);
+  assert.equal(canQuickCancelMatter({ status: 'pending', cancelSettling: false }), true);
+  assert.equal(canQuickCancelMatter({ status: 'cancelled' }), false);
+  assert.equal(canQuickCancelMatter({ status: 'delivered' }), false);
+  assert.equal(canQuickCancelMatter({ status: 'in_progress', cancelSettling: true }), false);
+  assert.equal(matterDossierVisible({}), false);
+  assert.equal(matterDossierVisible({ latestSeq: 1 }), true);
+  assert.equal(matterDossierVisible({ latestReportArtifact: { relativePath: 'report.md' } }), true);
+  assert.equal(matterRevisionVisible({}), false);
+  assert.equal(matterRevisionVisible({ lifecycleState: 'in_review' }), true);
+  assert.deepEqual(reportReadTarget({ source: 'report' }), { empty: 'report' });
+  assert.deepEqual(reportReadTarget({ source: 'spec' }), { empty: 'spec' });
+  assert.deepEqual(reportReadTarget({ source: 'report', latestReportArtifact: { relativePath: 'report.md' } }), { read: 'report.md' });
+  assert.equal(diffArtifactPath({}), null);
+  assert.equal(diffArtifactPath({ explicitPath: 'runs/a.diff.json' }), 'runs/a.diff.json');
+  const empty = artifactEmptyCopy('report', true);
+  assert.equal(artifactFailureCopy('NOT_FOUND', 'report', true), empty);
+  assert.equal(artifactFailureCopy('ARTIFACT_NOT_FOUND', 'report', true), empty);
+  assert.equal(empty.includes('NOT_FOUND'), false);
+  assert.equal(artifactFailureCopy('DENIED', 'report', true), null);
 });

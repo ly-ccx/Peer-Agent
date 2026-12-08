@@ -215,3 +215,111 @@ export function mustFixItems(event: Pick<MatterCollaborationEvent, 'payload'>): 
 function byteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
+
+/** A blank desktop cancel is one step. The host stores this when the reason is empty. */
+export function matterCancelReason(reason: string, isZh: boolean): string {
+  const trimmed = reason.trim();
+  if (trimmed) return trimmed;
+  return isZh ? '用户手动取消' : 'Cancelled by user';
+}
+
+const LIVE_RUN_STATES = new Set(['queued', 'running', 'waiting', 'stopping']);
+
+export function matterHasLiveRun(runs: readonly { readonly state?: string | null; readonly hostStatus?: string | null }[]): boolean {
+  return runs.some(run => run.hostStatus === 'running' || LIVE_RUN_STATES.has(run.state ?? ''));
+}
+
+export function matterCancelConfirmCopy(number: number, _live: boolean, isZh: boolean): { readonly title: string; readonly detail: string } {
+  return isZh
+    ? { title: `确认取消任务书 #${number}？`, detail: '将立即移入历史归档，无需填写理由' }
+    : { title: `Cancel matter #${number}?`, detail: 'It moves to history. No reason is required.' };
+}
+
+export function matterForceCloseReason(reason: string, isZh: boolean): string {
+  const trimmed = reason.trim();
+  if (trimmed) return trimmed;
+  return isZh ? '用户手动结案' : 'Closed by user';
+}
+
+export function canQuickCancelMatter(matter: { readonly status: string; readonly cancelSettling?: boolean }): boolean {
+  return matter.status !== 'delivered' && matter.status !== 'cancelled' && matter.cancelSettling !== true;
+}
+
+export function matterQuickCancelRequest(input: {
+  readonly workspaceId: string;
+  readonly matterId: string;
+  readonly revision: number;
+  readonly briefRevision?: number;
+  readonly reason: string;
+  readonly isZh: boolean;
+  readonly operationId: string;
+}) {
+  return {
+    method: 'cancel' as const,
+    workspaceId: input.workspaceId,
+    matterId: input.matterId,
+    revision: input.revision,
+    ...(typeof input.briefRevision === 'number' ? { briefRevision: input.briefRevision } : {}),
+    reason: matterCancelReason(input.reason, input.isZh),
+    operationId: input.operationId,
+  };
+}
+
+export type ArtifactPointer = { readonly relativePath?: string | null } | null | undefined;
+
+export function matterDossierVisible(matter: {
+  readonly latestReportArtifact?: unknown;
+  readonly specArtifact?: unknown;
+  readonly latestDiffArtifact?: unknown;
+  readonly latestSeq?: number | null;
+}): boolean {
+  return Boolean(matter.latestReportArtifact || matter.specArtifact || matter.latestDiffArtifact || (matter.latestSeq ?? 0) > 0);
+}
+
+export function matterRevisionVisible(matter: {
+  readonly latestReportArtifact?: unknown;
+  readonly lifecycleState?: string | null;
+}): boolean {
+  return Boolean(matter.latestReportArtifact) || matter.lifecycleState === 'in_review';
+}
+
+/** Read a report only when a pointer or an explicit timeline path exists. */
+export function reportReadTarget(input: {
+  readonly source: 'report' | 'spec';
+  readonly reportPath?: string;
+  readonly specArtifact?: ArtifactPointer;
+  readonly latestReportArtifact?: ArtifactPointer;
+}): { readonly read: string } | { readonly empty: 'report' | 'spec' } {
+  if (input.source === 'spec') {
+    const path = input.specArtifact?.relativePath;
+    return path ? { read: path } : { empty: 'spec' };
+  }
+  if (input.reportPath && !input.reportPath.endsWith('diff.json')) return { read: input.reportPath };
+  const path = input.latestReportArtifact?.relativePath;
+  return path ? { read: path } : { empty: 'report' };
+}
+
+export function diffArtifactPath(input: {
+  readonly explicitPath?: string;
+  readonly latestDiffArtifact?: ArtifactPointer;
+}): string | null {
+  if (input.explicitPath?.endsWith('diff.json')) return input.explicitPath;
+  return input.latestDiffArtifact?.relativePath || null;
+}
+
+export function diffSummaryReadable(summary: { readonly diffStatus?: string; readonly filesChanged?: number } | null | undefined): boolean {
+  if (!summary) return false;
+  return summary.diffStatus === 'ready' || summary.diffStatus === 'ok' || (summary.filesChanged ?? 0) > 0;
+}
+
+export function artifactEmptyCopy(kind: 'report' | 'spec' | 'diff', isZh: boolean): string {
+  if (kind === 'spec') return isZh ? '本次任务未单独生成规格文档。' : 'This matter has no separate specification.';
+  if (kind === 'diff') return isZh ? '本次任务暂无代码改动记录。' : 'This matter has no recorded code changes.';
+  return isZh ? '本次任务尚未生成交付报告。' : 'This matter has no delivery report yet.';
+}
+
+/** `NOT_FOUND` becomes the empty copy. Other codes stay with the caller. */
+export function artifactFailureCopy(code: string, kind: 'report' | 'spec' | 'diff', isZh: boolean): string | null {
+  if (code !== 'NOT_FOUND' && !code.endsWith('NOT_FOUND')) return null;
+  return artifactEmptyCopy(kind, isZh);
+}
