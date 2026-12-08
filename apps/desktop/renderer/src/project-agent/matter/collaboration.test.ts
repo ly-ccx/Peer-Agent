@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   mergeMatterEvents,
+  openTimelineArtifact,
   parseDiffDocument,
   readMatterArtifact,
+  resolveReportPath,
   submitMatterRevision,
   type RevisionDraft,
 } from './collaboration.ts';
@@ -75,6 +77,22 @@ test('a repeated successful revision with the same operation is reported as acce
   const again = await submitMatterRevision(async () => receipt, draft);
   assert.equal(again.status, 'accepted');
   if (again.status === 'accepted') assert.equal(again.receipt.deduped, true);
+});
+
+test('a timeline chip opens a historical report until the source switch returns to the latest', () => {
+  const opened = openTimelineArtifact('runs/run-1/report.v1.md');
+  assert.equal(opened.tab, 'report');
+  assert.equal(opened.source, 'report');
+  assert.equal(resolveReportPath({
+    source: opened.source ?? 'report', reportPath: opened.reportPath, latestReport: 'report.md', spec: 'spec.md',
+  }), 'runs/run-1/report.v1.md');
+  assert.equal(resolveReportPath({
+    source: 'report', latestReport: 'report.md', spec: 'spec.md',
+  }), 'report.md');
+  assert.equal(resolveReportPath({
+    source: 'spec', reportPath: 'runs/run-1/report.v1.md', latestReport: 'report.md', spec: 'spec.md',
+  }), 'spec.md');
+  assert.equal(openTimelineArtifact('diff.json').tab, 'diff');
 });
 
 test('diff.json without a ready status is not presented as zero changes', () => {

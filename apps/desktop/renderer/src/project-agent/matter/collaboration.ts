@@ -138,6 +138,36 @@ export function parseDiffDocument(raw: string): {
   }
 }
 
+/** Historical report chips win until the reader picks the current report or spec. */
+export function resolveReportPath(input: {
+  readonly source: 'report' | 'spec';
+  readonly reportPath?: string;
+  readonly latestReport?: string;
+  readonly spec?: string;
+}): string {
+  if (input.source === 'spec') return input.spec || 'spec.md';
+  if (input.reportPath && !input.reportPath.endsWith('diff.json')) return input.reportPath;
+  return input.latestReport || 'report.md';
+}
+
+export function openTimelineArtifact(path: string): {
+  readonly tab: 'report' | 'diff';
+  readonly source?: 'report' | 'spec';
+  readonly reportPath?: string;
+  readonly diffPath?: string;
+} {
+  if (path.endsWith('diff.json')) return { tab: 'diff', diffPath: path };
+  if (path.endsWith('spec.md')) return { tab: 'report', source: 'spec' };
+  return { tab: 'report', source: 'report', reportPath: path };
+}
+
+export function diffLinePrefix(kind: DiffLine['kind']): string {
+  if (kind === 'add') return '+ ';
+  if (kind === 'del') return '- ';
+  if (kind === 'context') return '  ';
+  return '';
+}
+
 export function diffLines(patch: string): DiffLine[] {
   return patch.split('\n').filter(line => line.length > 0).map(line => {
     if (line.startsWith('@@') || line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++')) {

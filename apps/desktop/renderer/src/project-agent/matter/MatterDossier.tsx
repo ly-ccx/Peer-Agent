@@ -5,14 +5,17 @@ import { MarkdownDocument } from '../../workbench/file-preview/MarkdownDocument'
 import { PeerIcon } from '../../ui/icons';
 import { isMatterLifecycleState } from '../state/matterDisplayState';
 import {
+  diffLinePrefix,
   diffLines,
   eventKindLabel,
   eventRoleLabel,
   formatBytes,
   mergeMatterEvents,
   mustFixItems,
+  openTimelineArtifact,
   parseDiffDocument,
   readMatterArtifact,
+  resolveReportPath,
   revisionOperationId,
   submitMatterRevision,
   type ArtifactText,
@@ -33,10 +36,14 @@ export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, on
   const [tab, setTab] = useState<Tab>(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
   const [source, setSource] = useState<ReportSource>(dossier === 'spec' ? 'spec' : 'report');
   const [filePath, setFilePath] = useState(diffPath ?? '');
+  const [reportPath, setReportPath] = useState<string | undefined>();
   useEffect(() => {
     if (!dossier) return;
     setTab(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
-    if (dossier === 'spec' || dossier === 'report') setSource(dossier === 'spec' ? 'spec' : 'report');
+    if (dossier === 'spec' || dossier === 'report') {
+      setSource(dossier === 'spec' ? 'spec' : 'report');
+      setReportPath(undefined);
+    }
     if (diffPath) setFilePath(diffPath);
   }, [dossier, diffPath]);
   const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;
@@ -50,24 +57,30 @@ export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, on
       ] as const).map(([id, label]) => <button key={id} type="button" role="tab" aria-selected={tab === id}
         onClick={() => setTab(id)}>{label}</button>)}
     </div>
-    {tab === 'report' ? <ReportPane workspaceId={workspaceId} matter={matter} isZh={isZh} source={source} onSource={setSource} /> : null}
+    {tab === 'report' ? <ReportPane workspaceId={workspaceId} matter={matter} isZh={isZh} source={source} reportPath={reportPath}
+      onSource={next => { setSource(next); setReportPath(undefined); }} /> : null}
     {tab === 'diff' ? <DiffPane workspaceId={workspaceId} matter={matter} isZh={isZh} selected={filePath} onSelect={setFilePath} /> : null}
-    {tab === 'timeline' ? <TimelinePane workspaceId={workspaceId} matter={matter} isZh={isZh} onOpen={(next, path) => {
-      setTab(next);
-      if (next === 'report') setSource(path?.endsWith('spec.md') ? 'spec' : 'report');
-      if (path) setFilePath(path);
+    {tab === 'timeline' ? <TimelinePane workspaceId={workspaceId} matter={matter} isZh={isZh} onOpen={path => {
+      const opened = openTimelineArtifact(path);
+      setTab(opened.tab);
+      if (opened.source) setSource(opened.source);
+      setReportPath(opened.reportPath);
+      if (opened.diffPath) setFilePath(opened.diffPath);
     }} /> : null}
     <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
       active={!terminal} isZh={isZh} onAccepted={onRefresh} />
   </section>;
 }
 
-function ReportPane({ workspaceId, matter, isZh, source, onSource }: {
-  workspaceId: string; matter: Matter; isZh: boolean; source: ReportSource; onSource: (source: ReportSource) => void;
+function ReportPane({ workspaceId, matter, isZh, source, reportPath, onSource }: {
+  workspaceId: string; matter: Matter; isZh: boolean; source: ReportSource; reportPath?: string;
+  onSource: (source: ReportSource) => void;
 }) {
-  const path = source === 'spec'
-    ? matter.specArtifact?.relativePath || 'spec.md'
-    : matter.latestReportArtifact?.relativePath || 'report.md';
+  const path = resolveReportPath({
+    source, reportPath,
+    latestReport: matter.latestReportArtifact?.relativePath,
+    spec: matter.specArtifact?.relativePath,
+  });
   const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq);
   return <div className="matter-dossier-pane">
     <div className="matter-dossier-meta">
@@ -104,8 +117,11 @@ function DiffPane({ workspaceId, matter, isZh, selected, onSelect }: {
       <div className="matter-diff-files" role="list">
         {parsed?.files.map(item => <button key={item.path} type="button" role="listitem" aria-current={file?.path === item.path}
           onClick={() => onSelect(item.path)}>
-          <span className="matter-diff-mark" data-diff-status={item.status}>{item.status.slice(0, 1)}</span>
-          <span>{item.path}</span>
+          <span className="matter-diff-mark" data-diff-status={item.status.slice(0, 1)}>{item.status.slice(0, 1)}</span>
+          <span className="matter-diff-path">{item.path}</span>
+          <span className="matter-diff-stat" data-diff-line="add">{item.insertions === undefined ? '' : `+${item.insertions}`}</span>
+          <span className="matter-diff-stat" data-diff-line="del">{item.deletions === undefined ? '' : `-${item.deletions}`}</span>
+          <PeerIcon name="chevronRight" size={12} />
         </button>)}
       </div>
       <DiffBody file={file} isZh={isZh} />
@@ -118,14 +134,14 @@ function DiffBody({ file, isZh }: { file?: DiffFileView; isZh: boolean }) {
   const lines = file.patch ? diffLines(file.patch) : [];
   return <div className="matter-diff-view" data-matter-diff-view>
     <header><code>{file.path}</code></header>
-    {lines.length ? <pre>{lines.map((line, index) => <span key={index} data-diff-line={line.kind}>{line.text}{'\n'}</span>)}</pre>
+    {lines.length ? <pre>{lines.map((line, index) => <span key={index} data-diff-line={line.kind}>{diffLinePrefix(line.kind)}{line.text}</span>)}</pre>
       : <p className="matter-diff-note">{isZh ? '这份摘要记录了文件状态，没有逐行片段。' : 'This summary records file status without line excerpts.'}</p>}
   </div>;
 }
 
 function TimelinePane({ workspaceId, matter, isZh, onOpen }: {
   workspaceId: string; matter: Matter; isZh: boolean;
-  onOpen: (tab: 'report' | 'diff', path?: string) => void;
+  onOpen: (path: string) => void;
 }) {
   const [events, setEvents] = useState<readonly MatterCollaborationEvent[]>([]);
   const [error, setError] = useState('');
@@ -154,8 +170,8 @@ function TimelinePane({ workspaceId, matter, isZh, onOpen }: {
       </header>
       {event.body ? <p>{event.body}</p> : null}
       {mustFixItems(event).length ? <ul>{mustFixItems(event).map(item => <li key={item}>{item}</li>)}</ul> : null}
-      {event.artifactPath ? <button type="button" className="matter-report-chip" onClick={() => onOpen(event.artifactPath!.endsWith('diff.json') ? 'diff' : 'report', event.artifactPath!)}>
-        <PeerIcon name="fileText" size={12} />{event.artifactPath.split('/').at(-1)}
+      {event.artifactPath ? <button type="button" className="matter-report-chip" onClick={() => onOpen(event.artifactPath!)}>
+        <PeerIcon name="fileText" size={12} /><span className="matter-report-chip-name">{event.artifactPath.split('/').at(-1)}</span>
       </button> : null}
     </li>)}</ol>
   </div>;
@@ -210,7 +226,7 @@ export function MatterRevisionForm({ workspaceId, matterId, revision, active, is
     <button type="button" className="matter-text-button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
       {isZh ? '同帖追改' : 'Request a revision'}
     </button>
-    {open ? <>
+    {open ? <div className="matter-revision-drawer">
       <textarea aria-label={isZh ? '追改说明' : 'Revision note'} value={body} maxLength={8000}
         placeholder={isZh ? '说明要改什么' : 'Describe what should change'}
         onChange={event => setBody(event.target.value)} />
@@ -226,7 +242,7 @@ export function MatterRevisionForm({ workspaceId, matterId, revision, active, is
       </div>
       {fixes.length ? <ul>{fixes.map(item => <li key={item}>{item}</li>)}</ul> : null}
       <button type="submit" className="matter-solid" disabled={busy || !body.trim()}>{isZh ? '发送追改' : 'Send revision'}</button>
-    </> : null}
+    </div> : null}
     {note ? <p role="status">{note}</p> : null}
   </form>;
 }

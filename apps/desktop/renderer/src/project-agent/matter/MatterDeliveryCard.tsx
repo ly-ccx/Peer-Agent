@@ -93,9 +93,9 @@ function DeliveryBundle({ workspaceId, matter, isZh, onOpen, target }: {
   return <>
     {report ? <button type="button" className="matter-report-chip" onClick={() => onOpen({ ...target, dossier: 'report' })}>
       <PeerIcon name="fileText" size={13} />
-      <span>{report.relativePath.split('/').at(-1) || 'report.md'}</span>
-      <span>{formatBytes(report.bytes)}</span>
-      <span>{isZh ? '查看完整报告' : 'Open the full report'} <PeerIcon name="arrowRight" size={12} /></span>
+      <span className="matter-report-chip-name">{report.relativePath.split('/').at(-1) || 'report.md'}</span>
+      <span className="matter-report-chip-size">{formatBytes(report.bytes)}</span>
+      <span className="matter-report-chip-cta">{isZh ? '查看完整报告' : 'Open the full report'} <PeerIcon name="arrowRight" size={12} /></span>
     </button> : null}
     <DiffFold workspaceId={workspaceId} matter={matter} isZh={isZh} ready={ready}
       onOpen={path => onOpen({ ...target, dossier: 'diff', diffPath: path })} />
@@ -127,16 +127,18 @@ function DiffFold({ workspaceId, matter, isZh, ready, onOpen }: {
   if (!ready || summary.filesChanged === 0) return <p className="matter-diff-note" role="status">{isZh ? '本次任务未修改代码仓库' : 'This task did not change the repository.'}</p>;
   return <div className="matter-diff-card">
     <button type="button" className="matter-diff-summary" aria-expanded={open} onClick={() => void toggle()}>
-      <span><PeerIcon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+      <span className="matter-diff-summary-label"><PeerIcon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
         {isZh ? `${summary.filesChanged} 个已更改的文件` : `${summary.filesChanged} changed files`}</span>
-      <span className="matter-diff-stat" data-diff-line="add">+{summary.insertions}</span>
-      <span className="matter-diff-stat" data-diff-line="del">-{summary.deletions}</span>
+      <span className="matter-diff-summary-stats">
+        <span className="matter-diff-stat" data-diff-line="add">+{summary.insertions}</span>
+        <span className="matter-diff-stat" data-diff-line="del">-{summary.deletions}</span>
+      </span>
     </button>
     {open ? <div className="matter-diff-files">
       {note ? <p role="status">{note}</p> : null}
       {files?.map(file => <button key={file.path} type="button" onClick={() => onOpen(file.path)}>
-        <span className="matter-diff-mark" data-diff-status={file.status}>{file.status.slice(0, 1)}</span>
-        <span>{file.path}</span>
+        <span className="matter-diff-mark" data-diff-status={file.status.slice(0, 1)}>{file.status.slice(0, 1)}</span>
+        <span className="matter-diff-path">{file.path}</span>
         <span className="matter-diff-stat" data-diff-line="add">{file.insertions === undefined ? '' : `+${file.insertions}`}</span>
         <span className="matter-diff-stat" data-diff-line="del">{file.deletions === undefined ? '' : `-${file.deletions}`}</span>
         <PeerIcon name="chevronRight" size={12} />
@@ -174,8 +176,8 @@ function AcceptButton({ workspaceId, matter, isZh, onOpen }: {
       setBusy(false);
     }
   }
-  return <>
+  return <div className="matter-delivery-accept">
     <button type="button" className="matter-solid" disabled={busy} onClick={() => void accept()}>{isZh ? '验收通过' : 'Accept'}</button>
     {note ? <p role="status">{note}</p> : null}
-  </>;
+  </div>;
 }
