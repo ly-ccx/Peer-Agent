@@ -1,5 +1,8 @@
 import { RUNTIME_BRAND_MARKS, type RuntimeBrandMark } from './runtimeBrandMarks.ts';
 
+/** Tokens the composer and settings already store. Official product ids may also pass through at runtime. */
+export type ExecutorKind = 'peer' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli' | 'acp';
+
 /** Official ACP registry ids vendored in assets/runtime-icons. */
 export const RUNTIME_BRAND_IDS: readonly string[] = Object.keys(RUNTIME_BRAND_MARKS).sort();
 
@@ -113,13 +116,17 @@ export function isRuntimeBrandId(id: string): boolean {
  * Known ACP product ids pass through so the official mark survives callers
  * that only forward this return value.
  */
-export function executorKindFromRuntime(kind?: string | null, acpProductId?: string | null): string {
+export function executorKindFromRuntime(kind?: string | null, acpProductId?: string | null): ExecutorKind {
   if (kind === 'claude_code') return 'claude-code';
   if (kind === 'acp') {
     if (acpProductId && (resolveRuntimeBrandId(acpProductId) || acpProductId === 'opencode' || acpProductId === 'gemini-cli')) {
-      return acpProductId;
+      // Official product ids pass through. The painter resolves aliases; the capsule still stores one kind token.
+      return acpProductId as ExecutorKind;
     }
     return 'acp';
   }
-  return kind || 'peer';
+  if (kind === 'peer' || kind === 'codex' || kind === 'opencode' || kind === 'gemini-cli' || kind === 'claude-code' || kind === 'acp') {
+    return kind;
+  }
+  return (kind || 'peer') as ExecutorKind;
 }

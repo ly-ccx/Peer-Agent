@@ -6,12 +6,12 @@ import {
   runtimeBrandInk,
   runtimeBrandLabel,
   runtimeBrandMark,
+  type ExecutorKind,
 } from './runtimeBrandCatalog';
 import './styles/runtime-brand-icon.css';
 
 export { executorKindFromRuntime };
-
-export type ExecutorKind = 'peer' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli' | 'acp';
+export type { ExecutorKind };
 
 export function FrozenExecutorBadge({ identity }: {
   identity?: { runRuntimeKind?: string | null; manifestId?: string | null };
