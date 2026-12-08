@@ -47,7 +47,9 @@ type BotConversationProps = Omit<Parameters<typeof BotConversationContent>[0], '
 export function BotConversation(props: BotConversationProps) {
   const [selection, setSelection] = useState<{ workspaceId: string; id: string; focus: boolean }>();
   const selectedId = selection?.workspaceId === props.workspaceId ? selection.id : undefined;
-  const siblingId = selectedId && selectedId !== props.profile.agentConversationId ? selectedId : undefined;
+  const defaultConversationId = props.profile.activeConversationId || props.profile.agentConversationId;
+  const currentConversationId = selectedId ?? defaultConversationId;
+  const siblingId = currentConversationId && currentConversationId !== props.profile.agentConversationId ? currentConversationId : undefined;
   const { slot } = useSelectedBotSwitchView(siblingId ? props.workspaceId : null, siblingId, true);
   const content = <BotConversationContent key={siblingId ?? props.workspaceId} {...props}
     activeConversationId={siblingId} focusOnThreadOpen={selection?.focus === true && selectedId !== undefined}

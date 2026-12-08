@@ -13,6 +13,7 @@ import {
   mergeBotSearch,
   readBotListWidth,
   retainSelectedId,
+  activeBotConversationId,
   retainProfileReceipts,
   visibleBotList,
 } from './botListState';
@@ -78,7 +79,8 @@ export function useBotList(active = true, startupFocus = true) {
     for (const slot of botSwitchViewCache.retained()) {
       const current = sorted.find(row => row.workspaceId === slot.workspaceId);
       const previous = catalogRef.current.find(row => row.workspaceId === slot.workspaceId);
-      if (!current || current.profile.agentConversationId !== slot.conversationId || (previous?.preview && !current.preview)) {
+      const liveConversationId = activeBotConversationId(current?.profile);
+      if (!current || (slot.conversationId !== current.profile.agentConversationId && slot.conversationId !== liveConversationId) || (previous?.preview && !current.preview)) {
         botSwitchViewCache.evict(slot.workspaceId);
         readBotDetails.invalidate(slot.workspaceId);
       }
@@ -119,7 +121,11 @@ export function useBotList(active = true, startupFocus = true) {
 
   const updateProfile = useCallback((profile: BotProfile) => {
     readBotDetails.invalidate(profile.workspaceId);
-    replaceCatalog(catalogRef.current.map(item => item.workspaceId === profile.workspaceId ? { ...item, profile } : item));
+    replaceCatalog(catalogRef.current.map(item => {
+      if (item.workspaceId !== profile.workspaceId) return item;
+      const activeConversationId = profile.activeConversationId || item.profile.activeConversationId;
+      return { ...item, profile: activeConversationId ? { ...profile, activeConversationId } : profile };
+    }));
   }, [replaceCatalog]);
 
   const refreshIds = useCallback(async (workspaceIds: readonly string[]) => {
@@ -178,7 +184,7 @@ export function useBotList(active = true, startupFocus = true) {
     });
     const offDeletion = clientApi.onConversationsChanged?.(event => {
       if (event.changeType !== 'deleted') return;
-      const item = catalogRef.current.find(row => row.profile.agentConversationId === event.conversationId);
+      const item = catalogRef.current.find(row => row.profile.agentConversationId === event.conversationId || row.profile.activeConversationId === event.conversationId);
       if (!item) return;
       botSwitchViewCache.evict(item.workspaceId);
       readBotDetails.invalidate(item.workspaceId);

@@ -10,6 +10,7 @@ import {
   mergeBotSearch,
   moveBotSelection,
   readBotListWidth,
+  activeBotConversationId,
   retainSelectedId,
   sumNeedsYou,
   validateManagedBotName,
@@ -180,4 +181,10 @@ test('同一天显示时分，更早的日期显示月日', () => {
   assert.equal(formatBotListTime(morning.toISOString(), now), '09:05');
   assert.equal(formatBotListTime(yesterday.toISOString(), now), '9/26');
   assert.equal(formatBotListTime('not-a-time', now), '');
+});
+
+test('the active direct conversation wins over the ownership root', () => {
+  assert.equal(activeBotConversationId({ agentConversationId: 'root', activeConversationId: 'live' }), 'live');
+  assert.equal(activeBotConversationId({ agentConversationId: 'root' }), 'root');
+  assert.equal(activeBotConversationId(undefined), undefined);
 });

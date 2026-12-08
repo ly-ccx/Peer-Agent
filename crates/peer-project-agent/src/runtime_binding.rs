@@ -7,8 +7,8 @@ use peer_store::{
     StoreError,
     usage_accounts::{AccountGeneration, UsageAccounts},
 };
-use serde_json::json;
-use std::path::Path;
+use serde_json::{Value, json};
+use std::{collections::HashSet, path::Path};
 
 use peer_protocol::runtime_harness::RuntimeBinding;
 use peer_runtime::manifest::{FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore};
@@ -236,6 +236,81 @@ pub(crate) fn direct_conversation_owned(
             .is_some_and(|root| {
                 peer_store::is_project_direct_conversation(metadata, &profile.workspace_id, root)
             })
+}
+
+const ACTIVE_DIRECT_HANDOFF_LIMIT: usize = 32;
+
+/// The Bot's current direct thread. Prefer a stored active id when that
+/// conversation is still owned, otherwise the immutable root, then follow
+/// `handoffDestinationId` to the newest live tail.
+pub(crate) fn resolve_active_direct_conversation_id(
+    profile: &BotProfile,
+    mut read_metadata: impl FnMut(&str) -> Option<Value>,
+) -> Option<String> {
+    let owned = |id: &str, meta: &Value| {
+        crate::is_valid_workspace_id(id) && direct_conversation_owned(profile, id, meta)
+    };
+    let mut current = None;
+    if let Some(id) = profile
+        .active_conversation_id
+        .as_deref()
+        .filter(|id| crate::is_valid_workspace_id(id))
+        && let Some(meta) = read_metadata(id)
+        && owned(id, &meta)
+    {
+        current = Some(id.to_owned());
+    }
+    if current.is_none() {
+        let id = profile.agent_conversation_id.as_deref()?;
+        let meta = read_metadata(id)?;
+        if !owned(id, &meta) {
+            return None;
+        }
+        current = Some(id.to_owned());
+    }
+    let mut current = current?;
+    let mut visited = HashSet::from([current.clone()]);
+    for _ in 0..ACTIVE_DIRECT_HANDOFF_LIMIT {
+        let Some(meta) = read_metadata(&current) else {
+            break;
+        };
+        let Some(next) = meta["handoffDestinationId"]
+            .as_str()
+            .filter(|id| crate::is_valid_workspace_id(id))
+        else {
+            break;
+        };
+        if !visited.insert(next.to_owned()) {
+            break;
+        }
+        let Some(next_meta) = read_metadata(next) else {
+            break;
+        };
+        if !owned(next, &next_meta) {
+            break;
+        }
+        current = next.to_owned();
+    }
+    Some(current)
+}
+
+/// Fill the projected active id when the resolved thread is not the root, or
+/// when a stored pointer no longer matches the resolved tail.
+pub(crate) fn assign_resolved_active_conversation(
+    profile: &mut BotProfile,
+    resolved: Option<&str>,
+) {
+    let Some(resolved) = resolved.filter(|id| crate::is_valid_workspace_id(id)) else {
+        return;
+    };
+    let differs_from_root = profile.agent_conversation_id.as_deref() != Some(resolved);
+    let stored_differs = profile
+        .active_conversation_id
+        .as_deref()
+        .is_some_and(|id| id != resolved);
+    if differs_from_root || stored_differs {
+        profile.active_conversation_id = Some(resolved.to_owned());
+    }
 }
 
 pub(crate) fn check_conversation_override(
