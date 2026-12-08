@@ -208,7 +208,13 @@ export function createSettingsApplicationService({
     const nextPartial = isRecord(partial) ? partial : {};
     const next = { ...current };
     if (isRecord(nextPartial.tiers)) next.tiers = { ...(isRecord(current.tiers) ? current.tiers : {}), ...nextPartial.tiers };
-    if (isRecord(nextPartial.roles)) next.roles = { ...(isRecord(current.roles) ? current.roles : {}), ...nextPartial.roles };
+    if (isRecord(nextPartial.roles)) {
+      const roles = { ...(isRecord(current.roles) ? current.roles : {}), ...nextPartial.roles };
+      for (const [role, setting] of Object.entries(roles)) {
+        if (setting === null) delete roles[role];
+      }
+      next.roles = roles;
+    }
     if (typeof nextPartial.verifierPreferDifferentFamily === 'boolean') {
       next.verifierPreferDifferentFamily = nextPartial.verifierPreferDifferentFamily;
     }
@@ -238,6 +244,7 @@ export function createSettingsApplicationService({
       }
     }
     for (const [role, setting] of Object.entries(nextPartial.roles || {})) {
+      if (setting === null) continue;
       if (setting?.reasoningEffort != null && !isModelReasoningEffort(setting.reasoningEffort)) throw new Error('INVALID_REASONING_EFFORT');
       if (setting?.fastMode !== undefined && typeof setting.fastMode !== 'boolean') throw new Error('INVALID_FAST_MODE');
       if (Array.isArray(providers)) {

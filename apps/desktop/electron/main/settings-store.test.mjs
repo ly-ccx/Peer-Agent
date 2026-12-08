@@ -205,3 +205,14 @@ test('runtime policy retains engine-aware targets without widening the settings 
   assert.deepEqual(routing.roles.verifier, { mode: 'fixed', target, savedAutoPool: ['local-provider'] });
   assert.ok(!JSON.stringify(routing).includes('secret'));
 });
+
+test('settings writes omit null role deletion markers from disk and the runtime policy', () => {
+  const store = createSettingsStore({ settingsFile });
+  const compactor = { mode: 'tier', tier: 'economy' };
+  store.merge({ modelRouting: { roles: { compactor, input_predictor: { mode: 'tier', tier: 'fast' } } } });
+  assert.equal(store.getRuntimePolicy().modelRouting.roles.input_predictor.tier, 'fast');
+
+  store.merge({ modelRouting: { roles: { compactor, input_predictor: null } } });
+  assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')).modelRouting.roles, { compactor });
+  assert.deepEqual(store.getRuntimePolicy().modelRouting.roles, { compactor });
+});

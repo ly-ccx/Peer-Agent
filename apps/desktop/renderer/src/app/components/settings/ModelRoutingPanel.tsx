@@ -202,9 +202,12 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   </div>;
 
   function roleRow(role: ModelRole) {
-    const setting = view?.routing.roles[role] ?? { mode: 'tier' as const, tier: role === 'input_predictor' ? 'fast' as const : 'economy' as const };
+    const configured = view?.routing.roles[role];
+    const inputPredictor = role === 'input_predictor';
+    const setting = configured ?? (inputPredictor ? undefined : { mode: 'tier' as const, tier: 'economy' as const });
+    const previewMatches = !inputPredictor || JSON.stringify(configured) === JSON.stringify(preview?.routing.roles[role]);
     return <RoutingRoleRow key={role} role={role} i18n={i18n} setting={setting}
-      preview={preview?.resolutions.find((row) => row.role === role)}
+      preview={previewMatches ? preview?.resolutions.find((row) => row.role === role) : undefined}
       runtimes={runtimes} cap={form.draft?.caps[role]} disabled={readOnly}
       onRole={(value) => save({ roles: { [role]: value } })}
       onBudget={(value) => save({ roleSpendCaps: { [role]: value } })} />;
@@ -224,12 +227,12 @@ function SectionTitle({ title, detail, children }: { title: string; detail: stri
 function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled, onRole, onBudget }: {
   role: ModelRole;
   i18n: I18nRuntime;
-  setting: RoleSetting;
+  setting?: RoleSetting;
   preview?: ModelRoutingPreviewRow;
   runtimes: readonly RoutingRuntimeOption[];
   cap?: string;
   disabled: boolean;
-  onRole: (setting: RoleSetting) => void;
+  onRole: (setting: RoleSetting | null) => void;
   onBudget: (value: number | null) => void;
 }) {
   const zh = i18n.locale.startsWith('zh');
@@ -238,15 +241,18 @@ function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled,
   const [pickingFixed, setPickingFixed] = useState(false);
   const [zhName, enName, zhDescription, enDescription] = ROLE_INFO[role];
   const name = zh ? zhName : enName;
-  const summary = resolvedTarget(preview);
-  const fixed = setting.mode === 'fixed' ? setting.target ?? {
+  const optional = role === 'input_predictor';
+  const offLabel = zh ? '未启用' : 'Off';
+  const summary = setting ? resolvedTarget(preview) : undefined;
+  const fixed = setting?.mode === 'fixed' ? setting.target ?? {
     modelId: setting.modelProviderId, reasoningEffort: setting.reasoningEffort, fastMode: setting.fastMode,
   } : undefined;
-  const savedAutoPool = setting.mode === 'auto' ? setting.pool : setting.savedAutoPool;
-  const modeValue = pickingFixed || setting.mode === 'fixed' ? 'fixed' : setting.mode === 'tier' ? setting.tier : 'auto';
+  const savedAutoPool = setting?.mode === 'auto' ? setting.pool : setting?.savedAutoPool;
+  const modeValue = pickingFixed ? 'fixed' : setting?.mode === 'tier' ? setting.tier : setting?.mode ?? 'off';
   const scopeName = peerOnly ? (zh ? '指定 Peer Core 模型' : 'Fixed Peer Core model') : (zh ? '指定配置' : 'Fixed target');
   const options = [
-    ...MODEL_TIERS.filter((tier) => !peerOnly || tier !== 'vision').map((tier) => ({
+    ...(optional ? [{ value: 'off', label: offLabel }] : []),
+    ...MODEL_TIERS.filter((tier) => optional || !peerOnly || tier !== 'vision').map((tier) => ({
       value: tier, label: zh ? `跟随「${i18n.t(tierTranslationKey(tier))}」档` : `Follow ${i18n.t(tierTranslationKey(tier))}`,
     })),
     { value: 'fixed', label: scopeName },
@@ -272,12 +278,13 @@ function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled,
       <Dropdown value={modeValue} options={options} disabled={disabled} className="routing-role-mode"
         ariaLabel={i18n.t(roleTranslationKey(role) ?? 'modelRouting.modeLabel')}
         onChange={(value) => {
-          setPickingFixed(value === 'fixed' && setting.mode !== 'fixed');
+          setPickingFixed(value === 'fixed' && setting?.mode !== 'fixed');
+          if (value === 'off' && setting) onRole(null);
           if (MODEL_TIERS.includes(value as ModelTier)) onRole({
             mode: 'tier', tier: value as ModelTier,
-            reasoningEffort: setting.reasoningEffort, fastMode: setting.fastMode, savedAutoPool,
+            reasoningEffort: setting?.reasoningEffort, fastMode: setting?.fastMode, savedAutoPool,
           });
-          if (value === 'auto' && savedAutoPool && setting.mode !== 'auto') onRole({ mode: 'auto', pool: savedAutoPool });
+          if (value === 'auto' && savedAutoPool && setting?.mode !== 'auto') onRole({ mode: 'auto', pool: savedAutoPool });
         }} />
       <div className="routing-resolved-readout">
         {fixed || pickingFixed ? <RoutingTargetPicker label={`${name} · ${scopeName}`}
@@ -286,8 +293,8 @@ function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled,
           onSelect={(target) => { setPickingFixed(false); onRole({ mode: 'fixed', target, savedAutoPool }); }} />
           : summary ? <span className="routing-resolved-pill">
             <RoutingTargetLabel value={summary} runtimes={runtimes} zh={zh} resolvedLabel={preview?.label} />
-          </span> : <span className="routing-resolved-empty" title={preview?.missing ?? undefined}>
-            {preview ? i18n.t('modelRouting.unresolved') : i18n.t('forms.loading')}
+          </span> : <span className="routing-resolved-empty" title={setting ? preview?.missing ?? undefined : undefined}>
+            {!setting ? offLabel : preview ? i18n.t('modelRouting.unresolved') : i18n.t('forms.loading')}
           </span>}
       </div>
       <button className="routing-expand-btn" type="button" aria-expanded={expanded}
@@ -308,7 +315,7 @@ function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled,
             }} />
         </span>
       </label>
-      {setting.mode === 'auto' ? <>
+      {setting?.mode === 'auto' ? <>
         <Dropdown
           className="routing-role-mode" value="" triggerLabel={i18n.t('modelRouting.pool')} selectedValues={setting.pool}
           options={(runtimes.find((runtime) => runtime.kind === 'peer')?.models ?? []).map((model) => ({ value: model.id, label: model.label }))}
@@ -317,7 +324,7 @@ function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled,
           })} />
         <span>{setting.pool.join(' / ')}</span>
       </> : null}
-      {setting.mode !== 'fixed' && (setting.reasoningEffort !== undefined || setting.fastMode !== undefined)
+      {setting && setting.mode !== 'fixed' && (setting.reasoningEffort !== undefined || setting.fastMode !== undefined)
         ? <button className="routing-ghost-btn" type="button" disabled={disabled} onClick={() => {
           const { reasoningEffort: _effort, fastMode: _fast, ...next } = setting;
           onRole(next);

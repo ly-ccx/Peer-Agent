@@ -164,6 +164,13 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
       return getAll();
     }
     const { memory: _nativePolicy, ...update } = withoutRetiredShortcutSettings(partial);
+    const routing = update.modelRouting;
+    if (routing?.roles && typeof routing.roles === 'object' && !Array.isArray(routing.roles)) {
+      update.modelRouting = {
+        ...routing,
+        roles: Object.fromEntries(Object.entries(routing.roles).filter(([, setting]) => setting !== null)),
+      };
+    }
     mkdirSync(path.dirname(settingsFile), { recursive: true });
     const next = withSettingsLock(() => {
       if (existsSync(settingsFile)) {

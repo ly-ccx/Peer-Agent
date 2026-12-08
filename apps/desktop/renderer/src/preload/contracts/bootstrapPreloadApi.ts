@@ -319,7 +319,8 @@ export type { ModelRoutingPreview, ModelRoutingPreviewRow, ModelRoutingView } fr
 
 export interface ModelRoutingPatch {
   readonly tiers?: Partial<Record<ModelTier, ModelTierBinding>>;
-  readonly roles?: Partial<Record<ModelRole, RoleSetting>>;
+  /** Null removes the explicit role setting so the default applies. */
+  readonly roles?: Partial<Record<ModelRole, RoleSetting | null>>;
   readonly verifierPreferDifferentFamily?: boolean;
   readonly dailySpendCapUsd?: number;
   readonly roleSpendCaps?: Partial<Record<ModelRole, number | null>>;
