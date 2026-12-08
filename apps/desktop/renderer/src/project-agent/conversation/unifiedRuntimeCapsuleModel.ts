@@ -17,6 +17,7 @@ export interface CapsuleModelGroup {
 /** A configured, discovered, or catalog engine the capsule can list. */
 export interface CapsuleEngineChoice {
   readonly id: string;
+  readonly manifestId?: string;
   readonly name: string;
   readonly subtitle: string;
   readonly kind: ExecutorKind;
@@ -26,6 +27,9 @@ export interface CapsuleEngineChoice {
   readonly models: readonly CapsuleModelChoice[];
   readonly searchText: string;
 }
+
+/** Engine row the capsule renders. `manifestId` is the catalog id for the official icon. */
+export type UnifiedCapsuleEngine = CapsuleEngineChoice;
 
 export type EnginePick = { readonly type: 'same' } | { readonly type: 'select' } | { readonly type: 'confirm' };
 

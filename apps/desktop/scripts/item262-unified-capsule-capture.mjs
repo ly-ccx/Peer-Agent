@@ -107,6 +107,10 @@ function measure(mode) {
   const triggerBox = trigger.getBoundingClientRect();
   const composerBox = composer.getBoundingClientRect();
   const send = document.querySelector('.bot-composer button[type="submit"]').getBoundingClientRect();
+  const chevron = trigger.querySelector('.unified-runtime-chevron');
+  const chevronBox = chevron ? chevron.getBoundingClientRect() : null;
+  const name = document.querySelector('.unified-runtime-engine-name');
+  const hint = document.querySelector('.unified-runtime-engine .pa-dropdown-item-hint');
   const pop = document.querySelector('.unified-runtime-pop[data-surface-state="open"]');
   const popBox = pop ? pop.getBoundingClientRect() : null;
   const duration = (selector) => {
@@ -126,6 +130,12 @@ function measure(mode) {
     singleLine: trigger.scrollHeight <= trigger.clientHeight + 1,
     composerWidth: composerBox.width,
     inside: triggerBox.left >= composerBox.left - 1 && triggerBox.right <= send.left + 1 && triggerBox.bottom <= composerBox.bottom + 1,
+    gap: send.left - triggerBox.right,
+    triggerWidth: triggerBox.width,
+    chevronInside: Boolean(chevronBox && chevronBox.width >= 11 && chevronBox.height >= 11
+      && chevronBox.top >= triggerBox.top - 1 && chevronBox.bottom <= triggerBox.bottom + 1
+      && chevronBox.right <= triggerBox.right + 1),
+    hintAligned: name && hint ? Math.abs(name.getBoundingClientRect().left - hint.getBoundingClientRect().left) <= 1 : null,
     motion: Math.max(duration('.unified-runtime-chevron'), duration('.unified-runtime-stage'), duration('.unified-runtime-pop')),
     pop: popBox ? {
       width: popBox.width,
@@ -175,6 +185,9 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
   assert.equal(metrics.singleLine, true);
   assert.ok(metrics.composerWidth < 520, JSON.stringify(metrics));
   assert.equal(metrics.inside, true, JSON.stringify(metrics));
+  assert.ok(metrics.gap >= 0 && metrics.gap <= 14, JSON.stringify(metrics));
+  assert.ok(metrics.triggerWidth < 260, JSON.stringify(metrics));
+  assert.equal(metrics.chevronInside, true, JSON.stringify(metrics));
   assert.ok(metrics.motion > 0, JSON.stringify(metrics));
   await page.screenshot({ path: path.join(output, '01-narrow-closed-paper.png') });
 
@@ -194,6 +207,7 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
   await page.locator('.unified-runtime-trigger').click();
   await page.locator('.unified-runtime-pop[data-surface-state="open"][data-view="main"]').waitFor();
   await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('.unified-runtime-pop')).opacity) > 0.98);
+  await page.waitForTimeout(260);
   await settle();
   windowState = await blur();
   metrics = await page.evaluate(measure, 'main');
@@ -202,6 +216,8 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
   assert.ok(metrics.pop.width <= 338.5 && metrics.pop.width <= metrics.pop.viewport - 32, JSON.stringify(metrics.pop));
   assert.ok(metrics.pop.left >= -1 && metrics.pop.right <= metrics.pop.viewport + 1 && metrics.pop.top >= -1, JSON.stringify(metrics.pop));
   assert.ok(metrics.motion > 0, JSON.stringify(metrics));
+  assert.equal(metrics.hintAligned, true, JSON.stringify(metrics));
+  assert.equal(metrics.chevronInside, true, JSON.stringify(metrics));
   assert.deepEqual(metrics.glyphs, []);
   await page.screenshot({ path: path.join(output, '03-popover-main-paper.png') });
 
@@ -209,6 +225,7 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
   await page.locator('.unified-runtime-trigger').click();
   await page.locator('.unified-runtime-pop[data-surface-state="open"]').waitFor();
   await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('.unified-runtime-pop')).opacity) > 0.98);
+  await page.waitForTimeout(260);
   await settle();
   await blur();
   await page.screenshot({ path: path.join(output, '04-popover-main-obsidian.png') });
@@ -257,6 +274,7 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
   await page.locator('.unified-runtime-trigger').click();
   await page.getByRole('combobox', { name: '搜索执行引擎或模型' }).fill('gpt-12');
   await page.getByRole('option', { name: /gpt-12/ }).waitFor();
+  await page.waitForTimeout(260);
   await settle();
   metrics = await page.evaluate(measure, 'search');
   assert.equal(metrics.searchHit, true);

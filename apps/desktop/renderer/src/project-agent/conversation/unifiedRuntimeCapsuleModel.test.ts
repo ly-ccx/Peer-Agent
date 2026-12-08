@@ -96,4 +96,9 @@ test('the capsule surface uses svg icons and the six damped motions', () => {
   assert.match(motion, /@keyframes motion-check-pop/);
   assert.match(capsule, /className="reasoning-effort-slider"/);
   assert.match(capsule, /aria-label=\{zh \? '思考强度'/);
+  assert.match(capsule, /className="is-primary"/);
+  assert.match(css, /flex:\s*0 1 auto/);
+  assert.match(css, /margin-left:\s*0/);
+  assert.match(css, /--chrome-keycap-bg/);
+  assert.match(readFileSync(new URL('./ComposerRuntimeCapsule.tsx', import.meta.url), 'utf8'), /manifestId: entry\.manifest\.id/);
 });

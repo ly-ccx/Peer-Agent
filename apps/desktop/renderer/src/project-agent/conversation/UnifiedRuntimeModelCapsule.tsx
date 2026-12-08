@@ -542,9 +542,9 @@ export function UnifiedRuntimeModelCapsule({
           {pending && target ? <div className="unified-runtime-card">
             <p>{zh ? '此对话已绑定当前引擎。换到 ' : 'This chat is bound to its engine. Switch to '}<strong>{target.name}</strong>{targetModel ? <> · <strong>{targetModel.label}</strong></> : null}{zh ? ' 需要新开对话。' : ' starts a new chat.'}</p>
             <div className="unified-runtime-card-actions">
-              {allowHandoff ? <button type="button" onClick={() => void commit({ type: 'dialog', action: 'handoff', engineId: target.id }, true)}>{zh ? '带上下文交接' : 'Hand off with context'}</button> : null}
+              {allowHandoff ? <button type="button" className="is-primary" onClick={() => void commit({ type: 'dialog', action: 'handoff', engineId: target.id }, true)}>{zh ? '带上下文交接' : 'Hand off with context'}</button> : null}
               <button type="button" onClick={() => void commit({ type: 'dialog', action: 'blank', engineId: target.id }, true)}>{zh ? '新开空白对话' : 'New blank chat'}</button>
-              <button type="button" onClick={concealCard}>{zh ? '取消' : 'Cancel'}</button>
+              <button type="button" className="is-cancel" onClick={concealCard}>{zh ? '取消' : 'Cancel'}</button>
             </div>
           </div> : null}
         </div>

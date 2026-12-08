@@ -106,6 +106,7 @@ export function ComposerRuntimeCapsule({
     const kind: ExecutorKind = executorKindFromRuntime(next.kind, entry.manifest.id);
     return {
       id: entry.instance.instanceId,
+      manifestId: entry.manifest.id,
       name: runtimeDisplayName(entry, zh),
       subtitle: engineSubtitle(entry, zh),
       kind,
