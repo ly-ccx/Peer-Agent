@@ -119,13 +119,16 @@ function mount(mode: 'single' | 'multi' | 'none', sessions: readonly unknown[] =
 }
 
 const button = (view: ReturnType<typeof mount>) => view.render().find(element => element.props.className === 'bot-branch-trigger')!;
+const chipText = (view: ReturnType<typeof mount>, className: string) => textOf(children(button(view)).find(element => element.props.className === className));
 
 test('idle chips name the short baseline or the repository count and never the dirty main checkout', () => {
   const single = mount('single');
-  assert.equal(textOf(button(single)), 'PeerAgent/dev/0.1.0');
+  assert.equal(chipText(single, 'bot-branch-ref'), 'PeerAgent/dev/0.1.0');
+  assert.equal(chipText(single, 'bot-branch-count'), '');
   assert.equal(single.render().some(element => element.props.className === 'bot-branch-dot is-live'), false);
   const multi = mount('multi');
-  assert.equal(textOf(button(multi)), '2 个仓库');
+  assert.equal(chipText(multi, 'bot-branch-ref'), '2 个仓库');
+  assert.equal(chipText(multi, 'bot-branch-count'), '2');
   assert.equal(multi.render().some(element => String(element.props.className).includes('bot-branch-dot')), false);
   assert.deepEqual(mount('none').render(), []);
 });
@@ -135,7 +138,8 @@ test('an active managed worktree opens its task and the popover cannot switch th
     sessionId: 'task-1', status: 'running', report: { changedFiles: [{ path: 'a' }, { path: 'b' }] },
     deliveryBinding: { effectiveIsolation: 'worktree', worktreePath: '/wt/task', repoRoot: '/repo', repoKey: '.', taskBranch: 'feat/plan-b', baseRef: 'origin/PeerAgent/dev/0.1.0' },
   }]);
-  assert.equal(textOf(button(view)), '1 个工作树');
+  assert.equal(chipText(view, 'bot-branch-ref'), '1 个工作树');
+  assert.equal(chipText(view, 'bot-branch-count'), '1');
   assert.equal(button(view).props['aria-expanded'], false);
   click(button(view));
   const dialog = () => view.render().find(element => element.props.role === 'dialog');

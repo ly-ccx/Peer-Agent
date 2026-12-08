@@ -26,6 +26,8 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
   await picker.focus(); await page.keyboard.press('Enter');
   await page.getByRole('option', { name: '完全访问', exact: true }).click();
   await until(() => read(bots[0].workspaceId), result => result.ok && result.policy.accessLevel === 'full_local');
+  // A previous suite can leave the composer under 500px, where the access words are an icon.
+  await page.setViewportSize({ width: 1280, height: 860 });
   await until(() => picker.innerText(), label => label.includes('完全访问'));
   assert.deepEqual((await read(bots[1].workspaceId)).policy, otherBefore.policy);
   for (const [width, appearance] of [[1280, 'dark'], [760, 'light']]) {
@@ -85,7 +87,8 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
   await page.locator('.bot-crumb-parent').focus(); await page.keyboard.press('Enter');
   await scene.waitFor({ state: 'detached' });
   await workspace.waitFor({ state: 'hidden' });
-  assert.ok((await picker.innerText()).includes('完全访问'));
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await until(() => picker.innerText(), label => label.includes('完全访问'));
   writeFileSync(commandFile + '.next', JSON.stringify({ ...initial, seq: command.seq + 1 })); renameSync(commandFile + '.next', commandFile);
   await setFixtureBotAccess(page, bots[0].workspaceId, 'ask_before_local');
   if (viewport) await page.setViewportSize(viewport); await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
