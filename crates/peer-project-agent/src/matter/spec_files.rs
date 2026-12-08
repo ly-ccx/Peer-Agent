@@ -131,16 +131,22 @@ pub(super) fn publish_spec(
     Ok(written)
 }
 
+/// The Matter run directory is the supervisor session. A plan stores that id
+/// on `sessionId`; older callers also copied it under `delegationOrigin`.
+pub(crate) fn canonical_matter_run_id(plan: &Value) -> Option<&str> {
+    plan["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| plan["delegationOrigin"]["sessionId"].as_str())
+        .filter(|id| !id.is_empty())
+}
+
 pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str) {
     let matter_id = plan["delegationOrigin"]["matterId"]
         .as_str()
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
-    let run_id = plan["delegationOrigin"]["sessionId"]
-        .as_str()
-        .or_else(|| plan["sessionId"].as_str())
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
+    let run_id = canonical_matter_run_id(plan).map(str::to_owned);
     let (Some(matter_id), Some(run_id)) = (matter_id, run_id) else {
         return;
     };

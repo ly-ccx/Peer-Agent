@@ -105,7 +105,35 @@ export type MatterSummary = {
   lifecycleState?: MatterLifecycleState;
   waitingOn?: MatterWaitingOn;
   artifacts?: readonly MatterArtifactPointer[];
+  specArtifact?: MatterArtifactPointer;
+  latestReportArtifact?: MatterArtifactPointer;
+  latestDiffArtifact?: MatterArtifactPointer;
   diffSummary?: MatterDiffSummary;
+  latestSeq?: number;
+};
+export type MatterReadArtifactParams = {
+  workspaceId: string;
+  matterId: string;
+  relativePath: string;
+  offset?: number;
+  maxBytes?: number;
+  version?: 1;
+};
+export type MatterEventsParams = {
+  workspaceId: string;
+  matterId: string;
+  afterSeq?: number;
+  limit?: number;
+  version?: 1;
+};
+export type MatterRequestRevisionParams = {
+  workspaceId: string;
+  matterId: string;
+  expectedRevision: number;
+  body: string;
+  mustFix?: readonly string[];
+  operationId: string;
+  version?: 1;
 };
 export type MatterDecisionDraft = {
   context: string;

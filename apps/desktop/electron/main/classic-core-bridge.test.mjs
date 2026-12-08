@@ -67,7 +67,7 @@ test('Matter bridge routes the ledger and handoff operations to Core', async () 
   }) });
   const params = { workspaceId: 'workspace-1', matterId: 'matter-1' };
   const methods = ['set_waiting', 'link_external', 'close_preview', 'close', 'force_close',
-    'handoff_runtime_preview', 'handoff_runtime'];
+    'handoff_runtime_preview', 'handoff_runtime', 'read_artifact', 'events', 'request_revision'];
   for (const method of methods) assert.deepEqual(await bridge.projectMatter({ method, ...params }), { ok: true });
   assert.deepEqual(calls, methods.map(method => ({ method: `project.matter.${method}`, params: { version: 1, ...params } })));
   assert.deepEqual(await bridge.projectMatter({ method: 'anything_else' }), { ok: false, code: 'INVALID_INPUT' });

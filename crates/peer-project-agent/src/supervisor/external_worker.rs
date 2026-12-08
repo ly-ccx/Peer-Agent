@@ -167,6 +167,7 @@ impl SessionSupervisor {
             permission: permissions,
             conversation: session,
             matter: origin["matterId"].as_str(),
+            matter_run_id: origin["matterId"].as_str().map(|_| session),
             role: HarnessRole::Worker,
         }
         .launch_resources(&instance, &frozen, &local_cancel)
@@ -288,12 +289,70 @@ impl SessionSupervisor {
             WorkerObservation::Thinking(_) => {}
         };
         selection.binding.instance_id = Some(frozen.runtime_instance_id.clone());
+        let matter_id = origin["matterId"].as_str();
+        let resume_choice = matter_id.and_then(|matter| {
+            crate::matter::external_resume(&self.data_home, workspace, matter, session).ok()
+        });
+        if matches!(
+            resume_choice,
+            Some(crate::matter::ResumeChoice::RefuseUnknown)
+        ) {
+            return self.retain_external_unknown(plan, workspace, session, owns);
+        }
+        let resume = match resume_choice {
+            Some(crate::matter::ResumeChoice::Continue(session_ref)) => Some(session_ref),
+            Some(crate::matter::ResumeChoice::Degrade {
+                spec_path,
+                spec_sha256,
+                events,
+            }) => {
+                prompt.push_str(&format!(
+                    "\n\nThe previous external session is unavailable. Continue in this worktree from {spec_path} sha256 {spec_sha256}. Latest Matter events:\n{events}\n"
+                ));
+                None
+            }
+            _ => None,
+        };
+        let lease_token = matter_id.and_then(|matter| {
+            crate::matter::admit_external_run(
+                &self.data_home,
+                workspace,
+                matter,
+                session,
+                cwd,
+                binding["baselineCommit"].as_str(),
+            )
+            .ok()
+            .flatten()
+        });
+        let lease_beat = if let (Some(matter), Some(token)) = (matter_id, lease_token) {
+            let _ = crate::matter::beat_external_lease(
+                &self.data_home,
+                workspace,
+                matter,
+                session,
+                token,
+            );
+            Some(spawn_lease_heartbeat(
+                self.data_home.clone(),
+                workspace.to_owned(),
+                matter.to_owned(),
+                session.to_owned(),
+                token,
+            ))
+        } else {
+            None
+        };
+        let mut lease_beat = AbortOnDrop(lease_beat);
         let transport = WorkerTransport {
             home: &self.data_home,
             cwd,
             instance: &instance,
             binding: &selection.binding,
             permissions,
+            resume,
+            unknown_outcome: false,
+            external_session: std::sync::Mutex::new(None),
         };
         let result = launch
             .run(transport.run(
@@ -328,6 +387,21 @@ impl SessionSupervisor {
         }
         if Box::pin(tools.finish()).await.is_err() {
             return self.retain_external_unknown(plan, workspace, session, owns);
+        }
+        if let Some(matter) = matter_id {
+            if let Ok(slot) = transport.external_session.lock()
+                && let Some(session_ref) = slot.as_deref()
+            {
+                let _ = crate::matter::remember_external_session(
+                    &self.data_home,
+                    matter,
+                    session,
+                    session_ref,
+                );
+            }
+            lease_beat.abort();
+            let _ =
+                crate::matter::release_external_lease(&self.data_home, workspace, matter, session);
         }
         Ok(match result {
             Ok(WorkerCompletion::Completed) => outcome("completed", content, tool_calls, None),
@@ -372,6 +446,40 @@ impl SessionSupervisor {
             Some("execution_outcome_unknown"),
         ))
     }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+fn spawn_lease_heartbeat(
+    home: std::path::PathBuf,
+    scope: String,
+    matter: String,
+    run: String,
+    token: i64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let _ = crate::matter::beat_external_lease(&home, &scope, &matter, &run, token);
+        }
+    })
 }
 
 pub(super) fn mark_unknown(plan: &mut Value) {

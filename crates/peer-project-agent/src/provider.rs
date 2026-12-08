@@ -3141,6 +3141,69 @@ fn project_isolation_receipt(out: &mut Value, plan: &Value) {
     }
 }
 
+fn matter_tool_failure(capability: &str, error: crate::matter::MatterError) -> CapFailure {
+    let collaboration = matches!(
+        capability,
+        "local.matter.matter_dispatch"
+            | "local.matter.matter_read"
+            | "local.matter.matter_post"
+            | "local.matter.matter_submit"
+            | "local.matter.matter_resolve"
+            | "local.matter.handoff_run"
+    );
+    let code = match error {
+        crate::matter::MatterError::RuntimeRejected(error) => {
+            let admission = serde_json::from_str::<Value>(&error.detail).ok();
+            return CapFailure {
+                err: error,
+                extra: admission.map(|value| json!({"runtimeAdmission":value})),
+            };
+        }
+        crate::matter::MatterError::ClosingBlocked(blockers) => {
+            return ProjectError::new(
+                "MATTER_CLOSING_BLOCKED",
+                json!({"closingBlockers":blockers}).to_string(),
+            )
+            .into();
+        }
+        crate::matter::MatterError::ArtifactTooLarge {
+            field,
+            bytes,
+            limit,
+        } => {
+            return CapFailure {
+                err: ProjectError::new(
+                    "matter_artifact_too_large",
+                    format!("{field} is {bytes} bytes; limit is {limit}"),
+                ),
+                extra: Some(json!({
+                    "recoverable": true,
+                    "field": field,
+                    "bytes": bytes,
+                    "limit": limit,
+                })),
+            };
+        }
+        crate::matter::MatterError::Rejected(code) => code,
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::RevisionConflict { .. },
+        ) => "REVISION_CONFLICT",
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::OperationConflict,
+        ) if collaboration => "OPERATION_CONFLICT",
+        _ => "MATTER_UNAVAILABLE",
+    };
+    let failure = ProjectError::code(code);
+    if collaboration {
+        CapFailure {
+            err: failure,
+            extra: Some(json!({"recoverable": true, "code": code})),
+        }
+    } else {
+        failure.into()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_project_capability(
     capability: &str,
@@ -3188,48 +3251,7 @@ fn execute_project_capability(
             }
             crate::matter::MatterService::new(data_home)
                 .execute_tool(supervisor, &mut state, cap, tool_call_id, args)
-                .map_err(|error| {
-                    let code = match error {
-                        crate::matter::MatterError::RuntimeRejected(error) => {
-                            let admission = serde_json::from_str::<Value>(&error.detail).ok();
-                            return CapFailure {
-                                err: error,
-                                extra: admission.map(|value| json!({"runtimeAdmission":value})),
-                            };
-                        }
-                        crate::matter::MatterError::ClosingBlocked(blockers) => {
-                            return ProjectError::new(
-                                "MATTER_CLOSING_BLOCKED",
-                                json!({"closingBlockers":blockers}).to_string(),
-                            )
-                            .into();
-                        }
-                        crate::matter::MatterError::ArtifactTooLarge {
-                            field,
-                            bytes,
-                            limit,
-                        } => {
-                            return CapFailure {
-                                err: ProjectError::new(
-                                    "matter_artifact_too_large",
-                                    format!("{field} is {bytes} bytes; limit is {limit}"),
-                                ),
-                                extra: Some(json!({
-                                    "recoverable": true,
-                                    "field": field,
-                                    "bytes": bytes,
-                                    "limit": limit,
-                                })),
-                            };
-                        }
-                        crate::matter::MatterError::Rejected(code) => code,
-                        crate::matter::MatterError::Store(
-                            peer_store::matter::MatterStoreError::RevisionConflict { .. },
-                        ) => "REVISION_CONFLICT",
-                        _ => "MATTER_UNAVAILABLE",
-                    };
-                    ProjectError::code(code).into()
-                })
+                .map_err(|error| matter_tool_failure(cap, error))
         }
         "local.delegation.spawn_session" => {
             if state.matter.target.is_some() {

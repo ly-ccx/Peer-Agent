@@ -160,6 +160,7 @@ impl ProjectAgentRunner {
             permission: policy.0.into(),
             conversation: opts.conversation_id,
             matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter_run_id: None,
             role: HarnessRole::Direct,
         }
         .launch_resources(&selection.instance, &frozen, cancel)

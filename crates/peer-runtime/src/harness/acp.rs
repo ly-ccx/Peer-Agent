@@ -50,6 +50,12 @@ struct Turn {
     transcript: HarnessTranscript,
 }
 
+impl GenericAcpClientDriver {
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+}
+
 pub struct AcpOpened {
     pub model: Option<String>,
     pub resume_diagnostic: Option<&'static str>,

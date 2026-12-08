@@ -17,6 +17,9 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
             ControlTool::MemoryRead => Some("local.peer_control.memory_read"),
             ControlTool::MemoryPropose => Some("local.peer_control.memory_propose"),
             ControlTool::MatterUpdate => Some("local.peer_control.matter_progress"),
+            ControlTool::MatterRead => Some("local.peer_control.matter_read"),
+            ControlTool::MatterPost => Some("local.peer_control.matter_post"),
+            ControlTool::MatterSubmit => Some("local.peer_control.matter_submit"),
             _ => None,
         })
         .map(str::to_owned)
@@ -115,6 +118,35 @@ impl Request {
             } => (
                 "peer_control_matter_progress",
                 json!({"matterId":matter_id,"summary":summary,"candidateLinks":candidate_links}),
+            ),
+            ControlCall::MatterRead {
+                matter_id,
+                run_id,
+                after_seq,
+                limit,
+            } => (
+                "peer_control_matter_read",
+                json!({"matterId":matter_id,"runId":run_id,"afterSeq":after_seq,"limit":limit}),
+            ),
+            ControlCall::MatterPost {
+                matter_id,
+                run_id,
+                kind,
+                body,
+                operation_id,
+            } => (
+                "peer_control_matter_post",
+                json!({"matterId":matter_id,"runId":run_id,"kind":kind,"body":body,"operationId":operation_id}),
+            ),
+            ControlCall::MatterSubmit {
+                matter_id,
+                run_id,
+                short_summary,
+                report_body,
+                operation_id,
+            } => (
+                "peer_control_matter_submit",
+                json!({"matterId":matter_id,"runId":run_id,"shortSummary":short_summary,"reportBody":report_body,"operationId":operation_id}),
             ),
             _ => return Err(ControlError::ToolNotAllowed),
         };

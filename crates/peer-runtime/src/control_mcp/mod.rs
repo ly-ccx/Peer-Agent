@@ -40,6 +40,9 @@ pub struct McpScopeSpec {
     pub attempt_id: String,
     pub instance_id: String,
     pub matter_id: Option<String>,
+    pub session_id: Option<String>,
+    pub spec_path: Option<String>,
+    pub report_target_path: Option<String>,
     pub allowed_tools: BTreeSet<ControlTool>,
     pub permission_tier: RuntimePermissionLevel,
     pub allow_global_memory: bool,
@@ -220,9 +223,17 @@ impl PeerControlMcpServer {
     fn visible(&self, tool: ControlTool) -> bool {
         let scope = &self.scope.spec;
         scope.allowed_tools.contains(&tool)
-            && (matches!(tool, ControlTool::MemoryRead | ControlTool::WorkspaceRead)
-                || scope.permission_tier != RuntimePermissionLevel::Readonly)
-            && (tool != ControlTool::MatterUpdate || scope.matter_id.is_some())
+            && (matches!(
+                tool,
+                ControlTool::MemoryRead | ControlTool::WorkspaceRead | ControlTool::MatterRead
+            ) || scope.permission_tier != RuntimePermissionLevel::Readonly)
+            && (!matches!(
+                tool,
+                ControlTool::MatterUpdate
+                    | ControlTool::MatterRead
+                    | ControlTool::MatterPost
+                    | ControlTool::MatterSubmit
+            ) || scope.matter_id.is_some())
             && (tool != ControlTool::InterBotMail || scope.mail.is_some())
     }
 

@@ -14,6 +14,25 @@ pub struct WorkerTransport<'a> {
     pub instance: &'a FrozenRuntimeInstance,
     pub binding: &'a RuntimeBinding,
     pub permissions: RuntimePermissionTranslator,
+    pub resume: Option<String>,
+    pub unknown_outcome: bool,
+    pub external_session: std::sync::Mutex<Option<String>>,
+}
+
+pub(crate) fn codex_open_resume(
+    stored: Option<&str>,
+    unknown: bool,
+    reopen: bool,
+) -> Result<Option<String>, &'static str> {
+    if unknown {
+        return Err("unknown_outcome");
+    }
+    if reopen {
+        return Ok(None);
+    }
+    Ok(stored
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned))
 }
 
 pub enum WorkerObservation {
@@ -117,15 +136,30 @@ impl WorkerTransport<'_> {
         };
         let driver = lease.driver();
         let run = async {
-            let opened = driver
+            let resume = codex_open_resume(self.resume.as_deref(), self.unknown_outcome, false)?;
+            let opened = match driver
                 .drive(CodexOperation::Open {
                     model: self.binding.model.clone(),
-                    resume: None,
+                    resume: resume.clone(),
                 })
-                .await?;
-            let CodexObservation::Thread { model, effort, .. } = opened else {
+                .await
+            {
+                Err(_) if resume.is_some() => {
+                    driver
+                        .drive(CodexOperation::Open {
+                            model: self.binding.model.clone(),
+                            resume: codex_open_resume(self.resume.as_deref(), false, true)?,
+                        })
+                        .await?
+                }
+                other => other?,
+            };
+            let CodexObservation::Thread { id, model, effort, .. } = opened else {
                 return Err("runtime_invalid_frame");
             };
+            if let Ok(mut slot) = self.external_session.lock() {
+                *slot = Some(id);
+            }
             episode.identity.model = Some(model);
             episode.identity.effort = episode.identity.effort.or(effort);
             (episode.freeze)(&episode.identity)?;
@@ -201,9 +235,27 @@ impl WorkerTransport<'_> {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
             result = async {
                 let launch = admit_claude_instance(self.instance, self.binding).await.map_err(|error| error.code)?;
-                ClaudeStreamJsonDriver::connect_worker(launch, self.instance, self.cwd, self.home, self.permissions).await
+                if self.unknown_outcome {
+                    return Err("unknown_outcome");
+                }
+                let resume = self
+                    .resume
+                    .as_deref()
+                    .and_then(|value| uuid::Uuid::parse_str(value).ok());
+                ClaudeStreamJsonDriver::connect_worker(
+                    launch,
+                    self.instance,
+                    self.cwd,
+                    self.home,
+                    self.permissions,
+                    resume,
+                )
+                .await
             } => result?,
         };
+        if let Ok(mut slot) = self.external_session.lock() {
+            *slot = Some(driver.session_id().to_owned());
+        }
         let mut observe = |event| match event {
             ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
             ClaudeObservation::Thinking { text, .. } => {
@@ -280,7 +332,17 @@ impl WorkerTransport<'_> {
         };
         let driver = lease.driver();
         let run = async {
-            let opened = driver.open(None, episode.identity.model.as_deref()).await?;
+            if self.unknown_outcome {
+                return Err("unknown_outcome");
+            }
+            let opened = driver
+                .open(self.resume.as_deref(), episode.identity.model.as_deref())
+                .await?;
+            if let Some(session) = driver.session_id()
+                && let Ok(mut slot) = self.external_session.lock()
+            {
+                *slot = Some(session.to_owned());
+            }
             episode.identity.model = opened.model;
             (episode.freeze)(&episode.identity)?;
             if episode.cancel.is_cancelled() {
@@ -340,5 +402,28 @@ impl WorkerTransport<'_> {
             }),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::codex_open_resume;
+
+    #[test]
+    fn external_session_resumes_until_it_is_dead_or_unknown() {
+        assert_eq!(
+            codex_open_resume(Some("thread-1"), false, false)
+                .unwrap()
+                .as_deref(),
+            Some("thread-1")
+        );
+        assert_eq!(
+            codex_open_resume(Some("thread-1"), false, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            codex_open_resume(Some("thread-1"), true, false),
+            Err("unknown_outcome")
+        );
     }
 }

@@ -22,6 +22,9 @@ pub(crate) struct ExternalTurn<'a> {
     pub permission: RuntimePermissionTranslator,
     pub conversation: &'a str,
     pub matter: Option<&'a str>,
+    /// Supervisor session id when this turn is a Matter run. It is the
+    /// directory name under `runs/<run_id>/`.
+    pub matter_run_id: Option<&'a str>,
     pub role: HarnessRole,
 }
 
@@ -83,21 +86,33 @@ impl ExternalTurn<'_> {
             RuntimePermissionTranslator::AutoWorkspace => RuntimePermissionLevel::AutoWorkspace,
             RuntimePermissionTranslator::FullAccess => RuntimePermissionLevel::FullAccess,
         };
+        if self.matter.is_some() {
+            allowed_tools.insert(ControlTool::MatterRead);
+        }
         if permission_tier != RuntimePermissionLevel::Readonly {
             if policy.allows_collection() {
                 allowed_tools.insert(ControlTool::MemoryPropose);
             }
             if self.matter.is_some() {
                 allowed_tools.insert(ControlTool::MatterUpdate);
+                allowed_tools.insert(ControlTool::MatterPost);
+                allowed_tools.insert(ControlTool::MatterSubmit);
             }
         }
+        let run_id = self
+            .matter_run_id
+            .unwrap_or(identity.run_id.as_str())
+            .to_owned();
         let scope = McpScopeSpec {
             bot_id: self.workspace.into(),
             workspace_id: self.workspace.into(),
-            run_id: identity.run_id.clone(),
+            run_id: run_id.clone(),
             attempt_id: identity.attempt_id.clone(),
             instance_id: instance.instance.settings.instance_id.clone(),
             matter_id: self.matter.map(str::to_owned),
+            session_id: Some(self.conversation.into()),
+            spec_path: self.matter.map(|_| "spec.md".to_owned()),
+            report_target_path: Some(format!("runs/{run_id}/report.md")),
             allowed_tools,
             permission_tier,
             allow_global_memory: false,
@@ -113,6 +128,7 @@ impl ExternalTurn<'_> {
             conversation_id: self.conversation.into(),
             root: self.root.to_owned(),
             matter_id: self.matter.map(str::to_owned),
+            run_id,
         };
         Ok((
             launch,

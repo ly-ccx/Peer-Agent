@@ -18,6 +18,9 @@ pub enum ControlTool {
     InterBotMail,
     BrowserUse,
     RoutineManage,
+    MatterRead,
+    MatterPost,
+    MatterSubmit,
 }
 
 impl ControlTool {
@@ -32,6 +35,9 @@ impl ControlTool {
             Self::InterBotMail => "Request delivery through the Core Bot mailbox.",
             Self::BrowserUse => "Request an action through the Core browser permission host.",
             Self::RoutineManage => "Request an action through the Core routine permission host.",
+            Self::MatterRead => "Read Matter lifecycle, events and artifact pointers for this run.",
+            Self::MatterPost => "Post worker progress or a question on this Matter.",
+            Self::MatterSubmit => "Submit this run. The host writes report.md and diff.json.",
         }
     }
 
@@ -73,6 +79,18 @@ impl ControlTool {
             Self::BrowserUse | Self::RoutineManage => (
                 json!({"operation":{"type":"string","maxLength":80},"arguments":{"type":"object"}}),
                 json!(["operation"]),
+            ),
+            Self::MatterRead => (
+                json!({"matter_id":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+                json!([]),
+            ),
+            Self::MatterPost => (
+                json!({"matter_id":{"type":"string"},"kind":{"type":"string","enum":["progress","question"]},"body":{"type":"string","maxLength":8192},"operation_id":{"type":"string","maxLength":160}}),
+                json!(["kind", "body", "operation_id"]),
+            ),
+            Self::MatterSubmit => (
+                json!({"matter_id":{"type":"string"},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","maxLength":160}}),
+                json!(["short_summary", "operation_id"]),
             ),
         };
         json!({
@@ -124,6 +142,26 @@ pub enum ControlCall {
     RoutineManage {
         operation: String,
         arguments: Value,
+    },
+    MatterRead {
+        matter_id: String,
+        run_id: String,
+        after_seq: i64,
+        limit: u32,
+    },
+    MatterPost {
+        matter_id: String,
+        run_id: String,
+        kind: String,
+        body: String,
+        operation_id: String,
+    },
+    MatterSubmit {
+        matter_id: String,
+        run_id: String,
+        short_summary: String,
+        report_body: Option<String>,
+        operation_id: String,
     },
 }
 
@@ -263,6 +301,14 @@ fn requests_authority(value: &Value) -> bool {
     }
 }
 
+fn bound_matter(scope: &McpScopeSpec) -> Result<String, ControlError> {
+    scope
+        .matter_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .ok_or(ControlError::ResourceDenied)
+}
+
 fn mail_call(
     scope: &McpScopeSpec,
     settings: &MailScope,
@@ -370,6 +416,49 @@ pub(super) fn call(
                 req,
             )?
         }
+        ControlTool::MatterRead => {
+            let matter_id = bound_matter(scope)?;
+            ControlCall::MatterRead {
+                matter_id,
+                run_id: scope.run_id.clone(),
+                after_seq: input["after_seq"].as_i64().unwrap_or(0),
+                limit: input["limit"].as_u64().unwrap_or(50).clamp(1, 200) as u32,
+            }
+        }
+        ControlTool::MatterPost => {
+            let matter_id = bound_matter(scope)?;
+            let kind = input["kind"].as_str().unwrap_or("");
+            let body = input["body"].as_str().unwrap_or("");
+            let operation_id = input["operation_id"].as_str().unwrap_or("");
+            if !matches!(kind, "progress" | "question")
+                || !valid_text(body, 8192)
+                || !valid_text(operation_id, 160)
+            {
+                return Err(ControlError::InvalidArguments);
+            }
+            ControlCall::MatterPost {
+                matter_id,
+                run_id: scope.run_id.clone(),
+                kind: kind.to_owned(),
+                body: body.to_owned(),
+                operation_id: operation_id.to_owned(),
+            }
+        }
+        ControlTool::MatterSubmit => {
+            let matter_id = bound_matter(scope)?;
+            let short_summary = input["short_summary"].as_str().unwrap_or("");
+            let operation_id = input["operation_id"].as_str().unwrap_or("");
+            if !valid_text(short_summary, 1000) || !valid_text(operation_id, 160) {
+                return Err(ControlError::InvalidArguments);
+            }
+            ControlCall::MatterSubmit {
+                matter_id,
+                run_id: scope.run_id.clone(),
+                short_summary: short_summary.to_owned(),
+                report_body: input["report_body"].as_str().map(str::to_owned),
+                operation_id: operation_id.to_owned(),
+            }
+        }
         ControlTool::BrowserUse | ControlTool::RoutineManage => {
             let req: HostRequest = decode(input)?;
             let operation_allowed = if tool == ControlTool::BrowserUse {
@@ -399,4 +488,89 @@ pub(super) fn call(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod host_binding {
+    use super::{ControlCall, ControlError, ControlTool, call};
+    use crate::control_mcp::McpScopeSpec;
+    use peer_protocol::runtime_manifest::RuntimePermissionLevel;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn scope() -> McpScopeSpec {
+        McpScopeSpec {
+            bot_id: "bot".into(),
+            workspace_id: "workspace".into(),
+            run_id: "run-host".into(),
+            attempt_id: "attempt".into(),
+            instance_id: "engine".into(),
+            matter_id: Some("matter-host".into()),
+            session_id: Some("session-host".into()),
+            spec_path: Some("spec.md".into()),
+            report_target_path: Some("runs/run-host/report.md".into()),
+            allowed_tools: BTreeSet::from([
+                ControlTool::MatterRead,
+                ControlTool::MatterPost,
+                ControlTool::MatterSubmit,
+            ]),
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: false,
+            mail: None,
+        }
+    }
+
+    #[test]
+    fn matter_tools_force_the_host_bound_ids() {
+        let scope = scope();
+        let rebound = call(
+            ControlTool::MatterPost,
+            &scope,
+            json!({"matter_id":"other","kind":"progress","body":"Working.","operation_id":"op-1"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            rebound,
+            ControlCall::MatterPost { matter_id, run_id, .. }
+                if matter_id == "matter-host" && run_id == "run-host"
+        ));
+        let posted = call(
+            ControlTool::MatterPost,
+            &scope,
+            json!({"kind":"question","body":"Which file?","operation_id":"op-1"}),
+        )
+        .unwrap();
+        match posted {
+            ControlCall::MatterPost {
+                matter_id,
+                run_id,
+                kind,
+                ..
+            } => {
+                assert_eq!(matter_id, "matter-host");
+                assert_eq!(run_id, "run-host");
+                assert_eq!(kind, "question");
+            }
+            _ => panic!("unexpected matter call"),
+        }
+        assert!(matches!(
+            call(
+                ControlTool::MatterPost,
+                &scope,
+                json!({"kind":"revision_request","body":"Fix it.","operation_id":"op-2"}),
+            ),
+            Err(ControlError::InvalidArguments)
+        ));
+        let submitted = call(
+            ControlTool::MatterSubmit,
+            &scope,
+            json!({"matter_id":"matter-host","short_summary":"Done.","operation_id":"op-3","report_body":"Report."}),
+        )
+        .unwrap();
+        assert!(matches!(
+            submitted,
+            ControlCall::MatterSubmit { matter_id, run_id, .. }
+                if matter_id == "matter-host" && run_id == "run-host"
+        ));
+    }
 }

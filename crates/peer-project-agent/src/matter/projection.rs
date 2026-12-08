@@ -137,7 +137,59 @@ fn row_summary(read: Option<&MatterRead<'_>>, doc: &Value) -> Result<Value> {
     if let Some(waiting) = waiting_on {
         summary["waitingOn"] = json!(waiting);
     }
+    attach_collaboration(read, id, doc, &mut summary)?;
     Ok(summary)
+}
+
+fn attach_collaboration(
+    read: Option<&MatterRead<'_>>,
+    id: &str,
+    doc: &Value,
+    target: &mut Value,
+) -> Result<()> {
+    if let Some(summary) = doc.get("diffSummary") {
+        target["diffSummary"] = summary.clone();
+    }
+    let Some(read) = read.filter(|_| !id.is_empty()) else {
+        if let Some(seq) = doc.get("latestSeq") {
+            target["latestSeq"] = seq.clone();
+        }
+        return Ok(());
+    };
+    match read.latest_matter_event_seq(id) {
+        Ok(seq) if seq > 0 => target["latestSeq"] = json!(seq),
+        _ => {
+            if let Some(seq) = doc.get("latestSeq") {
+                target["latestSeq"] = seq.clone();
+            }
+        }
+    }
+    let artifacts = read.latest_matter_artifacts(id)?;
+    let pointer = |kind: &str| {
+        artifacts
+            .iter()
+            .filter(|row| row.kind == kind)
+            .max_by_key(|row| (row.version, row.created_at.clone()))
+            .map(|row| {
+                json!({
+                    "kind": row.kind,
+                    "runId": row.run_id,
+                    "relativePath": row.relative_path,
+                    "sha256": row.sha256,
+                    "bytes": row.bytes,
+                })
+            })
+    };
+    if let Some(spec) = pointer("spec") {
+        target["specArtifact"] = spec;
+    }
+    if let Some(report) = pointer("report") {
+        target["latestReportArtifact"] = report;
+    }
+    if let Some(diff) = pointer("diff") {
+        target["latestDiffArtifact"] = diff;
+    }
+    Ok(())
 }
 
 impl MatterService {
@@ -259,6 +311,7 @@ impl MatterService {
             self.project_effective_review(read, &mut doc);
             let open_events = read.open_collaboration_events(&id)?;
             self.project_document(&mut doc, &runs, &open_events)?;
+            attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
             Ok(json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
@@ -449,10 +502,12 @@ impl MatterService {
         let (lifecycle, waiting_on) =
             peer_protocol::project_matter::derive_matter_lifecycle(doc, runs, open_events);
         doc["lifecycleState"] = json!(lifecycle);
-        match waiting_on {
-            Some(waiting) => doc["waitingOn"] = json!(waiting),
-            None => {
-                doc.as_object_mut().map(|fields| fields.remove("waitingOn"));
+        if !doc["waitingOn"].is_object() {
+            match waiting_on {
+                Some(waiting) => doc["waitingOn"] = json!(waiting),
+                None => {
+                    doc.as_object_mut().map(|fields| fields.remove("waitingOn"));
+                }
             }
         }
         Ok(())
