@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
@@ -56,4 +57,19 @@ test('catalog and setup form render an additional engine from its manifest', asy
   } finally {
     await vite.close();
   }
+});
+
+test('detail secondary actions live in the overflow menu', () => {
+  const engines = readFileSync(new URL('../renderer/src/settings/RuntimeEngines.tsx', import.meta.url), 'utf8');
+  const detail = readFileSync(new URL('../renderer/src/settings/RuntimeEngineDetail.tsx', import.meta.url), 'utf8');
+  assert.match(detail, /export function RuntimeDetailMenu/);
+  assert.match(detail, /aria-label=\{zh \? '更多操作'/);
+  assert.match(engines, /key: 'edit', label: zh \? '编辑配置'/);
+  assert.match(engines, /key: 'clone', label: zh \? '克隆账号'/);
+  assert.match(engines, /key: 'delete', label: zh \? '删除实例'/);
+  assert.match(engines, /设为新对话默认/);
+  assert.match(engines, /一键安装/);
+  assert.match(engines, /重新检测/);
+  assert.doesNotMatch(engines, /ui-button is-ghost[\s\S]{0,80}克隆账号/);
+  assert.doesNotMatch(engines, /ui-button is-ghost[\s\S]{0,80}删除实例/);
 });

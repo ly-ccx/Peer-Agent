@@ -122,14 +122,32 @@ function ProbeChecklist({ probe, busy, zh }: { probe?: RuntimeInstanceProbeResul
   </dl>;
 }
 
-export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, trigger, onClose, onSaved }: {
+function wizardDraft(row: RuntimeDirectoryEntry, entries: readonly RuntimeDirectoryEntry[], zh: boolean) {
+  const configured = entries.filter(entry => entry.source === 'configured' && entry.manifest.id === row.manifest.id);
+  const clone = configured.length > 0;
+  const initial = newRuntimeInstance(row.manifest, clone ? `account-${crypto.randomUUID()}` : row.instance.instanceId);
+  return {
+    ...initial,
+    displayName: clone ? `${row.manifest.displayName} · ${zh ? '账号' : 'Account'} ${configured.length + 1}` : initial.displayName,
+  };
+}
+
+/** Detail “一键安装” reuses this instance. A catalog preset still follows the wizard’s new-account rule. */
+function presetDraft(row: RuntimeDirectoryEntry, entries: readonly RuntimeDirectoryEntry[], zh: boolean) {
+  if (row.source !== 'configured') return wizardDraft(row, entries, zh);
+  const { instanceId, manifestId, displayName, enabled, authMode, binaryPath, configDir, launchArgs, idleReleaseMinutes } = row.instance;
+  return { instanceId, manifestId, displayName, enabled, authMode, binaryPath, configDir, launchArgs, idleReleaseMinutes };
+}
+
+export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, trigger, onClose, onSaved, preset }: {
   catalog: readonly RuntimeDirectoryEntry[]; entries: readonly RuntimeDirectoryEntry[]; checking: ReadonlySet<string>;
   revision: number; zh: boolean; trigger: RefObject<HTMLButtonElement | null>; onClose: () => void; onSaved: (id: string) => void;
+  preset?: RuntimeDirectoryEntry;
 }) {
   const defaultLabelId = useId();
-  const [step, setStep] = useState<Step>(1);
-  const [selected, setSelected] = useState<RuntimeDirectoryEntry>();
-  const [draft, setDraft] = useState<RuntimeInstanceSettings>();
+  const [step, setStep] = useState<Step>(preset ? 2 : 1);
+  const [selected, setSelected] = useState<RuntimeDirectoryEntry | undefined>(preset);
+  const [draft, setDraft] = useState<RuntimeInstanceSettings | undefined>(preset ? presetDraft(preset, entries, zh) : undefined);
   const [baseRevision, setBaseRevision] = useState(revision);
   const [saved, setSaved] = useState<RuntimeInstanceSettings>();
   const [probe, setProbe] = useState<RuntimeInstanceProbeResult>();
@@ -163,13 +181,7 @@ export function AddRuntimeWizard({ catalog, entries, checking, revision, zh, tri
 
   function choose(row: RuntimeDirectoryEntry, quick = false) {
     if (!quick && draft?.manifestId === row.manifest.id) { setStep(2); return; }
-    const configured = entries.filter(entry => entry.source === 'configured' && entry.manifest.id === row.manifest.id);
-    const clone = configured.length > 0;
-    const initial = newRuntimeInstance(row.manifest, clone ? `account-${crypto.randomUUID()}` : row.instance.instanceId);
-    const next = {
-      ...initial,
-      displayName: clone ? `${row.manifest.displayName} · ${zh ? '账号' : 'Account'} ${configured.length + 1}` : initial.displayName,
-    };
+    const next = wizardDraft(row, entries, zh);
     setSelected(row);
     setDraft(next);
     setBaseRevision(revision);
