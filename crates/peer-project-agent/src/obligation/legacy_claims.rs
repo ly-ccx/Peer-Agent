@@ -101,104 +101,145 @@ pub(super) fn stopped_calls(home: &Path, plan: &Value) -> Option<BTreeSet<String
 }
 
 impl ExecutionObligationService<'_> {
-    /// The user panel uses a claim from the failed tool as its anchor. Build
-    /// the card from current host facts, including any other stale protections
-    /// on the same directory. The card still requires a separate confirmation.
+    /// Dead legacy/unproven directory claims are host-settled: Bot or Desktop may
+    /// request release, and the host issues the closure without a user_panel card.
+    /// Unknown live effects still refuse closeClaimAvailable and stay protected.
     pub async fn request_legacy_claim_closure(
         &self,
         workspace_id: &str,
         parent_conversation_id: &str,
         claim_id: &str,
     ) -> Result<Value, ProjectError> {
-        let store = ExecutionResourceStore::open_existing(self.data_home)
-            .map_err(|err| ProjectError::code(err.code()))?;
-        let anchor = lookup(&store, workspace_id, claim_id)
-            .filter(is_unproven)
-            .ok_or_else(|| ProjectError::code("claim_not_found"))?;
-        let active = store
-            .snapshot()
-            .map_err(|err| ProjectError::code(err.code()))?;
-        let mut candidates: Vec<_> = active
-            .iter()
-            .filter(|claim| {
-                claim["workspaceId"] == workspace_id
-                    && claim["resourceRef"] == anchor["resourceRef"]
-                    && claim["state"] == "reconciling"
-                    && is_unproven(claim)
-            })
-            .collect();
-        candidates.sort_by_key(|claim| {
-            (
-                claim["claimId"] != claim_id,
-                claim["updatedAt"].as_str().unwrap_or(""),
-                claim["claimId"].as_str().unwrap_or(""),
-            )
-        });
-        let coord_state = self.coordination.read_state(workspace_id)?;
-        let plans = self.supervisor.list_workspace_plans(workspace_id);
-        let plans: HashMap<_, _> = plans
-            .iter()
-            .filter(|plan| {
-                plan["delegationOrigin"]["parentConversationId"] == parent_conversation_id
-            })
-            .filter_map(|plan| Some((plan["planId"].as_str()?, plan)))
-            .collect();
-        let mut items = Vec::new();
-        for claim in candidates {
-            let Some(plan) = claim["execution"]["planId"]
-                .as_str()
-                .and_then(|id| plans.get(id))
-            else {
-                continue;
-            };
-            if !matches_plan(claim, plan) {
-                continue;
+        let anchor = {
+            let store = ExecutionResourceStore::open_existing(self.data_home)
+                .map_err(|err| ProjectError::code(err.code()))?;
+            lookup(&store, workspace_id, claim_id)
+                .filter(is_unproven)
+                .ok_or_else(|| ProjectError::code("claim_not_found"))?
+        };
+        let resource_ref = anchor["resourceRef"].clone();
+        let mut released = 0u64;
+        let mut last: Option<Value> = None;
+        loop {
+            let store = ExecutionResourceStore::open_existing(self.data_home)
+                .map_err(|err| ProjectError::code(err.code()))?;
+            let active = store
+                .snapshot()
+                .map_err(|err| ProjectError::code(err.code()))?;
+            let mut candidates: Vec<_> = active
+                .iter()
+                .filter(|claim| {
+                    claim["workspaceId"] == workspace_id
+                        && claim["resourceRef"] == resource_ref
+                        && claim["state"] == "reconciling"
+                        && is_unproven(claim)
+                })
+                .collect();
+            candidates.sort_by_key(|claim| {
+                (
+                    claim["claimId"] != claim_id,
+                    claim["updatedAt"].as_str().unwrap_or(""),
+                    claim["claimId"].as_str().unwrap_or(""),
+                )
+            });
+            let coord_state = self.coordination.read_state(workspace_id)?;
+            // Prefer the live session index, but still open the Plan file for a
+            // cancelled legacy claim when the index no longer lists it. Production
+            // protections outlive the session projection.
+            let listed: HashMap<String, Value> = self
+                .supervisor
+                .list_workspace_plans(workspace_id)
+                .into_iter()
+                .filter(|plan| {
+                    plan["delegationOrigin"]["parentConversationId"] == parent_conversation_id
+                })
+                .filter_map(|plan| Some((plan["planId"].as_str()?.to_owned(), plan)))
+                .collect();
+            let mut items = Vec::new();
+            let mut loaded = HashMap::<String, Value>::new();
+            for claim in candidates {
+                let Some(plan_id) = claim["execution"]["planId"].as_str() else {
+                    continue;
+                };
+                let plan = if let Some(plan) = listed.get(plan_id).or_else(|| loaded.get(plan_id)) {
+                    plan.clone()
+                } else if let Ok(plan) = self.supervisor.read_plan(plan_id) {
+                    if plan["delegationOrigin"]["parentConversationId"] != parent_conversation_id {
+                        continue;
+                    }
+                    loaded.insert(plan_id.to_owned(), plan.clone());
+                    plan
+                } else {
+                    continue;
+                };
+                if !matches_plan(claim, &plan) {
+                    continue;
+                }
+                let proof = self.live_proof_for_plan(&plan, &coord_state).await;
+                let item = self.build_item_view(&plan, &coord_state, Some(&proof));
+                if item["closeClaimAvailable"] != true
+                    || item["resource"]["claimId"] != claim["claimId"]
+                    || !super::host_may_issue_claim_closure(&item)
+                {
+                    continue;
+                }
+                items.push(json!({
+                    "obligationId": item["obligationId"],
+                    "sessionId": item["sessionId"],
+                    "operationId": item["operationId"],
+                    "evidenceRevision": item["evidenceRevision"],
+                    "actions": ["close_claim", "acknowledge_unknown"],
+                }));
+                if items.len() == 20 {
+                    break;
+                }
             }
-            let proof = self.live_proof_for_plan(plan, &coord_state).await;
-            let item = self.build_item_view(plan, &coord_state, Some(&proof));
-            if item["closeClaimAvailable"] != true
-                || item["resource"]["claimId"] != claim["claimId"]
-            {
-                continue;
+            if items.is_empty() {
+                break;
             }
-            items.push(json!({
-                "obligationId": item["obligationId"],
-                "sessionId": item["sessionId"],
-                "operationId": item["operationId"],
-                "evidenceRevision": item["evidenceRevision"],
-                "actions": ["close_claim", "acknowledge_unknown"],
-            }));
-            if items.len() == 20 {
+            let requested = self
+                .request_authorization(workspace_id, parent_conversation_id, &items)
+                .await?;
+            if requested["ok"] != true {
+                return Ok(requested);
+            }
+            // request_authorization host-issues safe close_claim grants.
+            let batch = requested["releasedCount"].as_u64().unwrap_or_else(|| {
+                requested["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row["result"] == "applied")
+                    .count() as u64
+            });
+            released += batch;
+            last = Some(requested);
+            if items.len() < 20 || batch == 0 {
                 break;
             }
         }
-        if items.is_empty() {
-            return Err(ProjectError::code(if anchor["state"] == "released" {
-                "claim_already_released"
-            } else {
-                "claim_not_closeable"
-            }));
+        if released == 0 {
+            let fresh = ExecutionResourceStore::open_existing(self.data_home)
+                .ok()
+                .and_then(|store| lookup(&store, workspace_id, claim_id));
+            return Err(ProjectError::code(
+                if fresh
+                    .as_ref()
+                    .is_some_and(|claim| claim["state"] == "released")
+                {
+                    "claim_already_released"
+                } else {
+                    "claim_not_closeable"
+                },
+            ));
         }
-        if let Some(grant) = self
-            .pending_grants(workspace_id, Some(parent_conversation_id))
-            .into_iter()
-            .find(|grant| {
-                grant["items"].as_array().is_some_and(|pending| {
-                    pending.len() == items.len()
-                        && items.iter().all(|item| {
-                            pending.iter().any(|row| {
-                                ["sessionId", "operationId", "evidenceRevision", "actions"]
-                                    .iter()
-                                    .all(|field| row[*field] == item[*field])
-                            })
-                        })
-                })
-            })
-        {
-            return Ok(json!({"ok": true, "grantId": grant["grantId"], "status": "pending"}));
+        let mut out = last.unwrap_or_else(|| json!({ "ok": true }));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("status".into(), json!("released"));
+            obj.insert("releasedCount".into(), json!(released));
         }
-        self.request_authorization(workspace_id, parent_conversation_id, &items)
-            .await
+        Ok(out)
     }
 }
 

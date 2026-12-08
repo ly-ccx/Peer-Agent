@@ -811,7 +811,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "request_obligation_authorization",
                 "local.delegation.request_obligation_authorization",
-                "Request a user-confirmed authorization grant to retire/restore execution follow-up or close an unsettled claim.",
+                "Request host authorization to retire/restore execution follow-up or close an unsettled claim. Proven-dead legacy close_claim may be host-issued without a user card.",
                 json!({
                     "type": "object",
                     "required": ["items"],

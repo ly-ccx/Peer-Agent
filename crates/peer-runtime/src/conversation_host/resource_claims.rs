@@ -355,7 +355,7 @@ impl Host<'_> {
             outcome.output = json!({"resourceConflict": blocker});
             if legacy_stop {
                 outcome.output["message"] = json!(
-                    "An older task is still protecting this directory because its stop was never confirmed. Nothing was dispatched. Inspect the claimId in obligationIds with inspect_execution_obligation. The user can select Review workspace protection in Desktop to review and authorize release."
+                    "旧任务仍在保护该目录，因其停止从未确认。本次未派发。请用 inspect_execution_obligation 查看 obligationIds 中的 claimId，再请求 close_claim；宿主会对已证明死亡、无活句柄的占用自行签发闭包并释放目录。Desktop「核查工作区保护」仅作诊断兜底。"
                 );
             }
             return Ok((outcome, None, false));
