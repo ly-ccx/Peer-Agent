@@ -32,12 +32,27 @@
 .bot-composer-bar .bot-model-toolbar .bot-model-control,
 .bot-composer-bar .bot-model-toolbar .bot-model-picker,
 .bot-composer-bar .bot-model-toolbar .model-selection-trigger {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
   flex: none;
   width: max-content;
   min-width: max-content;
   max-width: 100%;
 }
-.bot-composer-bar .bot-model-toolbar .pa-cascading-value,
+.bot-composer-bar .bot-model-toolbar .pa-cascading-value {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  flex: none;
+  width: max-content;
+  max-width: none;
+  min-width: max-content;
+  overflow: visible;
+  text-overflow: clip;
+}
 .bot-composer-bar .bot-model-toolbar .model-selection-trigger-label {
   flex: none;
   width: max-content;
@@ -45,6 +60,13 @@
   min-width: max-content;
   overflow: visible;
   text-overflow: clip;
+  line-height: 1;
+}
+.bot-composer-bar .bot-model-toolbar .model-selection-trigger-effort,
+.bot-composer-bar .bot-model-toolbar .pa-cascading-caret {
+  flex: none;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .bot-composer-bar .bot-model-control-row { gap: 2px; }
 .bot-runtime-lock { color: var(--graphite-mute); flex: none; }
@@ -63,23 +85,47 @@
   .bot-composer-bar .bot-access-picker .pa-dropdown-caret,
   .bot-composer-bar .bot-branch-ref,
   .bot-composer-bar .bot-branch-dot { display: none; }
+  /* Name, effort, and caret stay on one baseline. Only the name ellipsizes. */
   .bot-composer-bar .bot-model-toolbar .bot-model-control,
   .bot-composer-bar .bot-model-toolbar .bot-model-picker,
-  .bot-composer-bar .bot-model-toolbar .model-selection-trigger {
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger,
+  .bot-composer-bar .bot-model-control-row {
+    display: inline-flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
     flex: 1 1 auto;
     width: auto;
     min-width: 0;
     max-width: 100%;
   }
-  .bot-composer-bar .bot-model-toolbar .pa-cascading-value,
-  .bot-composer-bar .bot-model-toolbar .model-selection-trigger-label {
-    display: block;
-    flex: 1 1 auto;
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger > .pa-cascading-value {
+    display: inline-flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    flex: 0 1 auto;
     width: auto;
     min-width: 0;
-    max-width: 9rem;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: clip;
+    white-space: nowrap;
+  }
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger > .pa-cascading-value > .model-selection-trigger-label {
+    flex: 0 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1;
+  }
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger .model-selection-trigger-effort,
+  .bot-composer-bar .bot-model-toolbar .model-selection-trigger > .pa-cascading-caret {
+    flex: none;
+    flex-shrink: 0;
     white-space: nowrap;
   }
   .bot-composer-actions > button { flex: none; }
