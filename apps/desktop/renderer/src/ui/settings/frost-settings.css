@@ -1,10 +1,12 @@
 /* Frost settings: paper groups and A × G sidebar/control hierarchy. */
-.settings-page { --settings-panel-max-width: 920px; --settings-group-inset: 18px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
+.settings-page { --settings-panel-max-width: none; --settings-group-inset: 18px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
 .settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); }
-.settings-content { --settings-panel-max-width: 920px; --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
-.settings-content > :is(.general-panel, .appearance-panel, .system-instructions-panel, .llm-settings-panel, .settings-panel, .remote-access-panel, .settings-provider-page) {
-  width: 100%; max-width: var(--settings-panel-max-width); margin: 0 auto;
-  box-sizing: border-box; padding: 32px 32px 28px; gap: 18px;
+.settings-content { --settings-panel-max-width: none; --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
+.settings-content > * {
+  box-sizing: border-box; width: 100%; max-width: none; margin: 0; padding: 28px 32px 36px;
+}
+.settings-content > :is(.general-panel, .appearance-panel, .system-instructions-panel, .personalization-panel, .settings-panel, .model-routing-panel, .settings-flat-page, .security-page-group, .usage-settings, .llm-settings-panel, .remote-access-panel, .settings-provider-page) {
+  box-sizing: border-box; width: 100%; max-width: none; margin: 0; padding: 28px 32px 36px;
 }
 .settings-content > .settings-panel { display: flex; flex-direction: column; }
 .settings-content .settings-panel__header { flex-wrap: wrap; }
@@ -15,8 +17,8 @@
   margin: 0; color: var(--graphite-base); font-family: var(--font-sans);
   font-size: 1.875rem; font-weight: 600; line-height: 1.3; letter-spacing: -.04em;
 }
-.settings-content :is(.general-panel-header p, .frost-page-heading p, .model-routing-header p, .settings-panel__header p, .remote-access-panel > header p) {
-  margin: 6px 0 0; color: var(--settings-help-color); font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55;
+.settings-content :is(.general-panel-header p, .frost-page-heading p, .model-routing-header p, .settings-panel__header p, .shortcuts-panel__header p, .appearance-panel-header p, .usage-page-heading p, .remote-access-panel > header p, .security-page > header p) {
+  margin: 6px 0 0; max-width: 60ch; color: var(--settings-help-color); font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55;
 }
 .frost-settings-group {
   display: flex; flex-direction: column; min-width: 0; margin: 0;
@@ -30,7 +32,7 @@
   margin: 0; color: var(--graphite-soft); font-family: var(--font-sans);
   font-size: 13px; font-weight: 600; line-height: 1.4;
 }
-.frost-settings-group > .frost-group-heading p { margin: 4px 0 0; color: var(--settings-help-color, var(--graphite-soft)); font-size: var(--settings-help-size, .8125rem); font-weight: 400; line-height: 1.55; }
+.frost-settings-group > .frost-group-heading p { margin: 4px 0 0; max-width: 60ch; color: var(--settings-help-color, var(--graphite-soft)); font-size: var(--settings-help-size, .8125rem); font-weight: 400; line-height: 1.55; }
 .frost-group-content { min-width: 0; }
 .settings-content .general-card { margin: 0; padding: 0; }
 .settings-content .general-setting-row {
@@ -39,6 +41,7 @@
   border: 0; border-radius: var(--ui-radius-row);
 }
 .settings-content .general-setting-row:hover { background: var(--control-fill); }
+.settings-content .general-setting-row > :last-child { justify-self: end; }
 .settings-content .general-setting-copy h3 { margin: 0; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
 .settings-content .general-setting-copy p { margin: 3px 0 0; font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 .settings-content .general-language-select { width: 100%; min-width: 0; }
@@ -103,7 +106,7 @@
 .settings-content .llm-fallback-vision-copy strong { font-size: .875rem; font-weight: 500; }
 .settings-content .llm-fallback-vision-copy p { font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 @container settings (max-width: 760px) {
-  .settings-content > :is(.general-panel, .appearance-panel, .system-instructions-panel, .llm-settings-panel, .settings-panel, .remote-access-panel, .settings-provider-page) { padding: 24px 20px; }
+  .settings-content > * { padding: 24px 20px 28px; }
   .settings-content .general-setting-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .settings-content .general-language-select { max-width: 320px; }
   .settings-content .general-quiet-controls { justify-content: flex-start; }
@@ -111,7 +114,11 @@
 }
 @media (prefers-reduced-transparency: reduce) { .settings-nav { background: var(--chrome-raised); backdrop-filter: none; } }
 
-.settings-content > .settings-provider-page .llm-settings-panel { padding: 0; max-width: none; margin: 18px 0 0; }
+.settings-content > .settings-provider-page .llm-settings-panel,
+.settings-content > .security-page-group > .security-page,
+.settings-content .security-page-group :is(.general-panel, .settings-flat-page, .remote-access-panel) {
+  padding: 0; max-width: none; margin: 0;
+}
 
 
 :is(.pa-dropdown-menu, .pa-cascading-menu-panel, .pa-cascading-submenu, .reasoning-effort-panel) { border-radius: var(--ui-radius-modal); box-shadow: var(--shadow-popover); }
@@ -148,14 +155,20 @@ html[data-vibrancy='true'] .settings-content {
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
 }
 
-/* The paper itself supplies the only outer edge on the streamlined settings pages.
-   Reading width stays on the content token: settings-page.css later sets 1040px on .settings-page. */
+/* The paper fills the sheet. Only description paragraphs keep a 60ch measure. */
 .settings-content > .settings-flat-page {
   box-sizing: border-box;
   width: 100%;
-  max-width: var(--settings-panel-max-width, 920px);
-  margin-inline: auto;
-  padding: 28px 36px 40px;
+  max-width: none;
+  margin: 0;
+  padding: 28px 32px 36px;
+  gap: 24px;
+}
+.settings-content > :is(.general-panel, .system-instructions-panel, .personalization-panel, .llm-runtime-engines).settings-flat-page {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 28px 32px 36px;
   gap: 24px;
 }
 .settings-content .settings-flat-page .frost-page-heading h1,

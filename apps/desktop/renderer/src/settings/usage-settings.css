@@ -3,10 +3,10 @@
   flex-direction: column;
   gap: 18px;
   width: 100%;
-  max-width: 1040px;
+  max-width: none;
   min-height: 100%;
-  margin: 0 auto;
-  padding: 22px 26px 18px;
+  margin: 0;
+  padding: 28px 32px 36px;
   color: var(--graphite-base);
   font-family: var(--font-sans);
   font-size: 12px;

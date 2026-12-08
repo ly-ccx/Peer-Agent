@@ -6,10 +6,9 @@
   gap: var(--space-5);
   box-sizing: border-box;
   width: 100%;
-  max-width: var(--settings-panel-max-width);
-  margin: 0 auto;
-  padding: var(--space-6);
-  padding-top: 52px;
+  max-width: none;
+  margin: 0;
+  padding: 28px 32px 36px;
 }
 
 .model-routing-header h2 {
