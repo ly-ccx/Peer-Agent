@@ -1,3 +1,4 @@
+import type { ModelRoutingPreview, ModelRoutingView } from '@peer-agent/protocol';
 import type { DaemonRemoteAccessRpc, DaemonRemoteAccessFailure } from '@peer-agent/protocol';
 import type { RuntimeInstallProgress, RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
 import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
@@ -314,42 +315,15 @@ export interface UsageStatsSnapshot {
 /** 设置页「模型分工」。真相在 main 的 settings.modelRouting，这里只是投影。 */
 export type ModelRoutingProviderOption = ModelRoutingMenuOption;
 
-export interface ModelRoutingView {
-  readonly routing: {
-    readonly tiers: Partial<Record<ModelTier, ModelTierBinding>>;
-    readonly roles: Partial<Record<ModelRole, RoleSetting>>;
-    readonly verifierPreferDifferentFamily: boolean;
-    readonly dailySpendCapUsd?: number;
-    readonly roleSpendCaps?: Partial<Record<ModelRole, number>>;
-  };
-  readonly providers: readonly ModelRoutingProviderOption[];
-  readonly singleModel: boolean;
-}
+export type { ModelRoutingPreview, ModelRoutingPreviewRow, ModelRoutingView } from '@peer-agent/protocol';
 
 export interface ModelRoutingPatch {
   readonly tiers?: Partial<Record<ModelTier, ModelTierBinding>>;
-  readonly roles?: Partial<Record<ModelRole, RoleSetting>>;
+  /** Null removes the explicit role setting so the default applies. */
+  readonly roles?: Partial<Record<ModelRole, RoleSetting | null>>;
   readonly verifierPreferDifferentFamily?: boolean;
   readonly dailySpendCapUsd?: number;
   readonly roleSpendCaps?: Partial<Record<ModelRole, number | null>>;
-}
-
-export interface ModelRoutingPreviewRow {
-  readonly role: ModelRole;
-  readonly ok: boolean;
-  readonly modelProviderId: string | null;
-  readonly reasoningEffort?: string | null;
-  readonly fastMode?: boolean | null;
-  readonly label: string;
-  readonly source: string | null;
-  readonly missing: string | null;
-  readonly reason: string | null;
-  readonly spendExceeded: boolean;
-  readonly sameFamilyAsWorker: boolean | null;
-}
-
-export interface ModelRoutingPreview extends ModelRoutingView {
-  readonly resolutions: readonly ModelRoutingPreviewRow[];
 }
 
 /** 请求日志按天聚合（Token 热力图 / 趋势，对应 main `usage:daily`）。 */

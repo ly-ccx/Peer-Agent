@@ -1,469 +1,334 @@
+import { useEffect, useId, useState, type ReactNode } from 'react';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import {
+  PEER_ROUTING_RUNTIME, isModelReasoningEffort, isPeerOnlyRoutingRole, modelSupportsFastMode, tierRoutingTargets,
+  type ModelRole, type ModelTier, type RoleSetting, type RoutingRuntimeOption, type RoutingTargetBinding,
+} from '@peer-agent/protocol';
+import { clientApi } from '../../../clientApi';
+import type { ModelRoutingPatch, ModelRoutingPreview, ModelRoutingPreviewRow } from '../../../preload/contracts/bootstrapPreloadApi';
+import { Switch } from '../../../ui/boolean-controls';
 import { useEditableResource } from '../../../ui/forms/useEditableResource';
 import { useUnsavedChanges } from '../../../ui/forms/UnsavedChanges';
-import { ModelRoutingFeedback } from './ModelRoutingFeedback';
-import { readRoutingDraft, editRoutingDraft, routingDraftPatch, type RoutingDraft } from './routingDraft';
-import type { I18nRuntime } from '@peer-agent/i18n';
-import { isModelReasoningEffort, routingParameters, type RoleSetting } from '@peer-agent/protocol';
-import { effortLabel } from '../../../chat/state/preferences';
-import { useEffect, useId, useState } from 'react';
-import { clientApi } from '../../../clientApi';
-import type {
-  ModelRoutingPatch,
-  ModelRoutingPreview,
-  ModelRoutingPreviewRow,
-  ModelRoutingProviderOption,
-} from '../../../preload/contracts/bootstrapPreloadApi';
-import { Switch } from '../../../ui/boolean-controls';
 import { PeerIcon, type PeerIconName } from '../../../ui/icons';
-import { SettingsGroup } from '../../../ui/settings/SettingsGroup';
-import { ModelPicker } from '../../../ui/model-picker/ModelPicker';
-import { selectionGroupsFromMenuGroups } from '../../../ui/model-picker/modelSelection';
 import { Dropdown } from '../Dropdown';
+import { ModelRoutingFeedback } from './ModelRoutingFeedback';
+import { RoutingTargetLabel, RoutingTargetPicker, routingEffortLabel } from './RoutingTargetPicker';
+import { MODEL_ROLES, MODEL_TIERS, roleTranslationKey, tierTranslationKey } from './modelRoutingPanelState';
+import { editRoutingDraft, readRoutingDraft, routingDraftPatch, type RoutingDraft } from './routingDraft';
 import './model-routing.css';
-import { RoutingParameterFields } from './RoutingParameterFields';
-import {
-  MODEL_ROLES,
-  MODEL_TIERS,
-  changeTierCandidates,
-  compatibleRoleRoute,
-  isEssentialRole,
-  isRoutingReadOnly,
-  moveListItem,
-  optionRejectReason,
-  reasonTranslationKey,
-  roleTranslationKey,
-  routingMenuGroups,
-  routingParameterCandidates,
-  setRoutingReasoning,
-  tierTranslationKey,
-  validateAutoPool,
-  withoutId,
-  type ModelRoleName,
-  type ModelTierName,
-  type RoutingModelOption,
-} from './modelRoutingPanelState';
 
-function asOptions(providers: readonly ModelRoutingProviderOption[]): RoutingModelOption[] {
-  return providers.map((provider) => ({
-    id: provider.id,
-    label: provider.label,
-    providerName: provider.providerName,
-    groupId: provider.groupId,
-    model: provider.model,
-    authMethod: provider.authMethod,
-    supportsVision: provider.supportsVision,
-    supportsTools: provider.supportsTools,
-    supportsStructured: provider.supportsStructured,
-    contextTokens: provider.contextTokens,
-    reasoningEffortLevels: provider.reasoningEffortLevels,
-    defaultReasoningEffort: provider.defaultReasoningEffort,
-  }));
-}
-
-function rolePatch(role: ModelRoleName, setting: NonNullable<ModelRoutingPatch['roles']>[ModelRoleName]): ModelRoutingPatch {
-  const roles: NonNullable<ModelRoutingPatch['roles']> = {};
-  if (setting) roles[role] = setting;
-  return { roles };
-}
-
-
-const TIER_META: Record<ModelTierName, { readonly icon: PeerIconName; readonly zh: string; readonly en: string }> = {
-  strong: { icon: 'agentSpark', zh: '深度推理、复杂编码与关键决策', en: 'Deep reasoning, complex coding & key decisions' },
-  fast: { icon: 'bolt', zh: '低延迟交互与快速响应任务', en: 'Low-latency interaction & rapid tasks' },
-  economy: { icon: 'agentLeaf', zh: '轻量后台整理与高性价比调用', en: 'Lightweight background work & cost efficiency' },
-  vision: { icon: 'image', zh: '识图、界面审查与视觉核验', en: 'Image understanding & visual verification' },
+const TIER_INFO: Record<ModelTier, { icon: PeerIconName; zh: string; en: string }> = {
+  strong: { icon: 'agentSpark', zh: '深度推理、复杂编码与关键决策', en: 'Deep reasoning, complex coding and key decisions' },
+  fast: { icon: 'bolt', zh: '低延迟交互与快速响应任务', en: 'Low latency and rapid responses' },
+  economy: { icon: 'agentLeaf', zh: '轻量后台整理与高性价比调用', en: 'Lightweight work and cost efficiency' },
+  vision: { icon: 'image', zh: '识图、界面审查与视觉核验', en: 'Image understanding and visual verification' },
 };
 
+const ROLE_INFO: Record<ModelRole, [string, string, string, string]> = {
+  project_agent: ['主对话（新会话默认）', 'New conversations', '处理主对话、意图澄清与任务编排', 'Main conversation, clarification and delegation'],
+  session_worker: ['子任务执行', 'Task worker', '执行委托的代码修改、命令与交付任务', 'Implements changes and completes delegated tasks'],
+  explorer: ['代码与资料探索', 'Code and research explorer', '浏览项目、搜索资料并收集线索', 'Explores the project and gathers information'],
+  verifier: ['独立复核', 'Independent verification', '检查执行结果、验证证据与质量', 'Checks results, evidence and quality'],
+  visual_verifier: ['视觉核验', 'Visual verification', '核验截图、界面布局与视觉差异', 'Checks screenshots, layouts and visual differences'],
+  memory_curator: ['记忆整理', 'Memory curation', '从近期工作提炼可复用的记忆', 'Records reusable knowledge from recent work'],
+  compactor: ['上下文压缩', 'Context compaction', '压缩过长的上下文，保留关键信息', 'Condenses long context and preserves key details'],
+  objective_probe: ['进度探针', 'Progress probe', '检查目标进展与是否需要跟进', 'Checks progress and identifies follow-ups'],
+  input_predictor: ['输入联想', 'Input suggestions', '预测用户可能想继续输入的内容', 'Suggests likely continuations as you type'],
+};
+
+const AGENT_ROLES = MODEL_ROLES.filter((role) => !isPeerOnlyRoutingRole(role));
+const BACKGROUND_ROLES = MODEL_ROLES.filter(isPeerOnlyRoutingRole);
+
+function resolvedTarget(row?: ModelRoutingPreviewRow): RoutingTargetBinding | undefined {
+  if (!row?.ok) return undefined;
+  return {
+    runtimeId: row.runtimeId || PEER_ROUTING_RUNTIME,
+    modelId: row.modelId || row.modelProviderId || undefined,
+    reasoningEffort: isModelReasoningEffort(row.reasoningEffort) ? row.reasoningEffort : undefined,
+    fastMode: row.fastMode === true,
+  };
+}
+
 export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
+  const zh = i18n.locale.startsWith('zh');
   const [preview, setPreview] = useState<ModelRoutingPreview | null>(null);
-  const [saveErrorKey, setSaveErrorKey] = useState<'modelRouting.fastUnsupported' | 'modelRouting.reasoningInvalid'>();
-  const [selectionError, setSelectionError] = useState(false);
   const [previewError, setPreviewError] = useState(false);
+  const [saveDetail, setSaveDetail] = useState<'modelRouting.fastUnsupported' | 'modelRouting.reasoningInvalid'>();
   const [previewVersion, setPreviewVersion] = useState(0);
+  const [backgroundOpen, setBackgroundOpen] = useState(true);
   const preferLabelId = useId();
   const form = useEditableResource<RoutingDraft | null>('settings.model-routing', null, {
     read: async () => readRoutingDraft(await clientApi.modelRoutingGet()),
     write: async (draft, saved) => {
-      setSaveErrorKey(undefined);
-      setSelectionError(false);
       if (!draft || !saved) throw Error('NOT_LOADED');
+      setSaveDetail(undefined);
       try {
         return readRoutingDraft(await clientApi.modelRoutingUpdate(routingDraftPatch(draft, saved)));
-      } catch (failure) {
-        const message = String(failure);
-        if (message.includes('INVALID_FAST_MODE')) setSaveErrorKey('modelRouting.fastUnsupported');
-        else if (message.includes('INVALID_REASONING_EFFORT')) setSaveErrorKey('modelRouting.reasoningInvalid');
-        throw failure;
+      } catch (error) {
+        if (String(error).includes('INVALID_FAST_MODE')) setSaveDetail('modelRouting.fastUnsupported');
+        if (String(error).includes('INVALID_REASONING_EFFORT')) setSaveDetail('modelRouting.reasoningInvalid');
+        throw error;
       }
     },
   });
-  const discard = () => { setSelectionError(false); setSaveErrorKey(undefined); form.reset(); };
-  useUnsavedChanges({ dirty: form.dirty, busy: form.saving, save: form.save, discard });
+  useUnsavedChanges({ dirty: form.dirty, busy: form.saving, save: form.save, discard: form.reset });
   useEffect(() => {
+    if (!form.saved) return;
     let live = true;
-    setPreview(null);
     setPreviewError(false);
-    void clientApi.modelRoutingPreview().then(result => { if (live) { setPreview(result); setPreviewError(false); } }).catch(() => { if (live) setPreviewError(true); });
+    void clientApi.modelRoutingPreview().then((result) => {
+      if (live) setPreview(result);
+    }).catch(() => {
+      if (live) setPreviewError(true);
+    });
     return () => { live = false; };
   }, [form.saved, previewVersion]);
-  const view = form.draft ? { ...form.draft.view, providers: form.saved?.view.providers ?? form.draft.view.providers } : null;
-  async function save(partial: ModelRoutingPatch) {
-    if (!form.draft || form.saving || !view || isRoutingReadOnly(view.providers.length)) return;
-    setSelectionError(false); form.edit(editRoutingDraft(form.draft, partial)); await form.save();
-  }
-  const feedback = <ModelRoutingFeedback i18n={i18n}
-    form={view ? form : { ...form, loading: !form.readError }}
-    saveDetail={saveErrorKey ? i18n.t(saveErrorKey) : undefined}
-    selectionError={selectionError ? i18n.t('modelRouting.poolInvalid') : undefined}
-    previewError={Boolean(view) && previewError}
-    onReload={form.reload} onRetry={form.save} onDiscard={discard}
-    onRetryPreview={() => setPreviewVersion(value => value + 1)} />;
-  if (!view) return <div className="settings-panel model-routing-panel">{feedback}</div>;
 
-  const options = asOptions(view.providers);
-  const readOnly = form.loading || form.saving || isRoutingReadOnly(options.length);
-  const resolutionFor = (role: string) => preview?.resolutions.find((row) => row.role === role);
-  const saveRoleRoute = (role: ModelRoleName, setting: RoleSetting) =>
-    save(rolePatch(role, compatibleRoleRoute(setting, view.routing.tiers, options, role)));
+  const view = form.draft?.view;
+  const runtimes: readonly RoutingRuntimeOption[] = view?.runtimes ?? [{
+    instanceId: PEER_ROUTING_RUNTIME, displayName: 'Peer Core', manifestId: 'peer', kind: 'peer',
+    subtitle: 'Peer', ready: Boolean(view?.providers.length),
+    models: (view?.providers ?? []).map((provider) => ({
+      ...provider, family: provider.groupId, supportsFastMode: modelSupportsFastMode(provider),
+    })),
+  }];
+  const readOnly = form.loading || form.saving;
+  const save = (patch: ModelRoutingPatch) => {
+    if (!form.draft || readOnly) return;
+    form.edit(editRoutingDraft(form.draft, patch));
+    void form.save();
+  };
+  const saveTier = (tier: ModelTier, primaryTarget: RoutingTargetBinding, fallbackTargets: readonly RoutingTargetBinding[]) =>
+    save({ tiers: { [tier]: { ...view?.routing.tiers[tier], primaryTarget, fallbackTargets } } });
 
-  return (
-    <div className="settings-panel model-routing-panel">
-      <header className="model-routing-header">
-        <h2>{i18n.t('modelRouting.title')}</h2>
-        <p>{i18n.locale.startsWith('zh') ? '按工作角色选择默认档位。首选模型不可用时，会依次尝试该档位的回退模型。' : 'Choose a default tier for each role. If the first model is unavailable, the next model in that tier is tried.'}</p>
-      </header>
-      {options.length === 1 ? <p className="model-routing-banner">{i18n.t('modelRouting.singleModel')}</p> : null}
-      {options.length === 0 ? <p className="model-routing-banner">{i18n.t('modelRouting.noModel')}</p> : null}
-      {feedback}
-
-      <SettingsGroup className="model-routing-card" title={i18n.t('modelRouting.tiers')}>
-        <div className="model-routing-tier-grid">
+  return <div className="model-routing-panel settings-flat-page">
+    <header className="routing-page-head">
+      <div>
+        <h1>{i18n.t('modelRouting.title')}</h1>
+        <p>{zh
+          ? '为每个工作档位和 Agent 角色统一指定「执行引擎 · 对应模型 · 思考力度」。首选不可用时，按备选顺序自动回退。'
+          : 'Choose the engine, model and reasoning effort for each tier and role. When a target is unavailable, alternatives are tried in order.'}</p>
+      </div>
+      <ModelRoutingFeedback i18n={i18n} form={form} previewError={previewError} saveDetail={saveDetail ? i18n.t(saveDetail) : undefined}
+        onReload={form.reload} onRetry={form.save} onDiscard={form.reset}
+        onRetryPreview={() => setPreviewVersion((version) => version + 1)} />
+    </header>
+    {view ? <>
+      <section className="routing-section-block" aria-label={zh ? '档位预设' : 'Tier presets'}>
+        <SectionTitle title={zh ? '档位预设' : 'Tier presets'}
+          detail={zh ? '单入口同时选择引擎、模型与思考力度；所有跟随该档位的角色实时同步' : 'One picker sets the engine, model and effort for all roles following the tier'} />
+        <div className="routing-tier-grid">
           {MODEL_TIERS.map((tier) => {
-            const binding = view.routing.tiers[tier] || { primary: '', fallbacks: [] };
-            const fallbacks = binding.fallbacks || [];
+            const { icon, zh: descriptionZh, en } = TIER_INFO[tier];
+            const [primary, ...fallbacks] = tierRoutingTargets(view.routing.tiers[tier]);
             const tierLabel = i18n.t(tierTranslationKey(tier));
-            const meta = TIER_META[tier];
-            const isZh = i18n.locale.startsWith('zh');
-            const missingPrimary = Boolean(binding.primary) && !options.some((option) => option.id === binding.primary);
-            const addable = options.filter((option) => option.id !== binding.primary && !fallbacks.includes(option.id));
-            const saveCandidates = (primary: string, nextFallbacks: readonly string[]) =>
-              save({ tiers: { [tier]: changeTierCandidates(tier, binding, primary, nextFallbacks, options) } });
-            const moveFallback = (id: string, direction: -1 | 1) =>
-              save({ tiers: { [tier]: { ...binding, fallbacks: moveListItem(fallbacks, id, direction) } } });
-            return (
-              <section className={`model-routing-tier-card${missingPrimary ? ' is-warning' : ''}`} key={tier} aria-label={tierLabel}>
-                <header className="model-routing-tier-head">
-                  <span className="model-routing-tier-badge" aria-hidden="true">
-                    <PeerIcon name={meta.icon} size={14} />
-                  </span>
-                  <div className="model-routing-tier-copy">
-                    <div className="model-routing-tier-title-row">
-                      <span className="model-routing-name">{tierLabel}</span>
-                      {missingPrimary ? (
-                        <span className="model-routing-status-tag is-warn">
-                          {isZh ? '需重选' : 'Unavailable'}
-                        </span>
-                      ) : fallbacks.length > 0 ? (
-                        <span className="model-routing-status-tag">
-                          {i18n.t('modelRouting.fallbacks')} {fallbacks.length}
-                        </span>
-                      ) : null}
-                    </div>
-                    <p className="model-routing-tier-desc">{isZh ? meta.zh : meta.en}</p>
-                  </div>
-                </header>
-
-                <div className="model-routing-tier-fields">
-                  <div className="model-routing-field">
-                    <span className="model-routing-field-label">{i18n.t('modelRouting.primary')}</span>
-                    <RoutingModelPicker
-                      value={binding.primary}
-                      options={options}
-                      target={{ kind: 'tier', tier }}
-                      disabled={readOnly}
-                      ariaLabel={tierLabel}
-                      i18n={i18n}
-                      onChange={(id) => { if (id !== binding.primary) void saveCandidates(id, withoutId(fallbacks, id)); }}
-                    />
-                  </div>
-
-                  <RoutingParameterFields
-                    value={binding}
-                    candidates={routingParameterCandidates({ mode: 'tier', tier }, view.routing.tiers, options, { kind: 'tier', tier })}
-                    disabled={readOnly} label={tierLabel} i18n={i18n}
-                    onEffort={effort => {
-                      const { reasoningEffort: _old, ...rest } = binding;
-                      void save({ tiers: { [tier]: { ...rest, ...(effort != null ? { reasoningEffort: effort } : {}) } } });
-                    }}
-                    onChannel={fastMode => { void save({ tiers: { [tier]: { ...binding, fastMode } } }); }}
-                  />
-
-                  <div className="model-routing-field">
-                    <span className="model-routing-field-label">{i18n.t('modelRouting.fallbacks')}</span>
-                    <div className="model-routing-fallbacks">
-                      {fallbacks.map((id, index) => {
-                        const label = options.find((option) => option.id === id)?.label || i18n.t('modelRouting.modelUnavailable');
-                        return (
-                          <span className="model-routing-chip" key={id}>
-                            <span className="model-routing-chip__label" title={label}>{label}</span>
-                            <span className="model-routing-chip__actions">
-                              <button
-                                type="button"
-                                disabled={readOnly || index === 0}
-                                aria-label={i18n.t('modelRouting.moveUp')}
-                                onClick={() => moveFallback(id, -1)}
-                              >
-                                <PeerIcon name="chevronUp" size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={readOnly || index === fallbacks.length - 1}
-                                aria-label={i18n.t('modelRouting.moveDown')}
-                                onClick={() => moveFallback(id, 1)}
-                              >
-                                <PeerIcon name="chevronDown" size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={readOnly}
-                                aria-label={i18n.t('modelRouting.remove')}
-                                onClick={() => saveCandidates(binding.primary, withoutId(fallbacks, id))}
-                              >
-                                <PeerIcon name="close" size={12} />
-                              </button>
-                            </span>
-                          </span>
-                        );
-                      })}
-                      <RoutingModelPicker
-                        className="is-fallback-add"
-                        value=""
-                        options={addable}
-                        target={{ kind: 'tier', tier }}
-                        disabled={readOnly || addable.length === 0}
-                        placeholder={`+ ${i18n.t('modelRouting.addFallback')}`}
-                        ariaLabel={i18n.t('modelRouting.addFallback')}
-                        i18n={i18n}
-                        onChange={(id) => saveCandidates(binding.primary, [...fallbacks, id])}
-                      />
-                    </div>
-                  </div>
-                </div>
-              </section>
-            );
-          })}
-        </div>
-      </SettingsGroup>
-
-      <SettingsGroup className="model-routing-card" title={i18n.t('modelRouting.roles')}>
-        <div className="model-routing-pref">
-          <div className="model-routing-pref-copy">
-            <span id={preferLabelId} className="model-routing-pref-title">{i18n.t('modelRouting.preferDifferentFamily')}</span>
-            <p className="model-routing-pref-desc">
-              {i18n.locale.startsWith('zh')
-                ? '执行与复核尽量使用不同模型家族，减少同源盲区。'
-                : 'Prefer a different model family for verification to reduce blind spots.'}
-            </p>
-          </div>
-          <Switch
-            checked={view.routing.verifierPreferDifferentFamily !== false}
-            disabled={readOnly}
-            aria-labelledby={preferLabelId}
-            onCheckedChange={(checked) => save({ verifierPreferDifferentFamily: checked })}
-          />
-        </div>
-        <div className="model-routing-role-list">
-          {MODEL_ROLES.map((role) => {
-            const setting: RoleSetting = view.routing.roles[role] || { mode: 'tier', tier: 'economy' };
-            const resolved = resolutionFor(role);
-            const roleLabel = i18n.t(roleTranslationKey(role) || 'modelRouting.unresolved');
-            // Preview describes the saved route; a pending draft must not relabel it.
-            const savedRouting = preview?.routing ?? form.saved?.view.routing ?? view.routing;
-            const savedSetting = savedRouting.roles[role] ?? { mode: 'tier' as const, tier: 'economy' as const };
-            const resolvedLabel = resolutionText(resolved, role, i18n, savedSetting, previewError);
-            const resolvedCompact = resolvedLabel.replace(/\n+/g, ' · ');
-            const resolvedTone = !resolved ? 'pending' : resolved.ok && !resolved.spendExceeded ? 'ok' : 'warn';
-            const parameters = { reasoningEffort: setting.reasoningEffort, fastMode: setting.fastMode };
-            return (
-              <div className={`model-routing-role-item${setting.mode === 'auto' ? ' is-auto' : ''}`} key={role}>
-                <div className="model-routing-role-head">
-                  <div className="model-routing-name">{roleLabel}</div>
-                  <div
-                    className={`model-routing-resolved-pill is-${resolvedTone}`}
-                    title={resolvedLabel}
-                  >
-                    <span className="model-routing-resolved-dot" aria-hidden="true" />
-                    <span className="model-routing-resolved-text">{resolvedCompact}</span>
-                  </div>
-                </div>
-                <div className="model-routing-role-controls">
-                  <div className="model-routing-field">
-                    <span className="model-routing-field-label">{i18n.t('modelRouting.modeLabel')}</span>
-                    <Dropdown
-                      value={setting.mode}
-                      disabled={readOnly}
-                      ariaLabel={`${roleLabel} ${i18n.t('modelRouting.modeLabel')}`}
-                      options={[
-                        { value: 'tier', label: i18n.t('modelRouting.mode.tier') },
-                        { value: 'fixed', label: i18n.t('modelRouting.mode.fixed') },
-                        { value: 'auto', label: i18n.t('modelRouting.mode.auto') },
-                      ]}
-                      onChange={(mode) => {
-                        if (mode === 'tier') {
-                          if (setting.mode !== 'tier') void saveRoleRoute(role, { mode: 'tier', tier: 'economy', ...parameters });
-                        } else if (mode === 'fixed') {
-                          if (setting.mode === 'fixed') return;
-                          const capable = options.find((option) => !optionRejectReason(option, { kind: 'role', role }));
-                          if (!capable) {
-                            setSelectionError(true);
-                            return;
-                          }
-                          void saveRoleRoute(role, { mode: 'fixed', modelProviderId: capable.id, ...parameters });
-                        } else {
-                          if (setting.mode === 'auto') return;
-                          const capable = options.find((option) => !optionRejectReason(option, { kind: 'role', role }));
-                          if (!capable) {
-                            setSelectionError(true);
-                            return;
-                          }
-                          void saveRoleRoute(role, { mode: 'auto', pool: [capable.id], ...parameters });
-                        }
-                      }}
-                    />
-                  </div>
-                  <div className="model-routing-field">
-                    <span className="model-routing-field-label">{i18n.t('modelRouting.targetLabel')}</span>
-                    {setting.mode === 'tier' ? (
-                      <Dropdown
-                        value={setting.tier}
-                        disabled={readOnly}
-                        ariaLabel={`${roleLabel} ${i18n.t('modelRouting.tiers')}`}
-                        options={MODEL_TIERS.map((tierName) => ({
-                          value: tierName,
-                          label: i18n.t(tierTranslationKey(tierName)),
-                        }))}
-                        onChange={(tierName) => { if (tierName !== setting.tier) void saveRoleRoute(role, { ...setting, tier: tierName as ModelTierName }); }}
-                      />
-                    ) : null}
-                    {setting.mode === 'fixed' ? (
-                      <RoutingModelPicker
-                        value={setting.modelProviderId}
-                        options={options}
-                        target={{ kind: 'role', role }}
-                        disabled={readOnly}
-                        ariaLabel={roleLabel}
-                        i18n={i18n}
-                        onChange={(id) => { if (id !== setting.modelProviderId) void saveRoleRoute(role, { ...setting, modelProviderId: id }); }}
-                      />
-                    ) : null}
-                    {setting.mode === 'auto' ? (
-                      <ModelPicker className="model-routing-model-menu" variant="field" selectedModelIds={setting.pool || []}
-                        groups={selectionGroupsFromMenuGroups(routingMenuGroups(options, { kind: 'role', role },
-                          i18n.locale.startsWith('zh'), reason => i18n.t(reasonTranslationKey(reason))))}
-                        selectionDisabled={readOnly} busy={form.saving} isZh={i18n.locale.startsWith('zh')}
-                        label={(setting.pool || []).map(id => options.find(option => option.id === id)?.label
-                          ?? i18n.t('modelRouting.modelUnavailable')).join(' / ') || i18n.t('modelRouting.chooseModel')}
-                        ariaLabel={roleLabel}
-                        onSelectModel={id => {
-                          const pool = (setting.pool || []).includes(id) ? withoutId(setting.pool || [], id) : [...(setting.pool || []), id];
-                          const check = validateAutoPool(pool, options, role);
-                          if (!check.ok) { setSelectionError(true); return; }
-                          return saveRoleRoute(role, { ...setting, pool });
-                        }} />
-                    ) : null}
-                  </div>
-                  <RoutingParameterFields
-                    value={setting}
-                    candidates={routingParameterCandidates(setting, view.routing.tiers, options, { kind: 'role', role })}
-                    inherit={setting.mode === 'tier' ? routingParameters({ mode: 'tier', tier: setting.tier }, view.routing.tiers) : undefined}
-                    disabled={readOnly} label={roleLabel} i18n={i18n}
-                    onEffort={effort => { void save(rolePatch(role, setRoutingReasoning(setting, effort))); }}
-                    onChannel={fast => {
-                      const { fastMode: _old, ...rest } = setting;
-                      void save(rolePatch(role, { ...rest, ...(fast !== undefined ? { fastMode: fast } : {}) }));
-                    }}
-                  />
-                  <label className="model-routing-field model-routing-spend">
-                    <span className="model-routing-field-label">{i18n.t('modelRouting.spendCap')}</span>
-                    <span className="model-routing-spend-wrap">
-                      <span className="model-routing-spend-prefix" aria-hidden="true">$</span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        placeholder="—"
-                        disabled={readOnly}
-                        aria-label={i18n.t('modelRouting.spendCap')}
-                        value={form.draft?.caps[role] ?? ''}
-                        aria-invalid={form.saveError || undefined}
-                        onChange={event => { if (form.draft) form.edit({ ...form.draft, caps: { ...form.draft.caps, [role]: event.target.value } }); }}
-                        onBlur={() => { if (form.dirty && !form.saving) void form.save(); }}
-                      />
-                    </span>
-                  </label>
+            const primaryLabel = zh ? '首选配置' : 'Primary target';
+            return <article key={tier} className="routing-tier-card" data-routing-tier={tier}>
+              <div className="routing-tier-id">
+                <span className="routing-tier-icon"><PeerIcon name={icon} size={15} /></span>
+                <div className="routing-tier-name-wrap">
+                  <div className="routing-tier-name">{tierLabel}</div>
+                  <div className="routing-tier-desc">{zh ? descriptionZh : en}</div>
                 </div>
               </div>
-            );
+              <div className="routing-field-row">
+                <span className="routing-field-label">{primaryLabel}</span>
+                <RoutingTargetPicker label={`${tierLabel} ${primaryLabel}`} value={primary} runtimes={runtimes}
+                  zh={zh} vision={tier === 'vision'} disabled={readOnly}
+                  onSelect={(target) => saveTier(tier, target, fallbacks)} />
+              </div>
+              <div className="routing-fallback-row">
+                <span className="routing-fallback-prefix">{zh ? '备选' : 'Alternatives'}</span>
+                {fallbacks.map((target, index) => {
+                  const move = (offset: number) => {
+                    const next = [...fallbacks];
+                    const other = next[index + offset];
+                    if (!primary || !other) return;
+                    next[index] = other;
+                    next[index + offset] = target;
+                    saveTier(tier, primary, next);
+                  };
+                  return <div className="routing-fallback-chip" key={`${target.runtimeId}-${target.modelId}-${index}`}>
+                    <RoutingTargetLabel value={target} runtimes={runtimes} zh={zh} />
+                    <button type="button" className="routing-chip-btn" disabled={readOnly || index === 0}
+                      aria-label={i18n.t('modelRouting.moveUp')} onClick={() => move(-1)}><PeerIcon name="chevronUp" size={11} /></button>
+                    <button type="button" className="routing-chip-btn" disabled={readOnly || index === fallbacks.length - 1}
+                      aria-label={i18n.t('modelRouting.moveDown')} onClick={() => move(1)}><PeerIcon name="chevronDown" size={11} /></button>
+                    <button type="button" className="routing-chip-btn" disabled={readOnly} aria-label={i18n.t('modelRouting.remove')}
+                      onClick={() => { if (primary) saveTier(tier, primary, fallbacks.filter((_, i) => i !== index)); }}>
+                      <PeerIcon name="close" size={11} />
+                    </button>
+                  </div>;
+                })}
+                <RoutingTargetPicker label={i18n.t('modelRouting.addFallback')} runtimes={runtimes} zh={zh}
+                  vision={tier === 'vision'} disabled={readOnly || !primary} variant="add"
+                  onSelect={(target) => { if (primary) saveTier(tier, primary, [...fallbacks, target]); }}>
+                  <PeerIcon name="plus" size={12} />{i18n.t('modelRouting.addFallback')}
+                </RoutingTargetPicker>
+              </div>
+            </article>;
           })}
         </div>
-      </SettingsGroup>
-    </div>
-  );
-}
+      </section>
+      <section className="routing-section-block" aria-label={zh ? 'Agent 协作角色' : 'Agent roles'}>
+        <SectionTitle title={zh ? 'Agent 协作角色' : 'Agent roles'}
+          detail={zh ? '为主对话、后台 Worker、探索、复核与视觉核验设定默认配置' : 'Assign connected engines to conversation, execution, exploration and review'} />
+        <div className="routing-prefer-strip">
+          <div>
+            <div id={preferLabelId} className="routing-prefer-copy-title">{zh ? '复核优先不同源' : 'Prefer independent verification'}</div>
+            <div className="routing-prefer-copy-desc">{zh
+              ? '执行与复核尽量使用不同执行引擎或不同模型家族，减少同源盲区。'
+              : 'Prefer a different engine or model family for verification to reduce blind spots.'}</div>
+          </div>
+          <Switch checked={view.routing.verifierPreferDifferentFamily} disabled={readOnly}
+            aria-labelledby={preferLabelId} onCheckedChange={(checked) => save({ verifierPreferDifferentFamily: checked })} />
+        </div>
+        <div className="routing-role-list">
+          {AGENT_ROLES.map((role) => roleRow(role))}
+        </div>
+      </section>
+      <section className="routing-section-block" aria-label={zh ? '内置后台轻量调用' : 'Built-in background calls'}>
+        <SectionTitle title={zh ? '内置后台轻量调用' : 'Built-in background calls'}
+          detail={zh ? '由 Peer Core 单次直调，不额外启动外部 CLI' : 'Peer Core handles these calls without starting an external CLI'}>
+          <button type="button" className="routing-internal-toggle" aria-expanded={backgroundOpen}
+            onClick={() => setBackgroundOpen(!backgroundOpen)}>
+            {zh ? (backgroundOpen ? '收起 4 项' : '展开 4 项') : (backgroundOpen ? 'Hide 4 roles' : 'Show 4 roles')}
+            <PeerIcon name={backgroundOpen ? 'chevronUp' : 'chevronDown'} size={12} />
+          </button>
+        </SectionTitle>
+        {backgroundOpen && <div className="routing-role-list">{BACKGROUND_ROLES.map((role) => roleRow(role))}</div>}
+      </section>
+    </> : null}
+  </div>;
 
-function resolutionText(row: ModelRoutingPreviewRow | undefined, role: ModelRoleName, i18n: I18nRuntime, setting: RoleSetting, previewError: boolean) {
-  if (!row) return i18n.t(previewError ? 'forms.previewFailed' : 'settings.usage.loading');
-  const relation = setting.mode === 'tier'
-    ? `${i18n.t('modelRouting.followingTier', { tier: i18n.t(tierTranslationKey(setting.tier)) })}\n` : '';
-  const label = row.ok ? `${row.label} · ${isModelReasoningEffort(row.reasoningEffort)
-    ? effortLabel(row.reasoningEffort, i18n.locale.startsWith('zh')) : i18n.t('modelRouting.reasoningDefault')} · ${i18n.t(row.fastMode ? 'modelRouting.channelFast' : 'modelRouting.channelNormal')}` : row.label;
-  if (row.ok && row.spendExceeded && isEssentialRole(role)) {
-    return `${relation}${label} · ${i18n.t('modelRouting.essentialSpend')}`;
+  function roleRow(role: ModelRole) {
+    const configured = view?.routing.roles[role];
+    const inputPredictor = role === 'input_predictor';
+    const setting = configured ?? (inputPredictor ? undefined : { mode: 'tier' as const, tier: 'economy' as const });
+    const previewMatches = !inputPredictor || JSON.stringify(configured) === JSON.stringify(preview?.routing.roles[role]);
+    return <RoutingRoleRow key={role} role={role} i18n={i18n} setting={setting}
+      preview={previewMatches ? preview?.resolutions.find((row) => row.role === role) : undefined}
+      runtimes={runtimes} cap={form.draft?.caps[role]} disabled={readOnly}
+      onRole={(value) => save({ roles: { [role]: value } })}
+      onBudget={(value) => save({ roleSpendCaps: { [role]: value } })} />;
   }
-  if (!row.ok && row.reason === 'spend_cap_reached') return `${relation}${i18n.t('modelRouting.spendExceeded')}`;
-  if (!row.ok && row.reason === 'fast_mode') return `${relation}${i18n.t('modelRouting.fastUnsupported')}`;
-  if (!row.ok && row.reason === 'reasoning') return `${relation}${i18n.t('modelRouting.reasoningInvalid')}`;
-  if (!row.ok) return `${relation}${i18n.t(setting.mode === 'tier' ? 'modelRouting.checkTier' : setting.mode === 'fixed' ? 'modelRouting.checkFixed' : 'modelRouting.poolInvalid')}`;
-  return `${relation}${label}`;
 }
 
-function RoutingModelPicker({
-  className,
-  value,
-  options,
-  target,
-  disabled,
-  placeholder,
-  ariaLabel,
-  i18n,
-  onChange,
-}: {
-  readonly className?: string;
-  readonly value: string;
-  readonly options: readonly RoutingModelOption[];
-  readonly target: { readonly kind: 'tier'; readonly tier: ModelTierName } | { readonly kind: 'role'; readonly role: ModelRoleName };
-  readonly disabled: boolean;
-  readonly placeholder?: string;
-  readonly ariaLabel: string;
-  readonly i18n: I18nRuntime;
-  readonly onChange: (id: string) => void;
+function SectionTitle({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
+  return <header className="routing-section-head">
+    <div className="routing-section-head-left">
+      <h2 className="routing-section-title">{title}</h2>
+      <span className="routing-section-sub">{detail}</span>
+    </div>
+    {children}
+  </header>;
+}
+
+function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled, onRole, onBudget }: {
+  role: ModelRole;
+  i18n: I18nRuntime;
+  setting?: RoleSetting;
+  preview?: ModelRoutingPreviewRow;
+  runtimes: readonly RoutingRuntimeOption[];
+  cap?: string;
+  disabled: boolean;
+  onRole: (setting: RoleSetting | null) => void;
+  onBudget: (value: number | null) => void;
 }) {
-  const groups = routingMenuGroups(
-    options,
-    target,
-    i18n.locale === 'zh-CN',
-    (reason) => i18n.t(reasonTranslationKey(reason)),
-  );
-  const missing = Boolean(value) && !options.some(option => option.id === value);
-  return (
-    <ModelPicker
-      className={['model-routing-model-menu', missing ? 'is-missing' : '', className ?? ''].filter(Boolean).join(' ')}
-      variant="field"
-      selectedModelId={value} groups={selectionGroupsFromMenuGroups(groups)}
-      selectionDisabled={disabled} isZh={i18n.locale.startsWith('zh')}
-      label={missing ? i18n.t('modelRouting.modelUnavailable') : options.find(option => option.id === value)?.label
-        ?? placeholder ?? i18n.t('modelRouting.chooseModel')}
-      ariaLabel={missing ? `${ariaLabel}: ${i18n.t('modelRouting.modelUnavailable')}` : ariaLabel}
-      onSelectModel={onChange} />
-  );
+  const zh = i18n.locale.startsWith('zh');
+  const peerOnly = isPeerOnlyRoutingRole(role);
+  const [expanded, setExpanded] = useState(false);
+  const [pickingFixed, setPickingFixed] = useState(false);
+  const [zhName, enName, zhDescription, enDescription] = ROLE_INFO[role];
+  const name = zh ? zhName : enName;
+  const optional = role === 'input_predictor';
+  const offLabel = zh ? '未启用' : 'Off';
+  const summary = setting ? resolvedTarget(preview) : undefined;
+  const fixed = setting?.mode === 'fixed' ? setting.target ?? {
+    modelId: setting.modelProviderId, reasoningEffort: setting.reasoningEffort, fastMode: setting.fastMode,
+  } : undefined;
+  const savedAutoPool = setting?.mode === 'auto' ? setting.pool : setting?.savedAutoPool;
+  const modeValue = pickingFixed ? 'fixed' : setting?.mode === 'tier' ? setting.tier : setting?.mode ?? 'off';
+  const scopeName = peerOnly ? (zh ? '指定 Peer Core 模型' : 'Fixed Peer Core model') : (zh ? '指定配置' : 'Fixed target');
+  const options = [
+    ...(optional ? [{ value: 'off', label: offLabel }] : []),
+    ...MODEL_TIERS.filter((tier) => optional || !peerOnly || tier !== 'vision').map((tier) => ({
+      value: tier, label: zh ? `跟随「${i18n.t(tierTranslationKey(tier))}」档` : `Follow ${i18n.t(tierTranslationKey(tier))}`,
+    })),
+    { value: 'fixed', label: scopeName },
+    ...(savedAutoPool ? [{ value: 'auto', label: i18n.t('modelRouting.mode.auto') }] : []),
+  ];
+  const crossSource = preview?.crossSource;
+  const status = crossSource === 'engine' ? (zh ? '已跨引擎复核' : 'Cross-engine')
+    : crossSource === 'family' ? (zh ? '已跨家族复核' : 'Cross-family')
+      : crossSource === 'same' ? (zh ? '与执行同源 · 将自动优先备选' : 'Same source · prefers alternatives')
+        : preview?.peerCoreFallback ? (zh ? '自动回退至 Peer Core' : 'Peer Core fallback') : '';
+
+  return <div className={`routing-role-row${expanded ? ' is-expanded' : ''}`}>
+    <div className="routing-role-main">
+      <div>
+        <div className="routing-role-title-line">
+          <span className="routing-role-name">{name}</span>
+          {status ? <span className={`routing-role-note-dot ${crossSource === 'same' ? 'warn' : 'ok'}`}>
+            <PeerIcon name="statusDot" size={6} />{status}
+          </span> : null}
+        </div>
+        <div className="routing-role-desc">{zh ? zhDescription : enDescription}</div>
+      </div>
+      <Dropdown value={modeValue} options={options} disabled={disabled} className="routing-role-mode"
+        ariaLabel={i18n.t(roleTranslationKey(role) ?? 'modelRouting.modeLabel')}
+        onChange={(value) => {
+          setPickingFixed(value === 'fixed' && setting?.mode !== 'fixed');
+          if (value === 'off' && setting) onRole(null);
+          if (MODEL_TIERS.includes(value as ModelTier)) onRole({
+            mode: 'tier', tier: value as ModelTier,
+            reasoningEffort: setting?.reasoningEffort, fastMode: setting?.fastMode, savedAutoPool,
+          });
+          if (value === 'auto' && savedAutoPool && setting?.mode !== 'auto') onRole({ mode: 'auto', pool: savedAutoPool });
+        }} />
+      <div className="routing-resolved-readout">
+        {fixed || pickingFixed ? <RoutingTargetPicker label={`${name} · ${scopeName}`}
+          variant="resolved" value={fixed ?? summary} runtimes={runtimes} zh={zh}
+          peerOnly={peerOnly} vision={role === 'visual_verifier'} disabled={disabled}
+          onSelect={(target) => { setPickingFixed(false); onRole({ mode: 'fixed', target, savedAutoPool }); }} />
+          : summary ? <span className="routing-resolved-pill">
+            <RoutingTargetLabel value={summary} runtimes={runtimes} zh={zh} resolvedLabel={preview?.label} />
+          </span> : <span className="routing-resolved-empty" title={setting ? preview?.missing ?? undefined : undefined}>
+            {!setting ? offLabel : preview ? i18n.t('modelRouting.unresolved') : i18n.t('forms.loading')}
+          </span>}
+      </div>
+      <button className="routing-expand-btn" type="button" aria-expanded={expanded}
+        aria-label={zh ? `${name}高级设置` : `Advanced settings for ${name}`} onClick={() => setExpanded(!expanded)}>
+        <PeerIcon name="chevronDown" size={13} />
+      </button>
+    </div>
+    {expanded ? <div className="routing-role-extra">
+      <label className="routing-extra-field">
+        <span className="routing-extra-label">{i18n.t('modelRouting.spendCap')}</span>
+        <span className="routing-budget-input">
+          <span aria-hidden="true">$</span>
+          <input type="number" min="0" step="0.01" key={cap} defaultValue={cap ?? ''} disabled={disabled}
+            onBlur={(event) => {
+              const value = event.target.value.trim();
+              if (value === (cap ?? '') || !event.target.validity.valid) return;
+              onBudget(value === '' ? null : Number(value));
+            }} />
+        </span>
+      </label>
+      {setting?.mode === 'auto' ? <>
+        <Dropdown
+          className="routing-role-mode" value="" triggerLabel={i18n.t('modelRouting.pool')} selectedValues={setting.pool}
+          options={(runtimes.find((runtime) => runtime.kind === 'peer')?.models ?? []).map((model) => ({ value: model.id, label: model.label }))}
+          disabled={disabled} ariaLabel={i18n.t('modelRouting.pool')} onChange={(id) => onRole({
+            ...setting, pool: setting.pool.includes(id) ? setting.pool.filter((entry) => entry !== id) : [...setting.pool, id],
+          })} />
+        <span>{setting.pool.join(' / ')}</span>
+      </> : null}
+      {setting && setting.mode !== 'fixed' && (setting.reasoningEffort !== undefined || setting.fastMode !== undefined)
+        ? <button className="routing-ghost-btn" type="button" disabled={disabled} onClick={() => {
+          const { reasoningEffort: _effort, fastMode: _fast, ...next } = setting;
+          onRole(next);
+        }}>{setting.reasoningEffort ? routingEffortLabel(setting.reasoningEffort, zh) : i18n.t('modelRouting.inheritedValue')} · {zh ? '清除角色覆盖' : 'Clear role override'}</button> : null}
+    </div> : null}
+  </div>;
 }

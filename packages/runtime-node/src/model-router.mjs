@@ -4,7 +4,7 @@
  * Defaults are computed on read. This module does not persist settings.
  */
 
-import { resolveRoleModel, isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, modelSupportsFastMode, routingParameters } from '@peer-agent/protocol';
+import { resolveRoleModel, isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, modelSupportsFastMode, routingParameters, routingRuntimeId, normalizeRoutingTarget, PEER_ROUTING_RUNTIME } from '@peer-agent/protocol';
 
 const ROLE_TIERS = {
   project_agent: 'fast',
@@ -100,11 +100,15 @@ export function buildDefaultModelRouting(providers = []) {
 }
 
 function cleanTier(value) {
-  if (!isRecord(value) || !text(value.primary)) return null;
+  if (!isRecord(value)) return null;
+  const primaryTarget = normalizeRoutingTarget(value.primaryTarget);
+  if (!primaryTarget && !text(value.primary)) return null;
   const fallbacks = Array.isArray(value.fallbacks)
     ? value.fallbacks.map(text).filter(Boolean)
     : [];
   return { primary: text(value.primary), fallbacks,
+    ...(primaryTarget ? { primaryTarget } : {}),
+    ...(Array.isArray(value.fallbackTargets) ? { fallbackTargets: value.fallbackTargets.map(normalizeRoutingTarget).filter(Boolean) } : {}),
     ...(value.reasoningEffort !== undefined ? { reasoningEffort: value.reasoningEffort } : {}),
     ...(typeof value.fastMode === 'boolean' ? { fastMode: value.fastMode } : {}) };
 }
@@ -113,13 +117,16 @@ function cleanRole(value) {
   if (!isRecord(value)) return null;
   const effort = value.reasoningEffort === null || isModelReasoningEffort(value.reasoningEffort) ? { reasoningEffort: value.reasoningEffort } : {};
   const channel = typeof value.fastMode === 'boolean' ? { fastMode: value.fastMode } : {};
-  if (value.mode === 'tier' && TIERS.includes(value.tier)) return { mode: 'tier', tier: value.tier, ...effort, ...channel };
-  if (value.mode === 'fixed' && text(value.modelProviderId)) {
+  const savedPool = Array.isArray(value.savedAutoPool) ? { savedAutoPool: value.savedAutoPool.map(text).filter(Boolean) } : {};
+  if (value.mode === 'tier' && TIERS.includes(value.tier)) return { mode: 'tier', tier: value.tier, ...effort, ...channel, ...savedPool };
+  const target = normalizeRoutingTarget(value.target);
+  if (value.mode === 'fixed' && (target || text(value.modelProviderId))) {
     return { mode: 'fixed', modelProviderId: text(value.modelProviderId),
-      ...effort, ...channel };
+      ...(target ? { target } : {}),
+      ...effort, ...channel, ...savedPool };
   }
   if (value.mode === 'auto' && Array.isArray(value.pool)) {
-    return { mode: 'auto', pool: value.pool.map(text).filter(Boolean), ...effort, ...channel };
+    return { mode: 'auto', pool: value.pool.map(text).filter(Boolean), ...effort, ...channel, ...savedPool };
   }
   return null;
 }
@@ -260,7 +267,25 @@ function visualMissing(input, resolution, providers) {
 export function resolveRoleRoute(input = {}) {
   const providers = Array.isArray(input.providers) ? input.providers : [];
   const routing = resolveStoredModelRouting(input.routing, providers);
-  const catalog = catalogFromProviders(providers);
+  const runtimes = Array.isArray(input.runtimes) ? input.runtimes : [];
+  const catalog = [
+    ...catalogFromProviders(providers),
+    ...runtimes.filter((runtime) => runtime.ready && runtime.instanceId !== PEER_ROUTING_RUNTIME)
+      .flatMap((runtime) => runtime.models.map((model) => ({
+        runtimeId: runtime.instanceId,
+        modelProviderId: `${runtime.instanceId}::${model.id}`,
+        providerId: runtime.instanceId,
+        modelId: model.id,
+        family: model.family,
+        tools: true,
+        vision: model.supportsVision,
+        contextTokens: UNKNOWN_CONTEXT_TOKENS,
+        supportsWorker: runtime.supportsWorker,
+        supportsDirect: runtime.supportsDirect,
+        reasoningEffortLevels: model.reasoningEffortLevels,
+        reasoningEffort: model.defaultReasoningEffort,
+      }))),
+  ];
   const workerProvider = providerById(providers, input.workerModelProviderId);
   const workerModel = input.workerModel || (workerProvider
     ? {
@@ -292,6 +317,8 @@ export function resolveRoleRoute(input = {}) {
     taskOverride: input.taskOverride,
     requestPreference: input.requestPreference,
     workerModel,
+    defaultPeerModelId: (providers.find((provider) => isRoutableProvider(provider) && provider.isDefault)
+      || providers.find(isRoutableProvider))?.id,
     taskRequiresVision: input.taskRequiresVision,
     requiredContextTokens: input.requiredContextTokens,
   };
@@ -305,10 +332,14 @@ export function resolveRoleRoute(input = {}) {
     };
   }
   const setting = winningSetting(input, routing, resolution.source);
-  const ids = idsFromSetting(setting, routing);
+  const tier = setting?.mode === 'tier' ? routing.tiers[setting.tier] : undefined;
+  const hasTargets = setting?.mode === 'fixed' && setting.target || tier?.primaryTarget || tier?.fallbackTargets;
+  const ids = hasTargets ? [] : idsFromSetting(setting, routing);
   const eligible = eligibleIds(ids, { ...input, catalog }, routing, workerModel, setting ? routingParameters(setting, routing.tiers) : {});
   const chosen = resolution.selection.modelProviderId;
-  const candidateIds = [chosen, ...eligible.filter((id) => id !== chosen)];
+  const candidateIds = routingRuntimeId(resolution.selection) === PEER_ROUTING_RUNTIME
+    ? [chosen, ...eligible.filter((id) => id !== chosen)]
+    : [];
   return {
     ...resolution,
     candidateIds,

@@ -79,7 +79,7 @@ export function ComposerRuntimeCapsule({
   const peerModel = modelControls.models.find(item => item.id === selection?.modelProviderId);
   const effortValue = selection?.reasoningEffort ?? peerModel?.defaultReasoningEffort;
   const setting = policy?.overrides?.[ROLE];
-  const selectedPeerId = !setting ? 'inherit' : setting.mode === 'tier' ? `tier:${setting.tier}` : setting.mode === 'fixed' ? setting.modelProviderId : peerModel?.id ?? 'inherit';
+  const selectedPeerId = !setting ? 'inherit' : setting.mode === 'tier' ? `tier:${setting.tier}` : setting.mode === 'fixed' ? setting.modelProviderId ?? 'inherit' : peerModel?.id ?? 'inherit';
   const peerLabel = setting?.mode === 'tier'
     ? i18n.t(`modelRouting.tier.${setting.tier}`)
     : (peerModel?.label ?? i18n.t('projectAgent.model.unavailable'));

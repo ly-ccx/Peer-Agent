@@ -63,6 +63,7 @@ mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
+mod external_verifier;
 mod external_worker;
 mod runtime_identity;
 mod verification;
@@ -811,6 +812,9 @@ fn normalize_model_selection_slot(raw: &Value) -> Value {
         .filter(|s| !s.is_empty())
     {
         slot["reasoningEffort"] = json!(effort);
+    }
+    if let Some(runtime) = raw["runtimeId"].as_str() {
+        slot["runtimeId"] = json!(runtime);
     }
     if let Some(fast) = raw["fastMode"].as_bool() {
         slot["fastMode"] = json!(fast);
@@ -2578,10 +2582,11 @@ impl SessionSupervisor {
             req.target_repo.clone_from(&handoff.repo_key);
         }
         self.check_delegation_capabilities(&req)?;
-        let selection = self.resolve_worker_selection(
+        let selection = self.resolve_worker_selection_for_isolation(
             &req.workspace_id,
             req.runtime_spec.as_ref(),
             req.read_only,
+            req.isolation != "none",
         )?;
         let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
         if external && req.isolation == "none" {
@@ -4296,6 +4301,14 @@ impl SessionSupervisor {
                     crate::acceptance::independent_verifier_not_required(&updated);
                 if !verifier_not_required
                     && (verifier_model.is_some()
+                        || peer_runtime::model_catalog::has_role_model_config(
+                            &self.data_home,
+                            "verifier",
+                            self.profiles
+                                .read(workspace_id)
+                                .and_then(|p| p.model_policy)
+                                .as_ref(),
+                        )
                         || has_model_review
                         || crate::acceptance::browser_review_required(&updated))
                 {
@@ -4318,15 +4331,12 @@ impl SessionSupervisor {
                     self.write_plan(&updated)?;
                     let started = updated.clone();
                     drop(transition.take());
-                    let vmodel = verifier_model
-                        .or(worker_model)
-                        .ok_or_else(|| ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"))?;
                     self.verify_plan(
                         &mut updated,
                         &mut ev_refs,
                         &run_id,
                         None,
-                        vmodel,
+                        verifier_model.or(worker_model),
                         verification.token(),
                     )
                     .await;

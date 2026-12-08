@@ -10,7 +10,7 @@ const SETTINGS_GROUPS = [
   { label: 'AI', items: [
     { id: 'runtimes', label: 'settings.runtimes', keywords: '运行时 agent runtime codex claude opencode acp peer' },
     { id: 'providers', label: 'settings.providers', keywords: '模型渠道 连接 服务商 API Key 登录 自定义兼容接口 上下文 推理 定价 预算 成本 多模态 备用视觉 provider model connection vision reasoning' },
-    { id: 'routing', label: 'modelRouting.nav', keywords: '默认模型 路由 角色 档位 回退 推理强度 模型参数 default routing fallback role tier' },
+    { id: 'routing', label: 'modelRouting.nav', keywords: '模型分工 引擎 默认模型 路由 角色 档位 回退 推理强度 模型参数 default routing fallback role tier' },
     { id: 'usage', label: 'settings.usage', keywords: '模型用量 调用次数 总用量 缓存读写 估算费用 每日趋势 热力图 usage cost cache tokens' },
   ] },
   { label: 'settings.group.security', items: [

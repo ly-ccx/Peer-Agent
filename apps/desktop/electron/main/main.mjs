@@ -1,3 +1,4 @@
+import { readRoutingRuntimeDirectory } from './routing-runtime-directory.mjs';
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
@@ -2326,6 +2327,7 @@ function registerDesktopIpcHost() {
     }),
     ...createSettingsIpcRegistrations({
       settings: settingsApplicationService,
+      listRoutingRuntimes: () => readRoutingRuntimeDirectory(classicCoreBridge),
       permissions: permissionGrantService, listProviders: () => llmConfigStore.listProviders(),
     }),
     ...createHostIpcRegistrations({

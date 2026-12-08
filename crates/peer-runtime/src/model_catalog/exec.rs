@@ -12,7 +12,7 @@ pub enum ExecSelectionErrorKind {
     InvalidSelection,
     ConfigurationUnavailable,
 }
-fn error(code: &'static str, detail: impl Into<String>) -> ExecSelectionError {
+pub(super) fn error(code: &'static str, detail: impl Into<String>) -> ExecSelectionError {
     ExecSelectionError {
         code,
         detail: detail.into(),
@@ -148,13 +148,13 @@ pub fn resolve_desktop_model(
     Ok(finish_selection(chosen, row, &final_effort, final_fast))
 }
 
-struct LoadedCatalog {
-    catalog: Vec<ModelCatalogEntry>,
-    flat: Vec<Value>,
-    preferred: Option<String>,
+pub(super) struct LoadedCatalog {
+    pub(super) catalog: Vec<ModelCatalogEntry>,
+    pub(super) flat: Vec<Value>,
+    pub(super) preferred: Option<String>,
 }
 
-fn load_catalog_state(home: &Path) -> Result<LoadedCatalog, ExecSelectionError> {
+pub(super) fn load_catalog_state(home: &Path) -> Result<LoadedCatalog, ExecSelectionError> {
     let catalog = load(Some(home)).map_err(|e| configuration_error(e.code, e.code))?;
     if catalog.is_empty() {
         return Err(configuration_error(
@@ -193,20 +193,20 @@ fn load_catalog_state(home: &Path) -> Result<LoadedCatalog, ExecSelectionError> 
     })
 }
 
-fn row_for_entry<'a>(entry: &ModelCatalogEntry, flat: &'a [Value]) -> Option<&'a Value> {
+pub(super) fn row_for_entry<'a>(entry: &ModelCatalogEntry, flat: &'a [Value]) -> Option<&'a Value> {
     entry
         .entry_id
         .as_deref()
         .and_then(|id| flat.iter().find(|r| r["id"] == id))
 }
 
-fn family_for_entry(entry: &ModelCatalogEntry, row: Option<&Value>) -> String {
+pub(super) fn family_for_entry(entry: &ModelCatalogEntry, row: Option<&Value>) -> String {
     row.and_then(|r| text(r, "providerType").or_else(|| text(r, "provider")))
         .unwrap_or(&entry.provider_id)
         .to_lowercase()
 }
 
-fn finish_selection(
+pub(super) fn finish_selection(
     entry: ModelCatalogEntry,
     row: Option<&Value>,
     effort: &str,
@@ -226,7 +226,7 @@ fn finish_selection(
     ExecSelection { selection, entry }
 }
 
-fn read_settings_model_routing(home: &Path) -> Option<Value> {
+pub(super) fn read_settings_model_routing(home: &Path) -> Option<Value> {
     const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
     let file = home.join("settings.json");
     let meta = std::fs::metadata(&file).ok()?;
@@ -238,7 +238,7 @@ fn read_settings_model_routing(home: &Path) -> Option<Value> {
     doc.get("modelRouting").filter(|v| v.is_object()).cloned()
 }
 
-fn default_role_tier(role: &str) -> Option<&'static str> {
+pub(super) fn default_role_tier(role: &str) -> Option<&'static str> {
     match role {
         "project_agent" => Some("fast"),
         "session_worker" => Some("strong"),
@@ -248,16 +248,16 @@ fn default_role_tier(role: &str) -> Option<&'static str> {
         "memory_curator" => Some("economy"),
         "objective_probe" => Some("economy"),
         "compactor" => Some("economy"),
+        "input_predictor" => Some("fast"),
         _ => None,
     }
 }
 
 fn default_tier_binding<'a>(role: &str, routing: Option<&'a Value>) -> Option<&'a Value> {
     let tier_name = default_role_tier(role)?;
-    routing?
-        .get("tiers")?
-        .get(tier_name)
-        .filter(|v| v.is_object() && text(v, "primary").is_some())
+    routing?.get("tiers")?.get(tier_name).filter(|v| {
+        v.is_object() && (text(v, "primary").is_some() || v["primaryTarget"].is_object())
+    })
 }
 
 /// Whether routing selects this role (explicitly or via its default tier binding)
@@ -269,7 +269,7 @@ pub fn has_role_model_config(home: &Path, role: &str, project_policy: Option<&Va
         || default_tier_binding(role, settings.as_ref()).is_some()
 }
 
-fn role_model_setting<'a>(
+pub(super) fn role_model_setting<'a>(
     role: &str,
     policy: Option<&'a Value>,
     routing: Option<&'a Value>,
@@ -307,6 +307,9 @@ pub fn resolve_role_model(
         );
     }
 
+    if let Some(route) = super::routing::resolve_native_role_target(home, role, project_policy)? {
+        return Ok(route);
+    }
     let LoadedCatalog {
         catalog,
         flat,

@@ -373,7 +373,7 @@ impl DirectRuntimeSelection {
     }
 
     pub(crate) fn persist_discovered(self, home: &Path) -> Result<Self, ProjectError> {
-        if self.instance.kind() == RuntimeKind::Peer || self.binding.instance_id.is_some() {
+        if self.instance.kind() == RuntimeKind::Peer {
             return Ok(self);
         }
         let store = RuntimeInstanceStore::new(home);

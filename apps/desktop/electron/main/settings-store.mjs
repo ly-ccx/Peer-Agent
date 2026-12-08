@@ -1,3 +1,4 @@
+import { normalizeRoutingTarget } from '@peer-agent/protocol';
 import { readFileRevision } from './file-revision.mjs';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -30,7 +31,10 @@ function sanitizeRuntimeModelRouting(raw) {
       if (Array.isArray(binding.fallbacks)) clean.fallbacks = binding.fallbacks.filter(v => typeof v === 'string' && v.trim());
       if (typeof binding.reasoningEffort === 'string' && binding.reasoningEffort.trim()) clean.reasoningEffort = binding.reasoningEffort.trim();
       if (typeof binding.fastMode === 'boolean') clean.fastMode = binding.fastMode;
-      if (clean.primary) tiers[tier] = clean;
+      const primaryTarget = normalizeRoutingTarget(binding.primaryTarget);
+      if (primaryTarget) clean.primaryTarget = primaryTarget;
+      if (Array.isArray(binding.fallbackTargets)) clean.fallbackTargets = binding.fallbackTargets.map(normalizeRoutingTarget).filter(Boolean);
+      if (clean.primary || primaryTarget) tiers[tier] = clean;
     }
     if (Object.keys(tiers).length > 0) out.tiers = tiers;
   }
@@ -44,6 +48,9 @@ function sanitizeRuntimeModelRouting(raw) {
       if (typeof setting.tier === 'string') clean.tier = setting.tier;
       if (typeof setting.modelProviderId === 'string') clean.modelProviderId = setting.modelProviderId;
       if (Array.isArray(setting.pool)) clean.pool = setting.pool.filter(v => typeof v === 'string' && v.trim());
+      if (Array.isArray(setting.savedAutoPool)) clean.savedAutoPool = setting.savedAutoPool.filter(v => typeof v === 'string' && v.trim());
+      const target = normalizeRoutingTarget(setting.target);
+      if (target && setting.mode === 'fixed') clean.target = target;
       if (setting.reasoningEffort === null || typeof setting.reasoningEffort === 'string') clean.reasoningEffort = setting.reasoningEffort;
       if (typeof setting.fastMode === 'boolean') clean.fastMode = setting.fastMode;
       if (clean.mode) roles[role] = clean;
@@ -157,6 +164,13 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
       return getAll();
     }
     const { memory: _nativePolicy, ...update } = withoutRetiredShortcutSettings(partial);
+    const routing = update.modelRouting;
+    if (routing?.roles && typeof routing.roles === 'object' && !Array.isArray(routing.roles)) {
+      update.modelRouting = {
+        ...routing,
+        roles: Object.fromEntries(Object.entries(routing.roles).filter(([, setting]) => setting !== null)),
+      };
+    }
     mkdirSync(path.dirname(settingsFile), { recursive: true });
     const next = withSettingsLock(() => {
       if (existsSync(settingsFile)) {

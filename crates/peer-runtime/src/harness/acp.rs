@@ -192,6 +192,11 @@ impl GenericAcpClientDriver {
         }
     }
 
+    pub(super) fn supports_image_prompt(&self) -> bool {
+        self.agent["agentCapabilities"]["promptCapabilities"]["image"] == true
+            || self.agent["capabilities"]["prompt"]["image"] == true
+    }
+
     /// Open a disposable session in the probe directory without issuing a prompt.
     pub(super) async fn probe_models(&mut self) -> Vec<String> {
         let params = json!({"cwd":self.cwd,"mcpServers":[]});

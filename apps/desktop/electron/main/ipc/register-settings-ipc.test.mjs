@@ -221,3 +221,26 @@ test('model routing ipc previews roles in main and refuses writes when one model
   assert.equal(alone.merges.length, 1);
   assert.equal(alone.readSettings().modelRouting.verifierPreferDifferentFamily, false);
 });
+
+test('input suggestions can follow a tier or use a fixed model and be cleared again', async () => {
+  const model = textProvider('predictor-vision', { isDefault: true, supportsVision: true });
+  const host = createRoutingHost([model]);
+  const update = (roles) => host.handlers.get('model-routing:update')({}, { roles });
+  const preview = async () => {
+    const view = await host.handlers.get('model-routing:preview')();
+    return view.resolutions.find((row) => row.role === 'input_predictor');
+  };
+
+  assert.equal((await preview()).ok, false);
+  for (const setting of [{ mode: 'tier', tier: 'vision' }, { mode: 'fixed', target: { modelId: model.id } }]) {
+    const enabled = await update({ input_predictor: setting, compactor: { mode: 'tier', tier: 'fast' } });
+    assert.equal(enabled.routing.roles.input_predictor.mode, setting.mode);
+    assert.equal((await preview()).modelProviderId, model.id);
+
+    const disabled = await update({ input_predictor: null });
+    assert.equal(Object.hasOwn(disabled.routing.roles, 'input_predictor'), false);
+    assert.equal(Object.hasOwn(host.readSettings().modelRouting.roles, 'input_predictor'), false);
+    assert.deepEqual(disabled.routing.roles.compactor, { mode: 'tier', tier: 'fast' });
+    assert.equal((await preview()).ok, false);
+  }
+});

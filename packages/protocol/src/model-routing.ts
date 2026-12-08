@@ -1,4 +1,5 @@
-import { modelDefaultReasoningEffort, modelReasoningLevels, type ModelReasoningEffort } from './model-reasoning.ts';
+import type { RuntimeKind } from './project.ts';
+import { isModelReasoningEffort, modelDefaultReasoningEffort, modelReasoningLevels, type ModelReasoningEffort } from './model-reasoning.ts';
 /**
  * Role and tier model routing. Resolution is pure; hosts apply the result.
  * Order and filters follow ADR 83. An empty candidate set is an error, not a silent downgrade.
@@ -17,22 +18,94 @@ export type ModelRole =
   | 'compactor'
   | 'input_predictor';
 
+export const PEER_ROUTING_RUNTIME = 'local:peer';
+
+export interface RoutingTargetBinding {
+  readonly runtimeId?: string;
+  /** A Peer model-provider ID, or the external instance's native model ID. */
+  readonly modelId?: string;
+  readonly reasoningEffort?: ModelReasoningEffort | null;
+  readonly fastMode?: boolean;
+}
+
+export function normalizeRoutingTarget(value: unknown): RoutingTargetBinding | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const runtimeId = typeof raw.runtimeId === 'string' && raw.runtimeId.trim() || PEER_ROUTING_RUNTIME;
+  const modelId = typeof raw.modelId === 'string' && raw.modelId.trim() || (runtimeId === PEER_ROUTING_RUNTIME ? '' : 'default');
+  if (!modelId) return undefined;
+  return {
+    runtimeId, modelId,
+    ...(raw.reasoningEffort === null || isModelReasoningEffort(raw.reasoningEffort) ? { reasoningEffort: raw.reasoningEffort } : {}),
+    ...(typeof raw.fastMode === 'boolean' ? { fastMode: raw.fastMode } : {}),
+  };
+}
+
+export interface RoutingRuntimeModel {
+  readonly id: string;
+  readonly label: string;
+  readonly family: string;
+  readonly supportsVision: boolean;
+  readonly supportsFastMode?: boolean;
+  readonly groupId?: string;
+  readonly providerName?: string;
+  readonly reasoningEffortLevels?: readonly ModelReasoningEffort[];
+  readonly defaultReasoningEffort?: ModelReasoningEffort;
+}
+
+export interface RoutingRuntimeOption {
+  readonly instanceId: string;
+  readonly manifestId: string;
+  readonly displayName: string;
+  readonly kind: RuntimeKind;
+  readonly ready: boolean;
+  readonly subtitle: string;
+  readonly models: readonly RoutingRuntimeModel[];
+  readonly supportsWorker?: boolean;
+  readonly supportsDirect?: boolean;
+}
+
+export function routingRuntimeId(target?: RoutingTargetBinding): string {
+  return target?.runtimeId || PEER_ROUTING_RUNTIME;
+}
+
+export function isPeerOnlyRoutingRole(role: ModelRole): boolean {
+  return role === 'memory_curator' || role === 'compactor'
+    || role === 'objective_probe' || role === 'input_predictor';
+}
+
 export type RoleSetting = (
   | { readonly mode: 'tier'; readonly tier: ModelTier }
-  | { readonly mode: 'fixed'; readonly modelProviderId: string }
+  | { readonly mode: 'fixed'; readonly modelProviderId?: string; readonly target?: RoutingTargetBinding }
   | { readonly mode: 'auto'; readonly pool: readonly string[] }
 ) & {
   /** Undefined inherits the tier; null explicitly uses the model default. */
   readonly reasoningEffort?: ModelReasoningEffort | null;
   /** Undefined inherits the tier; false explicitly selects the normal channel. */
   readonly fastMode?: boolean;
+  readonly savedAutoPool?: readonly string[];
 };
 
 export interface ModelTierBinding {
-  readonly primary: string;
+  readonly primary?: string;
+  readonly primaryTarget?: RoutingTargetBinding;
+  readonly fallbackTargets?: readonly RoutingTargetBinding[];
   readonly fallbacks?: readonly string[];
   readonly reasoningEffort?: ModelReasoningEffort;
   readonly fastMode?: boolean;
+}
+
+export function tierRoutingTargets(binding?: ModelTierBinding): RoutingTargetBinding[] {
+  if (!binding) return [];
+  const legacyParameters = {
+    ...(binding.reasoningEffort !== undefined ? { reasoningEffort: binding.reasoningEffort } : {}),
+    ...(binding.fastMode !== undefined ? { fastMode: binding.fastMode } : {}),
+  };
+  const peer = (modelId: string): RoutingTargetBinding => ({ runtimeId: PEER_ROUTING_RUNTIME, modelId, ...legacyParameters });
+  return [
+    ...(binding.primaryTarget ? [binding.primaryTarget] : binding.primary ? [peer(binding.primary)] : []),
+    ...(binding.fallbackTargets ?? (binding.fallbacks ?? []).filter(Boolean).map(peer)),
+  ];
 }
 
 /** Admission matches the existing priority request encoders, never a model-name guess. */
@@ -42,9 +115,11 @@ export function modelSupportsFastMode(provider: { readonly authMethod?: unknown 
 
 export function routingParameters(setting: RoleSetting, tiers: Partial<Record<ModelTier, ModelTierBinding>>) {
   const tier = setting.mode === 'tier' ? tiers[setting.tier] : undefined;
+  const target = setting.mode === 'fixed' ? setting.target : tier?.primaryTarget;
+  const effort = target ? target.reasoningEffort : tier?.reasoningEffort;
   return {
-    reasoningEffort: (setting.reasoningEffort === undefined ? tier?.reasoningEffort : setting.reasoningEffort) ?? undefined,
-    fastMode: setting.fastMode ?? tier?.fastMode ?? false,
+    reasoningEffort: (setting.reasoningEffort === undefined ? effort : setting.reasoningEffort) ?? undefined,
+    fastMode: setting.fastMode ?? (target ? target.fastMode : tier?.fastMode) ?? false,
   };
 }
 
@@ -53,6 +128,7 @@ export interface ModelRoutingSettings {
   readonly roles: Partial<Record<ModelRole, RoleSetting>>;
   readonly verifierPreferDifferentFamily: boolean;
   readonly dailySpendCapUsd?: number;
+  readonly roleSpendCaps?: Partial<Record<ModelRole, number>>;
 }
 
 export interface ProjectModelScope {
@@ -77,6 +153,7 @@ export type ModelSelectionSource =
 
 export interface RuntimeModelSelection {
   readonly providerId: string;
+  readonly runtimeId?: string;
   readonly modelId: string;
   readonly modelProviderId: string;
   readonly reasoningEffort?: string;
@@ -110,6 +187,38 @@ export interface ModelRoutingMenuOption {
   readonly available?: boolean;
   readonly reasoningEffortLevels?: readonly ModelReasoningEffort[];
   readonly defaultReasoningEffort?: ModelReasoningEffort;
+}
+
+export interface ModelRoutingView {
+  readonly routing: ModelRoutingSettings;
+  readonly providers: readonly ModelRoutingMenuOption[];
+  readonly runtimes?: readonly RoutingRuntimeOption[];
+  readonly singleModel: boolean;
+}
+
+export interface ModelRoutingPreviewRow {
+  readonly role: ModelRole;
+  readonly ok: boolean;
+  readonly modelProviderId: string | null;
+  readonly runtimeId?: string;
+  readonly runtimeName?: string;
+  readonly runtimeKind?: RuntimeKind;
+  readonly manifestId?: string;
+  readonly modelId?: string;
+  readonly crossSource?: 'engine' | 'family' | 'same';
+  readonly peerCoreFallback?: boolean;
+  readonly reasoningEffort?: string | null;
+  readonly fastMode?: boolean | null;
+  readonly label: string;
+  readonly source: string | null;
+  readonly missing: string | null;
+  readonly reason: string | null;
+  readonly spendExceeded: boolean;
+  readonly sameFamilyAsWorker: boolean | null;
+}
+
+export interface ModelRoutingPreview extends ModelRoutingView {
+  readonly resolutions: readonly ModelRoutingPreviewRow[];
 }
 
 export interface BotRoleModelView {
@@ -166,6 +275,9 @@ export function projectModelRoutingMenuOption(provider: {
 }
 
 export interface CatalogModel {
+  readonly runtimeId?: string;
+  readonly supportsWorker?: boolean;
+  readonly supportsDirect?: boolean;
   readonly modelProviderId: string;
   readonly providerId: string;
   readonly modelId: string;
@@ -186,6 +298,8 @@ export type ModelResolution =
       readonly selection: RuntimeModelSelection;
       readonly source: ModelSelectionSource;
       readonly sameFamilyAsWorker?: boolean;
+      readonly crossSource?: 'engine' | 'family' | 'same';
+      readonly peerCoreFallback?: boolean;
     }
   | {
       readonly ok: false;
@@ -200,7 +314,8 @@ export interface RoleModelRequest {
   readonly projectPolicy?: ProjectModelPolicy | null;
   readonly taskOverride?: RoleSetting | null;
   readonly requestPreference?: { readonly modelProviderId: string; readonly reason?: string } | null;
-  readonly workerModel?: { readonly family?: string; readonly providerId?: string; readonly modelProviderId?: string } | null;
+  readonly defaultPeerModelId?: string;
+  readonly workerModel?: { readonly runtimeId?: string; readonly family?: string; readonly providerId?: string; readonly modelProviderId?: string } | null;
   readonly taskRequiresVision?: boolean;
   readonly requiredContextTokens?: number;
 }
@@ -269,10 +384,10 @@ function missingText(input: RoleModelRequest, reason: Extract<ModelResolution, {
 
 function expandSetting(setting: RoleSetting, routing: ModelRoutingSettings): readonly string[] {
   if (setting.mode === 'fixed') return setting.modelProviderId ? [setting.modelProviderId] : [];
-  if (setting.mode === 'auto') return setting.pool.filter((id) => typeof id === 'string' && id.trim());
+  if (setting.mode === 'auto') return setting.pool.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()));
   const binding = routing.tiers[setting.tier];
   if (!binding) return [];
-  return [binding.primary, ...(binding.fallbacks ?? [])].filter((id) => typeof id === 'string' && id.trim());
+  return [binding.primary, ...(binding.fallbacks ?? [])].filter((id): id is string => typeof id === 'string' && Boolean(id.trim()));
 }
 
 function sameFamily(
@@ -286,19 +401,26 @@ function sameFamily(
   return false;
 }
 
+function crossSource(model: CatalogModel, worker: RoleModelRequest['workerModel']) {
+  if (!worker) return undefined;
+  if ((model.runtimeId ?? PEER_ROUTING_RUNTIME) !== (worker.runtimeId ?? PEER_ROUTING_RUNTIME)) return 'engine';
+  return sameFamily(model, worker) ? 'same' : 'family';
+}
+
 function orderCandidates(
   models: readonly CatalogModel[],
   input: RoleModelRequest,
 ): CatalogModel[] {
   if (input.role !== 'verifier' || input.routing.verifierPreferDifferentFamily !== true) return [...models];
-  const different = models.filter((model) => !sameFamily(model, input.workerModel));
-  const same = models.filter((model) => sameFamily(model, input.workerModel));
+  const different = models.filter((model) => crossSource(model, input.workerModel) !== 'same');
+  const same = models.filter((model) => crossSource(model, input.workerModel) === 'same');
   return [...different, ...same];
 }
 
 function toSelection(model: CatalogModel): RuntimeModelSelection {
   return {
     providerId: model.providerId,
+    ...(model.runtimeId ? { runtimeId: model.runtimeId } : {}),
     modelId: model.modelId,
     modelProviderId: model.modelProviderId,
     family: model.family,
@@ -360,7 +482,8 @@ function fail(input: RoleModelRequest, reason: Extract<ModelResolution, { ok: fa
  * Capability and project scope filter that layer; they do not silently fall through.
  */
 export function resolveRoleModel(input: RoleModelRequest): ModelResolution {
-  const catalog = new Map(input.catalog.map((model) => [model.modelProviderId, model]));
+  const catalog = new Map(input.catalog.filter((model) => !model.runtimeId || model.runtimeId === PEER_ROUTING_RUNTIME)
+    .map((model) => [model.modelProviderId, model]));
   const needs = roleNeeds(input);
   const layers = layersOf(input);
   if (layers.length === 0) return fail(input, 'empty');
@@ -368,6 +491,10 @@ export function resolveRoleModel(input: RoleModelRequest): ModelResolution {
   for (const layer of layers) {
     if (layer.setting.mode === 'auto' && layer.requestedId && !layer.setting.pool.includes(layer.requestedId)) {
       return fail(input, 'auto_pool');
+    }
+    const tier = layer.setting.mode === 'tier' ? input.routing.tiers[layer.setting.tier] : undefined;
+    if (tier?.primaryTarget || tier?.fallbackTargets || (layer.setting.mode === 'fixed' && layer.setting.target)) {
+      return resolveRoutingTargets(input, layer);
     }
     const ids = layer.setting.mode === 'auto' && layer.requestedId
       ? [layer.requestedId]
@@ -412,10 +539,82 @@ export function resolveRoleModel(input: RoleModelRequest): ModelResolution {
       },
       source,
       ...(input.role === 'verifier'
-        ? { sameFamilyAsWorker: sameFamily(chosen, input.workerModel) }
+        ? { sameFamilyAsWorker: sameFamily(chosen, input.workerModel), ...(input.workerModel?.runtimeId ? { crossSource: crossSource(chosen, input.workerModel) } : {}) }
         : {}),
     };
   }
 
   return fail(input, 'empty');
+}
+
+/** Target bindings carry their own options, so each fallback is checked independently. */
+function resolveRoutingTargets(input: RoleModelRequest, layer: Layer): ModelResolution {
+  const { setting } = layer;
+  const targets = setting.mode === 'fixed'
+    ? setting.target ? [setting.target] : []
+    : setting.mode === 'tier' ? tierRoutingTargets(input.routing.tiers[setting.tier]) : [];
+  const peerOnly = isPeerOnlyRoutingRole(input.role);
+  const peerCoreFallback = peerOnly && setting.mode === 'tier'
+    && routingRuntimeId(targets[0]) !== PEER_ROUTING_RUNTIME;
+  const needs = roleNeeds(input);
+  if (setting.mode === 'tier' && setting.tier === 'vision') needs.vision = true;
+  const available = targets.map((target) => ({ target, useModelDefaults: false }));
+  if (peerCoreFallback) {
+    const peerModels = input.catalog
+      .filter((model) => !model.runtimeId || model.runtimeId === PEER_ROUTING_RUNTIME)
+      .sort((a, b) => Number(b.modelProviderId === input.defaultPeerModelId) - Number(a.modelProviderId === input.defaultPeerModelId));
+    available.push(...peerModels.map((model) => ({
+      target: { modelId: model.modelProviderId },
+      useModelDefaults: true,
+    })));
+  }
+  let rejection: Extract<ModelResolution, { ok: false }>['reason'] = 'empty';
+  const candidates = available.flatMap(({ target, useModelDefaults }) => {
+    const runtimeId = routingRuntimeId(target);
+    if (peerOnly && runtimeId !== PEER_ROUTING_RUNTIME) return [];
+    const peer = runtimeId === PEER_ROUTING_RUNTIME;
+    const model = input.catalog.find((entry) => (entry.runtimeId ?? PEER_ROUTING_RUNTIME) === runtimeId
+      && (peer ? entry.modelProviderId === target.modelId : entry.modelId === (target.modelId || 'default')));
+    if (!model) return [];
+    if (!inScope(model, input.projectPolicy)) {
+      rejection = 'scope';
+      return [];
+    }
+    if (!meetsCapability(model, needs)
+      || (input.role === 'project_agent' && model.supportsDirect === false)
+      || (input.role !== 'project_agent' && !peerOnly && model.supportsWorker === false)) {
+      rejection = 'capability';
+      return [];
+    }
+    const reasoningEffort = useModelDefaults ? undefined : setting.reasoningEffort === undefined
+      ? target.reasoningEffort : setting.reasoningEffort;
+    const fastMode = !useModelDefaults && (setting.fastMode ?? target.fastMode ?? false);
+    if (reasoningEffort != null && !model.reasoningEffortLevels?.includes(reasoningEffort)) {
+      rejection = 'reasoning';
+      return [];
+    }
+    if (fastMode && !model.supportsFastMode) {
+      rejection = 'fast_mode';
+      return [];
+    }
+    return [{ model, reasoningEffort, fastMode }];
+  });
+  const ordered = orderCandidates(candidates.map(({ model }) => model), input);
+  const chosen = candidates.find(({ model }) => model === ordered[0]);
+  if (!chosen) return fail(input, rejection);
+  const { model, reasoningEffort, fastMode } = chosen;
+  return {
+    ok: true,
+    selection: {
+      ...toSelection(model),
+      ...(reasoningEffort != null ? { reasoningEffort } : {}),
+      fastMode,
+    },
+    source: layer.source,
+    ...(input.role === 'verifier' ? {
+      sameFamilyAsWorker: sameFamily(model, input.workerModel),
+      crossSource: crossSource(model, input.workerModel),
+    } : {}),
+    ...(peerCoreFallback ? { peerCoreFallback: true } : {}),
+  };
 }

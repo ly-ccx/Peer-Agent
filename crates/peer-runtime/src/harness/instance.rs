@@ -233,6 +233,7 @@ async fn observe_instance(
     };
     observed.instance_id = instance.instance.settings.instance_id.clone();
     let mut installation_path = None;
+    let mut routing_models = vec![];
     let outcome = async {
         if !instance.instance.settings.enabled {
             return Err("runtime_instance_disabled");
@@ -275,6 +276,18 @@ async fn observe_instance(
             let mut capabilities = client.capabilities(manifest, verified);
             if verified && manifest.capabilities.model_catalog {
                 capabilities.models = client.probe_models().await;
+                routing_models = capabilities
+                    .models
+                    .iter()
+                    .map(|id| peer_protocol::model_routing::RoutingRuntimeModel {
+                        id: id.clone(),
+                        label: id.clone(),
+                        family: manifest.id.clone(),
+                        supports_vision: client.supports_image_prompt(),
+                        reasoning_effort_levels: vec![],
+                        default_reasoning_effort: None,
+                    })
+                    .collect();
             }
             observed.capabilities = Some(capabilities);
             client.stop().await?;
@@ -286,13 +299,29 @@ async fn observe_instance(
         match kind {
             RuntimeKind::ClaudeCode => {
                 claude::verify_version(&version)?;
-                claude::handshake(&launch, dir.path()).await?;
+                routing_models = claude::handshake(&launch, dir.path()).await?;
                 observed.protocol = Some("claude_stream_json".into());
-                observed.capabilities = Some(claude::capabilities());
+                let mut capabilities = claude::capabilities();
+                capabilities.models = routing_models.iter().map(|row| row.id.clone()).collect();
+                observed.capabilities = Some(capabilities);
                 launch.config_override = claude_config;
             }
             RuntimeKind::Codex => {
                 let (catalog, mut capabilities) = codex::inspect(&launch, dir.path()).await?;
+                routing_models = catalog
+                    .routing_models
+                    .into_iter()
+                    .filter(|model| safe_catalog_id(&model.id))
+                    .map(|mut model| {
+                        model
+                            .reasoning_effort_levels
+                            .retain(|effort| safe_catalog_id(effort));
+                        model.default_reasoning_effort = model
+                            .default_reasoning_effort
+                            .filter(|effort| safe_catalog_id(effort));
+                        model
+                    })
+                    .collect();
                 capabilities.models = catalog
                     .models
                     .into_iter()
@@ -332,11 +361,25 @@ async fn observe_instance(
             version: observed.version.clone(),
             blockers: vec![],
         }),
-        Ok(_) => RuntimeCatalog::admit_observed(
-            binding.unwrap_or(&default_binding),
-            HarnessRole::Direct,
-            Some(&observed),
-        ),
+        Ok(_) => {
+            let binding = binding.unwrap_or(&default_binding);
+            let mut admission_observation = observed.clone();
+            if let Some(model) = binding
+                .model
+                .as_ref()
+                .and_then(|id| routing_models.iter().find(|row| &row.id == id))
+                && let Some(capabilities) = admission_observation.capabilities.as_mut()
+            {
+                capabilities
+                    .efforts
+                    .clone_from(&model.reasoning_effort_levels);
+            }
+            RuntimeCatalog::admit_observed(
+                binding,
+                HarnessRole::Direct,
+                Some(&admission_observation),
+            )
+        }
     };
     if let Err(denial) = &admission {
         observed.admission_blockers.clone_from(&denial.blockers);
@@ -349,6 +392,7 @@ async fn observe_instance(
         elapsed_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         admitted: admission.is_ok(),
         admission_code: admission.as_ref().err().map(|denial| denial.code.into()),
+        routing_models,
     };
     (result, admission, outcome.ok().flatten())
 }
@@ -446,7 +490,7 @@ pub(super) fn launch_fingerprint(
     .map_err(|_| "runtime_invalid_identity")
 }
 
-fn safe_catalog_id(value: &str) -> bool {
+pub(super) fn safe_catalog_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !contains_secret(value)

@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 pub(crate) mod environment;
 mod exec;
+mod routing;
+pub use routing::{RoutedRoleTarget, resolve_role_target, resolve_worker_role_target};
 mod session;
 pub use exec::{
     ExecSelection, ExecSelectionError, ExecSelectionErrorKind, has_role_model_config,
