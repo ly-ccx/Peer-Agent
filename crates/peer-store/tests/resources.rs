@@ -64,9 +64,8 @@ fn receipt_staleness_unknown_retention_and_subsequent_admission_are_real_sqlite_
     let rev = s.revision().unwrap();
     s.settle(&p, &current, &[], AT).unwrap();
     assert_eq!(s.revision().unwrap(), rev);
-    let other = plan("other", p.directory.as_ref().unwrap());
-    assert_eq!(reserve(&mut s, &other, &[])["allowed"], false);
     let claim = s.claims_for(&p).unwrap().pop().unwrap();
+    let claim_id = claim["claimId"].as_str().unwrap().to_owned();
     let calls = vec!["call".into()];
     let close = || HostClaimClosure {
         claim_id: claim["claimId"].as_str().unwrap(),
@@ -88,7 +87,9 @@ fn receipt_staleness_unknown_retention_and_subsequent_admission_are_real_sqlite_
     s.protect(&p, Some("host"), Some("late"), "reconciling", &calls, AT)
         .unwrap();
     assert!(s.claims_for(&p).unwrap().is_empty());
+    let other = plan("other", p.directory.as_ref().unwrap());
     assert_eq!(reserve(&mut s, &other, &[])["allowed"], true);
+    assert_eq!(s.claim(&claim_id).unwrap().unwrap()["state"], "released");
 }
 #[test]
 fn open_handles_cannot_be_forged_ended_by_a_stop_or_closure_receipt() {
@@ -453,6 +454,15 @@ fn complete_declared_unknowns_narrow_only_to_the_actual_file_and_remain_unknown(
     assert_eq!(claim["evidenceCalls"], json!(["call"]));
     let other = plan("other", p.directory.as_ref().unwrap());
     assert_eq!(reserve(&mut s, &other, &[])["allowed"], true);
+    let narrowed = s.claims_for(&p).unwrap().pop().unwrap();
+    assert_eq!(narrowed["state"], "reconciling");
+    assert!(
+        narrowed["resourceRef"]
+            .as_str()
+            .unwrap()
+            .starts_with("file:")
+    );
+    let claim_id = narrowed["claimId"].as_str().unwrap().to_owned();
     assert_eq!(
         reserve(
             &mut s,
@@ -461,8 +471,12 @@ fn complete_declared_unknowns_narrow_only_to_the_actual_file_and_remain_unknown(
                 path: file.to_str().unwrap().into()
             }]
         )["allowed"],
-        false
+        true
     );
+    let released = s.claim(&claim_id).unwrap().unwrap();
+    assert_eq!(released["state"], "released");
+    assert_eq!(released["releaseReason"], "owner_dead_auto_reaped");
+    assert_eq!(released["releasedUnknownCalls"], json!(["call"]));
 }
 #[test]
 fn invalid_scope_or_oversized_handle_rolls_back_and_the_next_request_is_admitted() {

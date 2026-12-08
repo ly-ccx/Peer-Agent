@@ -801,6 +801,79 @@ pub async fn reconcile_unknown_outcome(
     Ok(json!({ "ok": true, "evidence": recorded }))
 }
 
+fn owned_claim_inspect(data_home: &Path, target_id: &str) -> Option<Value> {
+    let mut store = ExecutionResourceStore::open_existing_writable(data_home).ok()?;
+    let _ = store.reap_abandoned_claims(&now_iso());
+    let status = store.owner_status(target_id).ok()??;
+    let message = if status.live {
+        format!(
+            "目录 {} 正被仍在运行的 {} 占用（工作区 {}，标识 {}，状态 {}）。等这次执行结束后再写入或删除。",
+            status.path, status.owner_kind, status.workspace_id, status.holder_id, status.state
+        )
+    } else {
+        "该目录占用属于已经结束的执行，宿主已自动核销并保留关闭回执。目录不再被挡住，不需要人工确认。"
+            .to_owned()
+    };
+    Some(if status.live {
+        json!({
+            "id": target_id,
+            "error": "live_resource_holder",
+            "claimId": status.claim_id,
+            "ownerKind": status.owner_kind,
+            "state": status.state,
+            "resourceRef": status.resource_ref,
+            "path": status.path,
+            "workspaceId": status.workspace_id,
+            "holderId": status.holder_id,
+            "message": message,
+        })
+    } else {
+        json!({
+            "id": target_id,
+            "status": "released",
+            "releaseReason": status.release_reason,
+            "resourceRef": status.resource_ref,
+            "path": status.path,
+            "message": message,
+        })
+    })
+}
+
+fn dead_claim_inspect(
+    data_home: &Path,
+    workspace_id: &str,
+    target_id: &str,
+    claim: &Value,
+) -> Value {
+    let claim_id = claim["claimId"].as_str().unwrap_or(target_id);
+    if let Ok(mut store) = ExecutionResourceStore::open_existing_writable(data_home) {
+        let _ = store.reap_abandoned_claims(&now_iso());
+    }
+    let fresh = ExecutionResourceStore::open_existing(data_home)
+        .ok()
+        .and_then(|store| legacy_claims::lookup(&store, workspace_id, claim_id));
+    let row = fresh.as_ref().unwrap_or(claim);
+    if row["state"] == "released" || row.get("releaseReason").is_some() {
+        return json!({
+            "id": target_id,
+            "status": "released",
+            "releaseReason": row.get("releaseReason").cloned().unwrap_or(Value::Null),
+            "resourceRef": row["resourceRef"],
+            "message": "该目录占用属于已经结束的执行，宿主已自动核销并保留关闭回执。目录不再被挡住，不需要人工确认。",
+        });
+    }
+    json!({
+        "id": target_id,
+        "error": "live_resource_holder",
+        "claimId": row["claimId"],
+        "state": row["state"],
+        "resourceRef": row["resourceRef"],
+        "workspaceId": row["workspaceId"],
+        "sessionId": row["execution"]["sessionId"],
+        "message": "此目录仍被一条尚未结束的执行占用。等它结束后再写入或删除；这不是需要人工对账的死记录。",
+    })
+}
+
 pub struct ExecutionObligationService<'a> {
     data_home: &'a Path,
     coordination: &'a CoordinationHub,
@@ -1078,12 +1151,18 @@ impl<'a> ExecutionObligationService<'a> {
                 {
                     out.push(Ok((target_id, plan)));
                 }
-                _ if claim.is_some() => out.push(Err(json!({
-                    "id": target_id,
-                    "error": "host_reconciliation_required",
-                    "message": "此工作区仍被旧任务保护。请对该 claimId 调用 inspect_execution_obligation，再请求 close_claim；宿主会对已证明死亡、无活句柄的 legacy/unproven 占用自行签发闭包。Desktop「核查工作区保护」仅作诊断兜底，不是主解锁路径。"
-                }))),
-                _ => out.push(Err(json!({ "id": target_id, "error": "out_of_scope" }))),
+                _ if claim.is_some() => {
+                    out.push(Err(dead_claim_inspect(
+                        self.data_home,
+                        workspace_id,
+                        &target_id,
+                        claim.as_ref().unwrap(),
+                    )));
+                }
+                _ => out.push(Err(owned_claim_inspect(self.data_home, &target_id)
+                    .unwrap_or_else(
+                        || json!({ "id": target_id, "error": "out_of_scope" }),
+                    ))),
             }
         }
         Ok(out)
@@ -3014,5 +3093,54 @@ mod tests {
             obligation_display_title(&json!({ "sessionId": uuid_sid, "title": uuid_sid }), None);
         assert_eq!(title_opt, None);
         assert_eq!(short_opt.as_deref(), Some("aaaaaaaa"));
+    }
+}
+
+#[cfg(test)]
+mod owned_claim_inspect_tests {
+    use super::owned_claim_inspect;
+    use peer_protocol::ExecutionResourceOwner;
+    use peer_store::{ExecutionResourceStore, ResourceAcquire};
+
+    const AT: &str = "2026-12-08T10:00:00.000Z";
+
+    fn direct(label: &str) -> ExecutionResourceOwner {
+        ExecutionResourceOwner::DirectTurn {
+            workspace_id: format!("ws-{label}"),
+            conversation_id: format!("conv-{label}"),
+            turn_id: format!("turn-{label}"),
+            tool_call_id: format!("call-{label}"),
+            host_epoch: "epoch".into(),
+        }
+    }
+
+    #[test]
+    fn dead_owned_claim_is_released_and_a_live_one_names_the_holder() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+        let scope = peer_protocol::ExecutionResourceScope::Directory {
+            path: dir.path().to_str().unwrap().into(),
+        };
+        let ResourceAcquire::Acquired(live) = store
+            .acquire_owned(direct("live"), std::slice::from_ref(&scope), None, AT)
+            .unwrap()
+        else {
+            panic!("live acquire");
+        };
+        let id = live.id().to_owned();
+        drop(store);
+        let row = owned_claim_inspect(home.path(), &id).unwrap();
+        assert_eq!(row["error"], "live_resource_holder");
+        assert_eq!(row["holderId"], "conv-live/turn-live/call-live");
+        assert_eq!(row["workspaceId"], "ws-live");
+        assert!(owned_claim_inspect(home.path(), "not-a-claim").is_none());
+
+        let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+        store.retain_owned_unknown(&live, AT).unwrap();
+        drop(store);
+        let row = owned_claim_inspect(home.path(), &id).unwrap();
+        assert_eq!(row["status"], "released");
+        assert_eq!(row["releaseReason"], "owner_dead_auto_reaped");
     }
 }

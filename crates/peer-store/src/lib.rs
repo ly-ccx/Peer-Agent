@@ -54,11 +54,11 @@ pub use interactive_result::{
 };
 pub use resources::{
     ExecutionResourceStore, HostClaimClosure, HostDispatchScopes, HostFileMaterialization,
-    HostResourcePlan, OwnedResourceClaim, ResourceAcquire, ResourceBlocker, ResourceError,
-    ResourceIdentity, ResourceReservation, StoppedWorktreeClaim, WorktreeOperationIntent,
-    WorktreeReconciliation, checkout_write_scope, directory_resource, file_metadata_identity,
-    file_resource, git_common_dir, provider_execution_scopes, provider_file_scopes,
-    resource_conflicts,
+    HostResourcePlan, OwnedResourceClaim, OwnerStatus, ReapReport, ReapedClaim, RecordedProcess,
+    ResourceAcquire, ResourceBlocker, ResourceError, ResourceIdentity, ResourceReservation,
+    StaleClaimQuery, StoppedWorktreeClaim, WorktreeOperationIntent, WorktreeReconciliation,
+    checkout_write_scope, directory_resource, file_metadata_identity, file_resource,
+    git_common_dir, provider_execution_scopes, provider_file_scopes, resource_conflicts,
 };
 pub use shell_artifacts::ShellArtifacts;
 mod context_accounting;

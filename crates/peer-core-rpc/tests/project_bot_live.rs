@@ -2311,6 +2311,14 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .unwrap();
     let claim = rstore.claims_for(&host_plan).unwrap().pop().unwrap();
     let claim_id = claim["claimId"].as_str().unwrap().to_owned();
+    // An open handle is a live writer. A dead reconciling row would be reaped.
+    rstore
+        .mark_handle(
+            &host_plan,
+            &json!({"handleId":"live-effect","toolCallId":"call-live","state":"active"}),
+            "2026-11-20T10:00:03.000Z",
+        )
+        .unwrap();
     let inspection = host
         .obligation_service()
         .inspect_async(&ws_id, Some(&conv_id), &[], std::slice::from_ref(&claim_id))
@@ -2327,10 +2335,8 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        foreign_parent["items"][0]["error"],
-        "host_reconciliation_required"
-    );
+    assert_eq!(foreign_parent["items"][0]["error"], "live_resource_holder");
+    assert_eq!(foreign_parent["items"][0]["claimId"], claim_id);
 
     struct ApproveWrite;
     impl PermissionInput for ApproveWrite {

@@ -49,23 +49,132 @@ pub struct ResourceBlocker {
     pub claim_id: String,
     pub resource_ref: String,
     pub next_action: &'static str,
+    /// Workspace of the holder that is still running.
+    pub workspace_id: String,
+    /// Conversation, turn, tool call, or worktree operation that holds the scope.
+    pub holder_id: String,
+    pub state: String,
+    /// Directory or file path inside `resource_ref`.
+    pub path: String,
+    /// Human description of the live holder. Dead holders are reaped before this exists.
+    pub message: String,
 }
 impl ResourceBlocker {
     fn for_legacy(raw: &Value, resource_ref: &str) -> Result<Self, ResourceError> {
         let blocker = claims::blocker(raw);
         let code = super::text(&blocker["code"])?;
+        let state = raw["state"].as_str().unwrap_or("").to_owned();
+        let workspace_id = raw["workspaceId"].as_str().unwrap_or("").to_owned();
+        let holder_id = raw["execution"]["sessionId"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let path = path_of(resource_ref);
+        let message = live_holder_message("legacy_plan", &workspace_id, &holder_id, &state, &path);
         Ok(Self {
             kind: super::text(&blocker["kind"])?.into(),
             code: code.into(),
             owner_kind: "legacy_plan".into(),
             claim_id: super::text(&blocker["claimId"])?.into(),
             resource_ref: resource_ref.into(),
-            next_action: if code == "resource_busy" {
-                "wait_for_resource"
-            } else {
-                "reconcile_execution_outcome"
-            },
+            next_action: "wait_for_resource",
+            workspace_id,
+            holder_id,
+            state,
+            path,
+            message,
         })
+    }
+}
+
+fn path_of(resource_ref: &str) -> String {
+    resource_ref
+        .split_once(':')
+        .map(|(_, path)| path.to_owned())
+        .unwrap_or_else(|| resource_ref.to_owned())
+}
+
+fn owner_kind_name(owner: &ExecutionResourceOwner) -> &'static str {
+    match owner {
+        ExecutionResourceOwner::NativeWorker { .. } => "native_worker",
+        ExecutionResourceOwner::DirectTurn { .. } => "direct_turn",
+        ExecutionResourceOwner::WorktreeManagement { .. } => "worktree_management",
+    }
+}
+
+fn holder_of(owner: &ExecutionResourceOwner) -> (String, String) {
+    match owner {
+        ExecutionResourceOwner::NativeWorker {
+            workspace_id,
+            execution,
+            tool_call_id,
+            ..
+        } => (
+            workspace_id.clone(),
+            tool_call_id.clone().unwrap_or_else(|| {
+                format!("{}:{}", execution.conversation_id, execution.stream_id)
+            }),
+        ),
+        ExecutionResourceOwner::DirectTurn {
+            workspace_id,
+            conversation_id,
+            turn_id,
+            tool_call_id,
+            ..
+        } => (
+            workspace_id.clone(),
+            format!("{conversation_id}/{turn_id}/{tool_call_id}"),
+        ),
+        ExecutionResourceOwner::WorktreeManagement {
+            operation_id,
+            checkout,
+            ..
+        } => (String::new(), format!("{operation_id}@{checkout}")),
+    }
+}
+
+fn live_holder_message(
+    owner_kind: &str,
+    workspace_id: &str,
+    holder_id: &str,
+    state: &str,
+    path: &str,
+) -> String {
+    if workspace_id.is_empty() {
+        format!(
+            "目录 {path} 正被仍在运行的 {owner_kind} 占用（标识 {holder_id}，状态 {state}）。等这次执行结束后再写入或删除。"
+        )
+    } else {
+        format!(
+            "目录 {path} 正被仍在运行的 {owner_kind} 占用（工作区 {workspace_id}，标识 {holder_id}，状态 {state}）。等这次执行结束后再写入或删除。"
+        )
+    }
+}
+
+fn blocker_for_record(record: &Record, resource_ref: &str) -> ResourceBlocker {
+    let unknown = record.phase == Phase::RetainedUnknown;
+    let (workspace_id, holder_id) = holder_of(&record.owner);
+    let state = record.phase.as_str().to_owned();
+    let path = path_of(resource_ref);
+    let owner_kind = owner_kind_name(&record.owner);
+    let message = live_holder_message(owner_kind, &workspace_id, &holder_id, &state, &path);
+    ResourceBlocker {
+        kind: if unknown { "protection" } else { "owner" }.into(),
+        code: if unknown {
+            "execution_outcome_unknown"
+        } else {
+            "resource_busy"
+        }
+        .into(),
+        owner_kind: owner_kind.into(),
+        claim_id: record.id.clone(),
+        resource_ref: resource_ref.into(),
+        next_action: "wait_for_resource",
+        workspace_id,
+        holder_id,
+        state,
+        path,
+        message,
     }
 }
 
@@ -87,7 +196,18 @@ struct Record {
     live_connection: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<worktree::WorktreeDispatch>,
+    /// Audit kept after an automatic release. Absent on live and historically released rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<ReleaseAudit>,
     updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseAudit {
+    reason: String,
+    at: String,
+    previous_phase: String,
 }
 impl Record {
     fn check(&self) -> Result<(), ResourceError> {
@@ -111,6 +231,18 @@ impl Record {
             if scopes::scope_for_ref(&resource.resource_ref).is_none()
                 && !resource.resource_ref.starts_with("git-ref:")
             {
+                return Err(ResourceError::Invalid);
+            }
+        }
+        if let Some(release) = &self.release {
+            super::stamp(&release.at)?;
+            if !matches!(
+                release.reason.as_str(),
+                "host_restarted_auto_reaped" | "stale_owner_auto_reaped" | "owner_dead_auto_reaped"
+            ) || !matches!(
+                release.previous_phase.as_str(),
+                "active" | "dispatched" | "retained_unknown"
+            ) {
                 return Err(ResourceError::Invalid);
             }
         }
@@ -368,29 +500,7 @@ pub(super) fn find_owned_conflict(
                 .iter()
                 .any(|held| conflicts(held, requested))
         }) {
-            let unknown = record.phase == Phase::RetainedUnknown;
-            return Ok(Some(ResourceBlocker {
-                kind: if unknown { "protection" } else { "owner" }.into(),
-                code: if unknown {
-                    "execution_outcome_unknown"
-                } else {
-                    "resource_busy"
-                }
-                .into(),
-                owner_kind: match record.owner {
-                    ExecutionResourceOwner::NativeWorker { .. } => "native_worker",
-                    ExecutionResourceOwner::DirectTurn { .. } => "direct_turn",
-                    ExecutionResourceOwner::WorktreeManagement { .. } => "worktree_management",
-                }
-                .into(),
-                claim_id: record.id,
-                resource_ref: resource.resource_ref.clone(),
-                next_action: if unknown {
-                    "reconcile_execution_outcome"
-                } else {
-                    "wait_for_resource"
-                },
-            }));
+            return Ok(Some(blocker_for_record(&record, &resource.resource_ref)));
         }
     }
     Ok(None)
@@ -456,6 +566,15 @@ impl ExecutionResourceStore {
         super::stamp(at)?;
         self.transaction(|c| {
             let resources = scoped_resources(Some(&owner), requested)?;
+            super::reaper::reap_abandoned(
+                c,
+                at,
+                Some(&super::reaper::AbandonedRequest {
+                    resources: &resources,
+                    relaxed_primary: None,
+                    keep_execution: None,
+                }),
+            )?;
             if let Some(parent) = parent {
                 let parent = owned(c, parent)?;
                 let mut base_owner = owner.clone();
@@ -477,7 +596,7 @@ impl ExecutionResourceStore {
                 c.pragma_update(None, "user_version", database::OWNED_SCHEMA_VERSION)?;
             }
             let id = uuid::Uuid::new_v4().to_string();
-            Record { id: id.clone(), owner: owner.clone(), resources, phase: Phase::Active, parent: parent.map(|claim| claim.id.clone()), live_connection: false, worktree: None, updated_at: at.into() }.save(c)?;
+            Record { id: id.clone(), owner: owner.clone(), resources, phase: Phase::Active, parent: parent.map(|claim| claim.id.clone()), live_connection: false, worktree: None, release: None, updated_at: at.into() }.save(c)?;
             Ok(ResourceAcquire::Acquired(OwnedResourceClaim { id, owner }))
         })
     }
@@ -498,6 +617,15 @@ impl ExecutionResourceStore {
                 return Err(ResourceError::ClaimClosed);
             }
             let resources = scoped_resources(Some(&record.owner), requested)?;
+            super::reaper::reap_abandoned(
+                c,
+                at,
+                Some(&super::reaper::AbandonedRequest {
+                    resources: &resources,
+                    relaxed_primary: None,
+                    keep_execution: None,
+                }),
+            )?;
             let mut allowed = connection_claims(c, &record.owner, companions)?;
             allowed.push(claim.id());
             if let Some(parent_id) = &record.parent {
@@ -735,4 +863,165 @@ impl ExecutionResourceStore {
             record.save(c)
         })
     }
+}
+
+pub(super) enum OwnerReapMode {
+    /// Process start: every non-released owner is dead unless the caller keeps it.
+    Boot,
+    /// A later acquire: release only holders that already left the live phases
+    /// and are not an in-process worktree reconciliation fence.
+    Abandoned,
+}
+
+pub(super) struct OwnedReap {
+    pub claim_id: String,
+    pub resource_ref: String,
+    pub reason: &'static str,
+    pub owner_kind: &'static str,
+    pub previous_state: String,
+}
+
+fn owner_epoch(owner: &ExecutionResourceOwner) -> &str {
+    match owner {
+        ExecutionResourceOwner::NativeWorker { host_epoch, .. }
+        | ExecutionResourceOwner::DirectTurn { host_epoch, .. }
+        | ExecutionResourceOwner::WorktreeManagement { host_epoch, .. } => host_epoch,
+    }
+}
+
+fn owned_reap_reason(
+    record: &Record,
+    mode: &OwnerReapMode,
+    current_epoch: &str,
+) -> Option<&'static str> {
+    if matches!(record.phase, Phase::Released) {
+        return None;
+    }
+    match mode {
+        OwnerReapMode::Boot => {
+            let epoch = owner_epoch(&record.owner);
+            Some(if !epoch.is_empty() && epoch != current_epoch {
+                "host_restarted_auto_reaped"
+            } else {
+                "stale_owner_auto_reaped"
+            })
+        }
+        OwnerReapMode::Abandoned => {
+            // Active and Dispatched rows are the in-process fence. A stopped
+            // worktree stays fenced until its adapter reconciles it or the
+            // process restarts and the boot reaper runs.
+            if record.phase != Phase::RetainedUnknown || record.worktree.is_some() {
+                return None;
+            }
+            Some("owner_dead_auto_reaped")
+        }
+    }
+}
+
+pub(super) fn reap_owned(
+    c: &Connection,
+    mode: OwnerReapMode,
+    current_epoch: &str,
+    now: &str,
+    request: Option<&super::reaper::AbandonedRequest<'_>>,
+) -> Result<Vec<OwnedReap>, ResourceError> {
+    let mut released = Vec::new();
+    for mut record in records(c, None)? {
+        let Some(reason) = owned_reap_reason(&record, &mode, current_epoch) else {
+            continue;
+        };
+        if let Some(request) = request
+            && !request.resources.iter().any(|requested| {
+                record
+                    .resources
+                    .iter()
+                    .any(|held| conflicts(held, requested))
+            })
+        {
+            continue;
+        }
+        let previous_state = record.phase.as_str().to_owned();
+        let resource_ref = record
+            .resources
+            .first()
+            .map(|resource| resource.resource_ref.clone())
+            .unwrap_or_default();
+        record.release = Some(ReleaseAudit {
+            reason: reason.to_owned(),
+            at: now.to_owned(),
+            previous_phase: previous_state.clone(),
+        });
+        record.phase = Phase::Released;
+        record.updated_at = now.to_owned();
+        record.save(c)?;
+        released.push(OwnedReap {
+            claim_id: record.id,
+            resource_ref,
+            reason,
+            owner_kind: owner_kind_name(&record.owner),
+            previous_state,
+        });
+    }
+    Ok(released)
+}
+
+pub(super) fn release_audit(c: &Connection, id: &str) -> Result<Option<Value>, ResourceError> {
+    let Some(record) = records(c, Some(id))?.pop() else {
+        return Ok(None);
+    };
+    let Some(release) = record.release else {
+        return Ok(None);
+    };
+    let resource_ref = record
+        .resources
+        .first()
+        .map(|resource| resource.resource_ref.clone())
+        .unwrap_or_default();
+    Ok(Some(serde_json::json!({
+        "claimId": record.id,
+        "state": record.phase.as_str(),
+        "releaseReason": release.reason,
+        "previousPhase": release.previous_phase,
+        "resourceRef": resource_ref,
+        "ownerKind": owner_kind_name(&record.owner),
+        "at": release.at,
+    })))
+}
+
+pub(super) struct OwnerSnapshot {
+    pub claim_id: String,
+    pub owner_kind: &'static str,
+    pub state: String,
+    pub workspace_id: String,
+    pub holder_id: String,
+    pub resource_ref: String,
+    pub live: bool,
+    pub release_reason: Option<String>,
+}
+
+pub(super) fn owner_snapshot(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<OwnerSnapshot>, ResourceError> {
+    let Some(record) = records(connection, Some(id))?.pop() else {
+        return Ok(None);
+    };
+    let (workspace_id, holder_id) = holder_of(&record.owner);
+    let resource_ref = record
+        .resources
+        .first()
+        .map(|resource| resource.resource_ref.clone())
+        .unwrap_or_default();
+    let live = matches!(record.phase, Phase::Active | Phase::Dispatched)
+        || (record.phase == Phase::RetainedUnknown && record.worktree.is_some());
+    Ok(Some(OwnerSnapshot {
+        claim_id: record.id,
+        owner_kind: owner_kind_name(&record.owner),
+        state: record.phase.as_str().to_owned(),
+        workspace_id,
+        holder_id,
+        resource_ref,
+        live,
+        release_reason: record.release.map(|release| release.reason),
+    }))
 }

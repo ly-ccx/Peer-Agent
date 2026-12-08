@@ -827,6 +827,7 @@ impl Host<'_> {
             return Ok(ToolStep::Continue(call_id));
         }
         if !outcome.ended || outcome.error == Some("execution_outcome_unknown") {
+            self.retain_uncontained_claim(&call_id);
             return Err(HostError("execution_outcome_unknown"));
         }
         let receipt =

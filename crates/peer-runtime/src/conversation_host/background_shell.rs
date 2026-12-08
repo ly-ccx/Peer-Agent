@@ -77,6 +77,7 @@ impl Host<'_> {
             .find(|running| running.grant.call == call)
             .ok_or(HostError("shell_background_start_unproven"))?;
         running.startup_committed = true;
+        self.retain_uncontained_claim(call);
         Ok(())
     }
 
