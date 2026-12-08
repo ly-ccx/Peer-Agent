@@ -327,7 +327,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
         close();
       }
       else { onRevealWorkPanel?.(); explicitFocus.current = true; chooseOpen(true); }
-    }}><PeerIcon name="listPanel" size={14} />{badgeCount > 0 ? <span className="bot-work-panel-badge" data-work-badge aria-hidden="true">{workPanelBadgeText(badgeCount)}</span> : null}</button>;
+    }}><PeerIcon name="listPanel" size={16} />{badgeCount > 0 ? <span className="bot-work-panel-badge" data-work-badge aria-hidden="true">{workPanelBadgeText(badgeCount)}</span> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
       data-motion-open={open} data-matter-phase={matterPhase} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
