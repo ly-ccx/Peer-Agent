@@ -5,6 +5,10 @@
  */
 import { filterBotList, sortBotList, type BotListItem } from '@peer-agent/protocol';
 
+export function activeBotConversationId(profile: { readonly activeConversationId?: string; readonly agentConversationId?: string } | null | undefined) {
+  return profile?.activeConversationId || profile?.agentConversationId;
+}
+
 export const BOT_LIST_WIDTH_DEFAULT = 292;
 export const BOT_LIST_WIDTH_MIN = 240;
 export const BOT_LIST_WIDTH_MAX = 360;

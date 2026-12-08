@@ -274,7 +274,10 @@ export interface BotProfile {
   readonly displayName: string;
   readonly avatar: BotAvatar;
   readonly managed?: boolean;
+  /** Immutable root for direct-conversation ownership and Matter parentage. */
   readonly agentConversationId?: string;
+  /** Current direct thread. Absent means the root is still the active thread. */
+  readonly activeConversationId?: string;
   readonly proactivity?: 'inherit' | 'quiet' | 'low' | 'standard' | 'high' | 'muted';
   readonly communicationStyle?: BotProfileCommunicationStyle;
   /** Absent means this bot uses memory. */

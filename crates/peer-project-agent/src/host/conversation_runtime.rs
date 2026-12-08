@@ -110,6 +110,8 @@ impl NativeProjectHost {
             .read_strict(workspace)?
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        // None stays on the immutable root. Callers that want the live sibling
+        // pass its id, or read `active_conversation_id` after resolution.
         let id = conversation
             .or(profile.agent_conversation_id.as_deref())
             .filter(|id| crate::is_valid_workspace_id(id))
@@ -466,7 +468,46 @@ impl NativeProjectHost {
             &selection.exact_binding(),
             None,
         )?;
-        Ok(json!({"ok":true,"created":true,"conversationId":meta["id"]}))
+        let id = meta["id"]
+            .as_str()
+            .filter(|id| crate::is_valid_workspace_id(id))
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.remember_active_direct_conversation(workspace, id)?;
+        Ok(json!({"ok":true,"created":true,"conversationId":id}))
+    }
+
+    fn remember_active_direct_conversation(
+        &self,
+        workspace: &str,
+        conversation_id: &str,
+    ) -> Result<(), ProjectError> {
+        if !crate::is_valid_workspace_id(conversation_id) {
+            return Err(ProjectError::code("INVALID_INPUT"));
+        }
+        let mut profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if profile.active_conversation_id.as_deref() == Some(conversation_id) {
+            return Ok(());
+        }
+        profile.active_conversation_id = Some(conversation_id.to_owned());
+        self.profiles.save(profile)?;
+        Ok(())
+    }
+
+    fn activate_handoff_receipt(
+        &self,
+        workspace: &str,
+        receipt: Value,
+    ) -> Result<Value, ProjectError> {
+        if receipt["ok"] == true
+            && let Some(id) = receipt["conversationId"].as_str()
+        {
+            self.remember_active_direct_conversation(workspace, id)?;
+        }
+        Ok(receipt)
     }
 
     fn admit_target(
@@ -842,7 +883,7 @@ impl NativeProjectHost {
                 .transpose()
         };
         if let Some(receipt) = receipt()? {
-            return Ok(receipt);
+            return self.activate_handoff_receipt(workspace, receipt);
         }
         let thread = thread_target(&profile, &id);
         // Slow runtime probes run outside the source's input and turn fences.
@@ -866,7 +907,7 @@ impl NativeProjectHost {
             Ok(source) => source,
             Err(error) => {
                 if let Some(committed) = receipt()? {
-                    return Ok(committed);
+                    return self.activate_handoff_receipt(workspace, committed);
                 }
                 return Err(error);
             }
@@ -875,7 +916,8 @@ impl NativeProjectHost {
         let at = now_iso();
         let path = self.direct_workspace_path(workspace)?;
         let mut locked = target.conversation_lock(&path, at.clone());
-        self.inputs
+        let committed = self
+            .inputs
             .with_thread_snapshot(workspace, &thread, |pending, queued| {
                 if let Some(receipt) = receipt()? {
                     return Ok(receipt);
@@ -947,7 +989,8 @@ impl NativeProjectHost {
                     })
                     .map_err(|error| ProjectError::new("HANDOFF_TARGET_CHANGED", error.code))??;
                 Ok(handoff_receipt(&target))
-            })
+            })?;
+        self.activate_handoff_receipt(workspace, committed)
     }
 }
 
@@ -1289,5 +1332,191 @@ mod tests {
                 .code,
             "CONVERSATION_HANDED_OFF_READONLY"
         );
+        let stored = host.profiles().read(workspace).unwrap();
+        assert_eq!(stored.agent_conversation_id.as_deref(), Some(source));
+        assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+        let archived = host
+            .conversations
+            .read_committed(source, None, 1024 * 1024)
+            .unwrap();
+        assert!(
+            archived
+                .history
+                .messages
+                .iter()
+                .any(|row| row["content"].as_str().unwrap_or("").contains("Continue the review"))
+        );
+        drop(host);
+        let restarted = NativeProjectHost::new(data.path(), "restart", Some(1)).unwrap();
+        let stored = restarted.profiles().read(workspace).unwrap();
+        assert_eq!(stored.agent_conversation_id.as_deref(), Some(source));
+        assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+    }
+
+    #[test]
+    fn create_direct_thread_persists_the_active_conversation_without_moving_the_root() {
+        let (data, _workspace, host, profile) = bind();
+        let root = profile.agent_conversation_id.clone().unwrap();
+        let workspace = profile.workspace_id.clone();
+        let created = host.create_direct_thread(&workspace, None).unwrap();
+        assert_eq!(created["ok"], true);
+        let new_id = created["conversationId"].as_str().unwrap();
+        assert_ne!(new_id, root);
+        let stored = host.profiles().read(&workspace).unwrap();
+        assert_eq!(stored.agent_conversation_id.as_deref(), Some(root.as_str()));
+        assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+        drop(host);
+        let restarted = NativeProjectHost::new(data.path(), "restart", Some(1)).unwrap();
+        let stored = restarted.profiles().read(&workspace).unwrap();
+        assert_eq!(stored.agent_conversation_id.as_deref(), Some(root.as_str()));
+        assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+    }
+
+    #[test]
+    fn historical_handoff_chain_resolves_to_the_live_tail_without_moving_matter_ownership() {
+        use crate::runtime_binding::resolve_active_direct_conversation_id;
+        use std::collections::HashMap;
+
+        let (data, _workspace, host, profile) = bind();
+        let root = profile.agent_conversation_id.clone().unwrap();
+        let workspace = profile.workspace_id.clone();
+        let at = now_iso();
+        let binding = peer_protocol::runtime_harness::RuntimeBinding::default();
+        for id in ["conv-2", "conv-3"] {
+            host.conversations
+                .create_direct_conversation(
+                    &NewProjectConversation {
+                        id: Some(id),
+                        title: id,
+                        workspace_id: &workspace,
+                        workspace_path: None,
+                        role: "project_agent",
+                        mode: "project_agent",
+                        parent_conversation_id: None,
+                        created_at: &at,
+                    },
+                    &root,
+                    &binding,
+                    None,
+                )
+                .unwrap();
+        }
+        host.conversations
+            .append_message_idempotent(
+                &root,
+                &json!({
+                    "id": "root-reply", "role": "assistant", "kind": "agent_reply",
+                    "content": "OLD ROOT", "createdAt": at,
+                }),
+                &at,
+                None,
+            )
+            .unwrap();
+        host.conversations
+            .append_message_idempotent(
+                "conv-3",
+                &json!({
+                    "id": "live-reply", "role": "assistant", "kind": "agent_reply",
+                    "content": "LIVE TAIL", "createdAt": at,
+                }),
+                &at,
+                None,
+            )
+            .unwrap();
+        link_handoff(data.path(), &root, "conv-2");
+        link_handoff(data.path(), "conv-2", "conv-3");
+
+        let read = |id: &str| {
+            host.conversations
+                .read_metadata(id)
+                .ok()
+                .and_then(|snapshot| snapshot.metadata)
+        };
+        assert_eq!(
+            resolve_active_direct_conversation_id(&profile, read).as_deref(),
+            Some("conv-3")
+        );
+        let mut cyclic = HashMap::new();
+        for id in [root.as_str(), "conv-2", "conv-3"] {
+            cyclic.insert(id.to_owned(), read(id).unwrap());
+        }
+        cyclic.get_mut("conv-3").unwrap()["handoffDestinationId"] = json!("conv-2");
+        assert_eq!(
+            resolve_active_direct_conversation_id(&profile, |id| cyclic.get(id).cloned())
+                .as_deref(),
+            Some("conv-3"),
+            "a handoff cycle stops on the last unvisited tail"
+        );
+        let mut long = HashMap::new();
+        long.insert(root.clone(), read(&root).unwrap());
+        long.get_mut(&root).unwrap()["handoffDestinationId"] = json!("hop-0");
+        for hop in 0..40 {
+            let id = format!("hop-{hop}");
+            let mut meta = read("conv-3").unwrap();
+            meta["id"] = json!(id);
+            meta["handoffDestinationId"] = json!(format!("hop-{}", hop + 1));
+            long.insert(id, meta);
+        }
+        let stopped = resolve_active_direct_conversation_id(&profile, |id| long.get(id).cloned());
+        assert_eq!(stopped.as_deref(), Some("hop-31"));
+
+        let directory = crate::BotDirectory::new(data.path());
+        let listed = directory.list(&HashMap::new());
+        let row = listed
+            .iter()
+            .find(|item| item.workspace_id == workspace)
+            .unwrap();
+        assert_eq!(row.profile.agent_conversation_id.as_deref(), Some(root.as_str()));
+        assert_eq!(row.profile.active_conversation_id.as_deref(), Some("conv-3"));
+        assert_eq!(row.preview, "LIVE TAIL");
+        assert_eq!(row.state.unread, 1);
+        let explicit = host
+            .conversations
+            .read_committed(&root, None, 1024 * 1024)
+            .unwrap();
+        assert!(
+            explicit
+                .history
+                .messages
+                .iter()
+                .any(|row| row["content"] == "OLD ROOT")
+        );
+
+        let brief: crate::matter::Brief = serde_json::from_value(json!({
+            "title": "Keep the root parent",
+            "goal": "Matter ownership stays on the immutable root",
+            "doneMeans": [{"id": "root", "text": "Parent remains the root conversation"}]
+        }))
+        .unwrap();
+        let created = crate::matter::MatterService::new(data.path())
+            .create_user(&workspace, "create-matter", brief)
+            .unwrap();
+        let matter = created.receipt["matterId"].as_str().unwrap();
+        host.ensure_matter_thread(&workspace, matter).unwrap();
+        let matter_meta = host
+            .conversations
+            .read_metadata(matter)
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(matter_meta["role"], "matter_thread");
+        assert_eq!(matter_meta["parentConversationId"], root);
+        let stored = host.profiles().read(&workspace).unwrap();
+        assert_eq!(stored.agent_conversation_id.as_deref(), Some(root.as_str()));
+        assert!(stored.active_conversation_id.is_none());
+    }
+
+    fn link_handoff(home: &std::path::Path, from: &str, to: &str) {
+        let path = home.join("conversations/index.jsonl");
+        let raw = fs::read_to_string(&path).unwrap();
+        let mut lines = Vec::new();
+        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            if value["id"] == from {
+                value["handoffDestinationId"] = json!(to);
+            }
+            lines.push(value.to_string());
+        }
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
     }
 }

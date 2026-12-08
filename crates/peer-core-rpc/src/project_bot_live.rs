@@ -265,11 +265,17 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
                 None => return Ok(ok_fail("INVALID_INPUT")),
             },
         };
-        return Ok(ctx
+        let result = ctx
             .project_host
             .host()
             .create_direct_thread(workspace, target)
-            .unwrap_or_else(conversation_runtime_error));
+            .unwrap_or_else(conversation_runtime_error);
+        if result["ok"] == true {
+            ctx.project_host.emit_conversation_changed(workspace, None);
+            ctx.project_host
+                .emit_changed(vec![workspace.to_owned()]);
+        }
+        return Ok(result);
     }
     match ctx.project_host.host().new_conversation(workspace) {
         Ok(result) => {
@@ -330,6 +336,8 @@ pub fn handle_conversation_handoff_commit(
     if result["ok"] == true {
         ctx.project_host
             .emit_conversation_changed(&request.workspace_id, None);
+        ctx.project_host
+            .emit_changed(vec![request.workspace_id.clone()]);
     }
     Ok(result)
 }

@@ -1060,6 +1060,41 @@ impl BotDirectory {
         Ok(snapshot)
     }
 
+    fn presented_profile(&self, mut profile: BotProfile) -> BotProfile {
+        let resolved =
+            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
+                self.conversations
+                    .read_metadata(id)
+                    .ok()
+                    .and_then(|snapshot| snapshot.metadata)
+            });
+        crate::runtime_binding::assign_resolved_active_conversation(
+            &mut profile,
+            resolved.as_deref(),
+        );
+        profile
+    }
+
+    fn summary_conversation_id(profile: &BotProfile) -> Option<&str> {
+        profile
+            .active_conversation_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or(profile.agent_conversation_id.as_deref())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Read the resolved live thread through the root-id reader without moving
+    /// the ownership anchor on the profile returned to callers.
+    fn profile_for_summary_read(presented: &BotProfile) -> BotProfile {
+        let mut profile = presented.clone();
+        if let Some(id) = Self::summary_conversation_id(presented) {
+            profile.agent_conversation_id = Some(id.to_owned());
+        }
+        profile.active_conversation_id = None;
+        profile
+    }
+
     fn interaction_reader<'a>(
         &self,
         profile: &'a BotProfile,
@@ -1140,11 +1175,8 @@ impl BotDirectory {
         profile: &BotProfile,
         read: impl FnOnce(&str) -> Result<Option<Vec<Value>>, StoreError>,
     ) -> Vec<Value> {
-        let Some(conv_id) = profile
-            .agent_conversation_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        else {
+        let presented = self.presented_profile(profile.clone());
+        let Some(conv_id) = Self::summary_conversation_id(&presented) else {
             return Vec::new();
         };
         if let Ok(Some(messages)) = read(conv_id) {
@@ -1172,6 +1204,7 @@ impl BotDirectory {
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
         now_ms: i64,
     ) -> BotRowProjection {
+        let profile = self.presented_profile(profile);
         let last_msg = last_summary_message(messages);
         self.project_row_with_preview(
             profile,
@@ -1356,7 +1389,9 @@ impl BotDirectory {
 
     fn mark_read_bot_once(&self, workspace_id: &str) -> Result<MarkReadResult, ProjectError> {
         let snapshot = self.active_profile_snapshot(workspace_id)?;
-        let reader = self.interaction_reader(&snapshot.profile)?;
+        let presented = self.presented_profile(snapshot.profile.clone());
+        let read_profile = Self::profile_for_summary_read(&presented);
+        let reader = self.interaction_reader(&read_profile)?;
         let latest = reader
             .as_ref()
             .map(|reader| reader.latest_visible())
@@ -2288,7 +2323,8 @@ impl BotDirectory {
             if crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace) {
                 continue;
             }
-            let id = profile.agent_conversation_id.as_deref().unwrap_or("");
+            let profile = self.presented_profile(profile);
+            let id = Self::summary_conversation_id(&profile).unwrap_or("");
             let key = (workspace.clone(), id.to_owned());
             let stamp = index
                 .as_ref()
@@ -2435,7 +2471,9 @@ impl BotDirectory {
             return Err(ProjectError::code("ARCHIVED"));
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let reader = self.interaction_reader(&snapshot.profile)?;
+        let presented = self.presented_profile(snapshot.profile.clone());
+        let read_profile = Self::profile_for_summary_read(&presented);
+        let reader = self.interaction_reader(&read_profile)?;
         let (messages, head) = reader
             .as_ref()
             .map(|reader| reader.directory_facts())
@@ -2444,7 +2482,7 @@ impl BotDirectory {
         snapshot.check()?;
         let last_message = head.as_ref().map(project_bot_list_message);
         let row = self.project_row_with_preview(
-            snapshot.profile.clone(),
+            presented.clone(),
             &messages,
             last_message.as_ref(),
             sessions_by_workspace,
@@ -2453,7 +2491,7 @@ impl BotDirectory {
         Ok(BotDetail {
             item: row.item,
             path: self.workspace_path(workspace_id),
-            profile: snapshot.profile,
+            profile: presented,
         })
     }
 
