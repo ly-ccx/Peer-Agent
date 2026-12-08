@@ -10,6 +10,8 @@ All notable changes to Peer Agent are tracked here.
 - 「额度与用量」与「设置 → 使用统计」共用一渠道一卡。综合可用度取最紧的窗口或子池，更紧的卡置顶，点开可下钻。Codex 5 小时窗口使用自己的重置时间。
 - 活跃任务书、产出和历史只留在右侧工作现场。收起且仍有活跃任务书时，切换按钮显示中性数字。列表与封面状态一致。同一目标复用进行中的任务书；从未运行且不等待决定的空草稿可由 Bot 清理。多段回复合成一条时间轴，完整过程标题为「全部事件」。
 - 输入框「工作树与基线」只记录托管工作树和每个仓库的默认起点，不改主工作目录的当前分支。分段控件改为纯色块，弹出菜单项不再套框，滑块使用中性轨道。只读历史底栏不再留白，也不再误报等待模型就绪。
+- 自定义请求头写在连接上，同一连接的模型共用。编辑连接、从目录新建和手动添加都可以填写；给已有连接追加模型以及订阅登录不再单独填写。连接测试的报错会隐去请求头的值。表单比窗口高时可以滚到最后一项。
+- 已经确认失效的旧目录保护，会在 Bot 或桌面请求关闭时由本机直接解除。「核查工作区保护」仍可查看还不能自动解除的记录。
 - 同步官网指南、双语 README 和站点更新日志。
 
 ### Highlights (English)
@@ -18,6 +20,8 @@ All notable changes to Peer Agent are tracked here.
 - Usage & Quotas and Settings → Usage share one card per channel. Availability follows the tightest window or pool, tighter cards sort first, and a card opens into that channel’s windows. A Codex 5-hour window keeps its own reset time.
 - Active Matters, outputs and history stay in the right-hand Work Panel. A collapsed panel with active work shows a neutral count. The list and cover share one status. The same goal reuses the open Matter, and a never-run draft that is not waiting on you can be cleared. A multi-part reply is one timeline, and the full view is titled All events.
 - Worktrees & Baselines records managed worktrees and each repository’s default start without changing the branch in the main checkout. Selected segments are solid chips, popup rows have no nested frame, and sliders use a neutral track. Read-only history no longer leaves a footer gap or reports that the model is still getting ready.
+- Custom request headers belong to the connection and are shared by its models. They can be edited on an existing connection, a new catalog connection, or a manual connection. Adding a model and subscription sign-in no longer ask for their own headers. Connection-test errors hide header values, and a tall form scrolls past the footer.
+- Directory protection that is already known to be dead is released on this machine when the Bot or Desktop asks to close it. Review workspace protection remains for records that cannot be released automatically.
 - Update the website guide, bilingual README and website changelog.
 
 ## 0.1.0-rc.54 - 2026-12-07

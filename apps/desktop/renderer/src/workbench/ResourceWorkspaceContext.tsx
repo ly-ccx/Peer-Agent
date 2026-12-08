@@ -89,6 +89,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   const focusAfterIntent = useRef(false);
   const [focusRequest, setFocusRequest] = useState(0);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const restoreReplyId = useRef<string | null>(null);
   const [bounds, setBounds] = useState<(ReturnType<typeof resourceLayoutBounds> & { viewport: number }) | null>(null);
   // No measurement is not evidence that the user's window is narrow.
   const compact = bounds?.compact ?? false;
@@ -142,7 +143,8 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     focusAfterIntent.current = false;
     if (!workbench.open) {
       const primary = root.current?.querySelector<HTMLElement>('.bot-resource-primary');
-      if (primary) restoreResourceWorkspaceFocus(primary, returnFocus.current);
+      if (primary) restoreResourceWorkspaceFocus(primary, returnFocus.current, restoreReplyId.current);
+      restoreReplyId.current = null;
       return;
     }
     const target = focusArea === 'resource'
@@ -177,6 +179,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     launch,
     close: () => {
       if (!workbench.open) return;
+      restoreReplyId.current = root.current?.querySelector('.bot-reply-details')?.getAttribute('data-reply-id') ?? null;
       const element = pane.current, frame = root.current;
       if (motionAllowed && ready && active && element && frame && owner?.conversationId) {
         const rect = element.getBoundingClientRect(), panel = element.querySelector('.resource-workspace')?.getBoundingClientRect();
