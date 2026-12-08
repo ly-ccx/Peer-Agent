@@ -102,3 +102,24 @@ test('the capsule surface uses svg icons and the six damped motions', () => {
   assert.match(css, /--chrome-keycap-bg/);
   assert.match(readFileSync(new URL('./ComposerRuntimeCapsule.tsx', import.meta.url), 'utf8'), /manifestId: entry\.manifest\.id/);
 });
+
+test('locked actions use compact type, centered hints, svg marks, and a borderless manage link', () => {
+  const capsule = readFileSync(new URL('./UnifiedRuntimeModelCapsule.tsx', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../styles/unified-runtime-capsule.css', import.meta.url), 'utf8');
+  assert.match(capsule, /<PeerIcon name="refresh" size=\{14\} \/>/);
+  assert.match(capsule, /<PeerIcon name="plus" size=\{14\} \/>/);
+  assert.match(capsule, /<PeerIcon name="chevronRight" size=\{14\} \/>/);
+  assert.match(capsule, /className="unified-runtime-sep"/);
+  assert.doesNotMatch(capsule, /管理执行引擎与模型\s*>/);
+  assert.match(css, /\.unified-runtime-actions\s*\{[^}]*border-top:\s*1px solid var\(--chrome-hairline\)/);
+  assert.match(css, /\.unified-runtime-action\s*\{[^}]*font-size:\s*12\.5px/);
+  assert.match(css, /\.unified-runtime-action \.pa-dropdown-item-label\s*\{[^}]*font-size:\s*12\.5px/);
+  assert.match(css, /\.unified-runtime-action \.pa-dropdown-item-hint\s*\{[^}]*align-self:\s*center/);
+  assert.match(css, /\.unified-runtime-action \.pa-dropdown-item-hint\s*\{[^}]*margin:\s*0 0 0 auto/);
+  assert.match(css, /\.unified-runtime-sep\s*\{[^}]*background:\s*var\(--chrome-hairline\)/);
+  assert.match(css, /\.unified-runtime-link\s*\{[^}]*border:\s*0/);
+  assert.match(css, /\.unified-runtime-link\s*\{[^}]*box-shadow:\s*none/);
+  assert.match(css, /\.unified-runtime-scroll\s*\{[^}]*overflow-y:\s*auto/);
+  assert.match(css, /\.unified-runtime-models\s*\{[^}]*max-height:\s*224px/);
+  assert.match(capsule, /unified-runtime-scroll unified-runtime-models/);
+});
