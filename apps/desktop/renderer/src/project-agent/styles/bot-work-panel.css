@@ -319,7 +319,9 @@
 }
 .bot-work-matter-row:hover > .bot-work-matter-close,
 .bot-work-matter-row:focus-within > .bot-work-matter-close { opacity: 1; pointer-events: auto; background: var(--paper-active); }
-.bot-work-matter-confirm { display: flex; align-items: center; gap: 6px; flex: none; padding-inline-end: 6px; font-size: 12px; white-space: nowrap; }
+.bot-work-matter-row:has(.bot-work-matter-confirm) { display: flex; align-items: center; }
+.bot-work-matter-row:has(.bot-work-matter-confirm) > .bot-work-panel-row-main { display: none; }
+.bot-work-matter-confirm { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; width: 100%; min-height: 32px; padding: 4px 8px; font-size: 12px; white-space: nowrap; }
 .bot-work-matter-confirm button {
   border: 0;
   min-height: 22px;
@@ -331,7 +333,7 @@
   font-size: 12px;
   cursor: pointer;
 }
-.bot-work-matter-confirm .is-confirm { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); }
+.bot-work-matter-confirm .is-confirm { background: var(--state-danger); color: var(--chrome-keycap-fg); }
 .bot-work-panel-tree { margin: 0; padding: 0; list-style: none; }
 .bot-work-panel-foundation { color: var(--graphite-soft); font-size: var(--ui-font-caption); }
 .bot-work-panel-foundation::before { content: ''; display: block; height: 1px; margin: 6px; background: var(--ui-border-subtle); }
@@ -395,9 +397,8 @@
 .bot-work-panel-empty p { margin: var(--space-1) 0 0; line-height: 1.55; }
 .bot-work-matter-status { display: flex; align-items: center; gap: var(--space-1); flex: none; font-size: 11px; color: var(--graphite-soft); }
 .bot-work-status-dot { width: 6px; height: 6px; flex: none; border-radius: var(--ui-radius-circle); background: var(--graphite-soft); box-sizing: border-box; }
-.bot-work-status-dot[data-status="attention"] { background: var(--graphite-base); }
-.bot-work-status-dot:is([data-status="running"], [data-status="delivered"]) { background: var(--state-success); }
-.bot-work-status-dot[data-status="review"] { background: var(--state-warning); }
+.bot-work-status-dot[data-status="attention"] { background: var(--state-warning); }
+.bot-work-status-dot:is([data-status="running"], [data-status="delivered"], [data-status="review"]) { background: var(--state-success); }
 .bot-work-status-dot:is([data-status="blocked"], [data-status="failed"]) { background: var(--state-danger); }
 .bot-work-status-dot[data-status="waiting"] { background: var(--graphite-soft); }
 .bot-work-status-dot[data-status="idle"] { background: transparent; box-shadow: inset 0 0 0 1.5px var(--graphite-soft); }

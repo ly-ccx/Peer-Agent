@@ -97,11 +97,16 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
   if (!isMatterLifecycleState(matter.lifecycleState)) return { display, labelKey: matterDisplayKey(display) };
   const waiting = collaborationWaitingOn(matter.waitingOn);
   const unstarted = matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter);
+  const labelKey = display === 'blocked' ? matterDisplayKey('blocked')
+    : unstarted ? matterDisplayKey('idle')
+    : display === 'attention' ? matterDisplayKey('attention')
+    : display === 'review' && matter.lifecycleState !== 'in_review' ? matterDisplayKey('review')
+    : LIFECYCLE_KEYS[matter.lifecycleState];
   return {
     display,
     lifecycle: matter.lifecycleState,
-    labelKey: display === 'blocked' ? matterDisplayKey('blocked') : unstarted ? matterDisplayKey('idle') : LIFECYCLE_KEYS[matter.lifecycleState],
-    hintKey: display !== 'blocked' && matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
+    labelKey,
+    hintKey: display !== 'blocked' && display !== 'attention' && matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
   };
 }
 
@@ -121,6 +126,10 @@ function recordedRunCount(matter: MatterDisplayInput): number {
 
 function latestSignal(matter: MatterDisplayInput): string | null {
   return matter.latestRunHostStatus ?? matter.runs?.[0]?.hostStatus ?? matter.runs?.[0]?.state ?? null;
+}
+
+function hostReady(matter: MatterDisplayInput): boolean {
+  return matter.latestRunHostStatus === 'result_ready' || matter.runs?.[0]?.hostStatus === 'result_ready';
 }
 
 function hostFailed(matter: MatterDisplayInput): boolean {
@@ -150,6 +159,7 @@ export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisp
     if (matter.lifecycleState === 'waiting_input' && (waiting === 'parent_bot' || waiting === 'external')) return 'waiting';
     const person = Boolean(matter.needsYou || unresolvedDecision(matter));
     if (matter.lifecycleState === 'waiting_input' && waiting === 'owner' && (person || !hostFailed(matter))) return 'attention';
+    if (hostReady(matter) && waiting !== 'owner') return 'review';
     if (hostFailed(matter)) return 'blocked';
     if (matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter)) return 'idle';
     return lifecycleDisplayState(matter.lifecycleState, waiting);
@@ -157,6 +167,7 @@ export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisp
   if (matter.status === 'delivered') return 'delivered';
   if (matter.status === 'cancelled') return 'cancelled';
   if (matter.needsYou || unresolvedDecision(matter)) return 'attention';
+  if (hostReady(matter) && collaborationWaitingOn(matter.waitingOn) !== 'owner') return 'review';
   if (hostFailed(matter)) return 'blocked';
   if (matter.status === 'in_progress') return 'running';
   if (matter.status === 'waiting') return 'waiting';

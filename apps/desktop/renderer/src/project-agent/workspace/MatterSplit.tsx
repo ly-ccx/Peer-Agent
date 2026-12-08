@@ -8,7 +8,10 @@ import { useWorkspaceRead } from './workspaceRead';
 import { PeerIcon } from '../../ui/icons';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterRun, PageMatterRef } from '@peer-agent/protocol';
+import { matterForceCloseReason } from '../matter/collaboration';
 import { MatterDetailView } from '../matter/MatterDetailView';
+import { MatterHandoffDialog } from '../matter/MatterHandoffDialog';
+import { matterPresentation } from '../state/matterDisplayState';
 import { useMatterDetail } from '../matter/matterState';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { isImeKey } from '../../chat/state/compositionGuard';
@@ -64,6 +67,33 @@ export function MatterSplit({
   );
   const matter = read.value?.matter;
   const zh = i18n.locale.startsWith('zh');
+  const [menu, setMenu] = useState(false);
+  const [handoff, setHandoff] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const paneAsk = useRef<(() => void) | null>(null);
+  const review = matter ? matterPresentation({ ...matter, runs: read.value?.runs ?? [] }).display === 'review' : false;
+  const handoffFrom = read.value?.runs[0]?.runtimeIdentity?.runtimeInstanceId ?? '';
+  async function exportMarkdown() {
+    if (!matter) return;
+    const result = await clientApi.projectMatter({ method: 'export_markdown', workspaceId: target.workspaceId, matterId: matter.matterId });
+    if (result.ok) await navigator.clipboard.writeText(result.markdown);
+    setMenu(false);
+  }
+  async function closeNow() {
+    if (!matter) return;
+    const preview = await clientApi.projectMatter({ method: 'close_preview', workspaceId: target.workspaceId, matterId: matter.matterId });
+    if (!preview.ok) return;
+    const version = {
+      workspaceId: target.workspaceId, matterId: matter.matterId, revision: preview.revision,
+      briefRevision: preview.briefRevision, operationId: crypto.randomUUID(),
+    };
+    const blockers = preview.closingBlockers ?? [];
+    await clientApi.projectMatter(blockers.length
+      ? { ...version, method: 'force_close', forceReason: matterForceCloseReason('', zh) }
+      : { ...version, method: 'close' });
+    setMenu(false);
+    await read.reload();
+  }
   const closeEvidence = () => {
     setEvidence(null);
     requestAnimationFrame(() => evidenceTrigger.current?.focus({ preventScroll: true }));
@@ -77,6 +107,7 @@ export function MatterSplit({
     workIndex={work ?? sessions.data ?? indexBotWork([], false)}
     i18n={i18n}
     isZh={zh}
+    askCancelRef={paneAsk}
     onEvidence={(evidenceRef, turnId, task) => {
       evidenceTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setEvidence({ evidenceRef, turnId, task, matterId: target.matterId });
@@ -98,13 +129,29 @@ export function MatterSplit({
         <span aria-hidden="true">/</span>
         <span>{zh ? '任务书' : 'Matter'}{matter && ` #${matter.number}`}</span>
       </nav>
-      <button type="button" onClick={onFull}>
-        {full ? (zh ? '分栏' : 'Split view') : (zh ? '全宽' : 'Full width')}
-      </button>
-      <button type="button" onClick={onClose} aria-label={zh ? '关闭任务书' : 'Close dossier'}>
-        <PeerIcon name="close" size={14} />
-      </button>
+      <div className="matter-ledger-tools">
+        <button type="button" ref={menuButton} aria-expanded={menu} aria-label={zh ? '更多操作' : 'More actions'} onClick={() => setMenu(open => !open)}>
+          <PeerIcon name="ellipsis" size={15} />
+        </button>
+        {menu && matter ? <div className="matter-ledger-menu" role="menu">
+          <button type="button" role="menuitem" onClick={() => void exportMarkdown()}><PeerIcon name="fileText" size={14} />{zh ? '导出 Markdown' : 'Export Markdown'}</button>
+          <button type="button" role="menuitem" disabled={!handoffFrom} onClick={() => { setMenu(false); setHandoff(true); }}><PeerIcon name="refresh" size={14} />{zh ? '交接执行引擎' : 'Hand off engine'}</button>
+          {review ? <button type="button" role="menuitem" onClick={() => void closeNow()}><PeerIcon name="check" size={14} />{zh ? '提前标记完成' : 'Mark done early'}</button> : null}
+          <span className="matter-ledger-menu-sep" />
+          <button type="button" role="menuitem" className="is-danger" onClick={() => { setMenu(false); paneAsk.current?.(); }}>
+            <PeerIcon name="trash" size={14} />{zh ? '取消任务书' : 'Cancel matter'}
+          </button>
+        </div> : null}
+        <button type="button" onClick={onFull} aria-label={full ? (zh ? '分栏' : 'Split view') : (zh ? '全宽展开' : 'Expand')}>
+          <PeerIcon name="maximize" size={14} />
+        </button>
+        <button type="button" onClick={onClose} aria-label={zh ? '关闭面板' : 'Close panel'}>
+          <PeerIcon name="close" size={14} />
+        </button>
+      </div>
     </header>
+    {handoff && matter ? <MatterHandoffDialog workspaceId={target.workspaceId} matterId={matter.matterId} from={handoffFrom} zh={zh}
+      restoreFocusRef={menuButton} onClose={() => setHandoff(false)} onCommitted={() => { setHandoff(false); void read.reload(); }} /> : null}
     {evidence && (
       <section>
         <button className="matter-text-button" onClick={closeEvidence}>

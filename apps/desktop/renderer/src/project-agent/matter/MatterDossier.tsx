@@ -31,13 +31,14 @@ import {
 type Tab = 'report' | 'diff' | 'timeline';
 type ReportSource = 'report' | 'spec';
 
-export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, onRefresh }: {
+export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, onRefresh, hideRevision = false }: {
   workspaceId: string;
   matter: Matter;
   isZh: boolean;
   dossier?: 'report' | 'spec' | 'diff' | 'timeline';
   diffPath?: string;
   onRefresh: () => void;
+  hideRevision?: boolean;
 }) {
   const [tab, setTab] = useState<Tab>(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
   const [source, setSource] = useState<ReportSource>(dossier === 'spec' ? 'spec' : 'report');
@@ -78,7 +79,7 @@ export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, on
       setReportPath(opened.reportPath);
       if (opened.diffPath) setDiffDocument(opened.diffPath);
     }} /> : null}
-    {matterRevisionVisible(matter) ? <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
+    {matterRevisionVisible(matter) && !hideRevision ? <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
       active={!terminal} isZh={isZh} onAccepted={onRefresh} /> : null}
   </section>;
 }

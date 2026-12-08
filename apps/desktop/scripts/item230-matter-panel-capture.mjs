@@ -123,7 +123,7 @@ test('Item 230 honest Matter states and shared right card', { timeout: 180_000 }
 
   await open('overview', 'light');
   const status = label => page.locator('.bot-work-panel [data-status]', { hasText: label }).first();
-  await status('待验收').waitFor();
+  await status('主 Bot 验收中').waitFor();
   await status('推进中').waitFor();
   await status('未启动').waitFor();
   const overviewLight = await measure();
@@ -155,11 +155,11 @@ test('Item 230 honest Matter states and shared right card', { timeout: 180_000 }
 
   assert.equal(errors.join('\n'), '');
   assert.equal(sameNode, true);
-  assert.equal(overviewLight.statuses.some(item => item.status === 'review' && item.text.includes('待验收')), true);
+  assert.equal(overviewLight.statuses.some(item => item.status === 'review' && item.text.includes('主 Bot 验收中')), true);
   assert.equal(overviewLight.statuses.some(item => item.status === 'running' && item.text.includes('推进中')), true);
   assert.equal(overviewLight.statuses.some(item => item.status === 'idle' && item.text.includes('未启动')), true);
   assert.equal(overviewLight.statuses.some(item => item.status === 'waiting' && item.text.includes('等待中')), false);
-  assert.equal(detailLight.statuses.some(item => item.status === 'review' && item.text.includes('待验收')), true);
+  assert.equal(detailLight.statuses.some(item => item.status === 'review' && item.text.includes('主 Bot 验收中')), true);
   assert.equal(detailLight.statuses.some(item => item.status === 'idle' && item.text.includes('未启动')), true);
   assert.equal(detailLight.panelBg, detailLight.mainBg);
   assert.equal(detailDark.panelBg, detailDark.mainBg);

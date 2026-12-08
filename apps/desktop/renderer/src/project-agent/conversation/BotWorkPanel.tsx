@@ -293,6 +293,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     : undefined;
   const waiting = !matters.value && !matters.error;
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState('');
   const historyHeading = useRef<HTMLElement>(null);
   const historySearch = useRef<HTMLInputElement>(null);
   const openHistory = () => {
@@ -372,10 +373,14 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
                 workspaceId, matterId: matter.matterId, revision: matter.revision, briefRevision: matter.briefRevision,
                 reason: '', isZh: zh, operationId: crypto.randomUUID(),
               }));
-              if (result.ok) await matters.reload();
+              if (result.ok) {
+                setCancelNotice(zh ? `已取消 #${matter.number} 并移入历史` : `Cancelled #${matter.number} and moved it to history`);
+                await matters.reload();
+              }
               return result.ok;
             } catch { return false; }
           }} />
+        {cancelNotice ? <p className="bot-work-panel-note" role="status">{cancelNotice}</p> : null}
         {waiting && <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>}
         <section className="bot-work-panel-foundation">
           <header className="bot-work-panel-section-head"><h3>{i18n.t('projectAgent.workPanel.workbench')}</h3></header>

@@ -96,10 +96,10 @@ function MatterQuickClose({ number, isZh, onCancel }: { number: number; isZh: bo
     onClick={event => { event.stopPropagation(); setOpen(true); }}>
     <PeerIcon name="close" size={13} />
   </button>;
-  return <div className="bot-work-matter-confirm" role="group" aria-label={isZh ? `确认取消 #${number}？` : `Cancel #${number}?`}
+  return <div className="bot-work-matter-confirm" role="group" aria-label={isZh ? `取消任务书 #${number}？` : `Cancel matter #${number}?`}
     onClick={event => event.stopPropagation()}>
-    <span>{isZh ? `确认取消 #${number}？` : `Cancel #${number}?`}</span>
-    <button type="button" disabled={busy} onClick={() => setOpen(false)}>{isZh ? '返回' : 'Back'}</button>
+    <span>{isZh ? `取消任务书 #${number}？` : `Cancel matter #${number}?`}</span>
+    <button type="button" disabled={busy} onClick={() => setOpen(false)}>{isZh ? '算了' : 'Keep'}</button>
     <button type="button" className="is-confirm" disabled={busy} onClick={() => {
       setBusy(true);
       void onCancel().then(ok => { if (!ok) { setBusy(false); return; } setOpen(false); });

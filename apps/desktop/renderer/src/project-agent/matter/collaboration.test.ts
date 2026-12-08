@@ -120,8 +120,8 @@ test('cancel and force close never require typed text', () => {
   assert.equal(matterCancelReason(' 已说清 ', true), '已说清');
   assert.equal(matterForceCloseReason('', true), '用户手动结案');
   assert.equal(matterForceCloseReason(' ', false), 'Closed by user');
-  assert.match(matterCancelConfirmCopy(3, false, true), /确认取消任务书 #3？取消后将移入历史归档$/);
-  assert.match(matterCancelConfirmCopy(3, true, true), /并中止进行中的子任务$/);
+  assert.equal(matterCancelConfirmCopy(3, false, true).title, '确认取消任务书 #3？');
+  assert.equal(matterCancelConfirmCopy(3, true, true).detail, '将立即移入历史归档，无需填写理由');
   assert.equal(matterHasLiveRun([{ hostStatus: 'failed', state: 'settled' }]), false);
   assert.equal(matterHasLiveRun([{ hostStatus: 'running', state: 'running' }]), true);
   const request = matterQuickCancelRequest({

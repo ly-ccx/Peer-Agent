@@ -55,7 +55,8 @@ test('authoritative lifecycle and waiting role stay aligned across list, card an
   }
   const owner = matterPresentation(matter({ lifecycleState: 'waiting_input', waitingOn: 'owner', status: 'in_progress' }));
   assert.equal(owner.display, 'attention');
-  assert.equal(owner.hintKey, 'projectAgent.workPanel.lifecycle.wait.owner');
+  assert.equal(owner.labelKey, 'projectAgent.workPanel.matter.attention');
+  assert.equal(owner.hintKey, undefined);
   const parent = matterPresentation(matter({ lifecycleState: 'waiting_input', waitingOn: 'parent_bot' }));
   assert.equal(parent.display, 'waiting');
   assert.equal(parent.hintKey, 'projectAgent.workPanel.lifecycle.wait.parent_bot');
@@ -95,4 +96,9 @@ test('a draft with no run is not started instead of queued', () => {
   const owed = matterPresentation(matter({ status: 'pending', lifecycleState: 'queued', needsYou: true, runCount: 0 }));
   assert.equal(owed.display, 'idle');
   assert.equal(owed.labelKey, 'projectAgent.workPanel.lifecycle.queued');
+  const ready = matterPresentation(matter({
+    status: 'in_progress', lifecycleState: 'working', runCount: 1, latestRunHostStatus: 'result_ready',
+  }));
+  assert.equal(ready.display, 'review');
+  assert.equal(ready.labelKey, 'projectAgent.workPanel.matter.review');
 });

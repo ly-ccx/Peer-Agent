@@ -229,15 +229,10 @@ export function matterHasLiveRun(runs: readonly { readonly state?: string | null
   return runs.some(run => run.hostStatus === 'running' || LIVE_RUN_STATES.has(run.state ?? ''));
 }
 
-export function matterCancelConfirmCopy(number: number, live: boolean, isZh: boolean): string {
-  if (!isZh) {
-    return live
-      ? `Cancel matter #${number}? It moves to history and stops work in progress.`
-      : `Cancel matter #${number}? It moves to history.`;
-  }
-  return live
-    ? `确认取消任务书 #${number}？取消后将移入历史归档，并中止进行中的子任务`
-    : `确认取消任务书 #${number}？取消后将移入历史归档`;
+export function matterCancelConfirmCopy(number: number, _live: boolean, isZh: boolean): { readonly title: string; readonly detail: string } {
+  return isZh
+    ? { title: `确认取消任务书 #${number}？`, detail: '将立即移入历史归档，无需填写理由' }
+    : { title: `Cancel matter #${number}?`, detail: 'It moves to history. No reason is required.' };
 }
 
 export function matterForceCloseReason(reason: string, isZh: boolean): string {
