@@ -1046,7 +1046,7 @@ async function runL1Smoke() {
   const streamBot = fixture.bots[2];
   await selectBotByName(page, path.basename(streamBot.path));
   const composer = page.locator('.bot-composer textarea');
-  await page.locator('.bot-composer button').filter({ hasText: 'Peer 内置引擎' }).first().waitFor();
+  await page.locator('.bot-composer button').filter({ hasText: 'Peer Core' }).first().waitFor();
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);

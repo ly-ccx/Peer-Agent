@@ -11,8 +11,9 @@ import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterTime } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
-import { deriveMatterDisplayState, matterDisplayKey } from '../state/matterDisplayState';
+import { deriveMatterDisplayState, matterPresentation } from '../state/matterDisplayState';
 
+import { MatterDossier } from './MatterDossier';
 import { MatterLedgerControls } from './MatterLedgerControls';
 import { MatterLedgerDecision, matterLedgerDecisions } from './MatterLedgerDecision';
 
@@ -41,8 +42,10 @@ const milestoneKinds = new Set([
   'matter_reviewed', 'deliverable_linked', 'matter_force_closed', 'external_linked', 'matter_waiting', 'external_progress', 'brief_updated', 'status_changed', 'run_dispatch_rejected', 'run_settled',
 ]);
 
-export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence }: {
-  workspaceId: string; matterId: string; focusDecision?: boolean; read: MatterDetailRead; hidden: boolean;
+export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence }: {
+  workspaceId: string; matterId: string; focusDecision?: boolean;
+  dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string;
+  read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean; botName?: string;
   onOrigin?: (messageId: string, groupId?: string) => void;
   onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence;
@@ -163,7 +166,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
           <button className="matter-ghost" type="button" onClick={refresh}>{isZh ? '刷新' : 'Refresh'}</button>
         </div> : null}
         {detail && matter ? <>
-          <MatterCover matter={matter} runs={detail.runs} botName={host} isZh={isZh} i18n={i18n} onOrigin={onOrigin}
+          <MatterCover workspaceId={workspaceId} matter={matter} runs={detail.runs} botName={host} isZh={isZh} i18n={i18n} onOrigin={onOrigin}
+            dossier={dossier} diffPath={diffPath} onRefresh={refresh}
             onEvidence={onEvidence} action={statusAction && !change ? <button type="button" className="matter-text-button"
               disabled={busy} onClick={() => setChange(statusAction)}>{statusActionLabel}</button> : null} createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt} />
           <section className="matter-ledger-section">
@@ -267,12 +271,14 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   </main>;
 }
 
-function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action }: {
-  matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
+function MatterCover({ workspaceId, matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action, dossier, diffPath, onRefresh }: {
+  workspaceId: string; matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
+  dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string; onRefresh: () => void;
   onOrigin?: (message: string, groupId?: string) => void;
   onEvidence: OpenMatterEvidence;
 }) {
-  const status = deriveMatterDisplayState({ ...matter, runs });
+  const presented = matterPresentation({ ...matter, runs });
+  const status = presented.display;
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -289,7 +295,10 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
     <header className="matter-ledger-cover">
       <div><CraftedObjectIcon kind="matter" size={23} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
       <div className="matter-ledger-meta">
-        <span className="matter-ledger-status" data-status={status}>{i18n.t(matterDisplayKey(status))}</span>
+        <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
+          title={presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{i18n.t(presented.labelKey)}
+          {presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
+        </span>
         <span>{isZh ? '主持' : 'Host'} {botName}</span>
         {message && onOrigin && <button className="matter-text-button" type="button" onClick={() => onOrigin(message, groupId)}>
           {groupId ? (isZh ? '群聊来源' : 'Group origin') : (isZh ? '主对话' : 'Main chat')}
@@ -316,6 +325,8 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
         </li>;
       })}</ul>
     </section>
+    <MatterDossier workspaceId={workspaceId} matter={matter} isZh={isZh}
+      dossier={dossier} diffPath={diffPath} onRefresh={onRefresh} />
   </>;
 }
 

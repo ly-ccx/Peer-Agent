@@ -209,6 +209,15 @@ export const workPanelZh = {
   'projectAgent.workPanel.currentFile': '打开当前文件',
   'projectAgent.workPanel.sourceTask': '查看来源任务',
   'projectAgent.workPanel.scopeUnavailable': '当前项目来源尚未确认，资料暂不可读取。',
+  'projectAgent.workPanel.lifecycle.queued': '排队中',
+  'projectAgent.workPanel.lifecycle.working': '执行中',
+  'projectAgent.workPanel.lifecycle.waiting_input': '等待输入',
+  'projectAgent.workPanel.lifecycle.in_review': '待验收',
+  'projectAgent.workPanel.lifecycle.done': '已完成',
+  'projectAgent.workPanel.lifecycle.cancelled': '已取消',
+  'projectAgent.workPanel.lifecycle.wait.owner': '等你拍板',
+  'projectAgent.workPanel.lifecycle.wait.parent_bot': '等待主 Bot 回复',
+  'projectAgent.workPanel.lifecycle.wait.external': '等待外部引擎',
 } as const;
 
 export type WorkPanelTranslationKey = keyof typeof workPanelZh;
@@ -423,4 +432,13 @@ export const workPanelEn: Record<WorkPanelTranslationKey, string> = {
   'projectAgent.workPanel.currentFile': 'Open current file',
   'projectAgent.workPanel.sourceTask': 'View source task',
   'projectAgent.workPanel.scopeUnavailable': 'The project source is not yet confirmed; resources cannot be read.',
+  'projectAgent.workPanel.lifecycle.queued': 'Queued',
+  'projectAgent.workPanel.lifecycle.working': 'Working',
+  'projectAgent.workPanel.lifecycle.waiting_input': 'Waiting for input',
+  'projectAgent.workPanel.lifecycle.in_review': 'Ready for review',
+  'projectAgent.workPanel.lifecycle.done': 'Done',
+  'projectAgent.workPanel.lifecycle.cancelled': 'Cancelled',
+  'projectAgent.workPanel.lifecycle.wait.owner': 'Waiting for your decision',
+  'projectAgent.workPanel.lifecycle.wait.parent_bot': 'Waiting for the main Bot',
+  'projectAgent.workPanel.lifecycle.wait.external': 'Waiting for the external engine',
 };

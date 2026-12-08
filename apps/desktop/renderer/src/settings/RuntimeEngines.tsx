@@ -161,7 +161,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   return <article className="general-panel settings-flat-page llm-runtime-engines">
     <header className="runtime-center-header">
       <div className="frost-page-heading"><h1>{i18n.t('settings.runtimes')}</h1>
-        <p>{zh ? '管理运行回合的本机引擎。Peer 内置引擎使用你已连接的模型服务。' : 'Manage local engines that run turns. Peer Built-in uses your connected model providers.'}</p></div>
+        <p>{zh ? '管理运行回合的本机引擎。Peer Core 使用你已连接的模型服务。' : 'Manage local engines that run turns. Peer Core uses your connected model providers.'}</p></div>
       <div className="runtime-actions">
         <button type="button" className="ui-button" disabled={!snapshot || !!checking.size || busy}
           onClick={() => void Promise.all([probeRuntimeDirectory(rows.filter(row => row.source !== 'catalog').map(row => row.instance.instanceId), true), refreshPool()])}>
@@ -260,8 +260,8 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       {({ requestClose }) => <>
         <h2>{zh ? '删除实例' : 'Delete instance'}</h2>
         <p>{runtimeDisplayName(deletion.row, zh)} · {deletion.row.instance.instanceId}</p>
-        <p>{zh ? '删除实例后，绑定它的机器人需要重新选择引擎。删除全局默认实例时将回到 Peer 内置引擎。'
-          : 'Bots bound to this instance will need a new engine. Deleting the global default restores Peer Built-in.'}</p>
+        <p>{zh ? '删除实例后，绑定它的机器人需要重新选择引擎。删除全局默认实例时将回到 Peer Core。'
+          : 'Bots bound to this instance will need a new engine. Deleting the global default restores Peer Core.'}</p>
         <div className="runtime-actions">
           <button type="button" className="ui-button is-ghost" onClick={requestClose}>{zh ? '取消' : 'Cancel'}</button>
           <button type="button" className="ui-button is-primary" disabled={busy} onClick={() => {
@@ -272,7 +272,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
               if (!result) return;
               setSelectedId(result.defaultInstanceId);
               setFeedback({ text: result.defaultChanged
-                ? (zh ? '实例已删除，Peer 内置引擎成为全局默认。' : 'Instance deleted. Peer Built-in is now the global default.')
+                ? (zh ? '实例已删除，Peer Core 成为全局默认。' : 'Instance deleted. Peer Core is now the global default.')
                 : (zh ? '实例已删除。' : 'Instance deleted.') });
               await refreshAfterRuntimeWrite();
               await Promise.all([probeAvailableRuntimes(), refreshPool()]);

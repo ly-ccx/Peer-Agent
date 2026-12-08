@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveMatterDisplayState, type MatterDisplayInput } from './matterDisplayState.ts';
+import { deriveMatterDisplayState, matterPresentation, type MatterDisplayInput } from './matterDisplayState.ts';
 
 const matter = (extra: Partial<MatterDisplayInput> = {}): MatterDisplayInput => ({
   status: 'pending', needsYou: false, ...extra,
@@ -41,4 +41,28 @@ test('one display state covers the honest matrix', () => {
   assert.equal(deriveMatterDisplayState(matter({
     status: 'pending', runCount: 1, latestRunHostStatus: 'running',
   })), 'running');
+});
+
+test('authoritative lifecycle and waiting role stay aligned across list, card and dossier', () => {
+  const states = ['queued', 'working', 'waiting_input', 'in_review', 'done', 'cancelled'] as const;
+  const displays = { queued: 'idle', working: 'running', waiting_input: 'waiting', in_review: 'review', done: 'delivered', cancelled: 'cancelled' };
+  for (const lifecycleState of states) {
+    const presented = matterPresentation(matter({ lifecycleState, status: 'pending', needsYou: true }));
+    assert.equal(presented.lifecycle, lifecycleState);
+    assert.equal(presented.display, displays[lifecycleState]);
+    assert.equal(presented.labelKey, `projectAgent.workPanel.lifecycle.${lifecycleState}`);
+    assert.equal(deriveMatterDisplayState(matter({ lifecycleState })), displays[lifecycleState]);
+  }
+  const owner = matterPresentation(matter({ lifecycleState: 'waiting_input', waitingOn: 'owner', status: 'in_progress' }));
+  assert.equal(owner.display, 'attention');
+  assert.equal(owner.hintKey, 'projectAgent.workPanel.lifecycle.wait.owner');
+  const parent = matterPresentation(matter({ lifecycleState: 'waiting_input', waitingOn: 'parent_bot' }));
+  assert.equal(parent.display, 'waiting');
+  assert.equal(parent.hintKey, 'projectAgent.workPanel.lifecycle.wait.parent_bot');
+  const external = matterPresentation(matter({ lifecycleState: 'waiting_input', waitingOn: 'external' }));
+  assert.equal(external.hintKey, 'projectAgent.workPanel.lifecycle.wait.external');
+  const dossierWait = matterPresentation(matter({ lifecycleState: 'working', waitingOn: { reason: 'older dossier' } }));
+  assert.equal(dossierWait.display, 'running');
+  assert.equal(dossierWait.hintKey, undefined);
+  assert.equal(matterPresentation(matter({ status: 'pending' })).labelKey, 'projectAgent.workPanel.matter.idle');
 });

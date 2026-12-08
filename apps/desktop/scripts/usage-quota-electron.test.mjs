@@ -536,13 +536,13 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
 
   await ready('no-budget', 'light');
   await show();
-  await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }));
+  await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer Core' }));
   await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
   const setup = modal.getByRole('button', { name: '设置月度预算' });
   await setup.waitFor();
   await modal.getByText('Prompt 缓存命中率').waitFor();
   await modal.getByText('76%', { exact: true }).waitFor();
-  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).locator('.usage-quota-nav-value').count(), 0);
+  assert.equal(await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer Core' }).locator('.usage-quota-nav-value').count(), 0);
   await click(setup);
   await modal.waitFor({ state: 'detached' });
   await click(page.getByRole('button', { name: '数据源', exact: true }));

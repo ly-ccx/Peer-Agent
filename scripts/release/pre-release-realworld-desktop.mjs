@@ -461,8 +461,8 @@ async function composerSurface(page, name, workspaceId, input, capture, record) 
   await capture('chat-composer-runtime');
   await page.keyboard.press('Escape');
   await picker.click();
-  await menu.getByRole('option', { name: /^Peer 内置引擎/ }).click();
-  await picker.getByText('Peer 内置引擎', { exact: true }).waitFor();
+  await menu.getByRole('option', { name: /^Peer Core/ }).click();
+  await picker.getByText('Peer Core', { exact: true }).waitFor();
   assert.equal(await page.locator('.bot-composer-runtime-clear').count(), 0);
   assert.equal(await editor.inputValue(), input);
   await picker.click();

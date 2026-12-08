@@ -1168,6 +1168,12 @@
   background: var(--control-composer);
   box-shadow: var(--shadow-composer);
   transition: border-color var(--za-motion-fast) var(--za-ease-standard);
+  container-type: inline-size;
+  container-name: composer;
+}
+
+.bot-convo > .bot-composer {
+  width: min(var(--bot-column-max), calc(100cqw - 2 * var(--bot-column-gutter)));
 }
 
 .bot-composer:focus-within {
@@ -1272,6 +1278,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bot-composer > .bot-composer-bar {
@@ -1677,4 +1685,12 @@
   content: "";
   flex: 1;
   border-block-start: 1px solid var(--border-hairline, var(--chrome-hairline));
+}
+
+@container composer (max-width: 500px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar { flex-wrap: nowrap; }
+  .bot-composer-actions .bot-model-toolbar { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .bot-composer-actions > button { flex: none; }
 }

@@ -481,3 +481,58 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-run-attempts { margin-inline-start: var(--space-3); padding-inline-start: var(--space-2); border-inline-start: 1px solid var(--graphite-hairline); }
 .matter-run-attempts summary { display: flex; align-items: center; gap: var(--space-1); min-height: 24px; list-style: none; color: var(--graphite-soft); cursor: pointer; font-size: 11px; }
 .matter-run-attempts[open] summary > svg { transform: rotate(90deg); }
+
+.matter-lifecycle-hint { margin-inline-start: var(--space-1); color: var(--graphite-soft); font-weight: 450; }
+.matter-lifecycle { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--graphite-soft); font-size: var(--ui-font-meta); }
+.matter-delivery-conclusion { color: var(--graphite-base); }
+.matter-report-chip {
+  display: inline-flex; align-items: center; gap: var(--space-1); max-width: 100%;
+  border: 0; border-radius: var(--ui-radius-control-compact); background: var(--paper-sunken);
+  color: var(--graphite-base); font: inherit; cursor: pointer;
+}
+.matter-report-chip:hover { background: var(--paper-hover); }
+.matter-diff-card { border-radius: var(--ui-radius-control); background: var(--paper-sunken); }
+.matter-diff-summary, .matter-diff-files button, .matter-dossier-tabs button, .matter-source-switch button, .matter-text-button {
+  border: 0; background: transparent; color: var(--graphite-soft); font: inherit; cursor: pointer;
+}
+.matter-diff-summary { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 32px; padding: var(--space-2); color: var(--graphite-base); }
+.matter-diff-files { display: flex; flex-direction: column; gap: 2px; padding: 0 var(--space-1) var(--space-1); }
+.matter-diff-files button { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 28px; padding: var(--space-1) var(--space-2); border-radius: var(--ui-radius-control-compact); text-align: start; }
+.matter-diff-files button:hover, .matter-dossier-tabs button:hover, .matter-source-switch button:hover { background: var(--paper-hover); color: var(--graphite-base); }
+.matter-diff-stat[data-diff-line="add"] { color: var(--state-success); font-variant-numeric: tabular-nums; }
+.matter-diff-stat[data-diff-line="del"] { color: var(--state-danger); font-variant-numeric: tabular-nums; }
+.matter-diff-mark { color: var(--graphite-soft); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--za-code-font-size); }
+.matter-diff-note { margin: 0; color: var(--graphite-soft); }
+.matter-delivery-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.matter-solid {
+  border: 0; border-radius: var(--ui-radius-control-compact); background: var(--graphite-base); color: var(--paper-raised);
+  min-height: 28px; padding: 0 var(--space-3); font: inherit; font-weight: 560; cursor: pointer;
+}
+.matter-solid:disabled { opacity: 0.42; cursor: default; }
+.matter-dossier { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.matter-dossier-tabs { display: flex; gap: var(--space-1); border-bottom: 1px solid var(--chrome-hairline); }
+.matter-dossier-tabs button { min-height: 32px; padding: 0 var(--space-2); border-radius: var(--ui-radius-control-compact) var(--ui-radius-control-compact) 0 0; }
+.matter-dossier-tabs button[aria-selected="true"] { color: var(--graphite-base); border-bottom: 1px solid var(--graphite-base); }
+.matter-dossier-meta, .matter-source-switch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--graphite-soft); }
+.matter-source-switch button[aria-pressed="true"] { color: var(--graphite-base); background: var(--paper-sunken); }
+.matter-report-doc { min-width: 0; }
+.matter-diff-layout { display: grid; grid-template-columns: minmax(8rem, 0.4fr) minmax(0, 1fr); gap: var(--space-2); min-width: 0; }
+.matter-diff-view { min-width: 0; overflow: auto; border-radius: var(--ui-radius-control); background: var(--paper-sunken); }
+.matter-diff-view header { padding: var(--space-2); color: var(--graphite-soft); }
+.matter-diff-view pre { margin: 0; padding: 0 var(--space-2) var(--space-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--za-code-font-size); white-space: pre; }
+.matter-diff-view [data-diff-line="add"] { background: color-mix(in srgb, var(--state-success) 16%, transparent); }
+.matter-diff-view [data-diff-line="del"] { background: color-mix(in srgb, var(--state-danger) 14%, transparent); }
+.matter-diff-view [data-diff-line="meta"] { color: var(--graphite-soft); }
+.matter-timeline { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.matter-timeline li { display: flex; flex-direction: column; gap: var(--space-1); }
+.matter-timeline header { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.matter-role { color: var(--graphite-base); font-weight: 560; }
+.matter-timeline time, .matter-timeline p { color: var(--graphite-soft); }
+.matter-revision { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+.matter-revision textarea, .matter-revision input {
+  width: 100%; box-sizing: border-box; border: 0; border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-sunken); color: var(--graphite-base); font: inherit; padding: var(--space-2);
+}
+.matter-revision-fix { display: flex; gap: var(--space-2); width: 100%; }
+.matter-delivery :is(button, textarea, input):focus-visible,
+.matter-dossier :is(button, textarea, input):focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 1px; }

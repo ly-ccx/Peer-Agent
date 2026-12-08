@@ -125,7 +125,7 @@ function ComposerBar() {
           ready quote="" onQuoteRemove={() => {}} onSend={() => {}}
           permissionControls={onSaving => <BotAccessControl workspaceId="bot" i18n={i18n} onSavingChange={onSaving} />}
           branchPill={<BotBranchPill workspaceId="bot" i18n={i18n} />}
-          modelControls={<div className="bot-model-toolbar"><span>Peer 内置</span><span>默认模型</span></div>} />
+          modelControls={<div className="bot-model-toolbar"><span>Peer Core</span><span>默认模型</span></div>} />
       </div>
     </main>
   </div>;

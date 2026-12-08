@@ -7,7 +7,11 @@ import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, Matter
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
-export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { readonly focusDecision?: boolean };
+export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & {
+  readonly focusDecision?: boolean;
+  readonly dossier?: 'report' | 'spec' | 'diff' | 'timeline';
+  readonly diffPath?: string;
+};
 
 export type ShellView =
   | { readonly kind: 'bot'; readonly workspaceId: string }

@@ -263,7 +263,7 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   await card(page, 'open-qa-idle').click();
   await page.getByRole('button', { name: '删除实例', exact: true }).click();
   await page.getByRole('button', { name: '确认删除' }).click();
-  await page.getByText('实例已删除，Peer 内置引擎成为全局默认。', { exact: true }).waitFor();
+  await page.getByText('实例已删除，Peer Core 成为全局默认。', { exact: true }).waitFor();
   assert.equal((await invoke('runtimeInstancesList')).defaultInstanceId, 'peer-builtin');
 
   const countReads = () => app.evaluate(() => globalThis.phase4PoolReads);
@@ -296,7 +296,7 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   assert.equal((await readBinding()).instanceId, cloned.instanceId);
   await bindingPicker.click();
   await bindingMenu.getByRole('option', { name: '跟随全局默认', exact: true }).click();
-  await page.locator('.bot-runtime-binding-row[aria-busy="false"]').getByText(/Peer 内置引擎 · 就绪/).waitFor();
+  await page.locator('.bot-runtime-binding-row[aria-busy="false"]').getByText(/Peer Core · 就绪/).waitFor();
   assert.equal(await readBinding(), undefined);
   await page.locator('.bot-drawer-close:visible').click();
   // The dock keeps an inert, aria-hidden subtree for continuity.

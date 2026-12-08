@@ -135,6 +135,45 @@ export type MatterRequestRevisionParams = {
   operationId: string;
   version?: 1;
 };
+export type MatterArtifactRead = {
+  matterId: string;
+  relativePath: string;
+  offset: number;
+  totalBytes: number;
+  sha256?: string | null;
+  text?: string | null;
+  truncated: boolean;
+};
+export type MatterCollaborationEvent = {
+  seq: number;
+  eventId: string;
+  kind: string;
+  authorRole: string;
+  authorId?: string | null;
+  runId?: string | null;
+  replyTo?: string | null;
+  blocking?: boolean;
+  body: string;
+  payload?: Record<string, unknown>;
+  artifactPath?: string | null;
+  artifactSha256?: string | null;
+  createdAt: string;
+};
+export type MatterEventsRead = {
+  matterId: string;
+  latestSeq: number;
+  lifecycleState?: MatterLifecycleState | null;
+  events: readonly MatterCollaborationEvent[];
+};
+export type MatterRevisionReceipt = {
+  deduped: boolean;
+  matterId: string;
+  eventId?: string;
+  seq?: number;
+  lifecycleState?: MatterLifecycleState | null;
+  waitingOn?: MatterWaitingOn | null;
+  revision: number;
+};
 export type MatterDecisionDraft = {
   context: string;
   question: string;
@@ -269,12 +308,18 @@ interface MatterRequests {
   claim_session: Write & { claim: { sessionId: string } & ({ brief: MatterBrief } | (Target & Pick<CAS, 'revision'>)) };
   export_markdown: Scope & Target;
   resolve_deliverable: Scope & Target & { deliverableId: string };
+  read_artifact: MatterReadArtifactParams;
+  events: MatterEventsParams;
+  request_revision: MatterRequestRevisionParams;
 }
 type ReadResults = {
   list: MatterList;
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
   resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
+  read_artifact: MatterArtifactRead;
+  events: MatterEventsRead;
+  request_revision: MatterRevisionReceipt;
   close_preview: Target & CAS & { closingBlockers: readonly MatterClosingBlocker[] };
   handoff_runtime_preview: Target & Pick<CAS, 'revision'> & {
     previewToken: string;

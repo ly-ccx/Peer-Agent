@@ -52,7 +52,7 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
   const directory = useRuntimeDirectory();
   const engine = directory.entries.find(row => row.instance.instanceId === frozen?.runtimeInstanceId);
   const engineName = engine ? runtimeDisplayName(engine, zh)
-    : frozen?.runRuntimeKind === 'peer' ? (zh ? 'Peer 内置引擎' : 'Peer built-in')
+    : frozen?.runRuntimeKind === 'peer' ? 'Peer Core'
       : frozen?.runtimeInstanceId ?? (zh ? '尚未启动' : 'No attempt yet');
   const branch = run?.git?.taskBranch ?? run?.deliveryBinding?.taskBranch;
 
