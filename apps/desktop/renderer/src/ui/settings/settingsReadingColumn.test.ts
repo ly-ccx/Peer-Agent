@@ -4,6 +4,8 @@ import test from 'node:test';
 
 const frost = readFileSync(new URL('./frost-settings.css', import.meta.url), 'utf8');
 const providers = readFileSync(new URL('../../app/components/provider-settings.css', import.meta.url), 'utf8');
+const llm = readFileSync(new URL('../../styles/llm-settings.css', import.meta.url), 'utf8');
+const modelRow = readFileSync(new URL('../../app/components/ConfiguredModelRow.tsx', import.meta.url), 'utf8');
 
 function block(css: string, selector: string) {
   const start = css.indexOf(selector);
@@ -35,4 +37,19 @@ test('provider row text absorbs free space so the disclosure sits with the statu
   assert.match(status, /flex:\s*none/);
   const actions = block(providers, '.settings-content .settings-provider-page .llm-group-actions {');
   assert.match(actions, /flex:\s*none/);
+});
+
+test('model diagnostic checklist uses SVG icons and the details disclosure stays in one row', () => {
+  const stages = modelRow.slice(modelRow.indexOf('className="llm-test-stages"'), modelRow.indexOf('className="llm-configured-model-actions"'));
+  assert.match(stages, /<PeerIcon name=\{stage\.status === 'passed' \? 'check' : stage\.status === 'failed' \? 'close' : 'minus'\}/);
+  assert.match(stages, /<PeerIcon name="chevronRight" size=\{14\} className="llm-diagnostic-caret" \/>/);
+  assert.doesNotMatch(stages, /[✓✔✗✘✕]/);
+  const summary = block(llm, '.llm-diagnostic-details > summary {');
+  assert.match(summary, /display:\s*inline-flex/);
+  assert.match(summary, /flex-flow:\s*row nowrap/);
+  assert.match(summary, /align-items:\s*center/);
+  assert.match(block(llm, '.llm-diagnostic-details > summary::-webkit-details-marker {'), /display:\s*none/);
+  assert.match(block(llm, '.llm-diagnostic-details[open] > summary > .llm-diagnostic-caret {'), /transform:\s*rotate\(90deg\)/);
+  assert.match(block(llm, '.llm-test-stages li {'), /display:\s*flex/);
+  assert.match(block(llm, '.llm-test-stages li {'), /flex-flow:\s*row nowrap/);
 });
