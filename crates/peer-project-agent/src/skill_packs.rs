@@ -32,7 +32,7 @@ impl ToolProjectionMode {
 
 /// Tier 1: core always-projected capabilities for every `project_agent` turn.
 /// Order is frozen at the prefix of `tools_json` to preserve provider prompt-cache stability.
-pub const CORE_CAPABILITIES: [&str; 40] = [
+pub const CORE_CAPABILITIES: [&str; 46] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
@@ -73,6 +73,12 @@ pub const CORE_CAPABILITIES: [&str; 40] = [
     crate::routine_tools::CAPABILITIES[4],
     crate::routine_tools::CAPABILITIES[5],
     crate::matter::tools::CAPABILITIES[6],
+    crate::matter::tools::CAPABILITIES[7],
+    crate::matter::tools::CAPABILITIES[8],
+    crate::matter::tools::CAPABILITIES[9],
+    crate::matter::tools::CAPABILITIES[10],
+    crate::matter::tools::CAPABILITIES[11],
+    crate::matter::tools::CAPABILITIES[12],
 ];
 
 #[derive(Debug, Clone, Copy)]

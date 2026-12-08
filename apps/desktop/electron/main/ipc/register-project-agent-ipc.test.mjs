@@ -142,6 +142,23 @@ test('每个通道把载荷交给应用服务，创建和改档案带上发送�
   assert.deepEqual(calls.at(-1), ['diagnostics', { channel: 'project-agent:diagnostics' }, sender]);
 });
 
+test('matter IPC forwards collaboration methods without rewriting them', async () => {
+  const { handlers, calls } = harness();
+  const methods = [
+    'project.matter.read_artifact',
+    'project.matter.events',
+    'project.matter.request_revision',
+  ];
+  for (const method of methods) {
+    await handlers.get('project-agent:matter')({ sender: { id: 1 } }, {
+      method,
+      workspaceId: 'w',
+      matterId: 'm',
+    });
+  }
+  assert.deepEqual(calls.map((row) => row[1].method), methods);
+});
+
 test('Git status IPC accepts only registered workspace IDs and never forwards renderer paths', async () => {
   const path = resolve('registered-workspace');
   const lookedUp = [];

@@ -1408,6 +1408,7 @@ export function createClassicCoreBridge({
     const { method, ...params } = payload;
     switch (method) {
       case 'list': case 'get': case 'create': case 'update': case 'comment':
+      case 'read_artifact': case 'events': case 'request_revision':
       case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
       case 'resolve_deliverable': case 'set_waiting': case 'link_external':
       case 'close_preview': case 'close': case 'force_close':

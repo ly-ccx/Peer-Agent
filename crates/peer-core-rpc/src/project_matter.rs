@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 pub(crate) fn error(error: MatterError) -> Value {
     use MatterStoreError::*;
     let code = match error {
+        MatterError::Rejected(code @ ("MATTER_EVIDENCE_REQUIRED" | "RUN_CLOSED")) => {
+            return json!({"ok":false,"version":VERSION,"code":code,"recoverable":true});
+        }
         MatterError::Rejected(code) => code,
         MatterError::RuntimeRejected(error) => {
             return json!({"ok":false,"version":VERSION,"code":error.code,
@@ -179,6 +182,19 @@ fn dispatch(
             string(&params, "matterId")?,
             string(&params, "deliverableId")?,
         ),
+        "read_artifact" => service.read_collaboration_artifact(
+            workspace,
+            string(&params, "matterId")?,
+            string(&params, "relativePath")?,
+            params["offset"].as_u64().unwrap_or(0),
+            params["maxBytes"].as_u64().unwrap_or(65_536),
+        ),
+        "events" => service.collaboration_events(
+            workspace,
+            string(&params, "matterId")?,
+            params["afterSeq"].as_i64().unwrap_or(0),
+            params["limit"].as_u64().unwrap_or(50).clamp(1, 200) as u32,
+        ),
         "export_markdown" => {
             let id = string(&params, "matterId")?;
             let markdown = service.export_matter_markdown(workspace, id)?;
@@ -190,7 +206,7 @@ fn dispatch(
     };
     if matches!(
         method,
-        "list" | "get" | "export_markdown" | "resolve_deliverable"
+        "list" | "get" | "export_markdown" | "resolve_deliverable" | "read_artifact" | "events"
     ) {
         return read().unwrap_or_else(error);
     }
@@ -240,6 +256,12 @@ fn dispatch(
                 }
                 commit.receipt
             }
+            Err(err) => error(err),
+        };
+    }
+    if method == "request_revision" {
+        return match service.request_revision(workspace, &params) {
+            Ok(value) => value,
             Err(err) => error(err),
         };
     }
@@ -352,5 +374,90 @@ fn dispatch(
             commit.receipt
         }
         Err(err) => error(err),
+    }
+}
+
+#[cfg(test)]
+mod collaboration_rpc {
+    use super::request_local_project_matter;
+    use peer_project_agent::{NativeProjectHost, matter::MatterService};
+    use serde_json::json;
+
+    #[test]
+    fn read_artifact_events_and_revision_use_the_local_rpc() {
+        let home = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "rpc", Some(1)).unwrap();
+        let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+        let workspace = entry.workspace_id;
+        let opened = MatterService::new(home.path())
+            .matter_dispatch(
+                &workspace,
+                &json!({
+                    "operationId": "op-rpc",
+                    "title": "RPC",
+                    "goal": "Prove the collaboration methods.",
+                    "doneMeans": ["The artifact reads back."],
+                    "specBody": "Full specification.\n",
+                }),
+            )
+            .unwrap();
+        let matter = opened["matterId"].as_str().unwrap();
+        let artifact = request_local_project_matter(
+            &host,
+            "project.matter.read_artifact",
+            json!({
+                "workspaceId": workspace,
+                "matterId": matter,
+                "relativePath": "spec.md",
+                "version": 1,
+            }),
+        );
+        assert_eq!(artifact["ok"], true);
+        assert!(
+            artifact["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Full specification")
+        );
+        let events = request_local_project_matter(
+            &host,
+            "project.matter.events",
+            json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
+        );
+        assert_eq!(events["ok"], true);
+        assert!(
+            events["events"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        let before = request_local_project_matter(
+            &host,
+            "project.matter.get",
+            json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
+        );
+        let revision = before["matter"]["revision"].as_u64().unwrap();
+        let revised = request_local_project_matter(
+            &host,
+            "project.matter.request_revision",
+            json!({
+                "workspaceId": workspace,
+                "matterId": matter,
+                "expectedRevision": revision,
+                "body": "Tighten the acceptance check.",
+                "mustFix": ["Name the failing check."],
+                "operationId": "op-revise",
+                "version": 1,
+            }),
+        );
+        assert_eq!(revised["ok"], true, "{revised}");
+        let detail = request_local_project_matter(
+            &host,
+            "project.matter.get",
+            json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
+        );
+        assert_eq!(detail["matter"]["lifecycleState"], "working");
+        assert!(detail["matter"]["specArtifact"]["sha256"].is_string());
+        assert!(detail["matter"]["latestSeq"].as_i64().unwrap_or(0) > 0);
     }
 }

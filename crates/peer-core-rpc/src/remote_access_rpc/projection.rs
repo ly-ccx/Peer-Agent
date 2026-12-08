@@ -528,6 +528,11 @@ fn matters(home: &Path, workspace: &str) -> Result<Vec<MatterProjection>> {
                         .collect(),
                     active_session_id: active_run.and_then(|run| owned_text(&run["sessionId"])),
                     active_attempt_id: active_run.and_then(|run| owned_text(&run["attemptId"])),
+                    lifecycle_state: owned_text(&row["lifecycleState"]),
+                    waiting_on: owned_text(&row["waitingOn"]),
+                    latest_report_path: owned_text(&row["latestReportArtifact"]["relativePath"]),
+                    diff_summary: (!row["diffSummary"].is_null())
+                        .then(|| row["diffSummary"].to_string()),
                 },
             );
         }

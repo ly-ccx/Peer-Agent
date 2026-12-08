@@ -2,7 +2,7 @@ use super::*;
 use crate::{SessionSupervisor, provider::TurnExecutionState};
 use peer_protocol::memory::MemoryRef;
 
-pub(crate) const CAPABILITIES: [&str; 7] = [
+pub(crate) const CAPABILITIES: [&str; 13] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
     "local.matter.comment_matter",
@@ -10,6 +10,12 @@ pub(crate) const CAPABILITIES: [&str; 7] = [
     "local.matter.list_matters",
     "local.matter.read_matter",
     "local.matter.cancel_empty_draft_matter",
+    "local.matter.matter_dispatch",
+    "local.matter.matter_read",
+    "local.matter.matter_post",
+    "local.matter.matter_submit",
+    "local.matter.matter_resolve",
+    "local.matter.handoff_run",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -142,6 +148,48 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
             json!({"matterId":text,"reason":text}),
             &["matterId", "reason"],
         ),
+        (
+            "matter_dispatch",
+            "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Read spec.md by path; do not paste it back.",
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":text,"baseRef":text,"baseSha":text}),
+            &["operationId", "title", "goal", "doneMeans", "specBody"],
+        ),
+        (
+            "matter_read",
+            "Read lifecycle, waiting owner, artifact pointers and incremental matter events. Use read_file for spec.md, report.md and diff.json.",
+            json!({"matterId":text,"afterSeq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+            &["matterId"],
+        ),
+        (
+            "matter_post",
+            "Append progress, question, reply, needs_you, or revision_request. Questions wake the parent. A reply or revision continues the same Run.",
+            json!({"matterId":text,"operationId":text,"kind":{"enum":["progress","question","reply","needs_you","revision_request"]},"body":text,"expectedRevision":revision,"detailMarkdown":text,"blocking":{"type":"boolean"},"replyTo":text,"mustFix":{"type":"array","items":text}}),
+            &["matterId", "operationId", "kind", "body"],
+        ),
+        (
+            "matter_submit",
+            "Publish report.md and let the host collect diff.json. A late submit after cancel or done is archived and does not reopen the Matter.",
+            json!({"matterId":text,"operationId":text,"shortSummary":text,"reportBody":text,"runId":text,"openRisks":{"type":"array","items":text}}),
+            &["matterId", "operationId", "shortSummary"],
+        ),
+        (
+            "matter_resolve",
+            "Accept a Matter only with report evidence, or cancel it. A dirty worktree is kept when cleanup is requested.",
+            json!({"matterId":text,"operationId":text,"expectedRevision":revision,"outcome":{"enum":["done","cancelled"]},"summary":text,"cleanupWorktree":{"type":"boolean"}}),
+            &[
+                "matterId",
+                "operationId",
+                "expectedRevision",
+                "outcome",
+                "summary",
+            ],
+        ),
+        (
+            "matter_handoff_run",
+            "After the previous process tree has stopped, start the next Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
+            json!({"matterId":text,"operationId":text,"brief":text}),
+            &["matterId", "operationId", "brief"],
+        ),
     ];
     definitions.into_iter().zip(CAPABILITIES).map(|((name, description, properties, required), id)| {
         (name.to_owned(), json!({
@@ -162,6 +210,17 @@ impl MatterService {
         args: &Value,
     ) -> Result<Value> {
         let string = |name| args[name].as_str().ok_or_else(invalid);
+        if matches!(
+            capability,
+            "local.matter.matter_dispatch"
+                | "local.matter.matter_read"
+                | "local.matter.matter_post"
+                | "local.matter.matter_submit"
+                | "local.matter.matter_resolve"
+                | "local.matter.handoff_run"
+        ) {
+            return self.execute_primitive(&state.workspace_id, capability, args);
+        }
         match capability {
             "local.matter.list_matters" => {
                 return Ok(json!({"ok":true,"items":self.safe_catalog(&state.workspace_id)?}));

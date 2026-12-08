@@ -832,7 +832,14 @@ impl MatterPanel {
             thread,
             number: matter["number"].as_u64().unwrap_or_default(),
             title: text(&matter["title"]).to_owned(),
-            status: text(&matter["status"]).to_owned(),
+            status: {
+                let lifecycle = text(&matter["lifecycleState"]);
+                if lifecycle.is_empty() {
+                    text(&matter["status"]).to_owned()
+                } else {
+                    lifecycle.to_owned()
+                }
+            },
             goal: text(&matter["goal"]).to_owned(),
             done_means,
             git,

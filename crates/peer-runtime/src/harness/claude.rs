@@ -216,11 +216,16 @@ impl ClaudeStreamJsonDriver {
         workspace: &Path,
         data_home: &Path,
         permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
     ) -> Result<Self, &'static str> {
         Self::connect_scoped(
-            launch, instance, workspace, data_home, permission, None, true,
+            launch, instance, workspace, data_home, permission, resume, true,
         )
         .await
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session
     }
 
     async fn connect_scoped(

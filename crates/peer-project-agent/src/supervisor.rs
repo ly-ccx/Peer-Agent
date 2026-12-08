@@ -4242,6 +4242,13 @@ impl SessionSupervisor {
             updated["updatedAt"] = json!(at);
             updated["delegationOrigin"]["lastWorkerOutput"] = json!(outcome.content);
             crate::matter::record_worker_delivery(&self.data_home, &mut updated, &outcome.content);
+            if final_status == "completed" && external_worker::external(&updated) {
+                let _ = crate::matter::auto_submit_external(
+                    &self.data_home,
+                    &updated,
+                    &outcome.content,
+                );
+            }
             if let Some(ref wcid) = worker_conv_id {
                 updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
             }
@@ -5422,6 +5429,7 @@ impl SessionSupervisor {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
+        let _ = crate::matter::MatterService::new(&self.data_home).reclaim_expired_run_leases();
         let at = now_iso();
         let summaries = self.list_sessions(workspace_id);
         let mut plans = Vec::new();

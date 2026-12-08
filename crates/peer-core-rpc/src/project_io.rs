@@ -143,6 +143,12 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.get" => (Background, |ctx, params| {
             project_matter::handle(ctx, "get", params)
         }),
+        "project.matter.read_artifact" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "read_artifact", params)
+        }),
+        "project.matter.events" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "events", params)
+        }),
         "project.matter.resolve_deliverable" => (Background, |ctx, params| {
             project_matter::handle(ctx, "resolve_deliverable", params)
         }),
@@ -186,6 +192,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }),
         "project.matter.comment" => (Write, |ctx, params| {
             project_matter::handle(ctx, "comment", params)
+        }),
+        "project.matter.request_revision" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "request_revision", params)
         }),
         "project.matter.answer_decision" => (Write, |ctx, params| {
             project_matter::handle(ctx, "answer_decision", params)

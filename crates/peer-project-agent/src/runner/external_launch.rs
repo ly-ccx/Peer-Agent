@@ -83,12 +83,17 @@ impl ExternalTurn<'_> {
             RuntimePermissionTranslator::AutoWorkspace => RuntimePermissionLevel::AutoWorkspace,
             RuntimePermissionTranslator::FullAccess => RuntimePermissionLevel::FullAccess,
         };
+        if self.matter.is_some() {
+            allowed_tools.insert(ControlTool::MatterRead);
+        }
         if permission_tier != RuntimePermissionLevel::Readonly {
             if policy.allows_collection() {
                 allowed_tools.insert(ControlTool::MemoryPropose);
             }
             if self.matter.is_some() {
                 allowed_tools.insert(ControlTool::MatterUpdate);
+                allowed_tools.insert(ControlTool::MatterPost);
+                allowed_tools.insert(ControlTool::MatterSubmit);
             }
         }
         let scope = McpScopeSpec {
@@ -98,6 +103,9 @@ impl ExternalTurn<'_> {
             attempt_id: identity.attempt_id.clone(),
             instance_id: instance.instance.settings.instance_id.clone(),
             matter_id: self.matter.map(str::to_owned),
+            session_id: Some(self.conversation.into()),
+            spec_path: self.matter.map(|_| "spec.md".to_owned()),
+            report_target_path: Some(format!("runs/{}/report.md", identity.run_id)),
             allowed_tools,
             permission_tier,
             allow_global_memory: false,
@@ -113,6 +121,7 @@ impl ExternalTurn<'_> {
             conversation_id: self.conversation.into(),
             root: self.root.to_owned(),
             matter_id: self.matter.map(str::to_owned),
+            run_id: identity.run_id.clone(),
         };
         Ok((
             launch,

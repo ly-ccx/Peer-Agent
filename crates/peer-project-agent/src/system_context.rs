@@ -171,6 +171,19 @@ fn assemble(
         "core",
     ));
     sections.push(section(
+        "project-agent.matter-bus",
+        "L4_CAPABILITIES",
+        12,
+        "Matter collaboration bus:\n\
+         - Prefer `matter_dispatch`, `matter_read`, `matter_post`, `matter_submit`, `matter_resolve`, and `matter_handoff_run` for a Matter that hands off a full specification and a report.\n\
+         - `matter_dispatch` publishes spec.md. Read it with read_file. Do not paste the specification back into the conversation.\n\
+         - Workers report with `matter_post` and finish with `matter_submit`. The host writes report.md and diff.json. A parent reply or `revision_request` continues the same Run.\n\
+         - `matter_resolve` accepts only when report evidence is already stored. The older create_matter, dispatch_matter_run, request_parent_input, notify_parent, and message_session tools remain available.\n\
+         - A Worker uses matter_read, matter_post, and matter_submit. Progress does not wake the parent. A question does."
+            .to_owned(),
+        "core",
+    ));
+    sections.push(section(
         "project-agent.parent-coordination",
         "L5_TOOL_RULES",
         32,
