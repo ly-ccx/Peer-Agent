@@ -1,7 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ModelRoutingMenuOption } from '@peer-agent/protocol';
-import { enabledModelCount, findSelectionModel, selectionGroupsFromMenuGroups, selectionGroupsFromRoutingModels } from './modelSelection.ts';
+import type { LlmProviderConfigView, ModelRoutingMenuOption } from '@peer-agent/protocol';
+import { enabledModelCount, findSelectionModel, groupProviderModels, selectionGroupsFromMenuGroups, selectionGroupsFromRoutingModels } from './modelSelection.ts';
+
+test('configured API keys admit untested models and missing OAuth credentials stay disabled', () => {
+  const model: LlmProviderConfigView = {
+    id: 'pending', provider: 'openai', name: 'OpenAI', model: 'gpt-5.4', authMethod: 'api_key',
+    baseUrl: 'https://api.openai.com/v1', createdAt: '2026-12-08T00:00:00Z', enabled: true, isDefault: false,
+    apiKeyConfigured: true, apiKeyMasked: 'sk-…abcd', connectionState: 'pending_verification',
+  };
+  const groups = groupProviderModels([model, {
+    ...model, id: 'oauth', authMethod: 'oauth_chatgpt', apiKeyConfigured: false, apiKeyMasked: '',
+    oauthStatus: { status: 'disconnected' },
+  }], true);
+  assert.equal(findSelectionModel(groups, 'pending')?.model.disabled, false);
+  assert.equal(findSelectionModel(groups, 'oauth')?.model.disabled, true);
+});
 
 test('identical model labels keep distinct configured identities and provider groups', () => {
   const base: ModelRoutingMenuOption = { id: 'one', label: 'same-model', providerName: 'Service', groupId: 'first',

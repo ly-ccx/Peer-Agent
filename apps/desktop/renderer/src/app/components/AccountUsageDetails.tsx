@@ -8,13 +8,11 @@ import '../../styles/account-usage.css';
 import '../../styles/channel-spend.css';
 
 export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, groupId, accountIdentity }: { groupId?: string; accountIdentity?: string; budget?: ReactNode; quota?: LlmSubscriptionQuota; loading: boolean; zh: boolean; onRefresh: () => void }) {
-  const unified = useUnifiedUsage({ filters: { groupId } }, accountIdentity, false);
+  const unified = useUnifiedUsage({ filters: { groupId } }, accountIdentity, Boolean(groupId));
   const windows = usageWindows(quota);
   const local = quota?.localUsage;
   const badge = loading ? (zh ? '查询中' : 'Loading') : quota?.stale ? (zh ? '已过期' : 'Stale')
-    : quota && !quota.success ? (zh ? '暂不可用' : 'Unavailable') : quota?.partial ? (zh ? '部分数据' : 'Partial data') : '';
-  const compact = quota?.balances?.[0] ? usageMoney(quota.balances[0].total, quota.balances[0].currency, zh)
-    : windows.length ? `${windows.length} ${zh ? '个额度窗口' : 'usage windows'}` : undefined;
+    : quota && !quota.success && quota.status !== 'unsupported' ? (zh ? '暂不可用' : 'Unavailable') : quota?.partial ? (zh ? '部分数据' : 'Partial data') : '';
   const localMetrics = local ? [
     { label: zh ? '请求' : 'Requests', value: local.requests },
     { label: zh ? '输入 tokens' : 'Input tokens', value: local.inputTokens },
@@ -25,22 +23,22 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, gro
   return <section className="account-usage" data-stale={quota?.stale || undefined} onClick={(event) => event.stopPropagation()}>
     <div className="account-usage-toolbar">
       <div className="account-usage-heading">
-        <span className="account-usage-title">{zh ? '余额与用量' : 'Balance & usage'}</span>
+        <span className="account-usage-title">{zh ? '额度与用量' : 'Quota & usage'}</span>
         {badge && <span className="account-usage-badge">{badge}</span>}
       </div>
-      <button type="button" className="account-usage-refresh" disabled={loading} onClick={() => { onRefresh(); if (groupId) void unified.load(true); }} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
+      <button type="button" className="account-usage-refresh" disabled={loading} onClick={() => { onRefresh(); if (groupId) void unified.load(); }} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
         <PeerIcon name="refresh" size={14} />
-        <span>{loading ? (zh ? '查询中…' : 'Loading…') : quota ? (zh ? '刷新' : 'Refresh') : (zh ? '查询' : 'Query')}</span>
+        <span>{zh ? '刷新' : 'Refresh'}</span>
       </button>
     </div>
     <div className="account-usage-body">
       <div className="account-usage-status" role="status" aria-live="polite" aria-busy={loading}>
         {loading && <p>{zh ? '正在获取最新数据…' : 'Fetching the latest data…'}</p>}
         {quota?.stale && <p>{zh ? '以下为上次查询结果，数据已过期，请刷新。' : 'Showing the previous observation. Data is stale; refresh to update.'}</p>}
-        {quota && !quota.success && <p>{usageFailure(quota.status, zh)}</p>}
-        {!quota && !loading && <p>{zh ? '尚未查询。点击右上方“查询”获取厂商数据与本地统计。' : 'Not queried yet. Use Query above to load vendor data and local usage.'}</p>}
+        {quota && !quota.success && quota.status !== 'unsupported' && <p>{usageFailure(quota.status, zh)}</p>}
+        {quota?.status === 'unsupported' && <p>{zh ? '此连接提供本地用量统计。' : 'Local usage is available for this connection.'}</p>}
       </div>
-      {quota && <section className="account-usage-vendor" aria-label={zh ? '厂商账户数据' : 'Vendor account data'}>
+      {quota && quota.status !== 'unsupported' && <section className="account-usage-vendor" aria-label={zh ? '厂商账户数据' : 'Vendor account data'}>
         <div className="account-usage-section-heading">
           <h4>{zh ? '厂商账户' : 'Vendor account'}{quota.planLabel && <span className="account-usage-plan">{quota.planLabel}</span>}</h4>
           {quota.fetchedAt && <time dateTime={quota.fetchedAt} title={usageTime(quota.fetchedAt, zh, true)}>{zh ? '更新于 ' : 'Updated '}{usageTime(quota.fetchedAt, zh)}</time>}

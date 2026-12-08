@@ -5,7 +5,7 @@ import test from 'node:test';
 const frost = readFileSync(new URL('./frost-settings.css', import.meta.url), 'utf8');
 const providers = readFileSync(new URL('../../app/components/provider-settings.css', import.meta.url), 'utf8');
 const llm = readFileSync(new URL('../../styles/llm-settings.css', import.meta.url), 'utf8');
-const modelRow = readFileSync(new URL('../../app/components/ConfiguredModelRow.tsx', import.meta.url), 'utf8');
+const feedback = readFileSync(new URL('../../app/components/ModelConnectionFeedback.tsx', import.meta.url), 'utf8');
 
 function block(css: string, selector: string) {
   const start = css.indexOf(selector);
@@ -34,20 +34,19 @@ test('settings pages fill the paper instead of a centered reading column', () =>
   assert.match(narrow[1]!, /\.settings-content > \.settings-flat-page \{ padding-inline: var\(--space-5\)/);
 });
 
-test('provider row text absorbs free space so the disclosure sits with the status', () => {
-  const copy = block(providers, '.settings-content .settings-provider-page .llm-service-copy {');
-  assert.match(copy, /flex:\s*1 1 auto/);
-  assert.match(copy, /min-width:\s*0/);
-  const caret = block(providers, '.settings-content .settings-provider-page .llm-group-caret {');
-  assert.match(caret, /flex:\s*none/);
-  const status = block(providers, '.settings-content .settings-provider-page .llm-group-header > .llm-connection-status {');
-  assert.match(status, /flex:\s*none/);
-  const actions = block(providers, '.settings-content .settings-provider-page .llm-group-actions {');
-  assert.match(actions, /flex:\s*none/);
+test('provider settings fill the sheet with a dedicated directory column', () => {
+  const page = block(providers, '.settings-page .settings-content > .settings-provider-page {');
+  assert.match(page, /width:\s*100%/);
+  assert.match(page, /max-width:\s*none/);
+  assert.match(page, /margin-inline:\s*0/);
+  assert.match(page, /padding:\s*28px 32px 36px/);
+  const split = block(providers, '.provider-master-detail {');
+  assert.match(split, /grid-template-columns:\s*276px minmax\(0, 1fr\)/);
+  assert.match(split, /gap:\s*28px/);
 });
 
 test('model diagnostic checklist uses SVG icons and the details disclosure stays in one row', () => {
-  const stages = modelRow.slice(modelRow.indexOf('className="llm-test-stages"'), modelRow.indexOf('className="llm-configured-model-actions"'));
+  const stages = feedback;
   assert.match(stages, /<PeerIcon name=\{stage\.status === 'passed' \? 'check' : stage\.status === 'failed' \? 'close' : 'minus'\}/);
   assert.match(stages, /<PeerIcon name="chevronRight" size=\{14\} className="llm-diagnostic-caret" \/>/);
   assert.doesNotMatch(stages, /[✓✔✗✘✕]/);

@@ -23,17 +23,22 @@ async function discardOpenForms(page) {
   const openForms = [
     { form: page.getByRole('dialog', { name: '获取模型列表', exact: true }), cancel: '取消' },
     { form: page.getByRole('dialog', { name: /^连接 / }), cancel: '取消' },
-    { form: page.getByRole('dialog', { name: '编辑连接', exact: true }), cancel: '取消' },
     { form: page.getByRole('dialog', { name: '添加模型连接', exact: true }), cancel: '关闭' },
   ];
   for (const { form, cancel } of openForms) {
     if (!(await form.isVisible().catch(() => false))) continue;
     await discardForm(page, form, cancel);
   }
-  const serviceCatalog = page.getByRole('dialog', { name: '添加服务', exact: true });
+  const serviceCatalog = page.getByRole('dialog', { name: '添加提供商', exact: true });
   if (await serviceCatalog.isVisible().catch(() => false)) {
-    await page.locator('.llm-catalog-back-btn').click();
+    await page.locator('.provider-catalog-modal').getByRole('button', { name: '关闭', exact: true }).click();
     await serviceCatalog.waitFor({ state: 'hidden' });
+  }
+  const editor = page.locator('.provider-connection-editor');
+  if (await editor.isVisible()) {
+    await page.getByRole('tab', { name: /^模型/ }).click();
+    const leave = page.getByRole('dialog', { name: '还有未保存的修改', exact: true });
+    if (await leave.isVisible()) await leave.getByRole('button', { name: '舍弃修改', exact: true }).click();
   }
 }
 
@@ -152,17 +157,23 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   const shot = (scope, name) => scope.screenshot({ animations: 'disabled', path: path.join(captureDirectory, name) });
 
   // ── Edit connection: save, real request, reject a protected header, then restore ──
-  const group = page.locator('.llm-provider-group').first();
+  const group = page.locator('.provider-detail');
+  await page.locator('.provider-directory-row').filter({ hasText: channel }).click();
+  const leaveEditor = async () => {
+    await group.getByRole('tab', { name: /^模型/ }).click();
+    await group.locator('.provider-connection-editor').waitFor({ state: 'hidden' });
+  };
   const openEdit = async () => {
     await group.getByRole('button', { name: `管理 ${channel}`, exact: true }).click();
-    await page.getByRole('menuitem', { name: '编辑连接', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '编辑连接', exact: true });
+    await page.getByRole('menuitem', { name: '编辑连接设置', exact: true }).click();
+    const dialog = group.locator('.provider-connection-editor');
     await dialog.waitFor();
     return dialog;
   };
   const save = async (dialog) => {
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+    await leaveEditor();
   };
 
   let dialog = await openEdit();
@@ -184,10 +195,16 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   });
   assert.equal(narrowFits, true, 'custom header field fits a narrow window');
   await shot(dialog, 'connection-custom-headers-edit-narrow.png');
-  // A window too short for the form: the body must scroll far enough to keep the last hint above the footer.
+  // The full settings pane scrolls to expose the final field and save action.
   await page.setViewportSize({ width: 760, height: 520 });
-  const editShort = await dialog.evaluate(SCROLLED_END);
-  assert.ok(editShort.gap >= 0 && editShort.headerInset >= 0 && editShort.scrolled, `edit dialog reaches its last field in a short window: ${JSON.stringify(editShort)}`);
+  const saveAction = dialog.getByRole('button', { name: '保存', exact: true });
+  await saveAction.scrollIntoViewIfNeeded();
+  const editShort = await saveAction.evaluate(button => {
+    const viewport = button.closest('.settings-content');
+    const bounds = button.getBoundingClientRect();
+    return { scrolled: viewport.scrollTop > 0, visible: bounds.bottom <= Math.min(innerHeight, viewport.getBoundingClientRect().bottom) };
+  });
+  assert.ok(editShort.visible && editShort.scrolled, `editor save action stays reachable in a short window: ${JSON.stringify(editShort)}`);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'connection-custom-headers-edit-short.png') });
   await page.setViewportSize(viewport);
   // Point the connection at the loopback gateway so the real test request can be observed.
@@ -197,16 +214,12 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
 
   dialog = await openEdit();
   assert.equal(await headersField(dialog).inputValue(), headerLine, 'saved headers reopen for editing');
-  await page.keyboard.press('Escape');
-  await dialog.waitFor({ state: 'hidden' });
+  await leaveEditor();
 
   // "Test" goes through the saved credential, the merged channel headers and the real fetch path.
-  await group.locator('.llm-group-toggle').click();
-  await group.locator('.llm-group-body').waitFor();
-  // A configured model row is a disclosure; its actions appear once the row is expanded.
   const firstModel = group.locator('.llm-configured-model-row').first();
-  await firstModel.locator('summary.llm-configured-model-summary').click();
-  await firstModel.getByRole('button', { name: '测试', exact: true }).click();
+  await firstModel.getByRole('button', { name: /更多操作/ }).click();
+  await page.getByRole('menuitem', { name: '测试连通性', exact: true }).click();
   await until(() => requests.filter((request) => request.method === 'POST').length, (count) => count >= 1, 30000);
   for (const request of requests.filter((entry) => entry.method === 'POST')) {
     assert.equal(request.url, '/v1/chat/completions');
@@ -220,8 +233,9 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   assert.equal(JSON.stringify(diagnostic).includes(headerValue), false);
   assert.equal(JSON.stringify(diagnostic).includes('rc-fixture-only-not-a-real-key'), false);
   assert.equal(await page.evaluate((value) => document.body.innerText.includes(value), headerValue), false, 'page never shows the raw header value');
-  assert.ok((await group.locator('.llm-test-result').first().innerText()).includes('[redacted]'), 'test result shows the redacted gateway error');
-  await group.locator('.llm-group-toggle').click();
+  const result = firstModel.locator('.provider-test-feedback');
+  await result.getByText('诊断详情', { exact: true }).click();
+  assert.ok((await result.innerText()).includes('[redacted]'), 'test result shows the redacted gateway error');
   report.checks.push('saved custom headers are sent by the real connection test and redacted from its error');
 
   dialog = await openEdit();
@@ -232,8 +246,7 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   assert.deepEqual(await readChannelHeaders(), { 'X-Tenant-Token': headerValue }, 'a protected header is not saved');
   await shot(dialog, 'connection-custom-headers-protected.png');
   await headersField(dialog).fill(headerLine);
-  await page.keyboard.press('Escape');
-  await dialog.waitFor({ state: 'hidden' });
+  await leaveEditor();
 
   dialog = await openEdit();
   await headersField(dialog).fill('');
@@ -244,8 +257,8 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   report.checks.push('edit connection saves, reopens, rejects and clears custom headers');
 
   // ── New connection from the catalog: custom headers live in the collapsed advanced settings ──
-  await page.locator('.llm-page-heading').getByRole('button', { name: '添加服务', exact: true }).click();
-  const catalog = page.getByRole('dialog', { name: '添加服务', exact: true });
+  await page.locator('.llm-page-heading').getByRole('button', { name: '添加提供商', exact: true }).click();
+  const catalog = page.getByRole('dialog', { name: '添加提供商', exact: true });
   await catalog.waitFor();
   await catalog.locator('.llm-service-catalog-search input').fill('zz-no-such-service');
   await catalog.getByRole('button', { name: '添加自定义兼容服务', exact: true }).click();
@@ -313,7 +326,7 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   await discardForm(page, modelCatalog, '取消');
   await connect.waitFor();
   await discardForm(page, connect, '取消');
-  await page.locator('.llm-catalog-back-btn').click();
+  await page.locator('.provider-catalog-modal').getByRole('button', { name: '关闭', exact: true }).click();
   await catalog.waitFor({ state: 'hidden' });
   assert.equal(readChannels().length, channelCount, 'abandoned connection is not persisted');
   assert.equal(readChannel().baseUrl, originalBaseUrl, 'the fixture connection is untouched');
@@ -321,7 +334,8 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   report.checks.push('new connection from the catalog opens advanced settings for an error inside them and sends custom headers with the model catalog request');
 
   // ── Manual model connection: a new connection offers the header and sends it on test ──
-  await page.getByRole('button', { name: '手动添加模型', exact: true }).click();
+  await page.locator('.llm-page-heading').getByRole('button', { name: '添加提供商', exact: true }).click();
+  await catalog.getByRole('button', { name: '手动添加模型', exact: true }).click();
   const manual = page.getByRole('dialog', { name: '添加模型连接', exact: true });
   await manual.waitFor();
   await manual.getByRole('radio', { name: '自定义兼容接口', exact: true }).click();
@@ -353,9 +367,8 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   report.checks.push('manual model connection offers custom headers and sends them on test');
 
   // ── Add a model to an existing connection: headers are connection-level and not offered ──
-  await group.locator('.llm-group-toggle').click();
-  await group.locator('.llm-group-body').waitFor();
-  await group.getByRole('button', { name: '手动新增', exact: true }).click();
+  await catalog.getByRole('button', { name: '关闭', exact: true }).click();
+  await group.getByRole('button', { name: '手动添加', exact: true }).click();
   const addModel = page.getByRole('dialog', { name: '添加模型连接', exact: true });
   await addModel.waitFor();
   assert.ok((await addModel.innerText()).includes('使用已保存的凭证'), 'the form targets the existing connection');
@@ -365,7 +378,6 @@ async function runChecks({ page, until, report, captureDirectory, channel, heade
   await shot(addModel, 'connection-custom-headers-add-model.png');
   await addModel.getByRole('button', { name: '关闭', exact: true }).click();
   await addModel.waitFor({ state: 'hidden' });
-  await group.locator('.llm-group-toggle').click();
   report.checks.push('adding a model to a connection does not offer connection-level custom headers');
 
   // Leave the page as the preceding check left it.
