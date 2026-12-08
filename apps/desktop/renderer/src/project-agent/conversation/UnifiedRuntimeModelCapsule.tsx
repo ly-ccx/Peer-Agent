@@ -269,7 +269,7 @@ export function UnifiedRuntimeModelCapsule({
     pop.style.right = 'auto';
     pop.style.bottom = `${window.innerHeight - rect.top + 10}px`;
     pop.style.top = 'auto';
-    pop.style.maxHeight = `${Math.min(520, Math.max(180, rect.top - 16))}px`;
+    pop.style.maxHeight = `${Math.min(580, Math.max(180, rect.top - 16))}px`;
   }, []);
 
   useLayoutEffect(() => {
@@ -365,7 +365,7 @@ export function UnifiedRuntimeModelCapsule({
   const targetModel = target?.models.find(model => model.id === pending?.modelId) ?? target?.models[0];
   const blankLabel = globalBot ? (zh ? '新开空白对话…' : 'Start a blank chat…') : (zh ? '使用其他引擎新开空白对话…' : 'Start a blank chat with another engine…');
 
-  const modelList = <div className="unified-runtime-scroll" role="listbox" aria-label={zh ? '模型' : 'Models'}>
+  const modelList = <div className="unified-runtime-scroll unified-runtime-models" role="listbox" aria-label={zh ? '模型' : 'Models'}>
     {modelGroups.map(group => <div key={group.id}>
       {modelGroups.length > 1 ? <div className="unified-runtime-group pa-dropdown-heading">{group.label}</div> : null}
       {group.models.map(model => {
@@ -488,17 +488,21 @@ export function UnifiedRuntimeModelCapsule({
           {fastAvailable && onFastModeChange ? <RequestChannelToggle fastMode={fastMode} isZh={zh} disabled={!selectionEnabled || busy} onChange={onFastModeChange} /> : null}
           {locked ? <div className="unified-runtime-actions">
             {allowHandoff ? <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'handoff' }, true)}>
+              <PeerIcon name="refresh" size={14} />
               <span className="pa-dropdown-item-label">{zh ? '交接上下文到其他引擎…' : 'Hand off context to another engine…'}</span>
               <small className="pa-dropdown-item-hint">{zh ? '新开对话' : 'New chat'}</small>
             </button> : null}
             <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'blank' }, true)}>
+              <PeerIcon name="plus" size={14} />
               <span className="pa-dropdown-item-label">{blankLabel}</span>
               <small className="pa-dropdown-item-hint">{zh ? '不带历史' : 'Empty chat'}</small>
             </button>
             {destinationId ? <button type="button" className="unified-runtime-action" onClick={() => void commit({ type: 'open', conversationId: destinationId }, true)}>
+              <PeerIcon name="chevronRight" size={14} />
               <span className="pa-dropdown-item-label">{zh ? '打开承接对话' : 'Open the handoff chat'}</span>
             </button> : null}
           </div> : null}
+          <div className="unified-runtime-sep" aria-hidden="true" />
           <button type="button" className="unified-runtime-link" onClick={() => { setOpen(false); onManage?.(triggerRef.current ?? undefined); }}>
             <span>{zh ? '管理执行引擎与模型' : 'Manage engines and models'}</span>
             <span className="unified-runtime-link-go"><PeerIcon name="chevronRight" size={12} /></span>
@@ -533,6 +537,7 @@ export function UnifiedRuntimeModelCapsule({
             {directory.rest.map(renderEngine)}
             {!directory.recent.length && !directory.rest.length ? <p className="unified-runtime-empty">{zh ? '没有匹配的执行引擎' : 'No matching engines'}</p> : null}
           </div>
+          <div className="unified-runtime-sep" aria-hidden="true" />
           <button type="button" className="unified-runtime-link" onClick={() => { setOpen(false); onManage?.(triggerRef.current ?? undefined); }}>
             <span>{zh ? '在设置中管理全部引擎' : 'Manage all engines in Settings'}</span>
             <span className="unified-runtime-link-go"><PeerIcon name="chevronRight" size={12} /></span>
