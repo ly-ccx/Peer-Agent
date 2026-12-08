@@ -123,6 +123,181 @@ fn token_json(n: f64) -> Value {
         json!(n)
     }
 }
+
+/// OpenAI Chat Completions models that reject `max_tokens`.
+/// Same rule as `usesMaxCompletionTokens` in the desktop and runtime-node encoders.
+pub(crate) fn uses_max_completion_tokens(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
+    let id = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized.as_str())
+        .trim();
+    if id.is_empty() {
+        return false;
+    }
+    if id.starts_with("codex-mini") {
+        return true;
+    }
+    if let Some(rest) = id.strip_prefix("gpt-") {
+        return gpt_generation_uses_completion_tokens(rest);
+    }
+    o_series_model(id)
+}
+
+fn gpt_generation_uses_completion_tokens(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if ('5'..='9').contains(&first) {
+        return matches!(chars.next(), None | Some('.' | '-'));
+    }
+    if first != '1' {
+        return false;
+    }
+    let Some(second) = chars.next() else {
+        return false;
+    };
+    second.is_ascii_digit() && matches!(chars.next(), None | Some('.' | '-'))
+}
+
+fn o_series_model(id: &str) -> bool {
+    let mut chars = id.chars();
+    if chars.next() != Some('o') {
+        return false;
+    }
+    matches!(chars.next(), Some('1' | '3' | '4'))
+        && matches!(chars.next(), None | Some('-'))
+}
+
+/// Swap the chat token-limit field after one HTTP 400 that names the other field.
+/// 401/403/429/5xx and unrelated 400s return `None`.
+pub(crate) fn adapt_chat_completion_rejection(
+    body: &Value,
+    status: u16,
+    error_text: &str,
+) -> Option<Value> {
+    if status != 400 {
+        return None;
+    }
+    let lower = error_text.to_ascii_lowercase();
+    let object = body.as_object()?;
+    let sent_max = object.contains_key("max_tokens") && !object.contains_key("max_completion_tokens");
+    let sent_completion =
+        object.contains_key("max_completion_tokens") && !object.contains_key("max_tokens");
+    let mut next = body.clone();
+    let map = next.as_object_mut()?;
+    if sent_max && asks_for_max_completion_tokens(&lower) {
+        let mut value = map.remove("max_tokens")?;
+        floor_completion_probe(&mut value);
+        map.insert("max_completion_tokens".to_owned(), value);
+        return Some(next);
+    }
+    if sent_completion && rejects_max_completion_tokens(&lower) {
+        let value = map.remove("max_completion_tokens")?;
+        map.insert("max_tokens".to_owned(), value);
+        return Some(next);
+    }
+    None
+}
+
+fn floor_completion_probe(value: &mut Value) {
+    let floored = match value {
+        Value::Number(number) => number.as_u64().map(|n| n < 16).or_else(|| {
+            number
+                .as_f64()
+                .map(|n| n.is_finite() && n < 16.)
+        }),
+        _ => None,
+    };
+    if floored == Some(true) {
+        *value = json!(16);
+    }
+}
+
+fn asks_for_max_completion_tokens(lower: &str) -> bool {
+    if !lower.contains("max_completion_tokens") {
+        return false;
+    }
+    if !(lower.contains("max_tokens") || lower.contains("unsupported parameter")) {
+        return false;
+    }
+    match rejected_parameter(lower) {
+        Some("max_tokens") => true,
+        Some("max_completion_tokens") => false,
+        Some(_) => suggested_parameter(lower) == Some("max_completion_tokens"),
+        None => suggested_parameter(lower) != Some("max_tokens"),
+    }
+}
+
+fn rejects_max_completion_tokens(lower: &str) -> bool {
+    match rejected_parameter(lower) {
+        Some("max_completion_tokens") => true,
+        Some("max_tokens") => false,
+        Some(_) => {
+            suggested_parameter(lower) == Some("max_tokens")
+                && lower.contains("max_completion_tokens")
+        }
+        None => {
+            if suggested_parameter(lower) == Some("max_tokens")
+                && lower.contains("max_completion_tokens")
+            {
+                return true;
+            }
+            [
+                "not supported",
+                "unsupported",
+                "unrecognized",
+                "unknown parameter",
+                "invalid parameter",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+                && lower.contains("max_completion_tokens")
+        }
+    }
+}
+
+fn rejected_parameter(lower: &str) -> Option<&str> {
+    const MARKER: &str = "unsupported parameter:";
+    if let Some(index) = lower.find(MARKER) {
+        return quoted_ident(lower[index + MARKER.len()..].trim_start());
+    }
+    const PARAM: &str = "\"param\"";
+    let index = lower.find(PARAM)?;
+    let rest = lower[index + PARAM.len()..].trim_start();
+    quoted_ident(rest.strip_prefix(':')?.trim_start())
+}
+
+fn suggested_parameter(lower: &str) -> Option<&str> {
+    let index = lower.find("use ")?;
+    quoted_ident(lower[index + 4..].trim_start())
+}
+
+fn quoted_ident(rest: &str) -> Option<&str> {
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    if !matches!(quote, '\'' | '"' | '`') {
+        return None;
+    }
+    let body = chars.as_str();
+    let end = body.find(quote)?;
+    let ident = &body[..end];
+    if ident.is_empty() || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(ident)
+}
+
+pub(super) fn assign_chat_token_limit(body: &mut Value, model: &str, limit: f64) {
+    let field = if uses_max_completion_tokens(model) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    body[field] = token_json(limit);
+}
 fn mapped_effort(o: &GenerationOptions) -> Option<Value> {
     let map = o.reasoning_effort_map.as_ref()?;
     let value = if o.effort == "default" {
@@ -221,7 +396,7 @@ fn chat(input: &WireInput<'_>) -> Result<Value, ModelError> {
         body["tools"] = json!(tools);
     }
     if let Some(n) = token_limit(o.max_output_tokens) {
-        body["max_tokens"] = token_json(n);
+        assign_chat_token_limit(&mut body, input.model, n);
     }
     let style = o
         .reasoning_param_style
@@ -374,5 +549,113 @@ mod tests {
                 c["name"]
             );
         }
+    }
+
+    fn chat_with_limit(model: &str, dialect: ChatDialect) -> Value {
+        let options = GenerationOptions {
+            max_output_tokens: Some(128.),
+            chat_dialect: dialect,
+            ..GenerationOptions::default()
+        };
+        let messages = vec![json!({"role":"user","content":"hi"})];
+        encode_runtime(
+            Wire::Chat,
+            &WireInput {
+                model,
+                system: "sys",
+                stable_system: None,
+                messages: &messages,
+                tools: None,
+                options: &options,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn new_openai_chat_models_send_max_completion_tokens() {
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-5.4",
+            "o3-mini",
+            "o4-mini",
+            "openai/gpt-6.2-sol",
+            " codex-mini-latest ",
+        ] {
+            let body = chat_with_limit(model, ChatDialect::Runtime);
+            assert_eq!(body["max_completion_tokens"], 128, "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+            let environment = chat_with_limit(model, ChatDialect::Environment);
+            assert_eq!(environment["max_completion_tokens"], 128, "{model}");
+            assert!(environment.get("max_tokens").is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn legacy_chat_models_keep_max_tokens() {
+        for model in ["gpt-4o", "deepseek-chat", "qwen3-coder-plus", "gpt-3.5-turbo"] {
+            let body = chat_with_limit(model, ChatDialect::Runtime);
+            assert_eq!(body["max_tokens"], 128, "{model}");
+            assert!(body.get("max_completion_tokens").is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn token_field_rejection_switches_once_and_ignores_other_statuses() {
+        let max_tokens = json!({"model":"future-model","max_tokens":1});
+        let forward = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+        let switched = adapt_chat_completion_rejection(&max_tokens, 400, forward).unwrap();
+        assert_eq!(switched["max_completion_tokens"], 16);
+        assert!(switched.get("max_tokens").is_none());
+        assert!(adapt_chat_completion_rejection(&switched, 400, forward).is_none());
+
+        let completion = json!({"model":"gpt-6.2-sol","max_completion_tokens":128});
+        let backward = "Unsupported parameter: 'max_completion_tokens' is not supported with this model. Use 'max_tokens' instead.";
+        let restored = adapt_chat_completion_rejection(&completion, 400, backward).unwrap();
+        assert_eq!(restored["max_tokens"], 128);
+        assert!(restored.get("max_completion_tokens").is_none());
+
+        let overflow = "HTTP 400 context_length_exceeded: Maximum context length exceeded";
+        assert!(adapt_chat_completion_rejection(&max_tokens, 400, overflow).is_none());
+        for status in [401_u16, 403, 429, 500, 503] {
+            assert!(adapt_chat_completion_rejection(&max_tokens, status, forward).is_none());
+        }
+    }
+
+    #[test]
+    fn openai_api_key_responses_keeps_tools_reasoning_and_output_limit() {
+        let options = GenerationOptions {
+            supports_reasoning: true,
+            effort: "high".into(),
+            max_output_tokens: Some(128.),
+            ..GenerationOptions::default()
+        };
+        let messages = vec![json!({"role":"user","content":"hi"})];
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })];
+        let body = encode_runtime(
+            Wire::Responses,
+            &WireInput {
+                model: "gpt-6.2-sol",
+                system: "sys",
+                stable_system: None,
+                messages: &messages,
+                tools: Some(&tools),
+                options: &options,
+            },
+        )
+        .unwrap();
+        assert_eq!(body["max_output_tokens"], 128);
+        assert_eq!(body["tools"][0]["name"], "read_file");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("max_completion_tokens").is_none());
     }
 }

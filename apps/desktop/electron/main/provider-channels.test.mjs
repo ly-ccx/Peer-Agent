@@ -95,6 +95,42 @@ describe('provider channel registry', () => {
     assert.equal(resolved.reasoningEffortMap?.xhigh, 'xhigh');
   });
 
+  it('lets an OpenAI API key use chat completions and responses', () => {
+    const chat = resolveChannel({
+      channelId: CHANNEL_IDS.OPENAI,
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      model: 'gpt-6.2-sol',
+      wireOverride: 'openai-chat',
+    });
+    const responses = resolveChannel({
+      channelId: CHANNEL_IDS.OPENAI,
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      model: 'gpt-6.2-sol',
+      wireOverride: 'openai-responses',
+    });
+    assert.equal(chat.wire, 'openai-chat');
+    assert.equal(chat.endpoint, 'https://api.openai.com/v1/chat/completions');
+    assert.equal(chat.headers.Authorization, 'Bearer sk-test');
+    assert.equal(chat.supportsReasoning, true);
+    assert.equal(responses.wire, 'openai-responses');
+    assert.equal(responses.endpoint, 'https://api.openai.com/v1/responses');
+    assert.equal(responses.headers.Authorization, 'Bearer sk-test');
+    assert.equal(responses.supportsReasoning, true);
+    for (const wireOverride of ['openai-chat', 'openai-responses']) {
+      const catalog = resolveModelCatalogRequestConfig({
+        channelId: CHANNEL_IDS.OPENAI,
+        authMethod: 'api_key',
+        apiKey: 'sk-test',
+        wireOverride,
+      });
+      assert.equal(catalog.baseUrl, 'https://api.openai.com/v1');
+      assert.equal(catalog.headers.Authorization, 'Bearer sk-test');
+      assert.equal(catalog.modelCatalogOverride, false);
+    }
+  });
+
   it('rejects OAuth wire override to chat completions', () => {
     assert.throws(
       () => resolveChannel({

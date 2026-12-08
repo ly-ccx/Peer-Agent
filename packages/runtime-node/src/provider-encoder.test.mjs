@@ -164,3 +164,22 @@ test('strips message-level name from chat-completions history (opencode-go 400 å
   assert.equal(body.messages[2].tool_call_id, 'call_1');
   assert.equal(body.messages[2].content, 'ok');
 });
+
+test('sends max_completion_tokens for new OpenAI chat models', () => {
+  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'o3-mini', 'openai/gpt-6.2-sol']) {
+    const body = encodeOpenAIChatRequest({
+      model,
+      messages: [{ role: 'user', content: 'hi' }],
+      maxOutputTokens: 128,
+    });
+    assert.equal(body.max_completion_tokens, 128, model);
+    assert.equal(body.max_tokens, undefined, model);
+  }
+  const legacy = encodeOpenAIChatRequest({
+    model: 'gpt-4o',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxOutputTokens: 128,
+  });
+  assert.equal(legacy.max_tokens, 128);
+  assert.equal(legacy.max_completion_tokens, undefined);
+});

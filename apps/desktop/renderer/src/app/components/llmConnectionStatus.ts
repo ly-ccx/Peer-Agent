@@ -40,6 +40,10 @@ export function connectionAdvice(category: string | undefined, zh: boolean) {
       return zh ? '请核对 API Key 或重新登录，并确认账号可访问此模型。' : 'Check your key or sign in again and verify model access.';
     case 'model_not_found': case 'capability_mismatch': return zh ? '请核对模型名称与所支持的能力。' : 'Check the model ID and supported capabilities.';
     case 'protocol_mismatch': return zh ? '请在兼容性设置中核对服务协议。' : 'Check the protocol in compatibility settings.';
+    case 'request_incompatible':
+      return zh
+        ? '请求参数或模型与当前接口协议不兼容，请检查所选模型或切换接口协议。'
+        : 'The request parameters or model are incompatible with this protocol. Check the selected model or switch the API protocol.';
     case 'rate_limited': case 'gemini_rate_limited': return zh ? '请求过于频繁，请稍后重试。' : 'The service is rate limiting requests. Retry shortly.';
     case 'gemini_spend_or_quota_exhausted': case 'gemini_usage_limit_unknown': case 'quota_exhausted':
       return zh ? '请查看服务商账户的额度和用量限制。' : 'Check the quota and usage limits in your provider account.';

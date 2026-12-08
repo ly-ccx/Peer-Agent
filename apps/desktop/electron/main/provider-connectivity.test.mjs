@@ -73,6 +73,29 @@ test('enrichTestResultWithDiagnostics adds stages on success/failure', () => {
   assert.ok(bad.diagnostic?.suggestedActions?.length);
 });
 
+test('HTTP 400 parameter rejection is a request mismatch with a passed network stage', () => {
+  const error = `HTTP 400: { "error": { "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.", "type": "invalid_request_error", "param": "max_tokens" } }`;
+  assert.equal(classifyProviderError(error), 'request_incompatible');
+  const result = enrichTestResultWithDiagnostics({ success: false, error, latencyMs: 40 }, { hasApiKey: true });
+  assert.equal(result.errorCategory, 'request_incompatible');
+  assert.equal(result.connectionState, 'partial');
+  const network = result.stages.find((stage) => stage.id === 'connectivity');
+  assert.equal(network.status, 'passed');
+  assert.equal(network.title, '网络连通正常');
+  assert.equal(result.stages.find((stage) => stage.id === 'auth').status, 'passed');
+  const advice = result.diagnostic.suggestedActions.join(' ');
+  assert.match(advice, /请求参数或模型与当前接口协议不兼容，请检查所选模型或切换接口协议/);
+  assert.equal(advice.includes('请检查网络和服务地址'), false);
+  assert.equal(advice.includes('网络阶段未单独失败'), false);
+});
+
+test('received HTTP 404 marks the network stage passed', () => {
+  const result = enrichTestResultWithDiagnostics({ success: false, error: 'HTTP 404: model not found' });
+  assert.equal(result.errorCategory, 'model_not_found');
+  assert.equal(result.stages.find((stage) => stage.id === 'connectivity').status, 'passed');
+  assert.equal(result.stages.find((stage) => stage.id === 'connectivity').title, '网络连通正常');
+});
+
 test('sanitizeDiagnosticDetail redacts secrets', () => {
   const text = sanitizeDiagnosticDetail('Bearer sk-abcdefghijklmnopqrstuvwxyz Authorization');
   assert.equal(text.includes('sk-abcdefghijklmnop'), false);

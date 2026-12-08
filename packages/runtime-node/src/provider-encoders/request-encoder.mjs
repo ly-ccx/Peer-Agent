@@ -4,6 +4,7 @@ import {
   normalizeOpenAIMessages,
 } from './message-normalizer.mjs';
 import { admitDeepSeekChatHistory } from './reasoning-replay.mjs';
+import { usesMaxCompletionTokens } from './openai-completion-tokens.mjs';
 
 // OpenAI GPT-5.5 原生 reasoning_effort 支持 none/low/medium/high/xhigh。
 // Peer Agent 的 off 不发 reasoning_effort；其余档位按 provider wire 契约透传。
@@ -125,7 +126,9 @@ export function encodeOpenAIChatRequest({
     tools,
   };
   const outputLimit = positiveTokenLimit(maxOutputTokens, null);
-  if (outputLimit) body.max_tokens = outputLimit;
+  if (outputLimit) {
+    body[usesMaxCompletionTokens(model) ? 'max_completion_tokens' : 'max_tokens'] = outputLimit;
+  }
   // OpenAI-compatible 协议（含 DeepSeek）的缓存为服务端自动检测，不需要客户端在
   // content block 上打 cache_control 断点（与 Anthropic 不同）。promptCaching 仅
   // 作为 UI 标志沿链路传递，后端 usage 解析已从 cached_tokens 字段提取命中量。

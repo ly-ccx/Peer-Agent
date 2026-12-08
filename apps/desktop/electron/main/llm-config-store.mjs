@@ -38,6 +38,11 @@ import {
 } from './provider-channels.mjs';
 import { resolveSubscriptionContextWindow } from './provider-adapters/openai-model-catalog.mjs';
 import {
+  OPENAI_COMPLETION_TOKEN_PROBE,
+  adaptOpenAIChatParamRejection,
+  usesMaxCompletionTokens,
+} from './provider-encoders/openai-completion-tokens.mjs';
+import {
   fetchModelsDevRegistry,
   fillMissingPricingFromRegistry,
 } from './provider-adapters/models-dev-registry.mjs';
@@ -1850,18 +1855,16 @@ export function createLlmConfigStore({
         const parts = body?.candidates?.[0]?.content?.parts;
         text = Array.isArray(parts) ? parts.map((part) => part?.text || '').join('').trim() : '';
       } else {
-        const res = await fetchImpl(resolved.endpoint, {
-          method: 'POST',
-          headers: resolved.headers,
-          body: JSON.stringify({
-            model: item.model,
-            messages: [{ role: 'user', content: userPrompt }],
-            max_tokens: tokenLimit,
-            temperature: 0.2,
-          }),
-          signal: AbortSignal.timeout(45000),
-        });
-        const body = await res.json().catch(() => ({}));
+        const payload = {
+          model: item.model,
+          messages: [{ role: 'user', content: userPrompt }],
+        };
+        if (usesMaxCompletionTokens(item.model)) payload.max_completion_tokens = tokenLimit;
+        else {
+          payload.max_tokens = tokenLimit;
+          payload.temperature = 0.2;
+        }
+        const { res, body } = await postOpenAIChatOnce(fetchImpl, resolved.endpoint, resolved.headers, payload, 45000);
         if (!res.ok) {
           return {
             success: false,
@@ -1925,25 +1928,58 @@ function redactTestCredential(text, secrets) {
   return output;
 }
 
-async function testOpenAI(resolved, model, start, fetchImpl, secrets) {
-  const url = resolved.endpoint;
-  const res = await fetchImpl(url, {
+function openAIProbeBody(model) {
+  const body = { model, messages: [{ role: 'user', content: 'hi' }] };
+  if (usesMaxCompletionTokens(model)) body.max_completion_tokens = OPENAI_COMPLETION_TOKEN_PROBE;
+  else body.max_tokens = 1;
+  return body;
+}
+
+async function postOpenAIChat(fetchImpl, url, headers, body, timeoutMs) {
+  return fetchImpl(url, {
     method: 'POST',
-    headers: resolved.headers,
-    body: JSON.stringify({
-      model,
-      messages: [{ role: 'user', content: 'hi' }],
-      max_tokens: 1,
-    }),
-    signal: AbortSignal.timeout(15000),
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
+}
+
+async function readResponseJson(res) {
+  const raw = await res.text().catch(() => '');
+  if (!raw) return { raw, body: {} };
+  try {
+    return { raw, body: JSON.parse(raw) };
+  } catch {
+    return { raw, body: {} };
+  }
+}
+
+async function postOpenAIChatOnce(fetchImpl, url, headers, payload, timeoutMs) {
+  let res = await postOpenAIChat(fetchImpl, url, headers, payload, timeoutMs);
+  let { raw, body } = await readResponseJson(res);
+  if (!res.ok) {
+    const adapted = adaptOpenAIChatParamRejection(payload, res.status, raw);
+    if (adapted) {
+      res = await postOpenAIChat(fetchImpl, url, headers, adapted, timeoutMs);
+      ({ raw, body } = await readResponseJson(res));
+    }
+  }
+  return { res, raw, body };
+}
+
+async function testOpenAI(resolved, model, start, fetchImpl, secrets) {
+  const { res, raw, body } = await postOpenAIChatOnce(
+    fetchImpl,
+    resolved.endpoint,
+    resolved.headers,
+    openAIProbeBody(model),
+    15000,
+  );
   const latencyMs = Date.now() - start;
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(raw, secrets).slice(0, 200)}`, latencyMs };
   }
-  const data = await res.json();
-  return { success: true, model: data.model || model, latencyMs };
+  return { success: true, model: body.model || model, latencyMs };
 }
 
 async function testOpenAIResponses(resolved, model, start, fetchImpl, secrets) {
@@ -1953,7 +1989,7 @@ async function testOpenAIResponses(resolved, model, start, fetchImpl, secrets) {
     body: JSON.stringify({
       model,
       input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
-      max_output_tokens: 1,
+      max_output_tokens: OPENAI_COMPLETION_TOKEN_PROBE,
       store: false,
     }),
     signal: AbortSignal.timeout(15000),
