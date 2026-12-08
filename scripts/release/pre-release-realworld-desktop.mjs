@@ -398,22 +398,23 @@ async function openCodexConversation(page, workspaceId) {
     return rows.filter(row => row.workspaceId === workspace).map(row => row.id);
   }, workspaceId);
   const existing = new Set(await projectThreads());
-  await page.locator('.bot-locked-runtime .pa-dropdown-trigger').click();
+  await page.locator('.bot-locked-runtime .unified-runtime-trigger').click();
   await page.getByRole('option', { name: /^使用其他引擎新开空白对话/ }).click();
   const dialog = page.getByRole('dialog', { name: '新开空白对话' });
   await dialog.getByRole('button', { name: '目标执行引擎' }).click();
   await page.getByRole('option', { name: /^Codex CLI/ }).click();
   await dialog.getByRole('button', { name: '创建空白对话' }).click();
   await dialog.waitFor({ state: 'hidden' });
-  await page.locator('.bot-composer-runtime-picker .pa-dropdown-trigger').getByText('Codex CLI', { exact: true }).waitFor();
+  await page.locator('.bot-composer .unified-runtime-trigger').getByText('Codex CLI', { exact: true }).waitFor();
   const created = (await projectThreads()).filter(id => !existing.has(id));
   assert.equal(created.length, 1, JSON.stringify(created));
   return created[0];
 }
 
 export async function submitCodexFromComposer(page, model, text) {
-  await page.getByRole('button', { name: /^引擎模型:/ }).click();
-  await page.locator('.model-selection-popover').getByRole('option', { name: model, exact: true }).click();
+  const trigger = page.locator('.bot-composer .unified-runtime-trigger');
+  await trigger.click();
+  await page.locator('.unified-runtime-pop[data-surface-state="open"]').getByRole('option', { name: model, exact: true }).click();
   const editor = page.locator(composer);
   await editor.fill(text);
   await editor.press('Enter');
@@ -427,9 +428,14 @@ async function composerSurface(page, name, workspaceId, input, capture, record) 
   const editor = page.locator(composer);
   assert.equal(await editor.inputValue(), '');
   await editor.fill(input);
-  const picker = page.locator('.bot-composer-runtime-picker button').first();
-  await picker.click();
-  const menu = page.locator('.bot-composer-runtime-picker .pa-dropdown-list:visible, .bot-composer-runtime-picker.pa-dropdown-menu:visible').last();
+  const picker = page.locator('.bot-composer .unified-runtime-trigger');
+  const openDirectory = async () => {
+    if (await picker.getAttribute('aria-expanded') !== 'true') await picker.click();
+    const pop = page.locator('.unified-runtime-pop[data-surface-state="open"]');
+    if (await pop.getAttribute('data-view') !== 'engines') await pop.getByRole('button', { name: /切换（/ }).click();
+    return pop;
+  };
+  let menu = await openDirectory();
   const codex = menu.getByRole('option', { name: /^Codex CLI/ });
   const claude = menu.getByRole('option', { name: /Claude Code/ });
   await codex.waitFor();
@@ -440,33 +446,33 @@ async function composerSurface(page, name, workspaceId, input, capture, record) 
   await codex.click();
   await picker.getByText('Codex CLI', { exact: true }).waitFor();
   assert.equal(await editor.inputValue(), input);
-  const model = page.getByRole('button', { name: /^引擎模型:/ });
-  record.hitTarget = await model.evaluate(el => {
+  if (await picker.getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape');
+  record.hitTarget = await picker.evaluate(el => {
     const { x, y, width, height } = el.getBoundingClientRect();
     const hit = document.elementFromPoint(x + width / 2, y + height / 2);
     return { width, viewport: innerWidth, reachable: el.contains(hit), hit: hit?.closest('button')?.getAttribute('aria-label') };
   });
   assert.ok(record.hitTarget.reachable, JSON.stringify(record.hitTarget));
-  await model.click();
-  const models = page.locator('.model-selection-popover [role=option]');
+  await picker.click();
+  const models = page.locator('.unified-runtime-pop[data-surface-state="open"] [role=option]');
   await models.first().waitFor();
   record.models = await models.allTextContents();
   assert.ok(record.models.some(name => /gpt-/i.test(name)), JSON.stringify(record.models));
   assert.ok(record.models.every(name => !/minimax/i.test(name)), JSON.stringify(record.models));
   await page.keyboard.press('Escape');
-  await picker.click();
-  await menu.waitFor();
+  menu = await openDirectory();
   record.contrast = await menu.locator('[role=option]:not([aria-disabled=true])').evaluateAll(readContrast);
   validateContrast(record.contrast);
   await capture('chat-composer-runtime');
   await page.keyboard.press('Escape');
-  await picker.click();
+  menu = await openDirectory();
   await menu.getByRole('option', { name: /^Peer Core/ }).click();
-  await picker.getByText('Peer Core', { exact: true }).waitFor();
+  await page.locator('.unified-runtime-pop[data-surface-state="open"] .unified-runtime-engine').getByText('Peer Core', { exact: true }).waitFor();
   assert.equal(await page.locator('.bot-composer-runtime-clear').count(), 0);
   assert.equal(await editor.inputValue(), input);
-  await picker.click();
-  await codex.click();
+  await page.keyboard.press('Escape');
+  menu = await openDirectory();
+  await menu.getByRole('option', { name: /^Codex CLI/ }).click();
   await picker.getByText('Codex CLI', { exact: true }).waitFor();
 }
 

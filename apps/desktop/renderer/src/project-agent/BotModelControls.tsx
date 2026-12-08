@@ -13,7 +13,7 @@ import './styles/bot-model-controls.css';
 
 const TIERS = ['strong', 'fast', 'economy', 'vision'] as const;
 
-function botPanelGroups(
+export function botPanelGroups(
   models: readonly ModelRoutingMenuOption[],
   view: BotRoleModelView | undefined,
   isZh: boolean,

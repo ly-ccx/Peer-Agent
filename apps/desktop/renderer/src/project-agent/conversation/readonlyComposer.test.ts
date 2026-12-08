@@ -142,7 +142,7 @@ test('composer runtime dropdown drops the global 200px floor and the read-only n
   assert.match(rule[0], /width:\s*auto\s*;/);
   assert.match(dropdown, /\.pa-dropdown\s*\{[^}]*min-width:\s*200px/);
   assert.match(conversation, /\.bot-convo > \.bot-thread-error\s*\{[^}]*align-self:\s*center;[^}]*width:\s*var\(--bot-column-width\)/);
-  assert.match(composer, /className="bot-composer-runtime"[\s\S]*?<RuntimeEnginePicker/);
+  assert.match(composer, /<ComposerRuntimeCapsule/);
   const awaiting = composer.match(/const awaitingModel = (!historyLocked && \([\s\S]*?\));/);
   assert.ok(awaiting, composer);
   assert.doesNotMatch(awaiting[1], /\breadOnly\b|\bunavailable\b/);
