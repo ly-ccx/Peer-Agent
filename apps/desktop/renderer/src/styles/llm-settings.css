@@ -761,7 +761,8 @@
   .llm-provider-card.is-default::after {
     animation: none;
   }
-  .llm-configured-model-chevron {
+  .llm-configured-model-chevron,
+  .llm-diagnostic-caret {
     transition: none;
   }
 }
@@ -2345,10 +2346,36 @@
   color: var(--graphite-soft);
 }
 
+.llm-test-stages li {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.llm-test-stages li > .peer-icon { flex: none; }
 .llm-test-stages .stage-passed { color: var(--state-success); }
 .llm-test-stages .stage-failed { color: var(--state-danger); }
 .llm-test-stages .stage-skipped,
 .llm-test-stages .stage-pending { color: var(--graphite-soft); }
+
+.llm-diagnostic-details > summary {
+  display: inline-flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  list-style: none;
+  cursor: pointer;
+}
+.llm-diagnostic-details > summary::-webkit-details-marker { display: none; }
+.llm-diagnostic-details > summary::marker { content: ''; }
+.llm-diagnostic-details > summary > .llm-diagnostic-caret {
+  flex: none;
+  transition: transform var(--za-motion-fast);
+}
+.llm-diagnostic-details[open] > summary > .llm-diagnostic-caret { transform: rotate(90deg); }
 
 .llm-test-error-category {
   opacity: 0.75;

@@ -149,13 +149,20 @@ export function ConfiguredModelRow({
                 <ul className="llm-test-stages">
                   {result.stages.map((stage) => (
                     <li key={stage.id} className={`stage-${stage.status}`}>
-                      <PeerIcon name={stage.status === 'passed' ? 'check' : stage.status === 'failed' ? 'close' : 'minus'} size={12} className="inline-icon" />{stage.title}
+                      <PeerIcon name={stage.status === 'passed' ? 'check' : stage.status === 'failed' ? 'close' : 'minus'} size={12} />
+                      <span>{stage.title}</span>
                     </li>
                   ))}
                 </ul>
               ) : null}
               {!result.success && (result.error || result.errorCategory) ? (
-                <details><summary><PeerIcon name="chevronRight" size={14} />{zh ? '诊断详情' : 'Diagnostics'}</summary><small>{result.error || result.errorCategory}</small></details>
+                <details className="llm-diagnostic-details">
+                  <summary>
+                    <PeerIcon name="chevronRight" size={14} className="llm-diagnostic-caret" />
+                    <span>{zh ? '诊断详情' : 'Diagnostics'}</span>
+                  </summary>
+                  <small>{result.error || result.errorCategory}</small>
+                </details>
               ) : null}
             </div>
           ) : null}
