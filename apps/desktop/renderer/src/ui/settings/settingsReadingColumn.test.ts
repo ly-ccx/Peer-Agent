@@ -15,13 +15,20 @@ function block(css: string, selector: string) {
   return css.slice(open + 1, close);
 }
 
-test('settings reading column is centered at the Frost width', () => {
+test('settings pages fill the paper instead of a centered reading column', () => {
   const page = block(frost, '.settings-content > .settings-flat-page {');
   assert.match(page, /width:\s*100%/);
-  assert.match(page, /max-width:\s*var\(--settings-panel-max-width,\s*920px\)/);
-  assert.match(page, /margin-inline:\s*auto/);
-  assert.doesNotMatch(page, /margin-inline:\s*0/);
-  assert.doesNotMatch(page, /max-width:\s*792px/);
+  assert.match(page, /max-width:\s*none/);
+  assert.match(page, /margin:\s*0/);
+  assert.match(page, /padding:\s*28px 32px 36px/);
+  assert.doesNotMatch(page, /max-width:\s*var\(--settings-panel-max-width/);
+  assert.doesNotMatch(page, /margin-inline:\s*auto/);
+  assert.doesNotMatch(frost, /--settings-panel-max-width:\s*920px/);
+  const stage = block(frost, '.settings-content > * {');
+  assert.match(stage, /max-width:\s*none/);
+  assert.match(stage, /padding:\s*28px 32px 36px/);
+  const prose = block(frost, '.settings-content :is(.general-panel-header p, .frost-page-heading p, .model-routing-header p, .settings-panel__header p, .shortcuts-panel__header p, .appearance-panel-header p, .usage-page-heading p, .remote-access-panel > header p, .security-page > header p) {');
+  assert.match(prose, /max-width:\s*60ch/);
   const narrow = frost.match(/@container settings \(max-width: 620px\) \{([\s\S]*?)\n\}/);
   assert.ok(narrow);
   assert.match(narrow[1]!, /\.settings-content > \.settings-flat-page \{ padding-inline: var\(--space-5\)/);

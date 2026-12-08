@@ -14,7 +14,7 @@
 }
 .bot-model-source { margin: 5px 0 0; color: var(--graphite-soft); font-size: var(--ui-font-meta); line-height: 1.5; }
 .bot-model-control .reasoning-effort-trigger { color: var(--graphite-soft); font-size: var(--ui-font-control); flex-shrink: 0; }
-.bot-model-control:not(.is-compact) .bot-model-picker > .model-selection-trigger { max-width: none; justify-content: space-between; border: 1px solid var(--ui-border-subtle); border-radius: var(--ui-radius-control); padding: 9px 10px; background: var(--paper-sheet); }
+.bot-model-control:not(.is-compact) .bot-model-picker > .model-selection-trigger { max-width: none; justify-content: space-between; border: 0; border-radius: var(--ui-radius-control); padding: 9px 10px; background: var(--control-fill); }
 .bot-model-control:not(.is-compact) .bot-model-picker .pa-cascading-value { flex: 1; text-align: left; }
 .bot-settings-row.bot-model-settings-row { align-items: start; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .bot-model-settings-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
@@ -145,7 +145,7 @@
 .bot-drawer-body .bot-model-control:not(.is-compact) .bot-model-control-row.has-effort,
 .bot-drawer-body .bot-model-captions.has-effort { grid-template-columns: minmax(0, 1fr) 112px; }
 .bot-drawer-body .bot-model-control:not(.is-compact) .bot-model-picker > .model-selection-trigger,
-.bot-drawer-body .bot-model-control:not(.is-compact) .reasoning-effort-trigger { height: auto; min-height: var(--ui-control-height); width: 100%; padding: 6px 12px; border: 1px solid transparent; border-radius: var(--ui-radius-control); background: var(--control-fill); color: var(--graphite-base); font-size: var(--ui-font-control); }
+.bot-drawer-body .bot-model-control:not(.is-compact) .reasoning-effort-trigger { height: auto; min-height: var(--ui-control-height); width: 100%; padding: 6px 12px; border: 0; border-radius: var(--ui-radius-control); background: var(--control-fill); color: var(--graphite-base); font-size: var(--ui-font-control); }
 .bot-drawer-body .bot-model-control:not(.is-compact) .reasoning-effort-trigger:hover:not(:disabled) { background: var(--control-fill-hover); }
 .bot-model-captions .bot-model-source { margin-top: 5px; font-size: .6875rem; }
 .bot-model-captions .bot-model-source:last-child:not(:first-child) { text-align: center; }
@@ -174,7 +174,7 @@
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
-  border-top: 1px solid var(--ui-border-subtle);
+  border-top: 0;
 }
 .bot-model-control .bot-model-source { overflow-wrap: anywhere; }
 

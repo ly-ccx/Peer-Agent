@@ -747,16 +747,16 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 .ws-approval-heading p, .ws-approval-scope { margin: 3px 0 0; color: var(--graphite-soft); }
 .ws-approval-filter { font-size: var(--ui-font-control); color: var(--graphite-soft); }
 .settings-permissions .ws-approval-heading { margin-block-end: var(--space-3); }
-.settings-permissions .ws-approval-heading h2 { margin: 0; font-size: .875rem; font-weight: 600; }
+.settings-permissions .ws-approval-heading h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--graphite-soft); }
 .settings-permissions .ws-approval-rules { font-size: .8125rem; }
 .settings-permissions .ws-approval-rules > .ws-line {
-  padding: 13px 0;
-  margin: 0;
+  padding: 8px 10px;
+  margin-inline: -10px;
   border: 0;
-  border-bottom: 1px solid var(--chrome-hairline);
-  border-radius: 0;
+  border-radius: var(--ui-radius-row);
   background: transparent;
 }
+.settings-permissions .ws-approval-rules > .ws-line:hover { background: var(--control-fill); }
 .ws-approval-identity { font-size: var(--ui-font-control); }
 .ws-approval-identity > span { color: var(--graphite-soft); }
 .settings-permissions .ws-approval-rules .ws-line[data-located='true'] { box-shadow: inset 2px 0 var(--graphite-soft); padding-inline-start: var(--space-2); }
