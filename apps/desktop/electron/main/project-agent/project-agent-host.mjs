@@ -954,6 +954,7 @@ export function registerDesktopProjectAgent({
       },
       listItems: () => directory.list(),
       listNeedsYouBots,
+      listTrayBots: () => remoteDirectory.list(),
       readNeedsYouCount: async () => (await listNeedsYouBots()).reduce((count, bot) => count + (Number(bot.state?.needsYou) || 0), 0),
       submitInput: (input) => {
         try {

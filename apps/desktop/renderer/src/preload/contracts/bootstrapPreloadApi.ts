@@ -1847,4 +1847,35 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     planId?: string | null;
   }) => Promise<{ ok: boolean; conversationId: string | null }>;
   readonly onRuntimeEvent: (listener: (payload: RuntimeSdkEvent) => void) => () => void;
+  readonly traySnapshot: () => Promise<{
+    readonly locale?: string;
+    readonly needsYouCount?: number;
+    readonly workingCount?: number;
+    readonly needsYou?: readonly TrayPopoverBot[];
+    readonly working?: readonly TrayPopoverBot[];
+    readonly automation?: { readonly activeCount?: number; readonly globallyPaused?: boolean };
+  }>;
+  readonly trayAct: (action:
+    | { readonly action: 'dismiss' | 'open-main' | 'open-automations' | 'ask-peer' | 'quota' | 'settings' | 'quit' }
+    | { readonly action: 'open-bot'; readonly workspaceId: string }
+    | { readonly action: 'toggle-automations'; readonly paused: boolean }
+  ) => Promise<{ readonly ok?: boolean }>;
+  readonly trayLayout: (payload: { readonly height: number }) => void;
+  readonly onTraySnapshotChanged: (listener: (payload: {
+    readonly locale?: string;
+    readonly needsYouCount?: number;
+    readonly workingCount?: number;
+    readonly needsYou?: readonly TrayPopoverBot[];
+    readonly working?: readonly TrayPopoverBot[];
+    readonly automation?: { readonly activeCount?: number; readonly globallyPaused?: boolean };
+  }) => void) => () => void;
+  readonly onTrayNavigate: (listener: (payload: { readonly kind?: 'settings' | 'quota' }) => void) => () => void;
+}
+
+interface TrayPopoverBot {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly avatar?: { readonly kind: string } | null;
+  readonly summary?: string;
+  readonly mood?: string;
 }
