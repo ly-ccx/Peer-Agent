@@ -21,6 +21,8 @@ import { VersionBadge } from '../app/components/VersionBadge';
 import { UsageQuotaModal } from './usage/UsageQuotaModal';
 import { AttentionSheet } from './AttentionSheet';
 import { BotAvatar } from './BotAvatar';
+import { botAvatarRuntimeProps } from './botChannelBadge';
+import { BotChannelProvider } from './botChannelCatalog';
 import { ExecutorIcon, executorKindFromRuntime } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
 import { BotList } from './BotList';
@@ -754,8 +756,9 @@ export function BotListShell({
     searchExpanded={onOpenSearch ? undefined : showSearchInput}
     onToggle={toggleSidebar} onSearch={onOpenSearch ?? openListSearch} onBack={goBack} onForward={goForward} onCreate={openNewBot} />;
 
+  const channelFor = (profile: Parameters<typeof botAvatarRuntimeProps>[0]) => botAvatarRuntimeProps(profile, usageProviders);
   return (
-    <OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
+    <BotChannelProvider providers={usageProviders}><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
       className={`bot-shell${sidebarHidden ? ' is-sidebar-collapsed' : ''}`}
       data-bot-shell="open"
@@ -918,6 +921,7 @@ export function BotListShell({
                       onClick={() => openBotView(opened.workspaceId)}
                     >
                       <BotAvatar
+                        {...channelFor(opened.profile)}
                         avatar={opened.profile.avatar}
                         label={opened.profile.displayName}
                         workspaceId={opened.workspaceId}
@@ -977,7 +981,7 @@ export function BotListShell({
                         setDrawerMemory(current => settingsOpen && detailsVisible
                           ? closeDrawer(current) : openDrawer(current, 'general'));
                       }}>
-                      <BotAvatar executorKind={executorKindFromRuntime(opened.profile.runtimeBinding?.kind, opened.profile.runtimeBinding?.acpProductId)} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
+                      <BotAvatar {...channelFor(opened.profile)} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
                         animate mood={openedAvatarMood} />
                       <span className="bot-main-title">{opened.profile.displayName}</span>
                     </button>
@@ -1186,7 +1190,7 @@ export function BotListShell({
                         >
                           <div className="bot-main-pick-top">
                             <BotAvatar
-                              executorKind={executorKindFromRuntime(item.profile.runtimeBinding?.kind, item.profile.runtimeBinding?.acpProductId)} avatar={item.profile.avatar}
+                              {...channelFor(item.profile)} avatar={item.profile.avatar}
                               label={item.profile.displayName}
                               workspaceId={item.workspaceId}
                               animate={cardMood !== 'idle'}
@@ -1351,6 +1355,6 @@ export function BotListShell({
         }}
       />
     </div>
-    </TaskCancellationProvider></BotAccessPolicyScope></BotSwitchScope.Provider></OpenVault.Provider>
+    </TaskCancellationProvider></BotAccessPolicyScope></BotSwitchScope.Provider></OpenVault.Provider></BotChannelProvider>
   );
 }

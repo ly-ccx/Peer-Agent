@@ -1,6 +1,18 @@
-import { executorKindFromRuntime } from '../ExecutorIcon';
 import type { BotListItem, GroupChatView } from '@peer-agent/protocol';
 import { BotAvatar } from '../BotAvatar';
+import { useBotAvatarRuntime } from '../botChannelCatalog';
+
+function MemberAvatar({ item }: { readonly item: BotListItem }) {
+  const runtime = useBotAvatarRuntime(item.profile);
+  return (
+    <BotAvatar
+      {...runtime}
+      avatar={item.profile.avatar}
+      label={item.profile.displayName}
+      workspaceId={item.workspaceId}
+    />
+  );
+}
 
 export function WorkspaceAvatar({
   members,
@@ -17,12 +29,7 @@ export function WorkspaceAvatar({
   return (
     <span className={group ? (tile ? 'ws-collage' : 'ws-stack') : 'ws-avatar'}>
       {cats.slice(0, group ? 3 : 1).map((item) => (
-        <BotAvatar
-          key={item.workspaceId}
-          executorKind={executorKindFromRuntime(item.profile.runtimeBinding?.kind, item.profile.runtimeBinding?.acpProductId)} avatar={item.profile.avatar}
-          label={item.profile.displayName}
-          workspaceId={item.workspaceId}
-        />
+        <MemberAvatar key={item.workspaceId} item={item} />
       ))}
       {group && tile && <small>+{group.meta.memberBotIds.length}</small>}
     </span>

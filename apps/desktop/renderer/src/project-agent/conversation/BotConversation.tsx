@@ -30,6 +30,8 @@ import { ConversationHandoffLink } from './ConversationRuntimeControls';
 import { BotSwitchScope, useSelectedBotSwitchView } from '../state/useBotSwitchView';
 import type { MatterTarget } from '../state/botNavigationState';
 import type { WorkPanelFocusRequest } from '../state/botWorkPanelState';
+import { useBotProviderCatalog } from '../botChannelCatalog';
+import { botAvatarRuntimeProps } from '../botChannelBadge';
 import { BotMessageList } from './BotMessageList';
 import { GlobalConciergeContext } from './GlobalConciergeContext';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
@@ -172,6 +174,7 @@ function BotConversationContent({
   readonly onOpenThread: (id: string, focus?: boolean) => void;
 }) {
   const global = isGlobalBotProfile(profile);
+  const channel = botAvatarRuntimeProps(profile, useBotProviderCatalog());
   const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId);
   const visibleConversationId = activeConversationId ?? profile.agentConversationId;
   const waitingForModel = global && !hasModel;
@@ -378,6 +381,9 @@ function BotConversationContent({
           avatar={avatar}
           label={label}
           avatarMood={avatarMood}
+          executorKind={channel.executorKind}
+          runtimeManifestId={channel.runtimeManifestId}
+          providerBrandHints={channel.providerBrandHints}
           rows={conversation.viewRows}
           followRequestId={conversation.followRequestId}
           onReload={conversation.reload}

@@ -1,0 +1,118 @@
+/* Channel / engine badge sits on the cat's top-right sky opening.
+   The familiar status point stays on the portrait's bottom-right (.ws-point). */
+
+.bot-avatar {
+  container-type: inline-size;
+}
+
+.bot-shell {
+  --bot-avatar-cutout: var(--chrome-raised);
+}
+
+.bot-main,
+.bot-message-author,
+.bot-main-pick {
+  --bot-avatar-cutout: var(--paper-raised);
+}
+
+.bot-row.is-open,
+.ws-pin[data-selected='true'],
+.ws-list-entry[data-selected='true'] {
+  --bot-avatar-cutout: var(--chrome-glass-row-active);
+}
+
+[data-theme="dark"] .bot-row.is-open {
+  --bot-avatar-cutout: color-mix(in srgb, var(--chrome-glass-row-active) 12%, var(--paper-active));
+}
+
+.bot-avatar.bot-avatar-image {
+  overflow: visible;
+}
+
+.bot-avatar-image > img {
+  border-radius: inherit;
+}
+
+.bot-avatar-channel-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  z-index: 2;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 3px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--runtime-badge-fill);
+  box-shadow:
+    0 0 0 2px var(--bot-avatar-cutout, var(--paper-sheet)),
+    0 1.5px 4px var(--runtime-badge-shadow);
+  pointer-events: none;
+  animation: motion-enter-pop 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+[data-theme="dark"] .bot-avatar-channel-badge {
+  box-shadow:
+    0 0 0 2px var(--bot-avatar-cutout, var(--paper-sheet)),
+    0 2px 6px var(--runtime-badge-shadow);
+}
+
+@container (max-width: 30px) {
+  .bot-avatar-channel-badge {
+    width: 14px;
+    height: 14px;
+    padding: 2.5px;
+  }
+}
+
+@container (min-width: 48px) {
+  .bot-avatar-channel-badge {
+    width: 20px;
+    height: 20px;
+    padding: 4px;
+  }
+}
+
+@container (min-width: 64px) {
+  .bot-avatar-channel-badge {
+    top: -4px;
+    right: -4px;
+    width: 24px;
+    height: 24px;
+    padding: 5px;
+  }
+}
+
+.bot-avatar-channel-mark {
+  width: 100%;
+  height: 100%;
+}
+
+.bot-avatar-channel-badge.is-raster {
+  padding: 0;
+  overflow: hidden;
+}
+
+.bot-avatar-channel-badge .llm-brand-icon {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  box-shadow: none;
+}
+
+.bot-avatar-channel-badge .llm-brand-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-avatar-channel-badge {
+    animation: none;
+  }
+}

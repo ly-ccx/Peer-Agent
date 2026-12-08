@@ -14,6 +14,7 @@
   "project-agent/CatAccessoryArtwork.tsx": [37, 0],
   "project-agent/CatWorkshopPortrait.tsx": [83, 0],
   "project-agent/ExecutorIcon.tsx": [1, 0],
+  "project-agent/runtimeBrandCatalog.ts": [16, 0],
   "project-agent/botCatParts.ts": [95, 0],
   "project-agent/drawer/CatAvatarWorkshop.tsx": [8, 0],
   "project-agent/styles/bot-conversation.css": [3, 1],

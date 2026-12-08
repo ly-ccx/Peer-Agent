@@ -133,6 +133,8 @@
   --paper-base: #FAFAFB;
   --paper-sheet: #FAFAFB;
   --paper-raised: #FFFFFF;
+  --runtime-badge-fill: var(--paper-raised);
+  --runtime-badge-shadow: rgba(15, 23, 42, 0.16);
   /* ★ 消息卡 / 面板卡默认 */
   --paper-sunken: #EFEFF2;
   --paper-hover: #F2F2F5;
@@ -538,6 +540,9 @@
   /* ─── Frost 正名 token（深黑曜石中性阶）─── */
   --chrome-canvas: #151518;
   --chrome-raised: #151518;
+  /* Official brand badge disc on the cat's sky opening. Slightly lifted from the sheet so the mark reads. */
+  --runtime-badge-fill: #2B2F38;
+  --runtime-badge-shadow: rgba(0, 0, 0, 0.48);
   --chrome-sunken: #101012;
   --chrome-hover: rgba(255, 255, 255, 0.06);
   --chrome-active: rgba(255, 255, 255, 0.11);

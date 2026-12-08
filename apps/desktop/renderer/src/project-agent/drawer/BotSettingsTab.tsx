@@ -1,5 +1,5 @@
 import { BusMuteSetting } from '../bot-bus/BusMuteSetting';
-import { executorKindFromRuntime } from '../ExecutorIcon';
+import { useBotAvatarRuntime } from '../botChannelCatalog';
 import { GlobalBotPreferenceRows } from '../GlobalBotPreferenceRows';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
@@ -61,6 +61,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   readonly onOpenSettings?: () => void;
 }) {
   const global = isGlobalBotProfile(profile);
+  const runtime = useBotAvatarRuntime(profile);
   const nameId = useId();
   const action = useSettingsAction();
   const avatarAction = useSettingsAction();
@@ -131,7 +132,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
       <section className="bot-settings-hero" aria-label={i18n.t('projectAgent.drawer.settings.appearance')}>
         <button type="button" className="bot-settings-hero-avatar" aria-label={i18n.t('projectAgent.drawer.settings.workshopTitle')} title={customize} aria-haspopup="dialog"
           onClick={event => openWorkshop(event.currentTarget)}>
-          <BotAvatar executorKind={executorKindFromRuntime(profile.runtimeBinding?.kind, profile.runtimeBinding?.acpProductId)} avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
+          <BotAvatar {...runtime} avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
           <span className="bot-settings-avatar-edit"><PeerIcon name="pencil" size={12} /></span>
         </button>
         <div className="bot-settings-hero-meta">

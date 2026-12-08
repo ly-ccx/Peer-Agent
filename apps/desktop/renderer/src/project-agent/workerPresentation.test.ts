@@ -46,7 +46,10 @@ function loadComponent<T>(file: string, imports: Record<string, unknown> = {}): 
   return exports as T;
 }
 
-const executors = loadComponent<typeof import('./ExecutorIcon')>('./ExecutorIcon.tsx');
+const executors = loadComponent<typeof import('./ExecutorIcon')>('./ExecutorIcon.tsx', {
+  './runtimeBrandCatalog': await import('./runtimeBrandCatalog.ts'),
+  './styles/runtime-brand-icon.css': {},
+});
 const ExecutorIcon: typeof Executor = executors.ExecutorIcon;
 const icons = {
   PeerIcon: ({ name, className }: { name: string; className?: string }) => createElement('svg', { 'data-icon': name, className }),

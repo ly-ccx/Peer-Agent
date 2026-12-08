@@ -1,22 +1,31 @@
-import type { RuntimeKind } from '@peer-agent/protocol';
+import type { CSSProperties } from 'react';
 import { useId } from 'react';
+import {
+  executorKindFromRuntime,
+  resolveRuntimeBrandId,
+  runtimeBrandInk,
+  runtimeBrandLabel,
+  runtimeBrandMark,
+} from './runtimeBrandCatalog';
+import './styles/runtime-brand-icon.css';
+
+export { executorKindFromRuntime };
 
 export type ExecutorKind = 'peer' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli' | 'acp';
 
-export function executorKindFromRuntime(kind?: RuntimeKind | null, acpProductId?: string | null): ExecutorKind {
-  if (kind === 'claude_code') return 'claude-code';
-  if (kind === 'acp' && (acpProductId === 'opencode' || acpProductId === 'gemini-cli')) return acpProductId;
-  return kind ?? 'peer';
-}
-
-export function FrozenExecutorBadge({ identity }: { identity?: Pick<import('@peer-agent/protocol').RuntimeFrozenIdentity, 'runRuntimeKind'> }) {
-  if (!identity || identity.runRuntimeKind === 'peer') return null;
-  const kind = executorKindFromRuntime(identity.runRuntimeKind);
-  return <ExecutorIcon kind={kind} size={14} title={EXECUTOR_NAMES[kind]} />;
+export function FrozenExecutorBadge({ identity }: {
+  identity?: { runRuntimeKind?: string | null; manifestId?: string | null };
+}) {
+  if (!identity?.runRuntimeKind || identity.runRuntimeKind === 'peer') return null;
+  const manifestId = identity.manifestId || identity.runRuntimeKind;
+  const kind = executorKindFromRuntime(identity.runRuntimeKind, identity.manifestId);
+  return <ExecutorIcon kind={kind} manifestId={manifestId} size={14} title={executorDisplayName(kind, false)} />;
 }
 
 export interface ExecutorIconProps {
-  readonly kind?: ExecutorKind;
+  readonly kind?: string;
+  readonly manifestId?: string | null;
+  readonly brandTone?: 'brand' | 'mono';
   readonly size?: number;
   readonly className?: string;
   readonly title?: string;
@@ -32,27 +41,79 @@ const EXECUTOR_NAMES: Record<ExecutorKind, string> = {
   'gemini-cli': 'Gemini CLI',
 };
 
-export function executorDisplayName(kind: ExecutorKind, isZh: boolean): string {
-  return kind === 'peer' && isZh ? 'Peer 小猫 CLI' : EXECUTOR_NAMES[kind];
+export function executorDisplayName(kind: string, isZh: boolean): string {
+  if (kind === 'peer') return isZh ? 'Peer 小猫 CLI' : EXECUTOR_NAMES.peer;
+  if (Object.hasOwn(EXECUTOR_NAMES, kind)) return EXECUTOR_NAMES[kind as ExecutorKind];
+  const brand = resolveRuntimeBrandId(kind);
+  return brand ? runtimeBrandLabel(brand) : EXECUTOR_NAMES.acp;
 }
 
-const EXTERNAL_MARKS = {
-  acp: <path d="m8 2 5 3v6l-5 3-5-3V5Zm-5 3 5 3 5-3M8 8v6" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />,
-  'claude-code': <path d="M8 2v12M2 8h12M3.8 3.8l8.4 8.4m0-8.4-8.4 8.4" stroke="#D97757" strokeWidth="1.6" strokeLinecap="round" />,
-  codex: <path d="M8 5a3 3 0 1 0-3 5h3m0 1a3 3 0 1 0 3-5H8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />,
-  opencode: <path d="m4 5 3 3-3 3m4 0h4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />,
-  'gemini-cli': <path d="M8 1.5A8 8 0 0 0 14.5 8 8 8 0 0 0 8 14.5 8 8 0 0 0 1.5 8 8 8 0 0 0 8 1.5Z" fill="currentColor" />,
+const ROOT_ATTR: Readonly<Record<string, string>> = {
+  fill: 'fill',
+  'fill-rule': 'fillRule',
+  stroke: 'stroke',
+  'stroke-width': 'strokeWidth',
+  'stroke-linecap': 'strokeLinecap',
+  'stroke-linejoin': 'strokeLinejoin',
+  'clip-rule': 'clipRule',
 };
 
-export function ExecutorIcon({ kind = 'peer', size = 14, className, title, flowing = false }: ExecutorIconProps) {
+function brandTarget(kind: string, manifestId?: string | null): string | null {
+  if (manifestId && manifestId !== 'peer') return resolveRuntimeBrandId(manifestId);
+  if (!kind || kind === 'peer') return null;
+  return resolveRuntimeBrandId(kind);
+}
+
+/** Neutral cube for a custom ACP engine that has no official mark. */
+function NeutralCube() {
+  return <path d="m8 2 5 3v6l-5 3-5-3V5Zm-5 3 5 3 5-3M8 8v6" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />;
+}
+
+export function ExecutorIcon({
+  kind = 'peer',
+  manifestId = null,
+  brandTone = 'brand',
+  size = 14,
+  className,
+  title,
+  flowing = false,
+}: ExecutorIconProps) {
   const instanceId = useId();
   const maskId = `peer-executor-mask-${instanceId}`;
   const gradientId = `peer-executor-flow-${instanceId}`;
+  const brandId = brandTarget(kind, manifestId);
+  const mark = brandId ? runtimeBrandMark(brandId) : null;
+  const labelled = title ? { role: 'img' as const, 'aria-label': title } : { 'aria-hidden': true as const };
+  if (mark && brandId) {
+    const ink = runtimeBrandInk(brandId, brandTone);
+    const root = Object.fromEntries(Object.entries(mark.root ?? {}).flatMap(([name, value]) => {
+      const prop = ROOT_ATTR[name];
+      return prop ? [[prop, value]] : [];
+    }));
+    return (
+      <svg
+        viewBox={mark.viewBox}
+        width={size}
+        height={size}
+        focusable="false"
+        className={['runtime-brand-icon', className].filter(Boolean).join(' ')}
+        data-executor-kind={kind}
+        data-runtime-brand={brandId}
+        data-brand-tone={brandTone}
+        style={{ '--runtime-brand-paper': ink.paper, '--runtime-brand-obsidian': ink.obsidian } as CSSProperties}
+        {...labelled}
+        {...root}
+        dangerouslySetInnerHTML={{ __html: mark.inner }}
+      />
+    );
+  }
+  const neutral = kind !== 'peer' || (manifestId != null && manifestId !== 'peer');
   return (
     <svg viewBox="0 0 16 16" width={size} height={size} fill="none" focusable="false"
-      className={className} data-executor-kind={kind} role={title ? 'img' : undefined} aria-label={title} aria-hidden={title ? undefined : true}>
+      className={className} data-executor-kind={kind} data-runtime-brand={neutral ? 'cube' : 'peer'}
+      role={title ? 'img' : undefined} aria-label={title} aria-hidden={title ? undefined : true}>
       {title ? <title>{title}</title> : null}
-      {kind === 'peer' ? (
+      {neutral ? <NeutralCube /> : (
         <>
           <defs>
             <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
@@ -79,7 +140,7 @@ export function ExecutorIcon({ kind = 'peer', size = 14, className, title, flowi
             </g>
           ) : <rect width="16" height="16" fill="currentColor" mask={`url(#${maskId})`} />}
         </>
-      ) : EXTERNAL_MARKS[kind]}
+      )}
     </svg>
   );
 }
