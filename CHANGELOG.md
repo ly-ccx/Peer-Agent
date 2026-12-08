@@ -12,6 +12,7 @@ All notable changes to Peer Agent are tracked here.
 - 输入框「工作树与基线」只记录托管工作树和每个仓库的默认起点，不改主工作目录的当前分支。分段控件改为纯色块，弹出菜单项不再套框，滑块使用中性轨道。只读历史底栏不再留白，也不再误报等待模型就绪。
 - 自定义请求头写在连接上，同一连接的模型共用。编辑连接、从目录新建和手动添加都可以填写；给已有连接追加模型以及订阅登录不再单独填写。连接测试的报错会隐去请求头的值。表单比窗口高时可以滚到最后一项。
 - 已经确认失效的旧目录保护，会在 Bot 或桌面请求关闭时由本机直接解除。「核查工作区保护」仍可查看还不能自动解除的记录。
+- 任务书更新超出长度或条数限制时，把字段、当前字数和上限交回给 Bot 重试，不再中断整段任务。
 - 同步官网指南、双语 README 和站点更新日志。
 
 ### Highlights (English)
@@ -22,6 +23,7 @@ All notable changes to Peer Agent are tracked here.
 - Worktrees & Baselines records managed worktrees and each repository’s default start without changing the branch in the main checkout. Selected segments are solid chips, popup rows have no nested frame, and sliders use a neutral track. Read-only history no longer leaves a footer gap or reports that the model is still getting ready.
 - Custom request headers belong to the connection and are shared by its models. They can be edited on an existing connection, a new catalog connection, or a manual connection. Adding a model and subscription sign-in no longer ask for their own headers. Connection-test errors hide header values, and a tall form scrolls past the footer.
 - Directory protection that is already known to be dead is released on this machine when the Bot or Desktop asks to close it. Review workspace protection remains for records that cannot be released automatically.
+- A Matter update past a length or count limit returns the field, the current size, and the limit for a retry, instead of stopping the task.
 - Update the website guide, bilingual README and website changelog.
 
 ## 0.1.0-rc.54 - 2026-12-07
