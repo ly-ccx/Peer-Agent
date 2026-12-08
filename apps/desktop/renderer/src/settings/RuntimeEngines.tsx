@@ -161,7 +161,9 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   return <article className="general-panel settings-flat-page llm-runtime-engines">
     <header className="runtime-center-header">
       <div className="frost-page-heading"><h1>{i18n.t('settings.runtimes')}</h1>
-        <p>{zh ? '管理运行回合的本机引擎。Peer Core 使用你已连接的模型服务。' : 'Manage local engines that run turns. Peer Core uses your connected model providers.'}</p></div>
+        <p>{zh ? '管理运行回合的本机引擎。Peer Core 使用你已连接的模型服务。' : 'Manage local engines that run turns. Peer Core uses your connected model providers.'}</p>
+        <p className="runtime-default-hint">{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
+          : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p></div>
       <div className="runtime-actions">
         <button type="button" className="ui-button" disabled={!snapshot || !!checking.size || busy}
           onClick={() => void Promise.all([probeRuntimeDirectory(rows.filter(row => row.source !== 'catalog').map(row => row.instance.instanceId), true), refreshPool()])}>
@@ -183,8 +185,6 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
           : `Process pool · ${slots.length} managed · ${idle} idle · ${activeTurns} running turns`}
       {poolError && <button type="button" className="ui-button is-ghost" onClick={() => void refreshPool()}>{zh ? '重试' : 'Retry'}</button>}
     </div>
-    {snapshot && <p className="runtime-default-hint">{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
-      : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p>}
     {!snapshot && <p role="status">{!error && i18n.t('forms.loading')}</p>}
     {error && <div role="alert" className="runtime-feedback">{runtimeReason(error, zh)}
       <button type="button" className="ui-button is-ghost" onClick={() => void probeAvailableRuntimes()}>{zh ? '重试' : 'Retry'}</button></div>}

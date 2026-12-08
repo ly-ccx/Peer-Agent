@@ -26,6 +26,37 @@ const detailTabs = [
   ['diagnostics', '协议与诊断', 'Protocol & diagnostics'],
 ] as const;
 
+const REASONING_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const REASONING_EFFORT_ZH: Record<(typeof REASONING_EFFORT_ORDER)[number], string> = {
+  minimal: '极简',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '超高',
+  max: '最大',
+};
+
+/** Fixed low-to-high order. Chinese uses short labels; English keeps the canonical ids. */
+export function formatReasoningEfforts(efforts: readonly string[], zh: boolean): string {
+  const rank = new Map<string, number>(REASONING_EFFORT_ORDER.map((effort, index) => [effort, index]));
+  const seen = new Set<string>();
+  const known: { index: number; label: string }[] = [];
+  const extra: string[] = [];
+  for (const effort of efforts) {
+    const key = effort.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const index = rank.get(key);
+    if (index === undefined) extra.push(effort.trim());
+    else {
+      const id = REASONING_EFFORT_ORDER[index]!;
+      known.push({ index, label: zh ? REASONING_EFFORT_ZH[id] : id });
+    }
+  }
+  known.sort((left, right) => left.index - right.index);
+  return [...known.map(item => item.label), ...extra].join(' · ');
+}
+
 export function RuntimeStatus({ entry, zh, checking }: { entry: RuntimeDirectoryEntry; zh: boolean; checking?: boolean }) {
   return <span className="llm-runtime-status" data-state={engineState(entry, checking)}>
     {engineStatus(entry, zh, checking)}
@@ -78,7 +109,7 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
             {manifest.category === 'builtin' ? (zh ? `已连接 ${modelCount} 个模型` : `${modelCount} connected models`)
               : observedCaps?.models.length ? observedCaps.models.join(' · ') : (zh ? '由本机引擎选择默认模型' : 'Uses the local engine’s default model')}
           </DetailRow>
-          {!!observedCaps?.efforts.length && <DetailRow label={zh ? '推理强度' : 'Reasoning effort'}>{observedCaps.efforts.join(' · ')}</DetailRow>}
+          {!!observedCaps?.efforts.length && <DetailRow label={zh ? '推理强度' : 'Reasoning effort'}>{formatReasoningEfforts(observedCaps.efforts, zh)}</DetailRow>}
         </>}
         {tab === 'permissions' && <>
           <DetailRow label={zh ? '权限档位映射' : 'Permission tier mapping'}>
