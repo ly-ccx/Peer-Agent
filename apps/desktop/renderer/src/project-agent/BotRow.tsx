@@ -40,7 +40,7 @@ export const BotRow = memo(function BotRow({
   onToggleExpand,
 }: BotRowProps) {
   const global = isGlobalBotProfile(item.profile);
-  const runtime = useBotAvatarRuntime(item.profile);
+  const runtime = useBotAvatarRuntime(item.profile, item.activeRuntimeBinding);
   const name = item.profile.displayName;
   const activeCount = item.state.running;
   const isZh = i18n.locale.startsWith('zh');

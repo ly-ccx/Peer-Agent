@@ -3,7 +3,6 @@ import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { resolveBotChannelBadge } from './botChannelBadge.ts';
 import {
   RUNTIME_BRAND_IDS,
   executorKindFromRuntime,
@@ -95,30 +94,4 @@ test('aliases and official light colors resolve to the publisher mark', () => {
   assert.equal(executorKindFromRuntime('acp', 'custom_acp'), 'acp');
   assert.equal(executorKindFromRuntime('codex'), 'codex');
   assert.equal(executorKindFromRuntime(undefined), 'peer');
-});
-
-test('avatar badges prefer the engine mark, then the connected model channel', () => {
-  assert.deepEqual(resolveBotChannelBadge({ executorKind: 'codex', runtimeManifestId: 'codex' }), {
-    kind: 'engine', manifestId: 'codex', executorKind: 'codex',
-  });
-  assert.deepEqual(resolveBotChannelBadge({
-    executorKind: 'acp', runtimeManifestId: 'cursor',
-  }), { kind: 'engine', manifestId: 'cursor', executorKind: 'acp' });
-  assert.deepEqual(resolveBotChannelBadge({
-    executorKind: 'peer', providerBrandHints: { channelId: 'openai', modelId: 'gpt-5' },
-  }), { kind: 'engine', manifestId: 'codex-acp', executorKind: 'peer' });
-  const anthropic = resolveBotChannelBadge({
-    executorKind: 'peer', providerBrandHints: { brand: 'anthropic' },
-  });
-  assert.equal(anthropic?.kind, 'engine');
-  if (anthropic?.kind === 'engine') assert.equal(anthropic.manifestId, 'claude-acp');
-  const deepseek = resolveBotChannelBadge({
-    executorKind: 'peer', providerBrandHints: { channelId: 'deepseek', baseUrl: 'https://api.deepseek.com' },
-  });
-  assert.equal(deepseek?.kind, 'raster');
-  if (deepseek?.kind === 'raster') assert.equal(deepseek.brand, 'deepseek');
-  assert.equal(resolveBotChannelBadge({ executorKind: 'peer' }), null);
-  assert.equal(resolveBotChannelBadge({
-    executorKind: 'codex', runtimeManifestId: 'codex', providerBrandHints: { channelId: 'deepseek' },
-  })?.kind, 'engine');
 });

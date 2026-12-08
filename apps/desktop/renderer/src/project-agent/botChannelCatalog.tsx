@@ -1,23 +1,29 @@
-import type { LlmProviderConfigView } from '@peer-agent/protocol';
+import type { RuntimeBinding } from '@peer-agent/protocol';
 import { createContext, useContext, type ReactNode } from 'react';
-import { botAvatarRuntimeProps, type BotChannelProfile, type ChannelProviderHint } from './botChannelBadge';
+import type { RuntimeDirectoryEntry } from '../settings/runtimeDirectoryState';
+import { botAvatarRuntimeProps, type BotChannelProfile } from './botChannelBadge';
 
-const BotChannelCatalogContext = createContext<readonly ChannelProviderHint[] | undefined>(undefined);
+const EMPTY_ENTRIES: readonly RuntimeDirectoryEntry[] = [];
+const BotRuntimeContext = createContext<readonly RuntimeDirectoryEntry[]>(EMPTY_ENTRIES);
 
+/** One runtime directory for every cat in the shell. Rows read it; they do not fetch it. */
 export function BotChannelProvider({
-  providers,
+  entries,
   children,
 }: {
-  readonly providers?: readonly LlmProviderConfigView[];
+  readonly entries?: readonly RuntimeDirectoryEntry[];
   readonly children: ReactNode;
 }) {
-  return <BotChannelCatalogContext.Provider value={providers}>{children}</BotChannelCatalogContext.Provider>;
+  return <BotRuntimeContext.Provider value={entries ?? EMPTY_ENTRIES}>{children}</BotRuntimeContext.Provider>;
 }
 
-export function useBotProviderCatalog() {
-  return useContext(BotChannelCatalogContext);
+export function useBotRuntimeEntries() {
+  return useContext(BotRuntimeContext);
 }
 
-export function useBotAvatarRuntime(profile: BotChannelProfile | null | undefined) {
-  return botAvatarRuntimeProps(profile, useBotProviderCatalog());
+export function useBotAvatarRuntime(
+  profile: BotChannelProfile | null | undefined,
+  activeRuntimeBinding?: RuntimeBinding | null,
+) {
+  return botAvatarRuntimeProps(profile, { activeRuntimeBinding, entries: useBotRuntimeEntries() });
 }

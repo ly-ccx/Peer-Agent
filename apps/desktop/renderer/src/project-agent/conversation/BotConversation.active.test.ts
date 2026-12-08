@@ -31,13 +31,16 @@ test('an engine switch stays on the active conversation across bot remounts', ()
         },
       },
     },
-    recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: { edit() {} } },
+    recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: {
+      edit() {}, subscribe() { return () => {}; }, getSnapshot() { return { draft: {} }; },
+    } },
     reload() {}, resumeLatest() {}, locateMessage() {}, rememberReading() {}, loadOlder() {},
     retry() {}, discardPending() {}, restorePendingToDraft() { return { ok: true }; },
   };
   const dependencies: Record<string, unknown> = {
     react: {
       useEffect() {}, useLayoutEffect() {}, useMemo: (read: () => unknown) => read(),
+      useSyncExternalStore(_subscribe: () => void, read: () => unknown) { return read(); },
       useRef: (current: unknown) => ({ current }),
       useState(initial: unknown) {
         if (inContent) return [initial, () => {}];
@@ -60,6 +63,8 @@ test('an engine switch stays on the active conversation across bot remounts', ()
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
     '../state/useBotSwitchView': { BotSwitchScope: { Provider: component('SwitchProvider') }, useSelectedBotSwitchView: () => ({ slot: null }) },
     '../state/useBotConversation': { useBotConversation: (...args: unknown[]) => { seen.push(args); return conversation; } },
+    '../botChannelBadge': { botAvatarRuntimeProps: () => ({ executorKind: 'peer', runtimeManifestId: null }) },
+    '../botChannelCatalog': { useBotRuntimeEntries: () => [] },
     '../state/useObligationGrants': { useObligationGrants: () => ({ grants: [], error: null, submittingId: null, confirm() {}, reject() {}, retry() {} }) },
     '../state/botActivityState': { replyDetailsRow: () => null },
     '../state/useReplyDetailsRow': { useReplyDetailsRow: () => ({ row: null, loading: false }) },

@@ -14,6 +14,7 @@ import {
   isGlobalBotProfile,
   type BotProfile,
   type BotProfileCommunicationStyle,
+  type RuntimeBinding,
 } from '@peer-agent/protocol';
 import { memo, useEffect, useId, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -44,6 +45,7 @@ function isCommunicationStyle(value: string): value is BotProfileCommunicationSt
 export const BotSettingsTab = memo(function BotSettingsTab({
   workspaceId,
   profile,
+  activeRuntimeBinding = null,
   i18n,
   onProfile,
   onDeleted,
@@ -53,6 +55,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
+  readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly i18n: I18nRuntime;
   readonly onProfile: (profile: BotProfile) => void;
   readonly onDeleted: () => void;
@@ -61,7 +64,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   readonly onOpenSettings?: () => void;
 }) {
   const global = isGlobalBotProfile(profile);
-  const runtime = useBotAvatarRuntime(profile);
+  const runtime = useBotAvatarRuntime(profile, activeRuntimeBinding);
   const nameId = useId();
   const action = useSettingsAction();
   const avatarAction = useSettingsAction();

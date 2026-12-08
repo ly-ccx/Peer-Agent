@@ -6,7 +6,7 @@ import { useBotDetailWorkspace } from './useBotDetailWorkspace';
 import { BotDocumentPreview } from '../conversation/BotDocumentPreview';
 import { useMotionSettled } from '../../app/hooks/useMotionSettled';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { BotProfile } from '@peer-agent/protocol';
+import type { BotProfile, RuntimeBinding } from '@peer-agent/protocol';
 import { useCallback, useEffect, useState, useRef, type RefObject } from 'react';
 import { collectFocusable, focusWithoutScroll } from '../../app/hooks/focusScope';
 import { useBotDrawerFocus } from './useBotDrawerFocus';
@@ -49,6 +49,7 @@ const TABS = ['general', 'brain', 'memory', 'permissions'] as const satisfies re
 export function BotProfileDrawer({
   workspaceId,
   profile,
+  activeRuntimeBinding = null,
   modelControls,
   capabilities,
   memory,
@@ -74,6 +75,7 @@ export function BotProfileDrawer({
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
+  readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly modelControls: BotModelsControlState;
   readonly capabilities: BotCapabilitiesState;
   readonly memory: DrawerMemory;
@@ -383,7 +385,7 @@ export function BotProfileDrawer({
         </div>
       ) : null}
       {memory.tab === 'general' ? (
-        <BotSettingsTab workspaceId={workspaceId} profile={profile} i18n={i18n}
+        <BotSettingsTab workspaceId={workspaceId} profile={profile} activeRuntimeBinding={activeRuntimeBinding} i18n={i18n}
           onProfile={onProfile} onDeleted={onDeleted} onOpenSettings={onOpenSettings}
           responsibility={responsibility.value || undefined}
           folder={{ path, pathExists, rebinding, feedback: rebindFeedback, onRebind: handleRebindFolder,

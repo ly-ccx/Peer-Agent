@@ -4,8 +4,8 @@ import { interactionLayers } from '../../app/components/interactionLayers';
 import { BrowserEvidenceContext } from './BrowserEvidenceLink';
 import { GlobalBotModelConnection } from './GlobalBotModelConnection';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue } from '@peer-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue, type RuntimeBinding } from '@peer-agent/protocol';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons/PeerIcon';
@@ -30,8 +30,8 @@ import { ConversationHandoffLink } from './ConversationRuntimeControls';
 import { BotSwitchScope, useSelectedBotSwitchView } from '../state/useBotSwitchView';
 import type { MatterTarget } from '../state/botNavigationState';
 import type { WorkPanelFocusRequest } from '../state/botWorkPanelState';
-import { useBotProviderCatalog } from '../botChannelCatalog';
-import { botAvatarRuntimeProps } from '../botChannelBadge';
+import { useBotRuntimeEntries } from '../botChannelCatalog';
+import { botAvatarRuntimeProps, type BotAvatarRuntimeProps } from '../botChannelBadge';
 import { BotMessageList } from './BotMessageList';
 import { GlobalConciergeContext } from './GlobalConciergeContext';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
@@ -112,6 +112,8 @@ function BotConversationContent({
   focusRequest = null,
   citeRequest = null,
   onRefreshWork,
+  activeRuntimeBinding = null,
+  onAvatarRuntime,
   activeConversationId,
   focusOnThreadOpen,
   onOpenThread,
@@ -169,13 +171,29 @@ function BotConversationContent({
   readonly focusRequest?: WorkPanelFocusRequest | null;
   readonly citeRequest?: CiteTaskRequest | null;
   readonly onRefreshWork: () => Promise<void>;
+  readonly activeRuntimeBinding?: RuntimeBinding | null;
+  readonly onAvatarRuntime?: (runtime: BotAvatarRuntimeProps) => void;
   readonly activeConversationId?: string;
   readonly focusOnThreadOpen: boolean;
   readonly onOpenThread: (id: string, focus?: boolean) => void;
 }) {
   const global = isGlobalBotProfile(profile);
-  const channel = botAvatarRuntimeProps(profile, useBotProviderCatalog());
   const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId);
+  const entries = useBotRuntimeEntries();
+  const session = conversation.recovery.session;
+  const runtimeOverride = useSyncExternalStore(
+    (notify: () => void) => session.subscribe(notify),
+    () => session.getSnapshot().draft.runtimeOverride ?? null,
+  );
+  const lockedRuntime = conversation.threadRuntime?.lockedRuntime ?? null;
+  const draftBinding = lockedRuntime
+    ? null
+    : runtimeOverride ?? (conversation.threadRuntime?.runtimeState === 'empty' ? conversation.threadRuntime.runtimeCandidate ?? null : null);
+  const channel = botAvatarRuntimeProps(profile, { activeRuntimeBinding, lockedRuntime, draftBinding, entries });
+  const { executorKind, runtimeManifestId } = channel;
+  useEffect(() => {
+    onAvatarRuntime?.({ executorKind, runtimeManifestId });
+  }, [executorKind, runtimeManifestId, onAvatarRuntime]);
   const visibleConversationId = activeConversationId ?? profile.agentConversationId;
   const waitingForModel = global && !hasModel;
   const connectInline = waitingForModel && conversation.status === 'ready'
@@ -383,7 +401,6 @@ function BotConversationContent({
           avatarMood={avatarMood}
           executorKind={channel.executorKind}
           runtimeManifestId={channel.runtimeManifestId}
-          providerBrandHints={channel.providerBrandHints}
           rows={conversation.viewRows}
           followRequestId={conversation.followRequestId}
           onReload={conversation.reload}

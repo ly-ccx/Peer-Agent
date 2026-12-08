@@ -17,7 +17,9 @@ test('conversation siblings keep distinct identities while loading, recovering a
   const initialDelivery: BotInputDeliveryRead = {};
   const conversation = {
     status: 'loading', viewRows: [], rows: [], messages: [], inputDelivery: initialDelivery,
-    recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: { edit() {} } },
+    recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: {
+      edit() {}, subscribe() { return () => {}; }, getSnapshot() { return { draft: {} }; },
+    } },
   };
   const components = new Map<string, () => null>();
   const component = (name: string) => {
@@ -27,6 +29,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
   const dependencies: Record<string, unknown> = {
     react: {
       useEffect() {}, useMemo: (read: () => unknown) => read(),
+      useSyncExternalStore(_subscribe: () => void, read: () => unknown) { return read(); },
       useRef: (current: unknown) => ({ current }), useState: (value: unknown) => [value, () => {}],
     },
     'react-dom': { createPortal: (child: ReactElement, target: unknown) => ({ child, target }) },
@@ -42,6 +45,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
     '../state/useBotSwitchView': { useSelectedBotSwitchView: () => ({ slot: null }) },
     '../state/useBotConversation': { useBotConversation: () => conversation },
+    '../botChannelBadge': { botAvatarRuntimeProps: () => ({ executorKind: 'peer', runtimeManifestId: null }) },
+    '../botChannelCatalog': { useBotRuntimeEntries: () => [] },
     '../state/useObligationGrants': { useObligationGrants: () => ({ grants: [], error: null, submittingId: null, confirm() {}, reject() {}, retry() {} }) },
     '../state/botActivityState': { replyDetailsRow: () => null },
     '../state/useReplyDetailsRow': { useReplyDetailsRow: () => ({ row: null, loading: false }) },
