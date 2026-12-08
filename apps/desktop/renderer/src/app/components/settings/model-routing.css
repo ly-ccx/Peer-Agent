@@ -33,9 +33,9 @@
 .model-routing-banner {
   margin: 0;
   padding: 12px 16px;
-  border: 1px solid var(--chrome-hairline);
+  border: 0;
   border-radius: var(--ui-radius-inset);
-  background: var(--paper-raised);
+  background: var(--control-fill);
 }
 
 .model-routing-card > .frost-group-content {
@@ -61,7 +61,7 @@
   min-height: 36px;
   height: 36px;
   padding: 0 12px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--ui-radius-control);
   background: var(--control-fill);
   color: var(--graphite-base);
@@ -84,7 +84,7 @@
 }
 
 .model-routing-panel .model-routing-model-menu.is-missing .pa-cascading-trigger {
-  border-color: color-mix(in srgb, var(--state-danger) 46%, var(--chrome-hairline));
+  border: 0;
   background: color-mix(in srgb, var(--state-danger) 8%, var(--control-fill));
 }
 
@@ -97,17 +97,15 @@
   min-height: 30px;
   height: 30px;
   padding: 0 10px;
-  border: 1px dashed var(--chrome-hairline);
+  border: 0;
   border-radius: var(--ui-radius-control-compact);
-  background: transparent;
+  background: var(--control-fill);
   color: var(--graphite-soft);
   font-size: 12px;
 }
 
 .model-routing-panel .model-routing-model-menu.is-fallback-add .pa-cascading-trigger:hover:not(:disabled) {
-  border-style: solid;
-  border-color: color-mix(in srgb, var(--graphite-soft) 35%, var(--chrome-hairline));
-  background: var(--control-fill);
+  background: var(--control-fill-hover);
   color: var(--graphite-base);
 }
 
@@ -129,18 +127,17 @@
   gap: 14px;
   min-width: 0;
   padding: 16px;
-  border: 1px solid var(--chrome-hairline);
+  border: 0;
   border-radius: var(--ui-radius-inset);
-  background: var(--paper-sheet);
-  transition: border-color var(--za-motion-fast) var(--za-ease-standard);
+  background: var(--control-fill);
 }
 
 .model-routing-tier-card:hover {
-  border-color: color-mix(in srgb, var(--graphite-soft) 24%, var(--chrome-hairline));
+  background: var(--control-fill-hover);
 }
 
 .model-routing-tier-card.is-warning {
-  border-color: color-mix(in srgb, var(--state-danger) 36%, var(--chrome-hairline));
+  background: color-mix(in srgb, var(--state-danger) 8%, var(--control-fill));
 }
 
 .model-routing-tier-head {
@@ -157,7 +154,7 @@
   flex: none;
   width: 30px;
   height: 30px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--ui-radius-control-compact);
   background: var(--paper-raised);
   color: var(--graphite-base);
@@ -274,9 +271,9 @@
   max-width: 100%;
   min-height: 30px;
   padding: 0 4px 0 10px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--ui-radius-control-compact);
-  background: var(--paper-raised);
+  background: var(--control-fill);
   color: var(--graphite-base);
   font-size: 12px;
 }
@@ -317,7 +314,7 @@
   justify-content: space-between;
   gap: var(--space-4);
   padding: 14px 18px;
-  border-bottom: 1px solid var(--chrome-hairline);
+  border: 0;
 }
 
 .model-routing-pref-copy {
@@ -345,17 +342,21 @@
 .model-routing-role-list {
   display: flex;
   flex-direction: column;
+  gap: 4px;
 }
 
 .model-routing-role-item {
   display: flex;
   flex-direction: column;
   gap: 11px;
-  padding: 15px 18px 16px;
+  padding: 15px 10px 16px;
+  margin-inline: -10px;
+  border: 0;
+  border-radius: var(--ui-radius-row);
 }
 
-.model-routing-role-item + .model-routing-role-item {
-  border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
+.model-routing-role-item:hover {
+  background: var(--control-fill);
 }
 
 .model-routing-role-head {
@@ -372,9 +373,9 @@
   gap: 6px;
   max-width: min(100%, 460px);
   padding: 3px 10px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--ui-radius-pill);
-  background: var(--paper-sheet);
+  background: var(--control-fill);
   color: var(--graphite-soft);
   font-size: 11.5px;
   line-height: 1.4;
@@ -420,7 +421,7 @@
   align-items: center;
   height: 36px;
   padding: 0 10px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--ui-radius-control);
   background: var(--control-fill);
   transition:
@@ -433,8 +434,8 @@
 }
 
 .model-routing-spend-wrap:focus-within {
-  border-color: color-mix(in srgb, var(--graphite-base) 26%, var(--chrome-hairline));
-  background: var(--control-fill-active);
+  background: var(--control-fill);
+  box-shadow: inset 0 0 0 1.5px var(--ui-focus-color);
 }
 
 .model-routing-spend-prefix {

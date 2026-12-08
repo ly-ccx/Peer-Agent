@@ -58,7 +58,7 @@
     @apply grid gap-2 rounded-[var(--ui-radius-panel)] p-2;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
   }
 
   .appearance-live-preview-pane {
@@ -163,22 +163,19 @@
     gap: 0.5rem;
     min-height: 2.25rem;
     background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
     cursor: pointer;
-    transition:
-      border-color var(--za-motion-fast) var(--za-ease-standard),
-      background var(--za-motion-fast) var(--za-ease-standard);
+    transition: background var(--za-motion-fast) var(--za-ease-standard);
   }
 
   .palette-select-trigger:hover {
-    border-color: var(--chrome-hairline-strong);
     background: var(--control-fill-hover);
   }
 
   .palette-select-trigger:focus-visible,
   .palette-select-trigger[aria-expanded='true'] {
     outline: none;
-    border-color: var(--ui-focus-color);
+    box-shadow: inset 0 0 0 1.5px var(--ui-focus-color);
   }
 
   .palette-select-value {
@@ -248,12 +245,11 @@
     @apply rounded-[var(--ui-radius-control)] px-2 py-1.5 text-[11px] font-medium;
     color: var(--graphite-soft);
     background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
   }
 
   .appearance-action-btn:hover {
     color: var(--graphite-base);
-    border-color: var(--chrome-hairline-strong);
     background: var(--control-fill-hover);
   }
 
@@ -280,8 +276,8 @@
 
   .appearance-scheme-card {
     @apply grid gap-2 rounded-[var(--ui-radius-panel)] p-2.5;
-    background: var(--paper-raised);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--paper-sunken);
+    border: 0;
   }
 
   .appearance-scheme-card[data-scheme='light'] {
@@ -318,7 +314,7 @@
 
   .appearance-color-picker {
     @apply h-[22px] w-[22px] cursor-pointer appearance-none rounded-[var(--ui-radius-circle)] p-0;
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
     background: transparent;
   }
 
@@ -335,31 +331,32 @@
     @apply w-full rounded-[var(--ui-radius-control)] px-1.5 py-1 text-[11px];
     color: var(--graphite-base);
     background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
     font-family: var(--font-mono);
   }
 
   .appearance-color-hex:focus {
     outline: none;
-    border-color: var(--ui-focus-color);
+    box-shadow: inset 0 0 0 1.5px var(--ui-focus-color);
   }
 
   /* 统一 settings list 卡 */
   .appearance-settings-list,
   .appearance-settings-card {
     @apply grid overflow-hidden rounded-[var(--ui-radius-panel)];
-    background: var(--paper-raised);
-    border: 1px solid var(--chrome-hairline);
+    background: transparent;
+    border: 0;
   }
 
   .appearance-settings-row {
     @apply grid items-center gap-2 px-3 py-2.5;
     grid-template-columns: minmax(0, 1fr) auto;
-    border-bottom: 1px solid var(--chrome-hairline);
+    border: 0;
+    border-radius: var(--ui-radius-row);
   }
 
-  .appearance-settings-row:last-child {
-    border-bottom: none;
+  .appearance-settings-row:hover {
+    background: var(--control-fill);
   }
 
   .appearance-settings-row-meta {
@@ -390,7 +387,7 @@
     @apply w-12 rounded-[var(--ui-radius-control)] px-1.5 py-1 text-center text-[11px];
     color: var(--graphite-base);
     background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    border: 0;
   }
 
   .appearance-code-font-unit {
@@ -411,8 +408,8 @@
 
   .appearance-reset:hover {
     color: var(--graphite-base);
-    border-color: var(--chrome-hairline);
-    background: var(--paper-hover);
+    border-color: transparent;
+    background: var(--control-fill-hover);
   }
 
   /* 窄屏：预览与双卡改为单列 */

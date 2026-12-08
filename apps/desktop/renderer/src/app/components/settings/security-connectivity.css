@@ -21,7 +21,7 @@
 
 .security-page :is(h1, h2, h3, p, ul) { margin: 0; }
 .security-page h1 { font-size: 16px; font-weight: 640; }
-.security-page h2 { font-size: 14px; font-weight: 620; }
+.security-page h2 { font-size: 13px; font-weight: 600; color: var(--graphite-soft); }
 .security-page h3 { font-size: 13px; font-weight: 560; }
 .security-page > header p { margin-top: 3px; }
 
@@ -34,7 +34,7 @@
 .security-section-heading,
 .security-row,
 .security-list > li {
-  border-bottom: 1px solid var(--chrome-hairline);
+  border: 0;
 }
 
 .security-section-heading {
@@ -51,8 +51,11 @@
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 6px 16px;
-  padding: 12px 0;
+  padding: 12px 10px;
+  margin-inline: -10px;
+  border-radius: var(--ui-radius-row);
 }
+.security-row:hover { background: var(--control-fill); }
 
 .security-row-main { min-width: 0; }
 .security-row-main p { margin-top: 3px; }
@@ -72,14 +75,16 @@
 
 .security-list { padding: 0; list-style: none; }
 .security-list > li {
-  padding: 7px 0;
+  padding: 7px 10px;
+  margin-inline: -10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   overflow-wrap: anywhere;
+  border-radius: var(--ui-radius-row);
 }
-.security-list > li:last-child { border-bottom: 0; }
+.security-list > li:hover { background: var(--control-fill); }
 .security-list strong { font-weight: 560; }
 .security-list .security-list-note { justify-content: flex-start; }
 
@@ -130,10 +135,13 @@
 .security-editor label { display: grid; gap: 4px; font-size: 12px; }
 .security-editor input { min-width: 0; max-width: 100%; font: inherit; color: var(--graphite-base); }
 .security-editor input:not([type='file']) {
-  background: var(--paper-sunken);
-  border: 1px solid var(--chrome-hairline-strong);
+  background: var(--control-fill);
+  border: 0;
   border-radius: var(--ui-radius-control-compact);
   padding: 4px 7px;
+}
+.security-editor input:not([type='file']):focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--ui-focus-color);
 }
 
 .security-segments { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; border: none; background: var(--segment-track); border-radius: var(--ui-radius-control); }
