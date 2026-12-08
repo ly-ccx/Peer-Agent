@@ -4,7 +4,9 @@ use crate::verifier::{
     DenyEscalationPermission, VerifierOutcome, build_verifier_prompt,
     collect_conversation_evidence_refs, decode_verifier_report, delegated_access,
 };
-use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity};
+use peer_protocol::runtime_harness::{
+    DelegatedTaskContract, RuntimeBinding, RuntimeFrozenIdentity,
+};
 use peer_runtime::{
     conversation_host::DirectTurnOptions,
     harness::{
@@ -83,10 +85,34 @@ impl SessionSupervisor {
             account_scope: None,
             account_usage_revision: None,
             worktree_id: Some(format!("{dev:x}-{ino:x}")),
-            run_id: run_id.to_owned(),
+            run_id: plan_id.to_owned(),
             turn_id: run_id.to_owned(),
             attempt_id: run_id.to_owned(),
         };
+        let parent = self
+            .profiles
+            .read_strict(workspace)?
+            .and_then(|profile| profile.agent_conversation_id)
+            .ok_or_else(|| ProjectError::code("conversation_unavailable"))?;
+        let parent_meta = self
+            .conversations
+            .read_metadata(&parent)?
+            .metadata
+            .ok_or_else(|| ProjectError::code("conversation_unavailable"))?;
+        self.conversations.create_project_conversation(
+            &NewProjectConversation {
+                id: Some(run_id),
+                title: "Independent verification",
+                workspace_id: workspace,
+                workspace_path: parent_meta["workspacePath"].as_str(),
+                role: "work_session",
+                parent_conversation_id: Some(&parent),
+                mode: "goal",
+                created_at: &now_iso(),
+            },
+            None,
+            None,
+        )?;
         let bridge = WorkerBridge::new(instance.kind()).map_err(ProjectError::code)?;
         let (mut allowed, provider) = bridge.projection();
         // Native engine tool bridges can only read in a verifier episode.
@@ -111,6 +137,12 @@ impl SessionSupervisor {
         }
         let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
             .with_worker_runtime(identity.clone(), workspace, None)
+            .with_delegated_contract(DelegatedTaskContract {
+                session_id: run_id.to_owned(),
+                plan_id: Some(plan_id.to_owned()),
+                read_only: true,
+                ..Default::default()
+            })
             .with_verified_delivery_scope(cwd, plan_id)?;
         let mut deny = DenyEscalationPermission;
         let mut tools = runtime
