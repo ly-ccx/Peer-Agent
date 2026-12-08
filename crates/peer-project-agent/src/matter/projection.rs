@@ -150,12 +150,20 @@ fn attach_collaboration(
     if let Some(summary) = doc.get("diffSummary") {
         target["diffSummary"] = summary.clone();
     }
-    if let Some(seq) = doc.get("latestSeq") {
-        target["latestSeq"] = seq.clone();
-    }
     let Some(read) = read.filter(|_| !id.is_empty()) else {
+        if let Some(seq) = doc.get("latestSeq") {
+            target["latestSeq"] = seq.clone();
+        }
         return Ok(());
     };
+    match read.latest_matter_event_seq(id) {
+        Ok(seq) if seq > 0 => target["latestSeq"] = json!(seq),
+        _ => {
+            if let Some(seq) = doc.get("latestSeq") {
+                target["latestSeq"] = seq.clone();
+            }
+        }
+    }
     let artifacts = read.latest_matter_artifacts(id)?;
     let pointer = |kind: &str| {
         artifacts

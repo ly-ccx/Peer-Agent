@@ -151,7 +151,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_dispatch",
             "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Read spec.md by path; do not paste it back.",
-            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":text,"baseRef":text,"baseSha":text}),
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":text,"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree"]}}),
             &["operationId", "title", "goal", "doneMeans", "specBody"],
         ),
         (
@@ -187,7 +187,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_handoff_run",
             "After the previous process tree has stopped, start the next Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
-            json!({"matterId":text,"operationId":text,"brief":text}),
+            json!({"matterId":text,"operationId":text,"brief":text,"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
             &["matterId", "operationId", "brief"],
         ),
     ];
@@ -219,7 +219,7 @@ impl MatterService {
                 | "local.matter.matter_resolve"
                 | "local.matter.handoff_run"
         ) {
-            return self.execute_primitive(&state.workspace_id, capability, args);
+            return self.execute_live(supervisor, state, capability, args);
         }
         match capability {
             "local.matter.list_matters" => {
@@ -358,5 +358,62 @@ impl MatterService {
         state.matter.target = Some((id, revision));
         state.matter_changes.push(result.receipt.clone());
         Ok(result.receipt)
+    }
+
+    fn execute_live(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut TurnExecutionState,
+        capability: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let turn = super::primitives::LiveDispatch {
+            scope: &state.workspace_id,
+            workspace: &state.workspace_path,
+            conversation_id: &state.conversation_id,
+            anchors: &state.current_input_anchors,
+            holds_lease: state.holds_lease,
+        };
+        let value = match capability {
+            "local.matter.matter_dispatch" => self.dispatch_supervised(supervisor, &turn, args)?,
+            "local.matter.handoff_run" => self.handoff_supervised(supervisor, &turn, args)?,
+            "local.matter.matter_post" => {
+                let value = self.matter_post(&state.workspace_id, args, "parent_bot")?;
+                if let Some(session) = self.deliver_run_message(
+                    supervisor,
+                    super::primitives::RunDelivery {
+                        scope: &state.workspace_id,
+                        matter_id: value["matterId"].as_str().unwrap_or_default(),
+                        kind: args["kind"].as_str().unwrap_or_default(),
+                        body: args["body"].as_str().unwrap_or_default(),
+                        must_fix: &args["mustFix"],
+                        event_id: value["eventId"].as_str(),
+                        holds_lease: state.holds_lease,
+                    },
+                )? {
+                    state.messaged_session_ids.push(session);
+                }
+                value
+            }
+            "local.matter.matter_read"
+            | "local.matter.matter_submit"
+            | "local.matter.matter_resolve" => {
+                self.execute_primitive(&state.workspace_id, capability, args)?
+            }
+            _ => return Err(invalid()),
+        };
+        if matches!(
+            capability,
+            "local.matter.matter_dispatch" | "local.matter.handoff_run"
+        ) && let Some(run) = value["runId"].as_str()
+        {
+            state.spawned_session_ids.push(run.to_owned());
+        }
+        if let (Some(id), Some(revision)) = (value["matterId"].as_str(), value["revision"].as_u64())
+        {
+            state.matter.target = Some((id.to_owned(), revision));
+            state.matter_changes.push(value.clone());
+        }
+        Ok(value)
     }
 }

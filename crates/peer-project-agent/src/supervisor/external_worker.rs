@@ -167,6 +167,7 @@ impl SessionSupervisor {
             permission: permissions,
             conversation: session,
             matter: origin["matterId"].as_str(),
+            matter_run_id: origin["matterId"].as_str().map(|_| session),
             role: HarnessRole::Worker,
         }
         .launch_resources(&instance, &frozen, &local_cancel)
@@ -313,9 +314,16 @@ impl SessionSupervisor {
             _ => None,
         };
         let lease_token = matter_id.and_then(|matter| {
-            crate::matter::admit_external_run(&self.data_home, workspace, matter, session, cwd)
-                .ok()
-                .flatten()
+            crate::matter::admit_external_run(
+                &self.data_home,
+                workspace,
+                matter,
+                session,
+                cwd,
+                binding["baselineCommit"].as_str(),
+            )
+            .ok()
+            .flatten()
         });
         let lease_beat = if let (Some(matter), Some(token)) = (matter_id, lease_token) {
             let _ = crate::matter::beat_external_lease(

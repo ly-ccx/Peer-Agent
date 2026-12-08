@@ -187,6 +187,38 @@ impl MatterStore {
         })
     }
 
+    pub fn latest_matter_event_seq(&self, scope: &str, matter_id: &str) -> MatterStoreResult<i64> {
+        self.read(scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?
+                .latest_matter_event_seq(matter_id)
+        })
+    }
+
+    pub fn has_matter_submission(
+        &self,
+        scope: &str,
+        matter_id: &str,
+        run_id: &str,
+    ) -> MatterStoreResult<bool> {
+        self.read(scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?
+                .has_matter_submission(matter_id, run_id)
+        })
+    }
+
+    pub fn max_artifact_version(
+        &self,
+        scope: &str,
+        matter_id: &str,
+        kind: &str,
+        run_id: &str,
+    ) -> MatterStoreResult<i64> {
+        self.read(scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?
+                .max_artifact_version(matter_id, kind, run_id)
+        })
+    }
+
     pub fn acquire_run_lease(
         &self,
         scope: &str,
@@ -372,12 +404,11 @@ impl MatterRead<'_> {
         let mut statement = self.db.prepare(
             "SELECT a.kind, a.run_id, a.version, a.relative_path, a.sha256, a.bytes, a.created_at
              FROM matter_artifacts a
-             JOIN (
-                 SELECT matter_id, kind, run_id, MAX(version) AS version
-                 FROM matter_artifacts WHERE matter_id=?1
-                 GROUP BY matter_id, kind, run_id
-             ) newest
-             USING (matter_id, kind, run_id, version)",
+             WHERE a.matter_id=?1
+               AND a.rowid = (
+                   SELECT MAX(b.rowid) FROM matter_artifacts b
+                   WHERE b.matter_id=a.matter_id AND b.kind=a.kind
+               )",
         )?;
         let rows = statement.query_map(params![matter_id], |row| {
             Ok(MatterArtifactRecord {
@@ -392,6 +423,58 @@ impl MatterRead<'_> {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn latest_matter_event_seq(&self, matter_id: &str) -> MatterStoreResult<i64> {
+        if self.version < 3 {
+            return Ok(0);
+        }
+        require_matter(self, matter_id)?;
+        self.db
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM matter_events WHERE matter_id=?1",
+                [matter_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn has_matter_submission(&self, matter_id: &str, run_id: &str) -> MatterStoreResult<bool> {
+        if self.version < 3 {
+            return Ok(false);
+        }
+        require_matter(self, matter_id)?;
+        let found: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT 1 FROM matter_events
+                 WHERE matter_id=?1 AND kind='submission' AND run_id=?2
+                 LIMIT 1",
+                params![matter_id, run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn max_artifact_version(
+        &self,
+        matter_id: &str,
+        kind: &str,
+        run_id: &str,
+    ) -> MatterStoreResult<i64> {
+        if self.version < 3 {
+            return Ok(0);
+        }
+        require_matter(self, matter_id)?;
+        self.db
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM matter_artifacts
+                 WHERE matter_id=?1 AND kind=?2 AND run_id=?3",
+                params![matter_id, kind, run_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 }
 

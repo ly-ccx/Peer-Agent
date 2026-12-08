@@ -260,8 +260,18 @@ fn dispatch(
         };
     }
     if method == "request_revision" {
-        return match service.request_revision(workspace, &params) {
-            Ok(value) => value,
+        return match service.request_revision_with_supervisor(
+            host.supervisor(),
+            workspace,
+            &params,
+            host.holds_lease(workspace),
+        ) {
+            Ok(value) => {
+                if !value["deduped"].as_bool().unwrap_or(false) {
+                    committed(workspace, &value);
+                }
+                value
+            }
             Err(err) => error(err),
         };
     }
@@ -459,5 +469,204 @@ mod collaboration_rpc {
         assert_eq!(detail["matter"]["lifecycleState"], "working");
         assert!(detail["matter"]["specArtifact"]["sha256"].is_string());
         assert!(detail["matter"]["latestSeq"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn supervised_dispatch_revision_and_handoff_drive_the_real_session() {
+        let home = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        git_commit(checkout.path(), "README.md", "base\n");
+        let host = NativeProjectHost::new(home.path(), "rpc", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(checkout.path(), Some("Worker"))
+            .unwrap();
+        let workspace = entry.workspace_id.clone();
+        host.ensure_lease(&workspace).unwrap();
+        let parent = profile.agent_conversation_id.expect("parent conversation");
+        let service = MatterService::new(home.path());
+        let anchors = vec!["anchor-1".to_owned()];
+        let turn = peer_project_agent::matter::LiveDispatch {
+            scope: &workspace,
+            workspace: checkout.path(),
+            conversation_id: &parent,
+            anchors: &anchors,
+            holds_lease: true,
+        };
+        let opened = service
+            .dispatch_supervised(
+                host.supervisor(),
+                &turn,
+                &json!({
+                    "operationId": "op-live",
+                    "title": "Start the worker",
+                    "goal": "Prove the session is real.",
+                    "doneMeans": ["The session is observable."],
+                    "specBody": "UNIQUE_SPEC_SENTINEL_159\n",
+                    "isolation": "none",
+                }),
+            )
+            .unwrap_or_else(|error| panic!("dispatch failed: {error:?}"));
+        let matter = opened["matterId"].as_str().unwrap().to_owned();
+        let run = opened["runId"].as_str().unwrap().to_owned();
+        let plan = host
+            .supervisor()
+            .find_plan_by_session(&workspace, &run)
+            .expect("worker plan");
+        let dumped = plan.to_string();
+        assert!(!dumped.contains("UNIQUE_SPEC_SENTINEL_159"), "{dumped}");
+        assert!(dumped.contains(opened["specArtifact"]["sha256"].as_str().unwrap()));
+        let meta_path = home.path().join(format!(
+            "project-runtime/matters/{matter}/runs/{run}/meta.json"
+        ));
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta["sessionId"], run);
+        assert_eq!(meta["runId"], run);
+        assert!(
+            meta["worktree"]
+                .as_str()
+                .is_some_and(|path| !path.is_empty())
+        );
+        assert!(meta["baseSha"].as_str().is_some_and(|sha| sha.len() == 40));
+        let before = request_local_project_matter(
+            &host,
+            "project.matter.get",
+            json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
+        );
+        let revision = before["matter"]["revision"].as_u64().unwrap();
+        let seen = std::sync::Mutex::new(None);
+        let revised = super::dispatch(
+            &host,
+            "request_revision",
+            json!({
+                "workspaceId": workspace,
+                "matterId": matter,
+                "expectedRevision": revision,
+                "body": "Cover the empty path.",
+                "mustFix": ["Name the failing check."],
+                "operationId": "op-live-revise",
+                "version": 1,
+            }),
+            |workspace| match host.ensure_lease(workspace) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(json!({"code": error.code})),
+            },
+            |workspace, receipt| {
+                *seen.lock().unwrap() = Some((workspace.to_owned(), receipt.clone()));
+            },
+        );
+        assert_eq!(revised["ok"], true, "{revised}");
+        let notified = seen.lock().unwrap().clone().expect("matter_changed");
+        assert_eq!(notified.0, workspace);
+        assert_eq!(notified.1["matterId"], matter);
+        assert!(notified.1["revision"].as_u64().unwrap() > 0);
+        let events = request_local_project_matter(
+            &host,
+            "project.matter.events",
+            json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
+        );
+        assert!(events["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "revision_request"
+                && event["authorRole"] == "owner"
+                && event["authorId"] == "owner"
+        }));
+        let steered = host
+            .supervisor()
+            .find_plan_by_session(&workspace, &run)
+            .unwrap();
+        assert!(
+            steered["delegationOrigin"]["pendingSteerSeq"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        let handed = service
+            .handoff_supervised(
+                host.supervisor(),
+                &turn,
+                &json!({"matterId": matter, "operationId": "op-live-handoff", "brief": "Next engine.\n"}),
+            )
+            .unwrap_or_else(|error| panic!("handoff failed: {error:?}"));
+        let next = handed["runId"].as_str().unwrap();
+        assert_ne!(next, run);
+        assert!(
+            host.supervisor()
+                .find_plan_by_session(&workspace, next)
+                .is_some()
+        );
+        let old = host
+            .supervisor()
+            .find_plan_by_session(&workspace, &run)
+            .unwrap();
+        assert_eq!(old["status"], "cancelled");
+        let old_meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(old_meta["closed"], true);
+        let blocked = service
+            .dispatch_supervised(
+                host.supervisor(),
+                &turn,
+                &json!({
+                    "operationId": "op-live-unknown",
+                    "title": "Keep the unknown run",
+                    "goal": "Refuse handoff.",
+                    "doneMeans": ["The old run stays."],
+                    "specBody": "Unknown outcome stays put.\n",
+                    "isolation": "none",
+                }),
+            )
+            .unwrap();
+        let blocked_matter = blocked["matterId"].as_str().unwrap();
+        let blocked_run = blocked["runId"].as_str().unwrap();
+        let blocked_meta_path = home.path().join(format!(
+            "project-runtime/matters/{blocked_matter}/runs/{blocked_run}/meta.json"
+        ));
+        let mut blocked_meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&blocked_meta_path).unwrap()).unwrap();
+        blocked_meta["unknownOutcome"] = json!(true);
+        std::fs::write(
+            &blocked_meta_path,
+            serde_json::to_string(&blocked_meta).unwrap(),
+        )
+        .unwrap();
+        let refused = service.handoff_supervised(
+            host.supervisor(),
+            &turn,
+            &json!({"matterId": blocked_matter, "operationId": "op-live-refuse", "brief": "Do not start.\n"}),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(peer_project_agent::matter::MatterError::Rejected(
+                    "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
+                ))
+            ),
+            "{refused:?}"
+        );
+        let kept = host
+            .supervisor()
+            .find_plan_by_session(&workspace, blocked_run)
+            .unwrap();
+        assert_ne!(kept["status"], "cancelled");
+    }
+
+    fn git_commit(path: &std::path::Path, name: &str, body: &str) {
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        if !path.join(".git").exists() {
+            run(&["init"]);
+            run(&["config", "user.email", "dev@example.com"]);
+            run(&["config", "user.name", "Dev"]);
+        }
+        std::fs::write(path.join(name), body).unwrap();
+        run(&["add", name]);
+        run(&["commit", "-m", "base"]);
     }
 }

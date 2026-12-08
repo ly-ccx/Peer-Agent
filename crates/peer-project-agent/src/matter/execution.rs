@@ -741,7 +741,7 @@ impl MatterService {
     }
 }
 
-pub(super) fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
+pub(crate) fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
     let done: DoneMeans = parse(doc["doneMeans"].clone())?;
     let criteria = match done {
         DoneMeans::Text(text) => vec![("matter".to_owned(), text)],

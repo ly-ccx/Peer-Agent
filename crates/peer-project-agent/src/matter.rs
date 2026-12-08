@@ -34,6 +34,7 @@ mod review;
 pub(crate) use review::result_evidence;
 mod primitives;
 mod thread;
+pub use primitives::LiveDispatch;
 pub(crate) use primitives::{
     ResumeChoice, admit_external_run, auto_submit_external, beat_external_lease, external_resume,
     release_external_lease, remember_external_session,
