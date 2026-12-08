@@ -102,6 +102,22 @@
 .matter-role > svg, .matter-lineage svg { flex-shrink: 0; }
 .matter-role > span { overflow: hidden; text-overflow: ellipsis; }
 .matter-breadcrumb-model { max-width: 30%; overflow: hidden; text-overflow: ellipsis; }
+.bot-main-head.is-matter .matter-breadcrumb-details {
+  margin-inline-start: var(--space-2);
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.bot-main-head.is-matter .matter-breadcrumb-details:hover,
+.bot-main-head.is-matter .matter-breadcrumb-details.is-active,
+.bot-main-head.is-matter .matter-breadcrumb-details[aria-expanded="true"] {
+  background: var(--control-fill-hover);
+  color: var(--graphite-base);
+}
+.bot-main-head.is-matter .matter-breadcrumb-details.is-active,
+.bot-main-head.is-matter .matter-breadcrumb-details[aria-expanded="true"] {
+  background: var(--control-fill-active);
+}
 @media (max-width: 650px) {
   .matter-breadcrumb-model { display: none; }
 }

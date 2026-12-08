@@ -35,6 +35,7 @@ const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
   '../styles/bot-task-detail.css': {},
   './verdictStrip': { verdictStrip },
   './TaskBranchLineage': lineage,
+  './taskFailureReason': await import('./taskFailureReason.ts'),
 });
 const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
@@ -60,6 +61,7 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
   './frozenTaskModel': { frozenTaskModel },
+  './taskFailureReason': await import('./taskFailureReason.ts'),
   '../styles/bot-task-workspace.css': {}, '../styles/bot-touchbar.css': {},
 });
 
@@ -69,15 +71,25 @@ const plan = {
 };
 const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
 function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object,
-  failure?: { code: string; message?: string }) {
+  failure?: { code: string; message?: string },
+  extra?: {
+    tab?: 'brief' | 'coordination' | 'verdict' | null;
+    status?: string;
+    followUp?: { owner: string; inCurrentList: boolean; reason: string };
+    taskBrief?: string;
+    context?: { question: { content: string; cardId: string } | null; messageId?: string; content?: string } | null;
+  }) {
   const session = readDrawerSession({
-    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: failure ? 'failed' : 'running', workingPlan: plan, deliveryBinding,
-    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release', failure },
+    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch,
+    status: extra?.status ?? (failure ? 'failed' : 'running'), workingPlan: plan, deliveryBinding,
+    ...(extra?.followUp ? { followUp: extra.followUp } : {}),
+    origin: { modelSelection: { worker } }, report: { taskBrief: extra?.taskBrief ?? 'Verify the release', failure },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
     workspaceId: 'project', workspacePath: '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
     taskReport: { detail: session, state: 'ready' }, profile: { displayName: 'Bot' }, models,
-    inspectorId: 'inspector', inspectorTab: failure ? 'brief' : 'coordination', i18n: createI18n(locale), isZh: locale === 'zh-CN',
+    context: extra?.context ?? null,
+    inspectorId: 'inspector', inspectorTab: extra?.tab ?? (failure ? 'brief' : 'coordination'), i18n: createI18n(locale), isZh: locale === 'zh-CN',
   }));
 }
 
@@ -97,14 +109,17 @@ test('localizes a historical Git path failure while keeping its diagnostic in De
     code: 'git_path_not_found',
     message: 'The delegated task ended before the host could confirm completion.',
   };
-  for (const [locale, label] of [
-    ['zh-CN', 'Git 查询路径不存在或无法读取'],
-    ['en-US', 'Git query path does not exist or cannot be read'],
-  ]) {
+  for (const [locale, label, diagnostics] of [
+    ['zh-CN', 'Git 查询路径不存在或无法读取', '诊断信息'],
+    ['en-US', 'Git query path does not exist or cannot be read', 'Diagnostics'],
+  ] as const) {
     const markup = render(1, undefined, locale, undefined, failure);
     assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
-    assert.ok(markup.includes(`class="bot-inspector-brief-text">${failure.message}</p>`));
+    assert.ok(markup.includes(`class="bot-inspector-brief-text">${label}</p>`));
+    assert.ok(markup.includes(`<summary>${diagnostics}</summary>`));
     assert.ok(markup.includes(`class="bot-inspector-code">${failure.code}</code>`));
+    assert.ok(markup.includes(`class="bot-inspector-diagnostic">${failure.message}</p>`));
+    assert.equal(markup.includes(`class="bot-inspector-brief-text">${failure.message}</p>`), false);
   }
 });
 
@@ -113,16 +128,54 @@ test('unknown failure codes get a localized banner and preserve the original dia
     ['legacy_worker_error', 'The delegated task ended before the host could confirm completion.'],
     ['constructor', 'Original diagnostic message'],
   ]) {
-    for (const [locale, label] of [
-      ['zh-CN', '子任务在完成确认前中断，请点击「详情」查看失败码与记录'],
-      ['en-US', 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.'],
-    ]) {
+    for (const [locale, label, diagnostics] of [
+      ['zh-CN', '子任务在完成确认前中断，请点击「详情」查看失败码与记录', '诊断信息'],
+      ['en-US', 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.', 'Diagnostics'],
+    ] as const) {
       const markup = render(1, undefined, locale, undefined, { code, message });
       assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
-      assert.ok(markup.includes(`class="bot-inspector-brief-text">${message}</p>`));
+      assert.ok(markup.includes(`class="bot-inspector-brief-text">${label}</p>`));
+      assert.ok(markup.includes(`<summary>${diagnostics}</summary>`));
       assert.ok(markup.includes(`class="bot-inspector-code">${code}</code>`));
+      assert.ok(markup.includes(`class="bot-inspector-diagnostic">${message}</p>`));
+      assert.equal(markup.includes(`class="bot-inspector-brief-text">${message}</p>`), false);
     }
   }
+});
+
+test('the details drawer hides the repeated follow-up and keeps the dispatch brief collapsed', () => {
+  const brief = 'Matter goal: 核对发布 Constraints: ["不要改契约", "保留证据"]';
+  const zh = render(1, undefined, 'zh-CN', undefined, {
+    code: 'legacy_worker_error',
+    message: 'The delegated task ended before the host could confirm completion.',
+  }, { taskBrief: brief });
+  assert.match(zh, /<details><summary>原始委派说明<\/summary><p class="bot-inspector-brief-text">Matter goal: 核对发布/);
+  assert.doesNotMatch(zh, /<details open/);
+  assert.doesNotMatch(zh, /继续追问|向 Bot 追问|点击后准备消息|>Evidence</);
+  const en = render(1, undefined, 'en-US', undefined, undefined, { tab: 'brief', taskBrief: brief });
+  assert.match(en, /<details><summary>Original dispatch brief<\/summary>/);
+  assert.doesNotMatch(en, />Ask a follow-up<|Follow up with|Prepares a message|>Evidence</);
+  const asked = render(1, undefined, 'zh-CN', undefined, undefined, {
+    tab: 'brief',
+    status: 'waiting_user',
+    followUp: { owner: 'user', inCurrentList: true, reason: 'human_request' },
+    context: { question: { content: '要不要继续发布？', cardId: 'q1' }, messageId: 'm1', content: '进展说明' },
+    taskBrief: brief,
+  });
+  assert.match(asked, /待你回复的问题/);
+  assert.match(asked, /要不要继续发布？/);
+  assert.match(asked, /去回复/);
+  assert.doesNotMatch(asked, /继续追问|点击后准备消息/);
+});
+
+test('inspector disclosure summaries keep the chevron on the same line', () => {
+  const css = readFileSync(new URL('../styles/bot-task-detail.css', import.meta.url), 'utf8');
+  assert.match(css, /\.bot-inspector-section details > summary \{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*gap:\s*4px;[^}]*list-style:\s*none;[^}]*cursor:\s*pointer;/);
+  assert.match(css, /\.bot-inspector-section details > summary::-webkit-details-marker \{ display: none; \}/);
+  assert.match(css, /\.bot-inspector-section details\[open\] > summary \.peer-icon \{ transform: rotate\(90deg\); \}/);
+  const inspector = readFileSync(new URL('./TaskEvidenceInspector.tsx', import.meta.url), 'utf8');
+  assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{isZh \? '诊断信息' : 'Diagnostics'\}<\/summary>/);
+  assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{isZh \? '原始委派说明' : 'Original dispatch brief'\}<\/summary>/);
 });
 
 test('the composer and inspector use the same frozen model name and localized effort', () => {
