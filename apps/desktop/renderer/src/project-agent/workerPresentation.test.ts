@@ -517,3 +517,35 @@ test('task list, task detail, approvals and Matter history keep their frozen eng
     }
   }
 });
+
+test('a cat badge paints the official engine svg and stays blank for Peer Core', async () => {
+  const { botAvatarRuntimeProps, resolveBotChannelBadge } = await import('./botChannelBadge.ts');
+  const cases = [
+    [{ kind: 'codex' as const }, 'codex-acp'],
+    [{ kind: 'claude_code' as const }, 'claude-acp'],
+    [{ kind: 'acp' as const, acpProductId: 'opencode' }, 'opencode'],
+    [{ kind: 'acp' as const, acpProductId: 'cursor' }, 'cursor'],
+    [{ kind: 'acp' as const, acpProductId: 'github-copilot-cli' }, 'github-copilot-cli'],
+    [{ kind: 'acp' as const, acpProductId: 'antigravity-acp' }, 'antigravity-acp'],
+  ] as const;
+  for (const [binding, brand] of cases) {
+    const props = botAvatarRuntimeProps({ runtimeBinding: binding });
+    assert.equal(resolveBotChannelBadge(props)?.kind, 'engine');
+    const markup = renderToStaticMarkup(createElement(ExecutorIcon, {
+      kind: props.executorKind,
+      manifestId: props.runtimeManifestId,
+      brandTone: 'brand',
+      size: 16,
+    }));
+    assert.match(markup, /<svg/);
+    assert.match(markup, new RegExp(`data-runtime-brand="${brand}"`));
+    assert.doesNotMatch(markup, /llm-brand/);
+  }
+  const configured = {
+    kind: 'project' as const,
+    runtimeBinding: { kind: 'peer' as const },
+    modelPolicy: { mode: 'fixed', channelId: 'minimax' },
+  };
+  const peer = botAvatarRuntimeProps(configured);
+  assert.equal(resolveBotChannelBadge(peer), null);
+});

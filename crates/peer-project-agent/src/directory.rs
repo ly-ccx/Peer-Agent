@@ -23,6 +23,7 @@ use std::{
 };
 
 const PREVIEW_MAX: usize = 80;
+use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
 use peer_protocol::CONTEXT_BOUNDARY_KIND;
 
 const VISIBLE_KINDS: [&str; 5] = [
@@ -103,6 +104,10 @@ pub struct BotListItem {
     pub active_session_total: usize,
     #[serde(default)]
     pub history_session_total: usize,
+    /// Engine of the live direct thread. The profile binding stays the default
+    /// for a new thread; this one follows the thread the sidebar is showing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runtime_binding: Option<RuntimeBinding>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -851,6 +856,7 @@ pub fn project_bot_list_item(
         active_sessions,
         active_session_total,
         history_session_total,
+        active_runtime_binding: None,
     }
 }
 
@@ -907,6 +913,26 @@ fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
                 && !matches!(message_kind(m), "agent_activity" | CONTEXT_BOUNDARY_KIND)
         })
         .map(project_bot_list_message)
+}
+
+fn binding_from_thread_metadata(metadata: &Value) -> Option<RuntimeBinding> {
+    if let Some(locked) = metadata.get("lockedRuntime").filter(|value| !value.is_null()) {
+        let locked = serde_json::from_value::<LockedConversationRuntime>(locked.clone()).ok()?;
+        return Some(binding_from_locked(&locked));
+    }
+    let candidate = metadata.get("runtimeCandidate")?;
+    serde_json::from_value(candidate.clone()).ok()
+}
+
+fn binding_from_locked(locked: &LockedConversationRuntime) -> RuntimeBinding {
+    RuntimeBinding {
+        kind: locked.kind,
+        instance_id: Some(locked.instance_id.clone()).filter(|id| !id.is_empty()),
+        acp_product_id: (locked.kind == RuntimeKind::Acp)
+            .then(|| locked.manifest_id.clone())
+            .filter(|id| !id.is_empty()),
+        ..RuntimeBinding::default()
+    }
 }
 
 #[cfg(test)]
@@ -1082,6 +1108,15 @@ impl BotDirectory {
             .filter(|id| !id.is_empty())
             .or(profile.agent_conversation_id.as_deref())
             .filter(|id| !id.is_empty())
+    }
+
+    /// The engine the live thread is actually using. A lock wins over a
+    /// candidate. Peer is returned as peer so the sidebar does not fall back
+    /// to the bot's default engine.
+    fn active_runtime_binding(&self, profile: &BotProfile) -> Option<RuntimeBinding> {
+        let id = Self::summary_conversation_id(profile)?;
+        let metadata = self.conversations.read_metadata(id).ok()?.metadata?;
+        binding_from_thread_metadata(&metadata)
     }
 
     /// Read the resolved live thread through the root-id reader without moving
@@ -1345,6 +1380,7 @@ impl BotDirectory {
             sessions,
         );
         let cursor = self.read_cursor(&workspace_id);
+        let active_runtime_binding = self.active_runtime_binding(&profile);
         let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(previous) = cache.as_deref().and_then(Option::as_ref)
             && previous.row.item.profile == profile
@@ -1352,10 +1388,13 @@ impl BotDirectory {
             && previous.cursor == cursor
             && previous.row.attention == attention
         {
-            return previous.row.clone();
+            let mut row = previous.row.clone();
+            row.item.active_runtime_binding = active_runtime_binding;
+            return row;
         }
-        let item =
+        let mut item =
             project_bot_list_item(profile, last_msg, sessions, &attention, cursor.as_deref());
+        item.active_runtime_binding = active_runtime_binding;
         let titles = sessions
             .iter()
             .filter(|s| !s.title.is_empty())
@@ -2755,6 +2794,186 @@ mod tests {
         let listed2 = directory.list(&HashMap::new());
         assert_eq!(listed2[0].state.unread, 0);
         assert_eq!(listed2[0].state.needs_you, 1);
+    }
+
+    #[test]
+    fn list_and_get_follow_the_live_thread_engine() {
+        let dir = tempdir().unwrap();
+        let profiles = BotProfileStore::new(dir.path());
+        let convs = ConversationStore::new(dir.path());
+        let at = "2026-12-08T00:00:00.000Z";
+        let seed = |workspace: &str, root: &str| {
+            convs.create_project_conversation(
+                &NewProjectConversation {
+                    id: Some(root),
+                    title: workspace,
+                    workspace_id: workspace,
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: at,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            profiles
+                .create(&CreateBotProfile {
+                    workspace_id: workspace,
+                    display_name: workspace,
+                    managed: false,
+                    agent_conversation_id: root,
+                    avatar_salt: "",
+                })
+                .unwrap();
+        };
+        let open_tail = |workspace: &str, root: &str, id: &str, candidate: &RuntimeBinding| {
+            convs.create_direct_conversation(
+                &NewProjectConversation {
+                    id: Some(id),
+                    title: id,
+                    workspace_id: workspace,
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: at,
+                },
+                root,
+                candidate,
+                None,
+            )
+            .unwrap();
+        };
+
+        seed("ws-engine-codex", "conv-codex-root");
+        open_tail(
+            "ws-engine-codex",
+            "conv-codex-root",
+            "conv-codex-tail",
+            &RuntimeBinding::default(),
+        );
+        patch_conversation(dir.path(), "conv-codex-root", |row| {
+            row["handoffDestinationId"] = json!("conv-codex-tail");
+        });
+        patch_conversation(dir.path(), "conv-codex-tail", |row| {
+            row["lockedRuntime"] = json!({
+                "kind": "codex",
+                "instanceId": "codex-default",
+                "manifestId": "codex",
+                "accountScopeFingerprint": "abc",
+                "lockedAt": at
+            });
+        });
+        profiles
+            .set_runtime_binding("ws-engine-codex", Some(RuntimeBinding::default()))
+            .unwrap();
+
+        seed("ws-engine-peer", "conv-peer-root");
+        patch_conversation(dir.path(), "conv-peer-root", |row| {
+            row["lockedRuntime"] = json!({
+                "kind": "peer",
+                "instanceId": "peer-builtin",
+                "manifestId": "peer",
+                "accountScopeFingerprint": "abc",
+                "lockedAt": at
+            });
+        });
+        profiles
+            .set_runtime_binding(
+                "ws-engine-peer",
+                Some(RuntimeBinding {
+                    kind: RuntimeKind::Codex,
+                    ..RuntimeBinding::default()
+                }),
+            )
+            .unwrap();
+
+        seed("ws-engine-cursor", "conv-cursor-root");
+        let cursor = RuntimeBinding {
+            kind: RuntimeKind::Acp,
+            instance_id: Some("cursor-default".to_owned()),
+            acp_product_id: Some("cursor".to_owned()),
+            ..RuntimeBinding::default()
+        };
+        cursor.validate().unwrap();
+        open_tail(
+            "ws-engine-cursor",
+            "conv-cursor-root",
+            "conv-cursor-live",
+            &cursor,
+        );
+        let mut cursor_profile = profiles.read("ws-engine-cursor").unwrap();
+        cursor_profile.active_conversation_id = Some("conv-cursor-live".to_owned());
+        profiles.save(cursor_profile).unwrap();
+
+        let directory = BotDirectory::new(dir.path());
+        let sessions = HashMap::new();
+        let listed = directory.list(&sessions);
+        let item = |id: &str| {
+            listed
+                .iter()
+                .find(|item| item.workspace_id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+
+        let codex = item("ws-engine-codex");
+        assert_eq!(
+            codex.profile.active_conversation_id.as_deref(),
+            Some("conv-codex-tail")
+        );
+        assert_eq!(
+            codex.profile.runtime_binding.as_ref().map(|binding| binding.kind),
+            Some(RuntimeKind::Peer)
+        );
+        let codex_engine = codex.active_runtime_binding.clone().unwrap();
+        assert_eq!(codex_engine.kind, RuntimeKind::Codex);
+        assert_eq!(codex_engine.instance_id.as_deref(), Some("codex-default"));
+        assert_eq!(
+            directory.get_bot("ws-engine-codex", &sessions).unwrap().item,
+            *codex
+        );
+
+        let peer = item("ws-engine-peer");
+        assert_eq!(
+            peer.profile.runtime_binding.as_ref().map(|binding| binding.kind),
+            Some(RuntimeKind::Codex)
+        );
+        assert_eq!(
+            peer.active_runtime_binding.as_ref().map(|binding| binding.kind),
+            Some(RuntimeKind::Peer)
+        );
+        assert_eq!(
+            directory.get_bot("ws-engine-peer", &sessions).unwrap().item,
+            *peer
+        );
+
+        let cursor_item = item("ws-engine-cursor");
+        let cursor_engine = cursor_item.active_runtime_binding.clone().unwrap();
+        assert_eq!(cursor_engine.kind, RuntimeKind::Acp);
+        assert_eq!(cursor_engine.acp_product_id.as_deref(), Some("cursor"));
+        assert_eq!(
+            directory
+                .get_bot("ws-engine-cursor", &sessions)
+                .unwrap()
+                .item,
+            *cursor_item
+        );
+    }
+
+    fn patch_conversation(home: &std::path::Path, id: &str, mut patch: impl FnMut(&mut Value)) {
+        let path = home.join("conversations/index.jsonl");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut lines = Vec::new();
+        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            if value["id"] == id {
+                patch(&mut value);
+            }
+            lines.push(value.to_string());
+        }
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
     }
 
     #[test]

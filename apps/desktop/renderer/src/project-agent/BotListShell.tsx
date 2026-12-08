@@ -11,7 +11,7 @@ import type { PageMatterRef, GroupChatView, LlmProviderConfigView } from '@peer-
 import './styles/persistent-workspace.css';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isGlobalBotProfile, type InputDraftTaskRef, type MatterRun } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type BotListItem, type InputDraftTaskRef, type MatterRun } from '@peer-agent/protocol';
 import { readBotDetails } from './state/botDetails';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
@@ -21,7 +21,8 @@ import { VersionBadge } from '../app/components/VersionBadge';
 import { UsageQuotaModal } from './usage/UsageQuotaModal';
 import { AttentionSheet } from './AttentionSheet';
 import { BotAvatar } from './BotAvatar';
-import { botAvatarRuntimeProps } from './botChannelBadge';
+import { botAvatarRuntimeProps, type BotAvatarRuntimeProps } from './botChannelBadge';
+import { useRuntimeDirectory } from '../settings/useRuntimeDirectory';
 import { BotChannelProvider } from './botChannelCatalog';
 import { ExecutorIcon, executorKindFromRuntime } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
@@ -756,9 +757,27 @@ export function BotListShell({
     searchExpanded={onOpenSearch ? undefined : showSearchInput}
     onToggle={toggleSidebar} onSearch={onOpenSearch ?? openListSearch} onBack={goBack} onForward={goForward} onCreate={openNewBot} />;
 
-  const channelFor = (profile: Parameters<typeof botAvatarRuntimeProps>[0]) => botAvatarRuntimeProps(profile, usageProviders);
+  const runtimeDirectory = useRuntimeDirectory();
+  const [liveAvatar, setLiveAvatar] = useState<{ workspaceId: string } & BotAvatarRuntimeProps | null>(null);
+  const onAvatarRuntime = useCallback((next: BotAvatarRuntimeProps) => {
+    const workspaceId = openedWorkspaceId;
+    if (!workspaceId) return;
+    setLiveAvatar(current => current?.workspaceId === workspaceId
+      && current.executorKind === next.executorKind
+      && current.runtimeManifestId === next.runtimeManifestId ? current : { workspaceId, ...next });
+  }, [openedWorkspaceId]);
+  const catalogRuntime = (item: {
+    profile: Parameters<typeof botAvatarRuntimeProps>[0];
+    activeRuntimeBinding?: BotListItem['activeRuntimeBinding'];
+  }) => botAvatarRuntimeProps(item.profile, {
+    activeRuntimeBinding: item.activeRuntimeBinding,
+    entries: runtimeDirectory.entries,
+  });
+  const headerRuntime = opened && liveAvatar?.workspaceId === opened.workspaceId
+    ? liveAvatar
+    : catalogRuntime(opened ?? { profile: { kind: 'global' } });
   return (
-    <BotChannelProvider providers={usageProviders}><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
+    <BotChannelProvider entries={runtimeDirectory.entries}><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
       className={`bot-shell${sidebarHidden ? ' is-sidebar-collapsed' : ''}`}
       data-bot-shell="open"
@@ -921,7 +940,7 @@ export function BotListShell({
                       onClick={() => openBotView(opened.workspaceId)}
                     >
                       <BotAvatar
-                        {...channelFor(opened.profile)}
+                        {...headerRuntime}
                         avatar={opened.profile.avatar}
                         label={opened.profile.displayName}
                         workspaceId={opened.workspaceId}
@@ -981,7 +1000,7 @@ export function BotListShell({
                         setDrawerMemory(current => settingsOpen && detailsVisible
                           ? closeDrawer(current) : openDrawer(current, 'general'));
                       }}>
-                      <BotAvatar {...channelFor(opened.profile)} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
+                      <BotAvatar {...headerRuntime} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
                         animate mood={openedAvatarMood} />
                       <span className="bot-main-title">{opened.profile.displayName}</span>
                     </button>
@@ -1009,6 +1028,8 @@ export function BotListShell({
             <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
               <div className="bot-main-stage-convo">
                 <BotConversation
+                  activeRuntimeBinding={opened.activeRuntimeBinding}
+                  onAvatarRuntime={onAvatarRuntime}
                   workIndex={work.index}
                   onRefreshWork={work.reload}
                   suppressWorkPanel={!!split && !matterHosted}
@@ -1190,7 +1211,7 @@ export function BotListShell({
                         >
                           <div className="bot-main-pick-top">
                             <BotAvatar
-                              {...channelFor(item.profile)} avatar={item.profile.avatar}
+                              {...catalogRuntime(item)} avatar={item.profile.avatar}
                               label={item.profile.displayName}
                               workspaceId={item.workspaceId}
                               animate={cardMood !== 'idle'}
@@ -1279,6 +1300,7 @@ export function BotListShell({
           key={opened.workspaceId}
           workspaceId={opened.workspaceId}
           profile={opened.profile}
+          activeRuntimeBinding={opened.activeRuntimeBinding}
           replayEntrance={replayDrawerEntrance}
           botBusNames={botNames}
           botBusReveal={busTimelineReveal}

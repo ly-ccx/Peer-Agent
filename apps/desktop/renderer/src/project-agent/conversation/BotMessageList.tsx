@@ -1,5 +1,4 @@
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
-import type { LlmBrandHints } from '../../app/components/llmBrand';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -42,15 +41,13 @@ import { isRetiredRecovery, agentFailurePresentation } from '../state/recoveryPr
 function messageAvatarRuntime(row: BotConversationViewRow, fallback: {
   executorKind: string;
   runtimeManifestId: string | null;
-  providerBrandHints: LlmBrandHints | null;
 }) {
   const kind = conversationRuntimeKind(row);
-  const manifest = conversationRuntimeManifestId(row);
   if (!kind) return fallback;
+  const manifest = conversationRuntimeManifestId(row);
   return {
     executorKind: executorKindFromRuntime(kind, manifest),
-    runtimeManifestId: manifest,
-    providerBrandHints: kind === 'peer' ? fallback.providerBrandHints : null,
+    runtimeManifestId: kind === 'peer' ? null : manifest,
   };
 }
 
@@ -64,7 +61,6 @@ export function BotMessageList({
   avatarMood,
   executorKind = 'peer',
   runtimeManifestId = null,
-  providerBrandHints = null,
   rows,
   ready, locateMessage,
   hasOlder = false,
@@ -104,7 +100,6 @@ export function BotMessageList({
   readonly avatarMood: BotAvatarMood;
   readonly executorKind?: string;
   readonly runtimeManifestId?: string | null;
-  readonly providerBrandHints?: LlmBrandHints | null;
   readonly rows: readonly BotConversationViewRow[];
   readonly ready: boolean;
   readonly locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean>;
@@ -236,7 +231,7 @@ export function BotMessageList({
       {rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
-            executorKind={executorKind} runtimeManifestId={runtimeManifestId} providerBrandHints={providerBrandHints} />
+            executorKind={executorKind} runtimeManifestId={runtimeManifestId} />
           <p className={ready ? undefined : 'bot-reading-shimmer'}>{i18n.t(ready ? 'projectAgent.chat.empty' : 'projectAgent.chat.loading')}</p>
         </div>
       ) : null}
@@ -249,7 +244,7 @@ export function BotMessageList({
             && row.message.kind === 'user_input' && (['sending', 'received'].includes(row.message.pending ?? '') || followingNewInput)}
           className={`bot-thread-row${row.type === 'message' && isRetiredRecovery(row.message.cards) && !row.narration?.length ? ' is-recovery-history' : ''}`}>
         {conversationRowShowsAuthor(row) ? (
-          <div className="bot-message-author"><BotAvatar {...messageAvatarRuntime(row, { executorKind, runtimeManifestId, providerBrandHints })} avatar={avatar} label={label} workspaceId={workspaceId}
+          <div className="bot-message-author"><BotAvatar {...messageAvatarRuntime(row, { executorKind, runtimeManifestId })} avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
         ) : null}
         {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
@@ -312,7 +307,6 @@ export function BotMessageList({
             avatarMood={avatarMood}
             executorKind={executorKind}
             runtimeManifestId={runtimeManifestId}
-            providerBrandHints={providerBrandHints}
             i18n={i18n}
           />
         ) : (
@@ -369,7 +363,6 @@ function SystemCard({
   avatarMood,
   executorKind = 'peer',
   runtimeManifestId = null,
-  providerBrandHints = null,
   i18n,
 }: {
   readonly actionsReady: boolean;
@@ -391,7 +384,6 @@ function SystemCard({
   readonly avatarMood: BotAvatarMood;
   readonly executorKind?: string;
   readonly runtimeManifestId?: string | null;
-  readonly providerBrandHints?: LlmBrandHints | null;
   readonly i18n: I18nRuntime;
 }) {
   const cards = message.cards.length > 0
@@ -401,7 +393,7 @@ function SystemCard({
   return (
     <div className={`bot-system${welcome ? ' bot-system-welcome' : ''}${highlighted ? ' is-anchored' : ''}`} id={`bot-msg-${message.id}`}>
       {welcome ? <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
-        executorKind={executorKind} runtimeManifestId={runtimeManifestId} providerBrandHints={providerBrandHints} /> : null}
+        executorKind={executorKind} runtimeManifestId={runtimeManifestId} /> : null}
       <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} />
       <BotNarration segments={narration} live={isActivityRunning(activity ?? null)} />
       {retired ? <RecoveryHistory messageKey={agentFailurePresentation(cards[0]).messageKey} createdAt={message.createdAt} highlighted={highlighted} i18n={i18n} onOpenDetails={onOpenDetails} />

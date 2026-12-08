@@ -18,11 +18,6 @@ function loadAvatar(imageData: unknown = null) {
     react: { useEffect() {}, useState: () => [imageData] },
     'react/jsx-runtime': jsxRuntime,
     '../clientApi': {},
-    '../app/components/LlmBrandIcon': {
-      LlmBrandIcon: (props: { className?: string; channelId?: string }) => jsxRuntime.jsx('img', {
-        className: props.className, 'data-brand-channel': props.channelId, alt: '',
-      }),
-    },
     './botChannelBadge': channelBadge,
     './styles/bot-avatar-badge.css': {},
     './ExecutorIcon': {
@@ -138,13 +133,26 @@ test('channel badges sit on the top-right sky opening and leave the bottom-right
   assert.match(codex, /data-runtime-brand="codex"/);
   assert.equal(codex.includes('bot-avatar-executor'), false);
   assert.match(codex, /d="M4 102 C2 64 16 32 50 32/);
-  const deepseek = renderToStaticMarkup(BotAvatar({
-    workspaceId, label, avatar,
-    providerBrandHints: { channelId: 'deepseek', baseUrl: 'https://api.deepseek.com' },
+  const peerCore = renderToStaticMarkup(BotAvatar({
+    workspaceId, label, avatar, executorKind: 'peer', runtimeManifestId: null,
   }));
-  assert.match(deepseek, /bot-avatar-channel-badge is-raster/);
-  assert.match(deepseek, /data-channel-badge="deepseek"/);
-  assert.match(deepseek, /data-badge-corner="top-right"/);
+  assert.equal(peerCore.includes('data-badge-corner'), false);
+  assert.equal(peerCore.includes('llm-brand'), false);
+  for (const engine of [
+    ['claude-code', 'claude_code'],
+    ['opencode', 'opencode'],
+    ['cursor', 'cursor'],
+    ['github-copilot-cli', 'github-copilot-cli'],
+    ['antigravity-acp', 'antigravity-acp'],
+  ]) {
+    const markup = renderToStaticMarkup(BotAvatar({
+      workspaceId, label, avatar, executorKind: engine[0], runtimeManifestId: engine[1],
+    }));
+    assert.match(markup, /data-badge-corner="top-right"/);
+    assert.match(markup, new RegExp(`data-channel-badge="${engine[1]}"`));
+    assert.equal(markup.includes('is-raster'), false);
+    assert.equal(markup.includes('llm-brand'), false);
+  }
   const badge = read('./styles/bot-avatar-badge.css');
   assert.match(badge, /\.bot-avatar-channel-badge\s*\{[^}]*top:\s*-3px;[^}]*right:\s*-3px;/);
   assert.equal(/bottom:\s*0/.test(badge), false);

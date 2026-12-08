@@ -3,7 +3,7 @@ import { BotAvatar } from '../BotAvatar';
 import { useBotAvatarRuntime } from '../botChannelCatalog';
 
 function MemberAvatar({ item }: { readonly item: BotListItem }) {
-  const runtime = useBotAvatarRuntime(item.profile);
+  const runtime = useBotAvatarRuntime(item.profile, item.activeRuntimeBinding);
   return (
     <BotAvatar
       {...runtime}

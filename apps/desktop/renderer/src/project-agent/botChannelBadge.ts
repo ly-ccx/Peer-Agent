@@ -1,46 +1,42 @@
-import type { LlmProviderConfigView, ProjectModelPolicy, RuntimeBinding } from '@peer-agent/protocol';
-import { resolveLlmBrand, type LlmBrandHints, type LlmBrandId } from '../app/components/llmBrand.ts';
-import { executorKindFromRuntime, resolveRuntimeBrandId } from './runtimeBrandCatalog.ts';
-
-/** Model channels whose official mark already lives in the ACP registry. */
-const PROVIDER_VECTOR: Readonly<Partial<Record<LlmBrandId, string>>> = {
-  openai: 'codex-acp',
-  anthropic: 'claude-acp',
-  google: 'gemini',
-  xai: 'grok-build',
-  kimi: 'kimi',
-  moonshot: 'kimi',
-  qwen: 'qwen-code',
-  zhipu: 'glm-acp-agent',
-  minimax: 'minimax-code',
-  opencode: 'opencode',
-};
-
-/** Channels that ship as the provider's official bitmap rather than a registry SVG. */
-const PROVIDER_RASTER = new Set<LlmBrandId>([
-  'deepseek',
-  'openrouter',
-  'volcengine',
-  'bailian',
-  'xiaomi',
-  'meta',
-  'mistral',
-]);
-
-export type ChannelProviderHint = Pick<LlmProviderConfigView,
-  'id' | 'provider' | 'name' | 'model' | 'baseUrl' | 'isDefault' | 'enabled' | 'apiKeyConfigured'> & {
-  readonly channelId?: LlmProviderConfigView['channelId'];
-  readonly serviceTemplateId?: string;
-};
+import {
+  isGlobalBotProfile,
+  type LockedConversationRuntime,
+  type RuntimeBinding,
+  type RuntimeKind,
+} from '@peer-agent/protocol';
+import { executorKindFromRuntime } from './runtimeBrandCatalog.ts';
 
 export interface BotChannelProfile {
+  readonly kind?: 'project' | 'global';
   readonly runtimeBinding?: RuntimeBinding | null;
-  readonly modelPolicy?: ProjectModelPolicy | null;
 }
 
-export type BotChannelBadgeDecision =
-  | { readonly kind: 'engine'; readonly manifestId: string; readonly executorKind: string }
-  | { readonly kind: 'raster'; readonly brand: LlmBrandId; readonly hints: LlmBrandHints };
+/** A configured runtime row, used only to recover an ACP product id from an instance id. */
+export interface RuntimeBrandSource {
+  readonly manifest: { readonly id: string };
+  readonly instance: { readonly instanceId: string };
+}
+
+export interface BotAvatarRuntimeProps {
+  readonly executorKind: string;
+  readonly runtimeManifestId: string | null;
+}
+
+export interface BotAvatarRuntimeSource {
+  /** Engine of the bot's live direct thread. Wins over the profile default. */
+  readonly activeRuntimeBinding?: RuntimeBinding | null;
+  /** Engine locked on the thread currently on screen. */
+  readonly lockedRuntime?: Pick<LockedConversationRuntime, 'kind' | 'instanceId' | 'manifestId'> | null;
+  /** Capsule selection, or the engine chosen for a still-empty thread. */
+  readonly draftBinding?: RuntimeBinding | null;
+  readonly entries?: readonly RuntimeBrandSource[] | null;
+}
+
+export type BotChannelBadgeDecision = {
+  readonly kind: 'engine';
+  readonly manifestId: string;
+  readonly executorKind: string;
+};
 
 export function runtimeManifestIdFromBinding(binding?: RuntimeBinding | null): string | null {
   if (!binding?.kind || binding.kind === 'peer') return null;
@@ -48,80 +44,82 @@ export function runtimeManifestIdFromBinding(binding?: RuntimeBinding | null): s
   return binding.kind;
 }
 
-function usableProvider(provider: ChannelProviderHint) {
-  return provider.enabled !== false && provider.apiKeyConfigured !== false;
+function productIdFor(
+  kind: RuntimeKind | string | null | undefined,
+  productId: string | null | undefined,
+  instanceId: string | null | undefined,
+  entries?: readonly RuntimeBrandSource[] | null,
+): string | undefined {
+  if (kind !== 'acp') return productId || undefined;
+  if (productId) return productId;
+  return entries?.find(entry => entry.instance.instanceId === instanceId)?.manifest.id;
 }
 
-function hintsFromProvider(provider: ChannelProviderHint): LlmBrandHints {
+function propsForBinding(
+  binding: RuntimeBinding | null | undefined,
+  entries?: readonly RuntimeBrandSource[] | null,
+): BotAvatarRuntimeProps | null {
+  if (!binding?.kind) return null;
+  const acpProductId = productIdFor(binding.kind, binding.acpProductId, binding.instanceId, entries);
+  const resolved = binding.kind === 'acp' && acpProductId && acpProductId !== binding.acpProductId
+    ? { ...binding, acpProductId }
+    : binding;
   return {
-    brand: provider.provider,
-    channelId: provider.channelId,
-    providerName: provider.name,
-    serviceTemplateId: provider.serviceTemplateId,
-    modelId: provider.model,
-    baseUrl: provider.baseUrl,
+    executorKind: executorKindFromRuntime(resolved.kind, resolved.kind === 'acp' ? acpProductId : resolved.acpProductId),
+    runtimeManifestId: runtimeManifestIdFromBinding(resolved),
   };
 }
 
-/** Peer Core wears the active model channel. An unbound bot wears nothing. */
-export function providerBrandHintsForProfile(
-  profile: BotChannelProfile | null | undefined,
-  providers: readonly ChannelProviderHint[] | null | undefined,
-): LlmBrandHints | null {
-  const binding = profile?.runtimeBinding;
-  if (binding?.kind && binding.kind !== 'peer') return null;
-  const fixed = profile?.modelPolicy?.overrides?.project_agent;
-  const fixedId = fixed?.mode === 'fixed' ? fixed.modelProviderId : undefined;
-  const list = providers ?? [];
-  const match = fixedId
-    ? list.find(provider => provider.id === fixedId || provider.model === fixedId)
-    : undefined;
-  if (match) return hintsFromProvider(match);
-  if (fixedId) return { modelId: fixedId, channelId: fixedId };
-  const usable = list.filter(usableProvider);
-  const chosen = usable.find(provider => provider.isDefault) ?? (usable.length === 1 ? usable[0] : undefined);
-  return chosen ? hintsFromProvider(chosen) : null;
+function bindingFromLocked(
+  locked: BotAvatarRuntimeSource['lockedRuntime'],
+  entries?: readonly RuntimeBrandSource[] | null,
+): RuntimeBinding | null {
+  if (!locked?.kind) return null;
+  const acpProductId = productIdFor(locked.kind, locked.kind === 'acp' ? locked.manifestId : undefined, locked.instanceId, entries);
+  return {
+    kind: locked.kind,
+    instanceId: locked.instanceId,
+    ...(acpProductId ? { acpProductId } : {}),
+  };
 }
 
+const PEER_AVATAR: BotAvatarRuntimeProps = { executorKind: 'peer', runtimeManifestId: null };
+
+/**
+ * The cat wears the execution engine that is actually in front of the user.
+ * A locked thread wins, then a draft selection, then the live thread, then the
+ * bot's default. Peer Core and the global Peer bot stay unmarked.
+ */
 export function botAvatarRuntimeProps(
   profile: BotChannelProfile | null | undefined,
-  providers?: readonly ChannelProviderHint[] | null,
-) {
-  const binding = profile?.runtimeBinding;
-  return {
-    executorKind: executorKindFromRuntime(binding?.kind, binding?.acpProductId),
-    runtimeManifestId: runtimeManifestIdFromBinding(binding),
-    providerBrandHints: providerBrandHintsForProfile(profile, providers),
-  };
-}
-
-function hinted(hints: LlmBrandHints | null | undefined) {
-  if (!hints) return false;
-  return [hints.brand, hints.channelId, hints.providerName, hints.serviceTemplateId, hints.modelId, hints.baseUrl]
-    .some(value => typeof value === 'string' && value.trim().length > 0);
+  source?: BotAvatarRuntimeSource | null,
+): BotAvatarRuntimeProps {
+  if (isGlobalBotProfile(profile)) return PEER_AVATAR;
+  const entries = source?.entries;
+  const candidates = [
+    bindingFromLocked(source?.lockedRuntime, entries),
+    source?.draftBinding,
+    source?.activeRuntimeBinding,
+    profile?.runtimeBinding,
+  ];
+  for (const binding of candidates) {
+    const props = propsForBinding(binding, entries);
+    if (props) return props;
+  }
+  return PEER_AVATAR;
 }
 
 /**
- * External engines wear their registry mark. Peer Core wears the model channel,
- * and only when that channel is actually connected.
+ * External engines wear their official mark. Peer Core stays blank:
+ * model-provider logos never stand in for an execution engine.
  */
 export function resolveBotChannelBadge(input: {
   readonly executorKind?: string | null;
   readonly runtimeManifestId?: string | null;
-  readonly providerBrandHints?: LlmBrandHints | null;
 }): BotChannelBadgeDecision | null {
   const executorKind = input.executorKind || 'peer';
   const manifestId = input.runtimeManifestId || null;
   const external = executorKind !== 'peer' || Boolean(manifestId && manifestId !== 'peer');
-  if (external) {
-    return { kind: 'engine', manifestId: manifestId || executorKind, executorKind };
-  }
-  if (!hinted(input.providerBrandHints)) return null;
-  const hints = input.providerBrandHints!;
-  const brand = resolveLlmBrand(hints);
-  if (brand === 'unknown') return null;
-  const vector = PROVIDER_VECTOR[brand];
-  if (vector && resolveRuntimeBrandId(vector)) return { kind: 'engine', manifestId: vector, executorKind: 'peer' };
-  if (PROVIDER_RASTER.has(brand)) return { kind: 'raster', brand, hints };
-  return null;
+  if (!external) return null;
+  return { kind: 'engine', manifestId: manifestId || executorKind, executorKind };
 }

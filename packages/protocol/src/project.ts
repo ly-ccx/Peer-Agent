@@ -386,6 +386,8 @@ export interface BotListItem {
   readonly activeSessions?: readonly BotListSession[];
   readonly activeSessionTotal?: number;
   readonly historySessionTotal?: number;
+  /** Engine of the live direct thread. Absent until that thread chooses one. */
+  readonly activeRuntimeBinding?: RuntimeBinding;
 }
 
 export interface BotListFilter {
