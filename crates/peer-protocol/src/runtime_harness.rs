@@ -85,6 +85,8 @@ pub struct DelegatedTaskContract {
     pub turn_budget: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_spec: Option<WorkerRuntimeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

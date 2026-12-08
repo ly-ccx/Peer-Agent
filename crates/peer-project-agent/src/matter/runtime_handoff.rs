@@ -1,4 +1,4 @@
-use super::*;
+use super::{spec_files, *};
 use crate::{NativeProjectHost, SpawnSessionRequest};
 use peer_protocol::{
     ConversationDispatchPhase, ConversationExecutionPhase,
@@ -206,7 +206,12 @@ impl MatterService {
         let instruction = input.instruction.as_deref().unwrap_or(
             "Continue the Matter using the settled handoff facts. Preserve existing effects and carry out the remaining work.",
         );
-        validate_text(instruction, 3000)?;
+        spec_files::validate_artifact_text(instruction, "instruction")?;
+        let current = self.read(scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        let spec_path =
+            spec_files::publish_spec(&self.home, scope, &current, instruction)?.relative_path;
         if !peer_runtime::context_handoff::admits_handoff_text(instruction) {
             return Err(MatterError::Rejected("HANDOFF_INSTRUCTION_UNAVAILABLE"));
         }
@@ -313,10 +318,10 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: format!("Matter goal: {}\n\n{instruction}", pack.current_goal)
-                        .chars()
-                        .take(4000)
-                        .collect(),
+                    brief: spec_files::bounded_handoff_text(
+                        &format!("Matter goal: {}\n\n{instruction}", pack.current_goal),
+                        &spec_path,
+                    ),
                     kind: if read_only { "research" } else { "code" }.into(),
                     read_only,
                     resource_tags: Vec::new(),

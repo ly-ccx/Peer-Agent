@@ -12914,7 +12914,7 @@ async fn adr143_three_questions_with_progress_and_guard_fallback_leave_technical
             sse_tool_call(
                 "immediate",
                 "request_parent_input",
-                &json!({"question":"One more clarification"}),
+                &json!({"question":"Which format?"}),
             )
         }),
     ]);

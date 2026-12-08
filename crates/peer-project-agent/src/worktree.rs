@@ -14,6 +14,7 @@ use peer_store::{
 mod commit_provider;
 mod hook_scan;
 mod lifecycle;
+mod structured_diff;
 pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
 pub(crate) use hook_scan::scan_handoff;
 pub(crate) use lifecycle::{CleanupIntent, DeliverySnapshot, MergeIntent};
@@ -25,6 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+pub use structured_diff::{DiffFileEntry, StructuredWorktreeDiff};
 
 mod recovery;
 
@@ -750,6 +752,15 @@ pub struct GoalWorktreeAdapter {
 }
 
 impl GoalWorktreeAdapter {
+    pub fn collect_structured_diff(
+        &self,
+        worktree_path: &Path,
+        base_sha: &str,
+    ) -> StructuredWorktreeDiff {
+        let _adapter = self;
+        structured_diff::collect(worktree_path, base_sha)
+    }
+
     pub fn new(data_home: impl AsRef<Path>, branch_prefix: Option<&str>) -> Self {
         let prefix = branch_prefix
             .map(str::trim)

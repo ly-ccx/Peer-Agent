@@ -55,6 +55,8 @@ pub struct ParentQuestionPayload {
     pub options: Vec<CoordinationOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<CoordinationArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -154,6 +154,7 @@ impl SessionSupervisor {
                 session_id: session.to_owned(),
                 plan_id: Some(plan_id.to_owned()),
                 read_only,
+                matter_id: origin["matterId"].as_str().map(str::to_owned),
                 ..Default::default()
             })
             .with_verified_delivery_scope(cwd, plan_id)?;

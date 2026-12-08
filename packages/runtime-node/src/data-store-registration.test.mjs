@@ -6,6 +6,14 @@ test('remote binding identity and project input receipts stay device-scoped',()=
   assert.equal(DATA_STORE_ENTRIES.projectRuntime.scope,'device');
 });
 
+test('Matter artifact files stay on the device next to the Matter database', () => {
+  assert.deepEqual(DATA_STORE_ENTRIES.matterFiles, {
+    rel: 'project-runtime/matters',
+    kind: 'dir',
+    scope: 'device',
+  });
+});
+
 test('Matter SQLite and sidecars are local device entries', () => {
   for (const [key, suffix] of [['matters', ''], ['mattersWal', '-wal'], ['mattersShm', '-shm']]) {
     assert.deepEqual(DATA_STORE_ENTRIES[key], {

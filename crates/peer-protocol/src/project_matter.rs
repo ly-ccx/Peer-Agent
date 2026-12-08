@@ -155,3 +155,223 @@ pub struct MatterPullRequestLink {
     pub review_id: String,
     pub evidence_ref: String,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterLifecycleState {
+    Queued,
+    Working,
+    WaitingInput,
+    InReview,
+    Done,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterWaitingOn {
+    ParentBot,
+    Owner,
+    External,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterArtifactPointer {
+    pub kind: String,
+    pub relative_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterDiffSummary {
+    pub diff_status: String,
+    pub files_changed: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterEventEntry {
+    pub matter_id: String,
+    pub seq: i64,
+    pub event_id: String,
+    pub kind: String,
+    pub author_role: String,
+    pub author_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_event_id: Option<String>,
+    pub blocking: bool,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub payload_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    pub created_at: String,
+}
+
+/// Single authority for list and detail. Stored `status` stays the five-value
+/// dossier status; this projection adds who the Matter is waiting on.
+pub fn derive_matter_lifecycle(
+    doc: &serde_json::Value,
+    runs: &[serde_json::Value],
+    open_events: &[serde_json::Value],
+) -> (MatterLifecycleState, Option<MatterWaitingOn>) {
+    let status = doc["status"].as_str().unwrap_or("pending");
+    if status == "cancelled" {
+        return (MatterLifecycleState::Cancelled, None);
+    }
+    if status == "delivered" {
+        return (MatterLifecycleState::Done, None);
+    }
+    if let Some(waiting) = waiting_from_events(open_events) {
+        return (MatterLifecycleState::WaitingInput, Some(waiting));
+    }
+    if doc["needsYou"] == true || unresolved_owner_decision(doc) {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(MatterWaitingOn::Owner),
+        );
+    }
+    if status == "waiting" {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(waiting_from_source(doc)),
+        );
+    }
+    let latest = runs.first();
+    if latest.and_then(|run| run["hostStatus"].as_str()) == Some("result_ready") {
+        return (MatterLifecycleState::InReview, None);
+    }
+    let run_state = latest.and_then(|run| run["state"].as_str());
+    if status == "in_progress"
+        || matches!(run_state, Some("running" | "queued"))
+        || matches!(
+            latest.and_then(|run| run["hostStatus"].as_str()),
+            Some("running" | "failed" | "verification_failed" | "blocked")
+        )
+    {
+        return (MatterLifecycleState::Working, None);
+    }
+    (MatterLifecycleState::Queued, None)
+}
+
+fn unresolved_owner_decision(doc: &serde_json::Value) -> bool {
+    let decision = &doc["needsYouDecision"];
+    decision.is_object()
+        && decision
+            .get("resolvedAt")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        && !decision
+            .get("resolution")
+            .is_some_and(|value| !value.is_null())
+}
+
+fn waiting_from_source(doc: &serde_json::Value) -> MatterWaitingOn {
+    match doc["waiting"]["source"]["kind"].as_str() {
+        Some("user_decision" | "host_approval") => MatterWaitingOn::Owner,
+        Some("worker_coordination") => MatterWaitingOn::ParentBot,
+        _ => MatterWaitingOn::External,
+    }
+}
+
+fn waiting_from_events(events: &[serde_json::Value]) -> Option<MatterWaitingOn> {
+    let mut ordered: Vec<&serde_json::Value> = events.iter().collect();
+    ordered.sort_by_key(|event| std::cmp::Reverse(event["seq"].as_i64().unwrap_or(0)));
+    ordered.into_iter().find_map(|event| {
+        if event.get("blocking").and_then(serde_json::Value::as_bool) == Some(false) {
+            return None;
+        }
+        match event["kind"].as_str() {
+            Some("needs_you") => Some(MatterWaitingOn::Owner),
+            Some("question" | "revision_request") => Some(MatterWaitingOn::ParentBot),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn six_states_and_waiting_on_share_one_derivation() {
+        let pending = json!({"status":"pending","needsYou":false});
+        assert_eq!(
+            derive_matter_lifecycle(&pending, &[], &[]),
+            (MatterLifecycleState::Queued, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(&json!({"status":"in_progress"}), &[], &[]),
+            (MatterLifecycleState::Working, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(&pending, &[json!({"hostStatus":"result_ready"})], &[]),
+            (MatterLifecycleState::InReview, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(&json!({"status":"delivered"}), &[], &[]),
+            (MatterLifecycleState::Done, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(&json!({"status":"cancelled"}), &[], &[]),
+            (MatterLifecycleState::Cancelled, None)
+        );
+        assert_eq!(
+            derive_matter_lifecycle(&json!({"status":"pending","needsYou":true}), &[], &[]),
+            (
+                MatterLifecycleState::WaitingInput,
+                Some(MatterWaitingOn::Owner)
+            )
+        );
+        assert_eq!(
+            derive_matter_lifecycle(
+                &json!({"status":"waiting","waiting":{"source":{"kind":"worker_coordination"}}}),
+                &[],
+                &[]
+            ),
+            (
+                MatterLifecycleState::WaitingInput,
+                Some(MatterWaitingOn::ParentBot)
+            )
+        );
+        assert_eq!(
+            derive_matter_lifecycle(
+                &json!({"status":"waiting","waiting":{"source":{"kind":"external"}}}),
+                &[],
+                &[]
+            ),
+            (
+                MatterLifecycleState::WaitingInput,
+                Some(MatterWaitingOn::External)
+            )
+        );
+        assert_eq!(
+            derive_matter_lifecycle(
+                &json!({"status":"in_progress"}),
+                &[json!({"hostStatus":"running"})],
+                &[json!({"kind":"question","blocking":true,"seq":2})]
+            ),
+            (
+                MatterLifecycleState::WaitingInput,
+                Some(MatterWaitingOn::ParentBot)
+            )
+        );
+    }
+}

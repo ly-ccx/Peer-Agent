@@ -3204,6 +3204,24 @@ fn execute_project_capability(
                             )
                             .into();
                         }
+                        crate::matter::MatterError::ArtifactTooLarge {
+                            field,
+                            bytes,
+                            limit,
+                        } => {
+                            return CapFailure {
+                                err: ProjectError::new(
+                                    "matter_artifact_too_large",
+                                    format!("{field} is {bytes} bytes; limit is {limit}"),
+                                ),
+                                extra: Some(json!({
+                                    "recoverable": true,
+                                    "field": field,
+                                    "bytes": bytes,
+                                    "limit": limit,
+                                })),
+                            };
+                        }
                         crate::matter::MatterError::Rejected(code) => code,
                         crate::matter::MatterError::Store(
                             peer_store::matter::MatterStoreError::RevisionConflict { .. },
@@ -3361,14 +3379,32 @@ fn execute_project_capability(
                 };
                 let ev_total = report.evidence_refs.len();
                 let ev_refs: Vec<&String> = report.evidence_refs.iter().take(12).collect();
-                let worker_out: String = if report.worker_output.chars().count() > 3800 {
-                    let head: String = report.worker_output.chars().take(3800).collect();
-                    format!(
-                        "{head}\n…[truncated; total {} chars]",
-                        report.worker_output.chars().count()
+                let report_detail = args["detail"].as_str() == Some("report");
+                let (worker_out, output_page) = if report_detail {
+                    let offset = args["offset"].as_u64().unwrap_or(0);
+                    let max_chars = args["maxChars"].as_u64().unwrap_or(8_000);
+                    let (text, total, truncated) =
+                        crate::matter::page_report(&report.worker_output, offset, max_chars);
+                    (
+                        text,
+                        Some(json!({
+                            "offset": offset,
+                            "maxChars": max_chars.clamp(1, 32_000),
+                            "totalChars": total,
+                            "truncated": truncated,
+                        })),
+                    )
+                } else if report.worker_output.chars().count() > 3_800 {
+                    let head: String = report.worker_output.chars().take(3_800).collect();
+                    let path = report.report_path.as_deref().unwrap_or("report.md");
+                    (
+                        format!(
+                            "{head}\n…[preview only, not the complete worker output. Read `{path}` with get_session detail=report, offset, and maxChars.]"
+                        ),
+                        None,
                     )
                 } else {
-                    report.worker_output.clone()
+                    (report.worker_output.clone(), None)
                 };
                 let mut compact_report = json!({
                     "taskBrief": brief_preview,
@@ -3377,7 +3413,14 @@ fn execute_project_capability(
                     "verdictOutcome": report.verdict_outcome,
                     "independentVerifier": report.independent_verifier,
                     "workerOutput": worker_out,
+                    "reportPath": report.report_path,
+                    "reportBytes": report.report_bytes,
+                    "diffPath": report.diff_path,
+                    "diffSummary": report.diff_summary,
                 });
+                if let Some(page) = output_page {
+                    compact_report["outputPage"] = page;
+                }
                 if let Ok(plan) =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)
                 {

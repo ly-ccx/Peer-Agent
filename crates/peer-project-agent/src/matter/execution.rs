@@ -1,4 +1,4 @@
-use super::*;
+use super::{spec_files, *};
 use crate::{SessionSupervisor, WorkSessionReport};
 
 pub(super) struct DeliveryFact {
@@ -430,7 +430,7 @@ impl MatterService {
         versions: MatterVersions,
         request: Dispatch,
     ) -> Result<MatterCommit> {
-        validate_text(&request.instruction, 3000)?;
+        spec_files::validate_artifact_text(&request.instruction, "instruction")?;
         if request.session_id.is_some() != request.expected_epoch.is_some()
             || crate::bot_bus::validate_tags(&request.resource_tags).is_err()
             || request.required_capabilities.len() > 24
@@ -486,6 +486,12 @@ impl MatterService {
         if anchors.is_empty() {
             return Err(MatterError::Rejected("CURRENT_USER_REQUIRED"));
         }
+        let current = self.read(op.scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        let spec_path =
+            spec_files::publish_spec(&self.home, op.scope, &current, &request.instruction)?
+                .relative_path;
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
@@ -617,7 +623,7 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: worker_brief(&doc, &request.instruction),
+                    brief: worker_brief(&doc, &request.instruction, Some(&spec_path)),
                     kind: if request.execution_mode == ExecutionMode::ReadOnlyResearch {
                         "research"
                     } else {
@@ -785,13 +791,11 @@ pub(super) fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
         .as_str()
 }
 
-pub(super) fn worker_brief(doc: &Value, instruction: &str) -> String {
-    let text = format!(
-        "Matter goal: {}\nConstraints: {}\n\n{instruction}",
-        doc["goal"].as_str().unwrap_or_default(),
-        doc["constraints"]
-    );
-    text.chars().take(4000).collect()
+pub(super) fn worker_brief(doc: &Value, instruction: &str, spec_path: Option<&str>) -> String {
+    spec_files::bounded_handoff_text(
+        &spec_files::render_matter_spec(doc, instruction),
+        spec_path.unwrap_or("spec.md"),
+    )
 }
 
 pub(super) fn run_fact(

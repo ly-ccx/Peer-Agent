@@ -110,7 +110,19 @@ fn row_summary(read: Option<&MatterRead<'_>>, doc: &Value) -> Result<Value> {
         Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
         _ => (0, None),
     };
-    Ok(json!({
+    let events = read
+        .filter(|_| !id.is_empty())
+        .map(|read| read.open_collaboration_events(id))
+        .transpose()?
+        .unwrap_or_default();
+    let runs = latest_host_status
+        .as_ref()
+        .map(|status| json!({"hostStatus": status}))
+        .into_iter()
+        .collect::<Vec<_>>();
+    let (lifecycle, waiting_on) =
+        peer_protocol::project_matter::derive_matter_lifecycle(doc, &runs, &events);
+    let mut summary = json!({
         "matterId": doc["matterId"], "number":doc["number"], "title":doc["title"],
         "revision":doc["revision"], "briefRevision":doc["briefRevision"],
         "status":doc["status"], "needsYou":doc["needsYou"],
@@ -120,7 +132,12 @@ fn row_summary(read: Option<&MatterRead<'_>>, doc: &Value) -> Result<Value> {
         "pendingDecision": unresolved_decision(doc),
         "runCount": run_count,
         "latestRunHostStatus": latest_host_status,
-    }))
+        "lifecycleState": lifecycle,
+    });
+    if let Some(waiting) = waiting_on {
+        summary["waitingOn"] = json!(waiting);
+    }
+    Ok(summary)
 }
 
 impl MatterService {
@@ -240,7 +257,8 @@ impl MatterService {
             let last = read.last_activity_seq(&id)?;
             let activity_page = self.read_activity_page(read, &doc, page, activity_limit, last)?;
             self.project_effective_review(read, &mut doc);
-            self.project_document(&mut doc, &runs)?;
+            let open_events = read.open_collaboration_events(&id)?;
+            self.project_document(&mut doc, &runs, &open_events)?;
             Ok(json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
@@ -354,7 +372,12 @@ impl MatterService {
         }))
     }
 
-    fn project_document(&self, doc: &mut Value, runs: &[Value]) -> Result<()> {
+    fn project_document(
+        &self,
+        doc: &mut Value,
+        runs: &[Value],
+        open_events: &[Value],
+    ) -> Result<()> {
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
         let id = matter_id(doc)?;
         let parent = crate::BotProfileStore::new(&self.home)
@@ -421,6 +444,15 @@ impl MatterService {
             if let Some(fields) = doc.as_object_mut() {
                 fields.remove("externalLinks");
                 fields.remove("waitingOn");
+            }
+        }
+        let (lifecycle, waiting_on) =
+            peer_protocol::project_matter::derive_matter_lifecycle(doc, runs, open_events);
+        doc["lifecycleState"] = json!(lifecycle);
+        match waiting_on {
+            Some(waiting) => doc["waitingOn"] = json!(waiting),
+            None => {
+                doc.as_object_mut().map(|fields| fields.remove("waitingOn"));
             }
         }
         Ok(())

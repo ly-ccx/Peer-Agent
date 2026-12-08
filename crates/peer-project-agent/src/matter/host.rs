@@ -14,6 +14,17 @@ impl MatterError {
                     json!({"closingBlockers":blockers}).to_string(),
                 );
             }
+            Self::ArtifactTooLarge {
+                field,
+                bytes,
+                limit,
+            } => {
+                return ProjectError::new(
+                    "matter_artifact_too_large",
+                    json!({"recoverable": true, "field": field, "bytes": bytes, "limit": limit})
+                        .to_string(),
+                );
+            }
             Self::Rejected(code) => code,
             Self::Store(MatterStoreError::ErasurePending) => "MATTER_ERASURE_PENDING",
             Self::Store(MatterStoreError::Schema { .. }) => "MATTER_SCHEMA_UNSUPPORTED",

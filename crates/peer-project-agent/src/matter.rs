@@ -20,6 +20,8 @@ pub use ledger::CloseInput;
 mod deliverables;
 mod execution;
 mod file_resources;
+mod spec_files;
+pub(crate) use spec_files::{hydrate_worker_output, page_report, record_worker_delivery};
 mod runtime_handoff;
 pub use runtime_handoff::RuntimeHandoffInput;
 mod host;
@@ -42,6 +44,11 @@ const MAX_TEXT: usize = 4096;
 pub enum MatterError {
     Store(MatterStoreError),
     Rejected(&'static str),
+    ArtifactTooLarge {
+        field: &'static str,
+        bytes: u64,
+        limit: u64,
+    },
     ClosingBlocked(Vec<MatterClosingBlocker>),
     RuntimeRejected(crate::ProjectError),
 }
@@ -646,7 +653,7 @@ impl MatterService {
         } else {
             json!(["create", brief, origin])
         };
-        self.mutate(op, &fingerprint, |tx| {
+        let commit = self.mutate(op, &fingerprint, |tx| {
             if let Actor::MainBot(source) = op.actor
                 && let Some(existing) = find_duplicate(tx, &brief, source, group_origin)?
             {
@@ -673,7 +680,20 @@ impl MatterService {
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
             Ok(receipt(&doc, &activity))
-        })
+        })?;
+        self.publish_committed_spec(op.scope, &commit)?;
+        Ok(commit)
+    }
+
+    fn publish_committed_spec(&self, scope: &str, commit: &MatterCommit) -> Result<()> {
+        let Some(id) = commit.receipt["matterId"].as_str() else {
+            return Ok(());
+        };
+        let doc = self.read(scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        spec_files::publish_spec(&self.home, scope, &doc, "")?;
+        Ok(())
     }
 
     pub fn update_user(
@@ -764,7 +784,7 @@ impl MatterService {
             .as_ref()
             .filter(|request| request.review_id.is_none())
             .map(|request| execution::verified_delivery(&self.home, supervisor, op.scope, request));
-        self.mutate(
+        let commit = self.mutate(
             &op,
             &json!([
                 "update",
@@ -916,7 +936,11 @@ impl MatterService {
                 tx.replace(id, versions, &doc)?;
                 Ok(receipt(&doc, &activity))
             },
-        )
+        )?;
+        if input.brief.is_some() {
+            self.publish_committed_spec(op.scope, &commit)?;
+        }
+        Ok(commit)
     }
 
     pub fn comment_user(

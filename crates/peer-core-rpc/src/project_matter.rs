@@ -23,6 +23,14 @@ pub(crate) fn error(error: MatterError) -> Value {
             return json!({"ok":false,"version":VERSION,"code":error.code,
                 "runtimeAdmission":serde_json::from_str::<Value>(&error.detail).ok()});
         }
+        MatterError::ArtifactTooLarge {
+            field,
+            bytes,
+            limit,
+        } => {
+            return json!({"ok":false,"version":VERSION,"code":"matter_artifact_too_large",
+                "recoverable":true,"field":field,"bytes":bytes,"limit":limit});
+        }
         MatterError::ClosingBlocked(blockers) => {
             return json!({"ok":false,"version":VERSION,"code":"MATTER_CLOSING_BLOCKED","closingBlockers":blockers});
         }

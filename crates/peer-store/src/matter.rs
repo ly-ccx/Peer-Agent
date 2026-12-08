@@ -14,12 +14,14 @@ use std::{
 };
 
 mod artifact;
+mod collaboration;
 mod erasure;
 pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
+pub use collaboration::{MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease};
 pub use erasure::MatterErasureReceipt;
 
 const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 pub const MATTER_DATABASE: &str = "project-runtime/matters.sqlite";
 
 #[derive(Debug)]
@@ -207,11 +209,13 @@ impl MatterStore {
                 if current < 2 {
                     tx.execute_batch(include_str!("matter/dossier.sql"))?;
                 }
+                if current < 3 {
+                    tx.execute_batch(include_str!("matter/collaboration_bus.sql"))?;
+                }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            // This auxiliary index needs no new reader/writer floor. Existing
-            // v1/v2 data acquire it on writable open; read-only opens never migrate.
+            // Writable opens migrate v0–v2 to v3. Read-only opens never migrate.
             db.execute_batch(MATTER_CLOCK_INDEX)?;
         } else if version == 0 {
             return Ok(None);
@@ -1345,5 +1349,173 @@ mod tests {
                 })
             ));
         }
+    }
+
+    fn seed_legacy(version: i64) -> (tempfile::TempDir, MatterStore) {
+        let home = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(home.path());
+        fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        let old = Connection::open(&store.path).unwrap();
+        old.execute_batch(include_str!("matter/schema.sql"))
+            .unwrap();
+        if version >= 2 {
+            old.execute_batch(include_str!("matter/dossier.sql"))
+                .unwrap();
+        }
+        old.pragma_update(None, "user_version", version).unwrap();
+        let doc = document("kept");
+        old.execute(
+            "INSERT INTO matters(matter_id,scope,number,document) VALUES ('kept','scope',1,?1)",
+            [doc.to_string()],
+        )
+        .unwrap();
+        drop(old);
+        (home, store)
+    }
+
+    #[test]
+    fn v1_and_v2_migrate_to_v3_without_losing_rows_and_readonly_stays() {
+        for version in [1_i64, 2] {
+            let (_home, store) = seed_legacy(version);
+            let row = store
+                .append_matter_event(
+                    "scope",
+                    "kept",
+                    MatterEventDraft {
+                        event_id: "evt-1".into(),
+                        kind: "progress".into(),
+                        author_role: "host".into(),
+                        author_id: "host".into(),
+                        run_id: None,
+                        reply_to_event_id: None,
+                        blocking: false,
+                        body: "still here".into(),
+                        payload_json: "{}".into(),
+                        artifact_path: None,
+                        artifact_sha256: None,
+                        created_at: "2026-12-08T00:00:00Z".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(row.seq, 1);
+            let second = store
+                .append_matter_event(
+                    "scope",
+                    "kept",
+                    MatterEventDraft {
+                        event_id: "evt-2".into(),
+                        kind: "question".into(),
+                        author_role: "worker".into(),
+                        author_id: "worker".into(),
+                        run_id: Some("run-1".into()),
+                        reply_to_event_id: None,
+                        blocking: true,
+                        body: "need a path".into(),
+                        payload_json: "{}".into(),
+                        artifact_path: Some("context/note.md".into()),
+                        artifact_sha256: None,
+                        created_at: "2026-12-08T00:00:01Z".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(second.seq, 2);
+            let listed = store.list_matter_events("scope", "kept", 1, 10).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].event_id, "evt-2");
+            let doc = store
+                .read("scope", |read| read.unwrap().get("kept"))
+                .unwrap();
+            assert_eq!(doc["title"], "kept");
+        }
+        let (home, store) = seed_legacy(2);
+        store
+            .read("scope", |read| {
+                let read = read.unwrap();
+                assert!(read.list_matter_events("kept", 0, 10)?.is_empty());
+                assert_eq!(read.get("kept")?["title"], "kept");
+                Ok::<_, MatterStoreError>(())
+            })
+            .unwrap();
+        let conn = Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='matter_events'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn run_lease_expires_without_touching_execution_resources() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(home.path());
+        create(&store, "matter", "create").unwrap();
+        let other = home
+            .path()
+            .join("project-runtime/execution-resources.sqlite");
+        let resources = Connection::open(&other).unwrap();
+        resources
+            .execute_batch("CREATE TABLE resource_owners (id TEXT PRIMARY KEY); INSERT INTO resource_owners VALUES ('claim');")
+            .unwrap();
+        drop(resources);
+        let lease = store
+            .acquire_run_lease("scope", "matter", "run-1", 0)
+            .unwrap();
+        assert_eq!(lease.fencing_token, 1);
+        assert_eq!(lease.ttl_ms, 60_000);
+        assert!(matches!(
+            store.acquire_run_lease("scope", "matter", "run-1", 1_000),
+            Err(MatterStoreError::SessionOwned)
+        ));
+        assert_eq!(store.reclaim_expired_run_leases(60_000).unwrap(), 1);
+        let renewed = store
+            .acquire_run_lease("scope", "matter", "run-1", 60_000)
+            .unwrap();
+        assert_eq!(renewed.fencing_token, 2);
+        store
+            .heartbeat_run_lease("scope", "run-1", renewed.fencing_token, 61_000)
+            .unwrap();
+        store
+            .release_run_lease("scope", "run-1", renewed.fencing_token, 62_000)
+            .unwrap();
+        let resources = Connection::open(&other).unwrap();
+        assert_eq!(
+            resources
+                .query_row("SELECT id FROM resource_owners", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "claim"
+        );
+        let record = store
+            .register_matter_artifact(
+                "scope",
+                MatterArtifactRecord {
+                    matter_id: "matter".into(),
+                    kind: "spec".into(),
+                    run_id: String::new(),
+                    version: 1,
+                    relative_path: "spec.md".into(),
+                    sha256: "ab".repeat(32),
+                    bytes: 4,
+                    created_at: "2026-12-08T00:00:00Z".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(record.relative_path, "spec.md");
+        assert_eq!(
+            store
+                .latest_matter_artifacts("scope", "matter")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
