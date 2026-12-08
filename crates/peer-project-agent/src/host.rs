@@ -40,8 +40,8 @@ use peer_runtime::{
 };
 use peer_store::{
     AcquireLease, ApprovalStore, ContextBoundaryCommit, ConversationStore, DirectoryLock,
-    HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface, NewProjectConversation,
-    PolicyStore, StoreError, read_interactive_result,
+    ExecutionResourceStore, HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface,
+    NewProjectConversation, PolicyStore, StaleClaimQuery, StoreError, read_interactive_result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -354,6 +354,37 @@ pub struct NativeProjectHost {
     matter_changed_listener: Mutex<Option<MatterChangedListener>>,
 }
 
+fn reap_stale_resource_claims(home: &Path, current_host_epoch: &str) -> Result<(), ProjectError> {
+    // A process starts once. Later host objects in that process share its live
+    // claims, so only the first open of this data home sweeps the previous
+    // process. A new OS process has a fresh set and sweeps again.
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let key = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let mut swept = SWEPT.lock().unwrap_or_else(|poison| poison.into_inner());
+    if swept.iter().any(|path| path == &key) {
+        return Ok(());
+    }
+    if ExecutionResourceStore::open_existing(home).is_err() {
+        swept.push(key);
+        return Ok(());
+    }
+    let mut store = ExecutionResourceStore::open_existing_writable(home)
+        .map_err(|error| ProjectError::code(error.code()))?;
+    let now = now_iso();
+    store
+        .reap_stale_claims(&StaleClaimQuery {
+            current_host_epoch,
+            now: &now,
+            // This process just started. A recorder is kept only when its pid
+            // and start time are proven to be the same live process. Unproven
+            // recorders from the previous process are dead.
+            recorder_alive: &|_| false,
+        })
+        .map_err(|error| ProjectError::code(error.code()))?;
+    swept.push(key);
+    Ok(())
+}
+
 impl NativeProjectHost {
     pub async fn run_isolated_bot_turn(
         &self,
@@ -479,6 +510,7 @@ impl NativeProjectHost {
             std::process::id(),
             app_version,
         )?;
+        reap_stale_resource_claims(&home, host_identity.host_id())?;
         let coordination = Arc::new(CoordinationHub::new());
         let supervisor = Arc::new(
             SessionSupervisor::new_for_surface(&home, surface, concurrency)

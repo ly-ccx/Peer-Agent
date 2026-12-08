@@ -20,7 +20,8 @@ fn take(outcome: ResourceAcquire) -> OwnedResourceClaim {
 
 proptest! {
     // A3/C3. Two owners can hold disjoint directories. Late callbacks on the
-    // retired epoch may neither release its successor nor clear unknown effect.
+    // retired epoch may not release its successor. A retained row with no live
+    // process is reaped on the next acquire and keeps its close receipt.
     #[test]
     fn property_io_claim_epochs_and_unknown_recovery(
         swapped in any::<bool>(),
@@ -92,10 +93,16 @@ proptest! {
                     AT,
                 )
                 .unwrap();
-            let ResourceAcquire::Blocked(block) = attempted else {
-                panic!("re-dispatched unknown effect")
+            let ResourceAcquire::Acquired(fresh) = attempted else {
+                panic!("dead retained claim must be reaped before it blocks")
             };
-            prop_assert_eq!(block.code, "execution_outcome_unknown");
+            let audit = reopened.stored_release(next.id()).unwrap().unwrap();
+            prop_assert_eq!(
+                audit["releaseReason"].as_str(),
+                Some("owner_dead_auto_reaped")
+            );
+            prop_assert_eq!(audit["state"].as_str(), Some("released"));
+            reopened.finish_owned(&fresh, AT).unwrap();
         }
     }
 

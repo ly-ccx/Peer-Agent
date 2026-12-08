@@ -222,16 +222,19 @@ impl ExecutionObligationService<'_> {
             let fresh = ExecutionResourceStore::open_existing(self.data_home)
                 .ok()
                 .and_then(|store| lookup(&store, workspace_id, claim_id));
-            return Err(ProjectError::code(
-                if fresh
-                    .as_ref()
-                    .is_some_and(|claim| claim["state"] == "released")
-                {
-                    "claim_already_released"
-                } else {
-                    "claim_not_closeable"
-                },
-            ));
+            if fresh
+                .as_ref()
+                .is_some_and(|claim| claim["state"] == "released")
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "status": "released",
+                    "releasedCount": 1,
+                    "alreadyReleased": true,
+                    "releaseReason": fresh.as_ref().and_then(|claim| claim.get("releaseReason")).cloned().unwrap_or(Value::Null),
+                }));
+            }
+            return Err(ProjectError::code("claim_not_closeable"));
         }
         let mut out = last.unwrap_or_else(|| json!({ "ok": true }));
         if let Some(obj) = out.as_object_mut() {
