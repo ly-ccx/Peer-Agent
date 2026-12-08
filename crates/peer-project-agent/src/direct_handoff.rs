@@ -31,7 +31,12 @@ pub(crate) async fn prepare(
     };
     // Bound the whole handoff as in the text-based writer. An incomplete
     // settled-effects envelope is insufficient for resuming safely.
-    if remaining.chars().count() + json!(facts).to_string().chars().count() > max {
+    let over_limit = if tool == "dispatch_matter_run" {
+        remaining.len() > peer_store::MAX_MATTER_ARTIFACT_BYTES as usize
+    } else {
+        remaining.chars().count() + json!(facts).to_string().chars().count() > max
+    };
+    if over_limit {
         return Err("project_handoff_brief_limit");
     }
     let receipt = json!({

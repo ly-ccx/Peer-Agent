@@ -727,7 +727,17 @@ impl Transaction {
             .as_u64()
             .unwrap_or(max_rounds.clamp(1, HARD_MAX_PARENT_QA_ROUNDS));
         let hash = question_hash(payload);
-        let guard = facts["lastQuestionHash"] == hash || (round > 1 && no_progress) || round > max;
+        let same_question = facts["lastQuestionHash"] == hash;
+        let soft_reason = if same_question {
+            None
+        } else if round > max {
+            Some("round_limit")
+        } else if round > 1 && no_progress {
+            Some("no_progress")
+        } else {
+            None
+        };
+        let guard = same_question;
         let mut row = self.row();
         let seq = self.append_log(state, CoordinationExchangeKind::Question, CoordinationActorRole::Worker,
             &id, json!({"requestId":id,"summary":payload.question,"detail":payload.context,
@@ -737,6 +747,10 @@ impl Transaction {
             "checkpointRef":checkpoint, "contentHash":hash, "responder":"parent","status":"open",
             "payload":payload,"workerDisposition":"waiting_agent","loopGuardTriggered":guard,
         }).as_object_mut().unwrap());
+        if let Some(reason) = soft_reason {
+            row["softReminder"] = json!(true);
+            row["softReminderReason"] = json!(reason);
+        }
         if guard {
             row["escalationReason"] = json!(GUARD);
             let mut history: Vec<_> = object_members(&state["agentRequests"])

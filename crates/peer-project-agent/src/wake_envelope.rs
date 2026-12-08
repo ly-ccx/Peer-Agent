@@ -50,6 +50,12 @@ pub struct InlineWakeItem {
     pub stall_anchor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initiated_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<Value>,
 }
 
 pub(crate) fn wake_event_session_id(event: &Value) -> Option<&str> {
@@ -242,6 +248,9 @@ fn inline_item(
             .or_else(|| field(payload, "pendingAgentQuestion", 1000)),
         stall_anchor: field(payload, "stallAnchor", 256).or_else(|| field(payload, "stallId", 256)),
         initiated_by: field(payload, "initiatedBy", 64),
+        report_path: report.and_then(|item| item.report_path.clone()),
+        diff_path: report.and_then(|item| item.diff_path.clone()),
+        diff_summary: report.and_then(|item| item.diff_summary.clone()),
     }
 }
 
@@ -337,7 +346,17 @@ fn render_item(mut item: InlineWakeItem, event: &Value, index: usize, budget: us
             &output[..end]
         );
         if truncated {
-            text.push_str("Read the full output with get_session(detail=\"report\") if needed.\n");
+            match item.report_path.as_deref() {
+                Some(path) => {
+                    let _ = writeln!(
+                        text,
+                        "This preview is not the complete worker output. The full report is `{path}`. Page it with get_session(detail=\"report\", offset, maxChars)."
+                    );
+                }
+                None => text.push_str(
+                    "This preview is not the complete worker output. Page it with get_session(detail=\"report\", offset, maxChars).\n",
+                ),
+            }
         }
     }
     text

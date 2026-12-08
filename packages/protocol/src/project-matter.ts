@@ -1,5 +1,30 @@
 /** Rust Core project.matter.* v1, used by the trusted Desktop bridge. */
 export type MatterStatus = 'pending' | 'in_progress' | 'waiting' | 'delivered' | 'cancelled';
+export type MatterLifecycleState =
+  | 'queued'
+  | 'working'
+  | 'waiting_input'
+  | 'in_review'
+  | 'done'
+  | 'cancelled';
+export type MatterWaitingOn = 'parent_bot' | 'owner' | 'external';
+export type MatterArtifactPointer = {
+  kind: string;
+  relativePath: string;
+  sha256: string;
+  bytes: number;
+  version: number;
+  runId?: string;
+  createdAt: string;
+};
+export type MatterDiffSummary = {
+  diffStatus: string;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  truncated: boolean;
+  diffPath?: string;
+};
 export type MatterWaitInput = { reason: string; wakeSource?: string | null; externalRef?: string | null };
 export type MatterWaitState = MatterWaitInput & { since: string };
 export type MatterExternalLinkInput = {
@@ -76,6 +101,11 @@ export type MatterSummary = {
   runCount?: number;
   /** Newest run host status. Runs are listed newest first when the full run list is present. */
   latestRunHostStatus?: string | null;
+  /** Derived by the host from the dossier, runs, and open collaboration events. */
+  lifecycleState?: MatterLifecycleState;
+  waitingOn?: MatterWaitingOn;
+  artifacts?: readonly MatterArtifactPointer[];
+  diffSummary?: MatterDiffSummary;
 };
 export type MatterDecisionDraft = {
   context: string;

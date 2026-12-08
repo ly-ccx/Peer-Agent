@@ -129,7 +129,13 @@ mod skill_manifest;
 pub use skill_manifest::SkillManifest;
 mod transcript;
 pub use transcript::{TranscriptError, TranscriptLimit, TranscriptLimits, TranscriptReader};
+mod atomic_publish;
 pub mod channel_budget;
+mod matter_files;
+pub use atomic_publish::{PublishedFile, publish_private_file};
+pub use matter_files::{
+    ArtifactSlice, MAX_MATTER_ARTIFACT_BYTES, MatterFileError, MatterFiles, WrittenArtifact,
+};
 pub mod matter;
 pub mod usage_accounts;
 pub mod usage_index;

@@ -615,6 +615,14 @@ pub struct WorkSessionReport {
     pub pending_agent_question: Option<String>,
     pub worker_output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
@@ -3793,6 +3801,7 @@ impl SessionSupervisor {
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|_| ProjectError::code("invalid_runtime_binding"))?,
+                matter_id: origin["matterId"].as_str().map(str::to_owned),
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
@@ -4232,6 +4241,7 @@ impl SessionSupervisor {
             };
             updated["updatedAt"] = json!(at);
             updated["delegationOrigin"]["lastWorkerOutput"] = json!(outcome.content);
+            crate::matter::record_worker_delivery(&self.data_home, &mut updated, &outcome.content);
             if let Some(ref wcid) = worker_conv_id {
                 updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
             }
@@ -4856,6 +4866,13 @@ impl SessionSupervisor {
             .filter(|id| !id.is_empty())
             .or_else(|| plan["conversationId"].as_str())
             .unwrap_or(session_id);
+        let hydrated = crate::matter::hydrate_worker_output(
+            &self.data_home,
+            &plan,
+            plan["delegationOrigin"]["lastWorkerOutput"]
+                .as_str()
+                .unwrap_or(""),
+        );
         Ok(WorkSessionReport {
             summary: self.summarize(&plan),
             task_brief: crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or(""))
@@ -4869,10 +4886,11 @@ impl SessionSupervisor {
             changed_files: self.session_changed_files(&plan),
             verdict_outcome: verdict.outcome,
             independent_verifier: verdict.independent_verifier,
-            worker_output: plan["delegationOrigin"]["lastWorkerOutput"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned(),
+            worker_output: hydrated.worker_output,
+            report_path: hydrated.report_path,
+            report_bytes: hydrated.report_bytes,
+            diff_path: hydrated.diff_path,
+            diff_summary: hydrated.diff_summary,
             pending_agent_question: plan["delegationOrigin"]["agentWaitMessageId"]
                 .as_str()
                 .and_then(|_| plan["delegationOrigin"]["agentWaitQuestion"].as_str())

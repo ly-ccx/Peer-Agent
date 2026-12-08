@@ -1384,6 +1384,10 @@ impl NativeConversationRuntime {
                     crate::providers::interaction::ParentInputProvider {
                         notice,
                         worker_conversation: conversation.to_string(),
+                        matter_id: self
+                            .delegated_contract
+                            .as_ref()
+                            .and_then(|contract| contract.matter_id.clone()),
                     },
                 ));
                 allowlist

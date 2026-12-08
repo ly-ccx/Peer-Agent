@@ -94,6 +94,7 @@ export const DATA_STORE_ENTRIES = {
   matters:            { rel: 'project-runtime/matters.sqlite', kind: 'file', scope: 'device' },
   mattersWal:         { rel: 'project-runtime/matters.sqlite-wal', kind: 'file', scope: 'device' },
   mattersShm:         { rel: 'project-runtime/matters.sqlite-shm', kind: 'file', scope: 'device' },
+  matterFiles:        { rel: 'project-runtime/matters', kind: 'dir', scope: 'device' },
 };
 
 const MATTER_DATABASE_FILE = /^matters\.sqlite(?:-(?:wal|shm|journal))?$/i;
