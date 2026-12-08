@@ -1,42 +1,9 @@
-import { useRef, useState, type FormEvent, type RefObject } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import type { RuntimeInstanceSettings, RuntimeManifest } from '@peer-agent/protocol';
 import { Overlay } from '../app/components/Overlay';
 import { PeerIcon } from '../ui/icons';
-import { RuntimeStatus, runtimeFieldLabels } from './RuntimeEngineDetail';
-import { runtimeDisplayName, runtimeProtocol, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
-
-export function RuntimeCatalogDialog({ entries, zh, busy, trigger, onClose, select, error, onReload }: {
-  entries: readonly RuntimeDirectoryEntry[]; zh: boolean; busy: boolean;
-  trigger: RefObject<HTMLButtonElement | null>; onClose: () => void;
-  select: (entry: RuntimeDirectoryEntry) => void; error?: string; onReload?: () => void;
-}) {
-  const label = zh ? 'ACP 扩展目录' : 'ACP extension catalog';
-  return <Overlay ariaLabel={label} panelClassName="runtime-dialog runtime-catalog-dialog" onClose={onClose} restoreFocusRef={trigger}>
-    {({ requestClose }) => <>
-      <header className="runtime-dialog-header"><div><h2>{label}</h2>
-        <p>{zh ? '接入本机已安装的引擎，沿用它自己的登录。' : 'Connect an installed engine using its own local sign-in.'}</p></div>
-        <button className="ui-button is-ghost" type="button" aria-label={zh ? '关闭' : 'Close'} onClick={requestClose}><PeerIcon name="close" size={16} /></button>
-      </header>
-      {error && <div className="runtime-feedback" role="alert">{error}
-        {onReload && <button type="button" className="ui-button is-ghost" onClick={onReload}>
-          {zh ? '重载最新配置' : 'Reload latest configuration'}
-        </button>}
-      </div>}
-      <ul className="runtime-catalog-list">
-        {entries.map(entry => <li key={entry.manifest.id} data-manifest-id={entry.manifest.id}>
-          <div><strong>{runtimeDisplayName(entry, zh)}</strong>
-            <p>{runtimeProtocol[entry.manifest.transport]} · {entry.source === 'catalog' && !entry.probe
-              ? (entry.manifest.discovery.binaryNames.length ? (zh ? '未自动发现' : 'Not auto-discovered') : (zh ? '手动配置' : 'Manual setup'))
-              : <RuntimeStatus entry={entry} zh={zh} />}</p></div>
-          <button type="button" className="ui-button is-ghost" disabled={busy} onClick={() => select(entry)}>
-            {entry.source === 'configured' ? (zh ? '查看' : 'View')
-              : entry.source === 'discovered' ? (zh ? '启用' : 'Enable') : (zh ? '接入' : 'Connect')}
-          </button>
-        </li>)}
-      </ul>
-    </>}
-  </Overlay>;
-}
+import { runtimeFieldLabels } from './RuntimeEngineDetail';
+import { runtimeProtocol } from './runtimeDirectoryState';
 
 export interface RuntimeEditor {
   readonly mode: 'edit' | 'clone' | 'connect';

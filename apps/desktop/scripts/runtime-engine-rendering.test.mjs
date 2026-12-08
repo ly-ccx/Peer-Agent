@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createElement, createRef } from 'react';
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { loadManifestCatalog, validateManifest } from '../../../packages/runtime-manifest/src/index.ts';
 import { newRuntimeInstance, runtimeDirectoryEntries } from '../renderer/src/settings/runtimeDirectoryState.ts';
 
-test('catalog and setup form render a twelfth engine from its manifest', async () => {
+test('catalog and setup form render an additional engine from its manifest', async () => {
   const manifests = loadManifestCatalog();
   const template = manifests.find(manifest => manifest.category === 'custom_acp');
   assert.ok(template);
-  const manifest = { ...template, id: 'test_new_acp', displayName: 'Twelfth local ACP' };
+  const manifest = { ...template, id: 'test_new_acp', displayName: 'Test local ACP' };
   assert.equal(validateManifest(manifest), true);
   const entries = runtimeDirectoryEntries([...manifests, manifest], {
     schemaVersion: 1, revision: 7, defaultInstanceId: 'peer-builtin', instances: [], discoveredInstances: [],
@@ -20,18 +20,21 @@ test('catalog and setup form render a twelfth engine from its manifest', async (
   const vite = await createServer({ root, configFile: false, server: { middlewareMode: true, ws: false },
     optimizeDeps: { noDiscovery: true, include: [] }, esbuild: { jsx: 'automatic' }, appType: 'custom' });
   try {
-    const { RuntimeCatalogDialog, RuntimeEditorDialog } = await vite.ssrLoadModule('/renderer/src/settings/RuntimeEngineDialogs.tsx');
+    const { RuntimeWizardCatalog } = await vite.ssrLoadModule('/renderer/src/settings/RuntimeWizardCatalog.tsx');
+    const { RuntimeEditorDialog } = await vite.ssrLoadModule('/renderer/src/settings/RuntimeEngineDialogs.tsx');
     const noop = () => {};
-    const catalog = renderToStaticMarkup(createElement(RuntimeCatalogDialog, {
-      entries, zh: false, busy: false, trigger: createRef(), onClose: noop, select: noop,
+    const catalog = renderToStaticMarkup(createElement(RuntimeWizardCatalog, {
+      catalog: entries, entries, zh: false, disabled: false, select: noop, quickEnable: noop,
     }));
-    assert.equal((catalog.match(/data-manifest-id=/g) ?? []).length, manifests.length + 1);
-    assert.match(catalog, /data-manifest-id="test_new_acp"[\s\S]*Twelfth local ACP/);
+    assert.equal((catalog.match(/data-manifest-id=/g) ?? []).length, manifests.length);
+    assert.doesNotMatch(catalog, /data-manifest-id="peer"/);
+    assert.match(catalog, /data-manifest-id="github_copilot_cli"[\s\S]*?<svg[^>]+data-runtime-brand="github-copilot-cli"/);
+    assert.match(catalog, /data-manifest-id="test_new_acp"[\s\S]*Test local ACP/);
     const editor = renderToStaticMarkup(createElement(RuntimeEditorDialog, {
       editor: { mode: 'connect', manifest, initial: newRuntimeInstance(manifest), revision: 7 },
       zh: false, saving: false, error: '', onSave: noop, onClose: noop,
     }));
-    assert.match(editor, /Twelfth local ACP/);
+    assert.match(editor, /Test local ACP/);
     assert.match(editor, /Executable/);
     assert.match(editor, /ACP launch arguments/);
     assert.match(editor, /Idle release threshold/);

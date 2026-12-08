@@ -19,6 +19,23 @@
 }
 .runtime-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .runtime-actions > button { min-height: 32px; }
+.runtime-header-actions > button {
+  box-sizing: border-box;
+  height: 30px;
+  min-block-size: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.runtime-header-actions > .is-ghost { border-color: transparent; background: transparent; }
+.runtime-header-actions > .is-ghost:hover:not(:disabled) { background: var(--control-fill-hover); }
+.runtime-header-actions > .is-primary {
+  gap: 5px;
+  padding-inline: 12px;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+}
+.runtime-header-actions > .is-primary:hover:not(:disabled) { background: var(--graphite-base-hover); }
 .runtime-pool-strip, .runtime-feedback {
   display: flex;
   align-items: center;
@@ -68,7 +85,7 @@
 }
 .llm-runtime-card:hover:not([aria-pressed="true"]) { background: var(--paper-hover); }
 .llm-runtime-card[aria-pressed="true"] { background: var(--paper-raised); box-shadow: none; }
-.llm-runtime-card strong, .runtime-catalog-list strong { font-size: var(--ui-font-control); font-weight: 560; }
+.llm-runtime-card strong { font-size: var(--ui-font-control); font-weight: 560; }
 .llm-runtime-tile {
   display: grid;
   place-items: center;
@@ -179,23 +196,6 @@
   color: var(--graphite-base);
   font: inherit;
 }
-.runtime-catalog-list {
-  display: grid;
-  gap: 2px;
-  margin: var(--space-3) 0 0;
-  padding: 0;
-  list-style: none;
-}
-.runtime-catalog-list li {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--space-2);
-  border: 0;
-  border-radius: var(--ui-radius-row);
-  padding: var(--space-2);
-}
-.runtime-catalog-list li:hover { background: var(--paper-hover); }
 :is(.llm-runtime-engines, .runtime-dialog) :is(button, input, textarea, select, [role="tabpanel"]):focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: var(--ui-focus-offset);
