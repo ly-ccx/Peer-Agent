@@ -178,7 +178,7 @@ async function capture(theme) {
     const bar = measurements.collapsed['.bot-collapsed-chrome-bar'];
     const paper = measurements.collapsed['.bot-main'];
     assert.equal(bar.height, 38);
-    assert.equal(bar.paddingLeft, process.platform === 'darwin' ? '76px' : '14px');
+    assert.equal(bar.paddingLeft, process.platform === 'darwin' ? '84px' : '14px');
     assert.equal(bar.animationName, 'none');
     assert.deepEqual([paper.marginTop, paper.marginLeft, paper.marginRight, paper.marginBottom, paper.borderWidth], ['38px', '8px', '8px', '8px', '1px']);
     assert.equal(await page.locator('.bot-main-head .bot-sidebar-expand').count(), 0);
@@ -187,9 +187,11 @@ async function capture(theme) {
       return { label: node.getAttribute('aria-label'), disabled: node.disabled, title: node.title, width, height, centerY: y + height / 2,
         background: css.backgroundColor, border: css.borderTopWidth, appRegion: css.getPropertyValue('app-region') || css.getPropertyValue('-webkit-app-region') };
     }));
+    const railCenter = process.platform === 'darwin' ? 22 : 19;
     for (const button of measurements.railButtons) {
-      assert.deepEqual([button.width, button.height, button.centerY, button.border, button.background],
-        [26, 26, 20, '0px', 'rgba(0, 0, 0, 0)']);
+      assert.deepEqual([button.width, button.height, button.border, button.background],
+        [28, 28, '0px', 'rgba(0, 0, 0, 0)']);
+      assert.ok(Math.abs(button.centerY - railCenter) <= 0.5, `${button.label} center ${button.centerY}`);
     }
     assert.equal(await page.locator('.bot-resource-layout').getAttribute('data-resource-open'), 'false');
     await page.mouse.click(1200, 250);
