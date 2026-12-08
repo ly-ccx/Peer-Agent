@@ -24,7 +24,7 @@ fn manifest_catalog_is_complete_and_round_trips_without_schema_drift() {
         actual,
         MANIFESTS.iter().map(|(id, _)| (*id).to_owned()).collect()
     );
-    assert_eq!(ManifestCatalog::list().len(), 11);
+    assert_eq!(ManifestCatalog::list().len(), MANIFESTS.len() + 37);
     for (id, raw) in MANIFESTS {
         let manifest = ManifestCatalog::get(id).unwrap();
         assert_eq!(
@@ -59,6 +59,117 @@ fn manifest_catalog_is_complete_and_round_trips_without_schema_drift() {
             assert_eq!(regex::Regex::new(pattern).unwrap().captures_len(), 2);
         }
     }
+}
+
+#[test]
+fn official_registry_is_deduped_and_does_not_treat_npx_as_installed() {
+    let listed: Vec<_> = ManifestCatalog::list().collect();
+    let ids: BTreeSet<_> = listed.iter().map(|manifest| manifest.id.as_str()).collect();
+    assert_eq!(ids.len(), listed.len());
+    for skipped in [
+        "codex_acp",
+        "claude_acp",
+        "opencode_v2",
+        "gemini",
+        "kimi",
+        "pi_acp",
+    ] {
+        assert!(!ids.contains(skipped), "{skipped}");
+    }
+    assert!(ids.contains("kimi_code") && ids.contains("github_copilot_cli"));
+    assert_eq!(
+        listed
+            .iter()
+            .take(5)
+            .map(|manifest| manifest.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "codex",
+            "claude_code",
+            "opencode",
+            "cursor_agent",
+            "gemini_cli"
+        ]
+    );
+    assert_eq!(listed[listed.len() - 2].id, "peer");
+    assert_eq!(listed[listed.len() - 1].id, "custom_acp");
+    let copilot = ManifestCatalog::get("github_copilot_cli").unwrap();
+    assert_eq!(copilot.discovery.binary_names, ["copilot"]);
+    assert!(
+        copilot
+            .discovery
+            .install_hint
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("npx -y ")
+    );
+    assert_eq!(copilot.discovery.default_acp_args, ["--acp"]);
+    let fast = ManifestCatalog::get("fast_agent").unwrap();
+    assert!(fast.discovery.binary_names.is_empty());
+    assert!(
+        fast.discovery
+            .install_hint
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("uvx ")
+    );
+    for manifest in listed {
+        assert!(
+            manifest
+                .discovery
+                .binary_names
+                .iter()
+                .all(|name| name != "npx" && name != "uvx")
+        );
+        assert_eq!(
+            preset(manifest).settings.idle_release_minutes,
+            IDLE_RELEASE_MINUTES
+        );
+    }
+}
+
+#[test]
+fn offline_catalog_loads_under_twenty_milliseconds() {
+    let started = std::time::Instant::now();
+    let cold = build_catalog();
+    let elapsed = started.elapsed();
+    eprintln!("Cold embedded catalog: {elapsed:?}");
+    assert_eq!(cold.ordered.len(), 48);
+    assert!(
+        elapsed < std::time::Duration::from_millis(20),
+        "{elapsed:?}"
+    );
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().cloned().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|key| {
+                        let child = canonical_json(&map[&key]);
+                        (key, child)
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn rust_catalog_matches_the_typescript_loader() {
+    use sha2::{Digest, Sha256};
+    let manifests = ManifestCatalog::list()
+        .map(|manifest| serde_json::to_value(manifest).unwrap())
+        .collect();
+    let bytes = serde_json::to_vec(&canonical_json(&Value::Array(manifests))).unwrap();
+    let expected =
+        include_str!("../../../../packages/runtime-manifest/registry/catalog.sha256").trim();
+    assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);
 }
 
 #[test]

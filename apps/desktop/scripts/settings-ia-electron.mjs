@@ -213,9 +213,9 @@ try {
   await page.locator('[data-runtime-instance="peer-builtin"] .llm-runtime-status[data-state="ready"]').waitFor();
   await page.getByRole('button', { name: '检测全部', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.llm-runtime-status[data-state="checking"]'));
-  await page.getByRole('button', { name: '添加引擎' }).click();
-  const runtimeCatalog = page.getByRole('dialog', { name: 'ACP 扩展目录' });
-  assert.equal(await runtimeCatalog.locator('[data-manifest-id]').count(), 11);
+  await page.getByRole('button', { name: '接入引擎' }).click();
+  const runtimeCatalog = page.getByRole('dialog', { name: '接入执行引擎' });
+  assert.equal(await runtimeCatalog.locator('[data-manifest-id]').count(), 47);
   await page.keyboard.press('Escape');
   await runtimeCatalog.waitFor({ state: 'hidden' });
   await shot('obsidian-runtimes-split.png');

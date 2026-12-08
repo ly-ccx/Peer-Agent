@@ -58,6 +58,7 @@ async function fixture(test, messages = 0) {
     const env = {
       HOME: home, SHELL: '/bin/sh', PATH: finderPath, TMPDIR: root,
       DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY,
+      PEER_ELECTRON_SHOW_WINDOW: process.env.PEER_ELECTRON_SHOW_WINDOW ?? '0',
       PEER_AGENT_HOME: data, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_CORE_BINARY_PATH: core,
       PEER_CREDENTIAL_HELPER_PATH: vault, PEER_WORKSPACE_ROOT: bot.path,
     };
@@ -241,17 +242,14 @@ async function realCases({ app, page, home, root, bot, data, invoke, settingsTab
   assert.equal(cloned.configDir, root);
   assert.equal(cloned.manifestId, 'codex');
 
-  await page.getByRole('button', { name: '添加引擎' }).click();
-  const catalog = page.getByRole('dialog', { name: 'ACP 扩展目录' });
-  assert.equal(await catalog.locator('[data-manifest-id]').count(), 11);
-  assert.ok(await catalog.locator('[data-manifest-id]').evaluateAll(rows => rows.every(row => {
-    const bounds = row.getBoundingClientRect();
-    const viewport = row.closest('[role="dialog"]').getBoundingClientRect();
-    return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
-  })), 'All 11 catalog rows must be visible in the capture');
-  report.contrast['obsidian-runtime-acp-catalog.png'] = await catalog.locator('h2, p, li strong, li button').evaluateAll(readContrast);
+  await page.getByRole('button', { name: '接入引擎' }).click();
+  const catalog = page.getByRole('dialog', { name: '接入执行引擎' });
+  assert.equal(await catalog.locator('[data-manifest-id]').count(), 47);
+  report.contrast['obsidian-runtime-acp-catalog.png'] = await catalog.locator('h2, .runtime-wizard-tile strong').evaluateAll(readContrast);
   await desktopShot('obsidian-runtime-acp-catalog.png', catalog);
-  await catalog.locator('[data-manifest-id="opencode"]').getByRole('button', { name: '启用' }).click();
+  await catalog.locator('.runtime-wizard-discovered-row').filter({ hasText: 'OpenCode' })
+    .getByRole('button', { name: '一键启用' }).click();
+  await catalog.getByRole('button', { name: '完成', exact: true }).click();
   await catalog.waitFor({ state: 'hidden' });
   await status(page, 'opencode-default', 'ready').waitFor();
 
@@ -441,10 +439,151 @@ async function planBCases({ page, bot, root, invoke, desktopShot }) {
   report.checks.push('First input froze Codex, a different RPC override was rejected, and handoff created a locked OpenCode thread with a reversible source link and separate drafts. The target driver received the admitted pack on its first turn.');
 }
 
+async function wizardCases({ page, home, invoke, settingsTab, desktopShot }) {
+  // The renderer, store, discovery, probe runner, CAS and admission are real.
+  // The offline Codex App Server is the existing protocol fixture.
+  const codex = path.join(home, '.local/bin/codex');
+  await mkdir(path.dirname(codex), { recursive: true });
+  await writeFile(codex, await readFile(path.join(source, 'crates/peer-core-rpc/tests/fixtures/codex-direct.py')), { mode: 0o700 });
+  const initial = await invoke('runtimeInstancesList');
+  const seeded = await invoke('runtimeInstancesUpsert', {
+    expectedRevision: initial.revision,
+    instance: { instanceId: 'github-copilot-cli-default', manifestId: 'github_copilot_cli',
+      displayName: 'GitHub Copilot', enabled: true, authMode: 'byos' },
+  });
+  assert.ok(seeded.ok, JSON.stringify(seeded));
+  await settingsTab('runtimes');
+  await status(page, 'codex-default', 'ready').waitFor();
+  const trigger = page.getByRole('button', { name: '接入引擎', exact: true });
+  const wizard = page.getByRole('dialog', { name: '接入执行引擎' });
+  const header = page.locator('.runtime-header-actions button');
+  const search = wizard.getByRole('textbox', { name: '搜索执行引擎' });
+  const copilot = 'button[data-manifest-id="github_copilot_cli"]';
+  const setTheme = async mode => {
+    await theme(page, mode);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  const settle = async () => {
+    await wizard.evaluate(async node => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await Promise.allSettled(node.getAnimations({ subtree: true })
+        .filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity)
+        .map(animation => animation.finished));
+    });
+  };
+  for (const [mode, prefix, second] of [['light', '01', '03'], ['dark', '02', '04']]) {
+    const name = mode === 'light' ? 'paper' : 'obsidian';
+    await setTheme(mode);
+    const heights = await header.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+    const fills = await header.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
+    assert.deepEqual(fills.slice(0, 2), ['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)']);
+    assert.deepEqual(heights, [30, 30, 30]);
+    report.geometry[`header-${name}`] = heights;
+    assert.equal(await trigger.locator('svg').count(), 1);
+    assert.equal(await card(page, 'github-copilot-cli-default').locator('svg[data-runtime-brand="github-copilot-cli"]').count(), 1);
+    await page.locator('.runtime-center-header h1').click();
+    await desktopShot(`${prefix}-settings-runtimes-${name}.png`, engines(page));
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await trigger.click();
+    await settle();
+    const ids = await wizard.locator('.runtime-wizard-tile').evaluateAll(cards => cards.map(tile => ({
+      id: tile.dataset.manifestId,
+      tag: tile.querySelector('[data-runtime-brand]')?.tagName,
+      brand: tile.querySelector('[data-runtime-brand]')?.getAttribute('data-runtime-brand'),
+    })));
+    assert.equal(ids.length, 47);
+    assert.equal(ids.some(row => row.id === 'peer'), false);
+    assert.equal(ids.filter(row => row.tag === 'svg' && row.brand !== 'cube').length, 46, JSON.stringify(ids.filter(row => row.brand === 'cube')));
+    assert.equal(await wizard.locator('button, summary').evaluateAll(nodes => nodes
+      .some(node => /[×▸✓→←⌄]/u.test(node.textContent))), false);
+    const geometry = await wizard.evaluate(node => {
+      const input = node.querySelector('.runtime-wizard-search input');
+      const grid = node.querySelector('.runtime-wizard-grid');
+      const stage = node.querySelector('.runtime-wizard-stage');
+      return { columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+        searchOutline: getComputedStyle(input).outlineStyle,
+        searchFocusRing: getComputedStyle(input.parentElement).boxShadow,
+        transition: getComputedStyle(stage).transitionDuration,
+        height: node.getBoundingClientRect().height };
+    });
+    assert.equal(geometry.columns, 2);
+    assert.equal(geometry.searchOutline, 'none');
+    assert.notEqual(geometry.searchFocusRing, 'none');
+    assert.notEqual(geometry.transition, '0s');
+    report.geometry[`wizard-${name}`] = { ...geometry, manifestCount: ids.length, officialSvgCount: 46 };
+    await desktopShot(`${second}-wizard-step1-${name}.png`, wizard);
+    await wizard.getByRole('button', { name: '自定义', exact: true }).click();
+    assert.equal(await wizard.locator('.runtime-wizard-tile').count(), 1);
+    await wizard.getByRole('button', { name: '官方推荐', exact: true }).click();
+    assert.equal(await wizard.locator('.runtime-wizard-tile').count(), 46);
+    await search.fill('copilot');
+    assert.equal(await wizard.locator('.runtime-wizard-tile').count(), 1);
+    await wizard.locator(copilot).click();
+    await wizard.locator('[data-step="2"]').waitFor();
+    assert.equal(await wizard.locator('.runtime-wizard-hero svg[data-runtime-brand="github-copilot-cli"]').count(), 1);
+    await wizard.getByRole('button', { name: '重新探测', exact: true }).waitFor();
+    assert.match(await wizard.locator('.runtime-wizard-command code').innerText(), /^npx -y @github\/copilot@/u);
+    await settle();
+    await desktopShot(mode === 'light' ? '05-wizard-step2-paper.png' : '06-wizard-step2-obsidian.png', wizard);
+    await page.keyboard.press('Escape');
+    await wizard.waitFor({ state: 'hidden' });
+    assert.equal(await trigger.evaluate(node => node === document.activeElement), true);
+  }
+  await setTheme('light');
+  await trigger.click();
+  await wizard.getByRole('button', { name: '本机已探测', exact: true }).click();
+  await wizard.locator('.runtime-wizard-discovered-row').filter({ hasText: 'Codex' })
+    .getByRole('button', { name: '一键启用' }).click();
+  const complete = wizard.getByRole('button', { name: '完成', exact: true });
+  await wizard.getByText('引擎已接入，可用于新对话。', { exact: true }).waitFor();
+  const admitted = await invoke('runtimeInstancesProbe', { instanceId: 'codex-default' });
+  assert.equal(admitted.probes[0].admitted, true);
+  report.probes['codex-default'] = { ...admitted.probes[0], fixture: true };
+  await settle();
+  await desktopShot('07-wizard-step3-paper.png', wizard);
+  await wizard.getByRole('switch', { name: '设为新对话默认引擎' }).click();
+  await complete.click();
+  await wizard.waitFor({ state: 'hidden' });
+  assert.equal((await invoke('runtimeInstancesList')).defaultInstanceId, 'codex-default');
+  assert.equal(await card(page, 'codex-default').getAttribute('aria-pressed'), 'true');
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await trigger.click();
+  assert.equal(await wizard.locator('.runtime-wizard-stage').evaluate(node => getComputedStyle(node).transitionProperty), 'none');
+  await search.fill('copilot');
+  await wizard.locator(copilot).click();
+  const alias = wizard.getByRole('textbox', { name: '实例名称' });
+  await alias.fill('Copilot · 离线验证');
+  const previous = await invoke('runtimeInstancesList');
+  const competing = await invoke('runtimeInstancesUpsert', {
+    expectedRevision: previous.revision, instance: { instanceId: 'cline-default', manifestId: 'cline',
+      displayName: 'Cline', enabled: true, authMode: 'byos' },
+  });
+  assert.ok(competing.ok);
+  await wizard.getByRole('button', { name: '测试并接入', exact: true }).click();
+  await wizard.getByText(/配置已在别处更新/).waitFor();
+  await wizard.getByRole('button', { name: '重载最新配置' }).click();
+  assert.equal(await alias.inputValue(), 'Copilot · 离线验证');
+  await wizard.getByRole('button', { name: '测试并接入', exact: true }).click();
+  await wizard.getByText('配置已保存。', { exact: true }).waitFor();
+  await wizard.getByText(/未在本机可执行路径检测到 CLI/).waitFor();
+  assert.equal(await wizard.getByRole('switch', { name: '设为新对话默认引擎' }).count(), 0);
+  await complete.click();
+  await wizard.waitFor({ state: 'hidden' });
+  const current = await invoke('runtimeInstancesList');
+  assert.equal(current.instances.filter(row => row.displayName === 'Copilot · 离线验证').length, 1);
+  assert.equal(current.defaultInstanceId, 'codex-default');
+  report.checks.push('Full desktop wizard verifies SVG brands, 30 px controls, search and filters, reduced motion, focus restoration, one-click admission, default receipt, and retry of a conflicted draft that cannot be admitted.');
+}
+
 try {
-  if (process.env.PEER_PLAN_B_ONLY !== '1') await fixture(failureCases);
-  await fixture(planBCases);
-  if (realBinaries.codex) await fixture(realCases);
+  if (process.env.PEER_RUNTIME_WIZARD_ONLY === '1') {
+    await fixture(wizardCases);
+  } else {
+    if (process.env.PEER_PLAN_B_ONLY !== '1') await fixture(failureCases);
+    await fixture(planBCases);
+    if (realBinaries.codex) await fixture(realCases);
+  }
   assert.deepEqual(report.consoleErrors, []);
   assert.deepEqual(report.pageErrors, []);
   for (const [name, contrast] of Object.entries(report.contrast)) {

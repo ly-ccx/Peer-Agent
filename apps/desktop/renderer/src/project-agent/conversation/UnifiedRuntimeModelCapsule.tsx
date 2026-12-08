@@ -390,6 +390,8 @@ export function UnifiedRuntimeModelCapsule({
     </div>)}
   </div>;
 
+  const currentEngine = engines.find(engine => engine.id === currentEngineId);
+
   function renderHits(items: readonly CapsuleSearchHit[], offset: number) {
     return items.map((hit, index) => {
       const position = offset + index;
@@ -404,7 +406,7 @@ export function UnifiedRuntimeModelCapsule({
         onMouseEnter={() => setActiveHit(position)}
         onClick={() => pickEngine(hit.engineId, hit.modelId)}
       >
-        <ExecutorIcon kind={engine?.kind ?? 'peer'} size={14} />
+        <ExecutorIcon kind={engine?.kind ?? 'peer'} manifestId={engine?.manifestId} size={14} />
         <span className="unified-runtime-hit-copy">
           <span className="unified-runtime-hit-title">{hit.title}</span>
           <span className="unified-runtime-hit-subtitle">{hit.kind === 'pair' ? (zh ? `${hit.subtitle} · 一步直达` : `${hit.subtitle} · one step`) : hit.subtitle}</span>
@@ -424,7 +426,7 @@ export function UnifiedRuntimeModelCapsule({
       onClick={() => pickEngine(engine.id)}
     >
       <span className={`unified-runtime-status${engine.ready ? ' is-ready' : ''}`} aria-hidden="true" />
-      <ExecutorIcon kind={engine.kind} size={16} />
+      <ExecutorIcon kind={engine.kind} manifestId={engine.manifestId} size={16} />
       <span className="unified-runtime-row-copy">
         <span className="pa-dropdown-item-label">{engine.name}</span>
         <small className="pa-dropdown-item-hint">{engine.subtitle}</small>
@@ -470,13 +472,13 @@ export function UnifiedRuntimeModelCapsule({
             {!hits.length ? <p className="unified-runtime-empty">{zh ? `未找到「${mainQuery}」` : `No results for “${mainQuery}”`}</p> : null}
           </div> : <>
             <button type="button" className="unified-runtime-engine" onClick={() => { concealCard(); setView('engines'); }}>
-              <ExecutorIcon kind={kind} size={16} />
+              <ExecutorIcon kind={kind} manifestId={currentEngine?.manifestId} size={16} />
               <span className="unified-runtime-engine-copy">
                 <span className="unified-runtime-engine-name">
                   {engineName}
                   {locked ? <PeerIcon name="lock" size={11} className="unified-runtime-lock" /> : null}
                 </span>
-                <small className="pa-dropdown-item-hint">{engines.find(engine => engine.id === currentEngineId)?.subtitle}{locked ? (zh ? ' · 本对话已绑定' : ' · Locked to this chat') : ''}</small>
+                <small className="pa-dropdown-item-hint">{currentEngine?.subtitle}{locked ? (zh ? ' · 本对话已绑定' : ' · Locked to this chat') : ''}</small>
               </span>
               <span className="unified-runtime-engine-go">{zh ? `切换（${engines.length}）` : `Switch (${engines.length})`}<PeerIcon name="chevronRight" size={13} /></span>
             </button>
@@ -576,7 +578,7 @@ export function UnifiedRuntimeModelCapsule({
         });
       }}
     >
-      <ExecutorIcon kind={kind} size={14} />
+      <ExecutorIcon kind={kind} manifestId={currentEngine?.manifestId} size={14} />
       <span className={`model-selection-trigger-label${swap ? ' motion-label-swap' : ''}`}>{visibleLabel}</span>
       {showEffort ? <span className="unified-runtime-dot" aria-hidden="true" /> : null}
       {showEffort ? <span className="model-selection-trigger-effort">

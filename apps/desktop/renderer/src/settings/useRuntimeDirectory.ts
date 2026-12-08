@@ -67,6 +67,8 @@ export async function probeRuntimeDirectory(ids: readonly string[], all = false)
     let probes = state.probes;
     for (const result of results) probes = acceptRuntimeProbes(state.snapshot?.revision, probes, result);
     publish({ probes });
+    return results.filter(result => result.revision === state.snapshot?.revision)
+      .flatMap(result => result.probes);
   } catch {
     publish({ error: 'runtime_probe_unavailable' });
   } finally {

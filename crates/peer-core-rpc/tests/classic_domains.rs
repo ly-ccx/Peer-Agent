@@ -853,7 +853,16 @@ async fn runtime_instances_rpc_enforces_cas_and_preserves_read_only_discovery() 
     let data = tempfile::tempdir().unwrap();
     let (mut client, shutdown, handle) = spawn_server(data.path(), None).await;
     let catalog = client.call("runtime.manifests.list", json!({})).await;
-    assert_eq!(catalog["result"]["manifests"].as_array().unwrap().len(), 11);
+    let manifests = catalog["result"]["manifests"].as_array().unwrap();
+    assert_eq!(
+        manifests.len(),
+        peer_runtime::manifest::ManifestCatalog::list().len()
+    );
+    assert!(
+        manifests
+            .iter()
+            .any(|row| row["id"] == "github_copilot_cli")
+    );
     let initial = client.call("runtime.instances.list", json!({})).await;
     assert_eq!(initial["result"]["revision"], 0);
     assert_eq!(initial["result"]["defaultInstanceId"], "peer-builtin");
