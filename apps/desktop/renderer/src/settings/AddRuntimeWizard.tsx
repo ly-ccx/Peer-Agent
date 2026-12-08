@@ -15,6 +15,14 @@ import './add-runtime-wizard.css';
 
 type Step = 1 | 2 | 3;
 
+// These presets use the vendor CLI, which can differ from the ACP Registry wrapper.
+const PRESET_INSTALL_COMMANDS = new Map([
+  ['codex', 'npm install -g @openai/codex'],
+  ['claude_code', 'npm install -g @anthropic-ai/claude-code@latest'],
+  ['gemini_cli', 'npm install -g @google/gemini-cli'],
+  ['qwen_code', 'npm install -g @qwen-code/qwen-code'],
+]);
+
 function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open, onProbe, onBack, onSubmit }: {
   entry: RuntimeDirectoryEntry; draft: RuntimeInstanceSettings; setDraft: (value: RuntimeInstanceSettings) => void;
   zh: boolean; busy: boolean; checking: boolean; open: boolean;
@@ -25,7 +33,8 @@ function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open,
   const local = isLocal(entry);
   const auth = manifest.authModes.find(mode => mode.id === draft.authMode);
   const hint = manifest.discovery.installHint;
-  const command = hint && /^(?:npx |uvx )/.test(hint) ? hint : undefined;
+  const registryCommand = hint && /^(?:npx |uvx )/.test(hint) ? hint : undefined;
+  const command = registryCommand ?? PRESET_INSTALL_COMMANDS.get(manifest.id);
   const missingPath = !manifest.discovery.binaryNames.length;
   const automaticPath = entry.probe?.installationPath ?? manifest.discovery.binaryNames[0];
   return <form className="runtime-wizard-configuration" onSubmit={onSubmit}>
@@ -36,7 +45,7 @@ function WizardConfiguration({ entry, draft, setDraft, zh, busy, checking, open,
     </div>
     {!local && !custom && <section className="runtime-wizard-install">
       <div>
-        <span>{command ? (zh ? '按官方分发指引安装或启动 ACP，再填写本机可执行文件路径。' : 'Use the official distribution command, then enter the local executable path.')
+        <span>{registryCommand ? (zh ? '按官方分发指引安装或启动 ACP，再填写本机可执行文件路径。' : 'Use the official distribution command, then enter the local executable path.')
           : (zh ? '安装引擎并完成本机登录后，重新探测。' : 'Install and sign in to the engine, then probe again.')}</span>
         {!missingPath && <button type="button" className="ui-button is-ghost" disabled={busy || checking} onClick={onProbe}>
           {checking ? (zh ? '正在探测…' : 'Probing…') : (zh ? '重新探测' : 'Probe again')}</button>}

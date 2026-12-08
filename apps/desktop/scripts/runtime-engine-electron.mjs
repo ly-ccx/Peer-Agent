@@ -550,6 +550,10 @@ async function wizardCases({ page, home, invoke, settingsTab, desktopShot }) {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await trigger.click();
   assert.equal(await wizard.locator('.runtime-wizard-stage').evaluate(node => getComputedStyle(node).transitionProperty), 'none');
+  await search.fill('claude');
+  await wizard.locator('button[data-manifest-id="claude_code"]').click();
+  assert.equal(await wizard.locator('.runtime-wizard-command code').innerText(), 'npm install -g @anthropic-ai/claude-code@latest');
+  await wizard.locator('form').getByRole('button', { name: '上一步', exact: true }).click();
   await search.fill('copilot');
   await wizard.locator(copilot).click();
   const alias = wizard.getByRole('textbox', { name: '实例名称' });
