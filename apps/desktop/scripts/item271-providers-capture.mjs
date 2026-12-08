@@ -149,10 +149,12 @@ try {
       const rect = selector => root.querySelector(selector).getBoundingClientRect();
       const outer = root.getBoundingClientRect();
       const grid = rect('.provider-master-detail');
+      const subtitle = root.querySelector('.llm-page-heading p');
       return {
         left: grid.left - outer.left, right: outer.right - grid.right, directory: rect('.provider-directory').width,
         gap: rect('.provider-detail').left - rect('.provider-directory').right,
         addHeight: rect('.llm-page-heading .provider-primary-button').height,
+        subtitleLines: Math.round(subtitle.getBoundingClientRect().height / parseFloat(getComputedStyle(subtitle).lineHeight)),
         untestedLabels: (root.innerText.match(/需验证|Needs verification/g) ?? []).length,
         rowDetails: root.querySelectorAll('.provider-model-row details').length,
         capabilityPills: root.querySelectorAll('.llm-capability-state,.llm-metadata-state').length,
@@ -167,7 +169,7 @@ try {
     });
     report.metrics[theme] = actual;
     for (const [key, value] of Object.entries({
-      left: 32, right: 32, directory: 276, gap: 28, addHeight: 30, untestedLabels: 0, rowDetails: 0,
+      left: 32, right: 32, directory: 276, gap: 28, addHeight: 30, subtitleLines: 1, untestedLabels: 0, rowDetails: 0,
       capabilityPills: 0, rowBorders: [['0px', '0px'], ['0px', '0px']], nonSvgIcons: 0, directoryBrandSize: 28, headingBrandSize: 34,
     })) assert.deepEqual(actual[key], value, `${theme}: ${key}`);
   };

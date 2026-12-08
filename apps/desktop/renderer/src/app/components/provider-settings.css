@@ -27,6 +27,7 @@
 }
 .settings-content .settings-provider-page .llm-page-heading p {
   margin-block-start: 5px;
+  max-width: none;
   color: var(--graphite-soft);
   font-size: 12.5px;
   line-height: 1.45;
@@ -208,7 +209,7 @@
   background: transparent;
   box-shadow: none;
 }
-.provider-model-list .provider-model-row:is(:hover, :focus-within) { background: var(--paper-sunken); }
+.provider-model-list .provider-model-row:not([data-connection-issue]):is(:hover, :focus-within) { background: var(--paper-sunken); }
 .provider-model-info { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .provider-model-name { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .provider-model-name strong { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
