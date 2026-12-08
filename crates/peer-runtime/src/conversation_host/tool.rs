@@ -31,14 +31,15 @@ impl UnpreparedRejection<'_> {
     }
 
     fn invalid_input(input: InputDiagnostic) -> Self {
+        let code = input.code;
         Self {
             input: Some(input),
-            ..Self::new(input.code)
+            ..Self::new(code)
         }
     }
 
     fn tool_error(&self) -> Value {
-        self.input.map_or_else(
+        self.input.as_ref().map_or_else(
             || json!({"code":self.code,"message":self.message.unwrap_or(self.code),"recoverable":true}),
             InputDiagnostic::tool_error,
         )

@@ -64,7 +64,7 @@ impl EffectOutcome {
 
     pub fn tool_error(&self) -> Option<Value> {
         self.error.map(|code| {
-            self.input_diagnostic.as_deref().copied().map_or_else(
+            self.input_diagnostic.as_deref().map_or_else(
                 || json!({"code":code,"message":HostError::failure_message_for(code).unwrap_or(code),"recoverable":true}),
                 InputDiagnostic::tool_error,
             )
