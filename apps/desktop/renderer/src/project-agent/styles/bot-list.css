@@ -57,13 +57,21 @@
   padding: 0 2px 6px;
 }
 
-/* Only the first row shares the traffic lights’ space, also in native fullscreen. */
+/* Darwin traffic lights are placed at { x: 16, y: 14 }. Their rendered center
+   is ~22px. An 8px top inset puts a 28px tool button on that same line
+   (8 + 14). Native fullscreen keeps the vertical rhythm. */
 :root[data-os='darwin'] .bot-column {
-  padding-top: 6px;
+  padding-top: 8px;
 }
 
+/* Column gutter is 10px, so 74px of inset lands the first button at x = 84
+   (~14px clear of the green light). Fullscreen hides the lights. */
 :root[data-os='darwin'] .bot-sidebar-utilbar {
-  padding-left: 68px;
+  padding-left: 74px;
+}
+
+:root[data-os='darwin'] .app-shell.is-fullscreen .bot-sidebar-utilbar {
+  padding-left: 0;
 }
 
 .bot-util-nav {
@@ -148,20 +156,6 @@
     background var(--za-motion-fast) var(--za-ease-standard),
     border-color var(--za-motion-fast) var(--za-ease-standard),
     transform var(--za-motion-fast) var(--za-ease-standard);
-}
-
-.bot-new-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-  overflow: visible;
-}
-
-.bot-new-icon path {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  stroke-linecap: round;
 }
 
 .bot-new:hover {
@@ -804,14 +798,22 @@
   -webkit-app-region: drag;
 }
 
+/* 38px rail, border-box: 8px top + 28px button + 2px bottom. The button
+   center is y = 22, the same line as the expanded tools and the lights. */
+:root[data-os='darwin'] .bot-collapsed-chrome-bar {
+  align-items: flex-start;
+  padding-top: 8px;
+  padding-bottom: 2px;
+}
+
 :root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar {
-  padding-left: 76px;
+  padding-left: 84px;
 }
 
 .bot-collapsed-chrome-bar .bot-util-btn {
-  width: 26px;
-  height: 26px;
-  margin-block-start: 2px;
+  width: 28px;
+  height: 28px;
+  margin-block-start: 0;
   -webkit-app-region: no-drag;
 }
 

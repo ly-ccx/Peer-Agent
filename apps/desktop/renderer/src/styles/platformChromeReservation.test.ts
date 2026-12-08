@@ -10,13 +10,14 @@ import { fileURLToPath } from 'node:url';
  * 矩阵（macOS 交通灯预留）：
  *                        darwin常态   darwin全屏   非darwin常态   非darwin全屏
  *  折叠 .chat-header 左缘 78px         78px          无             无
- *  Bot 工具条（距窗口左缘）78px         78px          12px           12px
+ *  Bot 工具条（距窗口左缘）84px         10px          12px           12px
  *
  * 依据：main 以 titleBarStyle 'hiddenInset' 建窗且未设 titleBarOverlay，
  * 非 darwin 平台窗口没有任何系统窗口控件，交通灯预留只产生死空白。
- * darwin 全屏必须与 darwin 常态同样留白：原生全屏只是把交通灯「默认隐藏」，
+ * 设置导航和折叠会话页头在 darwin 全屏仍留白：原生全屏只是把交通灯「默认隐藏」，
  * 指针移到左上角会连同菜单栏一起重新浮现，而 main 只广播全屏状态、拿不到
- * 交通灯可见性，无法只在它们出现时才让位——全屏收掉预留会让控件被灯压住。
+ * 交通灯可见性。Bot 侧栏工具条是例外：全屏时左内边距收回 0，避免 74px 空洞；
+ * 上下仍用 8px，让 28px 按钮中心落在 y = 22，与 trafficLightPosition y = 14 的灯心对齐。
  * main.tsx 挂 :root[data-os]；本测试钉住相关 CSS 的平台门控。
  */
 
@@ -68,14 +69,23 @@ test('the expanded Bot first row clears traffic lights horizontally only on darw
   const botCss = readFileSync(join(stylesDir, '../project-agent/styles/bot-list.css'), 'utf8');
   const botShell = readFileSync(join(stylesDir, '../project-agent/BotListShell.tsx'), 'utf8');
   assert.match(ruleBody(botCss, '.bot-column'), /padding:\s*12px var\(--bot-column-gutter\);/);
+  assert.match(ruleBody(botCss, '.bot-column'), /--bot-column-gutter:\s*10px;/);
   assert.match(ruleBody(botCss, '.bot-sidebar-utilbar'), /padding:\s*0 2px 6px;/);
-  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-column"), /padding-top:\s*6px;/);
+  assert.match(ruleBody(botCss, '.bot-util-btn'), /width:\s*28px;/);
+  assert.match(ruleBody(botCss, '.bot-util-btn'), /height:\s*28px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-column"), /padding-top:\s*8px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-sidebar-utilbar"), /padding-left:\s*74px;/);
+  assert.match(
+    ruleBody(botCss, ":root[data-os='darwin'] .app-shell.is-fullscreen .bot-sidebar-utilbar"),
+    /padding-left:\s*0;/,
+  );
 
   const leftOverrides = [...botCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
     .filter(([, selector, body]) => /\.bot-sidebar-utilbar\s*$/.test(selector) && /padding-left:/.test(body));
-  assert.equal(leftOverrides.length, 1);
-  assert.equal(leftOverrides[0][1].replace(/\/\*[\s\S]*?\*\//g, '').trim(), ":root[data-os='darwin'] .bot-sidebar-utilbar");
-  assert.match(leftOverrides[0][2], /padding-left:\s*68px;/);
+  assert.deepEqual(leftOverrides.map(([, selector]) => selector.replace(/\/\*[\s\S]*?\*\//g, '').trim()), [
+    ":root[data-os='darwin'] .bot-sidebar-utilbar",
+    ":root[data-os='darwin'] .app-shell.is-fullscreen .bot-sidebar-utilbar",
+  ]);
   assert.match(botShell, /inert=\{sidebarHidden \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">\{!sidebarHidden \? sidebarTools : null\}/);
 });
 
@@ -94,8 +104,13 @@ test('collapsed Bot navigation uses an outer rail and a complete paper inset', (
   assert.match(rail, /height:\s*38px;/);
   assert.match(rail, /-webkit-app-region:\s*drag;/);
   assert.match(rail, /padding:\s*0 14px;/);
+  assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /width:\s*28px;/);
+  assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /height:\s*28px;/);
+  assert.doesNotMatch(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /width:\s*26px|margin-block-start:\s*2px/);
   assert.match(ruleBody(botCss, ".bot-collapsed-chrome-bar .bot-util-btn"), /-webkit-app-region:\s*no-drag;/);
-  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar"), /padding-left:\s*76px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-collapsed-chrome-bar"), /padding-top:\s*8px;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .bot-collapsed-chrome-bar"), /align-items:\s*flex-start;/);
+  assert.match(ruleBody(botCss, ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar"), /padding-left:\s*84px;/);
   assert.doesNotMatch(botCss + resourceCss, /(?:is-sidebar-collapsed|resource-navigation-collapsed)[^{]*\.bot-main-head/);
 });
 
