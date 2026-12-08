@@ -1,7 +1,7 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useEffect, useId, useRef, useState } from 'react';
 import { PeerIcon } from '../ui/icons';
-import type { BotCapabilitiesState } from './state/useBotCapabilities';
+import type { BotCapabilitiesState, BotMountedMcpItem, BotMountedSkillItem } from './state/useBotCapabilities';
 import './styles/bot-capabilities.css';
 
 interface BotCapabilitiesButtonProps {
@@ -15,18 +15,165 @@ interface BotCapabilitiesButtonProps {
   readonly onAdjustOnBot?: () => void;
 }
 
+const PREVIEW_LIMIT = 4;
+
+interface CapabilityPreviewItem {
+  readonly id: string;
+  readonly kind: 'skill' | 'mcp';
+  readonly name: string;
+}
+
+function enabledSkills(skills: readonly BotMountedSkillItem[]): BotMountedSkillItem[] {
+  return skills.filter((skill) => skill.effectiveEnabled);
+}
+
+function healthyMcps(mcps: readonly BotMountedMcpItem[]): BotMountedMcpItem[] {
+  return mcps.filter((mcp) => mcp.effectiveEnabled && mcp.trusted && mcp.healthStatus !== 'failed');
+}
+
+function attentionMcps(mcps: readonly BotMountedMcpItem[]): BotMountedMcpItem[] {
+  return mcps.filter((mcp) => mcp.effectiveEnabled && (!mcp.trusted || mcp.healthStatus === 'failed'));
+}
+
+function previewItems(capabilities: BotCapabilitiesState): CapabilityPreviewItem[] {
+  return [
+    ...enabledSkills(capabilities.skills).map((skill) => ({
+      id: `skill:${skill.skillId}`,
+      kind: 'skill' as const,
+      name: skill.name,
+    })),
+    ...healthyMcps(capabilities.mcps).map((mcp) => ({
+      id: `mcp:${mcp.id}`,
+      kind: 'mcp' as const,
+      name: mcp.name,
+    })),
+  ];
+}
+
+export function BotCapabilitiesPopoverView({
+  mode,
+  botName,
+  capabilities,
+  i18n,
+  popoverId,
+  onManage,
+  onRetry,
+}: {
+  readonly mode: 'bot' | 'inherited';
+  readonly botName: string;
+  readonly capabilities: BotCapabilitiesState;
+  readonly i18n: I18nRuntime;
+  readonly popoverId: string;
+  readonly onManage?: () => void;
+  readonly onRetry: () => void;
+}) {
+  const zh = i18n.locale.startsWith('zh');
+  const isInherited = mode === 'inherited';
+  const isEmpty = capabilities.mountedSkillCount === 0
+    && capabilities.mountedMcpCount === 0
+    && capabilities.mountedMcpToolCount === 0;
+  const preview = previewItems(capabilities);
+  const shown = preview.slice(0, PREVIEW_LIMIT);
+  const hiddenCount = preview.length - shown.length;
+  const warnings = attentionMcps(capabilities.mcps);
+
+  return (
+    <div
+      id={popoverId}
+      className="bot-cap-popover"
+      role="dialog"
+      aria-label={isInherited
+        ? i18n.t('projectAgent.capabilities.inheritedTitle', { bot: botName })
+        : i18n.t('projectAgent.capabilities.title')}
+    >
+      <header className="bot-cap-popover-head">
+        <strong>{zh ? '当前会话可用能力' : 'Available in this conversation'}</strong>
+        {isInherited ? (
+          <span className="bot-cap-popover-source">{zh ? `继承自 ${botName}` : `Inherited from ${botName}`}</span>
+        ) : null}
+      </header>
+      <div className="bot-cap-popover-body">
+        {capabilities.error ? (
+          <p className="bot-cap-status" role="alert">
+            <span>{zh ? '能力暂不可读' : 'Capabilities unavailable'}</span>
+            <button type="button" className="bot-cap-retry" onClick={onRetry}>{zh ? '重试' : 'Retry'}</button>
+          </p>
+        ) : capabilities.loading ? (
+          <p className="bot-cap-status" role="status">{i18n.t('projectAgent.capabilities.loading')}</p>
+        ) : isEmpty ? (
+          <div className="bot-cap-quiet">
+            <p className="bot-cap-quiet-title">{zh ? '暂未挂载自定义技能或 MCP 服务' : 'No custom skills or MCP services mounted'}</p>
+            <p className="bot-cap-quiet-hint">
+              {zh
+                ? '当前仅使用内置基础能力，可在机器人设置中按需启用技能与外部服务。'
+                : 'Using built-in capabilities only. Enable skills or MCP servers in bot settings.'}
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="bot-cap-stats">
+              <div className="bot-cap-stat">
+                <span className="bot-cap-stat-value">{capabilities.mountedSkillCount}</span>
+                <span className="bot-cap-stat-label">{zh ? '技能' : 'Skills'}</span>
+              </div>
+              <div className="bot-cap-stat">
+                <span className="bot-cap-stat-value">{capabilities.mountedMcpCount}</span>
+                <span className="bot-cap-stat-label">{zh ? 'MCP 服务' : 'MCP services'}</span>
+              </div>
+              <div className="bot-cap-stat">
+                <span className="bot-cap-stat-value">{capabilities.mountedMcpToolCount}</span>
+                <span className="bot-cap-stat-label">{zh ? '工具' : 'Tools'}</span>
+              </div>
+            </div>
+            {warnings.map((mcp) => (
+              <p className="bot-cap-warn" key={mcp.id}>
+                <PeerIcon name="warning" size={12} />
+                <span className="bot-cap-warn-name">{mcp.name}</span>
+                <span className="bot-cap-warn-reason">
+                  {i18n.t(mcp.trusted
+                    ? 'projectAgent.capabilities.badge.unhealthy'
+                    : 'projectAgent.capabilities.badge.untrusted')}
+                </span>
+              </p>
+            ))}
+            {shown.length > 0 ? (
+              <div className="bot-cap-preview">
+                {shown.map((item) => (
+                  <div className="bot-cap-preview-item" key={item.id}>
+                    <PeerIcon name={item.kind === 'skill' ? 'agentSpark' : 'blocks'} size={12} />
+                    <span>{item.name}</span>
+                  </div>
+                ))}
+                {hiddenCount > 0 ? (
+                  <p className="bot-cap-preview-more">{zh ? `还有 ${hiddenCount} 项…` : `${hiddenCount} more…`}</p>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+      {onManage ? (
+        <footer className="bot-cap-popover-foot">
+          <div className="bot-cap-foot-rule" aria-hidden="true" />
+          <button type="button" className="bot-cap-foot-btn" onClick={onManage}>
+            <span>{zh ? '在机器人设置中管理' : 'Manage in bot settings'}</span>
+            <PeerIcon name="chevronRight" size={12} />
+          </button>
+        </footer>
+      ) : null}
+    </div>
+  );
+}
+
 export function BotCapabilitiesButton({
   mode,
   botName,
-  readOnlyTask = false,
   capabilities,
   i18n,
   onOpenDrawerCapabilities,
-  onOpenGlobalPlugins,
   onAdjustOnBot,
 }: BotCapabilitiesButtonProps) {
   const [open, setOpen] = useState(false);
-  const zh = i18n.locale.startsWith('zh');
   const manage = onOpenDrawerCapabilities ?? onAdjustOnBot;
   const anchorRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -84,26 +231,15 @@ export function BotCapabilitiesButton({
       </button>
 
       {open ? (
-        <div
-          id={popoverId}
-          className="bot-cap-popover"
-          role="dialog"
-          aria-label={isInherited
-            ? i18n.t('projectAgent.capabilities.inheritedTitle', { bot: botName })
-            : i18n.t('projectAgent.capabilities.title')}
-        >
-          <header className="bot-cap-popover-head"><strong>{zh ? '当前会话可用能力' : 'Available in this conversation'}</strong></header>
-          <div className="bot-cap-popover-body">
-            {capabilities.error ? <p role="alert">{zh ? '能力暂不可读' : 'Capabilities unavailable'} <button onClick={() => void capabilities.refresh()}>{zh ? '重试' : 'Retry'}</button></p>
-              : capabilities.loading ? <p role="status">{i18n.t('projectAgent.capabilities.loading')}</p> : <p>
-                {zh ? `${capabilities.mountedSkillCount} 项技能 · ${capabilities.mountedMcpCount} 个服务 · ${capabilities.mountedMcpToolCount} 个工具`
-                  : `${capabilities.mountedSkillCount} skills · ${capabilities.mountedMcpCount} services · ${capabilities.mountedMcpToolCount} tools`}</p>}
-            {capabilities.mcps.filter(m => m.effectiveEnabled && (!m.trusted || m.healthStatus === 'failed')).map(m =>
-              <p className="bot-cap-tag is-warn" key={m.id}>{m.name} · {i18n.t(m.trusted ? 'projectAgent.capabilities.badge.unhealthy' : 'projectAgent.capabilities.badge.untrusted')}</p>)}
-          </div>
-          {manage && <footer className="bot-cap-popover-foot"><button className="bot-cap-foot-btn" onClick={() => { setOpen(false); manage(); }}>
-            {zh ? '在机器人设置中管理' : 'Manage in bot settings'} <PeerIcon name="arrowRight" size={14}/></button></footer>}
-        </div>
+        <BotCapabilitiesPopoverView
+          mode={mode}
+          botName={botName}
+          capabilities={capabilities}
+          i18n={i18n}
+          popoverId={popoverId}
+          onManage={manage ? () => { setOpen(false); manage(); } : undefined}
+          onRetry={() => { void capabilities.refresh(); }}
+        />
       ) : null}
     </div>
   );
