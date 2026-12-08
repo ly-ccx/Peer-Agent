@@ -28,7 +28,7 @@ export function MatterSplit({
   i18n,
   botName,
 }: {
-  target: PageMatterRef & { focusDecision?: boolean };
+  target: PageMatterRef & { focusDecision?: boolean; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string };
   full: boolean;
   hidden: boolean;
   embedded?: boolean;

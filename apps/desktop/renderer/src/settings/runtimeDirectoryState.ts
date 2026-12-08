@@ -87,8 +87,8 @@ export function acceptRuntimeProbes(
     : previous;
 }
 
-export function runtimeDisplayName(entry: RuntimeDirectoryEntry, zh: boolean) {
+export function runtimeDisplayName(entry: RuntimeDirectoryEntry, _zh: boolean) {
   return entry.manifest.category === 'builtin'
-    ? (zh ? 'Peer 内置引擎' : 'Peer Built-in')
+    ? 'Peer Core'
     : entry.instance.displayName;
 }

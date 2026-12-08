@@ -889,7 +889,7 @@ export function LlmSettingsPanel({
       <header className="frost-page-heading llm-page-heading">
         <div>
           <h1>{i18n.t('settings.providers')}</h1>
-          <p>{i18n.locale === 'zh-CN' ? '管理 Peer 内置引擎使用的模型服务与凭据。' : 'Manage model services and credentials used by the built-in Peer engine.'}</p>
+          <p>{i18n.locale === 'zh-CN' ? '管理 Peer Core 使用的模型服务与凭据。' : 'Manage model services and credentials used by Peer Core.'}</p>
         </div>
         <div className="settings-actions">
           <button type="button" className="ui-button" onClick={() => setManual('new')}>{i18n.locale.startsWith('zh') ? '手动添加模型' : 'Add model manually'}</button>

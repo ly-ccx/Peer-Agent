@@ -163,6 +163,7 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n, on
       }}>
       <PeerIcon name="gitBranch" size={14} />
       <bdi className="bot-branch-ref">{caption}</bdi>
+      {chip.count > 0 ? <span className="bot-branch-count">{chip.count}</span> : null}
       {chip.live ? <span className="bot-branch-dot is-live" aria-hidden="true" /> : null}
     </button>
     {expanded ? createPortal(<div ref={panel} id={id} role="dialog" aria-label={title}

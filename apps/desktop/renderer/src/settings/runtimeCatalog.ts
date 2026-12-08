@@ -1,8 +1,8 @@
 import type { RuntimeCapabilities, RuntimeKind } from '@peer-agent/protocol';
 import type { RuntimeDirectoryEntry } from './runtimeDirectoryState';
 
-export const engineLabel = (kind: RuntimeKind, zh: boolean) =>
-  ({ peer: zh ? 'Peer 内置引擎' : 'Peer Built-in', codex: 'Codex CLI', claude_code: 'Claude Code', acp: 'ACP' })[kind];
+export const engineLabel = (kind: RuntimeKind, _zh: boolean) =>
+  ({ peer: 'Peer Core', codex: 'Codex CLI', claude_code: 'Claude Code', acp: 'ACP' })[kind];
 
 const quotaSourceLabels: Record<RuntimeCapabilities['quotaSource'], readonly [string, string]> = {
   subscription: ['订阅窗口', 'Subscription window'],

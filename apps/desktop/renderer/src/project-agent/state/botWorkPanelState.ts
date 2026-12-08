@@ -218,8 +218,8 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
   for (const matter of matters.values()) {
     const decision = linkedDecisions.get(matter.matterId);
     const needsYou = matter.needsYou;
-    const closed = matter.status === 'delivered' || matter.status === 'cancelled';
     const display = deriveMatterDisplayState(matter);
+    const closed = display === 'delivered' || display === 'cancelled';
     rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, matterNumber: matter.number, title: matter.title,
       timestamp: decision && time(decision.timestamp) > time(matter.lastEffectiveChangeAt) ? decision.timestamp : matter.lastEffectiveChangeAt,
       lane: display === 'attention' ? 'needsYou' : closed ? 'closed' : 'doing',

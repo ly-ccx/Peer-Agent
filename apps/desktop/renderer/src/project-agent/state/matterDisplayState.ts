@@ -1,5 +1,5 @@
 import type { TranslationKey } from '@peer-agent/i18n';
-import type { MatterStatus } from '@peer-agent/protocol';
+import type { MatterLifecycleState, MatterStatus, MatterWaitingOn } from '@peer-agent/protocol';
 
 /** One display vocabulary for every Matter surface. Domain status stays on the document. */
 export type MatterDisplayState =
@@ -24,6 +24,8 @@ export type MatterDisplayInput = {
   readonly runCount?: number;
   readonly latestRunHostStatus?: string | null;
   readonly runs?: readonly { readonly hostStatus?: string | null; readonly state?: string | null }[];
+  readonly lifecycleState?: MatterLifecycleState;
+  readonly waitingOn?: unknown;
 };
 
 const KEYS: Record<MatterDisplayState, TranslationKey> = {
@@ -39,6 +41,67 @@ const KEYS: Record<MatterDisplayState, TranslationKey> = {
 
 export function matterDisplayKey(state: MatterDisplayState): TranslationKey {
   return KEYS[state];
+}
+
+const LIFECYCLE_STATES = new Set<MatterLifecycleState>([
+  'queued', 'working', 'waiting_input', 'in_review', 'done', 'cancelled',
+]);
+
+const LIFECYCLE_KEYS: Record<MatterLifecycleState, TranslationKey> = {
+  queued: 'projectAgent.workPanel.lifecycle.queued',
+  working: 'projectAgent.workPanel.lifecycle.working',
+  waiting_input: 'projectAgent.workPanel.lifecycle.waiting_input',
+  in_review: 'projectAgent.workPanel.lifecycle.in_review',
+  done: 'projectAgent.workPanel.lifecycle.done',
+  cancelled: 'projectAgent.workPanel.lifecycle.cancelled',
+};
+
+const WAIT_KEYS: Record<MatterWaitingOn, TranslationKey> = {
+  owner: 'projectAgent.workPanel.lifecycle.wait.owner',
+  parent_bot: 'projectAgent.workPanel.lifecycle.wait.parent_bot',
+  external: 'projectAgent.workPanel.lifecycle.wait.external',
+};
+
+const LIFECYCLE_DISPLAY: Record<MatterLifecycleState, MatterDisplayState> = {
+  queued: 'idle',
+  working: 'running',
+  waiting_input: 'waiting',
+  in_review: 'review',
+  done: 'delivered',
+  cancelled: 'cancelled',
+};
+
+export function isMatterLifecycleState(value: unknown): value is MatterLifecycleState {
+  return typeof value === 'string' && LIFECYCLE_STATES.has(value as MatterLifecycleState);
+}
+
+/** Collaboration wait is a role. The older dossier wait is an object and stays out of this hint. */
+export function collaborationWaitingOn(value: unknown): MatterWaitingOn | undefined {
+  return value === 'owner' || value === 'parent_bot' || value === 'external' ? value : undefined;
+}
+
+export function lifecycleDisplayState(state: MatterLifecycleState, waitingOn?: MatterWaitingOn): MatterDisplayState {
+  if (state === 'waiting_input' && waitingOn === 'owner') return 'attention';
+  return LIFECYCLE_DISPLAY[state];
+}
+
+export type MatterPresentation = {
+  readonly display: MatterDisplayState;
+  readonly labelKey: TranslationKey;
+  readonly hintKey?: TranslationKey;
+  readonly lifecycle?: MatterLifecycleState;
+};
+
+export function matterPresentation(matter: MatterDisplayInput): MatterPresentation {
+  const display = deriveMatterDisplayState(matter);
+  if (!isMatterLifecycleState(matter.lifecycleState)) return { display, labelKey: matterDisplayKey(display) };
+  const waiting = collaborationWaitingOn(matter.waitingOn);
+  return {
+    display,
+    lifecycle: matter.lifecycleState,
+    labelKey: LIFECYCLE_KEYS[matter.lifecycleState],
+    hintKey: matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
+  };
 }
 
 function failedHost(value: string | null | undefined): boolean {
@@ -57,6 +120,9 @@ function unresolvedDecision(matter: MatterDisplayInput): boolean {
  * The latest run is `runs[0]` because the host lists runs newest first.
  */
 export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisplayState {
+  if (isMatterLifecycleState(matter.lifecycleState)) {
+    return lifecycleDisplayState(matter.lifecycleState, collaborationWaitingOn(matter.waitingOn));
+  }
   if (matter.status === 'delivered') return 'delivered';
   if (matter.status === 'cancelled') return 'cancelled';
   if (matter.needsYou || unresolvedDecision(matter)) return 'attention';

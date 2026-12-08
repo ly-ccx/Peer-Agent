@@ -201,11 +201,11 @@ export function BotListShell({
   const [originMessage, setOriginMessage] = useState<string>();
   const [groupEditor, setGroupEditor] = useState<GroupChatView | 'new' | null>(null);
   const splitTrigger = useRef<HTMLElement | null>(null);
-  const [split, setSplit] = useState<(PageMatterRef & { focusDecision?: boolean }) | null>(null);
+  const [split, setSplit] = useState<(PageMatterRef & { focusDecision?: boolean; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string }) | null>(null);
   const [full, setFull] = useState(false);
   const [splitRun, setSplitRun] = useState(false);
   const group = directory.chats.data?.find(g => g.meta.id === groupId);
-  const showMatter = (target: PageMatterRef & { focusDecision?: boolean }) => {
+  const showMatter = (target: PageMatterRef & { focusDecision?: boolean; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string }) => {
     splitTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSplit(target); setFull(false); setSplitRun(false);
   };
@@ -1028,7 +1028,7 @@ export function BotListShell({
                   projectMaterialsTarget={projectMaterialsTarget}
                   newConversationTarget={newConversationTarget}
                   selectedMatterId={split?.matterId ?? matterTarget?.matterId ?? null}
-                  onOpenMatter={target => showMatter({ workspaceId: opened.workspaceId, matterId: target.matterId, focusDecision: target.focusDecision })}
+                  onOpenMatter={target => showMatter({ workspaceId: opened.workspaceId, matterId: target.matterId, focusDecision: target.focusDecision, dossier: target.dossier, diffPath: target.diffPath })}
                   matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}
                     matterId={matterTarget.matterId} focusDecision={activeMatter?.focusDecision} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
                     i18n={i18n} isZh={isZh} botName={opened.profile.displayName} onEvidence={openMatterEvidence}
