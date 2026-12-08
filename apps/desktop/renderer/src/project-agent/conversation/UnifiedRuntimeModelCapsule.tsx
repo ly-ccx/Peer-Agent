@@ -533,7 +533,7 @@ export function UnifiedRuntimeModelCapsule({
           <div className="unified-runtime-scroll" role="listbox" aria-label={zh ? '执行引擎' : 'Engines'}>
             {directory.recent.length ? <div className="unified-runtime-heading pa-dropdown-heading">{zh ? '最近使用' : 'Recent'}</div> : null}
             {directory.recent.map(renderEngine)}
-            <div className="unified-runtime-heading pa-dropdown-heading">{zh ? '全部执行引擎' : 'All engines'}</div>
+            {directory.rest.length ? <div className="unified-runtime-heading pa-dropdown-heading">{zh ? '全部执行引擎' : 'All engines'}</div> : null}
             {directory.rest.map(renderEngine)}
             {!directory.recent.length && !directory.rest.length ? <p className="unified-runtime-empty">{zh ? '没有匹配的执行引擎' : 'No matching engines'}</p> : null}
           </div>

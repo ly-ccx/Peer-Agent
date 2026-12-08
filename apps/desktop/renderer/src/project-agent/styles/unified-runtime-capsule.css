@@ -216,7 +216,7 @@
   align-items: center;
   gap: 6px;
   min-height: 32px;
-  margin-bottom: 6px;
+  margin: 0 0 6px;
   padding: 0 8px;
   border-radius: var(--ui-radius-control);
   background: var(--control-fill);
@@ -295,6 +295,7 @@
 
 .unified-runtime-back {
   min-height: 34px;
+  margin-bottom: 6px;
   font-size: 13px;
   font-weight: 600;
 }
@@ -407,7 +408,7 @@ button.unified-runtime-model .pa-dropdown-item-label {
 
 .unified-runtime-group {
   margin: 6px 8px 2px;
-  color: var(--graphite-mute);
+  color: var(--graphite-soft);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -531,10 +532,12 @@ button.unified-runtime-model .pa-dropdown-item-label {
 }
 
 .unified-runtime-heading {
-  margin: 8px 8px 2px;
-  color: var(--graphite-mute);
+  margin: 2px 0;
+  padding: 6px 8px 4px;
+  color: var(--graphite-soft);
   font-size: 11px;
   font-weight: 640;
+  line-height: 1.35;
 }
 
 .unified-runtime-seg {
@@ -545,6 +548,10 @@ button.unified-runtime-model .pa-dropdown-item-label {
   padding: 3px;
   border-radius: var(--ui-radius-pill);
   background: var(--control-fill);
+}
+
+.unified-runtime-pane-engines .unified-runtime-seg {
+  margin: 0 0 8px;
 }
 
 .unified-runtime-seg-thumb {

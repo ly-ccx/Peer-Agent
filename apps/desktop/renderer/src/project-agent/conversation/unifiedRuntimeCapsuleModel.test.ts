@@ -55,6 +55,16 @@ test('directory filter keeps recent engines pinned and can show only ready ones'
   assert.ok(queried.rest.every(item => item.searchText.includes('protocol-1')));
 });
 
+test('the directory omits the All engines heading when the only engine is recent', () => {
+  const onlyEngine = engine(1);
+  assert.deepEqual(filterDirectory([onlyEngine], '', false, [onlyEngine.id]), {
+    recent: [onlyEngine],
+    rest: [],
+  });
+  const capsule = readFileSync(new URL('./UnifiedRuntimeModelCapsule.tsx', import.meta.url), 'utf8');
+  assert.match(capsule, /\{directory\.rest\.length\s*\?\s*<div[^>]+>\{zh \? '全部执行引擎' : 'All engines'\}<\/div>\s*:\s*null\}/);
+});
+
 test('a locked thread confirms another engine in place and an unlocked thread selects it', () => {
   assert.deepEqual(resolveEnginePick(true, 'engine-1', 'engine-1'), { type: 'same' });
   assert.deepEqual(resolveEnginePick(true, 'engine-1', 'engine-2'), { type: 'confirm' });

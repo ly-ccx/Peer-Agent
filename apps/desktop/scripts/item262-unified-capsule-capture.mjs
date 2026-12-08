@@ -5,6 +5,7 @@ import test from 'node:test';
 import { openCraftFixture } from './craft-electron-fixture.mjs';
 
 const output = '/Users/yinliang/.gemini/antigravity-cli/brain/71d2dce5-5321-4860-b86b-b7cf7bbdfbf8/scratch/item-262-unified-capsule';
+const directoryOutput = path.resolve(output, '..', 'item-277-capsule-dir-spacing');
 
 function installFixtureApi() {
   const off = () => () => {};
@@ -41,8 +42,9 @@ document.body.style.height = '100%';
 const i18n = createI18n('zh-CN');
 const shot = params.get('view') || 'closed';
 const lockedMain = shot === 'locked';
-localStorage.setItem('peer.unified-runtime.recent-engines', JSON.stringify(['engine-03', 'engine-02', 'engine-04']));
-const engines = Array.from({ length: 28 }, (_, index) => {
+const singleEngine = shot === 'engines-single';
+localStorage.setItem('peer.unified-runtime.recent-engines', JSON.stringify(singleEngine ? ['engine-00'] : ['engine-03', 'engine-02', 'engine-04']));
+const engines = Array.from({ length: singleEngine ? 1 : 28 }, (_, index) => {
   const id = String(index).padStart(2, '0');
   const ready = index === 0 || index % 5 !== 0;
   return {
@@ -159,12 +161,64 @@ function measure(mode) {
   };
 }
 
+function measureEngineDirectory(pane) {
+  const back = pane.querySelector('.unified-runtime-back');
+  const segment = pane.querySelector('.unified-runtime-seg');
+  const search = pane.querySelector('.unified-runtime-dir-search');
+  const list = pane.querySelector('.unified-runtime-scroll');
+  const headings = [...list.querySelectorAll('.unified-runtime-heading')];
+  const listRect = list.getBoundingClientRect();
+  const searchRect = search.getBoundingClientRect();
+  const segmentRect = segment.getBoundingClientRect();
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const luminance = () => [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)
+    .map(channel => channel / 255)
+    .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+  const paint = color => {
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, 1, 1);
+  };
+  const contrast = heading => {
+    const layers = [];
+    for (let node = heading; node; node = node.parentElement) {
+      layers.push(getComputedStyle(node).backgroundColor);
+    }
+    paint('white');
+    layers.reverse().forEach(paint);
+    const background = luminance();
+    paint(getComputedStyle(heading).color);
+    const text = luminance();
+    return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+  };
+  return {
+    backToSegment: segmentRect.top - back.getBoundingClientRect().bottom,
+    segmentToSearch: searchRect.top - segmentRect.bottom,
+    searchToHeading: headings.length ? headings[0].getBoundingClientRect().top - searchRect.bottom : null,
+    headings: headings.map(heading => {
+      const rect = heading.getBoundingClientRect();
+      return {
+        label: heading.textContent,
+        contrast: contrast(heading),
+        fullyVisible: rect.top >= listRect.top && rect.bottom <= listRect.bottom,
+      };
+    }),
+    engineCount: list.querySelectorAll('[role="option"]').length,
+  };
+}
+
 test('hidden unfocused Electron captures the unified capsule in both themes', { timeout: 240_000 }, async t => {
   process.env.PEER_ELECTRON_SHOW_WINDOW = '0';
   await mkdir(output, { recursive: true });
   const { app, page, open } = await openCraftFixture(t, fixture, installFixtureApi, { width: 1100, height: 780 });
-  const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error') consoleErrors.push(message.text());
+  });
   const blur = () => app.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows()[0];
     win.blur();
@@ -176,6 +230,47 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
   };
+
+  await mkdir(directoryOutput, { recursive: true });
+  const captureDirectory = async (view, theme, fileName) => {
+    await open(view, theme);
+    await page.locator('.unified-runtime-trigger').click();
+    await page.getByRole('button', { name: /切换（/ }).click();
+    await page.getByRole('button', { name: '选择执行引擎', exact: true }).waitFor();
+    await settle();
+    await page.locator('.unified-runtime-stage').evaluate(async stage => {
+      const animations = stage.getAnimations({ subtree: true });
+      await Promise.all(animations.map(animation => animation.finished.catch(() => {})));
+    });
+    await page.mouse.move(8, 8);
+    assert.deepEqual(await blur(), { visible: false, focused: false });
+    const pane = page.locator('.unified-runtime-pane-engines');
+    const probe = await pane.evaluate(measureEngineDirectory);
+    console.log(fileName + ' ' + JSON.stringify(probe));
+    await page.screenshot({ path: path.join(directoryOutput, fileName) });
+    return probe;
+  };
+
+  await t.test('the sole recent engine does not leave an empty All engines heading', async () => {
+    const probe = await captureDirectory('engines-single', 'dark', '03-engine-dir-single-obsidian.png');
+    assert.equal(probe.engineCount, 1);
+    assert.deepEqual(probe.headings.map(heading => heading.label), ['最近使用']);
+  });
+
+  for (const [theme, fileName] of [['dark', '01-engine-dir-obsidian.png'], ['light', '02-engine-dir-paper.png']]) {
+    await t.test(`${theme} engine directory separates the controls and keeps headings legible`, async () => {
+      const probe = await captureDirectory('engines', theme, fileName);
+      const detail = JSON.stringify(probe);
+      assert.ok(probe.segmentToSearch >= 7.5 && probe.segmentToSearch <= 10, detail);
+      assert.ok(probe.backToSegment >= 5.5, detail);
+      assert.ok(probe.searchToHeading >= 4, detail);
+      assert.deepEqual(probe.headings.map(heading => heading.label), ['最近使用', '全部执行引擎']);
+      for (const heading of probe.headings) {
+        assert.ok(heading.contrast >= 4.5, detail);
+        assert.equal(heading.fullyVisible, true, detail);
+      }
+    });
+  }
 
   await open('closed', 'light');
   await page.locator('.unified-runtime-trigger').waitFor();
@@ -383,5 +478,7 @@ test('hidden unfocused Electron captures the unified capsule in both themes', { 
   };
   await probeLocked('light', '01-locked-popover-paper.png');
   await probeLocked('dark', '02-locked-popover-obsidian.png');
-  assert.deepEqual(errors, []);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  console.log(JSON.stringify({ pageErrors, consoleErrors }));
 });
