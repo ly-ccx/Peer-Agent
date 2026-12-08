@@ -13,6 +13,9 @@ All notable changes to Peer Agent are tracked here.
 - 自定义请求头写在连接上，同一连接的模型共用。编辑连接、从目录新建和手动添加都可以填写；给已有连接追加模型以及订阅登录不再单独填写。连接测试的报错会隐去请求头的值。表单比窗口高时可以滚到最后一项。
 - 已经确认失效的旧目录保护，会在 Bot 或桌面请求关闭时由本机直接解除。「核查工作区保护」仍可查看还不能自动解除的记录。
 - 任务书更新超出长度或条数限制时，把字段、当前字数和上限交回给 Bot 重试，不再中断整段任务。
+- 任务规格、交付报告和真实代码改动分别落成 `spec.md`、`report.md` 和 `diff.json`，不再截断。交付卡分为结论、完整报告和可折叠代码改动。不同引擎可以平等协作、续跑，或在同一工作区里交接。命令行和移动端读取同一份记录。
+- 内置引擎命名为 Peer Core。工作现场挤窄输入栏时，权限、分支和锁定引擎收成图标，引擎、模型、思考力度和发送按钮仍在一行内完整显示。
+- macOS 菜单栏使用歪头实心小猫。空闲、推进中和待你处理分得开，推进中有轻盈微星动效，空闲时不占常驻处理器。点击打开按需加载的深浅主题小浮窗，藏起后收回；右键仍是极简系统菜单。
 - 同步官网指南、双语 README 和站点更新日志。
 
 ### Highlights (English)
@@ -24,6 +27,9 @@ All notable changes to Peer Agent are tracked here.
 - Custom request headers belong to the connection and are shared by its models. They can be edited on an existing connection, a new catalog connection, or a manual connection. Adding a model and subscription sign-in no longer ask for their own headers. Connection-test errors hide header values, and a tall form scrolls past the footer.
 - Directory protection that is already known to be dead is released on this machine when the Bot or Desktop asks to close it. Review workspace protection remains for records that cannot be released automatically.
 - A Matter update past a length or count limit returns the field, the current size, and the limit for a retry, instead of stopping the task.
+- Specifications, delivery reports, and real code changes are saved as `spec.md`, `report.md`, and `diff.json` without truncation. The delivery card shows the conclusion, the full report, and a collapsible diff. Engines can collaborate, continue a run, or hand off in the same workspace. The command line and mobile apps read the same record.
+- The built-in engine is named Peer Core. A narrow composer turns permission, branch, and a locked engine into icons, while the engine, model, effort, and send button stay complete on one line.
+- The macOS menu bar uses a tilted solid cat for idle, in progress, and needs you. In progress shows a light sparkle, and idle does not keep a timer running. Clicking opens a themed window on demand and releases it when hidden. The right-click menu stays short.
 - Update the website guide, bilingual README and website changelog.
 
 ## 0.1.0-rc.54 - 2026-12-07
