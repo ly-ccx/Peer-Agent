@@ -33,9 +33,11 @@ pub(crate) struct ExternalTurn<'a> {
 
 pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
 
-pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer questions and make a tiny one-file change yourself. For code changes, multi-file work, UI changes, bug fixes, and build or test runs, hand the work to a background worker with matter_dispatch, tell the user what you arranged in one or two sentences, and end the turn. Continue an existing worker instead of starting a second one.";
+/// Keep this sentence identical to `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime.
+/// Peer Control does not expose `matter_dispatch`, so this note must not name it.
+pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
-const DIRECT_LEAD_WITHOUT_CONTROL: &str = "You are this project's lead. Keep the chat responsive. Answer questions and make a tiny one-file change yourself. For code changes, multi-file work, bug fixes, and build or test runs, do not grind through the repository in this foreground turn; say what should be handed to a background worker and stop. This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
+const DIRECT_LEAD_WITHOUT_CONTROL: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list. This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
 
 fn direct_context_note(
     role: HarnessRole,
@@ -266,12 +268,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn external_direct_lead_uses_matter_dispatch_and_workers_do_not() {
-        assert!(DIRECT_LEAD_NOTE.contains("matter_dispatch"));
+    fn external_direct_lead_stays_inside_the_control_tool_list() {
+        assert!(!DIRECT_LEAD_NOTE.contains("matter_dispatch"));
         assert!(!DIRECT_LEAD_NOTE.contains("spawn_session"));
+        assert!(DIRECT_LEAD_NOTE.contains("facts this turn actually observed"));
+        assert!(DIRECT_LEAD_NOTE.contains("Do not invent a tool"));
+        assert!(DIRECT_LEAD_WITHOUT_CONTROL.starts_with(DIRECT_LEAD_NOTE));
+        assert!(DIRECT_LEAD_WITHOUT_CONTROL.contains(STEWARD_CONTEXT_NOTE));
         assert_eq!(
             direct_context_note(HarnessRole::Direct, false, true, false),
             Some(DIRECT_LEAD_NOTE)
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, false, false, true),
+            Some(DIRECT_LEAD_WITHOUT_CONTROL)
         );
         assert_eq!(
             direct_context_note(HarnessRole::Worker, false, true, false),
