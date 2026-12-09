@@ -32,11 +32,15 @@ test('effort confirmation keeps compatible values only for the same engine and m
   assert.equal(routingPickerSelection(peer, peer.models[0]!).confirm, false);
 });
 
-test('effort choices keep standard distinct from auto only if medium is absent', () => {
+test('effort choices keep every declared factory level', () => {
   const model = peer.models[0]!;
   assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['xhigh', 'default', 'off', 'high', 'low', 'default', 'max'] }),
     [null, 'off', 'low', 'default', 'high', 'xhigh', 'max']);
   assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['xhigh', 'default', 'high', 'medium', 'low'] }),
     [null, 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['ultra', 'default', 'medium'] }),
+    [null, 'medium', 'ultra']);
+  assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['ultra', 'high', 'none', 'minimal'] }),
+    [null, 'none', 'minimal', 'high', 'ultra']);
   assert.deepEqual(routingPickerEfforts(model), []);
 });

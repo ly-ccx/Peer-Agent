@@ -1,3 +1,4 @@
+import { isModelReasoningEffort, sortReasoningEfforts } from '@peer-agent/protocol';
 import { retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
 import { resolveOpenCodeGoWire, resolveOpenCodeGoBaseUrl, GROK_SUBSCRIPTION_BASE_URL, GROK_SUBSCRIPTION_HEADERS } from '@peer-agent/runtime-node';
 import { randomUUID } from 'node:crypto';
@@ -1492,8 +1493,9 @@ export function resolveChannel(config = {}) {
       effortMap: reasoningEffortMap,
     };
     if (!fixedReasoningContractChannel) {
-      const mapLevels = ['off', 'low', 'medium', 'default', 'high', 'xhigh', 'max']
-        .filter((level) => Object.hasOwn(reasoningEffortMap, level));
+      const mapLevels = sortReasoningEfforts(
+        Object.keys(reasoningEffortMap).filter((level) => isModelReasoningEffort(level)),
+      );
       if (mapLevels.length > 0) {
         capabilities.reasoning.effortLevels = mapLevels;
         if (!mapLevels.includes(capabilities.reasoning.defaultEffort)) {

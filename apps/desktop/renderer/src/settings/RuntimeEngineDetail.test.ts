@@ -54,12 +54,13 @@ const { formatReasoningEfforts, RuntimeEngineDetail, RuntimeDetailMenu, runtimeC
 
 test('reasoning efforts stay in fixed order and use short Chinese labels', () => {
   const scrambled = ['high', 'low', 'medium', 'xhigh', 'max', 'minimal'];
-  assert.equal(formatReasoningEfforts(scrambled, true), '极简 · 低 · 中 · 高 · 超高 · 最大');
-  assert.equal(formatReasoningEfforts(scrambled, false), 'minimal · low · medium · high · xhigh · max');
+  assert.equal(formatReasoningEfforts(scrambled, true), '极低 · 低 · 中 · 高 · 超高 · 最大');
+  assert.equal(formatReasoningEfforts(scrambled, false), 'Minimal · Low · Medium · High · Extra high · Max');
   assert.equal(formatReasoningEfforts(['xhigh', 'HIGH', 'low'], true), '低 · 高 · 超高');
-  assert.equal(formatReasoningEfforts(['custom', 'high', 'low'], false), 'low · high · custom');
+  assert.equal(formatReasoningEfforts(['custom', 'high', 'low'], false), 'Low · High · custom');
   assert.equal(formatReasoningEfforts(['high', 'low', 'medium', 'xhigh'], true), '低 · 中 · 高 · 超高');
-  assert.equal(formatReasoningEfforts(['high', 'default', 'low', 'off', 'none'], false), 'off · none · low · default · high');
+  assert.equal(formatReasoningEfforts(['high', 'default', 'low', 'off', 'none'], false), 'Off · None · Low · Default · High');
+  assert.equal(formatReasoningEfforts(['ultra', 'off', 'minimal'], true), '关闭 · 极低 · ultra');
 });
 
 test('runtime detail shows ordered Chinese reasoning efforts', () => {

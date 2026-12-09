@@ -92,7 +92,7 @@ impl ProjectAgentRunner {
             manifest_id: Some(selection.instance.manifest().id.clone()),
             instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: selection.binding.model.clone(),
-            effort: None,
+            effort: selection.binding.effort.clone(),
             profile_revision: Some(crate::sha256_json(&json!(profile))),
             model_provider_id: None,
             account_scope: None,
@@ -197,10 +197,13 @@ impl ProjectAgentRunner {
                 let opened = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("CANCELLED"),
-                    opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref())) => opened,
+                    opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
                 }?;
                 content.resume_diagnostic = opened.resume_diagnostic;
                 frozen.model = opened.model;
+                if opened.effort.is_some() {
+                    frozen.effort = opened.effort;
+                }
                 let digest = crate::sha256_json(&json!({"kind":"user", "anchors":[anchor], "events":[]}));
                 direct_recovery::record_intake(&store, opts, &turn_id, &digest, None, &frozen)
                     .map_err(|error| error.code)?;

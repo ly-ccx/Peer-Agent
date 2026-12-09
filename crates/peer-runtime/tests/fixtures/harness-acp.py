@@ -9,8 +9,9 @@ import sys
 if sys.argv[1:] == ["--version"]:
     print("fixture v2.4.5")
     sys.exit(0)
-assert sys.argv[1:] in (["acp"], ["acp-v2"])
+assert sys.argv[1:] in (["acp"], ["acp-v2"], ["acp-catalog"], ["acp-effort-id"], ["acp-effort"])
 v2 = sys.argv[1] == "acp-v2"
+effort_mode = sys.argv[1] if sys.argv[1].startswith("acp-") and sys.argv[1] != "acp-v2" else ""
 worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
 assert "OPENAI_API_KEY" not in os.environ
 assert "OPENCODE_CONFIG_CONTENT" in os.environ
@@ -38,6 +39,137 @@ def finish(reason):
         }})
     else:
         reply(prompt, stopReason=reason)
+
+def serve_effort(mode):
+    """Offline ACP configOptions for thought level, including grouped select values."""
+    model_name = "model-a"
+    level = "medium"
+    log = pathlib.Path("acp-config-log")
+
+    def catalog_body():
+        return {
+            "sessionId": session,
+            "configOptions": [
+                {
+                    "id": "model", "type": "select", "category": "model", "currentValue": "model-a",
+                    "options": [
+                        {"value": "model-a"}, {"value": "model-b"},
+                        {"name": "Grouped", "options": [{"value": "model-c"}]},
+                    ],
+                },
+                {
+                    "id": "reasoning_effort", "type": "select", "category": "reasoning_effort",
+                    "currentValue": "decoy", "options": [{"value": "decoy"}],
+                },
+                {
+                    "id": "thought_level", "type": "select", "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "ultra"}, {"value": "low"},
+                        {"name": "Known", "options": [
+                            {"value": "max"}, {"value": "minimal"}, {"value": "none"}, {"value": "high"},
+                        ]},
+                    ],
+                },
+            ],
+        }
+
+    def switched_catalog():
+        body = catalog_body()
+        model = body["configOptions"][0]
+        model["currentValue"] = "model-b"
+        thought = body["configOptions"][2]
+        thought["currentValue"] = "ultra"
+        thought["options"] = [{"value": "extended"}, {"value": "ultra"}]
+        return body
+
+    def id_body():
+        return {
+            "sessionId": session,
+            "configOptions": [{
+                "id": "reasoning_effort",
+                "options": [{"value": "xhigh"}, {"value": "low"}, {"value": "extended"}],
+            }],
+        }
+
+    def live_body():
+        if model_name == "model-b":
+            allowed = ("low", "high", "ultra", "max")
+            choices = [
+                {"value": "low"}, {"value": "high"}, {"value": "ultra"},
+                {"name": "More", "options": [{"value": "max"}]},
+            ]
+            current = level if level in allowed else "low"
+        else:
+            allowed = ("low", "medium", "high", "minimal")
+            choices = [
+                {"value": "low"}, {"value": "medium"}, {"value": "high"},
+                {"name": "More", "options": [{"value": "minimal"}]},
+            ]
+            current = level if level in allowed else "medium"
+        return {
+            "sessionId": session,
+            "configOptions": [
+                {
+                    "id": "model", "type": "select", "category": "model", "currentValue": model_name,
+                    "options": [{"value": "model-a"}, {"value": "model-b"}],
+                },
+                {
+                    "id": "thought_level", "type": "select", "category": "Thought_Level",
+                    "currentValue": current, "options": choices,
+                },
+            ],
+        }
+
+    for line in sys.stdin:
+        frame = json.loads(line)
+        method = frame.get("method")
+        rpc_id = frame.get("id")
+        params = frame.get("params", {})
+        if method == "initialize":
+            assert params["protocolVersion"] == 2
+            reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
+        elif method == "session/new":
+            assert not params["mcpServers"] and pathlib.Path(params["cwd"]) == pathlib.Path.cwd()
+            if mode == "acp-catalog":
+                reply(rpc_id, **catalog_body())
+            elif mode == "acp-effort-id":
+                reply(rpc_id, **id_body())
+            else:
+                reply(rpc_id, **live_body())
+        elif method == "session/set_config_option":
+            config_id = params["configId"]
+            value = params["value"]
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(f"{config_id}={value}\n")
+            if mode == "acp-catalog":
+                assert config_id == "model" and value == "model-b"
+                reply(rpc_id, **switched_catalog())
+            elif mode == "acp-effort":
+                if config_id == "model":
+                    assert value in ("model-a", "model-b")
+                    model_name = value
+                    level = "low" if model_name == "model-b" else "medium"
+                    reply(rpc_id, **live_body())
+                elif config_id == "thought_level":
+                    if value == "max":
+                        level = value
+                        reply(rpc_id)
+                    else:
+                        level = value
+                        reply(rpc_id, **live_body())
+                else:
+                    reply(rpc_id)
+            else:
+                reply(rpc_id)
+        elif method == "session/close":
+            reply(rpc_id)
+        else:
+            reply(rpc_id)
+
+if effort_mode:
+    serve_effort(effort_mode)
+    raise SystemExit(0)
 
 for line in sys.stdin:
     frame = json.loads(line)

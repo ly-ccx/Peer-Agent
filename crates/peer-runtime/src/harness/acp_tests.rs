@@ -1,6 +1,7 @@
 use super::*;
 use crate::harness::{HarnessRole, cli_resolve::fixture_launch};
-use peer_protocol::runtime_harness::RuntimeKind;
+use crate::manifest::{FrozenRuntimeInstance, ManifestCatalog, preset};
+use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
 use peer_store::{ConversationStore, NewConversation};
 use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -93,7 +94,7 @@ async fn duplex_approval_and_isolated_denial() {
             || HarnessTranscript::new(&root, &conversation, "bot", None, HarnessRole::Direct);
         assert_eq!(driver.wire_version, wire);
         assert!(driver.agent_matches_version("2.4.5"));
-        driver.open(None, None).await.unwrap();
+        driver.open(None, None, None).await.unwrap();
         driver
             .start(identity("first"), transcript(), input)
             .await
@@ -149,7 +150,7 @@ async fn stop_and_timeout_contain_tree_and_cold_load_ignores_replay() {
     let mut session = None;
     for mode in ["stop", "ignore_stop", "disconnect"] {
         let mut driver = connect(&root).await;
-        driver.open(session.as_deref(), None).await.unwrap();
+        driver.open(session.as_deref(), None, None).await.unwrap();
         driver
             .start(identity(mode), transcript(), mode)
             .await
@@ -174,4 +175,173 @@ async fn stop_and_timeout_contain_tree_and_cold_load_ignores_replay() {
         assert_reaped(pid, child).await;
     }
     assert!(root.join("acp-resumed").exists());
+}
+
+fn config_log(root: &Path) -> String {
+    fs::read_to_string(root.join("acp-config-log")).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn catalog_reads_thought_level_and_refreshes_the_preferred_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-catalog").await;
+    let catalog = driver.probe_catalog(None).await;
+    assert_eq!(catalog.models, ["model-a", "model-b", "model-c"]);
+    assert_eq!(
+        catalog.efforts,
+        ["none", "minimal", "low", "high", "max", "ultra"]
+    );
+    assert_eq!(catalog.default_effort.as_deref(), Some("high"));
+    assert!(catalog.routing_models.iter().all(|model| {
+        model.reasoning_effort_levels == catalog.efforts
+            && model.default_reasoning_effort.as_deref() == Some("high")
+            && !model
+                .reasoning_effort_levels
+                .iter()
+                .any(|effort| effort == "decoy")
+    }));
+    driver.stop().await.unwrap();
+
+    let mut driver = connect_protocol(&root, "acp-catalog").await;
+    let refreshed = driver.probe_catalog(Some("model-b")).await;
+    assert_eq!(refreshed.efforts, ["ultra", "extended"]);
+    assert_eq!(refreshed.default_effort.as_deref(), Some("ultra"));
+    assert_eq!(
+        refreshed
+            .routing_models
+            .iter()
+            .find(|model| model.id == "model-b")
+            .unwrap()
+            .reasoning_effort_levels,
+        refreshed.efforts
+    );
+    assert_eq!(config_log(&root), "model=model-b\n");
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_reads_reasoning_effort_id_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-effort-id").await;
+    let catalog = driver.probe_catalog(None).await;
+    assert!(catalog.models.is_empty());
+    assert_eq!(catalog.efforts, ["low", "xhigh", "extended"]);
+    assert_eq!(catalog.default_effort, None);
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_effort_option_stays_empty_and_rejects_a_forced_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect(&root).await;
+    let catalog = driver.probe_catalog(None).await;
+    assert!(catalog.efforts.is_empty());
+    assert_eq!(catalog.default_effort, None);
+    assert!(catalog.routing_models.iter().all(|model| {
+        model.reasoning_effort_levels.is_empty() && model.default_reasoning_effort.is_none()
+    }));
+    assert_eq!(
+        driver.open(None, None, Some("ultra")).await.unwrap_err(),
+        "runtime_effort_unavailable"
+    );
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn open_switches_model_then_effort_and_reuses_cached_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-effort").await;
+    let opened = driver
+        .open(None, Some("model-b"), Some("ultra"))
+        .await
+        .unwrap();
+    assert_eq!(opened.model.as_deref(), Some("model-b"));
+    assert_eq!(opened.effort.as_deref(), Some("ultra"));
+    let session = driver.session_id().unwrap().to_owned();
+    let reopened = driver
+        .open(Some(&session), None, Some("high"))
+        .await
+        .unwrap();
+    assert_eq!(reopened.model.as_deref(), Some("model-b"));
+    assert_eq!(reopened.effort.as_deref(), Some("high"));
+    let bare = driver
+        .open(Some(&session), None, Some("max"))
+        .await
+        .unwrap();
+    assert_eq!(bare.effort.as_deref(), Some("max"));
+    assert_eq!(
+        driver
+            .open(Some(&session), None, Some("extended"))
+            .await
+            .unwrap_err(),
+        "runtime_effort_unavailable"
+    );
+    assert_eq!(
+        config_log(&root),
+        "model=model-b\nthought_level=ultra\nthought_level=high\nthought_level=max\n"
+    );
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_session_switches_model_from_cached_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-effort").await;
+    let opened = driver
+        .open(None, Some("model-b"), Some("ultra"))
+        .await
+        .unwrap();
+    let session = driver.session_id().unwrap().to_owned();
+    assert_eq!(opened.model.as_deref(), Some("model-b"));
+    let switched = driver
+        .open(Some(&session), Some("model-a"), Some("minimal"))
+        .await
+        .unwrap();
+    assert_eq!(switched.model.as_deref(), Some("model-a"));
+    assert_eq!(switched.effort.as_deref(), Some("minimal"));
+    assert_eq!(
+        config_log(&root),
+        "model=model-b\nthought_level=ultra\nmodel=model-a\nthought_level=minimal\n"
+    );
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn lease_acquire_accepts_a_factory_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let binary = root.join("acp-fixture");
+    fs::write(
+        &binary,
+        include_bytes!("../../tests/fixtures/harness-acp.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let manifest = ManifestCatalog::get("opencode").unwrap();
+    let mut instance = preset(manifest);
+    instance.settings.binary_path = Some(binary.to_string_lossy().into_owned());
+    let frozen = FrozenRuntimeInstance {
+        revision: 1,
+        instance,
+    };
+    let binding = RuntimeBinding {
+        kind: RuntimeKind::Acp,
+        acp_product_id: Some("opencode".into()),
+        effort: Some("ultra".into()),
+        ..RuntimeBinding::default()
+    };
+    assert!(binding.validate().is_ok());
+    let lease = AcpLease::acquire(&root, &root, &frozen, &binding).await;
+    assert_ne!(
+        lease.as_ref().err().copied(),
+        Some("runtime_instance_manifest_mismatch")
+    );
+    if let Ok(lease) = lease {
+        lease.finish(false).await.unwrap();
+    }
 }

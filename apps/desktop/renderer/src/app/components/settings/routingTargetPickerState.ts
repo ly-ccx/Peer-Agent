@@ -7,6 +7,7 @@ export function routingModel(runtime: RoutingRuntimeOption | undefined, id: stri
 export function routingPickerEfforts(model: RoutingRuntimeModel | undefined): readonly (ModelReasoningEffort | null)[] {
   const levels = model ? modelReasoningLevels(model) : [];
   if (!levels.length) return [];
+  // null is "follow the model default". A declared `default` is that same choice when `medium` exists, and a distinct middle level otherwise.
   return [null, ...levels.filter(effort => effort !== 'default' || !levels.includes('medium'))];
 }
 

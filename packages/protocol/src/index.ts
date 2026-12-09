@@ -41,7 +41,7 @@ export type { RuntimeHandling, RuntimeSessionFacts, RuntimeSessionOwnership, Res
 export { projectAgentFailureKind, classifyProjectAgentFailure, type ProjectRecoveryFailureKind, type ProviderRequestRecovery, type ProjectAgentTurnRecovery, type ReplyAnchorCandidate } from './project-agent-failure.ts';
 export type { EvidenceSourceDescription, EvidenceDeliveryBinding, EvidenceDelivery, ProjectAgentEvidenceReadRequest, ProjectAgentEvidenceReadResult } from './evidence-inspection.ts';
 export { toolActivityPreview, toolActivitySummary } from './tool-activity-preview.ts';
-export { isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, type ModelReasoningEffort } from './model-reasoning.ts';
+export { KNOWN_MODEL_REASONING_EFFORTS, isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, sortReasoningEfforts, type KnownModelReasoningEffort, type ModelReasoningEffort } from './model-reasoning.ts';
 export type {
   SelectionRange,
   SelectionReference,

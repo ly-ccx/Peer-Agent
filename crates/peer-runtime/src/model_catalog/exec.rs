@@ -812,7 +812,7 @@ mod tests {
         }))
         .unwrap();
 
-        for values in [json!([]), json!([null, 42, "unsupported"])] {
+        for values in [json!([]), json!([null, 42, "bad effort"])] {
             providers["models"][0]["reasoningEffortValues"] = values;
             save(&providers);
             let worker = select(Some("max"));
@@ -877,27 +877,49 @@ mod tests {
         let worker = select(Some("max"));
         assert_eq!(
             worker.entry.supported_reasoning_efforts,
-            ["low", "high", "max"]
+            ["low", "high", "max", "unsupported"]
         );
-        for effort in [None, Some("default"), Some("xhigh"), Some("unsupported")] {
+        for effort in [None, Some("default"), Some("xhigh")] {
             assert_eq!(
                 select(effort).selection["reasoningEffort"].as_str(),
                 Some("high")
             );
         }
+        assert_eq!(
+            select(Some("unsupported")).selection["reasoningEffort"].as_str(),
+            Some("unsupported")
+        );
+        assert_eq!(
+            select(Some("ultra")).selection["reasoningEffort"].as_str(),
+            Some("high")
+        );
 
-        for alias in [" NONE ", "minimal"] {
+        for (alias, canonical) in [
+            (" NONE ", "none"),
+            ("minimal", "minimal"),
+            ("ultra", "ultra"),
+        ] {
             providers["models"][0]["reasoningEffortValues"] = json!([alias, "low", "high", "max"]);
             save(&providers);
-            let worker = select(Some("off"));
+            let worker = select(Some(canonical));
+            let mut expected = vec![
+                "low".to_owned(),
+                "high".into(),
+                "max".into(),
+                canonical.into(),
+            ];
+            expected = peer_protocol::model_routing::sort_reasoning_efforts(expected);
+            assert_eq!(worker.entry.supported_reasoning_efforts, expected);
             assert_eq!(
-                worker.entry.supported_reasoning_efforts,
-                ["off", "low", "high", "max"]
+                worker.selection["reasoningEffort"].as_str(),
+                Some(canonical)
             );
-            assert_eq!(worker.selection["reasoningEffort"].as_str(), Some("off"));
             let desktop =
-                resolve_desktop_model(dir.path(), Some("glm-5-4"), Some("off"), false).unwrap();
-            assert_eq!(desktop.selection["reasoningEffort"].as_str(), Some("off"));
+                resolve_desktop_model(dir.path(), Some("glm-5-4"), Some(canonical), false).unwrap();
+            assert_eq!(
+                desktop.selection["reasoningEffort"].as_str(),
+                Some(canonical)
+            );
         }
     }
 

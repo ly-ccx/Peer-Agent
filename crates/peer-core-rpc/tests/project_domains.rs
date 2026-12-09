@@ -790,8 +790,7 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
     assert_eq!(updated_prof["profile"]["planApproval"], "writes");
     assert_eq!(updated_prof["profile"]["acceptancePolicy"], "confirm");
 
-    // Fixed role override with "default" reasoningEffort must be accepted (matches TS ModelReasoningEffort),
-    // while unknown effort values remain rejected with INVALID_REASONING_EFFORT.
+    // Factory effort ids are stored as declared. Unsafe effort strings stay rejected.
     let default_effort_ok = client
         .call(
             "project.profile.update",
@@ -826,7 +825,7 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
                         "project_agent": {
                             "mode": "fixed",
                             "modelProviderId": "google-ai-gemini",
-                            "reasoningEffort": "bogus"
+                            "reasoningEffort": "bad effort"
                         }
                     }
                 }
@@ -836,6 +835,30 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
         .clone();
     assert_eq!(bad_effort["ok"], false);
     assert_eq!(bad_effort["code"], "INVALID_REASONING_EFFORT");
+
+    let factory_effort = client
+        .call(
+            "project.profile.update",
+            json!({
+                "workspaceId": ws_id,
+                "modelPolicy": {
+                    "overrides": {
+                        "project_agent": {
+                            "mode": "fixed",
+                            "modelProviderId": "google-ai-gemini",
+                            "reasoningEffort": "ultra"
+                        }
+                    }
+                }
+            }),
+        )
+        .await["result"]
+        .clone();
+    assert_eq!(factory_effort["ok"], true);
+    assert_eq!(
+        factory_effort["profile"]["modelPolicy"]["overrides"]["project_agent"]["reasoningEffort"],
+        "ultra"
+    );
 
     // Modular cat avatar parts update, partial merge preservation, and validation
     let bad_parts = client
@@ -3134,7 +3157,10 @@ async fn new_direct_thread_persists_the_active_conversation_and_refreshes_the_bo
     assert_eq!(got["result"]["ok"], true, "{got}");
     assert_eq!(got["result"]["profile"]["agentConversationId"], root);
     assert_eq!(got["result"]["profile"]["activeConversationId"], new_id);
-    assert_eq!(got["result"]["item"]["profile"]["activeConversationId"], new_id);
+    assert_eq!(
+        got["result"]["item"]["profile"]["activeConversationId"],
+        new_id
+    );
     let listed = client.call("project.bot.list", json!({})).await;
     let row = listed["result"]["items"]
         .as_array()

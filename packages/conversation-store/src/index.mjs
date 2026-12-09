@@ -109,9 +109,15 @@ function normalizeMode(value) {
 // 思考强度（reasoning effort）归一化。与前端 preferences.ts 的 EffortLevel 集合对齐：
 // off / low / default / high / xhigh / max。非法或缺失值回落 'default'，确保老会话无该字段时
 // 取全局默认档位，不会把脏值带到 provider 请求里。
-const VALID_EFFORT_LEVELS = new Set(['off', 'low', 'default', 'high', 'xhigh', 'max']);
+function isSafeEffort(value) {
+  return typeof value === 'string'
+    && value.length >= 1
+    && value.length <= 64
+    && value === value.trim()
+    && !/[\u0000-\u001f\u007f\s]/u.test(value);
+}
 function normalizeEffort(value) {
-  return VALID_EFFORT_LEVELS.has(value) ? value : 'default';
+  return isSafeEffort(value) ? value : 'default';
 }
 
 // 会话绑定的模型 provider id 归一化。provider 是打平的 provider×model 组合（复合 id，

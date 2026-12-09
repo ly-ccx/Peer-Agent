@@ -1,17 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { modelReasoningLevels, modelDefaultReasoningEffort } from './model-reasoning.ts';
+import { isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, sortReasoningEfforts } from './model-reasoning.ts';
 import { resolveRoleModel } from './model-routing.ts';
 
 test('effort choices use declarations without inventing capabilities', () => {
   assert.deepEqual(modelReasoningLevels({ supportsReasoning: false, reasoningEffortLevels: ['high'] }), []);
   assert.deepEqual(modelReasoningLevels({ supportsReasoning: true }), []);
-  assert.deepEqual(modelReasoningLevels({ reasoningEffortLevels: ['max', 'high', 'bogus', 'high', 'low'] }), ['low', 'high', 'max']);
+  assert.deepEqual(modelReasoningLevels({ reasoningEffortLevels: ['max', 'high', 'bogus', 'high', 'low'] }), ['low', 'high', 'max', 'bogus']);
   assert.equal(modelDefaultReasoningEffort({ reasoningEffortLevels: ['low', 'medium', 'high'] }), 'medium');
   assert.equal(modelDefaultReasoningEffort({ reasoningEffortLevels: ['low', 'high'], defaultEffort: 'low' }), 'low');
   assert.equal(modelDefaultReasoningEffort({ reasoningEffortLevels: ['off', 'default'], reasoningDefaultEffort: 'off' }), 'off');
-  assert.deepEqual(modelReasoningLevels({ supportsReasoning: true, reasoningEffortMap: { xhigh: 'xhigh', low: 'low', bogus: 'x' } }), ['low', 'xhigh']);
+  assert.equal(modelDefaultReasoningEffort({ reasoningEffortLevels: ['ultra'], reasoningEffort: 'ultra' }), 'ultra');
+  assert.equal(modelDefaultReasoningEffort({ reasoningEffortLevels: ['none', 'minimal'], defaultEffort: 'none' }), 'none');
+  assert.equal(modelDefaultReasoningEffort({ reasoningEffortLevels: ['minimal'] }), 'minimal');
+  assert.deepEqual(modelReasoningLevels({ supportsReasoning: true, reasoningEffortMap: { xhigh: 'xhigh', low: 'low', bogus: 'x' } }), ['low', 'xhigh', 'bogus']);
   assert.deepEqual(modelReasoningLevels({ supportsReasoning: false, reasoningEffortMap: { low: 'low' } }), []);
+  assert.deepEqual(modelReasoningLevels({ reasoningEffortLevels: [] }), []);
+  assert.deepEqual(
+    sortReasoningEfforts(['ultra', 'max', 'none', 'minimal', 'off', 'ultra', 'extended', 'low']),
+    ['off', 'none', 'minimal', 'low', 'max', 'ultra', 'extended'],
+  );
+  assert.equal(isModelReasoningEffort('ultra'), true);
+  assert.equal(isModelReasoningEffort('x-high'), true);
+  assert.equal(isModelReasoningEffort(''), false);
+  assert.equal(isModelReasoningEffort(' bad'), false);
+  assert.equal(isModelReasoningEffort('has space'), false);
+  assert.equal(isModelReasoningEffort(`${'a'.repeat(65)}`), false);
 });
 
 test('fixed effort enters selection only when the chosen model supports it', () => {

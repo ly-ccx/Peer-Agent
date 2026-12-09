@@ -20,6 +20,8 @@
  * 用户明确要求整体持久化，包含其附件——队列项是已提交的发送意图，需保真。
  */
 
+import type { ModelReasoningEffort } from '@peer-agent/protocol';
+
 const SETTINGS_KEY = 'composerDrafts';
 const PERSIST_DEBOUNCE_MS = 300;
 
@@ -33,7 +35,7 @@ export interface PersistedAttachment {
   text?: string;
 }
 
-export type PersistedEffort = 'off' | 'low' | 'medium' | 'default' | 'high' | 'xhigh' | 'max';
+export type PersistedEffort = ModelReasoningEffort;
 
 export interface PersistedQueuedMessage {
   id: string;

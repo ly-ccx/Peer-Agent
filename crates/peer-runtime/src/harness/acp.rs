@@ -9,6 +9,7 @@ use super::{
 use crate::manifest::{FrozenRuntimeInstance, contains_secret};
 use peer_protocol::{
     RuntimeTurnUsage, UsageAmounts,
+    model_routing::{RoutingRuntimeModel, sort_reasoning_efforts},
     runtime_harness::{
         ApprovalBridge, QuotaSource, RuntimeBinding, RuntimeCapabilities, RuntimeFrozenIdentity,
     },
@@ -34,6 +35,10 @@ pub struct GenericAcpClientDriver {
     sequence: u64,
     session: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
+    /// Latest `configOptions` object from session open or `session/set_config_option`.
+    /// A reused hot session does not send those options again.
+    config_options: Option<Value>,
     turn: Option<Turn>,
     pending: Option<AcpPermission>,
     deferred: VecDeque<Value>,
@@ -56,9 +61,19 @@ impl GenericAcpClientDriver {
     }
 }
 
+#[derive(Debug)]
 pub struct AcpOpened {
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub resume_diagnostic: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AcpCatalog {
+    pub models: Vec<String>,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub routing_models: Vec<RoutingRuntimeModel>,
 }
 
 #[derive(Debug)]
@@ -135,6 +150,8 @@ impl GenericAcpClientDriver {
             sequence: 0,
             session: None,
             model: None,
+            effort: None,
+            config_options: None,
             turn: None,
             pending: None,
             deferred: VecDeque::new(),
@@ -197,13 +214,68 @@ impl GenericAcpClientDriver {
             || self.agent["capabilities"]["prompt"]["image"] == true
     }
 
-    /// Open a disposable session in the probe directory without issuing a prompt.
-    pub(super) async fn probe_models(&mut self) -> Vec<String> {
+    /// Open a disposable session and read the agent's declared models and efforts.
+    /// One optional model switch refreshes that model's thought levels. A missing
+    /// thought-level option stays empty; nothing is invented.
+    pub(super) async fn probe_catalog(&mut self, preferred_model: Option<&str>) -> AcpCatalog {
         let params = json!({"cwd":self.cwd,"mcpServers":[]});
-        self.new_session(params)
-            .await
-            .map(|options| offered_models(&options, self.wire_version == 1))
-            .unwrap_or_default()
+        let Ok(options) = self.new_session(params).await else {
+            return AcpCatalog::default();
+        };
+        let models = offered_models(&options, self.wire_version == 1);
+        let mut active = options;
+        let switched = preferred_model.and_then(|target| {
+            let config_id = model_config(&active).and_then(|option| safe_id(&option["id"]));
+            let session = self.session.clone();
+            (models.iter().any(|id| id == target)
+                && current_model(&active).as_deref() != Some(target))
+            .then_some(())
+            .and_then(|_| {
+                config_id
+                    .zip(session)
+                    .map(|(config_id, session)| (target, config_id, session))
+            })
+        });
+        if let Some((target, config_id, session)) = switched
+            && let Ok(selection) = self
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId": session, "configId": config_id, "value": target}),
+                )
+                .await
+            && has_config_options(&selection)
+        {
+            active = selection;
+        }
+        let mut efforts = offered_efforts(&active);
+        efforts.retain(|effort| super::instance::safe_catalog_id(effort));
+        let default_effort = if efforts.is_empty() {
+            None
+        } else {
+            current_effort(&active).filter(|effort| {
+                super::instance::safe_catalog_id(effort)
+                    && efforts.iter().any(|level| level == effort)
+            })
+        };
+        let vision = self.supports_image_prompt();
+        let routing_models = models
+            .iter()
+            .filter(|id| super::instance::safe_catalog_id(id))
+            .map(|id| RoutingRuntimeModel {
+                id: id.clone(),
+                label: id.clone(),
+                family: String::new(),
+                supports_vision: vision,
+                reasoning_effort_levels: efforts.clone(),
+                default_reasoning_effort: default_effort.clone(),
+            })
+            .collect();
+        AcpCatalog {
+            models,
+            efforts,
+            default_effort,
+            routing_models,
+        }
     }
 
     pub(super) fn agent_matches_version(&self, version: &str) -> bool {
@@ -265,6 +337,8 @@ impl GenericAcpClientDriver {
             )
             .await;
         }
+        self.effort = None;
+        self.config_options = None;
         self.cli
             .stop()
             .await
@@ -336,6 +410,7 @@ impl GenericAcpClientDriver {
         &mut self,
         resume: Option<&str>,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<AcpOpened, &'static str> {
         if self.turn.is_some() || self.pending.is_some() || !self.deferred.is_empty() {
             return Err("runtime_invalid_transition");
@@ -344,9 +419,10 @@ impl GenericAcpClientDriver {
             && Some(session) != resume
             && self.can_close()
         {
-            self.request("session/close", json!({"sessionId":session}))
+            let session = session.to_owned();
+            self.request("session/close", json!({"sessionId": session}))
                 .await?;
-            self.session = None;
+            self.forget_session();
         }
         let managed_model =
             super::launch_resources::gateway_model().map(|model| format!("peer-gateway/{model}"));
@@ -385,31 +461,38 @@ impl GenericAcpClientDriver {
             }
         };
         if let Some(options) = &options {
-            self.model = current_model(options);
+            self.adopt_session_options(options);
         }
         if let Some(model) = model
             && self.model.as_deref() != Some(model)
         {
-            let options = options.as_ref().ok_or("runtime_model_unavailable")?;
-            if !offered_models(options, self.wire_version == 1)
+            let options = options
+                .as_ref()
+                .or(self.config_options.as_ref())
+                .ok_or("runtime_model_unavailable")?
+                .clone();
+            if !offered_models(&options, self.wire_version == 1)
                 .iter()
                 .any(|id| id == model)
             {
                 return Err("runtime_model_unavailable");
             }
-            let session = self
-                .session
-                .as_deref()
-                .ok_or("runtime_invalid_transition")?;
-            if let Some(config_id) = model_config(options).and_then(|option| safe_id(&option["id"]))
+            let session = self.session.clone().ok_or("runtime_invalid_transition")?;
+            if let Some(config_id) =
+                model_config(&options).and_then(|option| safe_id(&option["id"]))
             {
                 let selection = self
                     .request(
                         "session/set_config_option",
-                        json!({"sessionId":session, "configId":config_id,"value":model}),
+                        json!({"sessionId": session, "configId": config_id, "value": model}),
                     )
                     .await?;
-                self.model = current_model(&selection);
+                // Switching models can replace the thought levels and their default.
+                if has_config_options(&selection) {
+                    self.adopt_session_options(&selection);
+                } else {
+                    self.model = current_model(&selection);
+                }
                 if self.model.as_deref() != Some(model) {
                     return Err("runtime_model_unavailable");
                 }
@@ -418,16 +501,65 @@ impl GenericAcpClientDriver {
                 // this operation with an empty result.
                 self.request(
                     "session/set_model",
-                    json!({"sessionId":session,"modelId":model}),
+                    json!({"sessionId": session, "modelId": model}),
                 )
                 .await?;
                 self.model = Some(model.to_owned());
             }
         }
+        if let Some(requested) = effort
+            && self.effort.as_deref() != Some(requested)
+        {
+            self.apply_effort(requested).await?;
+        }
         Ok(AcpOpened {
             model: self.model.clone(),
+            effort: self.effort.clone(),
             resume_diagnostic,
         })
+    }
+
+    fn adopt_session_options(&mut self, options: &Value) {
+        self.model = current_model(options);
+        if has_config_options(options) {
+            self.config_options = Some(options.clone());
+            self.effort = current_effort(options);
+        } else {
+            self.config_options = None;
+            self.effort = None;
+        }
+    }
+
+    fn forget_session(&mut self) {
+        self.session = None;
+        self.effort = None;
+        self.config_options = None;
+    }
+
+    async fn apply_effort(&mut self, requested: &str) -> Result<(), &'static str> {
+        let prepared = self.config_options.as_ref().and_then(|options| {
+            let config_id = effort_config(options).and_then(|option| safe_id(&option["id"]));
+            config_id.filter(|_| offered_efforts(options).iter().any(|id| id == requested))
+        });
+        let Some(config_id) = prepared else {
+            return Err("runtime_effort_unavailable");
+        };
+        let session = self.session.clone().ok_or("runtime_invalid_transition")?;
+        let selection = self
+            .request(
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": config_id, "value": requested}),
+            )
+            .await?;
+        if has_config_options(&selection) {
+            self.adopt_session_options(&selection);
+            if current_effort(&selection).as_deref() != Some(requested) {
+                return Err("runtime_effort_unavailable");
+            }
+        } else {
+            self.effort = Some(requested.to_owned());
+        }
+        Ok(())
     }
 
     async fn new_session(&mut self, params: Value) -> Result<Value, &'static str> {
@@ -594,7 +726,7 @@ impl GenericAcpClientDriver {
         };
         turn.transcript.finish(&turn.identity, status, session)?;
         if !turn.keep_process {
-            self.session = None;
+            self.forget_session();
         }
         Ok(Some(AcpEvent::Completed { reason }))
     }
@@ -688,7 +820,7 @@ impl GenericAcpClientDriver {
                 turn.transcript
                     .finish(&turn.identity, "interrupted", session)?;
             }
-            self.session = None;
+            self.forget_session();
         }
         Ok(())
     }
@@ -708,6 +840,86 @@ fn safe_id(value: &Value) -> Option<String> {
                 && !contains_secret(id)
         })
         .map(str::to_owned)
+}
+
+fn has_config_options(options: &Value) -> bool {
+    options.get("configOptions").is_some_and(Value::is_array)
+}
+
+fn select_option(option: &Value) -> bool {
+    option["type"] == "select" || (option.get("type").is_none() && option["options"].is_array())
+}
+
+fn field_eq(option: &Value, field: &str, expected: &str) -> bool {
+    option[field]
+        .as_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case(expected))
+}
+
+fn effort_config(options: &Value) -> Option<&Value> {
+    let selects = options["configOptions"]
+        .as_array()?
+        .iter()
+        .filter(|option| select_option(option));
+    let selects: Vec<&Value> = selects.collect();
+    if let Some(official) = selects
+        .iter()
+        .copied()
+        .find(|option| field_eq(option, "category", "thought_level"))
+    {
+        return Some(official);
+    }
+    selects.into_iter().find(|option| {
+        ["reasoning_effort", "reasoning", "effort", "thinking_level"]
+            .iter()
+            .any(|name| field_eq(option, "category", name))
+            || [
+                "thought_level",
+                "reasoning_effort",
+                "thinking_level",
+                "effort",
+                "reasoning",
+            ]
+            .iter()
+            .any(|name| field_eq(option, "id", name))
+    })
+}
+
+fn current_effort(options: &Value) -> Option<String> {
+    effort_config(options).and_then(|option| safe_id(&option["currentValue"]))
+}
+
+fn offered_efforts(options: &Value) -> Vec<String> {
+    let Some(config) = effort_config(options) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut choices = Vec::new();
+    let mut add = |value: &Value| {
+        if let Some(id) = safe_id(value)
+            && (RuntimeBinding {
+                effort: Some(id.clone()),
+                ..RuntimeBinding::default()
+            })
+            .validate()
+            .is_ok()
+            && seen.insert(id.clone())
+            && choices.len() < 64
+        {
+            choices.push(id);
+        }
+    };
+    add(&config["currentValue"]);
+    for option in config["options"].as_array().into_iter().flatten() {
+        if let Some(group) = option["options"].as_array() {
+            for nested in group {
+                add(&nested["value"]);
+            }
+        } else {
+            add(&option["value"]);
+        }
+    }
+    sort_reasoning_efforts(choices)
 }
 
 fn model_config(options: &Value) -> Option<&Value> {
@@ -829,7 +1041,6 @@ impl AcpLease {
         if binding.kind != instance.kind()
             || !instance.instance.settings.enabled
             || binding.profile_override.is_some()
-            || binding.effort.is_some()
             || binding.acp_product_id.as_deref() != Some(&instance.manifest().id)
         {
             return Err("runtime_instance_manifest_mismatch");

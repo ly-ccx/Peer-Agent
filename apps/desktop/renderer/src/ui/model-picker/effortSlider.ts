@@ -1,6 +1,11 @@
 import type { EffortLevel } from '../../chat/state/preferences';
 
-const EFFORT_ORDER: readonly EffortLevel[] = ['off', 'low', 'default', 'high', 'xhigh', 'max'];
+const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'default', 'high', 'xhigh', 'max'] as const;
+
+function effortRank(effort: string): number {
+  const index = EFFORT_ORDER.indexOf(effort as typeof EFFORT_ORDER[number]);
+  return index < 0 ? EFFORT_ORDER.length : index;
+}
 
 /**
  * Locate a persisted effort in the model's current level list.
@@ -11,11 +16,11 @@ export function effortIndexForLevel(effort: EffortLevel, levels: readonly Effort
   const exactIndex = levels.indexOf(effort);
   if (exactIndex >= 0 || levels.length <= 1) return Math.max(0, exactIndex);
 
-  const effortRank = EFFORT_ORDER.indexOf(effort);
+  const currentRank = effortRank(effort);
   let nearestIndex = 0;
   let nearestDistance = Number.POSITIVE_INFINITY;
   levels.forEach((level, index) => {
-    const distance = Math.abs(EFFORT_ORDER.indexOf(level) - effortRank);
+    const distance = Math.abs(effortRank(level) - currentRank);
     if (distance <= nearestDistance) {
       nearestDistance = distance;
       nearestIndex = index;

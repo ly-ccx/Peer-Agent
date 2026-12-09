@@ -36,6 +36,21 @@ const codex = {
 const modelControls = { views: {}, models: [], loaded: true };
 const i18n = createI18n('zh-CN');
 const peerEfforts = ['off', 'low', 'default', 'high', 'xhigh'];
+const acpEfforts = ['ultra', 'high', 'none', 'minimal', 'low'];
+const acp = {
+  source: 'configured',
+  manifest: { id: 'opencode', category: 'acp_agent', transport: 'acp_stdio', displayName: 'OpenCode' },
+  instance: { instanceId: 'opencode-default', enabled: true, displayName: 'OpenCode' },
+  probe: {
+    admitted: true,
+    version: '2.4.5',
+    capabilities: { models: ['model-a'], efforts: scenario === 'acp-empty' ? [] : acpEfforts },
+    routingModels: [{
+      id: 'model-a',
+      reasoningEffortLevels: scenario === 'acp-empty' ? [] : acpEfforts,
+    }],
+  },
+};
 
 function Fixture() {
   const [binding, setBinding] = useState({ kind: 'codex', instanceId: 'codex-default', model: modelId });
@@ -46,7 +61,7 @@ function Fixture() {
       ? ['high', 'default', 'medium', 'low', 'xhigh'] : ['xhigh', 'default', 'off', 'high', 'low', 'default', 'max'],
   };
   if (scenario.startsWith('routing')) return <RoutingTargetPicker zh label="选择路由"
-    value={{ modelId: routingModel.id, reasoningEffort: 'default' }}
+    value={{ modelId: routingModel.id, reasoningEffort: scenario === 'routing-medium' ? 'medium' : 'max' }}
     runtimes={[{ instanceId: 'local:peer', manifestId: 'peer', displayName: 'Peer Core', kind: 'peer',
       ready: true, subtitle: '内置协议', models: [routingModel] }]} onSelect={() => {}} />;
 
@@ -56,8 +71,9 @@ function Fixture() {
         engineName="Peer Core" kind="peer" effort={effort} effortLevels={peerEfforts} onEffortChange={setEffort}
         locked={false} history={false} allowHandoff={false} globalBot={false} selectionEnabled zh onCommit={() => {}} />
     : <ComposerRuntimeCapsule session={{ edit: ({ runtimeOverride }) => setBinding(runtimeOverride) }}
-        directory={{ entries: [codex], snapshot: { defaultInstanceId: 'peer-builtin' } }}
-        threadRuntime={{ runtimeState: 'empty' }} row={codex} binding={binding} modelControls={modelControls}
+        directory={{ entries: [scenario.startsWith('acp') ? acp : codex], snapshot: { defaultInstanceId: 'peer-builtin' } }}
+        threadRuntime={{ runtimeState: 'empty' }} row={scenario.startsWith('acp') ? acp : codex}
+        binding={scenario.startsWith('acp') ? { kind: 'acp', instanceId: 'opencode-default', model: 'model-a', acpProductId: 'opencode' } : binding} modelControls={modelControls}
         runtimeReady zh global={false} preserved={false} generating={false} i18n={i18n}
         onPending={() => {}} onRequestDialog={() => {}} />;
   return <main className="bot-main" style={{ height: '100vh' }}>
@@ -112,7 +128,11 @@ test('hidden Electron renders ordered reasoning choices and distinct defaults', 
   }
 
   await options.filter({ hasText: '超高' }).click();
-  await page.waitForFunction(() => document.querySelector('.unified-runtime-effort-label strong')?.textContent === '超高');
+  await page.waitForFunction(() => {
+    const label = document.querySelector('.unified-runtime-effort-label strong')?.textContent;
+    const pill = document.querySelector('.model-selection-trigger-effort span:not([aria-hidden="true"])')?.textContent;
+    return label === '超高' && pill === '超高';
+  });
   assert.equal(await pillEffort.textContent(), '超高');
   await page.getByRole('option', { name: 'gpt-fixture', exact: true }).click();
   if (!(await options.first().isVisible())) await capsule.click();
@@ -123,21 +143,33 @@ test('hidden Electron renders ordered reasoning choices and distinct defaults', 
   await open('peer');
   await capsule.click();
   await options.first().waitFor();
-  assert.deepEqual(await options.allTextContents(), ['关', '低', '标准', '高', '超高']);
-  assert.equal(await current.textContent(), '标准');
+  assert.deepEqual(await options.allTextContents(), ['关闭', '低', '默认', '高', '超高']);
+  assert.equal(await current.textContent(), '默认');
 
   const routing = page.locator('.routing-pop-effort-seg button');
   await open('routing');
   await page.getByRole('button', { name: '选择路由' }).click();
   await routing.first().waitFor();
-  assert.deepEqual(await routing.allTextContents(), ['默认', '关闭', '轻量', '标准', '深度', '超高', '最大']);
-  assert.equal(await routing.filter({ hasText: '标准' }).getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await routing.allTextContents(), ['默认', '关闭', '低', '标准', '高', '超高', '最大']);
+  assert.equal(await routing.filter({ hasText: '最大' }).getAttribute('aria-pressed'), 'true');
 
   await open('routing-medium');
   await page.getByRole('button', { name: '选择路由' }).click();
   await routing.first().waitFor();
-  assert.deepEqual(await routing.allTextContents(), ['默认', '轻量', '标准', '深度', '超高']);
-  assert.equal(await routing.filter({ hasText: '默认' }).getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await routing.allTextContents(), ['默认', '低', '中', '高', '超高']);
+  assert.equal(await routing.filter({ hasText: '中' }).getAttribute('aria-pressed'), 'true');
+
+  await open('acp');
+  await capsule.click();
+  await options.first().waitFor();
+  assert.deepEqual(await options.allTextContents(), ['默认', '无', '极低', '低', '高', 'ultra']);
+  assert.deepEqual(await windowState(), { visible: false, focused: false });
+
+  await open('acp-empty');
+  await capsule.click();
+  await page.locator('.unified-runtime-pop[data-surface-state="open"]').waitFor();
+  assert.equal(await page.locator('.unified-runtime-effort').count(), 0);
+  assert.deepEqual(await windowState(), { visible: false, focused: false });
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 });

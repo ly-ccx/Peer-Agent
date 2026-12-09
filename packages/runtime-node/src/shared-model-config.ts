@@ -3,8 +3,8 @@ import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock, model
 import os from 'node:os';
 import path from 'node:path';
 
-import type { ModelReasoningEffort } from './model-catalog.ts';
-import type { LlmModelOptionDefinition, LlmModelOptionValues } from '@peer-agent/protocol';
+import type { LlmModelOptionDefinition, LlmModelOptionValues, ModelReasoningEffort } from '@peer-agent/protocol';
+import { isModelReasoningEffort, sortReasoningEfforts } from '@peer-agent/protocol';
 
 export type SharedModelAuthMethod =
   | 'api_key'
@@ -359,7 +359,7 @@ function reasoningLevelsFromMap(
   map: Readonly<Record<string, unknown>> | undefined,
 ): readonly string[] | undefined {
   if (!map) return undefined;
-  const keys = Object.keys(map).filter((key) => isModelReasoningEffort(key));
+  const keys = sortReasoningEfforts(Object.keys(map).filter((key) => isModelReasoningEffort(key)));
   return keys.length > 0 ? keys : undefined;
 }
 
@@ -370,26 +370,12 @@ function normalizeContextWindow(value: unknown): number | undefined {
 }
 
 
-const CANONICAL_REASONING_EFFORT_ORDER: readonly ModelReasoningEffort[] = [
-  'off',
-  'low',
-  'medium',
-  'default',
-  'high',
-  'xhigh',
-  'max',
-];
-
 const BASE_REASONING_EFFORT_LEVELS: readonly ModelReasoningEffort[] = [
   'off',
   'low',
   'default',
   'high',
 ];
-
-function isModelReasoningEffort(value: string): value is ModelReasoningEffort {
-  return (CANONICAL_REASONING_EFFORT_ORDER as readonly string[]).includes(value);
-}
 
 /**
  * Normalize Desktop-projected reasoningEffortLevels the same way the Desktop UI does:
@@ -399,11 +385,8 @@ export function normalizeReasoningEffortLevels(
   raw: readonly string[] | null | undefined,
 ): readonly ModelReasoningEffort[] {
   if (!raw || raw.length === 0) return BASE_REASONING_EFFORT_LEVELS;
-  const valid = new Set<ModelReasoningEffort>();
-  for (const item of raw) {
-    if (typeof item === 'string' && isModelReasoningEffort(item)) valid.add(item);
-  }
-  const result = CANONICAL_REASONING_EFFORT_ORDER.filter((level) => valid.has(level));
+  const valid = raw.filter((item): item is string => typeof item === 'string' && isModelReasoningEffort(item));
+  const result = sortReasoningEfforts(valid);
   return result.length > 0 ? result : BASE_REASONING_EFFORT_LEVELS;
 }
 

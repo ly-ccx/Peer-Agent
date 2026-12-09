@@ -1,4 +1,6 @@
-export type ModelReasoningEffort = 'off' | 'low' | 'medium' | 'default' | 'high' | 'xhigh' | 'max';
+import type { ModelReasoningEffort } from '@peer-agent/protocol';
+
+export type { ModelReasoningEffort };
 
 export type RuntimePermissionPolicy = 'read-only' | 'ask' | 'workspace-write' | 'custom';
 

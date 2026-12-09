@@ -27,8 +27,10 @@ const fleet = Array.from({ length: 32 }, (_, index) => engine(index, index % 4 !
 
 test('external model efforts are ordered after the engine default', () => {
   assert.deepEqual(externalEffortLevels(['high', 'low', 'medium', 'xhigh']), ['default', 'low', 'medium', 'high', 'xhigh']);
-  assert.deepEqual(externalEffortLevels(['max', 'default', 'off', 'max', 'future']), ['default', 'off', 'max']);
-  assert.deepEqual(externalEffortLevels(['default', 'future']), []);
+  assert.deepEqual(externalEffortLevels(['max', 'default', 'off', 'max', 'future']), ['default', 'off', 'max', 'future']);
+  assert.deepEqual(externalEffortLevels(['default', 'future']), ['default', 'future']);
+  assert.deepEqual(externalEffortLevels(['ultra', 'none', 'minimal']), ['default', 'none', 'minimal', 'ultra']);
+  assert.deepEqual(externalEffortLevels([]), []);
   assert.deepEqual(externalEffortLevels(undefined), []);
 });
 
