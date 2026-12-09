@@ -1,6 +1,9 @@
 #[path = "project_agent_e2e/adr145.rs"]
 mod adr145;
 
+#[path = "project_agent_e2e/full_local_revision.rs"]
+mod full_local_revision;
+
 #[path = "project_agent_e2e/quoted_scope.rs"]
 mod quoted_scope;
 

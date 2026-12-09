@@ -94,6 +94,65 @@ fn approval_duration(granted: bool, reason: &str) -> &'static str {
     }
 }
 
+/// A bot-owned page or routine revision is `ProjectControl`. Session and full
+/// local access already cover that write. Ask-before and restricted access,
+/// and every remote, worker, or reissue boundary, still review the revision.
+/// Once-only and unsandboxed-process reviews are never included.
+fn workspace_revision_preauthorized(
+    level: LocalAccessLevel,
+    permission: ProviderPermission,
+    operation: &PermissionCall<'_>,
+    remote: bool,
+    worker: bool,
+    reissue: bool,
+) -> bool {
+    !remote
+        && !worker
+        && !reissue
+        && operation.requires_scoped_approval
+        && !operation.requires_once_approval
+        && !operation.requires_process_approval
+        && permission == ProviderPermission::ProjectControl
+        && matches!(
+            level,
+            LocalAccessLevel::SessionLocal | LocalAccessLevel::FullLocal
+        )
+}
+
+fn explicit_review_required(operation: &PermissionCall<'_>, workspace_revision: bool) -> bool {
+    operation.requires_process_approval
+        || operation.requires_once_approval
+        || (operation.requires_scoped_approval && !workspace_revision)
+}
+
+fn admission_reason(
+    permission: ProviderPermission,
+    level: LocalAccessLevel,
+    workspace_revision: bool,
+) -> &'static str {
+    if permission == ProviderPermission::ShellStop {
+        "shell_task_stop_same_scope"
+    } else if permission == ProviderPermission::ProjectControl && workspace_revision {
+        if level == LocalAccessLevel::FullLocal {
+            "local_access_level_full"
+        } else {
+            "local_access_level_session"
+        }
+    } else if permission == ProviderPermission::ProjectControl {
+        "host_policy_project_control"
+    } else if permission == ProviderPermission::ConversationGoal {
+        "host_policy_conversation_goal"
+    } else if permission == ProviderPermission::WorkingPlan {
+        "host_policy_working_plan"
+    } else if level == LocalAccessLevel::FullLocal {
+        "local_access_level_full"
+    } else if permission == ProviderPermission::Read {
+        "host_policy_read"
+    } else {
+        "local_access_level_session"
+    }
+}
+
 fn automatic(
     level: LocalAccessLevel,
     permission: ProviderPermission,
@@ -397,17 +456,21 @@ impl Host<'_> {
             .unwrap_or_else(|| json!(capability));
         let vault_decision = vault_binding.as_ref().and_then(VaultBinding::decision);
         let project_control = permission == ProviderPermission::ProjectControl;
-        let force_approval = operation.requires_process_approval
-            || operation.requires_once_approval
-            || operation.requires_scoped_approval;
+        let workspace_revision = workspace_revision_preauthorized(
+            level,
+            permission,
+            &operation,
+            self.direct_remote,
+            self.worker.is_some(),
+            self.direct_reissue.is_some(),
+        );
+        let force_approval = explicit_review_required(&operation, workspace_revision);
         let global_local_read = self.direct_global
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
             && !matches!(capability, "local.web.search" | "local.web.fetch");
         let permitted = self.direct_reissue.is_none()
-            && !operation.requires_process_approval
-            && !operation.requires_once_approval
-            && !operation.requires_scoped_approval
+            && !force_approval
             && !global_local_read
             && !(self.direct_background
                 && matches!(
@@ -502,21 +565,7 @@ impl Host<'_> {
         {
             (
                 true,
-                if permission == ProviderPermission::ShellStop {
-                    "shell_task_stop_same_scope"
-                } else if project_control {
-                    "host_policy_project_control"
-                } else if permission == ProviderPermission::ConversationGoal {
-                    "host_policy_conversation_goal"
-                } else if permission == ProviderPermission::WorkingPlan {
-                    "host_policy_working_plan"
-                } else if level == LocalAccessLevel::FullLocal {
-                    "local_access_level_full"
-                } else if permission == ProviderPermission::Read {
-                    "host_policy_read"
-                } else {
-                    "local_access_level_session"
-                },
+                admission_reason(permission, level, workspace_revision),
                 None,
                 false,
             )
@@ -1327,6 +1376,157 @@ mod tests {
                 Some(ShellRisk::LocalRead),
             ),
             Some((false, "automation_capability_not_granted"))
+        );
+    }
+
+    fn revision<'a>(
+        args: &'a Value,
+        scoped: bool,
+        once: bool,
+        process: bool,
+    ) -> PermissionCall<'a> {
+        PermissionCall {
+            call: "call",
+            capability: "local.page.update",
+            tool: "update_page",
+            resource_scopes: &[],
+            args,
+            write_scope: None,
+            cwd: None,
+            requires_process_approval: process,
+            requires_once_approval: once,
+            requires_scoped_approval: scoped,
+        }
+    }
+
+    #[test]
+    fn session_and_full_local_admit_bot_owned_revisions_only() {
+        let args = Value::Null;
+        let scoped = revision(&args, true, false, false);
+        for level in [LocalAccessLevel::SessionLocal, LocalAccessLevel::FullLocal] {
+            assert!(workspace_revision_preauthorized(
+                level,
+                ProviderPermission::ProjectControl,
+                &scoped,
+                false,
+                false,
+                false,
+            ));
+            assert!(!explicit_review_required(&scoped, true));
+        }
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::ProjectControl,
+                LocalAccessLevel::FullLocal,
+                true
+            ),
+            "local_access_level_full"
+        );
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::ProjectControl,
+                LocalAccessLevel::SessionLocal,
+                true
+            ),
+            "local_access_level_session"
+        );
+        for level in [
+            LocalAccessLevel::AskBeforeLocal,
+            LocalAccessLevel::RestrictedLocal,
+        ] {
+            assert!(!workspace_revision_preauthorized(
+                level,
+                ProviderPermission::ProjectControl,
+                &scoped,
+                false,
+                false,
+                false,
+            ));
+            assert!(explicit_review_required(&scoped, false));
+        }
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::ProjectControl,
+                LocalAccessLevel::AskBeforeLocal,
+                false
+            ),
+            "host_policy_project_control"
+        );
+        for (remote, worker, reissue) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(!workspace_revision_preauthorized(
+                LocalAccessLevel::FullLocal,
+                ProviderPermission::ProjectControl,
+                &scoped,
+                remote,
+                worker,
+                reissue,
+            ));
+        }
+        let once = revision(&args, false, true, false);
+        let process = revision(&args, false, false, true);
+        let both = revision(&args, true, true, true);
+        for operation in [&once, &process, &both] {
+            assert!(!workspace_revision_preauthorized(
+                LocalAccessLevel::FullLocal,
+                ProviderPermission::ProjectControl,
+                operation,
+                false,
+                false,
+                false,
+            ));
+            assert!(explicit_review_required(operation, false));
+        }
+        assert!(!workspace_revision_preauthorized(
+            LocalAccessLevel::FullLocal,
+            ProviderPermission::FileWrite,
+            &scoped,
+            false,
+            false,
+            false,
+        ));
+        assert!(!workspace_revision_preauthorized(
+            LocalAccessLevel::FullLocal,
+            ProviderPermission::External,
+            &scoped,
+            false,
+            false,
+            false,
+        ));
+        assert!(explicit_review_required(&scoped, false));
+    }
+
+    #[test]
+    fn full_local_shell_is_automatic_without_waiving_an_explicit_process_review() {
+        // Ordinary local.shell.exec does not set requires_process_approval.
+        // Privileged and destructive commands are rejected by shell_risk before
+        // this decision. The process flag remains the task-commit review.
+        for risk in [
+            ShellRisk::Inert,
+            ShellRisk::LocalRead,
+            ShellRisk::LocalWrite,
+            ShellRisk::ExternalWrite,
+        ] {
+            assert!(automatic(
+                LocalAccessLevel::FullLocal,
+                ProviderPermission::Shell,
+                Some(risk),
+                Some(true),
+            ));
+        }
+        let args = Value::Null;
+        let process = revision(&args, false, false, true);
+        assert!(explicit_review_required(&process, false));
+        assert_eq!(
+            admission_reason(
+                ProviderPermission::Shell,
+                LocalAccessLevel::FullLocal,
+                false
+            ),
+            "local_access_level_full"
         );
     }
 }
