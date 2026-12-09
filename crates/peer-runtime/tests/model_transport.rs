@@ -1,7 +1,7 @@
 use peer_runtime::{
     CancellationToken,
     model::{
-        LiveHistory, ModelConfig, ModelDelta, NativeModel,
+        LiveHistory, ModelConfig, ModelDelta, ModelFailurePhase, NativeModel,
         wire::{GenerationOptions, Wire},
     },
 };
@@ -410,7 +410,8 @@ fn http_message(status_line: &str, content_type: &str, body: &str) -> String {
 }
 
 fn chat_text_ok(content: &str) -> String {
-    let payload = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+    let payload =
+        json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
     http_message(
         "HTTP/1.1 200 OK",
         "text/event-stream",
@@ -563,4 +564,141 @@ async fn http_500_does_not_retry_a_token_field_mismatch() {
         .recv_timeout(Duration::from_secs(5))
         .expect("one request");
     assert_eq!(bodies.len(), 1);
+}
+
+fn chat_frame(content: &str, finish: Option<&str>) -> String {
+    let chunk = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":finish}]});
+    format!("data: {chunk}\n\n")
+}
+
+async fn send_with_retry_deadline(
+    model: &NativeModel,
+    retry_deadline: Option<tokio::time::Instant>,
+) -> Result<peer_runtime::model::ModelTurn, peer_runtime::model::ModelError> {
+    model
+        .prepare_request(
+            "context",
+            &json!({"messages":[{"role":"user","content":"stream past the replay window"}]}),
+            &json!([]),
+            &LiveHistory::default(),
+        )
+        .unwrap()
+        .send_with_deltas(&CancellationToken::new(), retry_deadline, async |_| Ok(()))
+        .await
+}
+
+#[tokio::test]
+async fn retry_deadline_does_not_abort_model_stream_after_http_200() {
+    let (url, done, thread) = streaming_server(
+        vec![
+            (Duration::from_millis(300), chat_frame("hello ", None)),
+            (Duration::from_millis(40), chat_frame("world", Some("stop"))),
+            (Duration::from_millis(20), "data: [DONE]\n\n".to_owned()),
+        ],
+        false,
+    );
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint: url,
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    // Headers return immediately. The body continues past this 150ms budget.
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    let turn = send_with_retry_deadline(&model, Some(retry_deadline))
+        .await
+        .expect("a live HTTP 200 stream must outlive the replay window");
+    assert_eq!(turn.content, "hello world");
+    assert!(
+        started.elapsed() > Duration::from_millis(300),
+        "the stream must keep reading after the replay deadline, elapsed {:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(3), done)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the provider must finish the SSE body");
+    thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn retry_deadline_times_out_model_headers_without_the_full_request_deadline() {
+    let (url, closed, thread, _request) = server(None);
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint: url,
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let error = match send_with_retry_deadline(
+        &model,
+        Some(tokio::time::Instant::now() + Duration::from_millis(150)),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("headers past the replay budget must time out"),
+    };
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, "model_timeout");
+    assert_eq!(error.failure_phase, Some(ModelFailurePhase::Headers));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "header wait must stop at the replay budget, elapsed {elapsed:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), closed)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a header timeout must release the socket");
+    thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn expired_retry_deadline_fails_model_before_connect() {
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint: "http://127.0.0.1:1/chat/completions".into(),
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let error = match send_with_retry_deadline(
+        &model,
+        Some(tokio::time::Instant::now() - Duration::from_millis(5)),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("an elapsed replay deadline must not open a socket"),
+    };
+    assert_eq!(error.code, "model_timeout");
+    assert_eq!(error.failure_phase, Some(ModelFailurePhase::Connect));
+    assert!(error.http_status.is_none());
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "expired replay budget must fail before connect, elapsed {:?}",
+        started.elapsed()
+    );
 }

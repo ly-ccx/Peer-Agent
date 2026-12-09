@@ -22,6 +22,26 @@ import { PeerIcon } from '../../ui/icons';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import { PageArtifactCards, pageArtifactsFrom } from './PageArtifactCards';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
+import type { BotChatMessage } from '../state/botConversationState';
+
+/** The inline trace row is already the details control. An empty failure card must not add a second info icon. */
+function actionDetails(
+  content: string,
+  trace: ReturnType<typeof traceFooter>,
+  openDetails: (() => void) | undefined,
+  message: BotChatMessage,
+  locale: string,
+  expanded: boolean,
+) {
+  const hasText = Boolean(content.trim());
+  if (!openDetails || (!hasText && trace)) return undefined;
+  return {
+    summary: trace ? '' : replyDetailsSummary(message, locale),
+    compact: Boolean(trace),
+    expanded,
+    onToggle: openDetails,
+  };
+}
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
 export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
@@ -94,12 +114,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     {running || !message ? <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails} />
       : <MessageActionBar i18n={i18n} content={cleanMessageContent} latest={latest}
         onQuote={onQuote && isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined}
-        details={openDetails ? {
-          summary: trace ? '' : replyDetailsSummary(message, i18n.locale),
-          compact: Boolean(trace),
-          expanded: detailsExpanded,
-          onToggle: openDetails,
-        } : undefined} />}
+        details={actionDetails(cleanMessageContent, trace, openDetails, message, i18n.locale, detailsExpanded)} />}
     {trace && openDetails ? <button type="button" className="bot-trace-inline"
       aria-expanded={detailsExpanded} onClick={event => {
         event.currentTarget.focus({ preventScroll: true });

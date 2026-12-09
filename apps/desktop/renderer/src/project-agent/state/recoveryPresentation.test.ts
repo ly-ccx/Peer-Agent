@@ -50,6 +50,20 @@ test('stopped copy offers retry only with a ready host action', () => {
   assert.equal(stoppedReplyMessage({ ...card, actions: [] }, true), 'projectAgent.chat.stoppedReply');
 });
 
+test('rust mid-stream and transport failures stay recoverable instead of a generic unfinished reply', () => {
+  const midstream = {
+    cardId: 'failure', kind: 'agent_unavailable',
+    content: '代理暂时不可用：model_timeout [failure_phase=MidStream, http_status=200, attempts_used=2]',
+  };
+  assert.equal(agentFailurePresentation(midstream).messageKey, 'projectAgent.chat.recoveryExhausted');
+  assert.equal(agentFailurePresentation(midstream).retryAllowed, true);
+  const headers = { ...midstream, content: '代理暂时不可用：model_timeout [failure_phase=Headers, http_status=200, attempts_used=2]' };
+  assert.equal(agentFailurePresentation(headers).messageKey, 'projectAgent.chat.recoveryExhausted');
+  const transport = { ...midstream, content: '代理暂时不可用：model_transport_failed [failure_phase=Connect, attempts_used=2]' };
+  assert.equal(agentFailurePresentation(transport).messageKey, 'projectAgent.chat.recoveryExhausted');
+  assert.equal(agentFailurePresentation(transport).retryAllowed, true);
+});
+
 test('admission blockers expose only known reason-specific copy and use factual retry actions', () => {
   const card = { cardId: 'held', kind: 'agent_unavailable', content: 'private diagnostic',
     refs: { errorCode: 'config_lock_busy' } };

@@ -598,9 +598,18 @@ impl PreparedRequest<'_> {
                         }
                     }
                 };
-                let mut response = tokio::time::timeout(model.deadline, send_request)
-                    .await
-                    .map_err(|_| ModelError::new("model_timeout").at(Headers))??;
+                // Replay budget covers connecting and receiving headers only.
+                // It must not stay armed after a 2xx stream has started.
+                let budget = phase_budget(model.deadline, retry_deadline)
+                    .map_err(|error| error.at(phase))?;
+                let mut response = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
+                    _ = tokio::time::sleep(budget) => {
+                        Err(ModelError::new("model_timeout").at(Headers))
+                    }
+                    result = send_request => result,
+                }?;
                 let status = response.status().as_u16();
                 let retry_after = response
                     .headers()
@@ -619,6 +628,8 @@ impl PreparedRequest<'_> {
                 if response.status().is_success() {
                     break response;
                 }
+                let budget = phase_budget(model.deadline, retry_deadline)
+                    .map_err(|error| error.at(phase))?;
                 let read_error = async {
                     let mut body = Vec::new();
                     while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
@@ -630,9 +641,12 @@ impl PreparedRequest<'_> {
                     }
                     Ok(body)
                 };
-                let body = tokio::time::timeout(model.deadline, read_error)
-                    .await
-                    .map_err(|_| ModelError::new("model_timeout"))??;
+                let body = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
+                    _ = tokio::time::sleep(budget) => Err(ModelError::new("model_timeout")),
+                    result = read_error => result,
+                }?;
                 if !param_retried
                     && model.wire == wire::Wire::Chat
                     && let Some(next) = wire::adapt_chat_completion_rejection(
@@ -658,6 +672,9 @@ impl PreparedRequest<'_> {
             if !sse_content_type_allowed(response.headers()) {
                 return Err(ModelError::new("model_content_type_invalid").at(Headers));
             }
+            // A validated 2xx event stream is paced by cancellation and the
+            // per-chunk idle deadline. The 60s replay window stops here, so a
+            // healthy long generation is not cut off mid-thought.
             let decoder = stream.as_mut().expect("one request decoder");
             let mut shown = 0;
             let mut shown_thinking = 0;
@@ -704,16 +721,9 @@ impl PreparedRequest<'_> {
             }
             Ok(turn)
         };
-        let retry_timeout = async {
-            match retry_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
-            _ = retry_timeout => Err(ModelError::new("model_timeout")),
             // Keep the streaming reader off the enclosing conversation future's stack.
             result = Box::pin(read) => result,
         };
@@ -782,6 +792,22 @@ impl PreparedRequest<'_> {
             })
     }
 }
+/// Remaining time for connect, response headers, or a non-2xx error body.
+/// An already elapsed replay deadline fails immediately instead of starting I/O.
+fn phase_budget(
+    deadline: Duration,
+    retry_deadline: Option<tokio::time::Instant>,
+) -> Result<Duration, ModelError> {
+    let Some(limit) = retry_deadline else {
+        return Ok(deadline);
+    };
+    let now = tokio::time::Instant::now();
+    if now >= limit {
+        return Err(ModelError::new("model_timeout"));
+    }
+    Ok(deadline.min(limit.saturating_duration_since(now)))
+}
+
 async fn response_chunk(
     response: &mut reqwest::Response,
     timeout: Duration,
