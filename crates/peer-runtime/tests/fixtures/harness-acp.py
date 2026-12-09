@@ -9,9 +9,15 @@ import sys
 if sys.argv[1:] == ["--version"]:
     print("fixture v2.4.5")
     sys.exit(0)
-assert sys.argv[1:] in (["acp"], ["acp-v2"], ["acp-catalog"], ["acp-effort-id"], ["acp-effort"])
-v2 = sys.argv[1] == "acp-v2"
-effort_mode = sys.argv[1] if sys.argv[1].startswith("acp-") and sys.argv[1] != "acp-v2" else ""
+assert sys.argv[1:] in (
+    ["acp"], ["acp-v2"], ["acp-catalog"], ["acp-effort-id"], ["acp-effort"],
+    ["acp-auth"], ["acp-v2-models"], ["acp-hang"],
+)
+v2 = sys.argv[1] in ("acp-v2", "acp-v2-models")
+effort_mode = sys.argv[1] if sys.argv[1] in ("acp-catalog", "acp-effort-id", "acp-effort") else ""
+auth_required = sys.argv[1] == "acp-auth"
+v2_models = sys.argv[1] == "acp-v2-models"
+hang = sys.argv[1] == "acp-hang"
 worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
 assert "OPENAI_API_KEY" not in os.environ
 assert "OPENCODE_CONFIG_CONTENT" in os.environ
@@ -188,7 +194,24 @@ for line in sys.stdin:
             child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             pathlib.Path("acp-descendant").write_text(str(child.pid))
         if method == "session/new":
-            reply(rpc_id, sessionId=session)
+            if auth_required:
+                emit(id=rpc_id, error={"code": -32000, "message": "Authentication required"})
+            elif hang:
+                pass
+            elif v2_models:
+                reply(rpc_id, sessionId=session, models={
+                    "currentModelId": "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+                    "availableModels": [
+                        {
+                            "modelId": "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+                            "name": "Grok 4.7",
+                        },
+                        {"id": "composer-2.5[fast=true]", "label": "Composer 2.5"},
+                        {"modelId": "bad;id", "name": "Rejected"},
+                    ],
+                })
+            else:
+                reply(rpc_id, sessionId=session)
         else:
             assert params["sessionId"] == session
             pathlib.Path("acp-resumed").touch()

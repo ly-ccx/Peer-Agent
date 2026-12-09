@@ -105,7 +105,7 @@ pub(super) async fn handshake(
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .filter(|effort| super::instance::safe_catalog_id(effort))
+                .filter(|effort| super::instance::safe_effort_id(effort))
                 .map(str::to_owned);
             Some(peer_protocol::model_routing::RoutingRuntimeModel {
                 id: id.to_owned(),

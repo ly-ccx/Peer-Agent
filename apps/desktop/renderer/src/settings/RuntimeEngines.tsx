@@ -5,7 +5,7 @@ import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
-import { engineDetails, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
+import { engineDetails, engineState, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
 import { AddRuntimeWizard } from './AddRuntimeWizard';
 import {
   RuntimeDetailMenu, RuntimeEngineDetail, RuntimeStatus, runtimeCliMissing, runtimeOffersManagedInstall,
@@ -13,7 +13,7 @@ import {
 } from './RuntimeEngineDetail';
 import { RuntimeEditorDialog, type RuntimeEditor } from './RuntimeEngineDialogs';
 import { bindingForRuntime, newRuntimeInstance, presetRuntimeId, runtimeDisplayName, runtimeProtocol, runtimeSelectable, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
-import { probeAvailableRuntimes, probeRuntimeDirectory, refreshAfterRuntimeWrite, useRuntimeDirectory } from './useRuntimeDirectory';
+import { probeAvailableRuntimes, probeRuntimeDirectory, refreshAfterRuntimeWrite, useRuntimeDirectory, useRuntimeInstanceFocus } from './useRuntimeDirectory';
 import './runtime-engines.css';
 
 function useRuntimePool() {
@@ -76,6 +76,8 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
   const { snapshot, manifests, entries, checking, error } = useRuntimeDirectory();
   const { pool, poolError, refreshPool } = useRuntimePool();
   const [selectedId, setSelectedId] = useState('');
+  const selectInstance = useCallback((id: string) => setSelectedId(id), []);
+  useRuntimeInstanceFocus(selectInstance);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [wizardPreset, setWizardPreset] = useState<RuntimeDirectoryEntry>();
   const [editor, setEditor] = useState<RuntimeEditor>();
@@ -253,7 +255,8 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       <RuntimeEngineDetail key={selected.instance.instanceId} entry={selected} zh={zh} isDefault={selected.instance.instanceId === defaultId}
         checking={checking.has(selected.instance.instanceId)} modelCount={modelCount}
         onOpenProviders={onOpenProviders}
-        onChoosePath={runtimeCliMissing(selected) ? () => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected) : undefined}
+        onChoosePath={runtimeCliMissing(selected) || engineState(selected) === 'needsLogin' ? () => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected) : undefined}
+        onProbe={() => { void Promise.all([probeRuntimeDirectory([selected.instance.instanceId]), refreshPool()]); }}
         globalDefault={<button type="button" className="runtime-stat-action" disabled={busy || !runtimeSelectable(selected) || checking.has(selected.instance.instanceId)}
           title={engineDetails(selected, zh)}
           onClick={() => void action(() => selected.source === 'discovered'

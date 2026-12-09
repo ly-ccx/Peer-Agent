@@ -745,6 +745,32 @@ button.unified-runtime-model .pa-dropdown-item-label {
   font-size: 12px;
 }
 
+.unified-runtime-catalog-note {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  margin: 2px 8px 8px;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  line-height: 1.45;
+}
+
+.unified-runtime-catalog-note p {
+  margin: 0;
+}
+
+.unified-runtime-catalog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.unified-runtime-catalog-actions .unified-runtime-action {
+  width: auto;
+  flex: 1 1 auto;
+}
+
 .unified-runtime-pop :focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;

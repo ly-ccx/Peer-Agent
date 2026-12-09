@@ -157,7 +157,7 @@ export function UnifiedRuntimeModelCapsule({
   engines, currentEngineId, modelGroups, selectedModelId, modelLabel, externalDefault, engineName, kind,
   effort, effortLevels, onEffortChange, fastMode = false, fastAvailable = false, onFastModeChange,
   locked, history, allowHandoff, destinationId, selectionEnabled, disabled = false, busy = false,
-  zh, feedback, onCommit, onManage, onOpened,
+  zh, feedback, modelNotice, onCommit, onManage, onOpened,
 }: {
   readonly engines: readonly CapsuleEngineChoice[];
   readonly currentEngineId?: string;
@@ -182,6 +182,7 @@ export function UnifiedRuntimeModelCapsule({
   readonly busy?: boolean;
   readonly zh: boolean;
   readonly feedback?: ReactNode;
+  readonly modelNotice?: ReactNode;
   readonly onCommit: (commit: CapsuleCommit) => void | Promise<string | void>;
   readonly onManage?: (trigger?: HTMLElement) => void;
   readonly onOpened?: () => void;
@@ -485,6 +486,7 @@ export function UnifiedRuntimeModelCapsule({
               <span className="unified-runtime-engine-go">{zh ? `切换（${engines.length}）` : `Switch (${engines.length})`}<PeerIcon name="chevronRight" size={13} /></span>
             </button>
             {modelList}
+            {modelNotice}
           </>}
           {showEffort ? <CapsuleEffort effort={effort} levels={effortLevels} zh={zh} defaultIsAuto={defaultIsAuto} disabled={!selectionEnabled || busy} onChange={level => onEffortChange?.(level)} onDisplay={showDisplay} /> : null}
           {fastAvailable && onFastModeChange ? <RequestChannelToggle fastMode={fastMode} isZh={zh} disabled={!selectionEnabled || busy} onChange={onFastModeChange} /> : null}

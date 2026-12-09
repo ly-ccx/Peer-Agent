@@ -307,34 +307,48 @@ async fn observe_instance(
             let mut capabilities = client.capabilities(manifest, verified);
             if verified && manifest.capabilities.model_catalog {
                 let preferred = binding.and_then(|row| row.model.as_deref());
-                let catalog = client.probe_catalog(preferred).await;
-                capabilities.models = catalog
-                    .models
-                    .into_iter()
-                    .filter(|model| safe_catalog_id(model))
-                    .collect();
-                capabilities.efforts = catalog
-                    .efforts
-                    .into_iter()
-                    .filter(|effort| safe_catalog_id(effort))
-                    .collect();
-                let default_effort = catalog.default_effort.filter(|effort| {
-                    safe_catalog_id(effort)
-                        && capabilities.efforts.iter().any(|level| level == effort)
-                });
-                routing_models = catalog
-                    .routing_models
-                    .into_iter()
-                    .filter(|model| safe_catalog_id(&model.id))
-                    .map(|mut model| {
-                        model.family.clone_from(&manifest.id);
-                        model
-                            .reasoning_effort_levels
-                            .retain(|effort| safe_catalog_id(effort));
-                        model.default_reasoning_effort.clone_from(&default_effort);
-                        model
-                    })
-                    .collect();
+                match client.probe_catalog(preferred).await {
+                    super::acp::AcpCatalogProbe::Ready(catalog) => {
+                        capabilities.models = catalog
+                            .models
+                            .into_iter()
+                            .filter(|model| safe_catalog_id(model))
+                            .collect();
+                        capabilities.efforts = catalog
+                            .efforts
+                            .into_iter()
+                            .filter(|effort| safe_effort_id(effort))
+                            .collect();
+                        let default_effort = catalog.default_effort.filter(|effort| {
+                            safe_effort_id(effort)
+                                && capabilities.efforts.iter().any(|level| level == effort)
+                        });
+                        routing_models = catalog
+                            .routing_models
+                            .into_iter()
+                            .filter(|model| safe_catalog_id(&model.id))
+                            .map(|mut model| {
+                                model.family.clone_from(&manifest.id);
+                                model
+                                    .reasoning_effort_levels
+                                    .retain(|effort| safe_effort_id(effort));
+                                model.default_reasoning_effort.clone_from(&default_effort);
+                                model
+                            })
+                            .collect();
+                    }
+                    // Sign-in and transport failures are not an empty catalog.
+                    super::acp::AcpCatalogProbe::AuthRequired => {
+                        observed.capabilities = Some(capabilities);
+                        let _ = client.stop().await;
+                        return Err("runtime_acp_auth_required");
+                    }
+                    super::acp::AcpCatalogProbe::Failed(code) => {
+                        observed.capabilities = Some(capabilities);
+                        let _ = client.stop().await;
+                        return Err(code);
+                    }
+                }
             }
             observed.capabilities = Some(capabilities);
             client.stop().await?;
@@ -361,10 +375,10 @@ async fn observe_instance(
                     .map(|mut model| {
                         model
                             .reasoning_effort_levels
-                            .retain(|effort| safe_catalog_id(effort));
+                            .retain(|effort| safe_effort_id(effort));
                         model.default_reasoning_effort = model
                             .default_reasoning_effort
-                            .filter(|effort| safe_catalog_id(effort));
+                            .filter(|effort| safe_effort_id(effort));
                         model
                     })
                     .collect();
@@ -376,7 +390,7 @@ async fn observe_instance(
                 capabilities.efforts = catalog
                     .shared_efforts
                     .into_iter()
-                    .filter(|effort| safe_catalog_id(effort))
+                    .filter(|effort| safe_effort_id(effort))
                     .collect();
                 observed.protocol = Some("codex_app_server".into());
                 observed.capabilities = Some(capabilities);
@@ -773,12 +787,20 @@ pub(super) fn launch_fingerprint(
 }
 
 pub(super) fn safe_catalog_id(value: &str) -> bool {
+    peer_protocol::runtime_harness::is_runtime_model_id(value) && !contains_secret(value)
+}
+
+pub(super) fn safe_effort_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
+        && value.as_bytes()[0].is_ascii_alphanumeric()
         && !contains_secret(value)
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            .all(|byte| byte.is_ascii_alphanumeric() || b".:_-/".contains(&byte))
+        && !value
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
 }
 
 pub(super) fn version_core(version: &str) -> Option<(u64, u64, u64)> {
@@ -1011,6 +1033,12 @@ for line in sys.stdin:
                 "agentCapabilities": {"loadSession": True},
             },
         }), flush=True)
+    elif frame.get("method") == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": frame["id"],
+            "result": {"sessionId": "ses-fixture"},
+        }), flush=True)
     elif "id" in frame:
         print(json.dumps({
             "jsonrpc": "2.0",
@@ -1101,6 +1129,8 @@ for line in sys.stdin:
     if frame.get('method') == 'initialize':
         info = {agent}
         print(json.dumps({{'jsonrpc':'2.0','id':frame['id'],'result':{{'protocolVersion':1,'agentInfo':info,'agentCapabilities':{{'loadSession':True}}}}}}), flush=True)
+    elif frame.get('method') == 'session/new':
+        print(json.dumps({{'jsonrpc':'2.0','id':frame['id'],'result':{{'sessionId':'ses-fixture'}}}}), flush=True)
     elif 'id' in frame:
         print(json.dumps({{'jsonrpc':'2.0','id':frame['id'],'error':{{'code':-32601,'message':'unsupported'}}}}), flush=True)
 "#,
@@ -1200,7 +1230,53 @@ for line in sys.stdin:
             ApprovalBridge::Callback
         );
         assert!(capabilities.supports_cancel);
+        assert!(capabilities.models.is_empty());
         acquire_binary("antigravity_acp", &binary).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_new_authentication_required_is_needs_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agy_acp_server.par");
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("antigravity 1.5.2")
+    raise SystemExit(0)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    frame = json.loads(line)
+    if frame.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"protocolVersion":2,"info":{"name":"antigravity-acp","version":"1.5.2"},"agentCapabilities":{"loadSession":True}}}), flush=True)
+    elif frame.get("method") == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32000,"message":"Authentication required"}}), flush=True)
+    elif "id" in frame:
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"unsupported"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = probe_instance(&frozen_binary("antigravity_acp", &binary)).await;
+        assert!(!result.admitted, "{:?}", result.observed.diagnostic);
+        assert_eq!(
+            result.observed.diagnostic.as_deref(),
+            Some("runtime_acp_auth_required")
+        );
+        assert_eq!(
+            result.admission_code.as_deref(),
+            Some("runtime_acp_auth_required")
+        );
+        assert_eq!(result.observed.protocol.as_deref(), Some("acp_stdio"));
+        let models = result
+            .observed
+            .capabilities
+            .as_ref()
+            .map(|caps| caps.models.len())
+            .unwrap_or(0);
+        assert_eq!(models, 0);
     }
 
     #[tokio::test]
@@ -1243,6 +1319,8 @@ for line in sys.stdin:
     frame = json.loads(line)
     if frame.get("method") == "initialize":
         print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"protocolVersion":1,"agentInfo":{"name":"fixture","version":"2.4.6"},"agentCapabilities":{"loadSession":True}}}), flush=True)
+    elif frame.get("method") == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"sessionId":"ses-fixture"}}), flush=True)
     elif "id" in frame:
         print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"unsupported"}}), flush=True)
 "#,
@@ -1257,5 +1335,121 @@ for line in sys.stdin:
             Some("runtime_probe_timeout")
         );
         acquire_binary("opencode", &binary).await.unwrap();
+    }
+
+    fn live_file(env_key: &str, relative: &str) -> Option<std::path::PathBuf> {
+        if let Some(value) = std::env::var_os(env_key) {
+            let path = std::path::PathBuf::from(value);
+            return path.is_file().then_some(path);
+        }
+        let home = std::env::var_os("HOME")?;
+        let path = std::path::PathBuf::from(home).join(relative);
+        path.is_file().then_some(path)
+    }
+
+    fn find_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.file_name().and_then(|item| item.to_str()) == Some(name) && path.is_file() {
+                return Some(path);
+            }
+            if path.is_dir()
+                && let Some(found) = find_named(&path, name)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Read-only check of the signed-in local engines. It does not open the instance store.
+    #[tokio::test]
+    #[ignore = "touches the caller HOME account; set PEER_ACP_LIVE=1"]
+    async fn live_acp_catalog_probe() {
+        if std::env::var("PEER_ACP_LIVE").ok().as_deref() != Some("1") {
+            return;
+        }
+        let agy = live_file("PEER_ACP_LIVE_AGY", ".local/bin/agy").expect("logged-in agy");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let par = std::env::var_os("PEER_ACP_LIVE_PAR")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                find_named(
+                    &home.join(".peer-agent/runtimes/managed/antigravity_acp"),
+                    "agy_acp_server.par",
+                )
+            })
+            .expect("managed agy_acp_server.par");
+        let agy_probe = probe_instance(&frozen_binary("antigravity_acp", &agy)).await;
+        let agy_models = agy_probe
+            .observed
+            .capabilities
+            .as_ref()
+            .map(|caps| caps.models.clone())
+            .unwrap_or_default();
+        let agy_efforts = agy_probe
+            .observed
+            .capabilities
+            .as_ref()
+            .map(|caps| caps.efforts.clone())
+            .unwrap_or_default();
+        eprintln!(
+            "live agy admitted={} models={} efforts={:?} diagnostic={:?}",
+            agy_probe.admitted,
+            agy_models.len(),
+            agy_efforts,
+            agy_probe.observed.diagnostic
+        );
+        assert!(agy_probe.admitted, "{:?}", agy_probe.observed.diagnostic);
+        assert!(agy_models.len() >= 8, "{agy_models:?}");
+        assert!(
+            agy_efforts.iter().any(|level| level == "high"),
+            "{agy_efforts:?}"
+        );
+
+        let par_probe = probe_instance(&frozen_binary("antigravity_acp", &par)).await;
+        eprintln!(
+            "live par admitted={} diagnostic={:?} version={:?}",
+            par_probe.admitted, par_probe.observed.diagnostic, par_probe.observed.version
+        );
+        assert!(!par_probe.admitted);
+        assert_eq!(
+            par_probe.observed.diagnostic.as_deref(),
+            Some("runtime_acp_auth_required")
+        );
+
+        if let Some(cursor) = live_file("PEER_ACP_LIVE_CURSOR", ".local/bin/cursor-agent") {
+            let cursor_probe = probe_instance(&frozen_binary("cursor_agent", &cursor)).await;
+            let cursor_models = cursor_probe
+                .observed
+                .capabilities
+                .as_ref()
+                .map(|caps| caps.models.clone())
+                .unwrap_or_default();
+            eprintln!(
+                "live cursor admitted={} models={} elapsed={:?} diagnostic={:?} sample={:?}",
+                cursor_probe.admitted,
+                cursor_models.len(),
+                cursor_probe.elapsed_ms,
+                cursor_probe.observed.diagnostic,
+                cursor_models
+                    .iter()
+                    .find(|id| id.contains('['))
+                    .or(cursor_models.first())
+            );
+            assert!(
+                cursor_probe.admitted,
+                "{:?}",
+                cursor_probe.observed.diagnostic
+            );
+            assert!(
+                cursor_models
+                    .iter()
+                    .any(|id| id.contains('[') && id.contains('=') && id.contains(','))
+            );
+            assert!(cursor_probe.elapsed_ms.unwrap_or(u64::MAX) < 20_000);
+        }
     }
 }

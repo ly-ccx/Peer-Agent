@@ -160,7 +160,9 @@
 }
 .llm-runtime-status[data-state="ready"]::before { background: var(--state-success); }
 .llm-runtime-status[data-state="gated"]::before,
-.llm-runtime-status[data-state="checking"]::before { background: var(--state-warning); }
+.llm-runtime-status[data-state="checking"]::before,
+.llm-runtime-status[data-state="needsLogin"]::before,
+.llm-runtime-status[data-state="timedOut"]::before { background: var(--state-warning); }
 
 .runtime-detail {
   display: flex;

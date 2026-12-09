@@ -7,7 +7,8 @@ import { engineState, engineStatus, runtimeReason } from '../../settings/runtime
 import {
   bindingForRuntime, runtimeDisplayName, runtimeProtocol, runtimeSelectable, type RuntimeDirectoryEntry,
 } from '../../settings/runtimeDirectoryState';
-import { configureDiscoveredRuntime, probeAvailableRuntimes, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
+import { configureDiscoveredRuntime, focusRuntimeInstance, probeAvailableRuntimes, probeRuntimeDirectory, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
+import { AcpCatalogNote } from './AcpCatalogNote';
 import { findSelectionModel, modelEffortLevels, supportsComposerFastMode } from '../../ui/model-picker/modelSelection';
 import { botPanelGroups } from '../BotModelControls';
 import { BotModelFeedback } from '../BotModelFeedback';
@@ -29,9 +30,10 @@ function runtimeModelEfforts(entry: RuntimeDirectoryEntry | undefined, modelId: 
 }
 
 function runtimeModels(entry: RuntimeDirectoryEntry | undefined, zh: boolean): CapsuleModelChoice[] {
+  const labels = new Map((entry?.probe?.routingModels ?? []).map(model => [model.id, model.label]));
   return [
     { id: ':runtime-default', label: zh ? '引擎默认模型' : 'Engine default model', defaultModel: true },
-    ...(entry?.probe?.capabilities?.models ?? []).map(model => ({ id: model, label: model })),
+    ...(entry?.probe?.capabilities?.models ?? []).map(model => ({ id: model, label: labels.get(model) || model })),
   ];
 }
 
@@ -40,7 +42,8 @@ function engineSubtitle(entry: RuntimeDirectoryEntry, zh: boolean, showMcpHint: 
   const mcp = showMcpHint
     ? engineMcpHint(entry.manifest.category, entry.manifest.capabilities.mcpInjection, zh)
     : '';
-  return [runtimeProtocol[entry.manifest.transport], entry.probe?.version ? `v${entry.probe.version}` : '', ready ? '' : engineStatus(entry, zh), mcp]
+  // engineStatus already appends the probed version. A ready row has no status, so the version stays here.
+  return [runtimeProtocol[entry.manifest.transport], ready && entry.probe?.version ? `v${entry.probe.version}` : '', ready ? '' : engineStatus(entry, zh), mcp]
     .filter(Boolean)
     .join(' · ');
 }
@@ -236,6 +239,15 @@ export function ComposerRuntimeCapsule({
     busy={isPeer && modelControls.busy}
     zh={zh}
     feedback={feedback}
+    modelNotice={!isPeer && row ? <AcpCatalogNote
+      entry={row}
+      zh={zh}
+      onProbe={() => { void probeRuntimeDirectory([row.instance.instanceId]); }}
+      onOpenSettings={() => {
+        focusRuntimeInstance(row.instance.instanceId);
+        onOpenRuntimes?.();
+      }}
+    /> : undefined}
     onCommit={onCommit}
     onManage={trigger => onOpenRuntimes?.(trigger)}
     onOpened={() => { if (directory.entries.some(entry => entry.manifest.category !== 'builtin')) void probeAvailableRuntimes(); }}

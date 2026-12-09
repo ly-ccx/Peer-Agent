@@ -19,6 +19,9 @@ export function engineState(entry: RuntimeDirectoryEntry, checking = false) {
   if (!entry.instance.enabled) return 'disabled';
   if (checking) return 'checking';
   const probe = entry.probe;
+  const code = probe?.diagnostic ?? probe?.admissionCode;
+  if (code === 'runtime_acp_auth_required') return 'needsLogin';
+  if (code === 'runtime_catalog_probe_timeout') return 'timedOut';
   if (entry.manifest.category === 'builtin' || probe?.admitted) return 'ready';
   if (probe?.diagnostic === 'runtime_not_installed') return 'missing';
   if (probe?.diagnostic === 'runtime_spawn_failed') return 'spawnFailed';
@@ -37,6 +40,7 @@ export function engineStatus(entry: RuntimeDirectoryEntry, zh: boolean, checking
     missing: ['未检测到 CLI', 'CLI not detected'],
     spawnFailed: ['CLI 启动失败', 'CLI failed to start'],
     timedOut: ['检测超时', 'Probe timed out'],
+    needsLogin: ['待登录', 'Sign-in required'],
     unavailable: ['探测失败', 'Probe failed'],
     detected: ['已发现 · 待检测', 'Discovered · probe pending'],
     unprobed: ['尚未检测', 'Not probed'],
@@ -108,6 +112,7 @@ const reasons: Record<string, [string, string]> = {
   invalid_runtime_binding: ['引擎配置无效。', 'The engine configuration is invalid.'],
   runtime_probe_directory: ['无法准备隔离检测目录。', 'The isolated probe directory is unavailable.'],
   runtime_probe_timeout: ['检测超时，可重新检测。', 'The probe timed out. Probe again to retry.'],
+  runtime_catalog_probe_timeout: ['模型目录探测超时，可重新探测。', 'The model catalog probe timed out. Probe again to retry.'],
   runtime_host_admission_unverified: ['尚未确认此引擎可以运行生产回合。', 'Core has yet to admit this engine for production turns.'],
   runtime_protocol_timeout: ['协议握手超时。', 'The protocol handshake timed out.'],
   runtime_spawn_failed: ['请检查可执行权限和运行依赖，再重新检测。', 'Check executable permissions and runtime dependencies, then probe again.'],
@@ -122,4 +127,46 @@ const reasons: Record<string, [string, string]> = {
 };
 export function runtimeReason(code: string, zh: boolean, fallback?: string) {
   return reasons[code]?.[zh ? 0 : 1] ?? fallback ?? code;
+}
+
+export type AcpCatalogNotice = 'none' | 'auth' | 'failed' | 'undeclared';
+
+const catalogFailures = new Set([
+  'runtime_catalog_probe_timeout',
+  'runtime_acp_method_unsupported',
+  'runtime_acp_request_failed',
+  'runtime_invalid_frame',
+  'runtime_disconnected',
+  'runtime_protocol_timeout',
+  'runtime_model_catalog_unavailable',
+]);
+
+/** Why an ACP engine has no selectable models. Peer and admitted catalogs stay quiet. */
+export function acpCatalogNotice(entry: RuntimeDirectoryEntry | undefined): AcpCatalogNotice {
+  if (!entry || entry.manifest.transport !== 'acp_stdio') return 'none';
+  const code = entry.probe?.diagnostic ?? entry.probe?.admissionCode ?? '';
+  if (code === 'runtime_acp_auth_required') return 'auth';
+  if (catalogFailures.has(code)) return 'failed';
+  const models = entry.probe?.capabilities?.models ?? [];
+  if (entry.probe?.admitted && models.length === 0) return 'undeclared';
+  return 'none';
+}
+
+export function acpCatalogNoticeCopy(kind: AcpCatalogNotice, zh: boolean) {
+  if (kind === 'auth') {
+    return zh
+      ? '该引擎当前未登录，暂无法拉取可用模型'
+      : 'Sign in to this engine to load available models.';
+  }
+  if (kind === 'failed') {
+    return zh
+      ? '未能拉取模型列表（探测超时或出错）'
+      : 'Could not load models from this engine.';
+  }
+  if (kind === 'undeclared') {
+    return zh
+      ? '该引擎未声明可选模型，将使用默认模型'
+      : 'This engine did not declare selectable models. The default model will be used.';
+  }
+  return undefined;
 }
