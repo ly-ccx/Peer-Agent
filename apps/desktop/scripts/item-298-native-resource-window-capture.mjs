@@ -6,9 +6,11 @@ import test from 'node:test';
 import { openCraftFixture } from './craft-electron-fixture.mjs';
 
 const output = '/Users/yinliang/.gemini/antigravity-cli/brain/71d2dce5-5321-4860-b86b-b7cf7bbdfbf8/scratch/item-298-native-resource-window';
-const demoHtml = `<!doctype html><html><head><meta charset="utf-8"><title>独立视图</title>
+const demoHtml = `<!doctype html><html><head><meta charset="utf-8"><title>全幅网页</title>
 <style>body{margin:0;font-family:var(--font-sans,system-ui);background:var(--paper,var(--background,#f7f7f8));color:var(--ink,var(--foreground,#1c1b19))}main{padding:28px 32px}h1{margin:0 0 8px;font-size:28px}</style>
-</head><body><main><h1>全幅网页正文</h1><p>HTML 预览紧贴单轨顶栏。</p></main></body></html>`;
+</head><body><main><h1>全幅网页正文</h1><p>HTML 预览紧贴单轨顶栏。</p></main>
+${Array.from({ length: 80 }, (_, index) => `<!-- source-line ${index + 1} -->`).join('\n')}
+</body></html>`;
 const demoMarkdown = '# 阅读笔记\n\n独立视图的正文落在居中的阅读栏里。路径留在标题浮层，不再占一行。\n';
 
 function installFixtureApi() {
@@ -80,12 +82,21 @@ createRoot(root).render(<AppearanceProvider><ConfirmProvider><NativeResourceWind
 `;
 
 function sceneFacts() {
+  const rectOf = (node) => {
+    if (!node) return null;
+    const box = node.getBoundingClientRect();
+    return { top: box.top, right: box.right, bottom: box.bottom, left: box.left, width: box.width, height: box.height };
+  };
   const header = document.querySelector('.resource-native-header');
   const shell = document.querySelector('.resource-native-shell');
   const content = document.querySelector('.resource-native-content');
   const frame = document.querySelector('iframe[data-peer-html-preview="sandbox"]');
-  const selected = document.querySelector('.resource-native-header [role="tab"][aria-selected="true"]');
+  const track = document.querySelector('.resource-native-header .resource-document-modes');
+  const active = document.querySelector('.resource-native-header .resource-document-mode[aria-selected="true"]');
+  const inactive = document.querySelector('.resource-native-header .resource-document-mode[aria-selected="false"]');
   const popover = document.querySelector('.resource-native-path-popover');
+  const sourceCopy = document.querySelector('.resource-native-reading .workbench-source-copy');
+  const body = document.querySelector('.resource-document-body');
   if (!header || !shell || !content) return null;
   const shellStyle = getComputedStyle(shell);
   const contentStyle = getComputedStyle(content);
@@ -102,8 +113,14 @@ function sceneFacts() {
       return name.includes('关闭此窗口') || name.includes('Close this window') || name.includes('×');
     }),
     htmlCanvasTop: frame ? Math.round(frame.getBoundingClientRect().top) : null,
-    segmentedSelectedLabel: selected ? selected.textContent : null,
+    segmentedSelectedLabel: active ? active.textContent : null,
     pathPopoverOpen: !!popover,
+    trackRect: rectOf(track),
+    activeTabRect: rectOf(active),
+    inactiveTabRect: rectOf(inactive),
+    sourceCopyRect: rectOf(sourceCopy),
+    bodyRect: rectOf(body),
+    sourceScrollable: body ? body.scrollHeight > body.clientHeight + 24 : false,
   };
 }
 
@@ -157,8 +174,19 @@ test('hidden unfocused Electron renders the Frost v2 native resource window', { 
   await open('source', 'dark');
   await page.getByRole('tab', { name: '源码', exact: true }).waitFor();
   await page.locator('.source-line').first().waitFor();
+  await page.locator('.workbench-source-copy').waitFor();
+  const sourceScroll = await page.evaluate(() => {
+    const body = document.querySelector('.resource-document-body');
+    if (!body) return null;
+    const before = body.scrollTop;
+    body.scrollTop = body.scrollHeight;
+    const moved = body.scrollTop > 40;
+    body.scrollTop = before;
+    return { scrollHeight: body.scrollHeight, clientHeight: body.clientHeight, moved };
+  });
   await settle();
   scenes['04'] = await page.evaluate(sceneFacts);
+  scenes['04'].sourceScroll = sourceScroll;
   windows['04'] = await blur();
   await page.screenshot({ path: path.join(output, '04-native-source-obsidian.png'), animations: 'disabled' });
 
@@ -171,6 +199,11 @@ test('hidden unfocused Electron renders the Frost v2 native resource window', { 
     hasTopRightCloseButton: scenes['01']?.hasTopRightCloseButton ?? null,
     htmlCanvasTop: scenes['01']?.htmlCanvasTop ?? null,
     segmentedSelectedLabel: { '01': scenes['01']?.segmentedSelectedLabel ?? null, '04': scenes['04']?.segmentedSelectedLabel ?? null },
+    trackRect: scenes['01']?.trackRect ?? null,
+    activeTabRect: scenes['01']?.activeTabRect ?? null,
+    inactiveTabRect: scenes['01']?.inactiveTabRect ?? null,
+    sourceCopyRect: scenes['04']?.sourceCopyRect ?? null,
+    bodyRect: scenes['04']?.bodyRect ?? null,
     windowVisible: Object.values(windows).some((item) => item.visible),
     windowFocused: Object.values(windows).some((item) => item.focused),
     pageErrors,
@@ -190,7 +223,16 @@ test('hidden unfocused Electron renders the Frost v2 native resource window', { 
     assert.equal(facts.hasSeparateViewText, false, id);
     assert.equal(facts.hasTopRightCloseButton, false, id);
     assert.deepEqual(windows[id], { visible: false, focused: false }, id);
+    assert.equal(Math.round(facts.trackRect.height), 28, id);
+    assert.equal(Math.round(facts.activeTabRect.height), 22, id);
+    assert.ok(Math.abs(facts.activeTabRect.height - facts.inactiveTabRect.height) <= 1, id);
+    assert.ok(facts.activeTabRect.top >= facts.trackRect.top - 0.5, id);
+    assert.ok(facts.activeTabRect.bottom <= facts.trackRect.bottom + 0.5, id);
   }
+  const source = scenes['04'];
+  assert.ok(source.sourceCopyRect.height <= 32, JSON.stringify(source.sourceCopyRect));
+  assert.ok(source.sourceCopyRect.left > source.bodyRect.left + source.bodyRect.width * 0.5, JSON.stringify({ copy: source.sourceCopyRect, body: source.bodyRect }));
+  assert.equal(source.sourceScroll?.moved, true);
   assert.ok(scenes['01'].htmlCanvasTop <= 50, JSON.stringify(scenes['01']));
   assert.ok(scenes['02'].htmlCanvasTop <= 50, JSON.stringify(scenes['02']));
   assert.equal(scenes['01'].segmentedSelectedLabel, '正文');

@@ -12,6 +12,7 @@ import { NativeInteractiveResource } from './interactive/InteractiveResource';
 import { interactiveSessionRegistry } from './interactive/interactiveSessionRegistry';
 import { NativeResourceChromeProvider, useChromeSlot, useNativeWindowFrame } from './nativeResourceChrome';
 import './resource-workspace.css';
+import './document-reading.css';
 import './resource-native-window.css';
 
 export function NativeResourceWindow() {
