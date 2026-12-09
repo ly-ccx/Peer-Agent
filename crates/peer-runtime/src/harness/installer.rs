@@ -928,7 +928,6 @@ where
     let mut command = CommandWrap::with_new(&host, |cmd| {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             if is_batch_script(program) {
                 cmd.args(["/D", "/S", "/C"])
                     .raw_arg(batch_invocation(program, args));
