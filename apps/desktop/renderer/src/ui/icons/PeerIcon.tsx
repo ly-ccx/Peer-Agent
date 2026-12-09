@@ -94,7 +94,11 @@ export type PeerIconName =
   | 'pinOff'
   | 'checkCheck'
   | 'folderOpen'
-  | 'users';
+  | 'users'
+  | 'smartphone'
+  | 'qrCode'
+  | 'wifi'
+  | 'shieldCheck';
 
 const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   download: <><circle cx="12" cy="12" r="9" /><path d="M12 7v9" /><path d="m8.5 12.5 3.5 3.5 3.5-3.5" /></>,
@@ -216,6 +220,10 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   checkCheck: <><path d="M18 6 7 17l-5-5" /><path d="m22 10-7.5 7.5L13 16" /></>,
   folderOpen: <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />,
   users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  smartphone: <><rect x="6" y="2.5" width="12" height="19" rx="2.6" /><path d="M10.5 18h3" /></>,
+  qrCode: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2" /></>,
+  wifi: <><path d="M5 12.55a11 11 0 0 1 14.08 0" /><path d="M8.53 16.11a6 6 0 0 1 6.95 0" /><circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none" /></>,
+  shieldCheck: <><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" /><path d="m9.5 12 1.8 1.8 3.6-3.8" /></>,
 };
 
 export function PeerIcon({

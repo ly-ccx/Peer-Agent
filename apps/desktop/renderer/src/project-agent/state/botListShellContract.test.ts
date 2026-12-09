@@ -61,6 +61,9 @@ test('额度入口紧邻设置，关闭时不挂载弹窗，设置链接直达�
   assert.match(footer, /ref=\{settingsButton\}[\s\S]*ref=\{usageButton\}[\s\S]*className=\{`bot-usage-button[\s\S]*aria-expanded=\{usageModalOpen\}[\s\S]*bot-footer-spacer[\s\S]*ws-footer-version/);
   assert.match(shell, /usageModalOpen && <UsageQuotaModal[\s\S]*trigger=\{usageButton\}/);
   assert.match(app, /onOpenUsageSettings=\{trigger => openSettings\('usage', undefined, trigger\)\}/);
+  assert.match(app, /onOpenRemoteSettings=\{trigger => openSettings\('remote', undefined, trigger\)\}/);
+  assert.match(footer, /MobileRemoteEntry[\s\S]*usageOpen=\{usageModalOpen\}[\s\S]*onOpenRemoteSettings=\{onOpenRemoteSettings\}/);
+  assert.match(readFileSync(new URL('../MobileRemotePopover.tsx', import.meta.url), 'utf8'), /if \(!open\) return undefined;[\s\S]*window\.setInterval\([\s\S]*1_000[\s\S]*window\.clearInterval\(poll\)/);
   assert.match(readFileSync(new URL('./botListState.ts', import.meta.url), 'utf8'), /BOT_LIST_WIDTH_MIN = 240/);
   assert.match(css, /\.bot-usage-button \{[\s\S]*?flex: none;[\s\S]*?width: 26px;[\s\S]*?border: 0;/);
 });
