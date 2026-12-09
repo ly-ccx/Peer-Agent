@@ -1,7 +1,13 @@
-import { PEER_ROUTING_RUNTIME, routingRuntimeId, type RoutingRuntimeModel, type RoutingRuntimeOption, type RoutingTargetBinding } from '@peer-agent/protocol';
+import { modelReasoningLevels, PEER_ROUTING_RUNTIME, routingRuntimeId, type ModelReasoningEffort, type RoutingRuntimeModel, type RoutingRuntimeOption, type RoutingTargetBinding } from '@peer-agent/protocol';
 
 export function routingModel(runtime: RoutingRuntimeOption | undefined, id: string | undefined) {
   return runtime?.models.find((model) => model.id === (id || 'default'));
+}
+
+export function routingPickerEfforts(model: RoutingRuntimeModel | undefined): readonly (ModelReasoningEffort | null)[] {
+  const levels = model ? modelReasoningLevels(model) : [];
+  if (!levels.length) return [];
+  return [null, ...levels.filter(effort => effort !== 'default' || !levels.includes('medium'))];
 }
 
 export function routingPickerDirectory(

@@ -5,15 +5,15 @@ import { ExecutorIcon } from '../../../project-agent/ExecutorIcon';
 import { Switch } from '../../../ui/boolean-controls';
 import { PeerIcon } from '../../../ui/icons';
 import { useInteractionLayer } from '../../hooks/useInteractionLayer';
-import { routingModel, routingPickerDirectory, routingPickerSelection } from './routingTargetPickerState';
+import { routingModel, routingPickerDirectory, routingPickerEfforts, routingPickerSelection } from './routingTargetPickerState';
 
 const effortLabels: Record<ModelReasoningEffort, readonly [string, string]> = {
   default: ['默认', 'Default'], off: ['关闭', 'Off'], low: ['轻量', 'Low'], medium: ['标准', 'Medium'],
   high: ['深度', 'High'], xhigh: ['超高', 'Extra high'], max: ['最大', 'Max'],
 };
 
-export function routingEffortLabel(effort: ModelReasoningEffort, zh: boolean, compact = false) {
-  const label = effortLabels[effort][zh ? 0 : 1];
+export function routingEffortLabel(effort: ModelReasoningEffort, zh: boolean, compact = false, standard = false) {
+  const label = effort === 'default' && standard ? (zh ? '标准' : 'Standard') : effortLabels[effort][zh ? 0 : 1];
   return compact ? label : zh ? `${label}思考` : `${label} reasoning`;
 }
 
@@ -36,7 +36,7 @@ export function RoutingTargetLabel({ value, runtimes, zh, resolvedLabel, showEff
       {label ? <span className="routing-picker-model-name">{label}</span> : null}
     </span>
     {showEffort && effort && model?.reasoningEffortLevels?.includes(effort) ?
-      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh)}</span> : null}
+      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh, false, !model.reasoningEffortLevels.includes('medium'))}</span> : null}
     {showEffort && value.fastMode && model?.supportsFastMode ?
       <span className="routing-picker-effort-tag">{zh ? '快速' : 'Fast'}</span> : null}
   </>;
@@ -66,6 +66,9 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
   const active = directory.find((runtime) => runtime.instanceId === engine)
     ?? directory.find((runtime) => runtime.ready) ?? directory[0];
   const selected = active?.instanceId === routingRuntimeId(draft) && draft ? routingModel(active, draft.modelId) : undefined;
+  const effortChoices = routingPickerEfforts(selected);
+  const requestedEffort = draft?.reasoningEffort ?? null;
+  const displayedEffort = effortChoices.includes(requestedEffort) ? requestedEffort : null;
   const modelGroups = new Map<string, NonNullable<typeof active>['models']>();
   for (const model of active?.models ?? []) {
     const name = model.providerName || '';
@@ -165,17 +168,17 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
             </span> : null}
           </div>
         </div>
-        {draft && selected && (selected.reasoningEffortLevels?.length || selected.supportsFastMode) ?
+        {draft && selected && (effortChoices.length || selected.supportsFastMode) ?
           <div className="routing-pop-effort-bar">
             <div className="routing-pop-effort-left">
-              {selected.reasoningEffortLevels?.length ? <>
+              {effortChoices.length ? <>
                 <span className="routing-pop-effort-label">{zh ? '思考力度' : 'Reasoning effort'}</span>
                 <div className="routing-pop-effort-seg" role="group" aria-label={zh ? '思考力度' : 'Reasoning effort'}>
-                  {[null, ...selected.reasoningEffortLevels].map((effort) =>
-                    <button key={effort ?? 'default'} type="button" className="routing-pop-effort-opt"
-                      aria-pressed={(draft.reasoningEffort ?? null) === effort}
+                  {effortChoices.map((effort) =>
+                    <button key={effort ?? '__auto__'} type="button" className="routing-pop-effort-opt"
+                      aria-pressed={displayedEffort === effort}
                       onClick={() => setDraft({ ...draft, reasoningEffort: effort })}>
-                      {effort ? routingEffortLabel(effort, zh, true) : zh ? '默认' : 'Default'}
+                      {effort ? routingEffortLabel(effort, zh, true, true) : zh ? '默认' : 'Default'}
                     </button>)}
                 </div>
               </> : null}

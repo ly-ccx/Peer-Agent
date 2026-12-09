@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RoutingRuntimeOption } from '@peer-agent/protocol';
-import { routingPickerDirectory, routingPickerSelection } from './routingTargetPickerState.ts';
+import { routingPickerDirectory, routingPickerEfforts, routingPickerSelection } from './routingTargetPickerState.ts';
 
 const [peer, codex] = [{
   instanceId: 'local:peer', manifestId: 'peer', displayName: 'Peer Core', kind: 'peer',
@@ -30,4 +30,13 @@ test('effort confirmation keeps compatible values only for the same engine and m
   assert.deepEqual(routingPickerSelection(codex, model, { modelId: model.id, reasoningEffort: 'xhigh' }),
     { confirm: true, target: { runtimeId: codex.instanceId, modelId: model.id } });
   assert.equal(routingPickerSelection(peer, peer.models[0]!).confirm, false);
+});
+
+test('effort choices keep standard distinct from auto only if medium is absent', () => {
+  const model = peer.models[0]!;
+  assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['xhigh', 'default', 'off', 'high', 'low', 'default', 'max'] }),
+    [null, 'off', 'low', 'default', 'high', 'xhigh', 'max']);
+  assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['xhigh', 'default', 'high', 'medium', 'low'] }),
+    [null, 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(routingPickerEfforts(model), []);
 });

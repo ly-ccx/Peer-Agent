@@ -1,4 +1,5 @@
 use crate::protocol::RpcError;
+use peer_protocol::model_routing::sort_reasoning_efforts;
 use peer_protocol::runtime_harness::RuntimeKind;
 use peer_protocol::runtime_manifest::*;
 use peer_runtime::harness::{HarnessRole, RuntimeCatalog, RuntimePool};
@@ -51,14 +52,14 @@ async fn probe_kind(kind: RuntimeKind, data_home: Option<&std::path::Path>) -> V
     {
         match peer_runtime::model_catalog::load(data_home) {
             Ok(entries) => {
-                let mut efforts = std::collections::BTreeSet::new();
+                let mut efforts = Vec::new();
                 for entry in entries.into_iter().filter(|e| e.available) {
                     capabilities
                         .models
                         .push(entry.entry_id.unwrap_or(entry.provider_id));
                     efforts.extend(entry.supported_reasoning_efforts);
                 }
-                capabilities.efforts = efforts.into_iter().collect();
+                capabilities.efforts = sort_reasoning_efforts(efforts);
             }
             Err(e) => probe.diagnostic = Some(e.code.into()),
         }
@@ -163,7 +164,9 @@ pub(super) async fn install(
             manifest_id: input.manifest_id,
             operation_id,
             force_reinstall: input.force_reinstall,
-            allow_loopback: std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK").ok().as_deref()
+            allow_loopback: std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK")
+                .ok()
+                .as_deref()
                 == Some("1"),
             archive_override: archive_override_from_env(),
             tools: None,
@@ -179,7 +182,11 @@ pub(super) async fn install(
 }
 
 fn archive_override_from_env() -> Option<peer_runtime::harness::ArchiveOverride> {
-    if std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK").ok().as_deref() != Some("1") {
+    if std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
         return None;
     }
     let url = std::env::var("PEER_RUNTIME_INSTALL_OVERRIDE_URL").ok()?;

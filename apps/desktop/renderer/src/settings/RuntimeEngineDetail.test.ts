@@ -59,6 +59,7 @@ test('reasoning efforts stay in fixed order and use short Chinese labels', () =>
   assert.equal(formatReasoningEfforts(['xhigh', 'HIGH', 'low'], true), '低 · 高 · 超高');
   assert.equal(formatReasoningEfforts(['custom', 'high', 'low'], false), 'low · high · custom');
   assert.equal(formatReasoningEfforts(['high', 'low', 'medium', 'xhigh'], true), '低 · 中 · 高 · 超高');
+  assert.equal(formatReasoningEfforts(['high', 'default', 'low', 'off', 'none'], false), 'off · none · low · default · high');
 });
 
 test('runtime detail shows ordered Chinese reasoning efforts', () => {

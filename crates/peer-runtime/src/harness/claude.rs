@@ -100,20 +100,21 @@ pub(super) async fn handshake(
             let id = model["value"]
                 .as_str()
                 .filter(|id| super::instance::safe_catalog_id(id))?;
-            let levels = model["supportedEffortLevels"]
+            let efforts = model["supportedEffortLevels"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
                 .filter(|effort| super::instance::safe_catalog_id(effort))
-                .map(str::to_owned)
-                .collect();
+                .map(str::to_owned);
             Some(peer_protocol::model_routing::RoutingRuntimeModel {
                 id: id.to_owned(),
                 label: id.to_owned(),
                 family: "anthropic".into(),
                 supports_vision: model["supportsVision"] == true,
-                reasoning_effort_levels: levels,
+                reasoning_effort_levels: peer_protocol::model_routing::sort_reasoning_efforts(
+                    efforts,
+                ),
                 default_reasoning_effort: None,
             })
         })

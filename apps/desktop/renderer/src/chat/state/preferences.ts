@@ -1,5 +1,5 @@
 import { createI18n } from '@peer-agent/i18n';
-import type { LocalAccessLevel } from '@peer-agent/protocol';
+import { isModelReasoningEffort, modelReasoningLevels, type LocalAccessLevel, type ModelReasoningEffort } from '@peer-agent/protocol';
 
 // chat 表达层的偏好领域定义（类型 + 常量 + 类型守卫）——纯逻辑，无副作用、不依赖 React。
 //
@@ -10,24 +10,13 @@ import type { LocalAccessLevel } from '@peer-agent/protocol';
 // 注意 LocalAccessLevel 跨进程契约类型仍来自 @peer-agent/protocol，不在此重复定义。
 
 /** 思考强度：通用档位 + GPT-5.6 等模型暴露的 max 档 + Grok 的 medium 档。 */
-export type EffortLevel = 'off' | 'low' | 'medium' | 'default' | 'high' | 'xhigh' | 'max';
+export type EffortLevel = ModelReasoningEffort;
 
 /** 通用 provider 的思考强度档位（四档）。 */
 export const BASE_EFFORT_LEVELS: readonly EffortLevel[] = ['off', 'low', 'default', 'high'];
 
 /** OpenAI 系 provider 的思考强度档位（五档，含 xhigh）。 */
 export const OPENAI_EFFORT_LEVELS: readonly EffortLevel[] = ['off', 'low', 'default', 'high', 'xhigh'];
-
-/** 固定档位排序：off → low → medium → default → high → xhigh → max。 */
-const CANONICAL_EFFORT_ORDER: readonly EffortLevel[] = [
-  'off',
-  'low',
-  'medium',
-  'default',
-  'high',
-  'xhigh',
-  'max',
-];
 
 /**
  * 把后端透传的 provider 原生档位（reasoningEffortLevels）归一化成 UI 可直接渲染的档位列表。
@@ -39,12 +28,7 @@ const CANONICAL_EFFORT_ORDER: readonly EffortLevel[] = [
  * - 入参为空 / 全部非法 / 未提供时，回退到通用四档 BASE_EFFORT_LEVELS。
  */
 export function normalizeEffortLevels(raw: readonly string[] | undefined | null): readonly EffortLevel[] {
-  if (!raw || raw.length === 0) return BASE_EFFORT_LEVELS;
-  const valid = new Set<EffortLevel>();
-  for (const item of raw) {
-    if (isEffortLevel(item)) valid.add(item);
-  }
-  const result = CANONICAL_EFFORT_ORDER.filter((level) => valid.has(level));
+  const result = modelReasoningLevels({ reasoningEffortLevels: raw });
   return result.length > 0 ? result : BASE_EFFORT_LEVELS;
 }
 
@@ -60,15 +44,7 @@ export function hasTunableEffortLevels(levels: readonly EffortLevel[] | undefine
 }
 
 /** EffortLevel 类型守卫。 */
-export function isEffortLevel(value: unknown): value is EffortLevel {
-  return value === 'off'
-    || value === 'low'
-    || value === 'medium'
-    || value === 'default'
-    || value === 'high'
-    || value === 'xhigh'
-    || value === 'max';
-}
+export const isEffortLevel = isModelReasoningEffort;
 
 /**
  * 在目标档位中解析渠道默认思考强度。
@@ -276,24 +252,26 @@ export function modeTitle(mode: ChatMode, isZh: boolean): string {
     : 'Plan and execute automatically; interrupt only for high-risk decisions';
 }
 
-export function effortLabel(level: EffortLevel, isZh: boolean): string {
+export function effortLabel(level: EffortLevel, isZh: boolean, defaultIsAuto = false): string {
   if (level === 'off') return isZh ? '关闭思考' : 'Reasoning off';
   if (level === 'low') return isZh ? '简洁思考' : 'Low reasoning';
   if (level === 'medium') return isZh ? '均衡思考' : 'Medium reasoning';
   if (level === 'high') return isZh ? '深度思考' : 'High reasoning';
   if (level === 'xhigh') return isZh ? '超高强度思考' : 'Extra-high reasoning';
   if (level === 'max') return isZh ? '最大强度思考' : 'Max reasoning';
+  if (defaultIsAuto) return isZh ? '跟随默认思考力度' : 'Use default reasoning effort';
   return isZh ? '标准思考' : 'Default reasoning';
 }
 
 /** Compact effort shown beside the model name. */
-export function effortShortLabel(level: EffortLevel, isZh: boolean): string {
+export function effortShortLabel(level: EffortLevel, isZh: boolean, defaultIsAuto = false): string {
   if (level === 'off') return isZh ? '关' : 'Off';
   if (level === 'low') return isZh ? '低' : 'Low';
   if (level === 'medium') return isZh ? '中' : 'Med';
   if (level === 'high') return isZh ? '高' : 'High';
-  if (level === 'xhigh') return isZh ? '极高' : 'Max+';
+  if (level === 'xhigh') return isZh ? '超高' : 'Max+';
   if (level === 'max') return isZh ? '最大' : 'Max';
+  if (defaultIsAuto) return isZh ? '默认' : 'Auto';
   return isZh ? '标准' : 'Std';
 }
 

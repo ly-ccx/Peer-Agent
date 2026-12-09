@@ -1,4 +1,10 @@
+import { modelReasoningLevels, type ModelReasoningEffort } from '@peer-agent/protocol';
 import type { ExecutorKind } from '../ExecutorIcon';
+
+export function externalEffortLevels(efforts: readonly string[] | undefined): readonly ModelReasoningEffort[] {
+  const declared = modelReasoningLevels({ reasoningEffortLevels: efforts }).filter(level => level !== 'default');
+  return declared.length ? ['default', ...declared] : [];
+}
 
 /** One model row inside an engine, or inside a Peer Core provider group. */
 export interface CapsuleModelChoice {
