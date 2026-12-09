@@ -190,11 +190,11 @@ export function BotConversationComposer({
   const readOnly = handedOff;
   const unavailable = threadRuntime?.runtimeState === 'unavailable';
   const global = isGlobalBotProfile(profile);
-  const defaultId = global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId;
+  const defaultId = directory.snapshot?.defaultInstanceId;
   const row = findRuntime(directory.entries, requestedRuntime, defaultId);
   const chosenRuntime = requestedRuntime ?? (row ? bindingForRuntime(row) : undefined);
   const runtimeKind = chosenRuntime?.kind ?? 'peer';
-  const runtimeReady = !unavailable && !preserved && (row ? runtimeSelectable(row) && (!global || runtimeKind === 'peer') : !requestedRuntime);
+  const runtimeReady = !unavailable && !preserved && (row ? runtimeSelectable(row) : !requestedRuntime);
   // A preserved, legacy, or frozen thread is not "waiting for a model".
   const historyLocked = preserved || unavailable;
   const awaitingModel = !historyLocked && (
@@ -321,7 +321,7 @@ export function BotConversationComposer({
 
   return <>
     {threadAction && threadRuntime && onOpenThread && <ConversationRuntimeDialog
-      action={threadAction} thread={threadRuntime} workspaceId={workspaceId} global={global} zh={zh}
+      action={threadAction} thread={threadRuntime} workspaceId={workspaceId} zh={zh}
       preferredTargetId={preferredTargetId}
       restoreFocusRef={runtimeTrigger} onClose={() => { setThreadAction(undefined); setPreferredTargetId(undefined); }} onOpenThread={onOpenThread} />}
     {(unavailable || readOnly) && <p className="bot-thread-error" role="status">

@@ -7,6 +7,7 @@ import { runtimeReason } from '../../settings/runtimeCatalog';
 import { runtimeDisplayName, runtimeSelectable, type RuntimeDirectoryEntry } from '../../settings/runtimeDirectoryState';
 import { useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
 import { PeerIcon } from '../../ui/icons';
+import { blankConversationLabel, handoffActionLabel, threadEngineEligible } from './globalPeerEngines';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
 import '../styles/conversation-runtime.css';
 
@@ -41,10 +42,9 @@ function handoffReason(code: string, zh: boolean) {
   }
 }
 
-export function LockedConversationMenu({ thread, row, global, zh, onAction }: {
+export function LockedConversationMenu({ thread, row, zh, onAction }: {
   thread: DirectConversationRuntime;
   row?: RuntimeDirectoryEntry;
-  global: boolean;
   zh: boolean;
   onAction: (action: ThreadAction) => void;
 }) {
@@ -62,21 +62,19 @@ export function LockedConversationMenu({ thread, row, global, zh, onAction }: {
     prefix={locked ? <ExecutorIcon kind={executorKindFromRuntime(locked.kind, row?.manifest.icon)} size={14} /> : undefined}
     suffix={locked ? <PeerIcon name="lock" size={11} className="bot-runtime-lock" /> : undefined}
     options={[
-      ...(!global && !thread.handoffDestinationId
-        ? [{ value: 'handoff', label: zh ? '交接上下文到其他引擎…' : 'Hand off context to another engine…', hint: zh ? '新开对话' : 'New chat' }]
+      ...(!thread.handoffDestinationId
+        ? [{ value: 'handoff', label: handoffActionLabel(zh), hint: zh ? '新开对话' : 'New chat' }]
         : []),
-      { value: 'blank', label: global ? (zh ? '新开空白对话…' : 'Start a blank chat…')
-        : (zh ? '使用其他引擎新开空白对话…' : 'Start a blank chat with another engine…'), hint: zh ? '不带历史' : 'Empty chat' },
+      { value: 'blank', label: blankConversationLabel(zh), hint: zh ? '不带历史' : 'Empty chat' },
     ]}
     onChange={value => { if (value === 'handoff' || value === 'blank') onAction(value); }}
   />;
 }
 
-export function ConversationRuntimeDialog({ action, thread, workspaceId, global, zh, restoreFocusRef, onClose, onOpenThread, preferredTargetId }: {
+export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, restoreFocusRef, onClose, onOpenThread, preferredTargetId }: {
   action: ThreadAction;
   thread: DirectConversationRuntime;
   workspaceId: string;
-  global: boolean;
   zh: boolean;
   restoreFocusRef: RefObject<HTMLElement | null>;
   onClose: () => void;
@@ -85,9 +83,12 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, global,
   preferredTargetId?: string;
 }) {
   const { entries } = useRuntimeDirectory();
-  const eligible = entries.filter(row => row.source === 'configured' && runtimeSelectable(row)
-    && (!global || row.manifest.category === 'builtin')
-    && (global || row.instance.instanceId !== thread.lockedRuntime?.instanceId));
+  const eligible = entries.filter(row => threadEngineEligible(
+    row.source,
+    runtimeSelectable(row),
+    row.instance.instanceId,
+    thread.lockedRuntime?.instanceId,
+  ));
   const [selection, setSelection] = useState(preferredTargetId ?? '');
   const target = eligible.find(row => row.instance.instanceId === selection) ?? eligible[0];
   const targetId = target?.instance.instanceId ?? '';

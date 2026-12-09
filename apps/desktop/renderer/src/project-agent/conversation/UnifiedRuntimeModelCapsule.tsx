@@ -12,6 +12,7 @@ import {
   triggerLabel, triggerTitle, writeRecentEngines,
   type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelGroup, type CapsuleSearchHit,
 } from './unifiedRuntimeCapsuleModel';
+import { blankConversationLabel, handoffActionLabel } from './globalPeerEngines';
 import {
   useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type KeyboardEvent, type ReactNode, type RefObject,
@@ -155,7 +156,7 @@ function CapsuleEffort({
 export function UnifiedRuntimeModelCapsule({
   engines, currentEngineId, modelGroups, selectedModelId, modelLabel, externalDefault, engineName, kind,
   effort, effortLevels, onEffortChange, fastMode = false, fastAvailable = false, onFastModeChange,
-  locked, history, allowHandoff, globalBot, destinationId, selectionEnabled, disabled = false, busy = false,
+  locked, history, allowHandoff, destinationId, selectionEnabled, disabled = false, busy = false,
   zh, feedback, onCommit, onManage, onOpened,
 }: {
   readonly engines: readonly CapsuleEngineChoice[];
@@ -175,7 +176,6 @@ export function UnifiedRuntimeModelCapsule({
   readonly locked: boolean;
   readonly history: boolean;
   readonly allowHandoff: boolean;
-  readonly globalBot: boolean;
   readonly destinationId?: string;
   readonly selectionEnabled: boolean;
   readonly disabled?: boolean;
@@ -365,7 +365,7 @@ export function UnifiedRuntimeModelCapsule({
 
   const target = pending ? engines.find(engine => engine.id === pending.engineId) : undefined;
   const targetModel = target?.models.find(model => model.id === pending?.modelId) ?? target?.models[0];
-  const blankLabel = globalBot ? (zh ? '新开空白对话…' : 'Start a blank chat…') : (zh ? '使用其他引擎新开空白对话…' : 'Start a blank chat with another engine…');
+  const blankLabel = blankConversationLabel(zh);
 
   const modelList = <div className="unified-runtime-scroll unified-runtime-models" role="listbox" aria-label={zh ? '模型' : 'Models'}>
     {modelGroups.map(group => <div key={group.id}>
@@ -491,7 +491,7 @@ export function UnifiedRuntimeModelCapsule({
           {locked ? <div className="unified-runtime-actions">
             {allowHandoff ? <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'handoff' }, true)}>
               <PeerIcon name="refresh" size={14} />
-              <span className="pa-dropdown-item-label">{zh ? '交接上下文到其他引擎…' : 'Hand off context to another engine…'}</span>
+              <span className="pa-dropdown-item-label">{handoffActionLabel(zh)}</span>
               <small className="pa-dropdown-item-hint">{zh ? '新开对话' : 'New chat'}</small>
             </button> : null}
             <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'blank' }, true)}>

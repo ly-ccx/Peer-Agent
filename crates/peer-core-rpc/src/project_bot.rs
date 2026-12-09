@@ -388,6 +388,15 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         }
     };
 
+    // A rejected binding must fail inside set_runtime_binding before any other
+    // profile field is written. External engines are already freeze+admit gated
+    // in the server; this covers Peer bindings whose instance id cannot freeze.
+    if let Some(patch) = binding
+        && let Err(error) = store.set_runtime_binding(ws, patch)
+    {
+        return Ok(ok_fail(error.code));
+    }
+
     if let Some(name) = display_name {
         let mut cur = store.read(ws).ok_or_else(|| {
             RpcError::internal_error("profile vanished during displayName update")
@@ -467,11 +476,6 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         }
     }
 
-    if let Some(patch) = binding
-        && let Err(error) = store.set_runtime_binding(ws, patch)
-    {
-        return Ok(ok_fail(error.code));
-    }
     if model_changed {
         let host = ctx.project_host.host();
         host.clear_workspace_failure_holds(ws);

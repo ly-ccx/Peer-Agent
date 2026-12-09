@@ -25,9 +25,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-pub(super) const LIST: &str = "local.project.concierge.list";
-pub(super) const INSPECT: &str = "local.project.concierge.inspect";
-pub(super) const CREATE: &str = "local.project.concierge.create";
+pub(crate) const LIST: &str = "local.project.concierge.list";
+pub(crate) const INSPECT: &str = "local.project.concierge.inspect";
+pub(crate) const CREATE: &str = "local.project.concierge.create";
 pub(super) const CAPABILITIES: [&str; 3] = [LIST, INSPECT, CREATE];
 pub(super) fn observation_follow_up(capability: &str) -> bool {
     matches!(
@@ -40,17 +40,17 @@ pub(super) fn observation_follow_up(capability: &str) -> bool {
 const MAX_OUTPUT: usize = 64 * 1024;
 
 #[derive(Clone)]
-pub(super) struct GlobalTools {
-    pub(super) home: PathBuf,
-    pub(super) workspace_id: String,
-    pub(super) conversation_id: String,
-    pub(super) main_conversation_id: String,
-    pub(super) supervisor: Arc<SessionSupervisor>,
-    pub(super) activities: Arc<Mutex<super::Activities>>,
-    pub(super) statuses: Arc<Mutex<std::collections::HashMap<String, String>>>,
-    pub(super) coordination: Arc<crate::CoordinationHub>,
-    pub(super) epoch: String,
-    pub(super) review_available: bool,
+pub(crate) struct GlobalTools {
+    pub(crate) home: PathBuf,
+    pub(crate) workspace_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) main_conversation_id: String,
+    pub(crate) supervisor: Arc<SessionSupervisor>,
+    pub(crate) activities: Arc<Mutex<super::Activities>>,
+    pub(crate) statuses: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) coordination: Arc<crate::CoordinationHub>,
+    pub(crate) epoch: String,
+    pub(crate) review_available: bool,
 }
 
 impl GlobalTools {

@@ -261,18 +261,39 @@ async fn global_peer_rejects_external_bindings_before_any_profile_patch_field_is
         .join("projects")
         .join(workspace)
         .join("profile.json");
-    let original = fs::read(&profile_path).unwrap();
+    // Kind-only Codex follows the same freeze+admit path as a project bot.
+    // A machine with a probed Codex CLI may persist it; an unprobed one must
+    // fail closed without GLOBAL_BOT_BUILTIN_ONLY and without writing the file.
+    let before_kind = fs::read(&profile_path).unwrap();
+    let kind_only = client
+        .call(
+            "project.profile.update",
+            json!({
+                "workspaceId":workspace, "displayName":"Must stay Peer",
+                "proactivity":"high", "autoHandoffOnPolicyAccept":true,
+                "runtimeBinding": {"kind":"codex"},
+            }),
+        )
+        .await;
+    assert_ne!(kind_only["code"], "GLOBAL_BOT_BUILTIN_ONLY", "{kind_only}");
+    if kind_only["ok"] == false {
+        assert_eq!(fs::read(&profile_path).unwrap(), before_kind);
+    } else {
+        assert_eq!(kind_only["profile"]["runtimeBinding"]["kind"], "codex");
+    }
     for binding in [
-        json!({"kind":"codex"}),
-        json!({"kind":"claude_code"}),
-        json!({"kind":"acp","instanceId":"acp-opencode","acpProductId":"opencode"}),
+        json!({"kind":"codex","instanceId":"codex-unprobed"}),
+        json!({"kind":"claude_code","instanceId":"claude-unprobed"}),
+        json!({"kind":"acp","instanceId":"acp-unprobed","acpProductId":"opencode"}),
         json!({"kind":"peer","instanceId":"codex-default"}),
     ] {
+        let original = fs::read(&profile_path).unwrap();
         let denied = client.call("project.profile.update", json!({
             "workspaceId":workspace, "displayName":"Must stay Peer",
             "proactivity":"high", "autoHandoffOnPolicyAccept":true, "runtimeBinding": binding,
         })).await;
-        assert_eq!(denied, json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_ne!(denied["code"], "GLOBAL_BOT_BUILTIN_ONLY", "{denied}");
         assert_eq!(fs::read(&profile_path).unwrap(), original);
     }
     let accepted = client

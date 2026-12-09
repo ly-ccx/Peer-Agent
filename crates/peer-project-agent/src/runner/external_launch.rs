@@ -1,5 +1,5 @@
-use super::external_control::ExternalControlProvider;
-use crate::{BotProfileStore, ProjectError};
+use super::external_control::{ExternalControlProvider, GlobalSteward};
+use crate::{BotProfile, BotProfileStore, ProjectError};
 use peer_protocol::{
     runtime_harness::RuntimeFrozenIdentity,
     runtime_manifest::{RuntimeAuthMode, RuntimePermissionLevel},
@@ -26,6 +26,24 @@ pub(crate) struct ExternalTurn<'a> {
     /// directory name under `runs/<run_id>/`.
     pub matter_run_id: Option<&'a str>,
     pub role: HarnessRole,
+    /// Live lease and review ports for the global main Bot. Workers leave this
+    /// empty, so cross-project steward tools stay unmounted.
+    pub steward: Option<GlobalSteward>,
+}
+
+pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
+
+pub(crate) struct ExternalLaunch {
+    pub resources: ExternalLaunchResources,
+    pub control: Option<ControlProjection>,
+    pub context_note: Option<&'static str>,
+}
+
+pub(crate) fn with_context_note(note: Option<&str>, prompt: String) -> String {
+    match note {
+        Some(note) => format!("{note}\n\n{prompt}"),
+        None => prompt,
+    }
 }
 
 impl ExternalTurn<'_> {
@@ -34,7 +52,7 @@ impl ExternalTurn<'_> {
         instance: &FrozenRuntimeInstance,
         identity: &RuntimeFrozenIdentity,
         cancel: &CancellationToken,
-    ) -> Result<(ExternalLaunchResources, Option<ControlProjection>), ProjectError> {
+    ) -> Result<ExternalLaunch, ProjectError> {
         let role = match self.role {
             HarnessRole::Direct => "project_agent",
             HarnessRole::Worker => "work_session",
@@ -72,8 +90,14 @@ impl ExternalTurn<'_> {
         )
         .await
         .map_err(ProjectError::code)?;
+        let profile = BotProfileStore::new(self.home).read(self.workspace);
+        let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
         if !instance.manifest().capabilities.mcp_injection {
-            return Ok((launch, None));
+            return Ok(ExternalLaunch {
+                resources: launch,
+                control: None,
+                context_note: is_global.then_some(STEWARD_CONTEXT_NOTE),
+            });
         }
         let mut allowed_tools = std::collections::BTreeSet::from([ControlTool::WorkspaceRead]);
         let policy = crate::memory::policy::effective_memory_policy(self.home, self.workspace);
@@ -103,7 +127,7 @@ impl ExternalTurn<'_> {
             .matter_run_id
             .unwrap_or(identity.run_id.as_str())
             .to_owned();
-        let scope = McpScopeSpec {
+        let mut scope = McpScopeSpec {
             bot_id: self.workspace.into(),
             workspace_id: self.workspace.into(),
             run_id: run_id.clone(),
@@ -115,9 +139,27 @@ impl ExternalTurn<'_> {
             report_target_path: Some(format!("runs/{run_id}/report.md")),
             allowed_tools,
             permission_tier,
-            allow_global_memory: false,
+            allow_global_memory: is_global,
             mail: None,
         };
+        if is_global && self.steward.is_some() {
+            scope.allowed_tools.insert(ControlTool::GlobalBotsList);
+            scope.allowed_tools.insert(ControlTool::GlobalBotInspect);
+            if permission_tier != RuntimePermissionLevel::Readonly {
+                scope.allowed_tools.insert(ControlTool::GlobalBotCreate);
+                scope.allowed_tools.insert(ControlTool::RoutineManage);
+            }
+            let recipients = mail_recipients(self.home, self.workspace);
+            if !recipients.is_empty() {
+                scope.mail = Some(peer_runtime::control_mcp::MailScope {
+                    allowed_recipients: recipients,
+                    parent_delivery_id: None,
+                    hop_count: 0,
+                    max_hops: 3,
+                });
+                scope.allowed_tools.insert(ControlTool::InterBotMail);
+            }
+        }
         let capabilities = project_control_capabilities(&scope);
         launch
             .mount_control(instance, scope)
@@ -129,15 +171,38 @@ impl ExternalTurn<'_> {
             root: self.root.to_owned(),
             matter_id: self.matter.map(str::to_owned),
             run_id,
+            is_global,
+            steward: self.steward.clone(),
         };
-        Ok((
-            launch,
-            Some(ControlProjection {
+        Ok(ExternalLaunch {
+            resources: launch,
+            control: Some(ControlProjection {
                 capabilities,
                 provider,
             }),
-        ))
+            context_note: None,
+        })
     }
+}
+
+fn mail_recipients(home: &Path, self_id: &str) -> std::collections::BTreeSet<String> {
+    let profiles = BotProfileStore::new(home);
+    let Ok(entries) = crate::ProjectRegistry::new(home).list() else {
+        return std::collections::BTreeSet::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let id = entry.workspace_id;
+            if id == self_id {
+                return None;
+            }
+            profiles
+                .read(&id)
+                .filter(|profile| profile.is_active())
+                .map(|_| id)
+        })
+        .collect()
 }
 
 pub(crate) struct ControlProjection {

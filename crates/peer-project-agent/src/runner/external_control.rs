@@ -11,7 +11,10 @@ use peer_runtime::{
 };
 use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 const WORKSPACE: &str = "local.peer_control.workspace_read";
 const READ: &str = "local.peer_control.memory_read";
@@ -20,6 +23,25 @@ const PROGRESS: &str = "local.peer_control.matter_progress";
 const MATTER_READ: &str = "local.peer_control.matter_read";
 const MATTER_POST: &str = "local.peer_control.matter_post";
 const MATTER_SUBMIT: &str = "local.peer_control.matter_submit";
+const GLOBAL_LIST: &str = "local.peer_control.global_bots_list";
+const GLOBAL_INSPECT: &str = "local.peer_control.global_bot_inspect";
+const GLOBAL_CREATE: &str = "local.peer_control.global_bot_create";
+const MAIL: &str = "local.peer_control.inter_bot_mail";
+const ROUTINE: &str = "local.peer_control.routine_manage";
+
+/// Lease, review, and host ports the global main Bot already uses. External
+/// engines borrow them; they do not grow a second permission path.
+#[derive(Clone)]
+pub(crate) struct GlobalSteward {
+    pub supervisor: Arc<crate::SessionSupervisor>,
+    pub activities: Arc<Mutex<super::Activities>>,
+    pub statuses: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    pub coordination: Arc<crate::CoordinationHub>,
+    pub epoch: String,
+    pub review_available: bool,
+    pub routine_hooks: crate::routines::RoutineToolHooks,
+    pub main_conversation_id: String,
+}
 
 #[derive(Clone)]
 pub(crate) struct ExternalControlProvider {
@@ -28,6 +50,8 @@ pub(crate) struct ExternalControlProvider {
     pub root: PathBuf,
     pub matter_id: Option<String>,
     pub run_id: String,
+    pub is_global: bool,
+    pub steward: Option<GlobalSteward>,
 }
 
 impl CapabilityProvider for ExternalControlProvider {
@@ -40,9 +64,14 @@ impl CapabilityProvider for ExternalControlProvider {
             ("peer_control_matter_read", MATTER_READ),
             ("peer_control_matter_post", MATTER_POST),
             ("peer_control_matter_submit", MATTER_SUBMIT),
+            ("peer_control_global_bots_list", GLOBAL_LIST),
+            ("peer_control_global_bot_inspect", GLOBAL_INSPECT),
+            ("peer_control_global_bot_create", GLOBAL_CREATE),
+            ("peer_control_inter_bot_mail", MAIL),
+            ("peer_control_routine_manage", ROUTINE),
         ].into_iter().map(|(name, id)| (name.into(), json!({
             "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
-            "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_READ) {"L1"} else {"L2"},
+            "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
             "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
         }))).collect()
     }
@@ -85,12 +114,22 @@ impl CapabilityProvider for ExternalControlProvider {
                 home,
             );
         }
+        if matches!(
+            capability,
+            GLOBAL_LIST | GLOBAL_INSPECT | GLOBAL_CREATE | MAIL | ROUTINE
+        ) {
+            return self.prepare_steward(capability, args, home);
+        }
         let kind = match capability {
-            READ if args["query"].is_string() => Effect::Read,
+            READ if args["query"].is_string() => {
+                self.reject_foreign_global_domain(&args)?;
+                Effect::Read
+            }
             PROPOSE
                 if args["source"]["kind"] == "untrusted_external_agent"
                     && args["candidate"].is_string() =>
             {
+                self.reject_foreign_global_domain(&args)?;
                 Effect::Propose
             }
             PROGRESS
@@ -126,6 +165,7 @@ enum Effect {
     MatterRead,
     MatterPost,
     MatterSubmit,
+    Mail,
 }
 
 impl ExternalControlProvider {
@@ -141,6 +181,108 @@ impl ExternalControlProvider {
         match args["runId"].as_str() {
             Some(id) => id == self.run_id,
             None => !self.run_id.is_empty(),
+        }
+    }
+
+    fn reject_foreign_global_domain(&self, args: &Value) -> Result<(), CapabilityError> {
+        if args["domain"] == "global" && !self.is_global {
+            Err(CapabilityError("runtime_scope_mismatch"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn steward(&self) -> Result<&GlobalSteward, CapabilityError> {
+        if !self.is_global {
+            return Err(CapabilityError("runtime_scope_mismatch"));
+        }
+        self.steward
+            .as_ref()
+            .ok_or(CapabilityError("runtime_scope_mismatch"))
+    }
+
+    fn execution_state(
+        &self,
+        parent: Option<String>,
+    ) -> Arc<Mutex<crate::provider::TurnExecutionState>> {
+        Arc::new(Mutex::new(crate::provider::TurnExecutionState {
+            workspace_id: self.workspace_id.clone(),
+            workspace_path: self.root.clone(),
+            conversation_id: self.conversation_id.clone(),
+            turn_id: self.run_id.clone(),
+            kind: "user".into(),
+            bus_parent: parent,
+            ..Default::default()
+        }))
+    }
+
+    fn prepare_steward(
+        &self,
+        capability: &str,
+        args: Value,
+        home: &Path,
+    ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
+        let steward = self.steward()?.clone();
+        match capability {
+            GLOBAL_LIST | GLOBAL_INSPECT | GLOBAL_CREATE => {
+                let id = match capability {
+                    GLOBAL_LIST => super::global_tools::LIST,
+                    GLOBAL_INSPECT => super::global_tools::INSPECT,
+                    _ => super::global_tools::CREATE,
+                };
+                let mut tools = super::global_tools::GlobalTools {
+                    home: home.to_path_buf(),
+                    workspace_id: self.workspace_id.clone(),
+                    conversation_id: self.conversation_id.clone(),
+                    main_conversation_id: steward.main_conversation_id.clone(),
+                    supervisor: Arc::clone(&steward.supervisor),
+                    activities: Arc::clone(&steward.activities),
+                    statuses: Arc::clone(&steward.statuses),
+                    coordination: Arc::clone(&steward.coordination),
+                    epoch: steward.epoch.clone(),
+                    review_available: steward.review_available,
+                };
+                tools.prepare(id, args, &self.root, home)
+            }
+            MAIL => Ok(Box::new(ControlEffect {
+                kind: Effect::Mail,
+                args,
+                host: self.clone(),
+                home: home.into(),
+                admission: None,
+            })),
+            ROUTINE => {
+                let operation = args["operation"]
+                    .as_str()
+                    .ok_or(CapabilityError("tool_arguments_invalid"))?;
+                let capability = match operation {
+                    "list" => "local.routine.list",
+                    "create" => "local.routine.create",
+                    "update" => "local.routine.update",
+                    "toggle" => "local.routine.toggle",
+                    "delete" => "local.routine.delete",
+                    "run_now" => "local.routine.run_now",
+                    _ => return Err(CapabilityError("tool_arguments_invalid")),
+                };
+                let arguments = match args.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(value) if value.is_object() => value.clone(),
+                    Some(_) => return Err(CapabilityError("tool_arguments_invalid")),
+                };
+                let coordination = Arc::clone(&steward.coordination);
+                let hooks = steward.routine_hooks.clone();
+                let epoch = steward.epoch.clone();
+                crate::routine_tools::RoutineEffect::prepare(
+                    capability,
+                    arguments,
+                    home.to_path_buf(),
+                    coordination,
+                    self.execution_state(None),
+                    hooks,
+                    Some(epoch),
+                )
+            }
+            _ => Err(CapabilityError("tool_arguments_invalid")),
         }
     }
 }
@@ -166,6 +308,9 @@ impl PreparedEffect for ControlEffect {
         } else {
             ProviderPermission::ProjectControl
         }
+    }
+    fn requires_scoped_approval(&self) -> bool {
+        matches!(self.kind, Effect::Mail)
     }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, CapabilityError> {
         Ok(vec![])
@@ -207,6 +352,15 @@ impl PreparedEffect for ControlEffect {
 }
 
 impl ControlEffect {
+    fn project_only_memory(&self) -> Result<bool, ProjectError> {
+        match self.args["domain"].as_str() {
+            None | Some("project") => Ok(true),
+            Some("global") if self.host.is_global => Ok(false),
+            Some("global") => Err(ProjectError::code("runtime_scope_mismatch")),
+            Some(_) => Err(ProjectError::code("tool_arguments_invalid")),
+        }
+    }
+
     fn execute(
         &self,
         call: &ProviderCall,
@@ -221,13 +375,14 @@ impl ControlEffect {
         match self.kind {
             Effect::Read => {
                 let policy = memory::policy::effective_memory_policy(&self.home, workspace);
+                let project_only = self.project_only_memory()?;
                 let rows = memory::search::published(
                     &self.home,
                     &self.host.root,
                     &policy,
                     query()?,
                     5,
-                    true,
+                    project_only,
                 )?;
                 Ok(json!({"items":rows.into_iter().filter_map(|row| {
                     let id = row["id"].as_str()?;
@@ -245,8 +400,12 @@ impl ControlEffect {
                 {
                     return Err(ProjectError::code("memory_proposal_unavailable"));
                 }
-                let scope = MemoryScopeKey::project(workspace)
-                    .map_err(|_| ProjectError::code("runtime_scope_mismatch"))?;
+                let scope = if self.project_only_memory()? {
+                    MemoryScopeKey::project(workspace)
+                        .map_err(|_| ProjectError::code("runtime_scope_mismatch"))?
+                } else {
+                    MemoryScopeKey::global()
+                };
                 let governance = memory::migration::open_memory_governance(&self.home)?;
                 let id = format!(
                     "external-{}",
@@ -278,6 +437,39 @@ impl ControlEffect {
                         .map_err(|error| ProjectError::code(error.as_str()))?;
                 }
                 Ok(json!({"proposalId":id}))
+            }
+            Effect::Mail => {
+                let steward = self
+                    .host
+                    .steward
+                    .as_ref()
+                    .ok_or_else(|| ProjectError::code("runtime_scope_mismatch"))?;
+                if !self.host.is_global {
+                    return Err(ProjectError::code("runtime_scope_mismatch"));
+                }
+                if !steward
+                    .coordination
+                    .holds_generation(&self.host.workspace_id, &steward.epoch)
+                {
+                    return Err(ProjectError::code("LEASE_REQUIRED"));
+                }
+                let mut arguments = self.args.clone();
+                let parent = arguments
+                    .as_object_mut()
+                    .and_then(|object| object.remove("parentDeliveryId"))
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .filter(|value| !value.is_empty());
+                let state = self.host.execution_state(parent);
+                let state = state
+                    .lock()
+                    .map_err(|_| ProjectError::code("TURN_UNAVAILABLE"))?;
+                crate::bot_bus::tools::execute(
+                    steward.supervisor.scheduler().bus()?,
+                    "local.bus.send",
+                    &arguments,
+                    &state,
+                    &steward.epoch,
+                )
             }
             Effect::Progress => {
                 let matter = self
@@ -429,6 +621,8 @@ mod tests {
             root: repo.path().to_owned(),
             matter_id: Some(matter.to_owned()),
             run_id: session.to_owned(),
+            is_global: false,
+            steward: None,
         };
         let mut mismatched = provider.clone();
         assert!(
@@ -541,6 +735,92 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains(session)
+        );
+    }
+
+    #[test]
+    fn global_peer_control_keeps_creation_and_memory_gates() {
+        let home = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let global = host.ensure_global_bot().unwrap();
+        host.ensure_lease(&global.workspace_id).unwrap();
+        let epoch = host
+            .coordination()
+            .lease_epoch(&global.workspace_id)
+            .unwrap();
+        let main = global.profile.agent_conversation_id.clone().unwrap();
+        let root = home.path().join("global-workspace");
+        let steward = GlobalSteward {
+            supervisor: std::sync::Arc::clone(host.runner().supervisor()),
+            activities: std::sync::Arc::default(),
+            statuses: std::sync::Arc::default(),
+            coordination: std::sync::Arc::clone(host.coordination()),
+            epoch,
+            review_available: true,
+            routine_hooks: crate::routines::RoutineToolHooks::default(),
+            main_conversation_id: main.clone(),
+        };
+        let mut provider = ExternalControlProvider {
+            workspace_id: global.workspace_id.clone(),
+            conversation_id: main,
+            root: root.clone(),
+            matter_id: None,
+            run_id: "run-global".into(),
+            is_global: true,
+            steward: Some(steward),
+        };
+        let protected = root.join("private");
+        std::fs::create_dir_all(&protected).unwrap();
+        let protected_effect = provider
+            .prepare(
+                GLOBAL_CREATE,
+                json!({"mode":"bind","folderPath": protected}),
+                &root,
+                home.path(),
+            )
+            .unwrap();
+        assert!(!protected_effect.requires_once_approval());
+        let outside = tempfile::tempdir().unwrap();
+        let approved = provider
+            .prepare(
+                GLOBAL_CREATE,
+                json!({"mode":"bind","folderPath": outside.path()}),
+                &root,
+                home.path(),
+            )
+            .unwrap();
+        assert!(approved.requires_once_approval());
+        provider.is_global = false;
+        let denied = provider.prepare(GLOBAL_LIST, json!({"limit": 1}), &root, home.path());
+        assert!(matches!(denied, Err(error) if error.0 == "runtime_scope_mismatch"));
+        let foreign = provider.prepare(
+            READ,
+            json!({"query":"notes","domain":"global"}),
+            &root,
+            home.path(),
+        );
+        assert!(matches!(foreign, Err(error) if error.0 == "runtime_scope_mismatch"));
+        provider.is_global = true;
+        let missing = provider.prepare(
+            PROPOSE,
+            json!({"candidate":"remember","domain":"global"}),
+            &root,
+            home.path(),
+        );
+        assert!(matches!(missing, Err(error) if error.0 == "tool_arguments_invalid"));
+        assert!(
+            provider
+                .prepare(
+                    PROPOSE,
+                    json!({
+                        "candidate":"remember",
+                        "domain":"global",
+                        "source":{"kind":"untrusted_external_agent","instance_id":"codex","run_id":"run-global"}
+                    }),
+                    &root,
+                    home.path(),
+                )
+                .is_ok()
         );
     }
 }

@@ -119,7 +119,7 @@ impl SessionSupervisor {
         allowed.retain(|capability| capability == "local.file.read");
         let local_cancel = cancel.child_token();
         let _cancel_on_drop = local_cancel.clone().drop_guard();
-        let (launch, _) = crate::runner::external_launch::ExternalTurn {
+        let launched = crate::runner::external_launch::ExternalTurn {
             home: &self.data_home,
             workspace,
             root: cwd,
@@ -128,9 +128,15 @@ impl SessionSupervisor {
             matter: None,
             matter_run_id: None,
             role: HarnessRole::Worker,
+            steward: None,
         }
         .launch_resources(&instance, &identity, &local_cancel)
         .await?;
+        let crate::runner::external_launch::ExternalLaunch {
+            resources: launch,
+            context_note,
+            ..
+        } = launched;
         let mut binding = binding;
         if let Some(model) = launch.model() {
             binding.model = Some(model.to_owned());
@@ -176,7 +182,10 @@ impl SessionSupervisor {
             unknown_outcome: false,
             external_session: std::sync::Mutex::new(None),
         };
-        let prompt = build_verifier_prompt(plan, worker_refs, focus);
+        let prompt = crate::runner::external_launch::with_context_note(
+            context_note,
+            build_verifier_prompt(plan, worker_refs, focus),
+        );
         let mut frozen = None;
         let mut content = String::new();
         let operation = launch

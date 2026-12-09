@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { isGlobalBotProfile, type BotProfile, type RuntimeBinding } from '@peer-agent/protocol';
+import type { BotProfile, RuntimeBinding } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { RuntimeModelPicker } from '../RuntimeModelPicker';
 import { RuntimeEnginePicker } from '../RuntimeEnginePicker';
@@ -15,11 +15,10 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
   const [error, setError] = useState('');
   const directory = useRuntimeDirectory();
   const binding = draft === undefined ? profile.runtimeBinding : draft;
-  const global = isGlobalBotProfile(profile);
-  const defaultId = global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId;
+  const defaultId = directory.snapshot?.defaultInstanceId;
   const row = findRuntime(directory.entries, binding ?? undefined, defaultId);
   const kind = binding?.kind ?? (row ? bindingForRuntime(row).kind : 'peer');
-  useEffect(() => { if (!global) void probeAvailableRuntimes(); }, [global]);
+  useEffect(() => { void probeAvailableRuntimes(); }, []);
   const disabled = busy || saving;
   async function save(value: RuntimeBinding | null, entry?: RuntimeDirectoryEntry) {
     if (disabled) return;
@@ -41,8 +40,8 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
   return <>
     <div className="bot-settings-row bot-runtime-binding-row" aria-busy={saving}>
       <strong>{zh ? '新对话默认引擎' : 'Default engine for new chats'}</strong>
-      <RuntimeEnginePicker entries={global ? directory.entries.filter(row => row.manifest.category === 'builtin') : directory.entries} defaultId={defaultId} selected={row} zh={zh}
-        pending={disabled} followDefault={{ selected: !binding, select: () => void save(null), builtin: global }}
+      <RuntimeEnginePicker entries={directory.entries} defaultId={defaultId} selected={row} zh={zh}
+        pending={disabled} followDefault={{ selected: !binding, select: () => void save(null) }}
         onSelect={entry => void save(bindingForRuntime(entry), entry)} />
       <p>{zh ? '仅用于后续新建的对话与缺省派单，不影响已开始的对话。'
         : 'Applies to future chats and default dispatches. Existing chats keep their engine.'}</p>
@@ -53,7 +52,7 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
       <span>{zh ? '模型与强度' : 'Model and effort'}</span>
       <RuntimeModelPicker binding={binding ?? bindingForRuntime(row)} name={runtimeDisplayName(row, zh)}
         capabilities={row.probe?.capabilities} zh={zh} saving={saving}
-        disabled={disabled || global || !runtimeSelectable(row) || !binding} onChange={save} />
+        disabled={disabled || !runtimeSelectable(row) || !binding} onChange={save} />
     </div>}
     {error && <div className="bot-runtime-rejection" role="alert"><p>{runtimeReason(error, zh)}</p></div>}
   </>;

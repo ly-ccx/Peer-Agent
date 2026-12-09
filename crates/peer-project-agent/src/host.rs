@@ -267,7 +267,7 @@ impl PreparedInputDelivery {
                         .as_ref()
                         .or(profile.runtime_binding.as_ref()),
                     recovered,
-                    !profile.is_global() && input.thread_target.conversation(parent) == parent,
+                    input.thread_target.conversation(parent) == parent,
                 )
             })
             .as_ref()
@@ -1284,7 +1284,7 @@ impl NativeProjectHost {
                             .as_ref()
                             .or(profile.runtime_binding.as_ref()),
                         None,
-                        !profile.is_global() && input_conversation == conv_id,
+                        input_conversation == conv_id,
                     )
                     .map_err(|error| ProjectError::code(error.code))?
                 };
