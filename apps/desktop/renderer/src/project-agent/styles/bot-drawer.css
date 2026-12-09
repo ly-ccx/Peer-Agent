@@ -1052,6 +1052,18 @@ html[data-vibrancy='true'] .bot-drawer-dock-frame.is-open {
   padding-inline-start: var(--bot-float-gap);
 }
 
+/* Collapsed rail uses the same 38px top and 8px card inset as .bot-main.
+ * The closed frame stays at zero padding so a retained dock leaves no gap. */
+.bot-shell.is-sidebar-collapsed > .bot-drawer-dock-frame.is-open {
+  padding-block: 38px 8px;
+  padding-inline: 0 8px;
+}
+.bot-shell.is-sidebar-collapsed > .bot-drawer-dock-frame.is-open > .bot-drawer-resizer {
+  top: 38px;
+  bottom: 8px;
+  left: -7px;
+}
+
 html[data-vibrancy='true'] .bot-drawer-dock {
   border: 1px solid transparent;
   border-radius: var(--ui-radius-panel);

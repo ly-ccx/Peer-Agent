@@ -53,4 +53,15 @@ test('floating card headers share one 48px shell token and one hairline', () => 
   assert.doesNotMatch(taskHead, forbidden);
   const rail = ruleText(read('project-agent/styles/bot-list.css'), '.bot-collapsed-chrome-bar');
   assert.match(rail, /height:\s*38px/, 'the macOS traffic-light rail stays 38px');
+  const panel = read('project-agent/styles/bot-work-panel.css');
+  assert.match(panel, /\.bot-work-layout\s*\{[^}]*--work-panel-width:\s*352px/);
+  assert.match(panel, /\.bot-work-layout\s*\{[^}]*--work-panel-gap:\s*10px/);
+  assert.doesNotMatch(panel, /calc\(-1 \* var\(--shell-card-header-height\)/);
+  assert.doesNotMatch(panel, /margin-inline-end:\s*calc\(var\(--work-panel-width\)/);
+  const workspace = read('project-agent/styles/persistent-workspace.css');
+  assert.match(workspace, /html\[data-vibrancy='true'\] \.bot-shell:not\(\.is-sidebar-collapsed\) > \.ws-matter\s*\{[^}]*margin:\s*0 0 0 var\(--bot-float-gap\)/);
+  assert.match(workspace, /\.bot-shell\.is-sidebar-collapsed > \.ws-matter\s*\{[^}]*margin:\s*38px 8px 8px 0/);
+  assert.match(drawer, /\.bot-shell\.is-sidebar-collapsed > \.bot-drawer-dock-frame\.is-open\s*\{[^}]*padding-block:\s*38px 8px/);
+  const resources = read('workbench/resource-workspace.css');
+  assert.match(resources, /padding-block:\s*38px 8px;\s*padding-inline:\s*0 8px/);
 });

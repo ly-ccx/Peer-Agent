@@ -184,6 +184,10 @@ html[data-vibrancy='true'] .bot-resource-layout { background: var(--window-chrom
 html[data-vibrancy='true'] .bot-resource-primary > .bot-shell { background: transparent; }
 html[data-vibrancy='true'] .bot-resource-primary > .bot-shell.is-sidebar-collapsed { background: var(--chrome-raised); }
 html[data-vibrancy='true'] .bot-resource-layout[data-resource-open='true'] > .bot-resource-pane { padding: var(--bot-float-gap) var(--bot-float-gap) var(--bot-float-gap) 0; }
+.bot-resource-layout:has(> .bot-resource-primary > .bot-shell.is-sidebar-collapsed)[data-resource-open='true']:not([data-resource-full='true']) > .bot-resource-pane:not([data-resource-exiting='true'], [data-resource-exit-full='true']) {
+  padding-block: 38px 8px;
+  padding-inline: 0 8px;
+}
 html[data-vibrancy='true'] .bot-resource-layout[data-resource-full='true'] > .bot-resource-pane { padding-inline-start: var(--bot-float-gap); }
 html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exiting='true'] { padding-block: var(--bot-float-gap); }
 html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exit-full='true'] { padding-inline: var(--bot-float-gap); }

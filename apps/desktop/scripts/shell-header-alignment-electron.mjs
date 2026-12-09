@@ -38,12 +38,14 @@ function MainHead() {
   </header>;
 }
 
-function Shell({ children, drawer }) {
-  return <div className="bot-shell">
-    <aside className="bot-column" aria-label="机器人" />
+function Shell({ children, drawer, collapsed }) {
+  return <div className={collapsed ? 'bot-shell is-sidebar-collapsed' : 'bot-shell'}>
+    {collapsed ? <div className="bot-collapsed-chrome-bar" /> : <aside className="bot-column" aria-label="机器人" />}
     <section className="bot-main">
-      <MainHead />
-      <div className="bot-main-stage-convo">{children}</div>
+      <div className="bot-main-thread">
+        <MainHead />
+        <div className="bot-main-stage-convo">{children}</div>
+      </div>
     </section>
     {drawer}
   </div>;
@@ -159,7 +161,44 @@ function GroupMatter() {
   </div>;
 }
 
-const views = { reply: ReplyResource, settings: SettingsDrawer, 'reply-drawer': ReplyDrawer, work: WorkPanel, resource: ResourceTabs, group: GroupMatter };
+function CollapsedReply() {
+  return <div className="bot-resource-layout" data-resource-open="true">
+    <div className="bot-resource-primary"><Shell collapsed /></div>
+    <div className="bot-resource-pane">
+      <section className="resource-workspace" style={{ width: 440 }}>
+        <header className="resource-workspace-header">
+          <div className="resource-detail-heading"><span>回复详情</span></div>
+          <span className="resource-workspace-divider" />
+          <div className="resource-workspace-controls">
+            <button type="button" className="ui-button" aria-label="收起工作区">×</button>
+          </div>
+        </header>
+      </section>
+    </div>
+  </div>;
+}
+
+function CollapsedSettings() {
+  return <Shell collapsed drawer={<div className="bot-drawer-dock-frame is-open">
+    <div className="bot-drawer-resizer" />
+    <aside className="bot-drawer-dock is-open" aria-label="机器人设置">
+      <div className="bot-drawer-body">
+        <div className="bot-drawer-chrome bot-drawer-chrome--bar">
+          <div className="bot-drawer-bar">
+            <div className="bot-drawer-tabs bot-drawer-segments" role="tablist" style={{ '--segment-count': 4, '--segment-index': 0 }}>
+              <span className="bot-segment-thumb" />
+              {['通用', '能力', '记忆', '权限'].map((label, index) => <button key={label} type="button" role="tab" aria-selected={index === 0}>{label}</button>)}
+            </div>
+            <button type="button" className="ui-button bot-drawer-close" aria-label="关闭">×</button>
+          </div>
+        </div>
+        <div className="bot-detail-content" />
+      </div>
+    </aside>
+  </div>} />;
+}
+
+const views = { reply: ReplyResource, settings: SettingsDrawer, 'reply-drawer': ReplyDrawer, work: WorkPanel, resource: ResourceTabs, group: GroupMatter, 'collapsed-reply': CollapsedReply, 'collapsed-settings': CollapsedSettings };
 
 function Fixture() {
   const params = new URLSearchParams(location.search);
@@ -226,27 +265,77 @@ test('shell card headers align at 48px in hidden Electron', { timeout: 240_000 }
       heightDelta: boxes.left && boxes.right ? boxes.left.height - boxes.right.height : null };
   };
 
+  const readBoxes = selectors => page.evaluate(selectors => {
+    const read = selector => {
+      const node = document.querySelector(selector);
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left, height: rect.height, width: rect.width };
+    };
+    return Object.fromEntries(Object.entries(selectors).map(([key, selector]) => [key, read(selector)]));
+  }, selectors);
+
   const rows = [
     await record('reply', 'light', '01-main-vs-reply-details-paper.png', '.bot-main-head', '.resource-workspace-header'),
     await record('reply', 'dark', '02-main-vs-reply-details-obsidian.png', '.bot-main-head', '.resource-workspace-header'),
     await record('settings', 'light', '03-main-vs-bot-settings-paper.png', '.bot-main-head', '.bot-drawer-chrome'),
-    await record('work', 'dark', '04-main-vs-work-panel-obsidian.png', '.bot-main-head', '.bot-work-panel-head'),
-    await record('resource', 'light', '05-main-vs-resource-workbench-paper.png', '.bot-main-head', '.resource-workspace-header'),
   ];
+  const workRow = await record('work', 'dark', '04-main-vs-work-panel-obsidian.png', '.bot-main-head', '.bot-work-panel-head');
+  const workVisibility = await readBoxes({
+    layout: '.bot-work-layout',
+    head: '.bot-work-panel-head',
+    main: '.bot-main-head',
+    title: '.bot-work-panel-head h2',
+  });
+  rows.push(
+    workRow,
+    await record('resource', 'light', '05-main-vs-resource-workbench-paper.png', '.bot-main-head', '.resource-workspace-header'),
+  );
   const extras = [
     await record('reply-drawer', 'light', '06-main-vs-reply-drawer-paper.png', '.bot-main-head', '.bot-drawer-chrome'),
-    await record('group', 'light', '07-group-vs-matter-paper.png', '.ws-group-top', '.ws-matter > header'),
   ];
+  const groupRow = await record('group', 'light', '07-group-vs-matter-paper.png', '.ws-group-top', '.ws-matter > header');
+  const groupCards = await readBoxes({ main: '.bot-main', matter: '.ws-matter' });
+  extras.push(groupRow);
+  const collapsed = [
+    await record('collapsed-reply', 'light', '08-collapsed-main-vs-reply-paper.png', '.bot-main-head', '.resource-workspace-header'),
+  ];
+  const collapsedReplyCards = await readBoxes({ main: '.bot-main', card: '.resource-workspace' });
+  const collapsedSettings = await record('collapsed-settings', 'light', '08-collapsed-main-vs-settings-paper.png', '.bot-main-head', '.bot-drawer-chrome');
+  const collapsedSettingsCards = await readBoxes({ main: '.bot-main', card: '.bot-drawer-dock' });
+  collapsed.push(collapsedSettings);
   await open('resource', 'light');
   const documentHeader = await page.evaluate(() => {
     const node = document.querySelector('.resource-document-header');
     return node ? node.getBoundingClientRect().height : null;
   });
-  const report = { rows, extras, documentHeader, pageErrors, consoleErrors };
+  const report = { rows, extras, collapsed, workVisibility, groupCards, collapsedReplyCards, collapsedSettingsCards, documentHeader, pageErrors, consoleErrors };
   await writeFile(path.join(outputDir, 'measurements.json'), JSON.stringify(report, null, 2));
 
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
-  for (const row of [...rows, ...extras]) align(`${row.file}`, row.left, row.right);
+  for (const row of [...rows, ...extras, ...collapsed]) {
+    if (row.id === 'work') continue;
+    align(`${row.file}`, row.left, row.right);
+  }
+  assert.ok(workVisibility.head && workVisibility.main && workVisibility.layout && workVisibility.title, 'work panel header must exist');
+  assert.ok(Math.abs(workVisibility.head.height - 48) <= 0.5, `work head ${workVisibility.head.height}`);
+  assert.ok(Math.abs(workVisibility.head.height - workVisibility.main.height) <= 0.5, 'work head height must match the main head');
+  assert.ok(workVisibility.head.top >= workVisibility.layout.top - 0.5, 'work head is clipped above its layout');
+  assert.ok(workVisibility.title.height > 0, '工作现场 title is clipped');
+  for (const edge of ['top', 'right', 'bottom', 'left']) {
+    const titleEdge = workVisibility.title[edge];
+    const layoutStart = edge === 'right' || edge === 'bottom' ? workVisibility.layout[edge] + 0.5 : workVisibility.layout[edge] - 0.5;
+    if (edge === 'right' || edge === 'bottom') assert.ok(titleEdge <= layoutStart, `title ${edge} escapes the layout`);
+    else assert.ok(titleEdge >= layoutStart, `title ${edge} escapes the layout`);
+  }
+  const groupGap = groupCards.matter.left - groupCards.main.right;
+  assert.ok(Math.abs(groupCards.main.bottom - groupCards.matter.bottom) <= 0.5, `matter bottom Δ ${groupCards.main.bottom - groupCards.matter.bottom}`);
+  assert.ok(Math.abs(groupCards.main.top - groupCards.matter.top) <= 0.5, `matter top Δ ${groupCards.main.top - groupCards.matter.top}`);
+  assert.ok(Math.abs(groupGap - 10) <= 0.5, `matter glass gap ${groupGap}`);
+  for (const [name, cards] of [['collapsed reply', collapsedReplyCards], ['collapsed settings', collapsedSettingsCards]]) {
+    assert.ok(Math.abs(cards.main.top - cards.card.top) <= 0.5, `${name} card top Δ ${cards.main.top - cards.card.top}`);
+    assert.ok(Math.abs(cards.main.bottom - cards.card.bottom) <= 0.5, `${name} card bottom Δ ${cards.main.bottom - cards.card.bottom}`);
+  }
   assert.ok(documentHeader !== null && Math.abs(documentHeader - 48) <= 0.5, `document header ${documentHeader}`);
 });

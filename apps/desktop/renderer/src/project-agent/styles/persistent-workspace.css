@@ -541,7 +541,10 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   overflow: hidden;
 }
 html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .ws-matter {
-  margin-top: 0;
+  margin: 0 0 0 var(--bot-float-gap);
+}
+.bot-shell.is-sidebar-collapsed > .ws-matter {
+  margin: 38px 8px 8px 0;
 }
 .ws-matter[data-full='true'] {
   flex: 1;
