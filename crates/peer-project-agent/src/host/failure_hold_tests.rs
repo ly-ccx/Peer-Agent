@@ -100,9 +100,9 @@ async fn circuit_open_activates_failure_hold_and_pauses_subsequent_wake_drain() 
             .map(|_| {
                 let handler: HttpScriptHandler = Box::new(|_: &serde_json::Value| {
                     (
-                        400u16,
+                        503u16,
                         "application/json",
-                        json!({"error":{"type":"invalid_request_error","message":"Bad request"}})
+                        json!({"error":{"type":"server_error","code":"server_error","message":"unavailable"}})
                             .to_string(),
                     )
                 });
@@ -141,6 +141,126 @@ async fn circuit_open_activates_failure_hold_and_pauses_subsequent_wake_drain() 
         .unwrap();
     assert_eq!(skipped.wake_turns_run, 0);
     assert_eq!(failing.requests.lock().unwrap().len(), 5);
+    let scope = crate::CircuitBreakerStore::new(home.path())
+        .read(&ws_id)
+        .provider_scopes
+        .get("provider:openai")
+        .cloned();
+    assert_eq!(
+        scope.expect("503 failures open the provider scope").status,
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn deterministic_http_400_does_not_open_the_provider_circuit() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    host.runner().set_retry_delays_ms(vec![]);
+    let (entry, _) = host.bind_workspace(ws.path(), Some("ClientError")).unwrap();
+    let ws_id = entry.workspace_id;
+    host.inbox()
+        .append(
+            &ws_id,
+            &[json!({"eventId":"bad-request-event", "kind":"objective_signal"})],
+        )
+        .unwrap();
+    let failing = start_http_mock_server(
+        (0..6)
+            .map(|_| {
+                let handler: HttpScriptHandler = Box::new(|_: &serde_json::Value| {
+                    (
+                        400u16,
+                        "application/json",
+                        json!({"error":{
+                            "type":"invalid_request_error",
+                            "code":"invalid_request_error",
+                            "param":"reasoning_effort",
+                            "message":"Function tools with reasoning_effort are not supported"
+                        }})
+                        .to_string(),
+                    )
+                });
+                handler
+            })
+            .collect(),
+    );
+    let model = mock_model(&failing.endpoint);
+    let cancel = CancellationToken::new();
+    for _ in 1..=6 {
+        let tick = host
+            .tick_foreground(&ws_id, &model, json!({}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(tick.wake_turns_run, 1);
+        assert_ne!(
+            tick.last_turn.as_ref().map(|turn| &turn.end),
+            Some(&crate::TurnEndKind::CircuitOpen)
+        );
+    }
+    assert_eq!(failing.requests.lock().unwrap().len(), 6);
+    let scope = crate::CircuitBreakerStore::new(home.path())
+        .read(&ws_id)
+        .provider_scopes
+        .get("provider:openai")
+        .cloned();
+    assert!(
+        scope.is_none() || scope.is_some_and(|item| item.status == "closed" && item.failures == 0)
+    );
+    assert!(host.failure_hold(&ws_id).is_none());
+}
+
+#[tokio::test]
+async fn terminal_400_stops_the_foreground_tick_after_one_request() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    host.runner().set_retry_delays_ms(vec![]);
+    let (entry, _) = host.bind_workspace(ws.path(), Some("SameTick")).unwrap();
+    let ws_id = entry.workspace_id;
+    host.inbox()
+        .append(
+            &ws_id,
+            &[json!({"eventId":"should-not-wake", "kind":"objective_signal"})],
+        )
+        .unwrap();
+    host.submit_user_input(&ws_id, "old-input", "earlier question", None)
+        .unwrap();
+    host.submit_user_input(&ws_id, "new-input", "status", None)
+        .unwrap();
+    let failing = start_http_mock_server(vec![Box::new(|_| {
+        (
+            400u16,
+            "application/json",
+            json!({"error":{"type":"invalid_request_error","code":"invalid_request_error","param":"reasoning_effort"}})
+                .to_string(),
+        )
+    })]);
+    let cancel = CancellationToken::new();
+    let tick = host
+        .tick_foreground(&ws_id, &mock_model(&failing.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(failing.requests.lock().unwrap().len(), 1);
+    assert_eq!(tick.bot_turns_run, 1);
+    assert_eq!(tick.wake_turns_run, 0);
+    assert!(matches!(
+        tick.last_turn.unwrap().end,
+        crate::TurnEndKind::Failed { .. }
+    ));
+    let pending = host.inputs().pending_execution(&ws_id).unwrap();
+    assert!(pending.iter().any(|input| input.input_id == "new-input"));
+    assert!(
+        host.input_failure_hold(&ws_id, &crate::matter::ConversationThreadTarget::MainChat)
+            .is_none_or(|blocker| blocker.error_code != "MODEL_CIRCUIT_OPEN")
+    );
+    let scope = crate::CircuitBreakerStore::new(home.path())
+        .read(&ws_id)
+        .provider_scopes
+        .get("provider:openai")
+        .cloned();
+    assert!(scope.is_none() || scope.is_some_and(|item| item.status == "closed"));
 }
 
 #[tokio::test]

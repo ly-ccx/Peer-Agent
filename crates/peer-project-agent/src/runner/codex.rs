@@ -488,6 +488,8 @@ impl ProjectAgentRunner {
             "rounds":[{"toolCalls":content.steps}],
         }), &at, None)?;
         self.set_activity_phase(opts.workspace_id, phase, Some(reply), true);
+        let halt_foreground =
+            hold.is_some() || matches!(end, TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen);
         Ok(AgentTurnOutcome {
             turn_id: turn.clone(),
             end,
@@ -501,6 +503,7 @@ impl ProjectAgentRunner {
             question: None,
             failure_hold: hold,
             delivery_commit_failed: false,
+            halt_foreground,
         })
     }
 }

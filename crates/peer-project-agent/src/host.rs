@@ -1404,6 +1404,11 @@ impl NativeProjectHost {
                     true,
                 )?;
             }
+            if outcome.halt_foreground {
+                report.last_turn = Some(outcome);
+                drop(_conversation);
+                return Ok(Some((conv_id, ws_path, report, true)));
+            }
             if (settled_failure || matches!(outcome.end, TurnEndKind::UserStopped))
                 && self.inputs.has_pending(workspace_id)
             {

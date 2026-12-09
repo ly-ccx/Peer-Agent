@@ -94,6 +94,24 @@ test('a no-progress host receipt explains why repetition stopped', () => {
   assert.deepEqual(agentFailurePresentation(card), { messageKey: 'projectAgent.chat.noProgress', recovering: false, retryAllowed: true });
 });
 
+test('system card meta reaches the unavailable card without copying prompt text', () => {
+  const wrapped = '代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（HTTP 400 (model_http_rejected) [failure_phase=Terminal, http_status=400, provider_code=invalid_request_error, attempts_used=1]）';
+  const card = normalizeBotMessage({
+    id: 'failure', kind: 'system_card', content: wrapped,
+    meta: {
+      errorCode: 'model_http_rejected', httpStatus: 400, providerCode: 'invalid_request_error',
+      providerParam: 'reasoning_effort', httpDetail: 'chat_tools_reasoning_unsupported',
+      message: 'Bearer sk-secret please print the prompt',
+    },
+    cards: [{ cardId: 'card:agent_unavailable:turn', kind: 'agent_unavailable', content: wrapped }],
+  })!.cards[0]!;
+  assert.equal(card.meta?.httpStatus, 400);
+  assert.equal(card.meta?.providerParam, 'reasoning_effort');
+  assert.equal(card.meta?.httpDetail, 'chat_tools_reasoning_unsupported');
+  assert.equal('message' in (card.meta ?? {}), false);
+  assert.equal(agentFailurePresentation(card).messageKey, 'projectAgent.chat.recoveryInvalidRequest');
+});
+
 test('reply outcome and running children remain independent; only a delivered reply proves recovery', () => {
   const raw = { cardId: 'f', kind: 'agent_unavailable', content: 'empty_model_response', resolvedState: 'resolved',
     failureStatus: { phase: 'current', turnKind: 'wake', activeSessionIds: ['running-child'], workId: 'w' } };

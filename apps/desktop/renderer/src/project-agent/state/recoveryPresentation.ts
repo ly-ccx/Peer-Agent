@@ -1,5 +1,5 @@
 import type { TranslationKey } from '@peer-agent/i18n';
-import { classifyProjectAgentFailure, type ProjectRecoveryFailureKind } from '@peer-agent/protocol';
+import { classifyProjectAgentFailure, type ProjectAgentFailureFacts, type ProjectRecoveryFailureKind } from '@peer-agent/protocol';
 import type { BotChatCard } from './botConversationState';
 
 /** Only explicit host retirement removes action feedback; pending work stays actionable. */
@@ -24,7 +24,11 @@ export function accountAdmissionMessage(code: string | undefined): TranslationKe
 
 /** Current host projection, never a local retry scheduler or a promise inferred from prose. */
 export function agentFailurePresentation(card: BotChatCard): { messageKey: TranslationKey; recovering: boolean; retryAllowed: boolean } {
-  const failure = classifyProjectAgentFailure(card.content, card.recovery ? { kind: card.recovery.failureKind, retryable: card.recovery.retryable } : undefined);
+  const failure = classifyProjectAgentFailure(
+    card.content,
+    card.recovery ? { kind: card.recovery.failureKind, retryable: card.recovery.retryable } : undefined,
+    card.meta,
+  );
   const phaseKeys = { recovered: 'projectAgent.chat.recoveryEnded', superseded: 'projectAgent.chat.recoveryEarlierReply',
     cancelled: 'projectAgent.chat.recoveryCancelled', paused: 'projectAgent.chat.recoveryPaused', retrying: 'projectAgent.chat.recoveryContinuing' } as const;
   const phase = card.failureStatus?.phase;

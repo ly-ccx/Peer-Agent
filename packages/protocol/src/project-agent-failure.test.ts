@@ -66,3 +66,24 @@ test('typed host metadata takes precedence without making terminal failures retr
   assert.deepEqual(classifyProjectAgentFailure('fetch failed', { kind: 'network', retryable: false }), { kind: 'network', retryable: false });
   assert.deepEqual(classifyProjectAgentFailure('fetch failed', { kind: 'invented', retryable: true }), { kind: 'network', retryable: true });
 });
+
+test('classifies a bare 400 and a circuit-wrapped 400 as invalid_request', () => {
+  const bare = '代理暂时不可用：HTTP 400 (model_http_rejected) [failure_phase=Terminal, http_status=400, provider_code=invalid_request_error, attempts_used=1]';
+  const wrapped = '代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（HTTP 400 (model_http_rejected) [failure_phase=Terminal, http_status=400, provider_code=invalid_request_error, attempts_used=1]）';
+  assert.deepEqual(classifyProjectAgentFailure(bare), { kind: 'invalid_request', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure(wrapped), { kind: 'invalid_request', retryable: false });
+  const wrappedServer = '代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（HTTP 503 (model_http_rejected) [failure_phase=Terminal, http_status=503, provider_code=server_error, attempts_used=1]）';
+  assert.deepEqual(classifyProjectAgentFailure(wrappedServer), { kind: 'provider_transient', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('opaque card', undefined, {
+    errorCode: 'model_http_rejected', httpStatus: 400, providerCode: 'invalid_request_error', providerParam: 'reasoning_effort', httpDetail: 'chat_tools_reasoning_unsupported',
+  }), { kind: 'invalid_request', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure('opaque card', undefined, {
+    errorCode: 'model_request_invalid', httpStatus: 400,
+  }), { kind: 'invalid_request', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure('代理暂时不可用：model_auth_rejected', undefined, {
+    errorCode: 'model_auth_rejected', httpStatus: 401, providerCode: 'invalid_api_key',
+  }), { kind: 'authentication', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure('HTTP 429: slow down', undefined, {
+    httpStatus: 429, providerCode: 'insufficient_quota',
+  }), { kind: 'rate_limited', retryable: true });
+});

@@ -140,6 +140,8 @@ pub struct AgentTurnOutcome {
     pub question: Option<Value>,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
     pub(crate) delivery_commit_failed: bool,
+    /// A deterministic rejection must not start another model call in this tick.
+    pub(crate) halt_foreground: bool,
 }
 
 impl AgentTurnOutcome {
@@ -731,6 +733,18 @@ impl ProjectAgentRunner {
                 *hold = signal;
             }
         }
+        if err.halts_foreground_tick() {
+            ctx.halt_foreground.store(true, Ordering::Relaxed);
+        }
+        if !err.counts_toward_provider_circuit() {
+            ctx.skip_circuit.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut code) = ctx.provider_code.lock() {
+            *code = err.provider_code.map(str::to_owned);
+        }
+        if let Ok(mut param) = ctx.provider_param.lock() {
+            *param = err.provider_param.as_deref().map(str::to_owned);
+        }
         self.record_turn_failure_with_detail(
             ctx,
             err.code,
@@ -761,32 +775,53 @@ impl ProjectAgentRunner {
             };
         }
         let reason_for_breaker = display_reason.unwrap_or(code);
+        let count_circuit = !ctx.skip_circuit.swap(false, Ordering::Relaxed);
+        let provider_code = ctx
+            .provider_code
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let provider_param = ctx
+            .provider_param
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
         let outcome =
-            (code != "WAKE_TIMEOUT" && code != peer_runtime::progress::STALLED).then(|| {
-                self.breaker_store.record_failure(
-                    ctx.workspace_id,
-                    ctx.turn_id,
-                    reason_for_breaker,
-                    Some(ctx.provider_scope),
-                    None,
-                    ctx.now_ms,
-                )
-            });
+            (count_circuit && code != "WAKE_TIMEOUT" && code != peer_runtime::progress::STALLED)
+                .then(|| {
+                    self.breaker_store.record_failure(
+                        ctx.workspace_id,
+                        ctx.turn_id,
+                        reason_for_breaker,
+                        Some(ctx.provider_scope),
+                        None,
+                        ctx.now_ms,
+                    )
+                });
         let (tripped, open_until) = match outcome {
             Some(Ok(out)) => (out.tripped, out.open_until),
             _ => (false, None),
         };
-        let (content, mut meta) = if tripped {
-            let mut m = json!({
-                "circuitOpenUntil": open_until,
-                "errorCode": code,
-            });
+        let attach_facts = |m: &mut Value| {
             if let Some(status) = http_status {
                 m["httpStatus"] = json!(status);
             }
             if let Some(detail) = http_detail.filter(|s| !s.is_empty()) {
                 m["httpDetail"] = json!(detail);
             }
+            if let Some(code) = provider_code.as_deref().filter(|s| !s.is_empty()) {
+                m["providerCode"] = json!(code);
+            }
+            if let Some(param) = provider_param.as_deref().filter(|s| !s.is_empty()) {
+                m["providerParam"] = json!(param);
+            }
+        };
+        let (content, mut meta) = if tripped {
+            let mut m = json!({
+                "circuitOpenUntil": open_until,
+                "errorCode": code,
+            });
+            attach_facts(&mut m);
             let msg = match display_reason.filter(|s| !s.is_empty()) {
                 Some(reason) => format!(
                     "代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（{reason}）"
@@ -799,12 +834,7 @@ impl ProjectAgentRunner {
         } else {
             let reason = display_reason.unwrap_or(code);
             let mut m = json!({ "errorCode": code });
-            if let Some(status) = http_status {
-                m["httpStatus"] = json!(status);
-            }
-            if let Some(detail) = http_detail.filter(|s| !s.is_empty()) {
-                m["httpDetail"] = json!(detail);
-            }
+            attach_facts(&mut m);
             (format!("代理暂时不可用：{reason}"), m)
         };
         if let Ok(mut interruption) = ctx.interruption.lock()
@@ -869,6 +899,10 @@ struct TurnFailureCtx<'a> {
     preempted: Option<&'a AtomicBool>,
     failure_hold: Mutex<Option<FailureHoldSignal>>,
     failure_card_write_failed: AtomicBool,
+    halt_foreground: AtomicBool,
+    skip_circuit: AtomicBool,
+    provider_code: Mutex<Option<String>>,
+    provider_param: Mutex<Option<String>>,
 }
 
 impl TurnFailureCtx<'_> {
@@ -3020,6 +3054,7 @@ impl ProjectAgentRunner {
                     question: None,
                     failure_hold: None,
                     delivery_commit_failed: false,
+                    halt_foreground: false,
                 });
             }
             None => format!("turn-{}", uuid::Uuid::new_v4()),
@@ -3226,6 +3261,7 @@ impl ProjectAgentRunner {
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
                         }),
+                        halt_foreground: true,
                     });
                 }
                 Ok(CircuitAdmit::Admitted { trial }) => trial,
@@ -4435,6 +4471,10 @@ impl ProjectAgentRunner {
             preempted,
             failure_hold: Mutex::new(None),
             failure_card_write_failed: AtomicBool::new(false),
+            halt_foreground: AtomicBool::new(false),
+            skip_circuit: AtomicBool::new(false),
+            provider_code: Mutex::new(None),
+            provider_param: Mutex::new(None),
         };
 
         let mut unobserved_agent_messages: Vec<_> = agent_messages
@@ -6178,6 +6218,7 @@ impl ProjectAgentRunner {
             && matches!(final_end, TurnEndKind::Failed { .. })
             && (!recorded || failure_ctx.failure_card_write_failed.load(Ordering::SeqCst));
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();
+        let halt_foreground = failure_ctx.halt_foreground.load(Ordering::Relaxed);
         Ok(AgentTurnOutcome {
             turn_id,
             end: final_end,
@@ -6191,6 +6232,7 @@ impl ProjectAgentRunner {
             question,
             delivery_commit_failed,
             failure_hold,
+            halt_foreground,
         })
     }
 }
