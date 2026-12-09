@@ -179,6 +179,9 @@ impl WriteScope {
             return None;
         }
         let resolved = resolve_prefix(&absolute, allow_missing)?;
+        if has_git_component(&resolved) || sensitive_path(&resolved) {
+            return None;
+        }
         let allowed = if read {
             self.contains_read(&resolved)
         } else {
@@ -193,7 +196,9 @@ impl WriteScope {
     }
 
     fn contains_read(&self, path: &Path) -> bool {
-        self.contains(path) || self.read_roots.iter().any(|root| path.starts_with(root))
+        !has_git_component(path)
+            && !sensitive_path(path)
+            && (self.contains(path) || self.read_roots.iter().any(|root| path.starts_with(root)))
     }
 }
 

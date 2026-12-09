@@ -1892,4 +1892,67 @@ async fn verifier_reads_outside_configuration_only_under_the_bots_full_policy() 
     }
 }
 
+#[tokio::test]
+async fn matter_alias_read_is_authorized_without_a_worktree_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = std::fs::canonicalize(home.path()).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
+    std::fs::write(workspace_path.join("note.txt"), "local\n").unwrap();
+    let spec = "authoritative specification\n";
+    peer_store::MatterFiles::new(&home_path)
+        .write_spec("matter_a", 1, spec)
+        .unwrap();
+    assert!(crate::providers::canonical_matter_root(&home_path, "matter_a").is_some());
+    assert!(!workspace_path.join("spec.md").exists());
+    let runtime = NativeConversationRuntime::new(
+        &home_path,
+        ConversationAccess::new(LocalAccessLevel::AskBeforeLocal),
+    )
+    .with_delegated_contract(DelegatedTaskContract {
+        session_id: "matter-read".into(),
+        plan_id: Some("plan-matter".into()),
+        title: "Read the specification".into(),
+        goal: "Read spec.md from the Matter directory.".into(),
+        matter_id: Some("matter_a".into()),
+        ..Default::default()
+    });
+    let (endpoint, served) = server(vec![
+        tool_stream("read_file", json!({"path":"spec.md"})),
+        stream("text"),
+    ]);
+    let outcome = runtime
+        .execute_delegated(
+            &ConversationOptions {
+                workspace: &workspace_path,
+                conversation_id: None,
+                resume_from: None,
+                prompt: "Read the specification.",
+                image_paths: &[],
+                provider_id: "fixture",
+                mode: RuntimeMode::Chat,
+                effort: "default",
+                persist_model_selection: false,
+                allowlist: Some(&["local.file.read".into()]),
+                max_turns: Some(2),
+            },
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(served.join().unwrap().len(), 2);
+    assert_eq!(outcome.error, None);
+    let message = last_tool_message(&home_path, &outcome.session_id);
+    let result = &message["segments"][0]["result"];
+    assert_eq!(result["status"], "success", "{result}");
+    assert_eq!(result["output"]["content"], spec);
+    let grants = message["permissionGrants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["granted"], true);
+    assert_eq!(grants[0]["reason"], "host_policy_read");
+    assert!(!workspace_path.join("spec.md").exists());
+}
+
 mod property_session_grant;

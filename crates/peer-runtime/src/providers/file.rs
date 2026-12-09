@@ -524,6 +524,10 @@ impl PreparedEffect for FileEffect {
     }
 }
 
+pub(crate) fn matter_read_alias(input: &str) -> bool {
+    matter_alias(input)
+}
+
 fn matter_alias(input: &str) -> bool {
     let input = input.trim().trim_start_matches("./");
     matches!(
@@ -558,8 +562,32 @@ fn other_matter_lexical(matter: &Path, raw: &Path) -> bool {
     })
 }
 
-/// Symlinks at or below `root` are escapes. Ancestors above `root` are ignored,
-/// so a macOS `/var` → `/private/var` link does not reject every temp path.
+/// True when `raw` is the Matter root or a path beneath it. Ancestor symlinks
+/// such as macOS `/var` → `/private/var` do not count: only an ancestor that
+/// canonicalizes to `root` itself, or to a directory inside it, does.
+fn path_within(root: &Path, raw: &Path) -> bool {
+    if raw.starts_with(root) {
+        return true;
+    }
+    let mut cursor = raw.to_path_buf();
+    while cursor.pop() {
+        if cursor.as_os_str().is_empty() {
+            break;
+        }
+        if cursor == root {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&cursor)
+            && (canon == root || canon.starts_with(root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Symlinks at or below `root` are escapes. Call this only for a path already
+/// known to sit inside `root`; ancestors above `root` are not inspected.
 fn symlink_inside(root: &Path, raw: &Path) -> bool {
     let mut cursor = raw.to_path_buf();
     loop {
@@ -639,14 +667,21 @@ fn resolve_matter_read(
     let raw = Path::new(input);
     if let Some(matter) = matter {
         if raw.is_absolute() {
+            let within = path_within(matter, raw);
+            // A symlink inside this Matter, including one whose target leaves it,
+            // is an escape. Do not walk ancestors of a worktree path: on macOS
+            // `/tmp` and `/var` are symlinks and would reject every temp file.
+            if within && symlink_inside(matter, raw) {
+                return Err(HostError("file_unavailable"));
+            }
             if let Ok(canon) = std::fs::canonicalize(raw) {
-                if other_matter(matter, &canon) || symlink_inside(matter, raw) {
+                if other_matter(matter, &canon) || (within && !canon.starts_with(matter)) {
                     return Err(HostError("file_unavailable"));
                 }
                 if canon.starts_with(matter) {
                     return Ok(canon);
                 }
-            } else if other_matter_lexical(matter, raw) {
+            } else if within || other_matter_lexical(matter, raw) {
                 return Err(HostError("file_unavailable"));
             }
         } else if matter_alias(input) {

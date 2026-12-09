@@ -18,6 +18,7 @@ mod file;
 #[cfg(test)]
 pub(crate) use file::SCANNED_DIRECTORIES;
 pub(crate) use file::matches_reviewed_file;
+pub(crate) use file::matter_read_alias;
 mod git;
 pub(crate) mod goal;
 mod mcp;

@@ -264,16 +264,6 @@ fn prepare_governed(
         return Err(COMMAND_DENIED);
     }
     let cwd = scope.cwd(cwd_input)?;
-    let head = command.split_whitespace().next().unwrap_or("");
-    let head = head.strip_suffix(".exe").unwrap_or(head);
-    if head != "git"
-        && command.split_whitespace().skip(1).any(|word| {
-            blocked_resource(word.split('=').next().unwrap_or(word))
-                || matches!(word, "vite" | "webpack-dev-server" | "http-server")
-        })
-    {
-        return Err(BUILD_CONFLICT);
-    }
     let mut paths = Vec::new();
     for directory in ["node_modules", "target", "dist", "build", ".next", ".turbo"] {
         let expected = cwd.join(directory);
@@ -615,10 +605,21 @@ fn admit(
             stderr_file,
         });
     }
+    if matches!(name, "vite" | "webpack-dev-server" | "http-server") {
+        return Err(BUILD_CONFLICT);
+    }
     if name == "git" {
         admit_git(scope, cwd, words, paths)?;
     } else if !allowed_name(name) || dangerous_args(name, words) {
         return Err(COMMAND_DENIED);
+    }
+    if !matches!(name, "rg" | "grep")
+        && words.iter().skip(1).any(|word| {
+            blocked_resource(word.split('=').next().unwrap_or(word))
+                || matches!(word.as_str(), "vite" | "webpack-dev-server" | "http-server")
+        })
+    {
+        return Err(BUILD_CONFLICT);
     }
     let mode = match name {
         "grep" | "rg" => ArgPaths::Grep,
@@ -678,6 +679,13 @@ fn allowed_name(name: &str) -> bool {
     )
 }
 
+fn short_cluster(word: &str, flag: char) -> bool {
+    let Some(flags) = word.strip_prefix('-') else {
+        return false;
+    };
+    !flags.is_empty() && !flags.starts_with('-') && flags.contains(flag)
+}
+
 fn dangerous_args(name: &str, words: &[String]) -> bool {
     if name == "find"
         && words.iter().any(|word| {
@@ -697,13 +705,41 @@ fn dangerous_args(name: &str, words: &[String]) -> bool {
     {
         return true;
     }
-    if matches!(name, "python" | "python3") && words.iter().any(|word| word == "-c") {
+    if matches!(name, "python" | "python3") && words.iter().any(|word| short_cluster(word, 'c')) {
         return true;
     }
-    name == "node"
-        && words
-            .iter()
-            .any(|word| matches!(word.as_str(), "-e" | "--eval" | "-p" | "--print"))
+    if name == "node"
+        && words.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "--eval" | "--print" | "--require" | "--import" | "--loader"
+            ) || word.starts_with("--eval=")
+                || word.starts_with("--require=")
+                || word.starts_with("--import=")
+                || word.starts_with("--loader=")
+                || short_cluster(word, 'e')
+                || short_cluster(word, 'p')
+                || short_cluster(word, 'r')
+        })
+    {
+        return true;
+    }
+    if matches!(name, "grep" | "rg")
+        && words.iter().any(|word| {
+            matches!(word.as_str(), "-f" | "--file" | "--pre")
+                || word.starts_with("--file=")
+                || word.starts_with("--pre=")
+                || short_cluster(word, 'f')
+        })
+    {
+        return true;
+    }
+    name == "sort"
+        && words.iter().any(|word| {
+            matches!(word.as_str(), "-o" | "--output")
+                || word.starts_with("--output=")
+                || short_cluster(word, 'o')
+        })
 }
 
 fn read_only(name: &str) -> bool {
@@ -739,11 +775,26 @@ fn admit_git(
     words: &[String],
     paths: &mut Vec<CheckedPath>,
 ) -> Result<(), InputDiagnostic> {
+    if words.iter().skip(1).any(|arg| {
+        arg == "--output"
+            || arg.starts_with("--output=")
+            || arg == "--config-env"
+            || arg.starts_with("--config-env=")
+    }) {
+        return Err(COMMAND_DENIED);
+    }
     let mut index = 1;
     let mut subcommand = None;
     while index < words.len() {
         let arg = &words[index];
         if arg == "-c" || arg.starts_with("-c") && arg != "-C" {
+            return Err(COMMAND_DENIED);
+        }
+        if arg == "--output"
+            || arg.starts_with("--output=")
+            || arg == "--config-env"
+            || arg.starts_with("--config-env=")
+        {
             return Err(COMMAND_DENIED);
         }
         if arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
@@ -779,6 +830,31 @@ fn admit_git(
     Ok(())
 }
 
+fn takes_grep_value(word: &str) -> bool {
+    matches!(
+        word,
+        "-C" | "-A" | "-B" | "-m" | "-g" | "--glob" | "-t" | "--type" | "-e"
+    )
+}
+
+fn bind_value(
+    scope: &WriteScope,
+    cwd: &Path,
+    value: &str,
+    read: bool,
+    paths: &mut Vec<CheckedPath>,
+) -> Result<(), InputDiagnostic> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if read {
+        bind_read(scope, cwd, value, paths)?;
+    } else {
+        bind_write(scope, cwd, value, paths)?;
+    }
+    Ok(())
+}
+
 fn bind_args(
     scope: &WriteScope,
     cwd: &Path,
@@ -787,23 +863,37 @@ fn bind_args(
     read: bool,
     paths: &mut Vec<CheckedPath>,
 ) -> Result<(), InputDiagnostic> {
-    let mut args = words.iter().skip(1).filter(|word| !is_flag(word));
-    if matches!(mode, ArgPaths::Grep) {
-        let _pattern = args.next();
-    }
-    for arg in args {
-        let check = match mode {
-            ArgPaths::PathLike => looks_like_path(arg),
-            ArgPaths::All | ArgPaths::Grep => !is_numeric(arg),
-        };
-        if !check {
+    let mut index = 1;
+    let mut pattern_pending = matches!(mode, ArgPaths::Grep);
+    while index < words.len() {
+        let word = &words[index];
+        if let Some((_, value)) = word.split_once('=') {
+            bind_value(scope, cwd, value, read, paths)?;
+            index += 1;
             continue;
         }
-        if read {
-            bind_read(scope, cwd, arg, paths)?;
-        } else {
-            bind_write(scope, cwd, arg, paths)?;
+        if is_flag(word) {
+            index += if matches!(mode, ArgPaths::Grep) && takes_grep_value(word) {
+                2
+            } else {
+                1
+            };
+            continue;
         }
+        if pattern_pending && !looks_like_path(word) {
+            pattern_pending = false;
+            index += 1;
+            continue;
+        }
+        pattern_pending = false;
+        let check = match mode {
+            ArgPaths::PathLike => looks_like_path(word),
+            ArgPaths::All | ArgPaths::Grep => !is_numeric(word),
+        };
+        if check {
+            bind_value(scope, cwd, word, read, paths)?;
+        }
+        index += 1;
     }
     Ok(())
 }
@@ -974,15 +1064,22 @@ fn spawn_step(
         command.stderr(std::process::Stdio::piped());
     }
     let mut child = command.spawn().map_err(|_| "command_spawn_failed")?;
-    if let Some(data) = input
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        use std::io::Write;
-        let _ = stdin.write_all(&data);
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|_| "command_wait_failed")?;
+    let output = if let Some(mut data) = input {
+        truncate(&mut data);
+        let mut stdin = child.stdin.take().ok_or("command_spawn_failed")?;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&data);
+            });
+            child.wait_with_output()
+        })
+        .map_err(|_| "command_wait_failed")?
+    } else {
+        child
+            .wait_with_output()
+            .map_err(|_| "command_wait_failed")?
+    };
     let code = output.status.code().unwrap_or(1);
     let mut out = if step.stdout_file.is_some() || step.stdout_null {
         Vec::new()
@@ -1088,6 +1185,43 @@ mod tests {
         assert!(!inside.governed());
         assert!(!root.path().join("shell-sentinel").exists());
 
+        for command in [
+            "rg vite apps",
+            "rg -C 2 credentials apps",
+            "grep -n credentials apps",
+        ] {
+            let admitted = prepare(&scope, command).unwrap_or_else(|error| {
+                panic!("expected {command} to be admitted: {}", error.code)
+            });
+            assert!(admitted.governed(), "{command}");
+        }
+        for command in [
+            "pnpm --dir=../out test",
+            "cargo --manifest-path=../Cargo.toml test",
+            "grep -f /etc/passwd foo",
+            "rg --file=/etc/passwd foo",
+            "git diff --output=../escape.patch",
+            "sort -o ../escape.txt",
+            "python3 -uc 'print(1)'",
+            "node -e 'console.log(1)'",
+            "git status && vite",
+        ] {
+            let error = match prepare(&scope, command) {
+                Ok(_) => panic!("expected denial for {command}"),
+                Err(error) => error,
+            };
+            if command == "git status && vite" {
+                assert_eq!(error.code, "execution_resource_conflict", "{command}");
+            } else {
+                assert_eq!(error.code, "write_scope_denied", "{command}");
+                assert_eq!(
+                    error.reason_code(),
+                    "command_outside_execution_scope",
+                    "{command}"
+                );
+            }
+        }
+
         let origin = tempfile::tempdir().unwrap();
         let origin_path = std::fs::canonicalize(origin.path()).unwrap();
         std::fs::write(origin_path.join("README"), "origin-body").unwrap();
@@ -1109,11 +1243,42 @@ mod tests {
             )
             .is_err()
         );
+        std::fs::create_dir_all(origin_path.join(".git")).unwrap();
+        std::fs::write(origin_path.join(".git").join("config"), "git-secret\n").unwrap();
+        assert!(
+            prepare(
+                &scope,
+                &format!("cat {}", origin_path.join(".git").join("config").display()),
+            )
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                origin_path.join(".git").join("config"),
+                origin_path.join("notes"),
+            )
+            .unwrap();
+            assert!(
+                prepare(
+                    &scope,
+                    &format!("cat {}", origin_path.join("notes").display()),
+                )
+                .is_err()
+            );
+        }
         let legacy = prepare(&scope, "printenv TMPDIR").unwrap();
         assert!(legacy.echo().is_none());
         assert!(!legacy.governed());
         let pwd = prepare(&scope, "pwd").unwrap();
         assert!(!pwd.governed());
         assert!(!root.path().join("../escape.txt").exists());
+
+        let big = root.path().join("big.bin");
+        std::fs::write(&big, vec![b'x'; 200_000]).unwrap();
+        let piped = prepare(&scope, "cat big.bin | cat").unwrap();
+        let (code, stdout, _) = piped.run().unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), 200_000);
     }
 }

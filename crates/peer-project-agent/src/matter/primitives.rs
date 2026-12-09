@@ -2688,6 +2688,12 @@ mod tests {
             "Should not duplicate.\n",
         )
         .unwrap();
+        let report = MatterFiles::new(home.path())
+            .managed_path(explicit_matter, &format!("runs/{explicit_run}/report.md"))
+            .unwrap();
+        let report = std::fs::read_to_string(report).unwrap();
+        assert!(report.contains("Submitted."));
+        assert!(!report.contains("Should not duplicate"));
         let count = service
             .collaboration_events(SCOPE, explicit_matter, 0, 50)
             .unwrap()["events"]
