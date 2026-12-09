@@ -28,7 +28,7 @@ const verificationShots = [[1280, 'dark'], [760, 'light']].flatMap(([width, them
 ]);
 const startupShots = [1280, 760].flatMap(width => ['dark', 'light'].map(theme => `startup-${width}-${theme}.png`)).concat('startup-error-760-light.png');
 const settingsFloatingShots = [[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => ['glass', 'solid'].map(material => `settings-floating-${material}-${width}-${theme}.png`)).concat('settings-floating-reduced-760-light.png');
-const requiredShots = [...recoveryShots, ...settingsFloatingShots, ...startupShots, ...verificationShots, 'window-material-drawer-1280-dark.png', 'window-material-settings-1280.png', 'window-material-reduced-760-light.png', ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => ['glass', 'solid'].map(material => `window-material-${material}-${width}-${theme}.png`)), 'conversation-cards-failed-dark.png','conversation-refresh-failed-dark.png','conversation-initial-failed-light.png','conversation-recovered-light.png','bot-access-1280-dark.png', 'bot-access-760-light.png', 'bot-access-child-1280-dark.png', 'bot-access-child-760-light.png', ...sharedUiShots, ...[[1280,'dark'],[760,'light']].flatMap(([width,theme])=>['stopping','awaiting_outcome','cancelled','handoff'].map(state=>`coordination-${state}-${width}-${theme}.png`)), ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => [`agent-activity-${width}-${theme}.png`, `agent-activity-detail-${width}-${theme}.png`]), 'evidence-list-dark.png', 'evidence-file-dark.png', 'evidence-history-dark.png', 'evidence-missing-dark.png', 'evidence-missing-760-light.png', 'pending-reply-1600-dark.png', 'pending-reply-docked-light.png', 'pending-reply-760-light.png',
+const requiredShots = [...recoveryShots, ...settingsFloatingShots, ...startupShots, ...verificationShots, 'window-material-drawer-1280-dark.png', 'window-material-settings-1280.png', 'window-material-reduced-760-light.png', ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => ['glass', 'solid'].map(material => `window-material-${material}-${width}-${theme}.png`)), 'conversation-cards-failed-dark.png','conversation-refresh-failed-dark.png','conversation-initial-failed-light.png','conversation-recovered-light.png','bot-access-1280-dark.png', 'bot-access-760-light.png', 'bot-access-child-1280-dark.png', 'bot-access-child-760-light.png', ...sharedUiShots, ...[[1280,'dark'],[760,'light']].flatMap(([width,theme])=>['stopping','awaiting_outcome','cancelled','handoff'].map(state=>`coordination-${state}-${width}-${theme}.png`)), ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => [`agent-activity-${width}-${theme}.png`, `agent-activity-detail-${width}-${theme}.png`]), 'pending-reply-1600-dark.png', 'pending-reply-docked-light.png', 'pending-reply-760-light.png',
   'history-dark.png', 'history-light.png', 'history-preview.png', 'history-narrow-large.png',
   'choice-send-1280-dark-before.png', 'choice-send-1280-dark-after.png', 'choice-send-760-light-before.png', 'choice-send-760-light-after.png',
   'updater-minimize-1280-dark-before.png', 'updater-minimize-1280-dark-after.png',
@@ -163,8 +163,7 @@ export function createReviewPacket({ root, output, artifactRoot, machine }) {
     || !['internalInstructionsHidden', 'relatedNoteLocated', 'followUpDraftFocused', 'existingDraftPreserved', 'concreteQuestionLocated', 'noAutomaticExecution']
       .every(check => machine.taskDetails?.[check] === true)
     || !quickChatRetirementPassed(machine.quickChatRetirement)
-    || !machine.replyEvidenceReturn?.sameReply || !machine.replyEvidenceReturn?.focusInDetails
-    || !['namedSources','savedFile','exactHistory','missingBodyExplained','unknownRefDistinct','diagnosticsCollapsed','commandReadable','narrowFits'].every(check=>machine.evidenceSources?.[check]===true)
+    || machine.replyDetailsEvidenceList?.absent !== true
     || !['hostOwner', 'botFollowUp', 'userRequest'].every(key => machine.workPanelOwnership?.[key] === true)
     || !machine.delegatedWorkHandoff?.reply || !machine.delegatedWorkHandoff?.workPanel
     || !machine.delegatedWorkHandoff?.noDirectHandling || !machine.delegatedWorkHandoff?.detailReturnsToBot
@@ -201,7 +200,7 @@ export function createReviewPacket({ root, output, artifactRoot, machine }) {
     checks: { startupSurface: machine.startupSurface, conversationTypography: machine.conversationTypography, userReceipt: machine.userReceipt, attention: machine.attention, historyRegression: machine.historyRegression, disclosureFrames: machine.disclosureFrames,
       quickChatRetirement: machine.quickChatRetirement, taskDetails: machine.taskDetails, autonomousCoordination: machine.autonomousCoordination, modelSwitch: machine.modelSwitch, messageLayout: machine.messageLayout, workSurfaces: machine.workSurfaces, windowMaterial: machine.windowMaterial,
       botAccessPolicy: machine.botAccessPolicy, chatDetails: machine.chatDetails, imagePermissionLifecycle: machine.imagePermissionLifecycle, imageFullAccess: machine.imageFullAccess, conversationFlow: machine.conversationFlow, composerLayout: machine.composerLayout, botMessageColors: machine.botMessageColors, accessibility: machine.accessibility, fallbackVision: machine.fallbackVision,
-      workPanelLayout: machine.workPanelLayout, workPanelOwnership: machine.workPanelOwnership, parallelWork: machine.parallelWork, pendingReplyLayout: machine.pendingReplyLayout, evidenceSources: machine.evidenceSources,
+      workPanelLayout: machine.workPanelLayout, workPanelOwnership: machine.workPanelOwnership, parallelWork: machine.parallelWork, pendingReplyLayout: machine.pendingReplyLayout, replyDetailsEvidenceList: machine.replyDetailsEvidenceList,
       delegatedWorkHandoff: machine.delegatedWorkHandoff, taskCancellation: machine.taskCancellation, completionReview: machine.completionReview,
       processEmptyLayout: machine.processEmptyLayout, processTiming: machine.processTiming, budgetFailure: machine.budgetFailure, replyRecovery: machine.replyRecovery, agentActivity: machine.agentActivity, manualWakeRetry: machine.manualWakeRetry, streamingFailureRecovery: machine.streamingFailureRecovery, choiceSendMotion: machine.choiceSendMotion, updaterMinimize: machine.updaterMinimize,
       replyDetailsEntry: machine.replyDetailsEntry, verificationPresentation: machine.verificationPresentation,
@@ -210,7 +209,7 @@ export function createReviewPacket({ root, output, artifactRoot, machine }) {
     reviewCriteria: [
       '默认内容能回答任务目标、当前进展和下一步；动作写明去向，主机器人负责对用户传达。',
       '内部 ID、模型机制和原始参数按需披露；状态来自结构化事实，目标与完成结论不得混淆。',
-      '回复详情只展示一份过程时间轴和步骤列表；展开步骤可查看调用参数与返回内容，回复依据和通知方式按事实显示。',
+      '回复详情用纸面卡片展示一份过程时间轴和步骤列表；展开步骤可查看调用参数与返回内容，通知方式按事实显示，不再平铺回复依据。',
       '排版有清晰层级；说明小而轻；无裁切、溢出、过宽导航按钮、重复空字段或字符图标。',
       '对照自动交互证据检查键盘、展开收起、状态过渡和失败恢复；单张截图不能证明动画或性能。',
     ], limits: ['Scripted model cognition; no real provider quality or network timing', 'Source Electron; not an installed RC', 'No full screen-reader or long-duration acceptance'] };

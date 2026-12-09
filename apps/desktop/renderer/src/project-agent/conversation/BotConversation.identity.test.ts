@@ -75,7 +75,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     const { taskWorkspace, matterPane, projectMaterialsTarget } = surfaces;
     const mounted = exports.BotConversation({ workspaceId, ...surfaces, profile: {}, modelControls: { views: {} },
       avatar: { kind: 'generated', color: 'lake' }, i18n: { locale: 'zh-CN', t: (key: string) => key } });
-    assert.equal(mounted.key, workspaceId);
+    assert.equal(mounted.key, `${workspaceId}:0`);
     const canvas = mounted.type(mounted.props);
     assert.equal(canvas.type, component('CanvasProvider'));
     const tree = canvas.props.children;

@@ -85,7 +85,7 @@ function Plan({ open }) {
 function Trace() {
   return <div style={{ minHeight: '100vh', background: 'var(--paper-base)', padding: 24 }}>
     <ReplyDetails row={second} segments={[first, second]} workspaceId="bot" botName="Peer" workIndex={workIndex} i18n={i18n}
-      disclosure={disclosure} onOpenEvidence={() => {}} onOpenWork={() => {}} />
+      disclosure={disclosure} onOpenWork={() => {}} />
   </div>;
 }
 

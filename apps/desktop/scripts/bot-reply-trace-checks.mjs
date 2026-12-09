@@ -143,7 +143,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
     await wide.waitFor();
     assert.equal(await wide.getAttribute('aria-modal'), 'true');
     assert.equal(await wide.locator('.bot-trace-close').count(), 1);
-    assert.equal(await wide.getByRole('button', { name: '全部事件' }).getAttribute('aria-pressed'), 'true');
+    assert.equal(await wide.getByRole('radio', { name: '全部事件' }).getAttribute('aria-checked'), 'true');
     assert.equal(await wide.locator('.bot-trace-burst').count(), 0);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `wide-${theme}.png`) });
     geometry.push({ theme, view: 'wide', ...await inspectTrace(wide.locator('.bot-trace-panel')) });
@@ -171,8 +171,8 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
   await positioned.waitFor();
   assert.equal(await positioned.evaluate(node => node === document.activeElement), true);
   assert.equal(await narrow.getByRole('searchbox').inputValue(), '');
-  assert.equal(await narrow.getByRole('button', { name: '全部事件' }).getAttribute('aria-pressed'), 'true');
-  await narrow.getByRole('button', { name: '概要折叠' }).click();
+  assert.equal(await narrow.getByRole('radio', { name: '全部事件' }).getAttribute('aria-checked'), 'true');
+  await narrow.getByRole('radio', { name: '概要折叠' }).click();
   await narrow.locator('.bot-trace-burst > summary').click();
   await narrow.locator('.bot-trace-target').getByText('.peer-agent/project-runtime/kxt/inbox.jsonl', { exact: true }).waitFor();
   const longStep = narrow.locator('[data-trace-key="tool:fetch-fail"]');
@@ -254,7 +254,9 @@ async function inspectTrace(panel) {
       return Number(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toFixed(2));
     };
     return {
-      width: bounds.width, height: bounds.height, headerHeight: node.querySelector('header').getBoundingClientRect().height,
+      width: bounds.width, height: bounds.height,
+      headerHeight: node.querySelector('.bot-trace-header')?.getBoundingClientRect().height ?? null,
+      cardHeadHeight: node.querySelector('.bot-trace-card-head')?.getBoundingClientRect().height ?? null,
       widths: [node, body, stream].map(element => ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth })),
       rowHeights: visible('.bot-trace-row').map(el => el.getBoundingClientRect().height),
       contrast: { command: contrast('.bot-trace-target'), error: contrast('.bot-trace-error'), timing: contrast('.bot-trace-duration') },
@@ -262,7 +264,11 @@ async function inspectTrace(panel) {
   });
   assert.ok(measured.widths.every(({ scrollWidth, clientWidth }) => scrollWidth <= clientWidth), JSON.stringify(measured));
   assert.ok(measured.rowHeights.every(height => height >= 32 && height <= 44), JSON.stringify(measured));
-  assert.equal(measured.headerHeight, 44);
+  if (measured.headerHeight === null) {
+    assert.ok(measured.cardHeadHeight !== null && measured.cardHeadHeight < 40, JSON.stringify(measured));
+  } else {
+    assert.equal(measured.headerHeight, 48);
+  }
   assert.ok(Object.values(measured.contrast).every(ratio => ratio >= 4.5), JSON.stringify(measured));
   return measured;
 }

@@ -44,6 +44,7 @@ test('an engine switch stays on the active conversation across bot remounts', ()
       useRef: (current: unknown) => ({ current }),
       useState(initial: unknown) {
         if (inContent) return [initial, () => {}];
+        if (initial === 0) return [0, () => {}];
         return [selection, (next: unknown) => {
           selection = typeof next === 'function' ? (next as (value: unknown) => typeof selection)(selection) : next as typeof selection;
         }];
@@ -102,11 +103,11 @@ test('an engine switch stays on the active conversation across bot remounts', ()
 
   const first = render();
   assert.equal(first.props?.activeConversationId, 'live');
-  assert.equal(first.key, 'live');
+  assert.equal(first.key, 'live:0');
   selection = undefined;
   const remounted = render();
   assert.equal(remounted.props?.activeConversationId, 'live', 'switching bots remounts onto the active conversation');
-  assert.equal(remounted.key, 'live');
+  assert.equal(remounted.key, 'live:0');
 
   inContent = true;
   assert.equal(typeof remounted.type, 'function');
@@ -131,9 +132,9 @@ test('an engine switch stays on the active conversation across bot remounts', ()
   links[0].props?.onOpen?.('root');
   const original = render();
   assert.equal(original.props?.activeConversationId, undefined, 'viewing the archived root is temporary');
-  assert.equal(original.key, 'peer-dev');
+  assert.equal(original.key, 'peer-dev:0');
   links[0].props?.onOpen?.('live');
   const returned = render();
   assert.equal(returned.props?.activeConversationId, 'live');
-  assert.equal(returned.key, 'live');
+  assert.equal(returned.key, 'live:0');
 });

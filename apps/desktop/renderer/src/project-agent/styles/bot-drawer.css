@@ -185,6 +185,12 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   scrollbar-gutter: stable;
 }
 
+/* Reply details sit on the paper canvas so the first card starts 12px under the 48px bar. */
+.bot-detail-content:has(.bot-reply-details) {
+  padding: 12px 12px 18px;
+  background: var(--paper-base);
+}
+
 .bot-drawer-bar {
   display: flex;
   align-items: center;

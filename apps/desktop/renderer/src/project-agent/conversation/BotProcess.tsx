@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, 
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { ProjectAgentToolPreview } from '@peer-agent/protocol';
 import { Overlay } from '../../app/components/Overlay';
+import { ChoiceStrip } from '../../ui/forms/ChoiceStrip';
 import { PeerIcon } from '../../ui/icons';
 import { toolPreviewText } from '../drawer/agentProcess';
 import type { ConversationDisplayRow } from '../state/botConversationState';
@@ -58,7 +59,7 @@ export function BotProcess({ row, segments, earlier = false, onLoadEarlier, botN
       : trace.phase === 'error' || trace.steps.some(step => step.failed) ? i18n.t('projectAgent.trace.issues')
         : i18n.t('projectAgent.process.done');
   const panel = { trace, marks: stitched.marks, earlier, onLoadEarlier, botName, running, status, i18n, disclosure, filter, setFilter, query, setQuery };
-  if (!hasProcess) return <TraceHeader {...panel} />;
+  if (!hasProcess) return <section className="bot-trace-card bot-trace-overview-card"><TraceHeader {...panel} /></section>;
   return <>
     <TracePanel {...panel} onExpand={() => setWide(true)} expandRef={trigger} />
     {wide ? <Overlay ariaLabel={i18n.t('projectAgent.trace.wideTitle')} panelClassName="bot-trace-dialog" backdropClassName="bot-trace-backdrop"
@@ -92,7 +93,8 @@ function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, ex
   const meta = [trace.toolCount ? i18n.t('projectAgent.trace.steps', { count: trace.toolCount }) : '',
     trace.total !== undefined ? traceDuration(trace.total) : ''].filter(Boolean).join(' · ');
   const issue = trace.phase === 'error' || trace.phase === 'stopped' || trace.steps.some(step => step.failed);
-  return <header className="bot-trace-header">
+  const Tag = wide ? 'header' : 'div';
+  return <Tag className={wide ? 'bot-trace-header' : 'bot-trace-card-head'}>
     <div className="bot-trace-heading">
       <span className="bot-trace-status" data-state={issue ? 'issue' : running ? 'running' : 'done'} title={status}>
         <TracePulse active={running} /><span>{status}</span>
@@ -106,7 +108,7 @@ function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, ex
     </button> : null}
     {onClose ? <button type="button" className="bot-trace-close" aria-label={i18n.t('projectAgent.trace.closeWide')}
       onClick={onClose}><PeerIcon name="close" size={15} /></button> : null}
-  </header>;
+  </Tag>;
 }
 
 export function TracePulse({ active }: { readonly active: boolean }) {
@@ -158,22 +160,33 @@ function TracePanel(props: TraceControls) {
     i18n.t('projectAgent.trace.commands', { count: counts[2] }),
     i18n.t('projectAgent.trace.thoughts', { count: counts[3] }),
   ];
+  const showWaterfall = trace.total !== undefined || trace.modelTime !== undefined || trace.toolTime !== undefined;
+  const facts = counts[0] ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
+    {FILTERS.map((item, index) => index === 0 || counts[index] > 0 ? <button type="button" key={item}
+      data-filter={item} aria-pressed={item === filter} onClick={() => { select(null); setFilter(item); }}>{labels[index]}</button> : null)}
+  </div> : null;
   return <section className="bot-turn-process bot-trace-panel" aria-label={i18n.t('projectAgent.process.heading')}>
-    <TraceHeader {...props} />
+    {wide ? <TraceHeader {...props} /> : null}
     <div className="bot-trace-body" ref={stream}>
       {earlier && onLoadEarlier ? <button type="button" className="bot-trace-earlier" onClick={onLoadEarlier}>{i18n.t('projectAgent.trace.loadEarlier')}</button> : null}
-      {counts[0] ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
-        {FILTERS.map((item, index) => index === 0 || counts[index] > 0 ? <button type="button" key={item}
-          data-filter={item} aria-pressed={item === filter} onClick={() => { select(null); setFilter(item); }}>{labels[index]}</button> : null)}
-      </div> : null}
-      <TraceWaterfall trace={trace} i18n={i18n} selected={selected?.id} onSelect={selectStep} />
+      {!wide || showWaterfall || facts ? <section className="bot-trace-card bot-trace-overview-card">
+        {wide ? null : <TraceHeader {...props} />}
+        <TraceWaterfall trace={trace} i18n={i18n} selected={selected?.id} onSelect={selectStep} />
+        {facts}
+      </section> : null}
+      <section className="bot-trace-card bot-trace-steps-card">
       {counts[0] >= 4 || query ? <div className="bot-trace-toolbar">
-        <input type="search" value={query} aria-label={i18n.t('projectAgent.trace.search')} placeholder={i18n.t('projectAgent.trace.search')}
-          onChange={event => { select(null); setQuery(event.target.value); }} />
-        <div role="group" aria-label={i18n.t('projectAgent.trace.view')}>
-          <button type="button" aria-pressed={!full} onClick={() => { select(null); setFull(false); }}>{i18n.t('projectAgent.trace.summary')}</button>
-          <button type="button" aria-pressed={full} onClick={() => setFull(true)}>{i18n.t('projectAgent.trace.full')}</button>
-        </div>
+        <label className="bot-trace-search">
+          <PeerIcon name="search" size={13} />
+          <input type="search" value={query} aria-label={i18n.t('projectAgent.trace.search')} placeholder={i18n.t('projectAgent.trace.search')}
+            onChange={event => { select(null); setQuery(event.target.value); }} />
+        </label>
+        <ChoiceStrip kind="radio" className="bot-trace-modes" itemClassName="bot-trace-mode" label={i18n.t('projectAgent.trace.view')}
+          value={full ? 'full' : 'summary'} onChange={value => { if (value === 'summary') select(null); setFull(value === 'full'); }}
+          options={[
+            { value: 'summary', label: i18n.t('projectAgent.trace.summary') },
+            { value: 'full', label: i18n.t('projectAgent.trace.full') },
+          ]} />
       </div> : null}
       {rows.length ? <div className="bot-trace-stream">{(() => {
         const shown = new Set<number>();
@@ -199,6 +212,7 @@ function TracePanel(props: TraceControls) {
       })()}</div>
         : <p className="bot-trace-note">{i18n.t(filter !== 'all' || query ? 'projectAgent.trace.empty'
           : props.running ? 'projectAgent.process.awaitingContent' : 'projectAgent.trace.noSteps')}</p>}
+      </section>
     </div>
   </section>;
 }
