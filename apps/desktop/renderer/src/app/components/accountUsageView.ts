@@ -1,4 +1,5 @@
-import type { LlmSubscriptionQuota } from '@peer-agent/protocol';
+import type { LlmSubscriptionQuota, UsageQuotaChannel } from '@peer-agent/protocol';
+import { describeQuotaChannel } from './accountUsagePresentation.ts';
 import { formatQuotaLine } from './llmSubscriptionQuota.ts';
 
 export function accountUsageLines(quota: LlmSubscriptionQuota | undefined, zh: boolean): string[] {
@@ -46,4 +47,18 @@ export function accountUsageLines(quota: LlmSubscriptionQuota | undefined, zh: b
     lines.push(local.note);
   }
   return lines;
+}
+
+export function accountUsageChannelLines(channel: UsageQuotaChannel, zh: boolean, now = Date.now(), name?: string): string[] {
+  const described = describeQuotaChannel(channel, zh, now, name);
+  if (!described) return [];
+  const { card, view } = described;
+  return [
+    view.summary,
+    card.planTier ?? '',
+    view.staleNote ?? '',
+    view.credits ? `${view.credits.label} ${view.credits.value}` : '',
+    view.credits?.detail ?? '',
+    ...view.rows.map(row => [row.label, row.valueText, row.resetText].filter(Boolean).join(' ')),
+  ].filter(Boolean);
 }

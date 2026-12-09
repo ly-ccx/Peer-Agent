@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { usageMoney, usageNumber, usageTime, usageWindow, usageWindows, usageScope, usageSource, usageAuth, usageDimension, usageFailure } from './accountUsagePresentation.ts';
+import { describeQuotaChannel, usageMoney, usageNumber, usageTime, usageWindow, usageWindows, usageScope, usageSource, usageAuth, usageDimension, usageFailure } from './accountUsagePresentation.ts';
 
 for (const zh of [true, false]) {
   const lang = zh ? 'zh' : 'en';
@@ -38,4 +38,18 @@ test('presentation/legacy/oauth-no-duplicate-window', () => {
   assert.equal(usageWindows({ success: true, usedPercent: 20 }).length, 1);
   assert.equal(usageWindows({ success: true, usedPercent: 20, windows: [{ id: 'w' }] }).length, 1);
   assert.equal(usageWindows({ success: false }).length, 0);
+});
+
+test('presentation/quota-channel/credits-and-plan', () => {
+  const now = Date.parse('2026-12-07T00:00:00.000Z');
+  const described = describeQuotaChannel({
+    channelId: 'openai', sourceKind: 'provider', planTier: 'Pro', freshness: 'fresh',
+    credits: { hasCredits: true, unlimited: false, balance: 4739, resetTokensRemaining: 2 },
+    windows: [{ id: 'weekly', kind: 'weekly', remainingPercent: 0, resetsAt: new Date(now + 30 * 60 * 60 * 1000).toISOString() }],
+  }, true, now, 'ChatGPT 订阅');
+  assert.equal(described?.card.planTier, 'Pro');
+  assert.equal(described?.card.tone, 'warn');
+  assert.match(described?.view.summary ?? '', /每周已用完 · 仍有 4,739 积分可用/);
+  assert.equal(described?.view.credits?.value, '4,739');
+  assert.equal(described?.view.rows.some(row => row.label === 'credits'), false);
 });

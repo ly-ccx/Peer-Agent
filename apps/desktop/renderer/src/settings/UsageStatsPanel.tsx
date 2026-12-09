@@ -6,7 +6,8 @@ import { Overlay } from '../app/components/Overlay';
 import { Dropdown } from '../app/components/Dropdown';
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
 import { QuotaChannelGrid } from '../project-agent/usage/QuotaChannelCard';
-import { groupQuotaEntriesByChannel } from '../project-agent/usage/groupQuotaEntriesByChannel';
+import { QuotaChannelBrandIcon } from '../project-agent/usage/QuotaChannelBrandIcon';
+import { groupQuotaEntriesByChannel, presentQuotaChannel } from '../project-agent/usage/groupQuotaEntriesByChannel';
 import { formatCurrencyTotals, formatTokens } from '../project-agent/usage/usageQuotaModel';
 import { Switch } from '../ui/boolean-controls/Switch';
 import { PeerIcon } from '../ui/icons';
@@ -132,9 +133,14 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   const visibleIds = new Set(visibleChannels.map(provider => provider.groupId || provider.id));
   const official = data.official.filter(account => visibleIds.has(account.groupId));
   const quotaProjection = groupQuotaEntriesByChannel(official, {
-    loading: data.officialPending && official.length === 0,
-    refreshFailed: data.officialFailed && official.length === 0,
+    loading: data.officialPending && official.length === 0 && !data.runtimeSnapshot,
+    refreshFailed: data.officialFailed && official.length === 0 && !data.runtimeSnapshot,
+    runtimeSnapshot: group ? undefined : data.runtimeSnapshot,
+    suppressRuntimeCodex: data.channels.some(provider => provider.authMethod === 'oauth_chatgpt'),
   });
+  const activeQuotaCards = quotaProjection.cards.filter(card => card.freshness !== 'unavailable');
+  const offlineQuotaCards = quotaProjection.cards.filter(card => card.freshness === 'unavailable');
+  const focusedOffline = offlineQuotaCards.find(card => card.id === quotaFocus);
   useEffect(() => {
     if (quotaFocus && !quotaProjection.cards.some(card => card.id === quotaFocus)) setQuotaFocus(undefined);
   }, [quotaFocus, quotaProjection.cards]);
@@ -210,16 +216,34 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
           <PeerIcon name="chevronLeft" size={12} />{i18n.t('projectAgent.usageQuota.backOverview')}
         </button>}
       </div>
-      {quotaProjection.cards.length > 0
-        ? <QuotaChannelGrid cards={quotaProjection.cards} expandedId={quotaFocus} onSelect={setQuotaFocus} t={i18n.t} locale={i18n.locale} />
-        : quotaProjection.state === 'loading'
-          ? <p className="usage-quiet" role="status">{i18n.t('projectAgent.usageQuota.loadingQuotas')}</p>
-          : quotaProjection.state === 'refresh_failed'
-            ? <p className="usage-quiet" role="status">{zh ? '部分官方数据读取失败，可再次刷新。' : 'Some official data could not be read. Refresh to retry.'}</p>
-            : <div className="usage-summary-meters">
-              <button type="button" className="usage-text-action" onClick={() => setTab('engine')}>{zh ? '查看订阅配额' : 'View subscription quotas'}<PeerIcon name="chevronRight" size={11} /></button>
-              <button type="button" className="usage-text-action" onClick={() => setTab('channel')}>{zh ? '查看渠道预算' : 'View channel budgets'}<PeerIcon name="chevronRight" size={11} /></button>
-            </div>}
+      {focusedOffline
+        ? <div className="quota-offline-panel" role="status">
+          <QuotaChannelBrandIcon channelId={focusedOffline.channelId} providerName={focusedOffline.name} />
+          <p>{presentQuotaChannel(focusedOffline, i18n.t, i18n.locale, Date.now(), true).summary}</p>
+          <button type="button" onClick={data.refresh}>{zh ? '重新检测' : 'Check again'}</button>
+        </div>
+        : activeQuotaCards.length > 0
+          ? <QuotaChannelGrid cards={activeQuotaCards} expandedId={quotaFocus} onSelect={setQuotaFocus} t={i18n.t} locale={i18n.locale} />
+          : quotaProjection.state === 'loading'
+            ? <p className="usage-quiet" role="status">{i18n.t('projectAgent.usageQuota.loadingQuotas')}</p>
+            : quotaProjection.state === 'refresh_failed'
+              ? <p className="usage-quiet" role="status">{zh ? '部分官方数据读取失败，可再次刷新。' : 'Some official data could not be read. Refresh to retry.'}</p>
+              : <div className="usage-summary-meters">
+                <button type="button" className="usage-text-action" onClick={() => setTab('engine')}>{zh ? '查看订阅配额' : 'View subscription quotas'}<PeerIcon name="chevronRight" size={11} /></button>
+                <button type="button" className="usage-text-action" onClick={() => setTab('channel')}>{zh ? '查看渠道预算' : 'View channel budgets'}<PeerIcon name="chevronRight" size={11} /></button>
+              </div>}
+      {!focusedOffline && offlineQuotaCards.length > 0 && <div className="quota-offline-list">
+        <p>{zh ? '本机引擎' : 'Local engines'}</p>
+        {offlineQuotaCards.map(card => {
+          const view = presentQuotaChannel(card, i18n.t, i18n.locale, Date.now());
+          return <button key={card.id} type="button" className="quota-offline-row"
+            data-channel-id={card.channelId} data-freshness={card.freshness} onClick={() => setQuotaFocus(card.id)}>
+            <QuotaChannelBrandIcon channelId={card.channelId} providerName={card.name} size="nav" />
+            <span>{card.name}</span>
+            <small>{view.navSummary}</small>
+          </button>;
+        })}
+      </div>}
     </section>
     <Overview zh={zh} totals={activity?.totals} />
     {activity && Object.keys(activity.unverifiedLocal ?? {}).length > 0 && <p className="usage-quiet">

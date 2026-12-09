@@ -306,7 +306,8 @@
 .usage-quota-modal [data-tone="ok"] { --usage-tone: var(--state-success); }
 .usage-quota-modal [data-tone="warn"] { --usage-tone: var(--state-warning); }
 .usage-quota-modal [data-tone="danger"] { --usage-tone: var(--state-danger); }
-.usage-quota-modal :is([data-tone="ok"], [data-tone="warn"], [data-tone="danger"]) {
+.usage-quota-modal [data-tone="muted"] { --usage-tone: var(--graphite-fade); }
+.usage-quota-modal :is([data-tone="ok"], [data-tone="warn"], [data-tone="danger"], [data-tone="muted"]) {
   --usage-tone-ink: color-mix(in srgb, var(--usage-tone) 65%, var(--graphite-base));
 }
 .usage-quota-modal [data-series="peer"] { --usage-series: var(--azure-seal); }
@@ -736,8 +737,6 @@
 }
 
 .usage-quota-refresh > span { display: inline-flex; }
-
-.usage-quota-nav-row > .quota-channel-dot { margin-inline: 6px; }
 
 .usage-quota-grid:focus-visible {
   outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);

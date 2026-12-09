@@ -6,6 +6,7 @@ import { PeerIcon, type PeerIconName } from '../../ui/icons/PeerIcon';
 import { readLocalUsageLogsOptIn, useLocalUsageLogsOptIn, writeLocalUsageLogsOptIn } from '../../settings/unifiedUsage';
 import { UsageActivityChart, type UsageMetric } from './UsageActivityChart';
 import { QuotaChannelGrid } from './QuotaChannelCard';
+import { QuotaChannelBrandIcon } from './QuotaChannelBrandIcon';
 import { groupQuotaEntriesByChannel, presentQuotaChannel } from './groupQuotaEntriesByChannel';
 import {
   activeDays, activitySources, activityTotals, currencyAmounts, formatCurrencyTotals, formatTokens,
@@ -58,10 +59,15 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
   const items = quotaItems(accounts.channels, now);
   const projection = groupQuotaEntriesByChannel(accounts.channels, {
     now,
-    loading: Boolean((read.loading || accounts.loading) && accounts.channels.length === 0),
+    loading: Boolean((read.loading || accounts.loading) && accounts.channels.length === 0 && !snapshot),
     refreshFailed: Boolean(read.error && !snapshot && accounts.channels.length === 0),
+    runtimeSnapshot: snapshot,
+    suppressRuntimeCodex: providers.some(provider => provider.authMethod === 'oauth_chatgpt'),
   });
   const cards = projection.cards;
+  const activeCards = cards.filter(card => card.freshness !== 'unavailable');
+  const offlineCards = cards.filter(card => card.freshness === 'unavailable');
+  const runtimeCount = activeCards.filter(card => card.sourceKind === 'runtime').length;
   const selectedCard = selection.startsWith('channel:')
     ? cards.find(card => selection === `channel:${card.id}`) : undefined;
   const selectedEngine = activitySources.find(source => selection === `engine:${source}`);
@@ -147,7 +153,12 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
     ? t('projectAgent.usageQuota.drillHint')
     : selectedEngine
       ? undefined
-      : t('projectAgent.usageQuota.channelHint', { count: cards.length });
+      : t('projectAgent.usageQuota.channelHint', {
+        count: activeCards.length,
+        engines: runtimeCount > 0
+          ? (isZh ? `（含 ${runtimeCount} 个本机引擎）` : ` (${runtimeCount} local engines)`)
+          : (isZh ? ' ' : ''),
+      });
 
   return <Overlay
     ariaLabel={t('projectAgent.usageQuota.title')}
@@ -184,17 +195,32 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
               <span className="usage-quota-nav-meta"><strong>{names.overview}</strong></span>
             </button>
             <p>{t('projectAgent.usageQuota.channelSection')}</p>
-            {cards.map(card => {
+            {activeCards.map(card => {
               const view = presentQuotaChannel(card, t, locale, now, false);
               return <button key={card.id} className="usage-quota-nav-row" type="button" data-tone={card.tone}
+                data-channel-id={card.channelId} data-source-kind={card.sourceKind}
                 aria-pressed={selection === `channel:${card.id}`} onClick={() => setSelection(`channel:${card.id}`)}
-                title={[card.name, view.summary, view.metricText].filter(Boolean).join(' · ')}>
-                <i className="quota-channel-dot" data-tone={card.tone} aria-hidden="true" />
+                title={[card.name, view.navSummary, view.metricText].filter(Boolean).join(' · ')}>
+                <QuotaChannelBrandIcon channelId={card.channelId} providerName={card.name} size="nav" />
                 <span className="usage-quota-nav-meta">
-                  <strong>{card.name}</strong>
-                  <small>{view.summary}</small>
+                  <strong>{card.name}{card.planTier ? <span className="quota-plan-tier"> · {card.planTier}</span> : null}</strong>
+                  <small>{view.navSummary}</small>
                 </span>
                 <span className="usage-quota-nav-value" data-tone={card.tone}>{view.metricText}</span>
+              </button>;
+            })}
+            {offlineCards.length > 0 && <p>{isZh ? '本机引擎' : 'Local engines'}</p>}
+            {offlineCards.map(card => {
+              const view = presentQuotaChannel(card, t, locale, now, false);
+              return <button key={card.id} className="usage-quota-nav-row" type="button" data-tone={card.tone}
+                data-channel-id={card.channelId} data-freshness={card.freshness}
+                aria-pressed={selection === `channel:${card.id}`} onClick={() => setSelection(`channel:${card.id}`)}
+                title={[card.name, view.navSummary].filter(Boolean).join(' · ')}>
+                <QuotaChannelBrandIcon channelId={card.channelId} providerName={card.name} size="nav" />
+                <span className="usage-quota-nav-meta">
+                  <strong>{card.name}</strong>
+                  <small>{view.navSummary}</small>
+                </span>
               </button>;
             })}
             {extraEngines.map(source => <button key={source} className="usage-quota-nav-row" type="button"
@@ -232,8 +258,14 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
             </button>
           </header>
           <div className="usage-quota-upper">
-            {cards.length > 0 && (selection === 'overview' || selectedCard) && <QuotaChannelGrid
-              cards={cards} expandedId={selectedCard?.id} onSelect={id => setSelection(`channel:${id}`)} t={t} locale={locale} />}
+            {activeCards.length > 0 && (selection === 'overview' || (selectedCard && selectedCard.freshness !== 'unavailable')) && <QuotaChannelGrid
+              cards={activeCards} expandedId={selectedCard?.freshness === 'unavailable' ? undefined : selectedCard?.id}
+              onSelect={id => setSelection(`channel:${id}`)} t={t} locale={locale} />}
+            {selectedCard?.freshness === 'unavailable' && <div className="quota-offline-panel" role="status">
+              <QuotaChannelBrandIcon channelId={selectedCard.channelId} providerName={selectedCard.name} />
+              <p>{presentQuotaChannel(selectedCard, t, locale, now, true).summary}</p>
+              <button type="button" onClick={() => { if (!loading) refresh(); }}>{isZh ? '重新检测' : 'Check again'}</button>
+            </div>}
             {projection.state === 'loading' && cards.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.loadingQuotas')}</p>}
             {projection.state === 'empty' && !loading && failures.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.emptyQuotas')}</p>}
             {projection.state === 'refresh_failed' && cards.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.stale')}</p>}

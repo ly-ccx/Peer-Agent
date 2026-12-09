@@ -25,7 +25,7 @@
   gap: 10px;
   min-width: 0;
   padding: 12px 14px;
-  border: 1px solid var(--chrome-hairline);
+  border: 0;
   border-radius: var(--ui-radius-inset);
   background: var(--usage-card, var(--paper-raised));
   color: var(--graphite-base);
@@ -35,7 +35,6 @@
 
 .quota-channel-card:hover {
   background: var(--chrome-hover);
-  border-color: var(--chrome-hairline-strong);
 }
 
 .quota-channel-card[data-tone='ok'] { --quota-tone: var(--state-success); }
@@ -53,6 +52,14 @@
 
 .quota-channel-identity {
   display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quota-channel-copy {
+  display: flex;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
@@ -60,25 +67,54 @@
 
 .quota-channel-name-row {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  align-items: baseline;
+  flex-wrap: nowrap;
+  gap: 0;
   min-width: 0;
 }
 
-.quota-channel-dot {
-  width: 7px;
-  height: 7px;
+.quota-brand-badge {
+  display: grid;
+  place-items: center;
   flex: none;
-  border-radius: var(--ui-radius-pill);
-  background: var(--graphite-fade);
+  width: 24px;
+  height: 24px;
+  overflow: hidden;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-raised);
+  box-shadow: inset 0 0 0 1px var(--chrome-hairline);
+  color: var(--graphite-base);
 }
 
-.quota-channel-dot[data-tone='ok'],
-.quota-channel-card[data-tone='ok'] > .quota-channel-top .quota-channel-dot { background: var(--state-success); }
-.quota-channel-dot[data-tone='warn'],
-.quota-channel-card[data-tone='warn'] > .quota-channel-top .quota-channel-dot { background: var(--state-warning); }
-.quota-channel-dot[data-tone='danger'],
-.quota-channel-card[data-tone='danger'] > .quota-channel-top .quota-channel-dot { background: var(--state-danger); }
+.quota-brand-badge[data-size='nav'] {
+  width: 22px;
+  height: 22px;
+}
+
+.quota-brand-badge .llm-brand-icon {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.quota-brand-badge .llm-brand-icon img,
+.quota-brand-badge .provider-brand-vector {
+  width: 16px;
+  height: 16px;
+}
+
+.quota-plan-tier {
+  flex: none;
+  color: var(--graphite-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.quota-stale-note {
+  color: var(--state-warning);
+}
 
 .quota-channel-name,
 .quota-channel-summary,
@@ -89,6 +125,7 @@
 }
 
 .quota-channel-name {
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
 }
@@ -126,8 +163,10 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--chrome-hairline);
+}
+
+.quota-channel-bar[data-empty='true'] {
+  background: transparent;
 }
 
 .quota-channel-sub {
@@ -182,6 +221,77 @@
 .quota-channel-more {
   color: var(--graphite-soft);
   font-size: 11px;
+}
+
+.quota-credits {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+}
+
+.quota-credits-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quota-credits strong {
+  font-variant-numeric: tabular-nums;
+  color: var(--graphite-base);
+  font-weight: 600;
+}
+
+.quota-credits-detail {
+  grid-column: 1 / -1;
+  color: var(--graphite-fade);
+  font-size: 10.5px;
+}
+
+.quota-offline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.quota-offline-list > p,
+.quota-offline-panel p {
+  margin: 0;
+}
+
+.quota-offline-list > p {
+  color: var(--graphite-fade);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.quota-offline-row,
+.quota-offline-panel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-soft);
+  text-align: start;
+}
+
+.quota-offline-panel {
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 8px 0 4px;
+}
+
+.quota-offline-panel button {
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--chrome-hover);
+  color: var(--graphite-base);
 }
 
 .usage-channel-section {

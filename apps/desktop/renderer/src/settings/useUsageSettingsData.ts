@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { LlmProviderConfigView, RuntimeKind, UnifiedUsageQuery } from '@peer-agent/protocol';
+import type { LlmProviderConfigView, RuntimeKind, UnifiedUsageQuery, UnifiedUsageSnapshot } from '@peer-agent/protocol';
 import { accountUsageViewIdentity } from '../app/components/accountUsageIdentity';
 import { useChannelSpendBudgets } from '../app/hooks/useChannelSpendBudgets';
 import { clientApi } from '../clientApi';
@@ -25,6 +25,7 @@ export function useUsageSettingsData(window: UnifiedUsageQuery['window'], runtim
   const [directoryFailed, setDirectoryFailed] = useState(false);
   const [revision, setRevision] = useState(0);
   const [refreshSequence, setRefreshSequence] = useState(0);
+  const [runtimeSnapshot, setRuntimeSnapshot] = useState<UnifiedUsageSnapshot | undefined>();
   const officialTicket = useRef(0);
   const officialLock = useRef(false);
   const channels = [...groupUsageChannels(providers).values()];
@@ -37,6 +38,17 @@ export function useUsageSettingsData(window: UnifiedUsageQuery['window'], runtim
   const identity = JSON.stringify([revision, accountUsageViewIdentity(channels.find(channel =>
     (channel.groupId || channel.id) === group))]);
   const { read } = useUnifiedUsage(query, identity, true, refreshSequence);
+  useEffect(() => {
+    let cancelled = false;
+    void clientApi.usageGetSnapshot({
+      timezone, includeLocalLedger: false, refreshRuntime: true, forceRefresh: refreshSequence > 0,
+    }).then(snapshot => {
+      if (!cancelled) setRuntimeSnapshot(snapshot);
+    }).catch(() => {
+      if (!cancelled && refreshSequence === 0) setRuntimeSnapshot(undefined);
+    });
+    return () => { cancelled = true; };
+  }, [timezone, refreshSequence]);
   const { read: month } = useUnifiedUsage({ ...query, window: 'monthly', localLogs: [] }, identity,
     includeMonth && window !== 'monthly', refreshSequence);
 
@@ -112,6 +124,7 @@ export function useUsageSettingsData(window: UnifiedUsageQuery['window'], runtim
   return {
     read, query, identity, month: window === 'monthly' ? read.snapshot?.activity : month.snapshot?.activity,
     bots, providers, channels, budgets, reloadBudget, directoryFailed, official: currentOfficial, officialFailed, officialPending,
+    runtimeSnapshot,
     refresh: () => {
       setRefreshSequence(value => value + 1);
       const ids = channels.filter(provider => provider.spendBudget?.enabled || provider.apiKeyConfigured
