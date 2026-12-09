@@ -1,5 +1,5 @@
 .bot-trace-panel { min-width: 0; color: var(--graphite-base); font-size: 12px; }
-.bot-trace-header { min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 4px; padding: 0 12px 0 14px; border-bottom: 1px solid var(--chrome-hairline); }
+.bot-trace-header { min-width: 0; box-sizing: border-box; display: flex; align-items: center; flex: none; height: var(--shell-card-header-height); min-height: var(--shell-card-header-height); max-height: var(--shell-card-header-height); gap: 4px; padding: 0 12px 0 14px; overflow: hidden; border-bottom: 1px solid var(--chrome-hairline); }
 .bot-trace-heading { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
 .bot-trace-heading :is(strong, h2) { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
 .bot-trace-heading-meta { flex: none; white-space: nowrap; font-size: 11px; color: var(--graphite-soft); }

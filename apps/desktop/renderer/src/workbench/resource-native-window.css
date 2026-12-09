@@ -1,6 +1,6 @@
 body:has(.resource-native-shell) { min-width: 0; min-height: 0; }
 .resource-native-shell { height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: var(--space-3); color: var(--graphite-base); background: var(--chrome-canvas, var(--paper-sheet)); }
-.resource-native-header { display: flex; align-items: center; gap: var(--space-2); flex: none; padding: var(--space-2); border-bottom: 1px solid var(--chrome-hairline); }
+.resource-native-header { display: flex; align-items: center; box-sizing: border-box; gap: var(--space-2); flex: none; height: var(--shell-card-header-height); min-height: var(--shell-card-header-height); max-height: var(--shell-card-header-height); padding: 0 var(--space-2); overflow: hidden; border-bottom: 1px solid var(--chrome-hairline); }
 .resource-native-header h1 { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--ui-font-body); margin: 0; }
 .resource-native-header .resource-native-icon { width: var(--space-8); height: var(--space-8); padding: var(--space-2); flex: none; background: transparent; border: 0; border-radius: var(--ui-radius-control); }
 .resource-native-header .resource-native-icon:hover { background: var(--ui-surface-hover); }

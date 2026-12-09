@@ -159,10 +159,14 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
+  box-sizing: border-box;
   gap: 4px;
-  height: 46px;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
   padding: 0 12px 0 14px;
-  border-bottom: 1px solid var(--ui-border-subtle);
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
 }
 .bot-work-panel-heading, .bot-work-panel-head-actions { display: flex; align-items: center; min-width: 0; gap: 8px; }
 .bot-work-panel-head-actions { flex: none; gap: 4px; }

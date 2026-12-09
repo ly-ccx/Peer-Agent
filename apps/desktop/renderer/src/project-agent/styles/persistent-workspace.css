@@ -279,8 +279,16 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   background: var(--paper-sheet);
 }
 .ws-work-directory > header {
-  flex-wrap: wrap;
-  padding-block: var(--space-2);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  padding-block: 0;
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
 }
 .ws-work-directory h2 {
   margin: 0;
@@ -419,9 +427,14 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   border-bottom: 1px solid var(--chrome-hairline);
 }
 .ws-group-top {
-  height: 54px;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
   -webkit-app-region: drag;
 }
 .ws-group-top button {
@@ -527,12 +540,24 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   margin: 8px 8px 8px 0;
   overflow: hidden;
 }
+html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .ws-matter {
+  margin: 0 0 0 var(--bot-float-gap);
+}
+.bot-shell.is-sidebar-collapsed > .ws-matter {
+  margin: 38px 8px 8px 0;
+}
 .ws-matter[data-full='true'] {
   flex: 1;
 }
 .ws-matter > header {
-  padding: 8px 12px;
-  min-height: 50px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  padding: 0 12px;
+  overflow: hidden;
   border-bottom: 1px solid var(--chrome-hairline);
 }
 .ws-matter .matter-detail {

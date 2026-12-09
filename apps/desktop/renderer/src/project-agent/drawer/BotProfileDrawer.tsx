@@ -303,12 +303,12 @@ export function BotProfileDrawer({
     : memory.tab === 'timeline' ? i18n.t('projectAgent.drawer.leaseTimeline') : null;
   const settingsTab = utilityTitle ? undefined : TABS.find(tab => tab === memory.tab) ?? 'general';
   const selectTab = (tab: DrawerSettingsTab) => {
-    if (tab !== memory.tab && bodyRef.current) bodyRef.current.scrollTop = 0;
+    const scroller = bodyRef.current?.querySelector<HTMLElement>(':scope > .bot-detail-content');
+    if (tab !== memory.tab && scroller) scroller.scrollTop = 0;
     onMemory({ ...memory, open: true, tab, sessionId: null, objectiveId: undefined });
   };
   const body = (requestClose = close) => (
     <div className="bot-drawer-body" ref={bodyRef}>
-      <div className="bot-detail-content">
       <div className={`bot-drawer-chrome${!inspect ? ' bot-drawer-chrome--bar' : ''}`} hidden={embedded && !!inspect?.replyId && !inspect.evidence}>
         {!embedded && inspect ? <header className="bot-drawer-head">
           <p>{i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess')}</p>
@@ -321,11 +321,7 @@ export function BotProfileDrawer({
             <PeerIcon name="close" size={16} />
           </button>
         </header> : null}
-        {inspect && (inspect.evidence || !inspect.replyId) && !workspace?.detailParent ? (
-          <button className="bot-inspect-back" type="button" onClick={onCloseInspect}>
-            {i18n.t(inspect.replyId ? 'projectAgent.chat.context.back' : 'projectAgent.drawer.inspectBack')}
-          </button>
-        ) : !inspect ? (
+        {!inspect ? (
           <div className="bot-drawer-bar">
             {utilityTitle ? <h2 className="bot-drawer-watch-title">{utilityTitle}</h2> : <BotDrawerSegments
               workspaceId={workspaceId}
@@ -347,6 +343,12 @@ export function BotProfileDrawer({
           </div>
         ) : null}
       </div>
+      <div className="bot-detail-content">
+      {inspect && (inspect.evidence || !inspect.replyId) && !workspace?.detailParent ? (
+        <button className="bot-inspect-back" type="button" onClick={onCloseInspect}>
+          {i18n.t(inspect.replyId ? 'projectAgent.chat.context.back' : 'projectAgent.drawer.inspectBack')}
+        </button>
+      ) : null}
       {inspect?.evidence ? <EvidenceView evidence={inspect.evidence} i18n={i18n} workspaceId={workspaceId} fromDetail={workspace?.detail?.target} /> : null}
       {inspect?.rounds ? <AgentProcessView rounds={inspect.rounds} i18n={i18n} /> : null}
       {inspect?.replyId ? <div className="bot-reply-details-slot" hidden={Boolean(inspect.evidence)} ref={onReplyDetailsTarget} /> : null}

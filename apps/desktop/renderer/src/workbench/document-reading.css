@@ -11,11 +11,15 @@
   display: flex;
   flex: none;
   align-items: center;
-  height: 40px;
+  box-sizing: border-box;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
   min-width: 0;
   padding: 0 14px;
   gap: var(--space-2);
-  border-bottom: 1px solid var(--ui-border-subtle);
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
   background: var(--paper-sheet);
 }
 .resource-document-modes {

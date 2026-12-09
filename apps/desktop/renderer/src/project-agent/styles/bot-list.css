@@ -957,9 +957,12 @@
   gap: 10px;
   align-items: center;
   flex: none;
-  height: 46px;
-  min-height: 46px;
+  box-sizing: border-box;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
   padding: 0 27px;
+  overflow: hidden;
   background: transparent;
   border-bottom: 1px solid var(--chrome-hairline);
   -webkit-app-region: drag;

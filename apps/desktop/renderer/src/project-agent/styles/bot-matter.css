@@ -71,11 +71,15 @@
 }
 .matter-text-button:hover { text-decoration: underline; }
 .bot-main-head.is-matter {
-  height: 44px;
-  min-height: 44px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
   padding-inline: 14px;
   background: var(--ui-surface-panel);
-  border-color: var(--ui-border-subtle);
+  border-bottom: 1px solid var(--chrome-hairline);
 }
 .bot-main-head.is-matter .bot-work-panel-header-slot { display: flex; }
 .matter-breadcrumbs { display: flex; align-items: center; flex: 1; min-width: 0; gap: 5px; }
@@ -422,7 +426,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-detail .matter-detail-body { max-width: 760px; padding: 16px 18px 18px; gap: 12px; }
 .ws-matter[hidden] { display: none; }
 .ws-matter > .matter-ledger-bar,
-.matter-detail-layer > .matter-ledger-bar { position: relative; z-index: 2; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); padding: 0 10px 0 14px; height: 46px; min-height: 46px; flex: none; border: none; background: transparent; }
+.matter-detail-layer > .matter-ledger-bar { position: relative; z-index: 2; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); box-sizing: border-box; padding: 0 10px 0 14px; height: var(--shell-card-header-height); min-height: var(--shell-card-header-height); max-height: var(--shell-card-header-height); flex: none; border: none; border-bottom: 1px solid var(--chrome-hairline); background: transparent; }
 .matter-ledger-bar.ws-actions button {
   height: 28px;
   padding: 0 8px;
