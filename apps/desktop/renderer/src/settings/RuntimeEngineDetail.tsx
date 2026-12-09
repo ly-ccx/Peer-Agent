@@ -3,7 +3,7 @@ import type { RuntimeDeclaredCapabilities, RuntimeSettingKey, RuntimeSettingSect
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
-import { engineDetails, engineState, engineStatus, quotaSourceLabel } from './runtimeCatalog';
+import { acpBoundaryNote, engineDetails, engineState, engineStatus, quotaSourceLabel } from './runtimeCatalog';
 import { bindingForRuntime, runtimeDisplayName, runtimeProtocol, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
 
 export const runtimeFieldLabels: Record<RuntimeSettingKey, readonly [string, string]> = {
@@ -148,6 +148,7 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
   const quota = probe?.capabilities && quotaSourceLabel(probe.capabilities.quotaSource, zh);
   const observedCaps = probe?.capabilities;
   const diagnostic = engineDetails(entry, zh);
+  const boundary = acpBoundaryNote(entry, zh);
   const missing = runtimeCliMissing(entry);
   const models = observedCaps?.models ?? [];
   const efforts = observedCaps?.efforts ?? [];
@@ -208,6 +209,7 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
             <div className="runtime-stat-v">{modelSummary}</div>
           </div>
         </div>
+        {boundary && tab === 'overview' && <p className="runtime-boundary-note">{boundary}</p>}
         {manifest.category === 'builtin' && <div className="runtime-detail-banner">
           <p>{zh
             ? 'Peer Core 直接复用「模型提供商」中配置的全部 API Key 与订阅模型，零外部 CLI 依赖。'
@@ -244,7 +246,9 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
           </dl>}
         </div>}
       </>}
-      {tab === 'permissions' && <div className="runtime-detail-block"><dl>
+      {tab === 'permissions' && <>
+        {boundary && <p className="runtime-boundary-note">{boundary}</p>}
+        <div className="runtime-detail-block"><dl>
         <DetailRow label={zh ? '权限档位映射' : 'Permission tier mapping'}>
           <ul>{(['readonly', 'ask', 'auto_workspace', 'full_access'] as const).map(tier =>
             <li key={tier}><strong>{({
@@ -263,7 +267,7 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
             <code>{(Array.isArray(value) ? value.join(' ') : value) || (zh ? '使用本机默认' : 'Local default')}</code>
           </DetailRow>;
         })}
-      </dl></div>}
+      </dl></div></>}
       {tab === 'diagnostics' && <div className="runtime-detail-block"><dl>
         <DetailRow label={zh ? '解析后可执行路径' : 'Resolved executable'}><code>{probe?.installationPath ?? '—'}</code></DetailRow>
         <DetailRow label={zh ? '最近检测耗时' : 'Last probe duration'}>{probe?.elapsedMs == null ? '—' : `${probe.elapsedMs} ms`}</DetailRow>

@@ -46,6 +46,20 @@ export function engineStatus(entry: RuntimeDirectoryEntry, zh: boolean, checking
   return entry.probe?.version && state !== 'checking' ? `${label} · v${entry.probe.version}` : label;
 }
 
+/** Quiet boundary for an admitted ACP engine. Absent until the probe is ready. */
+export function acpBoundaryNote(entry: RuntimeDirectoryEntry, zh: boolean) {
+  if (engineState(entry) !== 'ready' || entry.manifest.transport !== 'acp_stdio') return undefined;
+  const floor = entry.manifest.acpPolicy?.verifiedVersion;
+  if (floor) {
+    return zh
+      ? `已接入 ACP 权限回调与环境策略锁（v${floor} 及以上已验证）。`
+      : `Connected with ACP permission callbacks and environment policy lock (verified for v${floor}+).`;
+  }
+  return zh
+    ? '已接入标准 ACP 权限回调；引擎进程内未触发回调的自主操作遵循其自身安全策略。'
+    : "Connected via standard ACP permission callbacks; autonomous in-process actions follow the engine's own policy.";
+}
+
 export function engineDetails(entry: RuntimeDirectoryEntry, zh: boolean) {
   const probe = entry.probe;
   if (!probe || probe.admitted) return undefined;
@@ -78,7 +92,7 @@ const reasons: Record<string, [string, string]> = {
   RUNTIME_INSTALL_EXTRACT_REJECTED: ['官方包解压被拒绝，已清理未完成的安装。', 'The package extract was rejected. The incomplete install was removed.'],
   RUNTIME_INSTALL_ENTRY_MISSING: ['安装完成，但没有找到可执行入口。', 'The install finished without an executable entry.'],
   RUNTIME_INSTALL_PACKAGE_FAILED: ['隔离预装没有成功。', 'The isolated package install failed.'],
-  runtime_version_unsupported: ['本机引擎版本低于目录要求。', 'The local engine is older than the catalog requires.'],
+  runtime_version_unsupported: ['本机版本低于已验证下限，请升级后再使用。', 'This build is older than the verified minimum. Upgrade it before use.'],
   runtime_config_dir_unavailable: ['无法访问该配置目录。', 'The configuration directory is unavailable.'],
   runtime_pool_unavailable: ['无法读取运行池，请重试。', 'The process pool is unavailable. Try again.'],
   runtime_not_installed: ['未在本机可执行路径检测到 CLI，安装后可重新检测。', 'No CLI was detected on the local executable search path. Install it, then probe again.'],
