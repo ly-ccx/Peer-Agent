@@ -54,7 +54,7 @@ for (const [channelId, origin, wrong] of [['minimax-cn', 'https://api.minimaxi.c
 
 test('bailian/multi-window-and-ms-reset', () => {
   const result = parseBailianUsage(ali, now);
-  assert.deepEqual(result.windows.map((w) => [w.id, w.used, w.limit]), [['five-hour', 20, 100], ['week', 200, 1000], ['month', 400, 2000]]);
+  assert.deepEqual(result.windows.map((w) => [w.id, w.kind, w.used, w.limit]), [['5h', 'rolling_5h', 20, 100], ['weekly', 'weekly', 200, 1000], ['monthly', 'monthly', 400, 2000]]);
   assert.equal(result.windows[0].resetsAt, new Date(now + 60000).toISOString());
 });
 for (const nested of [false, true]) test(`bailian/active-not-expired/nested-${nested}`, () => {

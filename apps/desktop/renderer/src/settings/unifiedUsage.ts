@@ -69,7 +69,7 @@ export function useUnifiedUsage(query: UnifiedUsageQuery, accountRevision = '', 
     const [params] = JSON.parse(identity) as [UnifiedUsageQuery, string];
     setResult(previous => ({ ...(previous.identity === identity ? previous : {}), identity, loading: true }));
     try {
-      const snapshot = await clientApi.usageGetSnapshot(official ? { ...params, refreshSubscription: true, refreshVendor: true } : params);
+      const snapshot = await clientApi.usageGetSnapshot(official ? { ...params, refreshSubscription: true, refreshVendor: true, refreshRuntime: true, forceRefresh: true } : params);
       if (sequence.current === ticket) {
         lastSnapshot.current = { identity, snapshot };
         setResult({ identity, snapshot });
@@ -86,7 +86,7 @@ export function useUnifiedUsage(query: UnifiedUsageQuery, accountRevision = '', 
     }
   }, [identity]);
   useEffect(() => {
-    if (enabled) void load();
+    if (enabled) void load(refreshSequence > 0);
     return () => { sequence.current++; };
   }, [load, enabled, refreshSequence]);
   return { read: result.identity === identity ? result : {}, load };

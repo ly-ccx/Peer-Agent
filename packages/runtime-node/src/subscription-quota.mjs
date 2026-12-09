@@ -31,6 +31,13 @@ function clampPercent(value) {
   return Math.max(0, Math.min(100, value));
 }
 
+function grokUsedPercent(floats) {
+  const finite = floats.filter((value) => Number.isFinite(value) && value >= 0 && value <= 100);
+  if (finite.length === 0) return null;
+  if (finite.some((value) => value > 1)) return clampPercent(Math.max(...finite));
+  return clampPercent(Math.max(...finite.map((value) => value * 100)));
+}
+
 function remainingFromUsed(usedPercent) {
   const used = clampPercent(usedPercent);
   if (used == null) return null;
@@ -56,6 +63,20 @@ function isoFromMaybeDate(value) {
     if (!Number.isNaN(date.getTime())) return date.toISOString();
   }
   return undefined;
+}
+
+function planTier(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9 +_-]{1,48}$/.test(value.trim())) return undefined;
+  const titled = value.trim().split(/[ +_-]+/).filter(Boolean)
+    .map((part) => part[0].toUpperCase() + part.slice(1).toLowerCase()).join(' ');
+  return titled || undefined;
+}
+
+function windowKind(id) {
+  const suffix = String(id).includes('_') ? String(id).slice(String(id).lastIndexOf('_') + 1) : String(id);
+  if (suffix === '5h') return 'rolling_5h';
+  if (suffix === 'daily' || suffix === 'weekly' || suffix === 'monthly') return suffix;
+  return 'session';
 }
 
 function windowLabel(seconds) {
@@ -133,44 +154,112 @@ export async function fetchChatGptUsage({ accessToken, accountId, fetchImpl } = 
 
   const payload = await readJsonResponse(response);
   const rateLimit = payload?.rate_limit || payload?.rateLimit || null;
-  const primary = rateLimit?.primary_window || rateLimit?.primaryWindow || null;
-  const secondary = rateLimit?.secondary_window || rateLimit?.secondaryWindow || null;
-
   const windows = [];
-  for (const [source, window] of [['primary', primary], ['secondary', secondary]]) {
-    if (!window || typeof window !== 'object') continue;
-    const used = clampPercent(Number(window.used_percent ?? window.usedPercent));
-    if (used == null) continue;
-    const remaining = remainingFromUsed(used);
-    const limitSeconds = Number(window.limit_window_seconds ?? window.limitWindowSeconds);
-    const label = windowLabel(limitSeconds) || source;
-    windows.push({
-      id: label,
-      label,
-      remainingPercent: remaining ?? undefined,
-      usedPercent: used,
-      resetsAt: plausibleReset(window, limitSeconds),
-    });
+  pushLimitWindows(windows, rateLimit, '', true);
+  pushLimitWindows(windows, payload?.code_review_rate_limit ?? payload?.codeReviewRateLimit, 'code_review', false);
+  const additional = payload?.additional_rate_limits ?? payload?.additionalRateLimits;
+  if (Array.isArray(additional)) {
+    for (const row of additional) {
+      const slug = limitSlug(row);
+      if (!slug) continue;
+      const nested = row?.rate_limit ?? row?.rateLimit;
+      pushLimitWindows(windows, nested && typeof nested === 'object' ? nested : row, slug, false);
+    }
   }
 
   if (windows.length === 0) {
     throw Object.assign(new Error('usage_parse_failed'), { code: 'quota_parse_failed' });
   }
 
-  const primaryWindow = windows[0];
+  const primaryWindow = windows.find((window) => window.available !== false) ?? windows[0];
+  const credits = chatgptCredits(payload);
   return {
     success: true,
     status: 'ok',
     provider: 'chatgpt',
-    planLabel: typeof payload?.plan_type === 'string'
-      ? payload.plan_type
-      : (typeof payload?.planType === 'string' ? payload.planType : undefined),
+    planLabel: planTier(payload?.plan_type) ?? planTier(payload?.planType),
     remainingPercent: primaryWindow.remainingPercent,
     usedPercent: primaryWindow.usedPercent,
     resetsAt: primaryWindow.resetsAt,
+    ...(credits ? { credits } : {}),
     windows,
     fetchedAt: nowIso(),
   };
+}
+
+function plainNumber(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value.trim().replace(/,/g, ''))) return undefined;
+  const number = Number(value.trim().replace(/,/g, ''));
+  return Number.isFinite(number) ? number : undefined;
+}
+
+function limitSlug(row) {
+  const raw = row?.metered_feature ?? row?.meteredFeature ?? row?.id ?? row?.limit_name ?? row?.limitName ?? row?.title;
+  if (typeof raw !== 'string') return undefined;
+  const slug = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 32);
+  return slug || undefined;
+}
+
+function pushLimitWindows(windows, limits, prefix, keepNullPrimary) {
+  if (!limits || typeof limits !== 'object') return;
+  const owned = (key, camel) => Object.prototype.hasOwnProperty.call(limits, key)
+    ? limits[key]
+    : Object.prototype.hasOwnProperty.call(limits, camel) ? limits[camel] : undefined;
+  const primary = owned('primary_window', 'primaryWindow');
+  const secondary = owned('secondary_window', 'secondaryWindow');
+  for (const [fallback, window, name] of [['5h', primary, 'primary'], ['weekly', secondary, 'secondary']]) {
+    if (window === undefined) continue;
+    if (window === null) {
+      if (keepNullPrimary && name === 'primary' && secondary && typeof secondary === 'object') {
+        windows.push({ id: '5h', kind: 'rolling_5h', label: '5h', available: false });
+      }
+      continue;
+    }
+    if (typeof window !== 'object') continue;
+    const used = clampPercent(Number(window.used_percent ?? window.usedPercent));
+    if (used == null) continue;
+    const limitSeconds = Number(window.limit_window_seconds ?? window.limitWindowSeconds);
+    const base = windowLabel(limitSeconds) || fallback;
+    const id = prefix ? `${prefix}_${base}` : base;
+    if (windows.some((item) => item.id === id)) continue;
+    windows.push({
+      id,
+      kind: windowKind(id),
+      label: id,
+      available: true,
+      remainingPercent: remainingFromUsed(used) ?? undefined,
+      usedPercent: used,
+      resetsAt: plausibleReset(window, limitSeconds),
+    });
+  }
+}
+
+function chatgptCredits(payload) {
+  const raw = payload?.credits && typeof payload.credits === 'object' ? payload.credits : null;
+  const resets = payload?.rate_limit_reset_credits ?? payload?.rateLimitResetCredits;
+  const resetObject = resets && typeof resets === 'object' ? resets : null;
+  if (!raw && !resetObject) return undefined;
+  const credits = {
+    hasCredits: raw?.has_credits === true || raw?.hasCredits === true,
+    unlimited: raw?.unlimited === true,
+  };
+  const balance = plainNumber(raw?.balance);
+  if (balance != null) credits.balance = balance;
+  const messages = plainNumber(raw?.approx_local_messages ?? raw?.approxLocalMessages);
+  if (messages != null) credits.approxLocalMessages = messages;
+  const remaining = plainNumber(resetObject?.available_count ?? resetObject?.availableCount);
+  if (remaining != null) credits.resetTokensRemaining = remaining;
+  const applicable = plainNumber(resetObject?.applicable_available_count ?? resetObject?.applicableAvailableCount);
+  if (applicable != null) credits.applicableResetTokens = applicable;
+  const expires = isoFromMaybeDate(
+    resetObject?.next_reset_token_expires_at
+      ?? resetObject?.nextResetTokenExpiresAt
+      ?? resetObject?.expires_at
+      ?? resetObject?.expiresAt,
+  );
+  if (expires) credits.nextResetTokenExpiresAt = expires;
+  return credits;
 }
 
 
@@ -266,19 +355,9 @@ function parseGrokGrpcWeb(body) {
     timestamps.push(...scan.timestamps);
   }
 
-  // CodexBar：取 0..100 的 fixed32/float 作为 usedPercent；若没有用量字段但有周期，则视为 0。
-  const percentCandidates = floats
-    .map((value) => {
-      if (!Number.isFinite(value)) return null;
-      if (value >= 0 && value <= 100) return value;
-      if (value >= 0 && value <= 1.0001) return value * 100;
-      return null;
-    })
-    .filter((value) => value != null);
-
-  let usedPercent = percentCandidates.length > 0
-    ? clampPercent(Math.max(...percentCandidates))
-    : null;
+  // One frame is either a 0–100 percent or a 0–1 ratio. A value above 1
+  // selects the percent scale for the whole frame.
+  let usedPercent = grokUsedPercent(floats);
 
   if (usedPercent == null && timestamps.length > 0) {
     usedPercent = 0;
@@ -302,8 +381,10 @@ function parseGrokGrpcWeb(body) {
     usedPercent,
     resetsAt,
     windows: [{
-      id: 'credits',
-      label: 'credits',
+      id: 'weekly',
+      kind: 'weekly',
+      label: '每周',
+      available: true,
       remainingPercent: remainingPercent ?? undefined,
       usedPercent,
       resetsAt,

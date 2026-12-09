@@ -31,5 +31,21 @@ test('glm/credit/mcp/reset-plausibility/zero', () => {
   assert.equal(r.windows[0].resetsAt, '2026-09-05T01:00:00.000Z');
   assert.equal(r.windows[1].resetsAt, undefined);
   assert.equal(r.windows[2].label, 'MCP 额度');
+  assert.equal(r.windows[2].id, 'mcp_daily');
+  assert.equal(r.windows[2].kind, 'mcp');
   assert.equal(r.windows[2].resetsAt, '2026-09-06T00:00:00.000Z');
+  assert.equal(r.windows[0].id, 'credit_5h');
+  const fractional = parseGlmUsage({ success: true, code: 200, data: { level: 'max', limits: [
+    { type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage: 9.5, nextResetTime: now + 86400000 },
+  ] } }, now);
+  assert.equal(fractional.planLabel, 'Max');
+  assert.equal(fractional.windows[0].id, 'weekly');
+  assert.equal(fractional.windows[0].kind, 'weekly');
+  assert.equal(fractional.windows[0].usedPercent, 9.5);
+  assert.equal(fractional.windows[0].remainingPercent, 90.5);
+  const counted = parseGlmUsage({ success: true, code: 200, data: { limits: [
+    { type: 'TOKENS_LIMIT', unit: 3, number: 5, usage: 100, remaining: 64, nextResetTime: now + 3600000 },
+  ] } }, now);
+  assert.equal(counted.windows[0].usedPercent, 36);
+  assert.equal(counted.windows[0].remainingPercent, 64);
 });

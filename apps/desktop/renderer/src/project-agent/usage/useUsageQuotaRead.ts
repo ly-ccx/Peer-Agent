@@ -84,7 +84,7 @@ async function takeChannel(
       const request = clientApi.usageGetSnapshot({
         window: query.window, timezone: query.timezone, filters: { groupId, limit: 1 },
         includeLocalLedger: false, refreshSubscription: refresh === 'both', refreshVendor: true,
-        forceRefresh: force,
+        refreshRuntime: false, forceRefresh: force,
       });
       inFlight.add(request);
       let snapshot;
@@ -188,7 +188,7 @@ class UsageReadEntry {
     const localNeeded = !retryId && (force || Date.now() >= this.localAt);
     if (localNeeded) {
       this.publish({ ...this.state, read: { ...this.state.read, loading: true } });
-      void clientApi.usageGetSnapshot({ ...this.query, forceRefresh: force }).then(snapshot => {
+      void clientApi.usageGetSnapshot({ ...this.query, forceRefresh: force, refreshRuntime: true }).then(snapshot => {
         if (!current()) return;
         this.localAt = Date.now() + cacheTtl;
         this.publish({ ...this.state, read: { snapshot } });

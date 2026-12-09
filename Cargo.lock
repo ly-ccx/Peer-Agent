@@ -3066,11 +3066,14 @@ dependencies = [
 name = "peer-runtime"
 version = "0.1.0-rc.55"
 dependencies = [
+ "aes",
  "aho-corasick",
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "bzip2",
+ "cbc",
+ "cipher 0.4.4",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
@@ -3097,6 +3100,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.24",
  "rmcp",
+ "rusqlite",
  "rustix",
  "rustls",
  "same-file",

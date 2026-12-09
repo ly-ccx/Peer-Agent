@@ -26,6 +26,8 @@ test('kimi/windows/main-and-additional/numeric-and-string/reset-alias', () => {
   assert.equal(result.windows[0].label, '计划额度');
   assert.equal(result.windows[0].usedPercent, 25);
   assert.equal(result.windows[0].resetsAt, '2026-09-06T00:00:00.000Z');
+  assert.equal(result.windows[1].id, '5h');
+  assert.equal(result.windows[1].kind, 'rolling_5h');
   assert.equal(result.windows[1].label, '5 小时');
   assert.equal(result.windows[1].remaining, 10);
   assert.equal(result.windows[1].scope, 'subscription');
@@ -43,6 +45,11 @@ test('opencode/windows/three-windows/absolute-and-relative-reset', () => {
   assert.equal(result.windows[1].usedPercent, 50);
   assert.equal(result.windows[2].remainingPercent, 0);
   assert.equal(result.windows[2].resetsAt, undefined);
+});
+test('opencode/absolute-usage-is-not-a-percent', () => {
+  const result = parseOpenCodeUsage({ usage: { rolling: { usage: 16000, resetAt: '2026-12-06T13:07:00Z' } } });
+  assert.equal(result.success, false);
+  assert.equal(result.windows.length, 0);
 });
 test('opencode/windows/absent-week-month-not-zero', () => {
   const result = parseOpenCodeUsage({ usage: { rolling: { usagePercent: 30 } } });

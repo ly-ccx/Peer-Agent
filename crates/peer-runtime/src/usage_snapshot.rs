@@ -3,6 +3,7 @@
 mod cache;
 mod classic;
 mod official;
+mod runtime_quotas;
 pub(crate) mod transport;
 mod vendor;
 use crate::CancellationToken;
@@ -14,6 +15,7 @@ use peer_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -30,6 +32,7 @@ pub struct Query {
     pub local_logs: Vec<Source>,
     pub refresh_subscription: bool,
     pub refresh_vendor: bool,
+    pub refresh_runtime: bool,
     pub force_refresh: bool,
     pub include_local_ledger: Option<bool>,
     #[serde(default)]
@@ -55,6 +58,8 @@ pub struct UnifiedUsageSnapshot {
     refresh_in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classic: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    quota_channels: Vec<Value>,
 }
 fn unavailable(reason: &str) -> Value {
     json!({"status":"unavailable","freshness":"unavailable","missingReason":reason})
@@ -277,8 +282,10 @@ pub async fn snapshot(
     let admit = scoped || !explicit_scope;
     let refresh_subscription = query.refresh_subscription;
     let refresh_vendor = query.refresh_vendor;
+    let refresh_runtime = query.refresh_runtime;
     let force = query.force_refresh;
-    let (local, official, other) = tokio::join!(
+    let runtime_cancel = cancel.clone();
+    let (local, official, other, runtime) = tokio::join!(
         local(home.to_owned(), query, cache_key),
         async {
             if let (Some(channel), Some(identity)) = (&channel, &identity)
@@ -323,10 +330,29 @@ pub async fn snapshot(
                     };
                 Ok::<_, &'static str>((budget, classic, interruptions))
             })
+        },
+        async move {
+            if !refresh_runtime {
+                return Vec::new();
+            }
+            runtime_quotas::collect(force, &runtime_cancel).await
         }
     );
     let (mut l4, classic, interruptions) = other.map_err(|_| "usage_index_unavailable")??;
     let (official, refresh_in_progress) = official?;
+    let quota_channels = {
+        let account = channel
+            .as_deref()
+            .and_then(|group| configured_account_key(home, group));
+        let mut cards = provider_quota_cards(&official.l3, official.vendor.as_ref(), account);
+        let runtime = if channel.is_none() && refresh_runtime {
+            suppress_duplicate_codex(runtime, &chatgpt_oauth_accounts(home))
+        } else {
+            runtime
+        };
+        cards.extend(runtime);
+        crate::quota_projection::dedup_channels(cards)
+    };
     if let Some(vendor) = official.vendor {
         l4["vendor"] = vendor;
     }
@@ -350,7 +376,131 @@ pub async fn snapshot(
         interruptions,
         refresh_in_progress,
         classic,
+        quota_channels,
     })
+}
+
+fn chatgpt_oauth_accounts(home: &Path) -> HashSet<String> {
+    let Ok(config) = crate::model_config::read(&home.join("llm-providers.json")) else {
+        return HashSet::new();
+    };
+    enabled_chatgpt_accounts(&config)
+}
+
+fn enabled_chatgpt_accounts(config: &Value) -> HashSet<String> {
+    config["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["authMethod"] == "oauth_chatgpt"
+                && row["enabled"] != false
+                && row["oauthConfigured"] == true
+        })
+        .filter_map(|row| {
+            row["oauthAccountId"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// An unscoped runtime refresh has no provider card to merge with. Drop a
+/// Codex CLI card when its account is already the enabled ChatGPT OAuth login.
+fn suppress_duplicate_codex(cards: Vec<Value>, accounts: &HashSet<String>) -> Vec<Value> {
+    cards
+        .into_iter()
+        .filter(|card| {
+            card["channelId"] != "codex"
+                || card["accountKey"]
+                    .as_str()
+                    .is_none_or(|key| !accounts.contains(key))
+        })
+        .collect()
+}
+
+fn configured_account_key(home: &Path, group: &str) -> Option<String> {
+    let config = crate::model_config::read(&home.join("llm-providers.json")).ok()?;
+    config["channels"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"].as_str() == Some(group) || row["groupId"].as_str() == Some(group))?
+        .get("oauthAccountId")?
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn quota_window(item: &Value) -> Value {
+    item.get("window").cloned().unwrap_or_else(|| item.clone())
+}
+
+fn provider_quota_cards(
+    l3: &Value,
+    vendor: Option<&Value>,
+    account_key: Option<String>,
+) -> Vec<Value> {
+    let observed =
+        l3["status"] == "observed" || vendor.is_some_and(|layer| layer["status"] == "observed");
+    if !observed {
+        return Vec::new();
+    }
+    let Some(channel_id) = l3["channelId"]
+        .as_str()
+        .or_else(|| vendor.and_then(|layer| layer["channelId"].as_str()))
+        .filter(|value| !value.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for layer in [Some(l3), vendor] {
+        let Some(layer) = layer else { continue };
+        if let Some(rows) = layer["windows"].as_array() {
+            windows.extend(rows.iter().map(quota_window));
+        }
+        if let Some(rows) = layer["vendor"]["windows"].as_array() {
+            windows.extend(rows.iter().map(quota_window));
+        }
+    }
+    let balances = vendor
+        .and_then(|layer| layer["balances"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let spend = vendor
+        .and_then(|layer| layer["spend"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let freshness = if l3["freshness"] == "stale"
+        || vendor.is_some_and(|layer| layer["freshness"] == "stale")
+    {
+        "stale"
+    } else {
+        "fresh"
+    };
+    let failure = l3["refreshFailure"]
+        .as_str()
+        .or_else(|| vendor.and_then(|layer| layer["refreshFailure"].as_str()))
+        .map(str::to_owned);
+    let plan = l3["planTier"]
+        .as_str()
+        .or_else(|| vendor.and_then(|layer| layer["planTier"].as_str()))
+        .map(str::to_owned);
+    let mut card = crate::quota_projection::channel_card(
+        channel_id,
+        "provider",
+        plan,
+        freshness,
+        failure,
+        account_key,
+        windows,
+        balances,
+        spend,
+    );
+    if l3["credits"].is_object() {
+        crate::quota_projection::copy_credits(&mut card, &l3["credits"]);
+    }
+    vec![card]
 }
 
 #[cfg(test)]
@@ -474,5 +624,50 @@ mod tests {
                 assert!(result.get("daily").is_none());
             }
         }
+    }
+
+    #[test]
+    fn unscoped_codex_drops_only_the_same_chatgpt_account() {
+        use std::collections::HashSet;
+        let card = |account: &str| {
+            json!({
+                "channelId": "codex",
+                "sourceKind": "runtime",
+                "freshness": "fresh",
+                "planTier": "Pro",
+                "accountKey": account,
+                "windows": []
+            })
+        };
+        let accounts = HashSet::from(["acct-1".to_owned()]);
+        assert!(suppress_duplicate_codex(vec![card("acct-1")], &accounts).is_empty());
+        let other = crate::quota_projection::dedup_channels(suppress_duplicate_codex(
+            vec![
+                card("acct-2"),
+                json!({"channelId":"cursor","sourceKind":"runtime","windows":[]}),
+            ],
+            &accounts,
+        ));
+        assert_eq!(other[0]["channelId"], "codex");
+        assert_eq!(other.len(), 2);
+        assert!(other.iter().all(|row| row.get("accountKey").is_none()));
+        assert!(!serde_json::to_string(&other).unwrap().contains("acct-2"));
+        let kept = crate::quota_projection::dedup_channels(suppress_duplicate_codex(
+            vec![card("acct-1")],
+            &HashSet::new(),
+        ));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["channelId"], "codex");
+        assert!(kept[0].get("accountKey").is_none());
+        assert!(!serde_json::to_string(&kept).unwrap().contains("acct-1"));
+
+        let ids = enabled_chatgpt_accounts(&json!({"channels":[
+            {"id":"chatgpt","authMethod":"oauth_chatgpt","oauthConfigured":true,"oauthAccountId":"acct-1","enabled":true},
+            {"id":"off","authMethod":"oauth_chatgpt","oauthConfigured":true,"oauthAccountId":"acct-off","enabled":false},
+            {"id":"plain","authMethod":"oauth_chatgpt","oauthConfigured":false,"oauthAccountId":"acct-plain"},
+            {"id":"grok","authMethod":"oauth_grok","oauthConfigured":true,"oauthAccountId":"acct-grok"}
+        ]}));
+        assert!(ids.contains("acct-1"));
+        assert_eq!(ids.len(), 1);
     }
 }
