@@ -149,26 +149,43 @@ pub struct RuntimeBinding {
     pub acp_product_id: Option<String>,
 }
 
+/// Factory ACP model ids may contain brackets and parameter lists.
+/// Shell metacharacters, quotes, whitespace, and controls stay rejected.
+pub fn is_runtime_model_id(value: &str) -> bool {
+    runtime_token(value, b"[]=,/:._-@+")
+}
+
+fn is_runtime_token(value: &str) -> bool {
+    runtime_token(value, b".:_-/")
+}
+
+fn runtime_token(value: &str, extra: &[u8]) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 256
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(byte))
+        && !value
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+}
+
 impl RuntimeBinding {
     pub fn validate(&self) -> Result<(), &'static str> {
-        for id in [
-            &self.model,
-            &self.effort,
-            &self.profile_override,
-            &self.acp_product_id,
-        ]
-        .into_iter()
-        .flatten()
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|id| !is_runtime_model_id(id))
         {
-            if !(1..=256).contains(&id.len())
-                || !id.as_bytes()[0].is_ascii_alphanumeric()
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".:_-/".contains(&b))
-                || id
-                    .split('/')
-                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
-            {
+            return Err("invalid_runtime_binding");
+        }
+        for id in [&self.effort, &self.profile_override, &self.acp_product_id]
+            .into_iter()
+            .flatten()
+        {
+            if !is_runtime_token(id) {
                 return Err("invalid_runtime_binding");
             }
         }
@@ -298,7 +315,7 @@ impl RuntimeFrozenIdentity {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeBinding;
+    use super::{RuntimeBinding, is_runtime_model_id};
 
     #[test]
     fn binding_keeps_factory_efforts() {
@@ -316,5 +333,44 @@ mod tests {
             ..RuntimeBinding::default()
         };
         assert!(spaced.validate().is_err());
+    }
+
+    #[test]
+    fn model_ids_accept_factory_parameter_lists_and_reject_shell_metacharacters() {
+        let cursor = "grok-4.7[context=256k,reasoning_effort=high,fast=true]";
+        for accepted in [
+            cursor,
+            "default[]",
+            "composer-2.5[fast=true]",
+            "vendor/model:tag",
+            "user@host+build",
+            "gemini-4-neon",
+        ] {
+            assert!(is_runtime_model_id(accepted), "{accepted}");
+            assert!(
+                RuntimeBinding {
+                    model: Some(accepted.into()),
+                    ..RuntimeBinding::default()
+                }
+                .validate()
+                .is_ok(),
+                "{accepted}"
+            );
+        }
+        for rejected in [
+            "", " bad", "a;b", "a$b", "a`b", "a\nb", "a\"b", "a'b", "a|b", "a&b", "a<b", "a>b",
+            "a\\b", "a b", "\0hidden",
+        ] {
+            assert!(!is_runtime_model_id(rejected), "{rejected:?}");
+        }
+        assert!(!is_runtime_model_id(&"a".repeat(257)));
+        assert!(
+            RuntimeBinding {
+                effort: Some("high[fast=true]".into()),
+                ..RuntimeBinding::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

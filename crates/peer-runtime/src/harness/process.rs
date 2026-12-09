@@ -125,22 +125,17 @@ impl ManagedCli {
         }
     }
 
+    /// Catalog probes keep the caller HOME so a signed-in engine sees the same
+    /// account a live turn would. The working directory stays the probe directory.
+    /// Tests still honor an explicit parent environment and do not write the user profile.
     pub(super) async fn spawn_acp(
         launch: &ResolvedLaunch,
         args: &[&str],
         cwd: &Path,
-        probe: bool,
+        _probe: bool,
         policy: Option<&peer_protocol::runtime_manifest::RuntimeAcpPolicy>,
     ) -> io::Result<Self> {
-        Self::start(
-            launch,
-            args,
-            cwd,
-            probe.then_some(cwd),
-            false,
-            CliEnvironment::Acp(policy),
-        )
-        .await
+        Self::start(launch, args, cwd, None, false, CliEnvironment::Acp(policy)).await
     }
 
     pub(super) async fn spawn_with_environment(

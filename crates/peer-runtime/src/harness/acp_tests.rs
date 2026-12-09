@@ -1,9 +1,12 @@
 use super::*;
+use super::{
+    AcpCatalog, AcpCatalogProbe, CATALOG_PROBE_BUDGET, GenericAcpClientDriver, INITIALIZE_BUDGET,
+};
 use crate::harness::{HarnessRole, cli_resolve::fixture_launch};
 use crate::manifest::{FrozenRuntimeInstance, ManifestCatalog, preset};
 use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
 use peer_store::{ConversationStore, NewConversation};
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 pub(in crate::harness) async fn connect(dir: &Path) -> GenericAcpClientDriver {
     connect_protocol(dir, "acp").await
@@ -181,13 +184,30 @@ fn config_log(root: &Path) -> String {
     fs::read_to_string(root.join("acp-config-log")).unwrap_or_default()
 }
 
+fn opened(probe: AcpCatalogProbe) -> AcpCatalog {
+    match probe {
+        AcpCatalogProbe::Ready(catalog) => catalog,
+        AcpCatalogProbe::AuthRequired => panic!("authentication required"),
+        AcpCatalogProbe::Failed(code) => panic!("catalog probe failed: {code}"),
+    }
+}
+
 #[tokio::test]
 async fn catalog_reads_thought_level_and_refreshes_the_preferred_model() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let mut driver = connect_protocol(&root, "acp-catalog").await;
-    let catalog = driver.probe_catalog(None).await;
+    let catalog = opened(driver.probe_catalog(None).await);
     assert_eq!(catalog.models, ["model-a", "model-b", "model-c"]);
+    assert_eq!(
+        catalog
+            .routing_models
+            .iter()
+            .find(|model| model.id == "model-a")
+            .unwrap()
+            .label,
+        "Model A"
+    );
     assert_eq!(
         catalog.efforts,
         ["none", "minimal", "low", "high", "max", "ultra"]
@@ -204,7 +224,7 @@ async fn catalog_reads_thought_level_and_refreshes_the_preferred_model() {
     driver.stop().await.unwrap();
 
     let mut driver = connect_protocol(&root, "acp-catalog").await;
-    let refreshed = driver.probe_catalog(Some("model-b")).await;
+    let refreshed = opened(driver.probe_catalog(Some("model-b")).await);
     assert_eq!(refreshed.efforts, ["ultra", "extended"]);
     assert_eq!(refreshed.default_effort.as_deref(), Some("ultra"));
     assert_eq!(
@@ -225,7 +245,7 @@ async fn catalog_reads_reasoning_effort_id_variant() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let mut driver = connect_protocol(&root, "acp-effort-id").await;
-    let catalog = driver.probe_catalog(None).await;
+    let catalog = opened(driver.probe_catalog(None).await);
     assert!(catalog.models.is_empty());
     assert_eq!(catalog.efforts, ["low", "xhigh", "extended"]);
     assert_eq!(catalog.default_effort, None);
@@ -237,7 +257,7 @@ async fn missing_effort_option_stays_empty_and_rejects_a_forced_effort() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let mut driver = connect(&root).await;
-    let catalog = driver.probe_catalog(None).await;
+    let catalog = opened(driver.probe_catalog(None).await);
     assert!(catalog.efforts.is_empty());
     assert_eq!(catalog.default_effort, None);
     assert!(catalog.routing_models.iter().all(|model| {
@@ -340,4 +360,71 @@ async fn lease_acquire_accepts_a_factory_effort() {
         .await
         .expect("OpenCode 2.4.5 meets the verified floor");
     lease.finish(false).await.unwrap();
+}
+
+#[test]
+fn catalog_probe_budget_covers_slow_agents() {
+    assert!(CATALOG_PROBE_BUDGET >= Duration::from_secs(15));
+    assert!(INITIALIZE_BUDGET >= Duration::from_secs(8));
+}
+
+#[tokio::test]
+async fn catalog_authentication_required_is_not_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-auth").await;
+    let probe = driver.probe_catalog(None).await;
+    assert!(matches!(probe, AcpCatalogProbe::AuthRequired));
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_v2_available_models_fill_the_list_without_config_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-v2-models").await;
+    let catalog = opened(driver.probe_catalog(None).await);
+    assert_eq!(
+        catalog.models,
+        [
+            "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+            "composer-2.5[fast=true]",
+        ]
+    );
+    assert_eq!(
+        catalog
+            .routing_models
+            .iter()
+            .map(|model| model.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Grok 4.7", "Composer 2.5"]
+    );
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_probe_timeout_is_a_failed_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-hang").await;
+    let probe = driver
+        .probe_catalog_within(None, Duration::from_millis(200))
+        .await;
+    assert!(matches!(
+        probe,
+        AcpCatalogProbe::Failed("runtime_catalog_probe_timeout")
+    ));
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_close_does_not_wait_out_a_silent_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-close-hang").await;
+    let started = std::time::Instant::now();
+    let catalog = opened(driver.probe_catalog(None).await);
+    assert!(catalog.models.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    driver.stop().await.unwrap();
 }

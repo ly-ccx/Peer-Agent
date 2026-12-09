@@ -3,7 +3,7 @@ import type { RuntimeDeclaredCapabilities, RuntimeSettingKey, RuntimeSettingSect
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
-import { acpBoundaryNote, engineDetails, engineState, engineStatus, quotaSourceLabel } from './runtimeCatalog';
+import { acpBoundaryNote, acpCatalogNotice, engineDetails, engineState, engineStatus, quotaSourceLabel } from './runtimeCatalog';
 import { bindingForRuntime, runtimeDisplayName, runtimeProtocol, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
 
 export const runtimeFieldLabels: Record<RuntimeSettingKey, readonly [string, string]> = {
@@ -136,10 +136,10 @@ function fieldFilled(value: unknown) {
   return value !== undefined && value !== null && value !== '';
 }
 
-export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, globalDefault, modelCount, onOpenProviders, onChoosePath }: {
+export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, globalDefault, modelCount, onOpenProviders, onChoosePath, onProbe }: {
   entry: RuntimeDirectoryEntry; zh: boolean; isDefault: boolean; checking: boolean;
   actions: ReactNode; globalDefault: ReactNode; modelCount: number;
-  onOpenProviders?: () => void; onChoosePath?: () => void;
+  onOpenProviders?: () => void; onChoosePath?: () => void; onProbe?: () => void;
 }) {
   const [tab, setTab] = useState<RuntimeSettingSection>('overview');
   const tabId = useId();
@@ -150,6 +150,9 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
   const diagnostic = engineDetails(entry, zh);
   const boundary = acpBoundaryNote(entry, zh);
   const missing = runtimeCliMissing(entry);
+  const state = engineState(entry, checking);
+  const needsLogin = state === 'needsLogin';
+  const catalogFailed = !checking && !missing && acpCatalogNotice(entry) === 'failed';
   const models = observedCaps?.models ?? [];
   const efforts = observedCaps?.efforts ?? [];
   const binding = bindingForRuntime(entry);
@@ -217,6 +220,15 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
           {onOpenProviders && <button type="button" className="runtime-detail-link" onClick={onOpenProviders}>
             {zh ? '查看模型提供商' : 'View Model Providers'} <PeerIcon name="arrowRight" size={14} />
           </button>}
+        </div>}
+        {(needsLogin || catalogFailed) && <div className="runtime-detail-banner">
+          <p>{needsLogin
+            ? (zh ? '该引擎当前未登录，暂无法拉取可用模型。可重新探测，或改用本机已登录的可执行文件。' : 'Sign in to this engine to load available models, or choose a local executable that is already signed in.')
+            : (zh ? '未能拉取模型列表（探测超时或出错）。可重新探测，或改用本机可执行文件。' : 'Could not load models from this engine. Probe again, or choose a local executable.')}</p>
+          <div className="runtime-detail-banner-actions">
+            {onProbe && <button type="button" className="runtime-detail-probe" onClick={onProbe}>{zh ? '重新探测' : 'Probe again'}</button>}
+            {onChoosePath && <button type="button" className="runtime-detail-probe" onClick={onChoosePath}>{zh ? '改用本机路径' : 'Use a local path'}</button>}
+          </div>
         </div>}
         {missing && <div className="runtime-detail-banner">
           <p>{runtimeOffersManagedInstall(entry)

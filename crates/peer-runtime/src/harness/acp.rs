@@ -24,8 +24,14 @@ use std::{
 
 const FRAME_LIMIT: usize = 1024 * 1024;
 const SETUP_BUDGET: Duration = Duration::from_secs(5);
+/// Cold `initialize` on a managed engine can sit close to the ordinary setup budget.
+pub(super) const INITIALIZE_BUDGET: Duration = Duration::from_secs(8);
+/// `session/new` catalog reads are slower than the handshake. Cursor Agent needs more than 7s.
+pub(super) const CATALOG_PROBE_BUDGET: Duration = Duration::from_secs(15);
 const WRITE_BUDGET: Duration = Duration::from_secs(2);
 const CANCEL_BUDGET: Duration = Duration::from_millis(1500);
+/// Best-effort `session/close` after a catalog read. A silent agent must not add the setup budget.
+const CLOSE_BUDGET: Duration = Duration::from_millis(500);
 
 pub struct GenericAcpClientDriver {
     cli: ManagedCli,
@@ -74,6 +80,20 @@ pub(super) struct AcpCatalog {
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
     pub routing_models: Vec<RoutingRuntimeModel>,
+}
+
+/// A catalog probe is success, a sign-in failure, or a transport failure.
+/// An engine that completes `session/new` and declares no models is still [`Ready`](Self::Ready).
+#[derive(Debug)]
+pub(super) enum AcpCatalogProbe {
+    Ready(AcpCatalog),
+    AuthRequired,
+    Failed(&'static str),
+}
+
+struct OfferedModel {
+    id: String,
+    label: String,
 }
 
 #[derive(Debug)]
@@ -161,7 +181,7 @@ impl GenericAcpClientDriver {
         // select 1 when receiving the newer version. No reconnect or replay.
         let params = json!({"protocolVersion":2,"info":info,"capabilities":{},"clientInfo":info,"clientCapabilities":{}});
         let result = client
-            .request("initialize", params)
+            .request_within(INITIALIZE_BUDGET, "initialize", params)
             .await
             .and_then(|agent| {
                 client.wire_version = match agent["protocolVersion"].as_u64() {
@@ -217,17 +237,36 @@ impl GenericAcpClientDriver {
     /// Open a disposable session and read the agent's declared models and efforts.
     /// One optional model switch refreshes that model's thought levels. A missing
     /// thought-level option stays empty; nothing is invented.
-    pub(super) async fn probe_catalog(&mut self, preferred_model: Option<&str>) -> AcpCatalog {
+    /// Authentication failures and timeouts stay distinct from an empty catalog.
+    pub(super) async fn probe_catalog(&mut self, preferred_model: Option<&str>) -> AcpCatalogProbe {
+        self.probe_catalog_within(preferred_model, CATALOG_PROBE_BUDGET)
+            .await
+    }
+
+    pub(super) async fn probe_catalog_within(
+        &mut self,
+        preferred_model: Option<&str>,
+        budget: Duration,
+    ) -> AcpCatalogProbe {
         let params = json!({"cwd":self.cwd,"mcpServers":[]});
-        let Ok(options) = self.new_session(params).await else {
-            return AcpCatalog::default();
+        let options = match self.request_within(budget, "session/new", params).await {
+            Ok(options) => options,
+            Err("runtime_acp_auth_required") => return AcpCatalogProbe::AuthRequired,
+            Err("runtime_protocol_timeout") => {
+                return AcpCatalogProbe::Failed("runtime_catalog_probe_timeout");
+            }
+            Err(code) => return AcpCatalogProbe::Failed(code),
         };
-        let models = offered_models(&options, self.wire_version == 1);
+        let Some(session) = safe_id(&options["sessionId"]) else {
+            return AcpCatalogProbe::Failed("runtime_invalid_identity");
+        };
+        self.session = Some(session);
+        let models = offered_models(&options);
         let mut active = options;
         let switched = preferred_model.and_then(|target| {
             let config_id = model_config(&active).and_then(|option| safe_id(&option["id"]));
             let session = self.session.clone();
-            (models.iter().any(|id| id == target)
+            (models.iter().any(|model| model.id == target)
                 && current_model(&active).as_deref() != Some(target))
             .then_some(())
             .and_then(|_| {
@@ -248,34 +287,41 @@ impl GenericAcpClientDriver {
             active = selection;
         }
         let mut efforts = offered_efforts(&active);
-        efforts.retain(|effort| super::instance::safe_catalog_id(effort));
+        efforts.retain(|effort| super::instance::safe_effort_id(effort));
         let default_effort = if efforts.is_empty() {
             None
         } else {
             current_effort(&active).filter(|effort| {
-                super::instance::safe_catalog_id(effort)
+                super::instance::safe_effort_id(effort)
                     && efforts.iter().any(|level| level == effort)
             })
         };
         let vision = self.supports_image_prompt();
         let routing_models = models
             .iter()
-            .filter(|id| super::instance::safe_catalog_id(id))
-            .map(|id| RoutingRuntimeModel {
-                id: id.clone(),
-                label: id.clone(),
+            .filter(|model| super::instance::safe_catalog_id(&model.id))
+            .map(|model| RoutingRuntimeModel {
+                id: model.id.clone(),
+                label: model.label.clone(),
                 family: String::new(),
                 supports_vision: vision,
                 reasoning_effort_levels: efforts.clone(),
                 default_reasoning_effort: default_effort.clone(),
             })
             .collect();
-        AcpCatalog {
+        let models = models.into_iter().map(|model| model.id).collect();
+        if let Some(session) = self.session.clone() {
+            let _ = self
+                .request_within(CLOSE_BUDGET, "session/close", json!({"sessionId": session}))
+                .await;
+            self.forget_session();
+        }
+        AcpCatalogProbe::Ready(AcpCatalog {
             models,
             efforts,
             default_effort,
             routing_models,
-        }
+        })
     }
 
     pub(super) fn agent_version(&self) -> Option<String> {
@@ -384,7 +430,16 @@ impl GenericAcpClientDriver {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
-        tokio::time::timeout(SETUP_BUDGET, async {
+        self.request_within(SETUP_BUDGET, method, params).await
+    }
+
+    async fn request_within(
+        &mut self,
+        budget: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, &'static str> {
+        tokio::time::timeout(budget, async {
             let id = self.call(method, params).await?;
             loop {
                 let frame = self.frame().await?;
@@ -478,9 +533,9 @@ impl GenericAcpClientDriver {
                 .or(self.config_options.as_ref())
                 .ok_or("runtime_model_unavailable")?
                 .clone();
-            if !offered_models(&options, self.wire_version == 1)
+            if !offered_models(&options)
                 .iter()
-                .any(|id| id == model)
+                .any(|offered| offered.id == model)
             {
                 return Err("runtime_model_unavailable");
             }
@@ -941,45 +996,84 @@ fn current_model(options: &Value) -> Option<String> {
         .or_else(|| safe_id(&options["models"]["currentModelId"]))
 }
 
-fn offered_models(options: &Value, legacy_v1: bool) -> Vec<String> {
+fn option_label<'a>(option: &'a Value, fallback: &'a Value) -> &'a Value {
+    if option.get("name").is_some_and(Value::is_string) {
+        &option["name"]
+    } else if option.get("label").is_some_and(Value::is_string) {
+        &option["label"]
+    } else {
+        fallback
+    }
+}
+
+fn offered_models(options: &Value) -> Vec<OfferedModel> {
     let mut seen = HashSet::new();
     let mut choices = Vec::new();
-    let mut add = |value: &Value| {
-        if let Some(id) = safe_id(value)
-            && (RuntimeBinding {
-                model: Some(id.clone()),
-                ..RuntimeBinding::default()
-            })
-            .validate()
-            .is_ok()
-            && seen.insert(id.clone())
-            && choices.len() < 256
+    let mut add = |value: &Value, label: &Value| {
+        let Some(id) = safe_id(value) else {
+            return;
+        };
+        if (RuntimeBinding {
+            model: Some(id.clone()),
+            ..RuntimeBinding::default()
+        })
+        .validate()
+        .is_err()
+            || !seen.insert(id.clone())
+            || choices.len() >= 256
         {
-            choices.push(id);
+            return;
         }
+        let label = safe_label(label).unwrap_or_else(|| id.clone());
+        choices.push(OfferedModel { id, label });
     };
     if let Some(config) = model_config(options) {
-        add(&config["currentValue"]);
         for option in config["options"].as_array().into_iter().flatten() {
             if let Some(group) = option["options"].as_array() {
                 for nested in group {
-                    add(&nested["value"]);
+                    add(&nested["value"], option_label(nested, &nested["value"]));
                 }
             } else {
-                add(&option["value"]);
+                add(&option["value"], option_label(option, &option["value"]));
             }
         }
-    } else if legacy_v1 {
+        add(&config["currentValue"], &config["currentValue"]);
+    } else {
         let models = &options["models"];
-        add(&models["currentModelId"]);
         for model in models["availableModels"].as_array().into_iter().flatten() {
-            add(&model["modelId"]);
+            let id = if model.get("modelId").is_some_and(Value::is_string) {
+                &model["modelId"]
+            } else {
+                &model["id"]
+            };
+            add(id, option_label(model, id));
         }
+        add(&models["currentModelId"], &models["currentModelId"]);
     }
     choices
 }
 
+fn safe_label(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    if text.is_empty()
+        || text.len() > 256
+        || text.chars().any(char::is_control)
+        || contains_secret(text)
+    {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
 fn result(frame: Value) -> Result<Value, &'static str> {
+    let message = frame["error"]["message"].as_str().unwrap_or("");
+    if message
+        .to_ascii_lowercase()
+        .contains("authentication required")
+    {
+        return Err("runtime_acp_auth_required");
+    }
     match frame["error"]["code"].as_i64() {
         Some(-32601) => Err("runtime_acp_method_unsupported"),
         Some(-32000) => Err("runtime_acp_auth_required"),
