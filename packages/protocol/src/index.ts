@@ -94,6 +94,9 @@ export type {
   NativeUsageRecoveryProgress,
   UnifiedUsageQuery,
   UnifiedUsageSnapshot,
+  UsageQuotaChannel,
+  UsageQuotaKind,
+  UsageQuotaWindow,
   UsageObservationPage,
   UsageDailyBucket,
   UsageActivity,
@@ -644,7 +647,10 @@ export type {
 /** 订阅额度窗口（session / weekly / model 等）。 */
 export interface LlmSubscriptionQuotaWindow {
   readonly id: string;
+  readonly kind?: 'rolling_5h' | 'daily' | 'weekly' | 'monthly' | 'session' | 'model_pool' | 'mcp' | 'key_limit' | 'balance';
   readonly label?: string;
+  readonly available?: boolean;
+  readonly channelId?: string;
   readonly remainingPercent?: number;
   readonly usedPercent?: number;
   readonly resetsAt?: string;

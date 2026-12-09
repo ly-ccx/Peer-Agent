@@ -35,12 +35,12 @@ export function parseBailianUsage(payload, now = Date.now()) {
   if (!object(quota)) return invalid();
   const windows = [];
   const absent = [];
-  for (const [id, label, prefixes] of [['five-hour', '五小时', ['per5Hour', 'perFiveHour']], ['week', '周', ['perWeek']], ['month', '账单月', ['perBillMonth', 'perMonth']]]) {
+  for (const [id, kind, label, prefixes] of [['5h', 'rolling_5h', '五小时', ['per5Hour', 'perFiveHour']], ['weekly', 'weekly', '周', ['perWeek']], ['monthly', 'monthly', '账单月', ['perBillMonth', 'perMonth']]]) {
     const get = (suffix) => prefixes.map((prefix) => quota[prefix + suffix]).find((value) => value !== undefined);
     const limit = number(get('TotalQuota'));
     const used = number(get('UsedQuota'));
     if (limit === undefined || used === undefined) { absent.push({ dimension: 'windows', reason: `${label}额度未返回完整计数` }); continue; }
-    windows.push({ id, label, limit, used, remaining: Math.max(0, limit - used), unit: 'requests', source: 'api_key', scope: 'subscription', resetsAt: date(get('QuotaNextRefreshTime')),
+    windows.push({ id, kind, label, limit, used, remaining: Math.max(0, limit - used), unit: 'requests', source: 'api_key', scope: 'subscription', resetsAt: date(get('QuotaNextRefreshTime')),
       ...(limit > 0 ? { usedPercent: used / limit * 100, remainingPercent: Math.max(0, 100 - used / limit * 100) } : {}) });
   }
   if (!windows.length) return invalid();

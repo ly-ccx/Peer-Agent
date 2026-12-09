@@ -40,7 +40,7 @@ export function parseMiniMaxUsage(payload, now = Date.now()) {
       const end = epoch(field(row, weekly ? 'weekly_end_time' : 'end_time'));
       const remainsMs = number(field(row, weekly ? 'weekly_remains_time' : 'remains_time'));
       const relativeReset = remainsMs > 0 && now + remainsMs <= 8.64e15 ? new Date(now + remainsMs).toISOString() : undefined;
-      const window = { id: `minimax-${index}-${weekly ? 'week' : 'interval'}`, label: `${service} · ${weekly ? '周' : '当前窗口'}`, resetsAt: end ?? relativeReset, ...source };
+      const window = { id: index === 0 ? (weekly ? 'weekly' : '5h') : `minimax-${index}-${weekly ? 'weekly' : '5h'}`, kind: weekly ? 'weekly' : 'rolling_5h', label: `${service} · ${weekly ? '周' : '5h'}`, resetsAt: end ?? relativeReset, ...source };
       if (percent !== undefined && percent <= 100) {
         // Percent-only Token Plan observations are not synthetic request counts.
         windows.push({ ...window, usedPercent: 100 - percent, remainingPercent: percent });
@@ -55,7 +55,7 @@ export function parseMiniMaxUsage(payload, now = Date.now()) {
       const used = number(field(row, 'usage'));
       const limit = number(field(row, 'limit'));
       if (used === undefined || !(limit > 0)) continue;
-      windows.push({ id: `minimax-service-${index}`, label: `${label(field(row, 'service_type')) || '服务'} · ${label(field(row, 'window_type')) || '当前窗口'}`, used, limit, remaining: Math.max(0, limit - used), usedPercent: used / limit * 100, ...source });
+      windows.push({ id: `service-${index}`, kind: 'model_pool', label: `${label(field(row, 'service_type')) || '服务'} · ${label(field(row, 'window_type')) || '当前窗口'}`, used, limit, remaining: Math.max(0, limit - used), usedPercent: used / limit * 100, ...source });
     }
   }
   const success = windows.length > 0 || observedUnlimited;

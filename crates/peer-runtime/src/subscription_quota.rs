@@ -11,16 +11,32 @@ use std::path::Path;
 
 const MAX_QUOTA_BODY_BYTES: usize = 512 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionQuotaSnapshot {
     pub provider_id: String,
     pub auth_method: String,
     pub window: String,
+    pub id: String,
+    pub kind: String,
+    pub available: bool,
     pub remaining_percent: u8,
     pub used_percent: u8,
     pub plan_label: Option<String>,
     pub resets_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+}
+
+pub(crate) fn kind_for_window(id: &str) -> &'static str {
+    match id {
+        "5h" => "rolling_5h",
+        "daily" => "daily",
+        "weekly" => "weekly",
+        "monthly" => "monthly",
+        "session" => "session",
+        _ => "session",
+    }
 }
 
 fn clamp_percent(value: f64) -> Option<u8> {
@@ -43,6 +59,7 @@ struct QuotaTarget {
     group_id: String,
     model_entry_id: String,
     account: Option<String>,
+    channel_id: String,
 }
 
 fn find_quota_target(home: &Path, provider_id: &str) -> Option<QuotaTarget> {
@@ -80,11 +97,21 @@ fn find_quota_target(home: &Path, provider_id: &str) -> Option<QuotaTarget> {
             })
         })?;
     let model_entry_id = text(matched_model, "id")?.to_owned();
+    let channel_id = text(channel, "channelId")
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if auth_method == "oauth_grok" {
+                "grok".to_owned()
+            } else {
+                "openai".to_owned()
+            }
+        });
     Some(QuotaTarget {
         auth_method: auth_method.to_owned(),
         group_id,
         model_entry_id,
         account: text(channel, "oauthAccountId").map(str::to_owned),
+        channel_id,
     })
 }
 
@@ -103,7 +130,7 @@ pub async fn fetch_subscription_quota(
     fetch_subscription_windows(home, provider_id, cancel)
         .await?
         .into_iter()
-        .next()
+        .find(|window| window.available)
 }
 
 pub async fn fetch_subscription_windows(
@@ -189,7 +216,11 @@ async fn fetch_windows(
             .await?;
             let val = decode_bounded_json(&bytes).ok_or("invalid_vendor_response")?;
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            chatgpt_windows_from_payload(provider_id, &val, now)
+            let mut windows = chatgpt_windows_from_payload(provider_id, &val, now)?;
+            for window in &mut windows {
+                window.channel_id = Some(target.channel_id.clone());
+            }
+            Ok(windows)
         }
         "oauth_grok" => {
             let headers = vec![
@@ -220,7 +251,10 @@ async fn fetch_windows(
             )
             .await?;
             parse_grok_grpc_web(provider_id, &bytes)
-                .map(|w| vec![w])
+                .map(|mut window| {
+                    window.channel_id = Some(target.channel_id.clone());
+                    vec![window]
+                })
                 .ok_or("invalid_vendor_response")
         }
         _ => Err("subscription_unavailable"),
@@ -284,14 +318,29 @@ fn limit_window_seconds(window: &Value) -> Option<i64> {
     )
 }
 
-fn window_name_from_limit(seconds: Option<i64>, slot: &str) -> String {
+fn window_name_from_limit(seconds: Option<i64>, fallback: &str) -> String {
     match seconds {
         Some(seconds) if seconds <= 6 * 3600 => "5h".to_owned(),
         Some(seconds) if seconds <= 48 * 3600 => "daily".to_owned(),
         Some(seconds) if seconds <= 10 * 24 * 3600 => "weekly".to_owned(),
         Some(_) => "monthly".to_owned(),
-        None => slot.to_owned(),
+        None => fallback.to_owned(),
     }
+}
+
+fn percent_points(value: &Value) -> Option<u8> {
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+    crate::quota_projection::clamp_percent(number).map(|number| number.round() as u8)
+}
+
+fn finish_window(mut window: SubscriptionQuotaSnapshot, id: String) -> SubscriptionQuotaSnapshot {
+    window.kind = kind_for_window(&id).to_owned();
+    window.id = id.clone();
+    window.window = id;
+    window.available = true;
+    window
 }
 
 fn parse_reset_unix(value: &str) -> Option<i64> {
@@ -339,7 +388,7 @@ fn plausible_window_reset(window: &Value, limit: Option<i64>, now: i64) -> Optio
         .ok()
 }
 
-fn chatgpt_windows_from_payload(
+pub(crate) fn chatgpt_windows_from_payload(
     provider_id: &str,
     val: &Value,
     now: i64,
@@ -348,28 +397,69 @@ fn chatgpt_windows_from_payload(
         .get("rate_limit")
         .or_else(|| val.get("rateLimit"))
         .ok_or("invalid_vendor_response")?;
+    let plan = val
+        .get("plan_type")
+        .or_else(|| val.get("planType"))
+        .and_then(Value::as_str)
+        .and_then(crate::quota_projection::plan_tier);
     let mut windows = Vec::new();
-    for (snake, camel) in [
-        ("primary_window", "primaryWindow"),
-        ("secondary_window", "secondaryWindow"),
+    for (snake, camel, fallback) in [
+        ("primary_window", "primaryWindow", "5h"),
+        ("secondary_window", "secondaryWindow", "weekly"),
     ] {
-        if let Some(window) = limits.get(snake).or_else(|| limits.get(camel)) {
-            let payload = json!({
-                "plan_type": val.get("plan_type").or_else(|| val.get("planType")),
-                "rate_limit": { "primary_window": window }
-            });
-            if let Some(mut parsed) = parse_chatgpt_usage(provider_id, &payload) {
-                let limit = limit_window_seconds(window);
-                parsed.window = window_name_from_limit(limit, snake);
-                parsed.resets_at = plausible_window_reset(window, limit, now);
-                windows.push(parsed);
+        let Some(window) = limits.get(snake).or_else(|| limits.get(camel)) else {
+            continue;
+        };
+        if window.is_null() {
+            let secondary = limits
+                .get("secondary_window")
+                .or_else(|| limits.get("secondaryWindow"));
+            if snake == "primary_window" && secondary.is_some_and(|value| !value.is_null()) {
+                windows.push(chatgpt_unavailable(provider_id, "5h", plan.clone()));
             }
+            continue;
+        }
+        let limit = limit_window_seconds(window);
+        let id = window_name_from_limit(limit, fallback);
+        let payload = json!({
+            "plan_type": val.get("plan_type").or_else(|| val.get("planType")),
+            "rate_limit": { "primary_window": window }
+        });
+        if let Some(mut parsed) = parse_chatgpt_usage(provider_id, &payload) {
+            parsed = finish_window(parsed, id);
+            parsed.resets_at = plausible_window_reset(window, limit, now);
+            if let Some(plan) = plan.clone() {
+                parsed.plan_label = Some(plan);
+            }
+            windows.push(parsed);
+        } else {
+            windows.push(chatgpt_unavailable(provider_id, &id, plan.clone()));
         }
     }
     if windows.is_empty() {
         Err("invalid_vendor_response")
     } else {
         Ok(windows)
+    }
+}
+
+fn chatgpt_unavailable(
+    provider_id: &str,
+    id: &str,
+    plan: Option<String>,
+) -> SubscriptionQuotaSnapshot {
+    SubscriptionQuotaSnapshot {
+        provider_id: provider_id.to_owned(),
+        auth_method: "oauth_chatgpt".to_owned(),
+        window: id.to_owned(),
+        id: id.to_owned(),
+        kind: kind_for_window(id).to_owned(),
+        available: false,
+        remaining_percent: 0,
+        used_percent: 0,
+        plan_label: plan,
+        resets_at: None,
+        channel_id: Some("openai".to_owned()),
     }
 }
 
@@ -388,16 +478,13 @@ pub(crate) fn parse_chatgpt_usage(
     let used = primary
         .get("used_percent")
         .or_else(|| primary.get("usedPercent"))
-        .and_then(Value::as_f64)
-        .and_then(clamp_percent)?;
+        .and_then(percent_points)?;
     let remaining = 100u8.saturating_sub(used);
     let plan_label = payload
         .get("plan_type")
         .or_else(|| payload.get("planType"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .and_then(crate::quota_projection::plan_tier);
     let resets_at = primary
         .get("reset_at")
         .or_else(|| primary.get("resetAt"))
@@ -406,10 +493,14 @@ pub(crate) fn parse_chatgpt_usage(
         provider_id: provider_id.to_owned(),
         auth_method: "oauth_chatgpt".to_owned(),
         window: "primary_window".to_owned(),
+        id: "primary_window".to_owned(),
+        kind: kind_for_window("primary_window").to_owned(),
+        available: true,
         remaining_percent: remaining,
         used_percent: used,
         plan_label,
         resets_at,
+        channel_id: Some("openai".to_owned()),
     })
 }
 
@@ -431,11 +522,18 @@ fn read_varint(bytes: &[u8], idx: &mut usize) -> Option<u64> {
     None
 }
 
+fn remember_timestamp(val: f64, timestamps: &mut Vec<i64>) {
+    if val > 1_700_000_000.0 && val < 2_200_000_000.0 {
+        timestamps.push(val.floor() as i64);
+    }
+}
+
 fn collect_proto_numbers(
     bytes: &[u8],
     depth: usize,
     floats: &mut Vec<f64>,
-    has_timestamp: &mut bool,
+    timestamps: &mut Vec<i64>,
+    labels: &mut Vec<String>,
 ) {
     if depth > 6 {
         return;
@@ -451,9 +549,7 @@ fn collect_proto_numbers(
                 let Some(val) = read_varint(bytes, &mut idx) else {
                     break;
                 };
-                if val > 1_700_000_000 && val < 2_200_000_000 {
-                    *has_timestamp = true;
-                }
+                remember_timestamp(val as f64, timestamps);
             }
             1 => {
                 if idx + 8 > bytes.len() {
@@ -462,10 +558,10 @@ fn collect_proto_numbers(
                 let val = f64::from_le_bytes(bytes[idx..idx + 8].try_into().unwrap());
                 idx += 8;
                 if val.is_finite() {
-                    floats.push(val);
-                    if val > 1_700_000_000.0 && val < 2_200_000_000.0 {
-                        *has_timestamp = true;
+                    if !(1_700_000_000.0..2_200_000_000.0).contains(&val) {
+                        floats.push(val);
                     }
+                    remember_timestamp(val, timestamps);
                 }
             }
             2 => {
@@ -476,8 +572,13 @@ fn collect_proto_numbers(
                 if idx.checked_add(len).is_none_or(|end| end > bytes.len()) {
                     break;
                 }
-                collect_proto_numbers(&bytes[idx..idx + len], depth + 1, floats, has_timestamp);
+                let nested = &bytes[idx..idx + len];
                 idx += len;
+                if let Some(label) = plan_label_text(nested) {
+                    labels.push(label);
+                } else {
+                    collect_proto_numbers(nested, depth + 1, floats, timestamps, labels);
+                }
             }
             5 => {
                 if idx + 4 > bytes.len() {
@@ -492,6 +593,67 @@ fn collect_proto_numbers(
             _ => break,
         }
     }
+}
+
+fn plan_label_text(bytes: &[u8]) -> Option<String> {
+    if !(2..=24).contains(&bytes.len()) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '+')
+    {
+        return None;
+    }
+    let known = matches!(
+        text.to_ascii_lowercase().as_str(),
+        "pro"
+            | "plus"
+            | "max"
+            | "ultra"
+            | "lite"
+            | "super"
+            | "premium"
+            | "basic"
+            | "team"
+            | "business"
+            | "free"
+    );
+    known
+        .then(|| crate::quota_projection::plan_tier(text))
+        .flatten()
+}
+
+/// A 0–1 ratio and a 0–100 percent are the same observation. The larger
+/// normalized candidate wins, so 0.36 and 36 both become 36 used percent.
+fn grok_used_percent(floats: &[f64]) -> Option<f64> {
+    let mut best = None;
+    for &value in floats {
+        if !value.is_finite() {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        if (0.0..=100.0).contains(&value) {
+            candidates.push(value);
+        }
+        if (0.0..=1.0001).contains(&value) {
+            candidates.push((value * 100.0).clamp(0.0, 100.0));
+        }
+        for candidate in candidates {
+            best = Some(best.map_or(candidate, |current: f64| current.max(candidate)));
+        }
+    }
+    best
+}
+
+fn earliest_future_reset(timestamps: &[i64], now: i64) -> Option<String> {
+    timestamps
+        .iter()
+        .copied()
+        .filter(|at| *at > now)
+        .min()
+        .and_then(|at| normalized_reset(&at.to_string()))
 }
 
 pub(crate) fn parse_grok_grpc_web(
@@ -519,27 +681,32 @@ pub(crate) fn parse_grok_grpc_web(
         frames
     };
     let mut floats = Vec::new();
-    let mut has_timestamp = false;
+    let mut timestamps = Vec::new();
+    let mut labels = Vec::new();
     for payload in payloads {
-        collect_proto_numbers(payload, 0, &mut floats, &mut has_timestamp);
+        collect_proto_numbers(payload, 0, &mut floats, &mut timestamps, &mut labels);
     }
-    let max_used = floats
-        .into_iter()
-        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |cur| cur.max(v))));
-    let used = match (max_used.and_then(clamp_percent), has_timestamp) {
-        (Some(u), _) => u,
-        (None, true) => 0,
-        (None, false) => return None,
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let used = match (
+        grok_used_percent(&floats).and_then(clamp_percent),
+        timestamps.is_empty(),
+    ) {
+        (Some(used), _) => used,
+        (None, false) => 0,
+        (None, true) => return None,
     };
     Some(SubscriptionQuotaSnapshot {
         provider_id: provider_id.to_owned(),
         auth_method: "oauth_grok".to_owned(),
-        window: "credits".to_owned(),
+        window: "weekly".to_owned(),
+        id: "weekly".to_owned(),
+        kind: "weekly".to_owned(),
+        available: true,
         remaining_percent: 100u8.saturating_sub(used),
         used_percent: used,
-        plan_label: None,
-        resets_at: None,
+        plan_label: labels.into_iter().next(),
+        resets_at: earliest_future_reset(&timestamps, now),
+        channel_id: Some("grok".to_owned()),
     })
 }
 
@@ -558,7 +725,7 @@ mod tests {
         let snap = parse_chatgpt_usage("p-gpt", &chatgpt).unwrap();
         assert_eq!(snap.remaining_percent, 72);
         assert_eq!(snap.used_percent, 28);
-        assert_eq!(snap.plan_label.as_deref(), Some("plus"));
+        assert_eq!(snap.plan_label.as_deref(), Some("Plus"));
 
         // gRPC-web frame carrying field #1 float 35.0
         let mut msg = vec![(1 << 3) | 5];
@@ -640,5 +807,91 @@ mod tests {
         assert!(supports_subscription_quota(root.path(), "c-gpt"));
         assert!(!supports_subscription_quota(root.path(), "c-api"));
         assert!(!supports_subscription_quota(root.path(), "missing"));
+    }
+
+    fn proto_varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn grpc_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn grok_frame(used: f64, reset_unix: u64, plan: Option<&str>) -> Vec<u8> {
+        let mut payload = proto_varint((1 << 3) | 1);
+        payload.extend_from_slice(&used.to_le_bytes());
+        payload.extend(proto_varint(2 << 3));
+        payload.extend(proto_varint(reset_unix));
+        if let Some(plan) = plan {
+            let bytes = plan.as_bytes();
+            payload.extend(proto_varint((3 << 3) | 2));
+            payload.extend(proto_varint(bytes.len() as u64));
+            payload.extend_from_slice(bytes);
+        }
+        grpc_frame(&payload)
+    }
+
+    #[test]
+    fn grok_weekly_window_accepts_percent_and_ratio_and_keeps_its_reset() {
+        let reset = 1_900_000_000u64;
+        let expected = normalized_reset(&reset.to_string()).unwrap();
+        for used in [36.0, 0.36] {
+            let grok =
+                parse_grok_grpc_web("p-grok", &grok_frame(used, reset, Some("Pro"))).unwrap();
+            assert_eq!(grok.window, "weekly");
+            assert_eq!(grok.id, "weekly");
+            assert_eq!(grok.kind, "weekly");
+            assert_eq!(grok.remaining_percent, 64);
+            assert_eq!(grok.used_percent, 36);
+            assert_eq!(grok.resets_at.as_deref(), Some(expected.as_str()));
+            assert_eq!(grok.plan_label.as_deref(), Some("Pro"));
+            assert_ne!(grok.window, "credits");
+            let encoded = serde_json::to_string(&grok).unwrap();
+            assert!(!encoded.contains("credits"));
+        }
+    }
+
+    #[test]
+    fn chatgpt_null_primary_stays_visible_and_string_percent_parses() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let payload = json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "primary_window": null,
+                "secondary_window": {
+                    "used_percent": "28",
+                    "limit_window_seconds": 604800,
+                    "reset_at": now + 3 * 24 * 3600
+                }
+            }
+        });
+        let windows = chatgpt_windows_from_payload("codex", &payload, now).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].id, "5h");
+        assert_eq!(windows[0].kind, "rolling_5h");
+        assert!(!windows[0].available);
+        assert_eq!(windows[0].plan_label.as_deref(), Some("Pro"));
+        assert_eq!(windows[1].id, "weekly");
+        assert_eq!(windows[1].kind, "weekly");
+        assert!(windows[1].available);
+        assert_eq!(windows[1].used_percent, 28);
+        assert_eq!(windows[1].remaining_percent, 72);
+        assert_eq!(windows[1].plan_label.as_deref(), Some("Pro"));
+        assert!(windows[1].resets_at.is_some());
     }
 }

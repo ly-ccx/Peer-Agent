@@ -11,6 +11,7 @@ test('moonshot/decimal-negative-cash-no-inferred-currency-or-window', () => {
   assert.equal(result.balances[0].paid, '-0.42');
   assert.equal(result.balances[0].total, '49.58000001');
   assert.equal(result.balances[0].currency, '未标明币种');
+  assert.equal(result.balances[0].currencyMissing, true);
   assert.deepEqual(result.unavailable.map((row) => row.dimension), ['windows', 'spend']);
   assert.equal(parseMoonshotBalance({ ...moonshot, data: { available_balance: 0 } }).balances[0].total, '0');
 });
@@ -27,6 +28,8 @@ test('openrouter/exact-balance-and-account-total-not-key-total', () => {
 });
 test('openrouter/key-window-and-spend-periods', () => {
   const result = parseOpenRouterKey(key);
+  assert.equal(result.windows[0].id, 'weekly');
+  assert.equal(result.windows[0].kind, 'key_limit');
   assert.equal(result.windows[0].used, 5);
   assert.equal(result.windows[0].remaining, 15);
   assert.equal(result.windows[0].resetsAt, undefined);

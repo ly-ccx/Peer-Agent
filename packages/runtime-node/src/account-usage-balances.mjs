@@ -39,7 +39,7 @@ export function parseMoonshotBalance(payload) {
   // merely because the reference app's formatter hard-codes a dollar sign.
   return {
     success: true, status: 'ok', partial: true,
-    balances: [{ currency: '未标明币种', total, paid: decimal(payload.data.cash_balance), granted: decimal(payload.data.voucher_balance), ...account }],
+    balances: [{ currency: '未标明币种', currencyMissing: true, total, paid: decimal(payload.data.cash_balance), granted: decimal(payload.data.voucher_balance), ...account }],
     unavailable: [missing('windows', '余额接口不提供用量窗口；金额按账户原始单位显示，接口未返回币种'), missing('spend', '余额接口不提供账户消费明细')],
   };
 }
@@ -69,7 +69,7 @@ export function parseOpenRouterKey(payload) {
   if (limit !== undefined && (reportedRemaining !== undefined || consumed !== undefined)) {
     const remaining = reportedRemaining === undefined ? Math.max(0, Number(limit) - Number(consumed)) : Number(reportedRemaining);
     const used = reportedRemaining === undefined ? Number(consumed) : Math.max(0, Number(limit) - remaining);
-    windows.push({ id: 'openrouter-key', label: `Key ${reset?.[1] ?? '累计'}限额（USD）`, limit: Number(limit), used, remaining, unit: 'credits',
+    windows.push({ id: data.limit_reset === 'daily' || data.limit_reset === 'weekly' || data.limit_reset === 'monthly' ? data.limit_reset : 'key', kind: 'key_limit', label: `Key ${reset?.[1] ?? '累计'}限额（USD）`, limit: Number(limit), used, remaining, unit: 'currency',
       ...(Number(limit) > 0 ? { usedPercent: used / Number(limit) * 100, remainingPercent: Math.max(0, 100 - used / Number(limit) * 100) } : {}), ...keyScope });
   } else {
     unavailable.push(missing('windows', data.limit === null ? '当前 Key 未设置消费限额（不等于账户余额无限）' : 'Key 接口未返回完整限额数据'));

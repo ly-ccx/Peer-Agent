@@ -135,6 +135,29 @@ pub(super) async fn identity(home: &Path, channel: &str) -> Result<Identity, &'s
     .map_err(|_| "account_state_unavailable")?
 }
 
+pub(super) fn overlay_cached(mut latest: Official, cached: Option<&Official>) -> Official {
+    if latest.l3["missingReason"] == "account_changed" {
+        return latest;
+    }
+    let Some(stale) = cached.filter(|_| !latest.success()) else {
+        return latest;
+    };
+    let subscription_failure = latest.l3["missingReason"].clone();
+    let vendor_failure = latest
+        .vendor
+        .as_ref()
+        .map(|value| value["missingReason"].clone());
+    latest = stale.clone();
+    latest.stale();
+    if latest.l3["status"] == "observed" {
+        latest.l3["refreshFailure"] = subscription_failure;
+    }
+    if let (Some(vendor), Some(failure)) = (&mut latest.vendor, vendor_failure) {
+        vendor["refreshFailure"] = failure;
+    }
+    latest
+}
+
 fn account_error(error: Box<dyn std::error::Error + Send + Sync>) -> &'static str {
     if let Some(error) = error.downcast_ref::<peer_store::StoreError>() {
         return match error {
@@ -220,19 +243,7 @@ pub(super) async fn read(
         })
         .await?;
 
-    let mut result = value.latest.clone();
-    if let Some(stale) = value.last_success.as_ref().filter(|_| !result.success()) {
-        let subscription_failure = result.l3["missingReason"].clone();
-        let vendor_failure = result.vendor.as_ref().map(|v| v["missingReason"].clone());
-        result = stale.clone();
-        result.stale();
-        if result.l3["status"] == "observed" {
-            result.l3["refreshFailure"] = subscription_failure;
-        }
-        if let (Some(vendor), Some(failure)) = (&mut result.vendor, vendor_failure) {
-            vendor["refreshFailure"] = failure;
-        }
-    }
+    let mut result = overlay_cached(value.latest.clone(), value.last_success.as_ref());
     if refreshing || result.fresh_seconds() == 0 {
         result.stale();
     }
@@ -250,14 +261,29 @@ async fn refresh(
             if !key.subscription {
                 return Err("refresh_not_requested");
             }
-            subscription_quota::read_usage_windows(&key.home, &key.channel, &key.stamp, cancel)
-                .await
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                subscription_quota::read_usage_windows(&key.home, &key.channel, &key.stamp, cancel),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err("timeout"),
+            }
         },
         async {
             if !key.vendor {
                 return Err("refresh_not_requested");
             }
-            vendor::fetch(&key.home, &key.channel, &key.stamp, cancel).await
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                vendor::fetch(&key.home, &key.channel, &key.stamp, cancel),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err("timeout"),
+            }
         }
     );
     let observed = OffsetDateTime::now_utc().unix_timestamp();
@@ -272,32 +298,84 @@ async fn refresh(
         let mut l3 = match subscription {
             Err(reason) => unavailable(reason),
             Ok(windows) => {
+                let plan = windows.iter().find_map(|window| window.plan_label.clone());
+                let channel_id = windows.iter().find_map(|window| window.channel_id.clone());
                 let facts: Vec<_> = windows.into_iter().map(|mut window| {
                     window.resets_at = window.resets_at.as_deref().and_then(subscription_quota::normalized_reset);
-                    // Account/plan text is unnecessary in the persistent usage projection.
-                    window.plan_label = None;
-                    let prediction = match (window.resets_at.as_deref(), generation.as_ref(), store.as_mut()) {
-                        (Some(reset), Some(g), Some(db)) => db.subscription_sample(
-                            &key.channel, g, &window.window, reset, observed, window.used_percent,
-                        ).ok().flatten(),
-                        _ => None,
+                    let available = window.available;
+                    let prediction = if available {
+                        match (window.resets_at.as_deref(), generation.as_ref(), store.as_mut()) {
+                            (Some(reset), Some(generation), Some(db)) => db.subscription_sample(
+                                &key.channel, generation, &window.window, reset, observed, window.used_percent,
+                            ).ok().flatten(),
+                            _ => None,
+                        }
+                    } else {
+                        None
                     };
-                    json!({"warning":(window.remaining_percent<=15).then_some("low_remaining"),
-                        "unit":"percent","window":window,"burnRate":prediction})
+                    let mut projected = json!({
+                        "warning": (available && window.remaining_percent <= 15).then_some("low_remaining"),
+                        "unit": "percent",
+                        "window": window,
+                        "burnRate": prediction
+                    });
+                    if !available && let Some(fields) = projected["window"].as_object_mut() {
+                        fields.remove("usedPercent");
+                        fields.remove("remainingPercent");
+                    }
+                    projected
                 }).collect();
-                json!({"status":"observed","source":"official_subscription","freshness":"current","observedAt":observed,"windows":facts})
+                let mut observed_layer = json!({
+                    "status": "observed",
+                    "source": "official_subscription",
+                    "sourceKind": "provider",
+                    "freshness": "fresh",
+                    "observedAt": observed,
+                    "windows": facts
+                });
+                if let Some(plan) = plan {
+                    observed_layer["planTier"] = json!(plan);
+                }
+                if let Some(channel_id) = channel_id {
+                    observed_layer["channelId"] = json!(channel_id);
+                }
+                observed_layer
             }
         };
         let vendor = key.vendor.then(|| match vendor {
             Ok(facts) => {
                 if !facts.windows.is_empty() {
-                    let windows = json!({"status":"observed","source":"official_api","freshness":"current","observedAt":at,"windows":facts.windows});
+                    let mut windows = json!({
+                        "status": "observed",
+                        "source": "official_api",
+                        "sourceKind": "provider",
+                        "freshness": "fresh",
+                        "observedAt": at,
+                        "channelId": facts.channel_id,
+                        "windows": facts.windows
+                    });
+                    if let Some(plan) = facts.plan_tier.clone() {
+                        windows["planTier"] = json!(plan);
+                    }
                     if l3["status"] == "observed" { l3["vendor"] = windows; } else { l3 = windows; }
                 }
                 if facts.balances.is_empty() && facts.spend.is_empty() {
                     unavailable("cash_balance_not_provided")
                 } else {
-                    json!({"source":"official_api","status":"observed","freshness":"current","observedAt":at,"balances":facts.balances,"spend":facts.spend})
+                    let mut balances = json!({
+                        "source": "official_api",
+                        "sourceKind": "provider",
+                        "status": "observed",
+                        "freshness": "fresh",
+                        "observedAt": at,
+                        "channelId": facts.channel_id,
+                        "balances": facts.balances,
+                        "spend": facts.spend
+                    });
+                    if let Some(plan) = facts.plan_tier {
+                        balances["planTier"] = json!(plan);
+                    }
+                    balances
                 }
             }
             Err(reason) => unavailable(reason),
@@ -309,4 +387,43 @@ async fn refresh(
         }
         value
     }).await.unwrap_or_else(|_| Official::unavailable("account_state_unavailable", None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_expiry_keeps_the_last_success_and_marks_it_stale() {
+        let cached = Official {
+            l3: json!({
+                "status": "observed",
+                "freshness": "fresh",
+                "sourceKind": "provider",
+                "channelId": "openai",
+                "planTier": "Pro",
+                "windows": [{"window": {"id": "weekly", "kind": "weekly", "available": true}}]
+            }),
+            vendor: None,
+            observed: 1,
+        };
+        let failed = Official {
+            l3: unavailable("auth_expired"),
+            vendor: None,
+            observed: 2,
+        };
+        let projected = overlay_cached(failed, Some(&cached));
+        assert_eq!(projected.l3["freshness"], "stale");
+        assert_eq!(projected.l3["refreshFailure"], "auth_expired");
+        assert_eq!(projected.l3["planTier"], "Pro");
+        assert_eq!(projected.l3["channelId"], "openai");
+        let changed = Official {
+            l3: unavailable("account_changed"),
+            vendor: None,
+            observed: 3,
+        };
+        let kept = overlay_cached(changed, Some(&cached));
+        assert_eq!(kept.l3["missingReason"], "account_changed");
+        assert_ne!(kept.l3["freshness"], "stale");
+    }
 }

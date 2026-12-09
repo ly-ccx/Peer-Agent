@@ -44,6 +44,7 @@ mod oauth_callback;
 pub mod one_time_approval;
 pub mod principal;
 pub mod providers;
+mod quota_projection;
 pub mod recorder;
 pub mod sandbox_runtime;
 pub mod session_control;

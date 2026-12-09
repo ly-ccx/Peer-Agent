@@ -26,7 +26,7 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, gro
         <span className="account-usage-title">{zh ? '额度与用量' : 'Quota & usage'}</span>
         {badge && <span className="account-usage-badge">{badge}</span>}
       </div>
-      <button type="button" className="account-usage-refresh" disabled={loading} onClick={() => { onRefresh(); if (groupId) void unified.load(); }} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
+      <button type="button" className="account-usage-refresh" disabled={loading} onClick={() => { onRefresh(); if (groupId) void unified.load(true); }} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
         <PeerIcon name="refresh" size={14} />
         <span>{zh ? '刷新' : 'Refresh'}</span>
       </button>

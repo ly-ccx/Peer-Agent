@@ -112,6 +112,12 @@ export function useUsageSettingsData(window: UnifiedUsageQuery['window'], runtim
   return {
     read, query, identity, month: window === 'monthly' ? read.snapshot?.activity : month.snapshot?.activity,
     bots, providers, channels, budgets, reloadBudget, directoryFailed, official: currentOfficial, officialFailed, officialPending,
-    refresh: () => setRefreshSequence(value => value + 1), refreshOfficial,
+    refresh: () => {
+      setRefreshSequence(value => value + 1);
+      const ids = channels.filter(provider => provider.spendBudget?.enabled || provider.apiKeyConfigured
+        || provider.authMethod === 'oauth_chatgpt' || provider.authMethod === 'oauth_grok')
+        .map(provider => provider.groupId || provider.id);
+      if (ids.length) void refreshOfficial(ids, 'both');
+    }, refreshOfficial,
   };
 }
