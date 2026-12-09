@@ -21,6 +21,7 @@ type Snapshots = Arc<Mutex<HashMap<PathBuf, String>>>;
 #[derive(Default)]
 pub(super) struct FileProvider {
     snapshots: Snapshots,
+    matter_root: Option<PathBuf>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -209,6 +210,10 @@ pub(super) fn slice_lines(content: &str, args: &Value) -> Result<Value, HostErro
 }
 
 impl CapabilityProvider for FileProvider {
+    fn mount_matter_reads(&mut self, root: &Path) {
+        self.matter_root = Some(root.to_path_buf());
+    }
+
     fn manifests(&self) -> Vec<(String, Value)> {
         file_manifests()
             .as_array()
@@ -277,14 +282,22 @@ impl CapabilityProvider for FileProvider {
         } else if operation == Operation::Write {
             target::resolve_write(&canonical_workspace, raw_path)?
         } else {
-            match resolve(&canonical_workspace, raw_path) {
+            match resolve_matter_read(&canonical_workspace, raw_path, self.matter_root.as_deref()) {
                 Ok(path) => path,
-                Err(HostError("file_parent_unavailable")) => {
+                Err(HostError("file_parent_unavailable"))
+                    if self.matter_root.is_none() || !matter_alias(raw_path) =>
+                {
                     target::resolve_write(&canonical_workspace, raw_path)?
                 }
                 Err(error) => return Err(error.into()),
             }
         };
+        if operation.write()
+            && let Some(root) = &self.matter_root
+            && (path.starts_with(root) || other_matter(root, &path))
+        {
+            return Err(HostError("write_scope_denied").into());
+        }
         match operation {
             Operation::Write => {
                 if string(&args, "content")?.len() > WRITE_BYTES {
@@ -510,6 +523,187 @@ impl PreparedEffect for FileEffect {
         }))
     }
 }
+
+pub(crate) fn matter_read_alias(input: &str) -> bool {
+    matter_alias(input)
+}
+
+fn matter_alias(input: &str) -> bool {
+    let input = input.trim().trim_start_matches("./");
+    matches!(
+        input,
+        "spec.md" | "report.md" | "diff.json" | "run-brief.md" | "thread.jsonl"
+    ) || input.starts_with("runs/")
+        || input.starts_with("spec/")
+        || input.starts_with("context/")
+}
+
+fn other_matter(matter: &Path, path: &Path) -> bool {
+    matter.parent().is_some_and(|parent| {
+        parent.file_name() == Some(std::ffi::OsStr::new("matters"))
+            && path.starts_with(parent)
+            && !path.starts_with(matter)
+    })
+}
+
+fn other_matter_lexical(matter: &Path, raw: &Path) -> bool {
+    let Some(matter_id) = matter.file_name() else {
+        return false;
+    };
+    let components: Vec<_> = raw.components().collect();
+    components.windows(2).any(|window| {
+        matches!(
+            (window[0], window[1]),
+            (
+                std::path::Component::Normal(dir),
+                std::path::Component::Normal(id)
+            ) if dir == "matters" && id != matter_id
+        )
+    })
+}
+
+/// True when `raw` is the Matter root or a path beneath it. Ancestor symlinks
+/// such as macOS `/var` → `/private/var` do not count: only an ancestor that
+/// canonicalizes to `root` itself, or to a directory inside it, does.
+fn path_within(root: &Path, raw: &Path) -> bool {
+    if raw.starts_with(root) {
+        return true;
+    }
+    let mut cursor = raw.to_path_buf();
+    while cursor.pop() {
+        if cursor.as_os_str().is_empty() {
+            break;
+        }
+        if cursor == root {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&cursor)
+            && (canon == root || canon.starts_with(root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Symlinks at or below `root` are escapes. Call this only for a path already
+/// known to sit inside `root`; ancestors above `root` are not inspected.
+fn symlink_inside(root: &Path, raw: &Path) -> bool {
+    let mut cursor = raw.to_path_buf();
+    loop {
+        if std::fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+        if cursor == root
+            || std::fs::canonicalize(&cursor).ok().as_deref() == Some(root)
+            || !cursor.pop()
+        {
+            return false;
+        }
+    }
+}
+
+fn existing_real(root: &Path, path: &Path) -> Result<Option<PathBuf>, HostError> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    if symlink_inside(root, path) {
+        return Err(HostError("file_unavailable"));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|_| HostError("file_unavailable"))?;
+    if canon.starts_with(root) {
+        Ok(Some(canon))
+    } else {
+        Err(HostError("file_unavailable"))
+    }
+}
+
+fn existing_matter_relative(matter: &Path, raw: &Path) -> Result<Option<PathBuf>, HostError> {
+    if raw.is_absolute()
+        || raw.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(HostError("file_unavailable"));
+    }
+    let mut cursor = matter.to_path_buf();
+    for component in raw.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(HostError("file_unavailable"));
+        };
+        cursor.push(name);
+        if std::fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(HostError("file_unavailable"));
+        }
+    }
+    if !cursor.exists() {
+        return Ok(None);
+    }
+    if symlink_inside(matter, &cursor) {
+        return Err(HostError("file_unavailable"));
+    }
+    let canon = std::fs::canonicalize(&cursor).map_err(|_| HostError("file_unavailable"))?;
+    if canon.starts_with(matter) {
+        Ok(Some(canon))
+    } else {
+        Err(HostError("file_unavailable"))
+    }
+}
+
+fn resolve_matter_read(
+    workspace: &Path,
+    input: &str,
+    matter: Option<&Path>,
+) -> Result<PathBuf, HostError> {
+    let input = input.trim();
+    if input.is_empty() || input.len() > 16384 || input.contains('\0') {
+        return Err(HostError("invalid_path"));
+    }
+    let raw = Path::new(input);
+    if let Some(matter) = matter {
+        if raw.is_absolute() {
+            let within = path_within(matter, raw);
+            // A symlink inside this Matter, including one whose target leaves it,
+            // is an escape. Do not walk ancestors of a worktree path: on macOS
+            // `/tmp` and `/var` are symlinks and would reject every temp file.
+            if within && symlink_inside(matter, raw) {
+                return Err(HostError("file_unavailable"));
+            }
+            if let Ok(canon) = std::fs::canonicalize(raw) {
+                if other_matter(matter, &canon) || (within && !canon.starts_with(matter)) {
+                    return Err(HostError("file_unavailable"));
+                }
+                if canon.starts_with(matter) {
+                    return Ok(canon);
+                }
+            } else if within || other_matter_lexical(matter, raw) {
+                return Err(HostError("file_unavailable"));
+            }
+        } else if matter_alias(input) {
+            match existing_real(workspace, &workspace.join(raw))? {
+                Some(path) => return Ok(path),
+                None => {
+                    if let Some(path) = existing_matter_relative(matter, raw)? {
+                        return Ok(path);
+                    }
+                }
+            }
+        }
+    }
+    let resolved = resolve(workspace, input)?;
+    if let Some(matter) = matter
+        && other_matter(matter, &resolved)
+    {
+        return Err(HostError("file_unavailable"));
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

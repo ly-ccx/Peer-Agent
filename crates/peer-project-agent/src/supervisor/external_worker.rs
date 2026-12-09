@@ -317,7 +317,7 @@ impl SessionSupervisor {
                 events,
             }) => {
                 prompt.push_str(&format!(
-                    "\n\nThe previous external session is unavailable. Continue in this worktree from {spec_path} sha256 {spec_sha256}. Latest Matter events:\n{events}\n"
+                    "\n\nThe previous external session is unavailable. Continue from the Matter specification at {spec_path} sha256 {spec_sha256}. Read it with read_file. Do not copy it into the worktree. Latest Matter events:\n{events}\n"
                 ));
                 None
             }

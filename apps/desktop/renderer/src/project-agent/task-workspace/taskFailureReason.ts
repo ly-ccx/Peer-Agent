@@ -20,6 +20,8 @@ export function formatFailureReason(code: string, isZh: boolean): string {
     verifier_permission_denied: '核验会话触发了只读边界限制',
     verifier_report_invalid: '未能读取核验结论，请重新核验',
     verifier_host_interrupted: '执行端重启，结果检查已中断',
+    artifact_invalid:
+      '子任务结束时未产出有效交付报告（artifact_invalid），可点击详情查看执行轨迹或重新派发。',
   };
   const knownEn: Record<string, string> = {
     tool_not_projected: 'The tool this task needs is unavailable',
@@ -36,6 +38,8 @@ export function formatFailureReason(code: string, isZh: boolean): string {
     verifier_permission_denied: 'Verifier attempted an action outside its read-only boundary',
     verifier_report_invalid: 'The verification result could not be read. Try verifying again.',
     verifier_host_interrupted: 'Verification interrupted by host restart',
+    artifact_invalid:
+      'The delegated task ended without a valid delivery report (artifact_invalid). Open Details for the trace, or dispatch it again.',
   };
   const dict = isZh ? knownZh : knownEn;
   if (Object.hasOwn(dict, code)) return dict[code];

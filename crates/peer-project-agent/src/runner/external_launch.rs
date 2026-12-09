@@ -159,8 +159,21 @@ impl ExternalTurn<'_> {
             instance_id: instance.instance.settings.instance_id.clone(),
             matter_id: self.matter.map(str::to_owned),
             session_id: Some(self.conversation.into()),
-            spec_path: self.matter.map(|_| "spec.md".to_owned()),
-            report_target_path: Some(format!("runs/{run_id}/report.md")),
+            spec_path: self.matter.and_then(|id| {
+                peer_store::MatterFiles::new(self.home)
+                    .managed_path(id, "spec.md")
+                    .ok()
+                    .map(|path| path.display().to_string())
+            }),
+            report_target_path: self
+                .matter
+                .and_then(|id| {
+                    peer_store::MatterFiles::new(self.home)
+                        .managed_path(id, &format!("runs/{run_id}/report.md"))
+                        .ok()
+                        .map(|path| path.display().to_string())
+                })
+                .or_else(|| Some(format!("runs/{run_id}/report.md"))),
             allowed_tools,
             permission_tier,
             allow_global_memory: is_global,

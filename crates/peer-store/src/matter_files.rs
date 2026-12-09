@@ -210,6 +210,39 @@ impl MatterFiles {
         })
     }
 
+    /// Canonical path of a managed artifact. The matter directory is real; the file may not exist yet.
+    pub fn managed_path(
+        &self,
+        matter_id: &str,
+        relative: &str,
+    ) -> Result<PathBuf, MatterFileError> {
+        if !valid_id(matter_id) || !valid_relative(relative) {
+            return Err(MatterFileError::InvalidId);
+        }
+        let home = fs::canonicalize(&self.home)?;
+        let matter = prepare_matter(&home, matter_id)?;
+        let mut cursor = matter.clone();
+        let parts: Vec<&str> = relative.split('/').collect();
+        let (dirs, file_name) = parts.split_at(parts.len() - 1);
+        for dir in dirs {
+            cursor.push(dir);
+            if cursor.exists() {
+                ensure_real_child(&matter, &cursor)?;
+            } else if fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(MatterFileError::Escape);
+            }
+        }
+        cursor.push(file_name[0]);
+        if fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(MatterFileError::Escape);
+        }
+        if cursor.exists() {
+            ensure_real_child(&matter, &cursor)?;
+        }
+        Ok(cursor)
+    }
+
     fn write_markdown(
         &self,
         matter_id: &str,

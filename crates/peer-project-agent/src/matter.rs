@@ -21,7 +21,9 @@ mod deliverables;
 mod execution;
 mod file_resources;
 mod spec_files;
-pub(crate) use spec_files::{hydrate_worker_output, page_report, record_worker_delivery};
+pub(crate) use spec_files::{
+    ensure_matter_delivery, hydrate_worker_output, page_report, record_worker_delivery,
+};
 mod runtime_handoff;
 pub use runtime_handoff::RuntimeHandoffInput;
 mod host;

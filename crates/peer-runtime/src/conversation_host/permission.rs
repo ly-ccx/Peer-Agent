@@ -333,6 +333,66 @@ impl Host<'_> {
         }
         Ok(())
     }
+    /// `read_file("spec.md")` is resolved to the Matter file before authorization.
+    /// If a caller still hands the relative alias to the read-scope observer,
+    /// recover that Matter file instead of failing because the worktree copy
+    /// does not exist.
+    async fn matter_alias_scope(
+        &mut self,
+        capability: &str,
+        args: &Value,
+        workspace: &Path,
+    ) -> Result<Option<ResolvedReadScope>, HostError> {
+        let Some(root) = self.bound_matter_root() else {
+            return Ok(None);
+        };
+        let Some(alias) = args.get("path").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let relative = alias.trim().trim_start_matches("./");
+        if !crate::providers::matter_read_alias(relative) {
+            return Ok(None);
+        }
+        let raw = Path::new(relative);
+        if raw.is_absolute()
+            || raw.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        match self
+            .wait_owned(ResolvedReadScope::observe_request(
+                root.join(relative),
+                capability.to_owned(),
+                workspace.to_owned(),
+                "file_unavailable",
+            ))
+            .await??
+        {
+            ReadScopeObservation::Resolved { scope, .. }
+                if Path::new(&scope.facts.path).starts_with(&root) =>
+            {
+                Ok(Some(scope))
+            }
+            ReadScopeObservation::InvalidTarget(_) => Ok(None),
+            ReadScopeObservation::Resolved { .. } => Ok(None),
+        }
+    }
+
+    fn bound_matter_root(&self) -> Option<std::path::PathBuf> {
+        let id = self
+            .delegated_contract
+            .as_ref()
+            .and_then(|contract| contract.matter_id.as_deref())?;
+        crate::providers::canonical_matter_root(&self.home, id)
+    }
+
     pub(super) async fn authorize(
         &mut self,
         operation: PermissionCall<'_>,
@@ -406,13 +466,14 @@ impl Host<'_> {
             .map_err(|_| HostError("permission_arguments_invalid"))?;
         let (level, revision) = self.access.snapshot()?;
         let admission = self.tool_admission()?;
-        let (scope, inside, read_path_error) = if let Some((path, path_unavailable)) = read_path {
+        let (scope, mut inside, read_path_error) = if let Some((path, path_unavailable)) = read_path
+        {
             let workspace = self.workspace.clone();
             match self
                 .wait_owned(ResolvedReadScope::observe_request(
                     path,
                     capability.to_owned(),
-                    workspace,
+                    workspace.clone(),
                     path_unavailable,
                 ))
                 .await??
@@ -421,17 +482,32 @@ impl Host<'_> {
                     (Some(scope), Some(inside), None)
                 }
                 ReadScopeObservation::InvalidTarget(error) => {
-                    self.source_current()?;
-                    self.check_delegated_action_gate()?;
-                    if self.access.snapshot()?.1 != revision {
-                        return Err(HostError("permission_policy_changed"));
+                    if let Some(scope) = self
+                        .matter_alias_scope(capability, args, &workspace)
+                        .await?
+                    {
+                        (Some(scope), Some(true), None)
+                    } else {
+                        self.source_current()?;
+                        self.check_delegated_action_gate()?;
+                        if self.access.snapshot()?.1 != revision {
+                            return Err(HostError("permission_policy_changed"));
+                        }
+                        (None, None, Some(error))
                     }
-                    (None, None, Some(error))
                 }
             }
         } else {
             (None, None, None)
         };
+        if inside == Some(false)
+            && permission == ProviderPermission::Read
+            && let Some(root) = self.bound_matter_root()
+            && let Some(scope) = &scope
+            && Path::new(&scope.facts.path).starts_with(&root)
+        {
+            inside = Some(true);
+        }
         let mut vault_binding = self.bind_vault(capability, args)?;
         let scope_value = scope
             .as_ref()

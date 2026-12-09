@@ -1076,6 +1076,57 @@ fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
     );
 }
 
+#[test]
+fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "delivery-gap", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let created = service
+        .create_user(&entry.workspace_id, "create-gap", brief())
+        .unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    let mut plan = json!({
+        "workspaceId": entry.workspace_id,
+        "delegationOrigin": {"matterId": id, "sessionId": "run-gap"}
+    });
+    super::record_worker_delivery(home.path(), &mut plan, " \n");
+    assert!(plan["delegationOrigin"].get("reportPath").is_none());
+    let missing = super::spec_files::ensure_matter_delivery(home.path(), &plan, " ").unwrap_err();
+    assert!(missing.contains("artifact_invalid: missing_delivery_report"));
+    let ready = super::spec_files::ensure_matter_delivery(home.path(), &plan, "Checks passed\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready, "Checks passed");
+    plan["delegationOrigin"]["diffSummary"] = json!({"filesChanged": 2});
+    let synthesized = super::spec_files::ensure_matter_delivery(home.path(), &plan, "")
+        .unwrap()
+        .unwrap();
+    assert!(synthesized.contains("2 worktree file"));
+    let files = peer_store::MatterFiles::new(home.path());
+    files
+        .write_run_report(id, "run-gap", 1, "Already delivered.\n")
+        .unwrap();
+    plan["delegationOrigin"]["reportPath"] = json!("runs/run-gap/report.md");
+    let kept = super::spec_files::ensure_matter_delivery(home.path(), &plan, "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept, "Already delivered.");
+    let written = files.write_spec(id, 1, "full specification\n").unwrap();
+    let absolute = files.managed_path(id, "spec.md").unwrap();
+    let brief = super::spec_files::specification_brief(
+        "Do the work.",
+        &written.relative_path,
+        &written.sha256,
+        Some(&absolute),
+    );
+    assert!(brief.contains("Authoritative specification: spec.md"));
+    assert!(brief.contains(&absolute.display().to_string()));
+    assert!(brief.contains("does not copy it into the worktree"));
+    assert!(!checkout.path().join("spec.md").exists());
+}
+
 fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
     relative
         .split('/')
