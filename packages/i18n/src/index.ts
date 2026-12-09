@@ -658,6 +658,7 @@ export type TranslationKey =
   | 'projectAgent.chat.work.handoff'
   | 'projectAgent.chat.work.verifyingHint'
   | 'projectAgent.chat.work.open'
+  | 'projectAgent.matter.viewExecutionTrace'
   | 'projectAgent.task.cancel'
   | 'projectAgent.task.cancelling'
   | 'projectAgent.task.cancelFailed'
@@ -2950,6 +2951,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.handoff': '由 {name} 在主对话中跟进，需要你决定时会说明。',
     'projectAgent.chat.work.verifyingHint': '正在核对执行结果，结束后会在对话中告诉你。',
     'projectAgent.chat.work.open': '查看任务详情',
+    'projectAgent.matter.viewExecutionTrace': '查看执行轨迹',
     'projectAgent.task.cancel': '取消任务',
     'projectAgent.task.cancelling': '正在取消…',
     'projectAgent.task.cancelFailed': '取消未完成，请重试。已有结果会保留。',
@@ -4935,6 +4937,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.handoff': '{name} follows up in the main conversation and explains when a decision is needed from you.',
     'projectAgent.chat.work.verifyingHint': 'Checking the execution result. You will hear back in the conversation when the check ends.',
     'projectAgent.chat.work.open': 'View task details',
+    'projectAgent.matter.viewExecutionTrace': 'View execution trace',
     'projectAgent.task.cancel': 'Cancel task',
     'projectAgent.task.cancelling': 'Cancelling…',
     'projectAgent.task.cancelFailed': 'Could not cancel. Please retry. Existing results are preserved.',
