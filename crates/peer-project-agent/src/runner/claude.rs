@@ -36,12 +36,7 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if profile.is_global()
-            || !crate::runtime_binding::direct_conversation_owned(
-                &profile,
-                opts.conversation_id,
-                &meta,
-            )
+        if !crate::runtime_binding::direct_conversation_owned(&profile, opts.conversation_id, &meta)
         {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
@@ -131,7 +126,12 @@ impl ProjectAgentRunner {
             model_spans: vec![],
         });
         let mut content = TurnContent::default();
-        let (launch, control) = external_launch::ExternalTurn {
+        let global_bot = profile.is_global();
+        let remote_turn = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
+        let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
             root: &workspace,
@@ -140,9 +140,17 @@ impl ProjectAgentRunner {
             matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
             matter_run_id: None,
             role: HarnessRole::Direct,
+            steward: profile
+                .is_global()
+                .then(|| self.global_steward(opts.workspace_id, &epoch)),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await?;
+        let external_launch::ExternalLaunch {
+            resources: launch,
+            control,
+            context_note,
+        } = launched;
         let turn = launch.run(async {
             if let Some(previous) = &previous
                 && transcript()
@@ -165,11 +173,14 @@ impl ProjectAgentRunner {
             if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
-            let prompt = crate::runtime_binding::external_direct_prompt(
-                &store,
-                opts.conversation_id,
-                input,
-            )?;
+            let prompt = external_launch::with_context_note(
+                context_note,
+                crate::runtime_binding::external_direct_prompt(
+                    &store,
+                    opts.conversation_id,
+                    input,
+                )?,
+            );
             if !same_instance(&frozen) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
@@ -256,6 +267,9 @@ impl ProjectAgentRunner {
                         .await
                         .map_err(|err| ProjectError::code(err.0))?,
                 );
+                if let Some(executor) = host.as_mut() {
+                    external_launch::admit_external_direct_turn(executor, global_bot, remote_turn);
+                }
                 driver
                     .start(frozen.clone(), transcript(), &prompt)
                     .await

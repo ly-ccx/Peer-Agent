@@ -17,7 +17,7 @@ import { CompletionReview } from './CompletionReview';
 import { BotInputContext } from './BotInputContext';
 import { useQuestionDismissal } from './useQuestionDismissal';
 import { useCardPresence } from './useCardPresence';
-import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
+import { isProjectCreationCapability } from '../state/globalConcierge';
 import { DirectApprovalReview, ProjectCreationReview, projectCreationReview } from './DirectApprovalReview';
 import { ApprovalCardFooter, allowOnceLabel, singleApprovalScope } from './ApprovalCardChrome';
 import { approvalPresentation } from './approvalPresentation';
@@ -120,8 +120,8 @@ function CardItem({
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;
   const planApproval = card.kind === 'plan_approval';
-  const projectCreation = card.kind === 'approval' && card.refs?.capabilityId === PROJECT_CREATION_CAPABILITY
-    && Boolean(card.refs.turnId && card.refs.toolCallId);
+  const projectCreation = card.kind === 'approval' && isProjectCreationCapability(card.refs?.capabilityId)
+    && Boolean(card.refs?.turnId && card.refs?.toolCallId);
   const creationReview = projectCreation ? projectCreationReview(card.approvalReview) : null;
   const directApproval = projectCreation || card.kind === 'approval' && Boolean(card.refs?.turnId && card.refs.toolCallId);
   const workerApproval = card.kind === 'approval' && !directApproval && !!card.allowedDecisions;

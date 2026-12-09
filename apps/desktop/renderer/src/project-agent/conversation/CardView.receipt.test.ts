@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import { accessLevelTitle } from '../../chat/state/preferences.ts';
-import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge.ts';
+import { PROJECT_CREATION_CAPABILITY, isProjectCreationCapability } from '../state/globalConcierge.ts';
 import { approvalPresentation } from './approvalPresentation.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
 import * as recoveryPresentation from '../state/recoveryPresentation.ts';
@@ -25,7 +25,7 @@ const modules: Record<string, unknown> = {
   react: { useId: () => 'disclosure', useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
   'react/jsx-runtime': jsx,
   '../ExecutorIcon': { FrozenExecutorBadge: 'frozen-executor' },
-  '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
+  '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY, isProjectCreationCapability },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
   '../state/recoveryPresentation': recoveryPresentation,
   '../../ui/resources/useResourceState': { useResourceRead: () => ({}) },
@@ -110,6 +110,24 @@ test('project creation exposes only the single-use decisions and retains its rea
   const settled = render({ ...creation, resolvedState: 'resolved', resolution: { state: 'approved' }, actions: [] });
   assert.equal(settled.type, 'section');
   assert.equal(buttons(settled), 0);
+});
+
+test('an external engine creation approval uses the same bind card and open review', () => {
+  assert.equal(isProjectCreationCapability('local.peer_control.global_bot_create'), true);
+  assert.equal(isProjectCreationCapability('local.shell.exec'), false);
+  const creation: BotChatCard = {
+    ...source, cardId: 'card:approval:external', content: 'local.peer_control.global_bot_create', approvalReview: '{}',
+    refs: { approvalId: 'external', capabilityId: 'local.peer_control.global_bot_create', turnId: 'turn', toolCallId: 'tool' },
+    actions: ['allow', 'allow_task', 'reject', 'cancel'].map(id => ({ id })),
+  };
+  const tree = render(creation);
+  const serialized = JSON.stringify(tree);
+  assert.equal(buttons(tree), 3);
+  assert.match(serialized, /bot-project-creation-approval/);
+  assert.match(serialized, /creation-review/);
+  assert.match(serialized, /仅此一次批准/);
+  assert.match(serialized, /拒绝/);
+  assert.doesNotMatch(serialized, /local\.peer_control\.global_bot_create/);
 });
 
 test('worker approval uses the legacy decision route with only the host-supported actions', () => {

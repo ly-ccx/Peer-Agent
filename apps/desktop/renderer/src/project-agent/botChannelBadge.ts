@@ -1,9 +1,4 @@
-import {
-  isGlobalBotProfile,
-  type LockedConversationRuntime,
-  type RuntimeBinding,
-  type RuntimeKind,
-} from '@peer-agent/protocol';
+import type { LockedConversationRuntime, RuntimeBinding, RuntimeKind } from '@peer-agent/protocol';
 import { executorKindFromRuntime } from './runtimeBrandCatalog.ts';
 
 export interface BotChannelProfile {
@@ -88,13 +83,12 @@ const PEER_AVATAR: BotAvatarRuntimeProps = { executorKind: 'peer', runtimeManife
 /**
  * The cat wears the execution engine that is actually in front of the user.
  * A locked thread wins, then a draft selection, then the live thread, then the
- * bot's default. Peer Core and the global Peer bot stay unmarked.
+ * bot's default. Peer Core stays unmarked.
  */
 export function botAvatarRuntimeProps(
   profile: BotChannelProfile | null | undefined,
   source?: BotAvatarRuntimeSource | null,
 ): BotAvatarRuntimeProps {
-  if (isGlobalBotProfile(profile)) return PEER_AVATAR;
   const entries = source?.entries;
   const candidates = [
     bindingFromLocked(source?.lockedRuntime, entries),

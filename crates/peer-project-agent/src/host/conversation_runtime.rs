@@ -384,7 +384,7 @@ impl NativeProjectHost {
         allow_external: bool,
     ) -> Result<DirectRuntimeSelection, ProjectError> {
         let requested = explicit.or(profile.runtime_binding.as_ref());
-        if requested.is_none() && !profile.is_global() && allow_external {
+        if requested.is_none() && allow_external {
             match resolve_role_target(
                 &self.data_home,
                 "project_agent",
@@ -403,13 +403,8 @@ impl NativeProjectHost {
                 None => {}
             }
         }
-        DirectRuntimeSelection::resolve(
-            &self.data_home,
-            requested,
-            None,
-            !profile.is_global() && allow_external,
-        )
-        .map_err(|error| ProjectError::code(error.code))
+        DirectRuntimeSelection::resolve(&self.data_home, requested, None, allow_external)
+            .map_err(|error| ProjectError::code(error.code))
     }
 
     fn check_direct_input(
@@ -445,9 +440,7 @@ impl NativeProjectHost {
         profile: &BotProfile,
         selection: &DirectRuntimeSelection,
     ) -> Result<(), ProjectError> {
-        if (profile.is_global() && selection.instance.kind() != RuntimeKind::Peer)
-            || !selection.instance.manifest().capabilities.direct_chat
-        {
+        if !selection.instance.manifest().capabilities.direct_chat {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
         if selection.instance.kind() == RuntimeKind::Peer
@@ -847,7 +840,7 @@ impl NativeProjectHost {
         request: &ConversationHandoffRequest,
         source_instance: &str,
     ) -> Result<DirectRuntimeSelection, ProjectError> {
-        if profile.is_global() || request.target_instance_id == source_instance {
+        if request.target_instance_id == source_instance {
             return Err(ProjectError::code("HANDOFF_TARGET_SCOPE_MISMATCH"));
         }
         let target = DirectRuntimeSelection::explicit(
@@ -1445,6 +1438,102 @@ mod tests {
         let stored = restarted.profiles().read(workspace).unwrap();
         assert_eq!(stored.agent_conversation_id.as_deref(), Some(source));
         assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_peer_uses_external_engines_and_keeps_its_protected_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let data = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(data.path(), "test", Some(1)).unwrap();
+        let global = host.ensure_global_bot().unwrap();
+        let binary = data.path().join("codex");
+        fs::write(
+            &binary,
+            include_bytes!("../../../peer-core-rpc/tests/fixtures/codex-direct.py"),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let codex = install(data.path(), Some(&binary));
+        let workspace = global.workspace_id.clone();
+        let root = host.direct_workspace_path(&workspace).unwrap();
+        assert!(crate::global_bot::non_git_sandbox(data.path(), &root));
+        let created = host
+            .create_direct_thread(&workspace, Some("codex-default"))
+            .unwrap();
+        let thread = created["conversationId"].as_str().unwrap().to_owned();
+        let locked = host
+            .submit_conversation_input(
+                &input(&workspace, "external", "Review the sandbox notes."),
+                Some(&thread),
+                Some(&codex),
+            )
+            .unwrap();
+        assert_eq!(locked.locked_runtime.unwrap().kind, RuntimeKind::Codex);
+        let main = global.profile.agent_conversation_id.clone().unwrap();
+        host.inputs
+            .consume_with_route(&workspace, &host.conversations, true, |input| {
+                Ok(input.thread_target.conversation(&main).to_owned())
+            })
+            .unwrap();
+        host.inputs
+            .mark_executed(&workspace, &["external".into()], &[], true)
+            .unwrap();
+        let to_peer = ConversationHandoffRequest {
+            workspace_id: workspace.clone(),
+            source_conversation_id: thread,
+            target_instance_id: "peer-builtin".into(),
+            target_model: None,
+            target_effort: None,
+            source_revision: None,
+            target_revision: None,
+            operation_id: None,
+        };
+        let ready = host.preview_conversation_handoff(&to_peer).unwrap();
+        assert_eq!(ready["settled"], true, "{ready}");
+        assert_ne!(
+            ready["targetAdmission"]["code"], "HANDOFF_TARGET_SCOPE_MISMATCH",
+            "{ready}"
+        );
+        host.submit_conversation_input(
+            &input(&workspace, "main", "Stay with Peer Core."),
+            Some(&main),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        host.inputs
+            .consume(&workspace, &main, &host.conversations, true)
+            .unwrap();
+        host.inputs
+            .mark_executed(&workspace, &["main".into()], &[], true)
+            .unwrap();
+        let to_codex = ConversationHandoffRequest {
+            workspace_id: workspace.clone(),
+            source_conversation_id: main,
+            target_instance_id: "codex-default".into(),
+            target_model: None,
+            target_effort: None,
+            source_revision: None,
+            target_revision: None,
+            operation_id: Some("global-to-codex".into()),
+        };
+        let preview = host.preview_conversation_handoff(&to_codex).unwrap();
+        assert_eq!(preview["settled"], true, "{preview}");
+        assert_eq!(preview["targetAdmission"]["admitted"], true, "{preview}");
+        let committed = host
+            .commit_conversation_handoff(&ConversationHandoffRequest {
+                source_revision: preview["sourceRevision"].as_str().map(str::to_owned),
+                target_revision: preview["targetAdmission"]["revision"].as_u64(),
+                ..to_codex
+            })
+            .unwrap();
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(
+            host.delete_bot_prepare(&workspace, false).unwrap()["code"],
+            crate::BUILTIN_GLOBAL_BOT_PROTECTED
+        );
     }
 
     #[test]

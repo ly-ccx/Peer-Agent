@@ -225,7 +225,11 @@ impl PeerControlMcpServer {
         scope.allowed_tools.contains(&tool)
             && (matches!(
                 tool,
-                ControlTool::MemoryRead | ControlTool::WorkspaceRead | ControlTool::MatterRead
+                ControlTool::MemoryRead
+                    | ControlTool::WorkspaceRead
+                    | ControlTool::MatterRead
+                    | ControlTool::GlobalBotsList
+                    | ControlTool::GlobalBotInspect
             ) || scope.permission_tier != RuntimePermissionLevel::Readonly)
             && (!matches!(
                 tool,

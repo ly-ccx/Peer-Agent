@@ -296,7 +296,7 @@ tokio::task_local! {
 }
 
 #[derive(Default)]
-struct Activities {
+pub(crate) struct Activities {
     by_conversation: HashMap<(String, String), ProjectAgentActivity>,
     latest: HashMap<String, String>,
 }
@@ -357,6 +357,38 @@ impl ProjectAgentRunner {
                 clock,
                 changed: Some(changed),
             };
+        }
+    }
+
+    pub(super) fn global_steward(
+        &self,
+        workspace: &str,
+        epoch: &str,
+    ) -> external_control::GlobalSteward {
+        let review_available = self
+            .direct_permission_factory
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|factory| factory(workspace).supports_project_creation_review());
+        let main_conversation_id = BotProfileStore::new(&self.data_home)
+            .read(workspace)
+            .and_then(|profile| profile.agent_conversation_id)
+            .unwrap_or_default();
+        let routine_hooks = self
+            .routine_hooks
+            .lock()
+            .map(|hooks| hooks.clone())
+            .unwrap_or_default();
+        external_control::GlobalSteward {
+            supervisor: Arc::clone(&self.supervisor),
+            activities: Arc::clone(&self.activities),
+            statuses: Arc::clone(&self.statuses),
+            coordination: Arc::clone(&self.coordination),
+            epoch: epoch.to_owned(),
+            review_available,
+            routine_hooks,
+            main_conversation_id,
         }
     }
 

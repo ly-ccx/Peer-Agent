@@ -45,7 +45,7 @@ test('an external engine wears its official mark from the live thread or the bot
   }
 });
 
-test('the open thread wins, a peer lock stays blank, and the global Peer bot never wears a badge', () => {
+test('the open thread wins, a peer lock stays blank, and the global Peer bot wears its external engine', () => {
   const active = botAvatarRuntimeProps(
     { runtimeBinding: { kind: 'peer' } },
     { activeRuntimeBinding: { kind: 'codex', instanceId: 'codex-default' } },
@@ -80,7 +80,16 @@ test('the open thread wins, a peer lock stays blank, and the global Peer bot nev
 
   const globalBot = botAvatarRuntimeProps({
     kind: 'global',
-    runtimeBinding: { kind: 'codex' },
+    runtimeBinding: { kind: 'codex', instanceId: 'codex-default' },
   });
-  assert.equal(resolveBotChannelBadge(globalBot), null);
+  assert.equal(globalBot.runtimeManifestId, 'codex');
+  assert.deepEqual(resolveBotChannelBadge(globalBot), {
+    kind: 'engine', manifestId: 'codex', executorKind: 'codex',
+  });
+
+  const globalPeer = botAvatarRuntimeProps(
+    { kind: 'global', runtimeBinding: { kind: 'codex' } },
+    { lockedRuntime: { kind: 'peer', instanceId: 'peer-builtin', manifestId: 'peer' } },
+  );
+  assert.equal(resolveBotChannelBadge(globalPeer), null);
 });

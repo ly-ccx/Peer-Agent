@@ -44,25 +44,7 @@ const MAX_INBOUND_STRING_BYTES: usize = MAX_FRAME_BYTES;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MULTI_CLIENT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(250);
 
-fn external_binding_targets_global(ctx: &ServerContext, params: &Value) -> bool {
-    let binding = &params["runtimeBinding"];
-    let external = binding["kind"].as_str().is_some_and(|kind| {
-        kind != "peer"
-            || binding["instanceId"].as_str().is_some_and(|id| {
-                id != peer_protocol::runtime_manifest::BUILTIN_RUNTIME_INSTANCE_ID
-            })
-    });
-    external
-        && params["workspaceId"]
-            .as_str()
-            .is_some_and(|workspace| ctx.project_host.host().is_protected_global_bot(workspace))
-}
-
 fn handle_profile_update(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    // Recheck host identity at the write entrance, after async admission.
-    if external_binding_targets_global(ctx, &params) {
-        return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
-    }
     crate::project_bot::handle_profile_update(ctx, params)
 }
 
@@ -1535,9 +1517,6 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
-            if external_binding_targets_global(self, &params) {
-                return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
-            }
             if matches!(
                 binding.kind,
                 RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp

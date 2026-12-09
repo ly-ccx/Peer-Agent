@@ -160,7 +160,7 @@ impl SessionSupervisor {
             .with_verified_delivery_scope(cwd, plan_id)?;
         let authority = || owns() && access.snapshot().ok() == Some(policy);
         let local_cancel = cancel.child_token();
-        let (launch, control) = crate::runner::external_launch::ExternalTurn {
+        let launched = crate::runner::external_launch::ExternalTurn {
             home: &self.data_home,
             workspace,
             root: cwd,
@@ -169,9 +169,15 @@ impl SessionSupervisor {
             matter: origin["matterId"].as_str(),
             matter_run_id: origin["matterId"].as_str().map(|_| session),
             role: HarnessRole::Worker,
+            steward: None,
         }
         .launch_resources(&instance, &frozen, &local_cancel)
         .await?;
+        let crate::runner::external_launch::ExternalLaunch {
+            resources: launch,
+            control,
+            context_note,
+        } = launched;
         if let Some(model) = launch.model() {
             selection.binding.model = Some(model.to_owned());
         }
@@ -216,6 +222,10 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let mut prompt = String::new();
+        if let Some(note) = context_note {
+            prompt.push_str(note);
+            prompt.push_str("\n\n");
+        }
         if epoch == 0
             && let Some(pack) = origin.get("contextHandoffPack")
         {

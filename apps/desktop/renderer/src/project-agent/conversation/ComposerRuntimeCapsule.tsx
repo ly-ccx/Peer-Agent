@@ -17,6 +17,7 @@ import { botModelPolicyKey } from '../state/botModelState';
 import type { BotModelsControlState } from '../state/useBotModels';
 import { UnifiedRuntimeModelCapsule } from './UnifiedRuntimeModelCapsule';
 import type { ThreadAction } from './ConversationRuntimeControls';
+import { allowConversationHandoff, capsuleEngineListed, engineMcpHint } from './globalPeerEngines';
 import { externalEffortLevels, type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelChoice, type CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
 
 const ROLE = 'project_agent';
@@ -34,9 +35,12 @@ function runtimeModels(entry: RuntimeDirectoryEntry | undefined, zh: boolean): C
   ];
 }
 
-function engineSubtitle(entry: RuntimeDirectoryEntry, zh: boolean) {
+function engineSubtitle(entry: RuntimeDirectoryEntry, zh: boolean, showMcpHint: boolean) {
   const ready = engineState(entry) === 'ready';
-  return [runtimeProtocol[entry.manifest.transport], entry.probe?.version ? `v${entry.probe.version}` : '', ready ? '' : engineStatus(entry, zh)]
+  const mcp = showMcpHint
+    ? engineMcpHint(entry.manifest.category, entry.manifest.capabilities.mcpInjection, zh)
+    : '';
+  return [runtimeProtocol[entry.manifest.transport], entry.probe?.version ? `v${entry.probe.version}` : '', ready ? '' : engineStatus(entry, zh), mcp]
     .filter(Boolean)
     .join(' · ');
 }
@@ -92,9 +96,9 @@ export function ComposerRuntimeCapsule({
       models: group.models.map(model => ({ id: model.id, label: model.label, disabled: model.disabled })),
     }))
     : [{ id: 'runtime', label: row ? runtimeDisplayName(row, zh) : binding?.instanceId ?? '', models: runtimeModels(row, zh) }];
-  const currentId = row?.instance.instanceId ?? binding?.instanceId ?? (global ? 'peer-builtin' : directory.snapshot?.defaultInstanceId);
+  const currentId = row?.instance.instanceId ?? binding?.instanceId ?? directory.snapshot?.defaultInstanceId;
   const engines = useMemo(() => directory.entries.filter(entry => {
-    const listed = (entry.source !== 'catalog' || entry.manifest.category === 'native_cli') && (!global || entry.manifest.category === 'builtin');
+    const listed = capsuleEngineListed(entry.source, entry.manifest.category);
     return listed || entry.instance.instanceId === currentId;
   }).map((entry): CapsuleEngineChoice => {
     const next = bindingForRuntime(entry);
@@ -107,7 +111,7 @@ export function ComposerRuntimeCapsule({
       id: entry.instance.instanceId,
       manifestId: entry.manifest.id,
       name: runtimeDisplayName(entry, zh),
-      subtitle: engineSubtitle(entry, zh),
+      subtitle: engineSubtitle(entry, zh, global),
       kind,
       ready: engineState(entry) === 'ready',
       selectable: runtimeSelectable(entry),
@@ -225,8 +229,7 @@ export function ComposerRuntimeCapsule({
     } : undefined}
     locked={locked}
     history={preserved}
-    allowHandoff={locked && !global && !handedOff}
-    globalBot={global}
+    allowHandoff={allowConversationHandoff(locked, handedOff)}
     destinationId={threadRuntime?.handoffDestinationId ?? undefined}
     selectionEnabled={runtimeReady && !preserved && !generating}
     disabled={generating || !threadRuntime}

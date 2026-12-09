@@ -18,6 +18,9 @@ pub enum ControlTool {
     InterBotMail,
     BrowserUse,
     RoutineManage,
+    GlobalBotsList,
+    GlobalBotInspect,
+    GlobalBotCreate,
     MatterRead,
     MatterPost,
     MatterSubmit,
@@ -35,6 +38,13 @@ impl ControlTool {
             Self::InterBotMail => "Request delivery through the Core Bot mailbox.",
             Self::BrowserUse => "Request an action through the Core browser permission host.",
             Self::RoutineManage => "Request an action through the Core routine permission host.",
+            Self::GlobalBotsList => "List local project Bots and their bounded public status.",
+            Self::GlobalBotInspect => {
+                "Read one local project Bot's bounded public facts, active work, recent runs, and memory overview."
+            }
+            Self::GlobalBotCreate => {
+                "Request one-time approval to bind a local folder or create a managed project Bot."
+            }
             Self::MatterRead => "Read Matter lifecycle, events and artifact pointers for this run.",
             Self::MatterPost => "Post worker progress or a question on this Matter.",
             Self::MatterSubmit => "Submit this run. The host writes report.md and diff.json.",
@@ -42,6 +52,17 @@ impl ControlTool {
     }
 
     pub(super) fn definition(self, scope: &McpScopeSpec) -> Value {
+        json!({
+            "name": self,
+            "description": self.description(),
+            "inputSchema": self.input_schema(scope),
+        })
+    }
+
+    fn input_schema(self, scope: &McpScopeSpec) -> Value {
+        if let Some(schema) = self.custom_schema() {
+            return schema;
+        }
         let scope_schema = || {
             let mut domains = vec!["project"];
             if scope.allow_global_memory {
@@ -80,6 +101,13 @@ impl ControlTool {
                 json!({"operation":{"type":"string","maxLength":80},"arguments":{"type":"object"}}),
                 json!(["operation"]),
             ),
+            Self::GlobalBotsList => (
+                json!({"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":256}}),
+                json!([]),
+            ),
+            Self::GlobalBotInspect | Self::GlobalBotCreate => {
+                unreachable!("custom schema")
+            }
             Self::MatterRead => (
                 json!({"matter_id":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
                 json!([]),
@@ -93,10 +121,31 @@ impl ControlTool {
                 json!(["short_summary", "operation_id"]),
             ),
         };
-        json!({
-            "name": self, "description":self.description(),
-            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
-        })
+        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    }
+
+    fn custom_schema(self) -> Option<Value> {
+        let name = json!({"type":"string","maxLength":40});
+        match self {
+            Self::GlobalBotInspect => Some(json!({"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["workspaceId"],"properties":{"workspaceId":{"type":"string","format":"uuid"}}},
+                {"type":"object","additionalProperties":false,"required":["displayName"],"properties":{"displayName":name}}
+            ]})),
+            Self::GlobalBotCreate => Some(json!({"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["mode","folderPath"],"properties":{
+                    "mode":{"const":"bind"},
+                    "folderPath":{"type":"string","maxLength":4096},
+                    "displayName":name,
+                    "avatar":{"type":"object"}
+                }},
+                {"type":"object","additionalProperties":false,"required":["mode"],"properties":{
+                    "mode":{"const":"managed"},
+                    "displayName":name,
+                    "avatar":{"type":"object"}
+                }}
+            ]})),
+            _ => None,
+        }
     }
 }
 
@@ -141,6 +190,19 @@ pub enum ControlCall {
     },
     RoutineManage {
         operation: String,
+        arguments: Value,
+    },
+    GlobalBotsList {
+        limit: u32,
+        cursor: Option<String>,
+    },
+    GlobalBotInspect {
+        workspace_id: Option<String>,
+        display_name: Option<String>,
+    },
+    /// Arguments already match `global_tools` create schema. The host rechecks
+    /// the path, approval, and protected-root gates.
+    GlobalBotCreate {
         arguments: Value,
     },
     MatterRead {
@@ -301,6 +363,51 @@ fn requests_authority(value: &Value) -> bool {
     }
 }
 
+fn optional_text(input: &Value, key: &str, limit: usize) -> Result<Option<String>, ControlError> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if valid_text(value, limit) => Ok(Some(value.clone())),
+        Some(_) => Err(ControlError::InvalidArguments),
+    }
+}
+
+fn uuid_like(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let widths = [8, 4, 4, 4, 12];
+    widths.into_iter().all(|width| {
+        parts.next().is_some_and(|part| {
+            part.len() == width && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }) && parts.next().is_none()
+}
+
+fn create_shape(input: &Value) -> bool {
+    let mode = input["mode"].as_str();
+    let folder = input.get("folderPath");
+    let name_ok = input
+        .get("displayName")
+        .is_none_or(|name| name.as_str().is_some_and(|name| valid_text(name, 40)));
+    let avatar_ok = input.get("avatar").is_none_or(Value::is_object);
+    let keys_ok = input.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "mode" | "folderPath" | "displayName" | "avatar"
+            )
+        })
+    });
+    keys_ok
+        && name_ok
+        && avatar_ok
+        && match (mode, folder) {
+            (Some("bind"), Some(Value::String(path))) => {
+                valid_text(path, 4096) && !path.contains('\0')
+            }
+            (Some("managed"), None) => true,
+            _ => false,
+        }
+}
+
 fn bound_matter(scope: &McpScopeSpec) -> Result<String, ControlError> {
     scope
         .matter_id
@@ -459,6 +566,65 @@ pub(super) fn call(
                 operation_id: operation_id.to_owned(),
             }
         }
+        ControlTool::GlobalBotsList => {
+            let limit = input
+                .get("limit")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|limit| (1..=50).contains(limit))
+                        .map(|limit| limit as u32)
+                        .ok_or(ControlError::InvalidArguments)
+                })
+                .transpose()?
+                .unwrap_or(20);
+            let cursor = match input.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(cursor)) if valid_text(cursor, 256) => Some(cursor.clone()),
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            if input
+                .as_object()
+                .is_none_or(|fields| fields.keys().any(|key| key != "limit" && key != "cursor"))
+            {
+                return Err(ControlError::InvalidArguments);
+            }
+            ControlCall::GlobalBotsList { limit, cursor }
+        }
+        ControlTool::GlobalBotInspect => {
+            if input.as_object().is_none_or(|fields| {
+                fields
+                    .keys()
+                    .any(|key| key != "workspaceId" && key != "displayName")
+            }) {
+                return Err(ControlError::InvalidArguments);
+            }
+            let workspace_id = optional_text(&input, "workspaceId", 128)?;
+            let display_name = optional_text(&input, "displayName", 40)?;
+            match (workspace_id, display_name) {
+                (Some(workspace_id), None) if uuid_like(&workspace_id) => {
+                    ControlCall::GlobalBotInspect {
+                        workspace_id: Some(workspace_id),
+                        display_name: None,
+                    }
+                }
+                (None, Some(display_name))
+                    if (1..=40).contains(&display_name.trim().chars().count()) =>
+                {
+                    ControlCall::GlobalBotInspect {
+                        workspace_id: None,
+                        display_name: Some(display_name),
+                    }
+                }
+                _ => return Err(ControlError::InvalidArguments),
+            }
+        }
+        ControlTool::GlobalBotCreate => {
+            if !input.is_object() || requests_authority(&input) || !create_shape(&input) {
+                return Err(ControlError::InvalidArguments);
+            }
+            ControlCall::GlobalBotCreate { arguments: input }
+        }
         ControlTool::BrowserUse | ControlTool::RoutineManage => {
             let req: HostRequest = decode(input)?;
             let operation_allowed = if tool == ControlTool::BrowserUse {
@@ -571,6 +737,46 @@ mod host_binding {
             submitted,
             ControlCall::MatterSubmit { matter_id, run_id, .. }
                 if matter_id == "matter-host" && run_id == "run-host"
+        ));
+    }
+
+    #[test]
+    fn global_steward_arguments_keep_the_host_schema() {
+        let mut scope = scope();
+        scope.allow_global_memory = true;
+        scope.allowed_tools.insert(ControlTool::GlobalBotsList);
+        scope.allowed_tools.insert(ControlTool::GlobalBotInspect);
+        scope.allowed_tools.insert(ControlTool::GlobalBotCreate);
+        let listed = call(ControlTool::GlobalBotsList, &scope, json!({"limit": 5})).unwrap();
+        assert!(matches!(
+            listed,
+            ControlCall::GlobalBotsList {
+                limit: 5,
+                cursor: None
+            }
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::GlobalBotInspect,
+                &scope,
+                json!({"workspaceId":"11111111-1111-4111-8111-111111111111","displayName":"Both"}),
+            ),
+            Err(ControlError::InvalidArguments)
+        ));
+        let created = call(
+            ControlTool::GlobalBotCreate,
+            &scope,
+            json!({"mode":"bind","folderPath":"/tmp/project","displayName":"Notes"}),
+        )
+        .unwrap();
+        assert!(matches!(created, ControlCall::GlobalBotCreate { .. }));
+        assert!(matches!(
+            call(
+                ControlTool::MemoryRead,
+                &scope,
+                json!({"domain":"global","query":"notes"}),
+            ),
+            Ok(ControlCall::MemoryRead { .. })
         ));
     }
 }
