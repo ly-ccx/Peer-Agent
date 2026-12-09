@@ -1414,6 +1414,21 @@ struct LoadedBotHistory {
     committed_message_ids: Vec<Option<String>>,
 }
 
+fn remember_turn_action(
+    turn_state: &std::sync::Mutex<TurnExecutionState>,
+    workspace: &Path,
+    tool: &str,
+    status: Option<&str>,
+    output: &Value,
+    args: &Value,
+) {
+    if let Ok(mut state) = turn_state.lock() {
+        state
+            .turn_action
+            .observe(workspace, tool, status, output, args);
+    }
+}
+
 fn load_bot_history(
     data_home: &Path,
     workspace_id: &str,
@@ -1525,7 +1540,8 @@ fn load_bot_history(
             if cleaned.trim().is_empty() {
                 continue;
             }
-            let mut projected = json!({"role": m["role"], "content": cleaned});
+            let content = crate::turn_action::inject_host_fact(&cleaned, &m["meta"]);
+            let mut projected = json!({"role": m["role"], "content": content});
             if history::public_observation_reply(m) {
                 projected["meta"] = m["meta"].clone();
                 projected["kind"] = m["kind"].clone();
@@ -4051,6 +4067,7 @@ impl ProjectAgentRunner {
             mounted_tools: Vec::new(),
             requested_mounted_tools: Vec::new(),
             pending_handoff: None,
+            turn_action: crate::turn_action::TurnActionFacts::default(),
         }));
 
         let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(
@@ -4783,6 +4800,15 @@ impl ProjectAgentRunner {
                         json!({"role": "tool", "tool_call_id": native_id, "content": content}),
                     );
                     all_pack_activations = false;
+                    let output = serde_json::from_str::<Value>(content).unwrap_or(Value::Null);
+                    remember_turn_action(
+                        turn_state.as_ref(),
+                        opts.workspace_path,
+                        "read_file",
+                        Some("success"),
+                        &output,
+                        &call.arguments,
+                    );
                     continue;
                 }
                 let started_at = now_iso();
@@ -4967,6 +4993,14 @@ impl ProjectAgentRunner {
                                 .project(&ToolPreview::new(&failure), RESULT_LIMIT),
                             Some(&trace),
                             Some((ended_ms, ended_ms, 0)),
+                        );
+                        remember_turn_action(
+                            turn_state.as_ref(),
+                            opts.workspace_path,
+                            &call_name,
+                            Some(status),
+                            &failure,
+                            &progress_args,
                         );
                         round_tool_records.push(json!({
                             "name": call_name, "toolCallId": call_id, "input": input_preview.value,
@@ -5163,6 +5197,14 @@ impl ProjectAgentRunner {
                 );
                 // The trace is a display record; model history below still gets the
                 // original tool output. Preserve objects for legacy round readers.
+                remember_turn_action(
+                    turn_state.as_ref(),
+                    opts.workspace_path,
+                    &call_name,
+                    result["status"].as_str(),
+                    &tool_output,
+                    &progress_args,
+                );
                 round_tool_records.push(json!({
                     "name": call_name,
                     "input": input_preview.value,
@@ -6457,6 +6499,92 @@ mod tests {
                 Some("in-2".to_owned()),
                 Some("reply-mixed".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn load_bot_history_injects_host_facts_without_changing_visible_replies() {
+        let secret = "sk-live-SHOULD-NOT-LEAK";
+        let mut facts = crate::turn_action::TurnActionFacts::default();
+        facts.observe(
+            Path::new("."),
+            "create_page",
+            Some("success"),
+            &json!({"ok": true, "record": {"id": "01d249b0-page", "title": "设置界面重设计 · 表面层 Demo", "format": "html_canvas", "revision": 1}, "content": secret}),
+            &json!({"content": secret}),
+        );
+        facts.observe(
+            Path::new("."),
+            "update_page",
+            Some("success"),
+            &json!({"ok": true, "record": {"id": "01d249b0-page", "title": "设置界面重设计 · 表面层 Demo", "format": "html_canvas", "revision": 2}}),
+            &json!({}),
+        );
+        facts.observe(
+            Path::new("."),
+            "write_file",
+            Some("success"),
+            &json!({"ok": true, "path": "settings-redesign-demo.html", "content": secret}),
+            &json!({"content": secret}),
+        );
+        let visible = "设计稿已经放进文档库。";
+        let mut created = json!({
+            "id": "reply-page",
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": visible,
+        });
+        crate::turn_action::stamp_reply(&mut created, &facts);
+        let mut idle = json!({
+            "id": "reply-idle",
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": "我先看一下。",
+        });
+        crate::turn_action::stamp_reply(&mut idle, &crate::turn_action::TurnActionFacts::default());
+        let messages = vec![
+            json!({"id": "in-1", "role": "user", "kind": "user_input", "content": "页面在哪？"}),
+            created,
+            json!({"id": "in-2", "role": "user", "kind": "user_input", "content": "再确认一下"}),
+            idle,
+        ];
+        let loaded = load_bot_history(Path::new("."), "ws-test", "conv", &messages);
+        assert_eq!(messages[1]["content"], visible);
+        assert!(
+            !messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[Host fact:")
+        );
+        assert_eq!(
+            messages[1]["meta"]["pageArtifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(messages[1]["meta"]["pageArtifacts"][0]["revision"], 2);
+        assert_eq!(messages[1]["meta"]["pageArtifacts"][0]["action"], "updated");
+        assert!(
+            !serde_json::to_string(&messages[1])
+                .unwrap()
+                .contains(secret)
+        );
+        assert_eq!(loaded.live_messages[0]["content"], "页面在哪？");
+        assert_eq!(
+            loaded.live_messages[1]["content"],
+            "设计稿已经放进文档库。\n[Host fact: updated page \"设置界面重设计 · 表面层 Demo\" (id=01d249b0-page, format=html_canvas, rev=2); wrote file settings-redesign-demo.html]"
+        );
+        assert!(
+            !loaded.live_messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(secret)
+        );
+        assert_eq!(loaded.live_messages[2]["content"], "再确认一下");
+        assert_eq!(
+            loaded.live_messages[3]["content"],
+            "我先看一下。\n[Host fact: 0 tools executed in this turn]"
         );
     }
 

@@ -171,6 +171,18 @@ fn assemble(
         "core",
     ));
     sections.push(section(
+        "project-agent.action-evidence",
+        "L5_TOOL_RULES",
+        20,
+        "Action evidence:\n\
+         - Never claim you just checked, that a file or page exists or does not exist, or that a demo is done, unless a tool in this turn returned that fact. Earlier prose is not a fresh check. Zero tool calls means no new evidence.\n\
+         - When the user asks where a result is or what its current state is, call list_pages or list_files before answering.\n\
+         - After create_page or update_page succeeds, tell the user the document title. The desktop shows an open card under the reply. When the user explicitly wants a local file they can double-click, call write_file and give the real relative path.\n\
+         - Host fact lines on earlier replies are objective receipts for you. They are not user-visible text. Do not contradict them and do not repeat the bracketed line."
+            .to_owned(),
+        "core",
+    ));
+    sections.push(section(
         "project-agent.matter-bus",
         "L4_CAPABILITIES",
         12,
@@ -658,5 +670,15 @@ mod tests {
         })];
         input.wake_events = &failed;
         assert!(assemble_project_agent_context(&input).contains("Task Delivery Reminder"));
+    }
+
+    #[test]
+    fn context_forbids_ungrounded_action_claims() {
+        let prompt = assemble_project_agent_context(&sample_input("natural"));
+        assert!(prompt.contains("Never claim you just checked"));
+        assert!(prompt.contains("Zero tool calls means no new evidence"));
+        assert!(prompt.contains("call list_pages or list_files before answering"));
+        assert!(prompt.contains("call write_file and give the real relative path"));
+        assert!(prompt.contains("do not repeat the bracketed line"));
     }
 }

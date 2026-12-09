@@ -93,6 +93,15 @@ export interface BotChatMeta {
   readonly evidenceRefs?: readonly string[];
   readonly surfacing?: string;
   readonly separatorLabel?: string;
+  readonly pageArtifacts?: readonly PageArtifactCard[];
+}
+
+export interface PageArtifactCard {
+  readonly pageId: string;
+  readonly title: string;
+  readonly format: 'markdown' | 'html_canvas';
+  readonly revision: number;
+  readonly action: 'created' | 'updated';
 }
 
 export interface BotToolCall {
@@ -734,6 +743,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const record = hasMeta ? raw.meta as Record<string, unknown> : {};
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
+  const pageArtifacts = readPageArtifacts(record.pageArtifacts);
   const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown; outcome?: unknown } | undefined;
   const startedAt = readString(timing?.startedAt);
   const durationMs = [raw.durationMs, timing?.durationMs].find((value): value is number =>
@@ -773,6 +783,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
     evidenceRefs: readStringList(record.evidenceRefs),
     ...(surfacing ? { surfacing } : {}),
     ...(separatorLabel ? { separatorLabel } : {}),
+    ...(pageArtifacts.length ? { pageArtifacts } : {}),
   };
 }
 
@@ -967,6 +978,28 @@ function readStringList(value: unknown): string[] {
     if (trimmed) items.push(trimmed);
   }
   return items;
+}
+
+const PAGE_ARTIFACT_ID = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+function readPageArtifacts(value: unknown): PageArtifactCard[] {
+  if (!Array.isArray(value)) return [];
+  const byId = new Map<string, PageArtifactCard>();
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const pageId = readString(record.pageId);
+    const title = readString(record.title);
+    const format = record.format === 'html_canvas' || record.format === 'markdown' ? record.format : '';
+    const action = record.action === 'updated' || record.action === 'created' ? record.action : '';
+    const revision = typeof record.revision === 'number' && Number.isInteger(record.revision) && record.revision >= 1
+      ? record.revision : 0;
+    if (!PAGE_ARTIFACT_ID.test(pageId) || !title || !format || !action || !revision) continue;
+    const next: PageArtifactCard = { pageId, title, format, revision, action };
+    const previous = byId.get(pageId);
+    if (!previous || next.revision >= previous.revision) byId.set(pageId, next);
+  }
+  return [...byId.values()];
 }
 
 function readString(value: unknown): string {

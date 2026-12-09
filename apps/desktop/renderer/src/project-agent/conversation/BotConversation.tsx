@@ -86,6 +86,7 @@ function BotConversationContent({
   onLocateSession,
   onOpenWorkSession,
   onOpenDocuments,
+  onOpenPage,
   onOpenAutomations,
   wideWorkPanelPreference,
   onWideWorkPanelPreference,
@@ -145,6 +146,7 @@ function BotConversationContent({
   /** Opens a task that was chosen inside the work panel. Does not reopen that panel. */
   readonly onOpenWorkSession?: (sessionId: string) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
+  readonly onOpenPage?: (pageId: string) => void;
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
   readonly wideWorkPanelPreference?: boolean;
   readonly onWideWorkPanelPreference?: (open: boolean) => void;
@@ -421,6 +423,7 @@ function BotConversationContent({
           onLoadOlder={conversation.loadOlder}
           highlightedId={highlightedId}
           highlightRequestId={highlightRequestId}
+          onOpenPage={onOpenPage}
           focusTaskRequest={taskRequest?.draft ? null : taskRequest}
           emptyContent={global && conversation.status === 'ready' && !conversation.hasOlder && onModelConnected ? (
             <GlobalBotModelConnection required={connectInline} i18n={i18n} onConnected={async () => {

@@ -571,6 +571,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             let mut observed = host
                 .archive_tool_result(
                     conversation,
+                    (&call.name, &capability),
                     result.clone(),
                     output_kind,
                     cancellation,
@@ -607,7 +608,14 @@ impl TurnHost for GoalTurnHost<'_, '_> {
                 let startup =
                     background_started.then(|| crate::providers::background_start_fields(&result));
                 let mut result = host
-                    .archive_tool_result(conversation, result, output_kind, cancellation, cancel)
+                    .archive_tool_result(
+                        conversation,
+                        (&call.name, &capability),
+                        result,
+                        output_kind,
+                        cancellation,
+                        cancel,
+                    )
                     .await?;
                 crate::providers::restore_background_start_fields(&mut result, startup)?;
                 result

@@ -78,6 +78,7 @@ export function BotMessageList({
   onOpenMatter,
   onOpenMatterEvidence,
   onOpenDetails,
+  onOpenPage,
   expandedReplyId,
   followRequestId = 0,
   onReload = () => {},
@@ -120,6 +121,7 @@ export function BotMessageList({
   readonly onOpenMatter?: (matter: MatterTarget) => void;
   readonly onOpenMatterEvidence?: (reference: string) => void;
   readonly onOpenDetails?: (replyId: string) => void;
+  readonly onOpenPage?: (pageId: string) => void;
   readonly expandedReplyId?: string | null;
   readonly focusTaskRequest?: TaskConversationRequest | null;
   /** Sits with the latest line. Kept inside the thread so the unused scroll area cannot open a gap above it. */
@@ -250,7 +252,7 @@ export function BotMessageList({
         {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
           i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
           latest={row === latestReply} detailsExpanded={replyRowContains(row, expandedReplyId)}
-          onReload={onReload} onOpenDetails={onOpenDetails} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
+          onReload={onReload} onOpenDetails={onOpenDetails} onOpenPage={onOpenPage} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
         ) : row.message.kind === BOT_CONTEXT_BOUNDARY_KIND ? (
           <div id={`bot-msg-${row.message.id}`} className="bot-context-boundary" role="separator"
@@ -326,6 +328,7 @@ export function BotMessageList({
             latest={row === latestReply}
             detailsExpanded={replyRowContains(row, expandedReplyId)}
             onOpenDetails={onOpenDetails ? () => onOpenDetails(row.message.id) : undefined}
+            onOpenPage={onOpenPage}
             workIndex={workIndex}
             taskRows={taskReferences.get(row) ?? []}
             onOpenWork={onLocateSession}

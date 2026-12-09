@@ -20,10 +20,11 @@ import { ReplyTaskReferences } from './ReplyTaskReferences';
 import { traceFooter, traceDuration } from '../state/replyTraceState';
 import { PeerIcon } from '../../ui/icons';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
+import { PageArtifactCards, pageArtifactsFrom } from './PageArtifactCards';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
   readonly actionsReady?: boolean;
   readonly latest?: boolean;
   readonly detailsExpanded?: boolean;
@@ -32,6 +33,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
   readonly anchors: ReadonlyMap<string, ReplyAnchor>; readonly highlighted: boolean; readonly i18n: I18nRuntime;
   readonly onJump: (id: string) => void; readonly onQuote?: (id: string, excerpt: string) => void;
   readonly onReload: () => void; readonly onOpenDetails?: (id: string) => void;
+  readonly onOpenPage?: (pageId: string) => void;
   readonly workIndex: BotWorkIndex; readonly taskRows: readonly BotWorkRow[]; readonly onOpenWork: (sessionId: string) => void;
 }) {
   const body = useRef<HTMLDivElement>(null);
@@ -81,6 +83,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       </div>
     </div>)}
     </div>
+    {!running && isAgentReply ? <PageArtifactCards artifacts={pageArtifactsFrom(reply.messages)} i18n={i18n} onOpen={onOpenPage} /> : null}
     <GlobalConciergeTurn reply={reply} workspaceId={workspaceId} i18n={i18n}
       beforeToggle={beforeProcessToggle} />
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
