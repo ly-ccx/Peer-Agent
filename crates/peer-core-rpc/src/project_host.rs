@@ -38,6 +38,8 @@ use peer_store::{
     ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore, WorkerApproval,
 };
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -324,6 +326,9 @@ pub struct ProjectHostRuntime {
     interactive_catalog: Arc<RwLock<Option<String>>>,
     presence: presence::Presence,
     presence_observation: Mutex<()>,
+    interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
+    #[cfg(test)]
+    model_publish_notices: AtomicUsize,
 }
 
 impl ProjectHostRuntime {
@@ -400,7 +405,34 @@ impl ProjectHostRuntime {
             interactive_catalog,
             presence: presence::Presence::new(),
             presence_observation: Mutex::new(()),
+            interaction_models: Mutex::new(None),
+            #[cfg(test)]
+            model_publish_notices: AtomicUsize::new(0),
         })
+    }
+
+    /// One lightweight conversation refresh after a durable index publish.
+    /// The callback runs on the index thread and must not read the model.
+    pub(crate) fn watch_published_interaction_models(self: &Arc<Self>) {
+        let runtime = Arc::downgrade(self);
+        let subscription =
+            peer_store::subscribe_interaction_model_published(move |workspace, _version| {
+                let Some(runtime) = runtime.upgrade() else {
+                    return;
+                };
+                if runtime.host.profiles().read(workspace).is_none() {
+                    return;
+                }
+                #[cfg(test)]
+                runtime
+                    .model_publish_notices
+                    .fetch_add(1, Ordering::Relaxed);
+                runtime.emit_conversation_changed(workspace, None);
+            });
+        *self
+            .interaction_models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(subscription);
     }
 
     pub(crate) fn is_yield_cooled_down(&self, workspace_id: &str) -> bool {
@@ -2427,6 +2459,10 @@ impl ProjectHostRuntime {
         self.host.runner().set_activity_listener(None);
         self.host.set_inputs_consumed_listener(None);
         self.host.set_matter_changed_listener(None);
+        *self
+            .interaction_models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         if let Ok(turns) = self.active_turns.lock() {
             for entry in turns.values() {
                 entry.cancel.cancel();

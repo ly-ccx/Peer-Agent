@@ -11,6 +11,7 @@ import { awaitingInputAnswered, continuousReplyRows, type AwaitingBotInput } fro
 import { questionForInput, hideAcknowledgedQuestions } from './botQuestionState';
 import { createConversationRefresh } from './conversationRefresh.ts';
 import { ConversationCatchUpRequired, conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
+import { ConversationTransientError, createTransientRefresh, transientAvailability, transientPendingAvailability } from './conversationTransient.ts';
 import { conversationValuesEqual } from './conversationValueEquality';
 import { createBrowserFrameScheduler, createLeadingFrameBatch } from '../../chat/state/frameCoalescer.ts';
 import { mergeConversationCards, statusAfterRefreshFailure } from './conversationSections.ts';
@@ -169,12 +170,20 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         const revision = activityEventRef.current;
         const delivery = !params.before ? slot?.begin('delivery') : undefined;
         const result = await clientApi.projectAgentReadConversation({ workspaceId, conversationId, ...params, presentationOnly: true, view: 'interactions' });
-        if (!result.ok) delivery?.fail(result.code);
-        else if (delivery) delivery.commit({
-          deliveryBlocker: result.deliveryBlocker, pendingInputs: result.pendingInputs,
-          pendingInputsTotal: result.pendingInputsTotal, pendingInputsTruncated: result.pendingInputsTruncated,
-          pendingInputsErrorCode: result.pendingInputsErrorCode,
-        });
+        const windowTransient = Boolean(transientAvailability(result));
+        const queueTransient = !params.before && Boolean(transientPendingAvailability(result));
+        if (windowTransient || queueTransient) openDelivery = delivery;
+        else if (!result.ok) {
+          openDelivery = undefined;
+          delivery?.fail(result.code);
+        } else if (delivery) {
+          openDelivery = undefined;
+          delivery.commit({
+            deliveryBlocker: result.deliveryBlocker, pendingInputs: result.pendingInputs,
+            pendingInputsTotal: result.pendingInputsTotal, pendingInputsTruncated: result.pendingInputsTruncated,
+            pendingInputsErrorCode: result.pendingInputsErrorCode,
+          });
+        }
         // A cold view can be left while its first IPC is still in flight.
         // Prime only its own unfilled slot; a newer visit wins the ticket.
         if (result.ok && !result.availability && !params.before && !params.sourceVersion && !result.status && !active() && timeline?.current() && !slot?.read('timeline')?.value) {
@@ -188,12 +197,22 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
           }
           setRuntimeRecovery(result.recovery ?? null);
           setRecoveryAttention(result.recoveryAttention === true);
-          // Blockers are independent of transcript availability. Queue errors retain the last receipt list.
+          // A rebuilding queue keeps the receipts already on screen. The mapped
+          // error code is not a failure until silent retries are exhausted.
+          if (queueTransient) {
+            heldQueueCode = result.pendingInputsErrorCode ?? transientPendingAvailability(result) ?? undefined;
+            queueNeedsRetry = true;
+          } else {
+            heldQueueCode = undefined;
+            queueNeedsRetry = false;
+          }
           setInputDelivery(previous => {
             const next = {
               ...previous,
               ...('deliveryBlocker' in result ? { deliveryBlocker: result.deliveryBlocker } : {}),
-              pendingInputsErrorCode: result.pendingInputsErrorCode ?? (!result.ok ? previous.pendingInputsErrorCode : undefined),
+              pendingInputsErrorCode: queueTransient
+                ? previous.pendingInputsErrorCode
+                : result.pendingInputsErrorCode ?? (!result.ok ? previous.pendingInputsErrorCode : undefined),
             };
             return conversationValuesEqual(previous, next) ? previous : next;
           });
@@ -253,6 +272,31 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         if (active()) { setCardsVerified(false); setCardsError(true); }
       }
     }, { delayMs: 80 });
+    let queueNeedsRetry = false;
+    let heldQueueCode: string | undefined;
+    let openDelivery: { fail: (code?: string) => void } | undefined;
+    let refreshNow = () => {};
+    const transient = createTransientRefresh({
+      schedule: (ms, run) => {
+        const timer = setTimeout(run, ms);
+        return () => clearTimeout(timer);
+      },
+      onExhausted: (kind) => {
+        if (!active()) return;
+        if (kind === 'messages') {
+          setRefreshError(true);
+          setStatus(statusAfterRefreshFailure);
+        }
+        if (heldQueueCode) {
+          const code = heldQueueCode;
+          setInputDelivery(previous => {
+            const next = { ...previous, pendingInputsErrorCode: code };
+            return conversationValuesEqual(previous, next) ? previous : next;
+          });
+        }
+      },
+      onRetry: () => refreshNow(),
+    });
     let pausedCatchUp = false;
     const refresh = createConversationRefresh(async () => {
       if (pausedCatchUp) return;
@@ -271,7 +315,24 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         previousTip = tip;
         initializedRead = true;
         activityTicket?.commit(pager.latestActivity());
+        if (queueNeedsRetry) {
+          if (transient.note('queue')) openDelivery?.fail(heldQueueCode);
+        } else {
+          transient.reset();
+          heldQueueCode = undefined;
+          openDelivery = undefined;
+        }
       } catch (error) {
+        if (error instanceof ConversationTransientError) {
+          const exhausted = active() && transient.note('messages');
+          if (exhausted) {
+            timeline?.fail(error.code);
+            activityTicket?.fail();
+            openDelivery?.fail(error.code);
+          }
+          if (active()) void cardRefresh.request();
+          return;
+        }
         const code = error instanceof Error ? error.message : undefined;
         timeline?.fail(code);
         activityTicket?.fail();
@@ -282,12 +343,20 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
       }
       if (active()) void cardRefresh.request();
     }, { delayMs: 80 });
+    refreshNow = () => { void refresh.start(); };
     const onChange = (event: { workspaceIds?: readonly string[] }) => {
       const ids = event?.workspaceIds ?? [];
       if (ids.length > 0 && !ids.includes(workspaceId)) return;
+      transient.reset();
       if (pausedCatchUp) void cardRefresh.request(); else void refresh.request();
     };
-    refreshRef.current = () => { pausedCatchUp = false; void refresh.start(); };
+    refreshRef.current = () => {
+      pausedCatchUp = false;
+      transient.reset();
+      queueNeedsRetry = false;
+      heldQueueCode = undefined;
+      void refresh.start();
+    };
     const offMessages = clientApi.onProjectAgentConversationChanged(onChange);
     const offFacts = clientApi.onProjectAgentChanged(onChange);
     const immediateActivity = new Set(['awaiting_permission', 'settling', 'done', 'error', 'stopped', 'disposed']);
@@ -312,6 +381,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
       activityBatch.cancel();
       refresh.stop();
       cardRefresh.stop();
+      transient.stop();
       pager.stop();
       if (pagerRef.current === pager) pagerRef.current = null;
       refreshRef.current = null;

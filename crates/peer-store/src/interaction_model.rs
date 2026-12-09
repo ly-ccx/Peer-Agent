@@ -15,10 +15,11 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 const TAIL_BYTES: u64 = 1024 * 1024;
@@ -90,6 +91,10 @@ struct Published {
     count: u64,
     hash: [u8; 32],
     previous: Option<AppendBoundary>,
+    /// Committed message excluded by a live terminal marker. Later patches of
+    /// that same message keep this prefix readable.
+    #[serde(default)]
+    excluded: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -238,11 +243,46 @@ impl InteractionReader<'_> {
         open_model(&self.model)
     }
 
+    fn body_key(&self) -> Option<(u64, u64)> {
+        #[cfg(not(windows))]
+        {
+            self.records
+                .body_version
+                .as_ref()
+                .map(|body| (body.dev, body.ino))
+        }
+        #[cfg(windows)]
+        {
+            self.physical_sources[1]
+        }
+    }
+
+    /// A terminal patch rewrites only the stream file. The committed body
+    /// prefix already published for that excluded message stays current.
+    fn committed_prefix_matches(&self, published: &Published) -> bool {
+        let Some(excluded) = self.records.excluded() else {
+            return false;
+        };
+        published.excluded.as_deref() == Some(excluded)
+            && published.scope_epoch == self.scope_epoch
+            && published.revision == self.records.revision
+            && published.body_key == self.body_key()
+            && published.bytes
+                == self
+                    .records
+                    .body_version
+                    .as_ref()
+                    .map_or(0, |body| body.size)
+    }
+
+    fn model_current(&self, published: &Published) -> bool {
+        published.projection_version == self.projection_version
+            || self.committed_prefix_matches(published)
+    }
+
     fn checked_model(&self) -> Result<(Connection, Published), StoreError> {
         match self.open_model() {
-            Ok((db, published)) if published.projection_version == self.projection_version => {
-                Ok((db, published))
-            }
+            Ok((db, published)) if self.model_current(&published) => Ok((db, published)),
             _ => {
                 schedule(self)?;
                 Err(StoreError::ReadModelRebuilding)
@@ -266,6 +306,23 @@ impl InteractionReader<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A published committed prefix stays readable across later patches of the
+    /// same excluded message. Body, scope, and that message id stay strict.
+    fn confirm_read(&self) -> Result<(), StoreError> {
+        match self.check() {
+            Ok(()) => Ok(()),
+            Err(StoreError::VersionChanged)
+                if committed_prefix_stable(self).is_ok()
+                    && self
+                        .open_model()
+                        .is_ok_and(|(_, published)| self.committed_prefix_matches(&published)) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn window(&self, query: InteractionQuery<'_>) -> Result<InteractionWindow, StoreError> {
@@ -433,7 +490,7 @@ impl InteractionReader<'_> {
             // version even though the public delta body is empty.
             window.has_more = false;
         }
-        self.check()?;
+        self.confirm_read()?;
         Ok(window)
     }
 
@@ -703,7 +760,7 @@ impl InteractionReader<'_> {
             }
             Err(e) => return Err(e),
         };
-        self.check()?;
+        self.confirm_read()?;
         Ok(found)
     }
 
@@ -1039,6 +1096,116 @@ struct BuildRequest {
 type ActiveBuilds = Mutex<HashMap<PathBuf, (String, Arc<AtomicBool>)>>;
 type BuildFailures = Mutex<VecDeque<(PathBuf, String, StoreError)>>;
 
+struct RebuildGate {
+    epoch: Mutex<u64>,
+    cv: Condvar,
+}
+
+fn rebuild_gate() -> &'static RebuildGate {
+    static GATE: OnceLock<RebuildGate> = OnceLock::new();
+    GATE.get_or_init(|| RebuildGate {
+        epoch: Mutex::new(0),
+        cv: Condvar::new(),
+    })
+}
+
+/// Generation bumped each time a background rebuild leaves the active set.
+pub fn interaction_model_epoch() -> u64 {
+    *rebuild_gate()
+        .epoch
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Block until a rebuild settles or `timeout` elapses. Returns immediately
+/// when `seen` is already stale.
+pub fn wait_for_interaction_model(seen: u64, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    let gate = rebuild_gate();
+    let epoch = gate.epoch.lock().unwrap_or_else(|error| error.into_inner());
+    if *epoch != seen {
+        return;
+    }
+    let _ = gate.cv.wait_timeout(epoch, timeout);
+}
+
+fn bump_interaction_epoch() {
+    let gate = rebuild_gate();
+    let mut epoch = gate.epoch.lock().unwrap_or_else(|error| error.into_inner());
+    *epoch = epoch.wrapping_add(1);
+    gate.cv.notify_all();
+}
+
+type PublishedCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+struct PublishedListener {
+    id: u64,
+    callback: PublishedCallback,
+}
+
+/// Removes one publish listener. Drop it to detach; the index thread must
+/// not be asked to wait for another rebuild from inside the callback.
+#[must_use = "dropping the subscription removes the listener immediately"]
+pub struct InteractionModelSubscription {
+    id: u64,
+}
+
+impl Drop for InteractionModelSubscription {
+    fn drop(&mut self) {
+        if let Some(listeners) = published_listeners().get() {
+            listeners
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|listener| listener.id != self.id);
+        }
+    }
+}
+
+fn published_listeners() -> &'static OnceLock<Mutex<Vec<PublishedListener>>> {
+    static LISTENERS: OnceLock<Mutex<Vec<PublishedListener>>> = OnceLock::new();
+    &LISTENERS
+}
+
+fn next_listener_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Register a process-wide listener for a successfully published read model.
+/// `callback(workspace_id, version)` runs on the index thread and must not
+/// read or wait on the model: that would stall the publisher and can loop.
+pub fn subscribe_interaction_model_published(
+    listener: impl Fn(&str, &str) + Send + Sync + 'static,
+) -> InteractionModelSubscription {
+    let id = next_listener_id();
+    published_listeners()
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(PublishedListener {
+            id,
+            callback: Arc::new(listener),
+        });
+    InteractionModelSubscription { id }
+}
+
+fn notify_interaction_model_published(workspace: &str, version: &str) {
+    let Some(listeners) = published_listeners().get() else {
+        return;
+    };
+    let callbacks: Vec<_> = listeners
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|listener| Arc::clone(&listener.callback))
+        .collect();
+    for callback in callbacks {
+        callback(workspace, version);
+    }
+}
+
 fn schedule(reader: &InteractionReader<'_>) -> Result<(), StoreError> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<BuildRequest>>> = OnceLock::new();
     static ACTIVE: OnceLock<ActiveBuilds> = OnceLock::new();
@@ -1083,12 +1250,21 @@ fn schedule(reader: &InteractionReader<'_>) -> Result<(), StoreError> {
                         failures.push_front((request.path.clone(), request.version.clone(), error));
                         failures.truncate(16);
                     }
-                    let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
-                    if active
-                        .get(&request.path)
-                        .is_some_and(|(_, cancel)| Arc::ptr_eq(cancel, &request.cancel))
                     {
-                        active.remove(&request.path);
+                        let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+                        if active
+                            .get(&request.path)
+                            .is_some_and(|(_, cancel)| Arc::ptr_eq(cancel, &request.cancel))
+                        {
+                            active.remove(&request.path);
+                        }
+                    }
+                    // Wake in-process readers before any host notification.
+                    // Only a durable publish is broadcast, so a read of the
+                    // published model does not schedule another build.
+                    bump_interaction_epoch();
+                    if result.is_ok() {
+                        notify_interaction_model_published(&request.workspace, &request.version);
                     }
                 }
             })
@@ -1140,6 +1316,43 @@ fn prefix_state(
         return Err(StoreError::VersionChanged);
     }
     Ok((<[u8; 32]>::from(hash.clone().finalize()) == old.hash).then_some(hash))
+}
+
+/// A stream-only terminal patch must not discard a rebuild of the committed
+/// body. Body, index, scope, and the excluded message id stay authoritative.
+fn publish_check(reader: &InteractionReader<'_>) -> Result<(), StoreError> {
+    match reader.check() {
+        Ok(()) => Ok(()),
+        Err(StoreError::VersionChanged) => committed_prefix_stable(reader),
+        Err(error) => Err(error),
+    }
+}
+
+fn committed_prefix_stable(reader: &InteractionReader<'_>) -> Result<(), StoreError> {
+    if files::identity(&reader.records.index)? != reader.records.row.version
+        || files::identity(&reader.records.body)? != reader.records.body_version
+    {
+        return Err(StoreError::VersionChanged);
+    }
+    #[cfg(windows)]
+    {
+        let keys = physical_sources(&reader.records)?;
+        if keys[0] != reader.physical_sources[0] || keys[1] != reader.physical_sources[1] {
+            return Err(StoreError::VersionChanged);
+        }
+    }
+    for (path, identity) in &reader.scope {
+        if files::identity(path)? != *identity {
+            return Err(StoreError::VersionChanged);
+        }
+    }
+    let marker =
+        crate::conversation_records::read_marker(&reader.records.stream, reader.records.id)?;
+    let excluded = marker.as_ref().and_then(|row| row["messageId"].as_str());
+    if excluded != reader.records.excluded() {
+        return Err(StoreError::VersionChanged);
+    }
+    Ok(())
 }
 
 fn build(request: &BuildRequest) -> Result<(), StoreError> {
@@ -1238,7 +1451,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
                 seq += 1;
             }
             if seq.is_multiple_of(128) {
-                reader.check()?;
+                publish_check(&reader)?;
             }
             if let Some(row) = row.filter(|_| committed) {
                 if let Some(input) = message_id(&row)?.strip_prefix("input-") {
@@ -1303,6 +1516,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
         count,
         hash: hash.finalize().into(),
         previous: prefix.filter(|_| delta_safe),
+        excluded: reader.records.excluded().map(str::to_owned),
     };
     let data = serde_json::to_string(&source).map_err(|_| StoreError::HistoryCorrupt)?;
     tx.execute("INSERT INTO source VALUES(?1)", [data])
@@ -1313,7 +1527,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
         .as_file()
         .sync_all()
         .map_err(|_| StoreError::ReadFailed)?;
-    reader.check()?;
+    publish_check(&reader)?;
     log::check_cancel(Some(&request.cancel))?;
     candidate
         .persist(&reader.model)
@@ -1326,7 +1540,12 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::{io::Write, time::Duration};
+    use std::{
+        collections::HashSet,
+        io::Write,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     fn read(
         reader: &InteractionReader<'_>,
@@ -1409,11 +1628,15 @@ mod tests {
         }
 
         fn append(&self, id: &str, count: usize) {
+            self.append_content(id, id, count);
+        }
+
+        fn append_content(&self, id: &str, content: &str, count: usize) {
             let mut body = fs::OpenOptions::new()
                 .append(true)
                 .open(self.dir.join("bot.jsonl"))
                 .unwrap();
-            writeln!(&mut body, "{}", json!({"id":id,"content":id})).unwrap();
+            writeln!(&mut body, "{}", json!({"id":id,"content":content})).unwrap();
             self.metadata(count, count);
         }
 
@@ -1685,5 +1908,80 @@ mod tests {
         };
         assert!(matches!(build(&request), Err(StoreError::Cancelled)));
         assert_eq!(fs::read(&reader.model).unwrap(), bytes);
+    }
+
+    #[test]
+    fn publish_notifies_once_and_a_stable_reread_does_not_rebuild() {
+        let fixture = Fixture::new();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let slot = Arc::clone(&seen);
+        let _subscription = subscribe_interaction_model_published(move |workspace, version| {
+            if workspace == "workspace" {
+                slot.lock().unwrap().push(version.to_owned());
+            }
+        });
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let version = reader.version.clone();
+        let count = |seen: &Vec<String>| seen.iter().filter(|item| *item == &version).count();
+        for _ in 0..50 {
+            if count(&seen.lock().unwrap()) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!(
+            count(&seen.lock().unwrap()),
+            1,
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        read(&reader, 2, None, "latest", None, None).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(count(&seen.lock().unwrap()), 1);
+    }
+
+    #[test]
+    fn streaming_marker_publishes_the_committed_prefix_and_does_not_stick() {
+        let fixture = Fixture::new();
+        fixture.append_content("bulk", &"z".repeat(TAIL_BYTES as usize), 3);
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let marker = fixture.dir.join("bot.stream.json");
+        let write_marker = |patch: &str| {
+            fs::write(
+                &marker,
+                format!(
+                    r#"{{"version":1,"conversationId":"bot","messageId":"reply-2","patch":{{"content":"{patch}"}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_marker("partial");
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let page = read(&reader, 4, None, "latest", None, None).unwrap();
+        assert_eq!(page.messages[0]["id"], "input-1");
+        let delivered = reader
+            .delivered(&HashSet::from(["1"]), false)
+            .expect("delivery index");
+        assert!(delivered.contains("1"));
+
+        write_marker("later-token");
+        let reader = fixture.reader();
+        let again = read(&reader, 4, None, "latest", None, None)
+            .expect("a marker patch must not stick in ReadModelRebuilding");
+        assert_eq!(again.messages[0]["id"], "input-1");
+
+        fixture.append_content("user-9", "sent while streaming", 4);
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let after = read(&reader, 4, None, "latest", None, None).unwrap();
+        assert!(
+            after
+                .messages
+                .iter()
+                .any(|message| message["id"] == "input-1")
+        );
     }
 }

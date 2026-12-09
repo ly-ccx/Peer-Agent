@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotInputDeliveryRead, MatterActivity, MatterDetail, MatterGroup, MatterList, MatterListPage, MatterRun, MatterSummary } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { createConversationRefresh } from '../state/conversationRefresh';
+import { createTransientRefresh, transientAvailability, transientPendingAvailability } from '../state/conversationTransient';
 import { isBotDisplayInvalidation } from '../state/botSwitchViewCache';
 import { readDirectSteps } from '../state/botDirectSteps.ts';
 import { useBotSwitchSlot } from '../state/useBotSwitchView';
@@ -109,6 +110,7 @@ function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage
 export function useMatterDetail(workspaceId: string | null, matterId: string | null) {
   const [snapshot, setSnapshot] = useState<DetailSnapshot & { matterId: string }>({ matterId: '', value: null, messages: [], error: null, threadError: null });
   const refresh = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
+  const transientRetry = useRef<ReturnType<typeof createTransientRefresh> | null>(null);
   const runPages = useRef(0);
   const activityPages = useRef(0);
   useEffect(() => {
@@ -117,6 +119,16 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
     let current: MatterDetail | null = null;
     runPages.current = 0;
     activityPages.current = 0;
+    let refreshNow = () => {};
+    const transient = createTransientRefresh({
+      schedule: (ms, run) => {
+        const timer = setTimeout(run, ms);
+        return () => clearTimeout(timer);
+      },
+      onExhausted: () => {},
+      onRetry: () => refreshNow(),
+    });
+    transientRetry.current = transient;
     const reader = createConversationRefresh(async () => {
       try {
         // Re-project the visible window on invalidation so revoked bodies cannot survive in the renderer.
@@ -156,24 +168,55 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       if (!live || !current) return;
       try {
         const thread = await clientApi.projectAgentReadConversation({ workspaceId, matterId, limit: 30 });
-        if (live) setSnapshot(old => {
-          if (thread.code === 'MATTER_HISTORY_WITHHELD') {
-            return { ...old, messages: [], pendingInputs: [], deliveryBlocker: null, threadError: thread.code };
-          }
-          return {
+        if (!live) return;
+        if (thread.code === 'MATTER_HISTORY_WITHHELD') {
+          transient.reset();
+          setSnapshot(old => ({ ...old, messages: [], pendingInputs: [], deliveryBlocker: null, threadError: 'MATTER_HISTORY_WITHHELD' }));
+          return;
+        }
+        const messageAvailability = !thread.ok ? transientAvailability(thread) : null;
+        const queueAvailability = transientPendingAvailability(thread);
+        if (messageAvailability) {
+          const exhausted = transient.note('messages');
+          setSnapshot(old => ({
+            ...old,
+            messages: old.matterId === matterId ? old.messages : [],
+            threadError: exhausted ? thread.code ?? 'MATTER_UNAVAILABLE' : null,
+            pendingInputsErrorCode: exhausted && queueAvailability
+              ? thread.pendingInputsErrorCode ?? old.pendingInputsErrorCode
+              : old.pendingInputsErrorCode,
+          }));
+          return;
+        }
+        if (queueAvailability) {
+          const exhausted = transient.note('queue');
+          setSnapshot(old => ({
             ...old,
             messages: thread.ok ? threadMessages(thread.messages ?? []) : old.messages,
-            pendingInputs: thread.ok && thread.pendingInputs ? thread.pendingInputs : old.pendingInputs,
+            pendingInputs: old.matterId === matterId ? old.pendingInputs : undefined,
             ...(thread.ok && 'deliveryBlocker' in thread ? { deliveryBlocker: thread.deliveryBlocker } : {}),
-            pendingInputsErrorCode: thread.ok ? thread.pendingInputsErrorCode : old.pendingInputsErrorCode,
-            threadError: thread.ok ? null : thread.code ?? 'MATTER_UNAVAILABLE',
-          };
-        });
+            pendingInputsErrorCode: exhausted
+              ? thread.pendingInputsErrorCode ?? old.pendingInputsErrorCode
+              : old.pendingInputsErrorCode,
+            threadError: thread.ok ? null : old.threadError,
+          }));
+          return;
+        }
+        transient.reset();
+        setSnapshot(old => ({
+          ...old,
+          messages: thread.ok ? threadMessages(thread.messages ?? []) : old.messages,
+          pendingInputs: thread.ok && thread.pendingInputs ? thread.pendingInputs : old.pendingInputs,
+          ...(thread.ok && 'deliveryBlocker' in thread ? { deliveryBlocker: thread.deliveryBlocker } : {}),
+          pendingInputsErrorCode: thread.ok ? thread.pendingInputsErrorCode : old.pendingInputsErrorCode,
+          threadError: thread.ok ? null : thread.code ?? 'MATTER_UNAVAILABLE',
+        }));
       } catch {
         if (live) setSnapshot(old => ({ ...old, threadError: 'MATTER_UNAVAILABLE' }));
       }
     }, { delayMs: 20 });
     refresh.current = reader;
+    refreshNow = () => { void reader.start(); };
     const offMatter = clientApi.onProjectMatterChanged?.(event => {
       if (event.workspaceId === workspaceId && event.matterId === matterId) void reader.request();
     });
@@ -186,12 +229,18 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       void reader.request();
     });
     const offThread = clientApi.onProjectAgentConversationChanged?.(event => {
-      if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
+      if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) {
+        transient.reset();
+        void reader.request();
+      }
     });
     void reader.request();
-    return () => { live = false; refresh.current = null; reader.stop(); offMatter?.(); offBot?.(); offThread?.(); };
+    return () => { live = false; refresh.current = null; transient.stop(); reader.stop(); offMatter?.(); offBot?.(); offThread?.(); };
   }, [workspaceId, matterId]);
-  const reload = useCallback(() => refresh.current?.request(), []);
+  const reload = useCallback(() => {
+    transientRetry.current?.reset();
+    void refresh.current?.start();
+  }, []);
   const loadRuns = () => { runPages.current++; return reload(); };
   const current: DetailSnapshot = snapshot.matterId === matterId ? snapshot : { value: null, messages: [], threadError: null, error: null };
   const seen = new Set(current.messages.flatMap(message => [message.id, message.inputId ? `input-${message.inputId}` : message.id]));
