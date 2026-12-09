@@ -5,13 +5,25 @@ import { createPortal } from 'react-dom';
 import { isGlobalBotProfile, type BotListItem, type GroupChatView } from '@peer-agent/protocol';
 import type { Directory } from './workspaceDirectory';
 import { updateGlobalBotPreference } from '../state/globalBotPreferences';
-import { GroupRowSummary, RosterActivity } from './RosterActivity';
+import { GroupRowSummary } from './RosterActivity';
 import { movePin, parsePins, PIN_ORDER_KEY, visiblePins } from './pinOrder';
 import { WorkspaceAvatar } from './WorkspaceAvatar';
 import { BotSidebarTasks } from '../BotSidebarTasks';
 import { BotAttentionBadge } from '../BotAttentionBadge';
 import { SidebarSubtaskDisclosure } from '../SidebarSubtaskDisclosure';
 import { PinnedSubtaskSummary, PinnedSubtaskTray, type SidebarSubtaskGroup } from './PinnedSidebarSubtasks';
+import { RosterContextMenu } from './RosterContextMenu';
+import { RosterPeek } from './RosterPeekCard';
+import type { RosterCommands } from './rosterCommands';
+import {
+  availableRosterMenu,
+  buildRosterMenu,
+  buildTeamMenu,
+  rosterDirectoryPlatform,
+  type RosterMenuActionId,
+} from './rosterMenuModel';
+import { rosterStateLabel } from './rosterPreviewFormat';
+import '../styles/roster-surfaces.css';
 
 export interface WorkspaceRosterProps {
   directory: Directory;
@@ -19,6 +31,7 @@ export interface WorkspaceRosterProps {
   groupId: string | null;
   onGroup: (id: string) => void;
   onCreateGroup: () => void;
+  commands?: RosterCommands;
 }
 interface Entry {
   key: string;
@@ -26,14 +39,67 @@ interface Entry {
   group?: GroupChatView;
   bot?: BotListItem;
 }
-const states = {
-  idle: ['空闲', 'Idle'],
-  working: ['正在工作', 'Working'],
-  blocked: ['已受阻', 'Blocked'],
-  needs_you: ['等你确认', 'Needs you'],
-  done_recent: ['刚完成', 'Just finished'],
-};
+interface PopAnchor {
+  key: string;
+  x: number;
+  y: number;
+}
 const mime = 'application/x-peer-workspace-entry';
+
+function rosterFailure(error: unknown, zh: boolean): string {
+  const text = error instanceof Error ? error.message : String(error);
+  if (text.includes('BOT_TURN_IN_FLIGHT')) {
+    return zh ? '这台机器人还在回复，稍后再开新对话。' : 'This bot is still replying. Try a new chat in a moment.';
+  }
+  return zh ? '这项操作没有完成，请再试一次。' : 'That action did not finish. Try again.';
+}
+
+function SubtaskPeek({
+  name,
+  tasks,
+  anchor,
+  onHold,
+  onRelease,
+}: {
+  name: string;
+  tasks: SidebarSubtaskGroup;
+  anchor: PopAnchor;
+  onHold: () => void;
+  onRelease: () => void;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = panel.current;
+    if (!node) return;
+    const place = () => {
+      const rect = node.getBoundingClientRect();
+      node.style.left = `${Math.max(8, Math.min(window.innerWidth - rect.width - 8, anchor.x))}px`;
+      node.style.top = `${Math.max(8, Math.min(window.innerHeight - rect.height - 8, anchor.y))}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(node);
+    window.addEventListener('resize', place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, [anchor]);
+  return (
+    <div
+      ref={panel}
+      className="ws-pop ws-subtask-peek"
+      role="tooltip"
+      aria-label={name}
+      style={{ left: anchor.x, top: anchor.y }}
+      onPointerEnter={onHold}
+      onPointerLeave={onRelease}
+    >
+      <div className="ws-subtask-peek-title">{name}</div>
+      <BotSidebarTasks {...tasks} expandedMore={false} onOpenTask={undefined} onToggleMore={undefined} />
+    </div>
+  );
+}
 
 export function WorkspaceRoster({
   directory,
@@ -49,6 +115,7 @@ export function WorkspaceRoster({
   openedId,
   pinnedId,
   zh,
+  commands,
   children,
 }: WorkspaceRosterProps & {
   bots: readonly BotListItem[];
@@ -92,70 +159,79 @@ export function WorkspaceRoster({
   const single = dock.length === 1;
   const [collapsed, setCollapsed] = useState(false);
   const [error, setError] = useState('');
-  const [popup, setPopup] = useState<{ key: string; menu: boolean; x: number; y: number }>();
-  const panel = useRef<HTMLDivElement>(null);
+  const [notice, setNotice] = useState('');
+  const [menu, setMenu] = useState<PopAnchor>();
+  const [peek, setPeek] = useState<PopAnchor & { subtask: boolean }>();
+  const [pathVersion, setPathVersion] = useState(0);
   const opener = useRef<HTMLElement | null>(null);
   const delay = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const clear = () => {
+  const noticeTimer = useRef<number | undefined>(undefined);
+  const menuRef = useRef(menu);
+  const dragRef = useRef(drag);
+  const commandsRef = useRef(commands);
+  const paths = useRef(new Map<string, string | null>());
+  menuRef.current = menu;
+  dragRef.current = drag;
+  commandsRef.current = commands;
+  const clearPopovers = () => {
     clearTimeout(delay.current);
-    setPopup(undefined);
+    menuRef.current = undefined;
+    setMenu(undefined);
+    setPeek(undefined);
+  };
+  const closeMenu = () => {
+    const restore = opener.current;
+    menuRef.current = undefined;
+    setMenu(undefined);
+    restore?.focus({ preventScroll: true });
   };
   useEffect(() => {
-    // A closed or removed task source should require a fresh disclosure.
     if (trayKey && !trayTasks) setTrayKey(null);
   }, [trayKey, trayTasks]);
   const toggleTray = (key: string) => {
-    clear();
+    clearPopovers();
     setTrayKey(current => current === key ? null : key);
   };
-  useLayoutEffect(() => {
-    const node = panel.current;
-    if (!node || !popup) return;
-    const position = () => {
-      const rect = node.getBoundingClientRect();
-      node.style.left = Math.max(8, Math.min(innerWidth - rect.width - 8, popup.x)) + 'px';
-      node.style.top = Math.max(8, Math.min(innerHeight - rect.height - 8, popup.y)) + 'px';
-    };
-    position();
-    if (popup.menu) node.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
-    const observer = new ResizeObserver(position);
-    observer.observe(node);
-    const outside = (e: PointerEvent) => { if (e.target instanceof Node && !node.contains(e.target)) clear(); };
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { clear(); if (popup.menu) opener.current?.focus({ preventScroll: true }); }
-    };
-    document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('keydown', escape);
-    window.addEventListener('resize', position);
-    const scroll = () => { if (!popup.menu) clear(); };
-    window.addEventListener('scroll', scroll, true);
-    return () => {
-      observer.disconnect();
-      document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('keydown', escape);
-      window.removeEventListener('resize', position);
-      window.removeEventListener('scroll', scroll, true);
-    };
-  }, [popup]);
-  useEffect(() => () => clearTimeout(delay.current), []);
-  const pop = (element: HTMLElement, key: string, menu: boolean, subtaskPeek = false) => {
+  useEffect(() => () => {
     clearTimeout(delay.current);
+    window.clearTimeout(noticeTimer.current);
+  }, []);
+  useEffect(() => {
+    if (!peek) return;
+    const close = () => setPeek(undefined);
+    window.addEventListener('scroll', close, true);
+    return () => window.removeEventListener('scroll', close, true);
+  }, [peek]);
+  const anchorOf = (element: HTMLElement, subtask: boolean) => {
     const rect = element.getBoundingClientRect();
-    const side = subtaskPeek ? element.closest('.ws-roster')?.getBoundingClientRect().right : undefined;
-    const show = () =>
-      setPopup({
-        key,
-        menu,
-        x: (side ?? rect.right) + 6,
-        y: rect.top,
-      });
-    if (menu) { opener.current = element; show(); }
-    else delay.current = setTimeout(show, 200);
+    const side = subtask ? element.closest('.ws-roster')?.getBoundingClientRect().right : undefined;
+    return { x: (side ?? rect.right) + 6, y: rect.top };
+  };
+  const openMenu = (element: HTMLElement, key: string) => {
+    clearTimeout(delay.current);
+    opener.current = element;
+    const next = { key, ...anchorOf(element, false) };
+    menuRef.current = next;
+    setPeek(undefined);
+    setMenu(next);
+  };
+  const openPeek = (element: HTMLElement, key: string, subtask: boolean) => {
+    if (menuRef.current || dragRef.current) return;
+    clearTimeout(delay.current);
+    const next = { key, ...anchorOf(element, subtask), subtask };
+    delay.current = setTimeout(() => {
+      if (menuRef.current || dragRef.current) return;
+      setPeek(next);
+    }, 200);
   };
   const laterClose = () => {
+    if (menuRef.current) return;
     clearTimeout(delay.current);
-    delay.current = setTimeout(clear, 120);
+    delay.current = setTimeout(() => {
+      if (!menuRef.current) setPeek(undefined);
+    }, 120);
   };
+  const holdPeek = () => clearTimeout(delay.current);
   const save = (key: string, pin: boolean, before: string | null = null) => {
     if (!available.has(key)) return;
     const valid = new Set([
@@ -166,39 +242,62 @@ export function WorkspaceRoster({
       const stored = parsePins(localStorage.getItem(PIN_ORDER_KEY));
       const current = directory.chats.data ? stored.filter(id => valid.has(id)) : stored;
       if (globalId && pinnedId && !current.includes(globalId)) current.unshift(globalId);
-      const next = pin ? movePin(current, key, before) : current.filter(id=>id!==key);
+      const next = pin ? movePin(current, key, before) : current.filter(id => id !== key);
       localStorage.setItem(PIN_ORDER_KEY, JSON.stringify(next));
       setOrder(next);
       if (key === globalId && pin !== !!pinnedId) void updateGlobalBotPreference('pinned', pin);
       setError('');
     } catch (e) {
-      setError(String(e));
+      setError(rosterFailure(e, zh));
     }
-    clear();
+    clearPopovers();
   };
   const open = (entry: Entry) => {
-    clear();
+    clearPopovers();
     if (entry.group) onGroup(entry.group.meta.id);
     else if (entry.bot) onBot(entry.bot.workspaceId);
   };
   const snapshot = (entry: Entry) => directory.states?.get(entry.key);
-  const label = (entry: Entry) => {
-    const state = snapshot(entry)?.state;
-    return state ? states[state][zh ? 0 : 1] : zh ? '正在连接' : 'Connecting';
-  };
-  const avatar = (entry: Entry, tile = false) => (
-    <WorkspaceAvatar members={entry.bot ? [entry.bot] : catalog} group={entry.group} tile={tile} />
+  const label = (entry: Entry) => rosterStateLabel(snapshot(entry)?.state, zh);
+  const avatar = (entry: Entry, tile = false, className?: string) => (
+    <WorkspaceAvatar className={className} members={entry.bot ? [entry.bot] : catalog} group={entry.group} tile={tile} />
   );
   const point = (entry: Entry) => (
     <span className="ws-point" data-state={snapshot(entry)?.state} aria-label={label(entry)} />
   );
+  const menuEntry = entries.find((entry) => entry.key === menu?.key);
+  const peekEntry = entries.find((entry) => entry.key === peek?.key);
+  const surfaceKey = menu?.key ?? peek?.key;
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  useEffect(() => {
+    const entry = entriesRef.current.find((item) => item.key === surfaceKey);
+    const id = entry?.bot && !isGlobalBotProfile(entry.bot.profile) ? entry.bot.workspaceId : undefined;
+    if (!id || paths.current.has(id)) return;
+    const resolve = commandsRef.current?.resolvePath;
+    if (!resolve) {
+      paths.current.set(id, null);
+      return;
+    }
+    let cancel = false;
+    void resolve(id).then((path) => {
+      if (cancel) return;
+      paths.current.set(id, path);
+      setPathVersion((version) => version + 1);
+    }).catch(() => {
+      if (cancel) return;
+      paths.current.set(id, null);
+      setPathVersion((version) => version + 1);
+    });
+    return () => { cancel = true; };
+  }, [surfaceKey]);
   const present = (entry: Entry, tile = false) => {
     const selected = entry.group
       ? groupId === entry.group.meta.id
       : !groupId && entry.bot?.workspaceId === openedId;
     const tasks = tile && entry.bot && pins.includes(entry.key) ? taskGroups.get(entry.bot.workspaceId) : undefined;
-    const peek = (element: HTMLElement) => {
-      if (!drag && !popup?.menu && !(tasks && trayKey === entry.key)) pop(element, entry.key, false, Boolean(tasks));
+    const peekRow = (element: HTMLElement) => {
+      if (!dragRef.current && !menuRef.current && !(tasks && trayKey === entry.key)) openPeek(element, entry.key, Boolean(tasks));
     };
     const disclosure = entry.bot && tasks && (
       <SidebarSubtaskDisclosure workspaceId={entry.bot.workspaceId} name={entry.name} activity={tasks}
@@ -208,7 +307,7 @@ export function WorkspaceRoster({
     return (
       <div
         key={entry.key}
-        id={tile && entry.bot ? 'bot-row-'+entry.bot.workspaceId : undefined}
+        id={tile && entry.bot ? 'bot-row-' + entry.bot.workspaceId : undefined}
         data-entry={entry.key}
         className={tile ? 'ws-pin' : 'ws-list-entry'}
         data-selected={selected}
@@ -222,7 +321,7 @@ export function WorkspaceRoster({
           if (event.target !== event.currentTarget) return;
           if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
             event.preventDefault();
-            pop(event.currentTarget, entry.key, true);
+            openMenu(event.currentTarget, entry.key);
           }
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
@@ -232,25 +331,27 @@ export function WorkspaceRoster({
         }}
         onContextMenu={(event) => {
           event.preventDefault();
-          pop(event.currentTarget, entry.key, true);
+          openMenu(event.currentTarget, entry.key);
         }}
-        onPointerEnter={event => peek(event.currentTarget)}
+        onPointerEnter={event => peekRow(event.currentTarget)}
         onPointerLeave={() => {
-          if (!popup?.menu) laterClose();
+          if (!menuRef.current) laterClose();
         }}
         onFocus={event => {
-          if (event.currentTarget === event.target) peek(event.currentTarget);
+          if (event.currentTarget === event.target) peekRow(event.currentTarget);
         }}
         onBlur={() => {
-          if (!popup?.menu) clear();
+          if (!menuRef.current) clearPopovers();
         }}
         onDragStart={(event) => {
           event.dataTransfer.setData(mime, entry.key);
           event.dataTransfer.effectAllowed = 'move';
+          dragRef.current = entry.key;
           setDrag(entry.key);
-          clear();
+          clearPopovers();
         }}
         onDragEnd={() => {
+          dragRef.current = undefined;
           setDrag(undefined);
           setOver(false);
           setPreviewPins(undefined);
@@ -283,9 +384,79 @@ export function WorkspaceRoster({
   };
   const listed = entries.filter((entry) => !pins.includes(entry.key));
   const teamMembers = new Set(directory.teams.flatMap((team) => team.memberBotIds));
-  const active = entries.find((entry) => entry.key === popup?.key);
-  const pinned = active && pins.includes(active.key);
-  const peekTasks = popup && !popup.menu && pinned && active.bot ? taskGroups.get(active.bot.workspaceId) : undefined;
+  const flash = (text: string) => {
+    setNotice(text);
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 1600);
+  };
+  const run = async (entry: Entry, id: RosterMenuActionId, teamId?: string | null) => {
+    const api = commandsRef.current;
+    if (!api) return;
+    try {
+      if (id === 'new-chat') await api.newConversation?.({ bot: entry.bot, group: entry.group });
+      else if (id === 'mark-read' && entry.bot) await api.markRead?.(entry.bot.workspaceId);
+      else if ((id === 'settings' || id === 'brain') && entry.bot) api.openSettings?.(entry.bot.workspaceId, id === 'brain' ? 'brain' : 'general');
+      else if (id === 'move-team' && entry.bot) await api.moveToTeam?.(entry.bot.workspaceId, teamId ?? null);
+      else if (id === 'open-folder' && entry.bot) {
+        const target = paths.current.get(entry.bot.workspaceId);
+        if (target) await api.openDirectory?.(target);
+      } else if (id === 'copy-path' && entry.bot) {
+        const target = paths.current.get(entry.bot.workspaceId);
+        if (!target) return;
+        const copied = await api.copyPath?.(target);
+        if (copied) flash(zh ? '已复制项目路径' : 'Project path copied');
+        else setError(rosterFailure(new Error('copy'), zh));
+      } else if (id === 'delete' && entry.bot) await api.deleteBot?.(entry.bot);
+      else if (id === 'edit-group' && entry.group) api.editGroup?.(entry.group);
+      else if (id === 'archive' && entry.group) await api.archiveGroup?.(entry.group);
+    } catch (reason) {
+      setError(rosterFailure(reason, zh));
+    }
+  };
+  const menuModel = (entry: Entry) => {
+    const pinIndex = pins.indexOf(entry.key);
+    const pinned = pinIndex >= 0;
+    const globalBot = Boolean(entry.bot && isGlobalBotProfile(entry.bot.profile));
+    const projectPath = entry.bot && !globalBot && pathVersion >= 0 ? paths.current.get(entry.bot.workspaceId) : undefined;
+    const currentTeam = entry.bot ? directory.teams.find((team) => team.memberBotIds.includes(entry.bot!.workspaceId)) : undefined;
+    const platform = rosterDirectoryPlatform(navigator.userAgent, document.documentElement.dataset.os ?? '');
+    const offered = new Set<RosterMenuActionId>();
+    const api = commands;
+    if (api?.newConversation) offered.add('new-chat');
+    if (entry.bot && api?.markRead) offered.add('mark-read');
+    if (entry.bot && api?.openSettings) {
+      offered.add('settings');
+      offered.add('brain');
+    }
+    if (entry.bot && !globalBot && api?.moveToTeam && directory.teams.length > 0) offered.add('move-team');
+    if (entry.bot && !globalBot && projectPath && api?.openDirectory) offered.add('open-folder');
+    if (entry.bot && !globalBot && projectPath && api?.copyPath) offered.add('copy-path');
+    if (entry.bot && !globalBot && api?.deleteBot) offered.add('delete');
+    if (entry.group && api?.editGroup) offered.add('edit-group');
+    if (entry.group && api?.archiveGroup) offered.add('archive');
+    return availableRosterMenu(buildRosterMenu({
+      kind: entry.group ? 'group' : 'bot',
+      global: globalBot,
+      pinned,
+      pinIndex,
+      pinCount: pins.length,
+      unread: entry.bot?.state.unread,
+      teamCount: directory.teams.length,
+      currentTeamTitle: currentTeam?.title,
+      hasPath: Boolean(projectPath),
+      platform,
+      zh,
+    }), offered);
+  };
+  const invoke = (entry: Entry, id: RosterMenuActionId, teamId?: string | null) => {
+    closeMenu();
+    if (id === 'toggle-pin') save(entry.key, !pins.includes(entry.key));
+    else if (id === 'move-earlier' || id === 'move-later') {
+      const index = pins.indexOf(entry.key);
+      save(entry.key, true, id === 'move-earlier' ? pins[index - 1] : pins[index + 2] ?? null);
+    } else void run(entry, id, teamId);
+  };
+  const peekTasks = peek?.subtask && peekEntry?.bot ? taskGroups.get(peekEntry.bot.workspaceId) : undefined;
   return (
     <div className="ws-roster">
       <div
@@ -350,7 +521,7 @@ export function WorkspaceRoster({
               <button
                 className="ws-team"
                 aria-expanded={!team.collapsed}
-                onClick={() => void directory.toggle(team).catch((e) => setError(String(e)))}
+                onClick={() => void directory.toggle(team).catch((e) => setError(rosterFailure(e, zh)))}
               >
                 <PeerIcon name={team.collapsed ? 'chevronRight' : 'chevronDown'} size={12} /> {team.title} (
                 {members.length})
@@ -372,69 +543,41 @@ export function WorkspaceRoster({
         {children}
         {error && <p role="alert">{error}</p>}
       </div>
-      {popup &&
-        active &&
-        !(peekTasks && trayKey === active.key) &&
-        createPortal(
-          <div
-            ref={panel}
-            className={peekTasks ? 'ws-pop ws-subtask-peek' : 'ws-pop'}
-            aria-label={active.name}
-            onKeyDown={event => {
-              if (!popup.menu || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-              const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled'));
-              const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
-              const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-                : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
-              event.preventDefault(); buttons[next]?.focus();
-            }}
-            style={{ left: popup.x, top: popup.y }}
-            role={popup.menu ? 'menu' : 'tooltip'}
-            onPointerEnter={() => clearTimeout(delay.current)}
-            onPointerLeave={popup.menu ? undefined : laterClose}
-          >
-            {peekTasks ? (
-              <>
-                <div className="ws-subtask-peek-title">{active.name}</div>
-                <BotSidebarTasks {...peekTasks} expandedMore={false} onOpenTask={undefined} onToggleMore={undefined} />
-              </>
-            ) : (
-              <>
-                <button role={popup.menu ? 'menuitem' : undefined} className="ws-preview" onClick={() => open(active)}>
-                  {avatar(active)}
-                  <b>{active.name}</b>
-                  <small>{label(active)}</small>
-                </button>
-                <RosterActivity bot={active.bot} presence={snapshot(active)} zh={zh} />
-                <time>{snapshot(active)?.updatedAt && new Date(snapshot(active)!.updatedAt).toLocaleString()}</time>
-              </>
-            )}
-            {popup.menu && (
-              <div className="ws-actions">
-                <button role="menuitem" onClick={() => save(active.key, !pinned)}>
-                  {pinned ? (zh ? '取消置顶' : 'Unpin') : zh ? '置顶到顶部大头像区' : 'Pin to top'}
-                </button>
-                {pinned && (
-                  <>
-                    <button role="menuitem"
-                      disabled={pins.indexOf(active.key) < 1}
-                      onClick={() => save(active.key, true, pins[pins.indexOf(active.key) - 1])}
-                    >
-                      {zh ? '前移' : 'Earlier'}
-                    </button>
-                    <button role="menuitem"
-                      disabled={pins.at(-1) === active.key}
-                      onClick={() => save(active.key, true, pins[pins.indexOf(active.key) + 2] ?? null)}
-                    >
-                      {zh ? '后移' : 'Later'}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-          </div>,
-          document.body,
-        )}
+      {menu && menuEntry && createPortal(
+        <RosterContextMenu
+          name={menuEntry.name}
+          state={snapshot(menuEntry)?.state}
+          stateLabel={label(menuEntry)}
+          entries={menuModel(menuEntry)}
+          teams={buildTeamMenu(directory.teams.map((team) => ({ id: team.id, title: team.title })),
+            directory.teams.find((team) => menuEntry.bot && team.memberBotIds.includes(menuEntry.bot.workspaceId))?.id ?? null, zh)}
+          avatar={avatar(menuEntry, false, 'roster-menu-avatar')}
+          anchor={menu}
+          zh={zh}
+          onClose={closeMenu}
+          onAction={(id) => invoke(menuEntry, id)}
+          onMoveTeam={(teamId) => invoke(menuEntry, 'move-team', teamId)}
+        />,
+        document.body,
+      )}
+      {peek && peekEntry && createPortal(peekTasks && trayKey !== peekEntry.key ? (
+        <SubtaskPeek name={peekEntry.name} tasks={peekTasks} anchor={peek} onHold={holdPeek} onRelease={laterClose} />
+      ) : (
+        <RosterPeek
+          name={peekEntry.name}
+          bot={peekEntry.bot}
+          group={peekEntry.group}
+          members={peekEntry.bot ? [peekEntry.bot] : catalog}
+          presence={snapshot(peekEntry)}
+          path={peekEntry.bot ? paths.current.get(peekEntry.bot.workspaceId) : undefined}
+          zh={zh}
+          anchor={peek}
+          onHold={holdPeek}
+          onRelease={laterClose}
+          onDismiss={() => setPeek(undefined)}
+        />
+      ), document.body)}
+      {notice && createPortal(<div className="roster-notice" role="status"><PeerIcon name="check" size={14} />{notice}</div>, document.body)}
     </div>
   );
 }

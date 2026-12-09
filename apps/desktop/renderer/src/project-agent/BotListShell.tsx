@@ -2,6 +2,8 @@ import { ComputerUseEmergencyStop } from '../components/computer-use/ComputerUse
 import { HostLeasePill } from './bot-bus/HostLeasePill';
 import { getAutomationCopy } from '../automations/automationI18n';
 import { useWorkspaceDirectory } from './workspace/workspaceDirectory';
+import { useRosterCommands } from './workspace/useRosterCommands';
+import { stripPreviewMarkdown } from './workspace/rosterPreviewFormat';
 import { WorkspaceWorkDirectory, type WorkDirectory } from './workspace/WorkspaceWorkDirectory';
 import { GroupEditor } from './workspace/GroupEditor';
 import { GroupThread } from './workspace/GroupThread';
@@ -203,6 +205,7 @@ export function BotListShell({
   const [groupId, setGroupId] = useState<string | null>(null);
   const [originMessage, setOriginMessage] = useState<string>();
   const [groupEditor, setGroupEditor] = useState<GroupChatView | 'new' | null>(null);
+  const [conversationRequest, setConversationRequest] = useState<{ workspaceId: string; conversationId: string; token: number } | null>(null);
   const splitTrigger = useRef<HTMLElement | null>(null);
   const [split, setSplit] = useState<(PageMatterRef & { focusDecision?: boolean; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string }) | null>(null);
   const [full, setFull] = useState(false);
@@ -225,6 +228,9 @@ export function BotListShell({
   const [wideWorkPanelPreference, setWideWorkPanelPreference] = useState<boolean>();
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
   const pendingWatch = useRef<{workspaceId: string; objectiveId: string} | undefined>(undefined);
+  const pendingDrawer = useRef<{ workspaceId: string; tab: 'general' | 'brain' } | undefined>(undefined);
+  const seenConversationToken = useRef<number | undefined>(undefined);
+  const conversationToken = useRef(0);
   const [drawerLoadedFor, setDrawerLoadedFor] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [errorCode, setErrorCode] = useState('');
@@ -536,9 +542,15 @@ export function BotListShell({
       get: (key) => localStorage.getItem(key),
       set: (key, value) => localStorage.setItem(key, value),
     });
-    const target = pendingWatch.current;
-    setDrawerMemory(target?.workspaceId === workspaceId ? { ...openDrawer(memory, 'watch'), objectiveId:target.objectiveId } : memory);
+    const watchTarget = pendingWatch.current;
+    const drawerRequest = pendingDrawer.current;
     pendingWatch.current = undefined;
+    pendingDrawer.current = undefined;
+    setDrawerMemory(watchTarget && watchTarget.workspaceId === workspaceId
+      ? { ...openDrawer(memory, 'watch'), objectiveId: watchTarget.objectiveId }
+      : drawerRequest && drawerRequest.workspaceId === workspaceId
+        ? openDrawer(memory, drawerRequest.tab)
+        : memory);
     setDrawerLoadedFor(workspaceId);
   }, [opened?.workspaceId]);
 
@@ -740,12 +752,37 @@ export function BotListShell({
   }, [opened, openBotView, revealPrimary, switchKey]);
 
   const openedWorkspaceId = opened?.workspaceId;
-  const handleBotDeleted = useCallback(() => {
-    if (!openedWorkspaceId) return;
-    botSwitchViewCache.evict(openedWorkspaceId);
-    setDrawerMemory(current => closeDrawer(current));
-    setNav(current => pruneDeletedWorkspace(current, openedWorkspaceId));
-  }, [openedWorkspaceId]);
+  const handleBotDeleted = useCallback((workspaceId?: string) => {
+    const id = workspaceId ?? openedWorkspaceId;
+    if (!id) return;
+    botSwitchViewCache.evict(id);
+    readBotDetails.invalidate(id);
+    if (!workspaceId || workspaceId === openedWorkspaceId) setDrawerMemory(current => closeDrawer(current));
+    setNav(current => pruneDeletedWorkspace(current, id));
+    void list.reload();
+  }, [list.reload, openedWorkspaceId]);
+  const requestConversation = useCallback((workspaceId: string, conversationId: string) => {
+    conversationToken.current += 1;
+    setConversationRequest({ workspaceId, conversationId, token: conversationToken.current });
+  }, []);
+  const openRosterDrawer = useCallback((workspaceId: string, tab: 'general' | 'brain') => {
+    setInspect(null);
+    if (opened?.workspaceId !== workspaceId) pendingDrawer.current = { workspaceId, tab };
+    openBotView(workspaceId);
+    if (opened?.workspaceId === workspaceId) setDrawerMemory(current => openDrawer(current, tab));
+  }, [openBotView, opened?.workspaceId]);
+  const rosterCommands = useRosterCommands({
+    zh: isZh,
+    directory,
+    openBot: openBotView,
+    openGroup: selectGroup,
+    reloadBots: () => { void list.reload(); },
+    requestConversation,
+    openDrawer: openRosterDrawer,
+    editGroup: setGroupEditor,
+    onDeleted: handleBotDeleted,
+    clearGroup: (id) => { if (groupId === id) setGroupId(null); },
+  });
 
   const matterHosted = Boolean(
     split && opened && !group && !visibleUtility && !pageOverride && !splitRun
@@ -807,7 +844,7 @@ export function BotListShell({
           />
         </div> : null}
         <BotList
-          roster={{ directory, catalog: list.available, groupId, onGroup: selectGroup, onCreateGroup: () => setGroupEditor('new') }}
+          roster={{ directory, catalog: list.available, groupId, onGroup: selectGroup, onCreateGroup: () => setGroupEditor('new'), commands: rosterCommands }}
           items={list.visible}
           pinnedId={list.pinnedId}
           createTrigger={createTrigger}
@@ -1069,6 +1106,8 @@ export function BotListShell({
                     onRun={run => openTaskView(opened.workspaceId, run.sessionId, { matter: matterTarget, run })} /> : null}
                   key={opened.workspaceId}
                   workspaceId={opened.workspaceId}
+                  openConversationRequest={conversationRequest}
+                  seenConversationToken={seenConversationToken}
                   profile={opened.profile}
                   viewing={lookingAtBot}
                   modelControls={modelControls}
@@ -1200,7 +1239,7 @@ export function BotListShell({
                     {list.visible.slice(0, 4).map((item) => {
                       const timeLabel = formatBotListTime(item.lastActiveAt);
                       const cardMood = botAvatarMood(item.state);
-                      const previewText = item.preview.trim()
+                      const previewText = stripPreviewMarkdown(item.preview).trim()
                         || (isZh ? '随时开始新的对话或交代任务' : 'Start a conversation or assign a task');
                       return (
                         <button
