@@ -292,7 +292,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   await detail.getByRole('button', { name: '发送', exact: true }).click();
   await detail.getByText('只记录此条备注。', { exact: true }).waitFor();
   audit.measurements.noteRecorded = true;
-  await page.getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await page.getByRole('button', { name: '关闭面板', exact: true }).click();
   await waitForWorkPanelMotion(page);
   await page.evaluate(id => localStorage.setItem(`peer.projectAgent.drawer.${id}`, JSON.stringify({ tab: 'tasks' })), workspaceId);
   await page.locator('.bot-row').filter({ hasText: 'project-001' }).click();

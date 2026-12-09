@@ -16,7 +16,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   const dialog = page.getByRole('dialog', { name: '设置', exact: true });
   await settings.click();
   await dialog.waitFor();
-  const sections = ['通用', '外观', '个性化', '快捷键', '执行引擎', '模型提供商', '模型分工', '使用统计', '授权与权限', '远程访问', '更新与关于', '已归档与历史'];
+  const sections = ['通用', '外观', '个性化', '快捷键', '执行引擎', '模型提供商', '引擎与模型分工', '使用统计', '授权与权限', '远程访问', '更新与关于', '已归档与历史'];
   const nav = dialog.getByRole('navigation', { name: '设置导航' });
   assert.deepEqual(await nav.getByRole('heading').allTextContents(), ['个人', 'AI', '安全与连接', '应用']);
   assert.deepEqual(await nav.getByRole('button').allTextContents(), sections);

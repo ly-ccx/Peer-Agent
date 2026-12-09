@@ -1,5 +1,5 @@
 const unavailable = '[inert],[hidden],[aria-hidden="true"]';
-const detailsButton = '.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button';
+const detailsButton = '.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button';
 
 function focusWithoutScrolling(target: HTMLElement | null | undefined): boolean {
   if (!target?.isConnected || target.closest(unavailable) || !target.getClientRects().length) return false;

@@ -81,7 +81,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
     const rect = node.getBoundingClientRect(), avatar = node.querySelector('.bot-avatar').getBoundingClientRect();
     return { height: rect.height, avatarCenterOffset: Math.abs((rect.top + rect.bottom) / 2 - (avatar.top + avatar.bottom) / 2) };
   });
-  assert.ok(header.height <= 47 && header.height >= 46, 'conversation header keeps a compact 46px content height');
+  assert.equal(header.height, 48, 'conversation header uses the shared 48px card header');
   assert.ok(header.avatarCenterOffset <= 1, 'avatar remains vertically centered');
   checks.push('compact conversation header labels Bot settings and enters configuration directly');
   await page.keyboard.press('End');
@@ -476,12 +476,17 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
 }
 
 async function settingsFirstScreen(page, selector = '.bot-policy-fields h2') {
-  await page.locator('.bot-drawer-body').evaluate(node => { node.scrollTop = 0; });
+  await page.locator('.bot-drawer-body').evaluate(node => {
+    const scroller = node.querySelector(':scope > .bot-detail-content') ?? node;
+    scroller.scrollTop = 0;
+  });
   await page.waitForFunction(selector => {
-    const body = document.querySelector('.bot-drawer-body'), heading = body?.querySelector(selector);
-    if (!heading) return false;
-    const title = heading.getBoundingClientRect(), viewport = body.getBoundingClientRect();
-    return title.top >= viewport.top && title.bottom <= viewport.bottom;
+    const body = document.querySelector('.bot-drawer-body');
+    const scroller = body?.querySelector(':scope > .bot-detail-content') ?? body;
+    const heading = body?.querySelector(selector);
+    if (!heading || !scroller) return false;
+    const title = heading.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
+    return title.top >= viewport.top - 1 && title.bottom <= viewport.bottom + 1;
   }, selector, { timeout: 5000 });
 }
 

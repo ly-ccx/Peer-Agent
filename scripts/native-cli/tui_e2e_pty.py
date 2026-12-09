@@ -114,15 +114,16 @@ class MockModelServer:
                     if responder or parent.queued_responses:
                         delta = responder(body) if responder else parent.queued_responses.pop(0)
                         emit(frame(delta, 'tool_calls' if 'tool_calls' in delta else 'stop'))
-                    elif 'Project Agent Role Rules' in sys_msg:
+                    elif 'Project lead rules:' in sys_msg:
                         context = next((
                             m['content'] for m in body['messages']
-                            if m['role'] == 'user' and m['content'].startswith('Host turn context.')
+                            if m['role'] == 'user' and isinstance(m['content'], str) and m['content'].startswith('Host turn context.')
                         ), '')
                         prefix = 'Current input anchors: '
                         anchors = next((
-                            json.loads(line.removeprefix(prefix))
-                            for line in context.splitlines() if line.startswith(prefix)
+                            json.loads(line.strip().removeprefix(prefix))
+                            for line in f'{sys_msg}\n{context}'.splitlines()
+                            if line.strip().startswith(prefix)
                         ), [])
                         creation = next((
                             parent.projects[m['content']] for m in reversed(body['messages'])

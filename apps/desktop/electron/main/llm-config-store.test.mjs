@@ -2010,7 +2010,7 @@ test('getApiKeyRequestConfig leaves catalog config untouched for channels withou
   assert.equal(config.modelCatalog, undefined);
 }));
 
-test('synced reasoning levels expose off aliases and fall back for invalid declarations', async () => withStore(async ({ configFile }) => {
+test('synced reasoning levels expose off aliases, keep safe custom ids, and fall back for invalid declarations', async () => withStore(async ({ configFile }) => {
   const store = createLlmConfigStore({ configFile });
   const created = store.addProvider({
     provider: 'anthropic',
@@ -2020,10 +2020,10 @@ test('synced reasoning levels expose off aliases and fall back for invalid decla
     apiKey: 'key-test',
     reasoningEffortValues: [' High ', 'none', 'minimal', 'low', 'max', 'max', 'unsupported'],
   });
-  assert.deepEqual(created.reasoningEffortLevels, ['off', 'low', 'high', 'max']);
+  assert.deepEqual(created.reasoningEffortLevels, ['off', 'low', 'high', 'max', 'unsupported']);
   assert.deepEqual(created.reasoningEffortValues, [' High ', 'none', 'minimal', 'low', 'max', 'max', 'unsupported']);
 
-  const updated = store.updateProvider(created.id, { reasoningEffortValues: ['unsupported'] });
+  const updated = store.updateProvider(created.id, { reasoningEffortValues: ['', '   ', '\n', '\u0001'] });
   assert.deepEqual(updated.reasoningEffortLevels, ['off', 'low', 'default', 'high', 'xhigh']);
 }));
 

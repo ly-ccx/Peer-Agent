@@ -164,7 +164,7 @@ export function BotProfileDrawer({
       if (replyId) {
         const root = document.getElementById(`bot-msg-${replyId}`)?.closest<HTMLElement>('.bot-reply, .bot-system');
         // A finished reply replaces the streaming footer with the action bar.
-        const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button') ?? null;
+        const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button') ?? null;
         let target: HTMLElement | null = footer?.isConnected ? footer : null;
         if (!target) {
           target = document.querySelector<HTMLElement>('.bot-thread');

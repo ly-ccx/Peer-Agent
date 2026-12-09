@@ -553,15 +553,26 @@ async fn published_interaction_model_notifies_once_after_a_long_rebuild() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(settled(&healed), "{healed}");
+    // The index thread persists the model, then notifies. A settled read can
+    // observe the file before that callback increments the counter.
+    let mut notices = before;
+    for _ in 0..50 {
+        notices = runtime.model_publish_notices.load(Ordering::Relaxed);
+        if notices > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
-        runtime.model_publish_notices.load(Ordering::Relaxed),
-        before + 1
+        notices,
+        before + 1,
+        "a dropped interaction cache publishes once"
     );
     runtime
         .host
         .directory()
         .read_conversation(&workspace_id, &opts);
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         runtime.model_publish_notices.load(Ordering::Relaxed),
         before + 1

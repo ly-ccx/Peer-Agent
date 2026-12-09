@@ -100,10 +100,11 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   await input.fill('');
   await composer.locator('.bot-attach-button').focus();
   const model = composer.locator('.unified-runtime-trigger');
-  for (const selector of [
-    '.bot-access-picker > button',
-    '.bot-composer .unified-runtime-trigger',
-  ]) {
+  // The branch pill sits between access and the engine trigger once git overview is ready.
+  const tabStops = ['.bot-access-picker > button'];
+  if (await composer.locator('button.bot-branch-trigger').count()) tabStops.push('button.bot-branch-trigger');
+  tabStops.push('.unified-runtime-trigger');
+  for (const selector of tabStops) {
     const control = composer.locator(selector);
     assert.equal(await control.isVisible(), true, selector);
     await page.keyboard.press('Tab');

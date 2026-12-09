@@ -50,9 +50,9 @@ export async function startBotShellModelFixture() {
     }
     if (/^RC_DETAIL_QUESTION_\d+$/.test(scenario)) {
       const tools = [
-        ['list_sessions', {}],
+        ['list_files', { path: '.' }],
         ['read_file', { path: 'README.md' }],
-        ['get_session', { sessionId: 'rc-no-such-session' }],
+        ['search_files', { path: 'rc-missing-search-root', query: 'RC_FIXTURE_OK' }],
         ['post_reply', { text: '你希望统计哪类记录？', question: {
           options: ['这个应用里的历史聊天', '其它工具里的工作记录'],
         } }],
@@ -88,6 +88,9 @@ export async function startBotShellModelFixture() {
       const previousCall = messages.findLast(message => message.tool_calls?.length)?.tool_calls[0].function.name;
       let name, args;
       if (last.role !== 'tool') {
+        name = 'activate_skill_pack';
+        args = { packs: ['legacy_matter'] };
+      } else if (previousCall === 'activate_skill_pack') {
         name = 'create_matter';
         args = { brief: { title: '核对项目说明', goal: '读取 README.md 并核对标记。', doneMeans: '说明文件包含 RC_FIXTURE_OK。' } };
       } else if (previousCall === 'create_matter') {

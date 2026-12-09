@@ -865,6 +865,52 @@ where
         })
 }
 
+#[cfg(any(windows, test))]
+fn is_batch_script(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+#[cfg(any(windows, test))]
+fn quote_cmd_arg(arg: &str) -> String {
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    for ch in arg.chars() {
+        if ch == '"' {
+            quoted.push('"');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// `cmd.exe /D /S /C` strips one leading and one trailing quote. The extra
+/// pair leaves the script path quoted after that strip. CreateProcess cannot
+/// execute `.cmd` / `.bat` itself (`os error 193`).
+#[cfg(any(windows, test))]
+fn batch_invocation(program: &Path, args: &[&str]) -> String {
+    let mut body = quote_cmd_arg(&program.to_string_lossy());
+    for arg in args {
+        body.push(' ');
+        body.push_str(&quote_cmd_arg(arg));
+    }
+    format!("\"{body}\"")
+}
+
+fn command_host(program: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if is_batch_script(program) {
+        return std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+    }
+    program.to_path_buf()
+}
+
 async fn run_command<F>(
     program: &Path,
     args: &[&str],
@@ -878,9 +924,23 @@ where
 {
     use process_wrap::tokio::{CommandWrap, KillOnDrop};
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut command = CommandWrap::with_new(program, |cmd| {
-        cmd.args(args)
-            .current_dir(cwd)
+    let host = command_host(program);
+    let mut command = CommandWrap::with_new(&host, |cmd| {
+        #[cfg(windows)]
+        {
+            if is_batch_script(program) {
+                cmd.args(["/D", "/S", "/C"])
+                    .raw_arg(batch_invocation(program, args));
+            } else {
+                cmd.args(args);
+            }
+            cmd.creation_flags(crate::recorder::CREATE_NO_WINDOW);
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.args(args);
+        }
+        cmd.current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1715,20 +1775,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_batch_invocation_survives_cmd_slash_s_quote_stripping() {
+        let line = batch_invocation(
+            Path::new(r"C:\Program Files\npm.cmd"),
+            &["install", "--prefix", r"C:\work\stage", "pkg@1.0.0"],
+        );
+        assert!(line.starts_with('"') && line.ends_with('"'), "{line}");
+        assert_eq!(
+            &line[1..line.len() - 1],
+            r#""C:\Program Files\npm.cmd" "install" "--prefix" "C:\work\stage" "pkg@1.0.0""#
+        );
+        assert!(is_batch_script(Path::new("npm.cmd")));
+        assert!(is_batch_script(Path::new("tool.BAT")));
+        assert!(!is_batch_script(Path::new("npm")));
+        assert!(!is_batch_script(Path::new("uv.exe")));
+    }
+
     #[tokio::test]
     async fn npm_prefix_install_resolves_the_bin_and_reports_a_missing_npm() {
         let home = tempfile::tempdir().unwrap();
         let log = home.path().join("npm-args");
-        let npm = home.path().join("npm");
-        fs::write(
-            &npm,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nprefix=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--prefix\" ]; then prefix=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nmkdir -p \"$prefix/node_modules/.bin\" \"$prefix/node_modules/example\"\nprintf '%s\\n' '{{\"name\":\"example\",\"bin\":{{\"example\":\"bin.js\"}}}}' > \"$prefix/node_modules/example/package.json\"\nprintf '%s\\n' '#!/bin/sh' 'printf example\\n' > \"$prefix/node_modules/.bin/example\"\nchmod +x \"$prefix/node_modules/.bin/example\"\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        make_executable(&npm).unwrap();
+        #[cfg(not(windows))]
+        let npm = {
+            let npm = home.path().join("npm");
+            fs::write(
+                &npm,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nprefix=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--prefix\" ]; then prefix=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nmkdir -p \"$prefix/node_modules/.bin\" \"$prefix/node_modules/example\"\nprintf '%s\\n' '{{\"name\":\"example\",\"bin\":{{\"example\":\"bin.js\"}}}}' > \"$prefix/node_modules/example/package.json\"\nprintf '%s\\n' '#!/bin/sh' 'printf example\\n' > \"$prefix/node_modules/.bin/example\"\nchmod +x \"$prefix/node_modules/.bin/example\"\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            make_executable(&npm).unwrap();
+            npm
+        };
+        #[cfg(windows)]
+        let npm = {
+            let npm = home.path().join("npm.cmd");
+            let log_path = log.display().to_string();
+            fs::write(
+                &npm,
+                format!(
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\n> \"{log_path}\" echo %*\r\nset \"prefix=\"\r\nset \"prev=\"\r\n:parse\r\nif \"%~1\"==\"\" goto write\r\nif /I \"!prev!\"==\"--prefix\" set \"prefix=%~1\"\r\nset \"prev=%~1\"\r\nshift\r\ngoto parse\r\n:write\r\nif \"%prefix%\"==\"\" exit /b 1\r\nmkdir \"%prefix%\\node_modules\\.bin\"\r\nmkdir \"%prefix%\\node_modules\\example\"\r\n> \"%prefix%\\node_modules\\example\\package.json\" echo {{\"name\":\"example\",\"bin\":{{\"example\":\"bin.js\"}}}}\r\n> \"%prefix%\\node_modules\\.bin\\example.cmd\" echo @echo example\r\nexit /b 0\r\n"
+                ),
+            )
+            .unwrap();
+            npm
+        };
         let node = home.path().join("node");
         fs::write(&node, "#!/bin/sh\nexit 0\n").unwrap();
         make_executable(&node).unwrap();
@@ -1751,7 +1845,13 @@ mod tests {
             uv: None,
         };
         let done = execute(&req, &plan, &tools, &mut |_| {}).await.unwrap();
-        assert!(done.binary_path.contains("node_modules/.bin/example"));
+        assert!(
+            done.binary_path
+                .replace('\\', "/")
+                .contains("node_modules/.bin/example"),
+            "{}",
+            done.binary_path
+        );
         let args = fs::read_to_string(&log).unwrap();
         assert!(args.contains("--prefix"), "{args}");
         assert!(args.contains("--no-audit"), "{args}");

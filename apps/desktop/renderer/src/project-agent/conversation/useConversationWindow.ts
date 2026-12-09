@@ -94,7 +94,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     const key = index >= 0 ? keys[index] : undefined;
     const button = key && typeof document !== 'undefined'
       ? document.getElementById(`bot-msg-${id}`)?.closest('.bot-reply, .bot-system')
-        ?.querySelector<HTMLElement>('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button')
+        ?.querySelector<HTMLElement>('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button')
       : null;
     // The close layout restores the current anchor. A mounted details button
     // has to stay mounted until focus returns, so this commit must not scroll.

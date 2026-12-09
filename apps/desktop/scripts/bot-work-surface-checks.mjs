@@ -255,7 +255,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   assert.equal(await context.locator('.bot-evidence-list, .bot-evidence-section').count(), 0);
   const replyOpener = await reply.getByRole('button', { name: '回复详情', exact: true }).elementHandle();
   report.replyDetailsEvidenceList = { absent: true };
-  assert.equal(await context.locator('.bot-trace-panel').count(), 1);
+  assert.equal(await context.locator('.bot-trace-overview-card').count(), 1);
   const thread = page.locator('.bot-thread');
   const viewportHeight = await thread.evaluate(node => node.clientHeight);
   // Read upward one viewport at a time so history prepends can settle between gestures.

@@ -142,11 +142,10 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await matterRow.click();
   const detail = page.locator('.matter-detail:not([hidden])');
   await detail.getByRole('button', { name: '取消任务书', exact: true }).click();
-  await detail.getByRole('textbox', { name: '原因', exact: true }).fill('验证用户主动取消');
-  await detail.getByRole('button', { name: /^确认\s+取消任务书$/ }).click();
+  await detail.getByRole('button', { name: '确认取消', exact: true }).click();
   await detail.locator('.matter-ledger-status[data-status="cancelled"]').waitFor();
-  await detail.locator('.matter-ledger-feed').getByText('验证用户主动取消', { exact: true }).waitFor();
-  await page.locator('.bot-work-panel .matter-ledger-bar, .ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await detail.locator('.matter-ledger-feed').getByText('用户手动取消', { exact: true }).waitFor();
+  await page.locator('.bot-work-panel .matter-ledger-bar, .ws-matter').getByRole('button', { name: '关闭面板', exact: true }).click();
   const matterArchive = await openWorkHistory(page);
   await matterArchive.locator(matterRow).and(page.locator('[data-status="cancelled"]')).waitFor();
   assert.equal(await page.locator('[data-work-matters]').locator(matterRow).count(), 0);

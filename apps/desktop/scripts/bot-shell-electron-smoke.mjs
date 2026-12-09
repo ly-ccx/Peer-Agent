@@ -1097,7 +1097,7 @@ async function runL1Smoke() {
   await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
   await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[data-matter-phase="detail"]').waitFor();
-  await page.locator('.bot-work-panel .matter-ledger-bar').getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await page.locator('.bot-work-panel .matter-ledger-bar').getByRole('button', { name: '关闭面板', exact: true }).click();
   await composer.waitFor();
   report.checks.push('five seeded Bots and the built-in Global Bot, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
@@ -1105,7 +1105,15 @@ async function runL1Smoke() {
 try {
   app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
-  handle = owned.register({ process: child, close: () => app.close() });
+  handle = owned.register({ process: child, close: async () => {
+    // A dirty draft's beforeunload can leave Electron's close handshake pending.
+    // Bound it so the smoke still writes the failing assertion.
+    await Promise.race([
+      app.close(),
+      new Promise(resolve => setTimeout(resolve, 8000)),
+    ]);
+    if (child.exitCode == null && child.signalCode == null) child.kill('SIGTERM');
+  } });
   if (checkConsole) {
     const observeConsole = window => window.on('console', message => {
       if (message.type() === 'error') report.consoleErrors.push(message.text());
@@ -1122,6 +1130,13 @@ try {
   report.oversizedCiWindow = oversizedCiWindow;
   report.windowReadyMs = Date.now() - Date.parse(report.startedAt);
   page.setDefaultTimeout(15000);
+  // Dirty drafts arm beforeunload. Playwright's default accept rejects with
+  // "No dialog is showing" once Electron has already closed that dialog, and
+  // the rejection is uncaught. Owning the dialog keeps the smoke process alive.
+  page.on('dialog', dialog => {
+    const closing = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss();
+    void closing.catch(() => {});
+  });
   if (assertHidden || l1Smoke || replyDetailsAudit) {
     const observeErrors = window => window.on('pageerror', error => report.pageErrors.push(error.message));
     for (const window of app.windows()) observeErrors(window);
@@ -1320,7 +1335,6 @@ try {
   } else if (args.includes('--selection-quote-only')) {
     const unexpectedDialog = dialog => {
       report.pageErrors.push(`Unexpected ${dialog.type()} dialog during selection quote: ${dialog.message()}`);
-      void dialog.dismiss().catch(error => report.pageErrors.push(error.message));
     };
     page.on('dialog', unexpectedDialog);
     try {
