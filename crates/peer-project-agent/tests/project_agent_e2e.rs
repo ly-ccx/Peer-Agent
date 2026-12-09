@@ -7002,6 +7002,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(context.contains("- objectives:"));
             let tools = tool_names_from_request(req);
             adr145::assert_direct_tool_set(&tools);
+            assert!(context.contains("- legacy_matter:"));
             for name in [
                 "create_matter",
                 "update_matter",
@@ -7009,11 +7010,13 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 "dispatch_matter_run",
                 "list_matters",
                 "read_matter",
-                "create_page",
-                "update_page",
-                "read_page",
-                "list_pages",
             ] {
+                assert!(
+                    !tools.iter().any(|tool| tool == name),
+                    "legacy matter tool {name} stays out of the first projection"
+                );
+            }
+            for name in ["create_page", "update_page", "read_page", "list_pages"] {
                 assert!(
                     tools.iter().any(|tool| tool == name),
                     "missing projected workspace tool: {name}"
@@ -7034,14 +7037,17 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             sse_tool_call(
                 "prog-1",
                 "activate_skill_pack",
-                &json!({ "packs": ["memory", "objectives"] }),
+                &json!({ "packs": ["memory", "objectives", "legacy_matter"] }),
             )
         }),
         // Round 2: prefix stays byte-identical, unlocked tools append strictly at the tail.
         Box::new(move |req| {
             let activate_out = last_tool_result_json(req).expect("activate_skill_pack output");
             assert_eq!(activate_out["ok"], true);
-            assert_eq!(activate_out["activated"], json!(["memory", "objectives"]));
+            assert_eq!(
+                activate_out["activated"],
+                json!(["memory", "objectives", "legacy_matter"])
+            );
             assert!(activate_out["guides"]["memory"].as_str().is_some());
             assert!(activate_out["guides"]["objectives"].as_str().is_some());
 
@@ -7057,6 +7063,12 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(tail.iter().any(|t| t == "memory_list"));
             assert!(tail.iter().any(|t| t == "memory_forget"));
             assert!(tail.iter().any(|t| t == "create_objective"));
+            for name in ["create_matter", "dispatch_matter_run", "update_matter"] {
+                assert!(
+                    tail.iter().any(|tool| tool == name),
+                    "activated legacy matter tool missing from the tail: {name}"
+                );
+            }
             assert!(
                 !tools.iter().any(|t| t == "memory_write"),
                 "duplicate legacy memory_write stays hidden in Progressive mode"
@@ -10794,13 +10806,17 @@ async fn gemini_main_bot_uses_parameters_json_schema_thinking_level_and_coalesce
             );
         }
     }
-    let spawn_decl = decls
+    let matter_read_decl = decls
         .iter()
-        .find(|d| d["name"] == "spawn_session")
-        .expect("spawn_session declaration");
-    assert!(spawn_decl.get("parameters").is_none());
-    assert!(spawn_decl["parametersJsonSchema"].is_object());
-    assert!(spawn_decl["parametersJsonSchema"].get("anyOf").is_none());
+        .find(|d| d["name"] == "matter_read")
+        .expect("matter_read declaration");
+    assert!(matter_read_decl.get("parameters").is_none());
+    assert!(matter_read_decl["parametersJsonSchema"].is_object());
+    assert!(
+        matter_read_decl["parametersJsonSchema"]
+            .get("anyOf")
+            .is_none()
+    );
 
     let reply = host
         .find_reply_for_input(&entry.workspace_id, input_id)

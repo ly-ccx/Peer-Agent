@@ -17,6 +17,8 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+/// Keep this sentence identical to `DIRECT_LEAD_NOTE` in peer-project-agent.
+const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Keep the chat responsive. Answer questions and make a tiny one-file change yourself. For code changes, multi-file work, UI changes, bug fixes, and build or test runs, hand the work to a background worker with matter_dispatch, tell the user what you arranged in one or two sentences, and end the turn. Continue an existing worker instead of starting a second one.";
 
 pub struct ControlHttpMount {
     server: Loopback,
@@ -210,7 +212,11 @@ impl PeerControlMcpServer {
                     return Some(error(id.clone(), -32600, "INVALID_REQUEST"));
                 }
                 *state = Handshake::Negotiated(protocol);
-                json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
+                let mut result = json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}});
+                if self.scope.spec().matter_id.is_none() {
+                    result["instructions"] = json!(DIRECT_LEAD_INSTRUCTIONS);
+                }
+                result
             }
             "ping" => json!({}),
             "tools/list" | "tools/call" if !matches!(handshake, Handshake::Ready(_)) => {

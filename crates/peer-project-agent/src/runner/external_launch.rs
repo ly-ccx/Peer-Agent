@@ -33,6 +33,26 @@ pub(crate) struct ExternalTurn<'a> {
 
 pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
 
+pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer questions and make a tiny one-file change yourself. For code changes, multi-file work, UI changes, bug fixes, and build or test runs, hand the work to a background worker with matter_dispatch, tell the user what you arranged in one or two sentences, and end the turn. Continue an existing worker instead of starting a second one.";
+
+const DIRECT_LEAD_WITHOUT_CONTROL: &str = "You are this project's lead. Keep the chat responsive. Answer questions and make a tiny one-file change yourself. For code changes, multi-file work, bug fixes, and build or test runs, do not grind through the repository in this foreground turn; say what should be handed to a background worker and stop. This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
+
+fn direct_context_note(
+    role: HarnessRole,
+    matter_thread: bool,
+    mcp: bool,
+    is_global: bool,
+) -> Option<&'static str> {
+    let lead = matches!(role, HarnessRole::Direct) && !matter_thread;
+    let steward = !mcp && is_global;
+    match (lead, steward) {
+        (true, true) => Some(DIRECT_LEAD_WITHOUT_CONTROL),
+        (true, false) => Some(DIRECT_LEAD_NOTE),
+        (false, true) => Some(STEWARD_CONTEXT_NOTE),
+        (false, false) => None,
+    }
+}
+
 pub(crate) struct ExternalLaunch {
     pub resources: ExternalLaunchResources,
     pub control: Option<ControlProjection>,
@@ -92,11 +112,13 @@ impl ExternalTurn<'_> {
         .map_err(ProjectError::code)?;
         let profile = BotProfileStore::new(self.home).read(self.workspace);
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
-        if !instance.manifest().capabilities.mcp_injection {
+        let mcp = instance.manifest().capabilities.mcp_injection;
+        let context_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
+        if !mcp {
             return Ok(ExternalLaunch {
                 resources: launch,
                 control: None,
-                context_note: is_global.then_some(STEWARD_CONTEXT_NOTE),
+                context_note,
             });
         }
         let mut allowed_tools = std::collections::BTreeSet::from([ControlTool::WorkspaceRead]);
@@ -180,7 +202,7 @@ impl ExternalTurn<'_> {
                 capabilities,
                 provider,
             }),
-            context_note: None,
+            context_note,
         })
     }
 }
@@ -236,5 +258,31 @@ impl ControlProjection {
             allowed.extend(control.capabilities.iter().cloned());
             providers.push(Box::new(control.provider.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_direct_lead_uses_matter_dispatch_and_workers_do_not() {
+        assert!(DIRECT_LEAD_NOTE.contains("matter_dispatch"));
+        assert!(!DIRECT_LEAD_NOTE.contains("spawn_session"));
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, false, true, false),
+            Some(DIRECT_LEAD_NOTE)
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Worker, false, true, false),
+            None
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, true, true, false),
+            None
+        );
+        let prompt = with_context_note(Some(DIRECT_LEAD_NOTE), "Fix the card layout.".into());
+        assert!(prompt.starts_with("You are this project's lead."));
+        assert!(prompt.ends_with("Fix the card layout."));
     }
 }

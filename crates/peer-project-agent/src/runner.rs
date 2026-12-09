@@ -199,9 +199,13 @@ pub struct IsolatedBotContext {
 struct ForegroundCost {
     first_admission: Option<Instant>,
     steps: usize,
-    hinted: bool,
-    step_threshold: usize,
-    time_threshold: Duration,
+    hint_count: usize,
+    next_step: usize,
+    next_elapsed: Duration,
+    strong_step: usize,
+    strong_elapsed: Duration,
+    repeat_steps: usize,
+    repeat_elapsed: Duration,
 }
 
 impl ForegroundCost {
@@ -213,14 +217,24 @@ impl ForegroundCost {
                 .filter(|&value| value > 0)
                 .unwrap_or(default)
         };
+        let soft_steps = threshold("PEER_DIRECT_TOOL_SOFT_STEPS", 5) as usize;
+        let strong_steps =
+            (threshold("PEER_DIRECT_TOOL_STRONG_STEPS", 10) as usize).max(soft_steps);
         Self {
             first_admission: None,
             steps: 0,
-            hinted: false,
-            step_threshold: threshold("PEER_DIRECT_TOOL_SOFT_STEPS", 4) as usize,
-            time_threshold: Duration::from_millis(threshold(
-                "PEER_DIRECT_TOOL_SOFT_MILLIS",
-                15_000,
+            hint_count: 0,
+            next_step: soft_steps,
+            next_elapsed: Duration::from_millis(threshold("PEER_DIRECT_TOOL_SOFT_MILLIS", 20_000)),
+            strong_step: strong_steps,
+            strong_elapsed: Duration::from_millis(threshold(
+                "PEER_DIRECT_TOOL_STRONG_MILLIS",
+                60_000,
+            )),
+            repeat_steps: threshold("PEER_DIRECT_TOOL_REPEAT_STEPS", 8) as usize,
+            repeat_elapsed: Duration::from_millis(threshold(
+                "PEER_DIRECT_TOOL_REPEAT_MILLIS",
+                60_000,
             )),
         }
     }
@@ -240,13 +254,22 @@ impl ForegroundCost {
         let elapsed = self
             .first_admission
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
-        if self.hinted || (self.steps < self.step_threshold && elapsed < self.time_threshold) {
+        if self.steps < self.next_step && elapsed < self.next_elapsed {
             return None;
         }
-        self.hinted = true;
+        let strong = self.hint_count > 0;
+        self.hint_count += 1;
+        if self.hint_count == 1 {
+            self.next_step = self.strong_step;
+            self.next_elapsed = self.strong_elapsed;
+        } else {
+            self.next_step = self.steps.saturating_add(self.repeat_steps);
+            self.next_elapsed = elapsed.saturating_add(self.repeat_elapsed);
+        }
         Some(ForegroundCostHint {
             steps: self.steps,
             elapsed,
+            strong,
         })
     }
 }
@@ -3001,7 +3024,7 @@ impl ProjectAgentRunner {
             }
             None => format!("turn-{}", uuid::Uuid::new_v4()),
         };
-        let _attached_turn = peer_runtime::providers::browser::control::bind_turn(
+        let attached_turn = peer_runtime::providers::browser::control::bind_turn(
             &self.data_home,
             opts.workspace_id,
             opts.conversation_id,
@@ -3627,12 +3650,25 @@ impl ProjectAgentRunner {
                 wc["notes"].as_array().is_some_and(|a| !a.is_empty())
                     || wc["windows"].as_array().is_some_and(|a| !a.is_empty())
             });
+            let user_text = opts
+                .user_inputs
+                .iter()
+                .map(|input| input.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let known_signals = TurnProjectionSignals {
                 has_sessions: !sessions.is_empty(),
                 has_objectives: !objectives.is_empty(),
                 has_obligations: false,
                 has_interactive_results: false,
                 has_working_context,
+                has_agent_messages: !agent_messages.is_empty(),
+                has_peer_bots: false,
+                has_legacy_matters: thread.is_some(),
+                wants_unbound_session: crate::matter::tools::explicitly_without_matter(&user_text),
+                wants_legacy_matter: crate::skill_packs::user_requests_legacy_matter(&user_text),
+                wants_browser: crate::skill_packs::user_requests_browser(&user_text)
+                    || attached_turn.is_some(),
             };
             let fallback = auto_activated_packs(&known_signals);
             read_context("skill_packs", {
@@ -3673,9 +3709,14 @@ impl ProjectAgentRunner {
                         || InteractiveResultStore::new(&home)
                             .list_for_owner(&owner)
                             .is_ok_and(|items| !items.is_empty());
+                    let has_peer_bots = crate::BotProfileStore::new(&home)
+                        .list_workspace_ids()
+                        .into_iter()
+                        .any(|id| id != owner.workspace_id);
                     let initial = auto_activated_packs(&TurnProjectionSignals {
                         has_obligations,
                         has_interactive_results,
+                        has_peer_bots,
                         ..known_signals
                     });
                     let catalog = render_unactivated_pack_catalog(&initial);
@@ -6177,23 +6218,69 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use tempfile::tempdir;
 
+    fn pacing_cost() -> ForegroundCost {
+        ForegroundCost {
+            first_admission: None,
+            steps: 0,
+            hint_count: 0,
+            next_step: 5,
+            next_elapsed: Duration::from_secs(20),
+            strong_step: 10,
+            strong_elapsed: Duration::from_secs(60),
+            repeat_steps: 8,
+            repeat_elapsed: Duration::from_secs(60),
+        }
+    }
+
     #[test]
     fn foreground_time_hint_uses_the_first_monotonic_admission_once() {
         let start = Instant::now();
-        let mut cost = ForegroundCost {
-            first_admission: None,
-            steps: 0,
-            hinted: false,
-            step_threshold: 4,
-            time_threshold: Duration::from_secs(15),
-        };
+        let mut cost = pacing_cost();
         assert!(cost.hint(start + Duration::from_secs(20)).is_none());
         cost.observe(Some(start), true);
-        assert!(cost.hint(start + Duration::from_secs(14)).is_none());
-        let hint = cost.hint(start + Duration::from_secs(15)).unwrap();
+        assert!(cost.hint(start + Duration::from_secs(19)).is_none());
+        let hint = cost.hint(start + Duration::from_secs(20)).unwrap();
         assert_eq!(hint.steps, 1);
-        assert!(hint.render().contains("project-agent.foreground-cost"));
-        assert!(cost.hint(start + Duration::from_secs(30)).is_none());
+        assert!(!hint.strong);
+        let text = hint.render();
+        assert!(text.starts_with("[Runtime pacing notice]"));
+        assert!(!text.contains("context-tail"));
+        assert!(!text.contains("sha256"));
+        assert!(cost.hint(start + Duration::from_secs(59)).is_none());
+        let again = cost.hint(start + Duration::from_secs(60)).unwrap();
+        assert!(again.strong);
+        assert!(again.render().contains("matter_dispatch"));
+    }
+
+    #[test]
+    fn foreground_step_hint_repeats_on_the_ladder() {
+        let start = Instant::now();
+        let mut cost = pacing_cost();
+        for _ in 0..4 {
+            cost.observe(Some(start), true);
+        }
+        assert!(cost.hint(start).is_none());
+        cost.observe(Some(start), true);
+        let first = cost.hint(start).unwrap();
+        assert_eq!(first.steps, 5);
+        assert!(!first.strong);
+        for _ in 0..4 {
+            cost.observe(Some(start), true);
+        }
+        assert!(cost.hint(start).is_none());
+        cost.observe(Some(start), true);
+        let second = cost.hint(start).unwrap();
+        assert_eq!(second.steps, 10);
+        assert!(second.strong);
+        for _ in 0..7 {
+            cost.observe(Some(start), true);
+        }
+        assert!(cost.hint(start).is_none());
+        cost.observe(Some(start), true);
+        let third = cost.hint(start).unwrap();
+        assert_eq!(third.steps, 18);
+        assert!(third.strong);
+        assert!(!third.render().contains('<') && !third.render().contains("sha256"));
     }
 
     #[test]
