@@ -215,6 +215,9 @@
   --diff-hunk-fg: var(--azure-seal);
   --diff-hunk-bg: color-mix(in srgb, var(--azure-seal) 12%, transparent);
 
+  /* Shared border-box height of every floating card header, including its 1px hairline. */
+  --shell-card-header-height: 48px;
+
   /* ─── Spacing / Radius / Shadow ─── */
   --space-1: 4px;
   --space-2: 8px;
