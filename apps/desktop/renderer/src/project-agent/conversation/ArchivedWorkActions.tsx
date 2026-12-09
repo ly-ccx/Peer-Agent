@@ -3,7 +3,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { useResourceRead } from '../../ui/resources/useResourceState';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceActions, useResourceWorkspaceReady } from '../../workbench/ResourceWorkspaceContext';
 import { HistorySheet } from '../HistorySheet';
 import { TaskConversationButton } from '../drawer/TaskConversationButton';
 import type { DrawerSession } from '../state/drawerState';
@@ -58,7 +58,8 @@ export function ArchivedWorkActions({ workspaceId, workspacePath, session, i18n,
 export function ClassicWorkHistory({ workspaceId, workspacePath, query, i18n }: {
   workspaceId: string; workspacePath: string; query: string; i18n: I18nRuntime;
 }) {
-  const resources = useResourceWorkspace();
+  const actions = useResourceWorkspaceActions();
+  const ready = useResourceWorkspaceReady();
   const read = useResourceRead(JSON.stringify([workspaceId, workspacePath]), async () => {
     const result = await clientApi.projectAgentListHistory({ workspaceId, workspacePath });
     if (!result?.ok) throw new Error('HISTORY_UNAVAILABLE');
@@ -75,8 +76,8 @@ export function ClassicWorkHistory({ workspaceId, workspacePath, query, i18n }: 
       <PeerIcon name="historyLog" size={14} />{i18n.t('projectAgent.workPanel.classicHistory')}<PeerIcon name="chevronRight" size={12} />
     </button>}
     {goals.filter(goal => goal.conversationId).map(goal => <button key={goal.planId} type="button" className="bot-work-panel-link"
-      disabled={!resources?.ready}
-      onClick={() => resources?.openConversation({ workspaceId, workspacePath, conversationId: goal.conversationId, title: goal.title })}>
+      disabled={!ready}
+      onClick={() => actions?.openConversation({ workspaceId, workspacePath, conversationId: goal.conversationId, title: goal.title })}>
       <PeerIcon name="fileText" size={14} />{goal.title}<PeerIcon name="chevronRight" size={12} />
     </button>)}
     {open && <HistorySheet open workspaceId={workspaceId} items={history} i18n={i18n} restoreFocusRef={opener}

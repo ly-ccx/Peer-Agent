@@ -117,8 +117,8 @@ test('collapsed Bot navigation uses an outer rail and a complete paper inset', (
 test('one shared Bot toolbar follows manual and resource-driven collapse', () => {
   const botShell = readFileSync(join(stylesDir, '../project-agent/BotListShell.tsx'), 'utf8');
   const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
-  assert.match(botShell, /const sidebarHidden = nav\.sidebarCollapsed \|\| Boolean\(resources\?\.navigationCollapsed\)/);
-  assert.match(botShell, /if \(resources\?\.navigationCollapsed\) resources\.close\(\);\s*setNav\(current => toggleSidebarCollapsed\(current, !sidebarHidden\)\);/);
+  assert.match(botShell, /const sidebarHidden = nav\.sidebarCollapsed \|\| navigationCollapsed/);
+  assert.match(botShell, /if \(navigationCollapsed\) actions\?\.close\(\);\s*setNav\(current => toggleSidebarCollapsed\(current, !sidebarHidden\)\);/);
   assert.match(botShell, /bot-collapsed-chrome-bar motion-enter-rise">\{sidebarTools\}/);
   assert.doesNotMatch(botShell, /sidebarExpandButton/);
   assert.match(layout, /getPropertyValue\('--peer-bot-list-width'\)/, 'measurement uses the preferred width even during manual collapse');

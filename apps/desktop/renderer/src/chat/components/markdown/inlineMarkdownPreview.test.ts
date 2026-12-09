@@ -17,7 +17,7 @@ function load(overrides: Record<string, unknown> = {}) {
     react: React, 'react/jsx-runtime': jsx,
     '../../../clientApi': { clientApi: {} },
     '../thread/ImageLightbox': { ImageLightbox: () => null },
-    '../../../workbench/WorkbenchContext': { useWorkbenchOptional: () => null },
+    '../../../workbench/WorkbenchContext': { useWorkbenchOptional: () => null, useWorkbenchFileActions: () => null },
     '../../state/localImagePreview': { isLocalImagePath: () => false },
     './inlineMarkdownLinks': links,
     '../../state/streamingTailStabilizer.ts': stabilizer,

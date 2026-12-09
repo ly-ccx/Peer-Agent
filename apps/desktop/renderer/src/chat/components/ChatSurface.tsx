@@ -127,7 +127,7 @@ import {
 import { canPersistRestoredConversationMetadata, shouldHardBeginConversationLoad } from '../state/conversationLoadGate';
 import { resolveTurnStartedAt } from '../state/turnStartedAt';
 import { getTurnUserMessage, groupMessagesIntoTurnsIncremental, shouldVirtualizeChatTurns, type ChatTurnGroupCache } from '../state/chatTurns';
-import { useWorkbenchOptional } from '../../workbench/WorkbenchContext';
+import { useWorkbenchGoalSlot, useWorkbenchHost } from '../../workbench/WorkbenchContext';
 
 const SCROLL_BOTTOM_THRESHOLD_PX = 64;
 const EMPTY_EFFORT_LEVELS: readonly EffortLevel[] = [];
@@ -1461,19 +1461,15 @@ export function ChatSurface({
   // 会话抽屉等渲染在 WorkbenchProvider 之外的场景也复用本组件：用可选版，
   // 无 Provider 时 goalSlot=null（GoalPlanPanel 独立渲染）、开关动作降级为
   // noop，避免抛 "useWorkbench must be used within a WorkbenchProvider"。
-  const workbench = useWorkbenchOptional();
-  const goalSlot = workbench?.goalSlot ?? null;
-  const setHasGoalPlan = workbench?.setHasGoalPlan ?? NOOP;
-  const workbenchOpen = workbench?.open ?? false;
-  const workbenchActiveTab = workbench?.activeTab ?? 'plan';
-  const setWorkbenchOpen = workbench?.setOpen ?? NOOP;
-  const setWorkbenchTab = workbench?.setActiveTab ?? NOOP;
+  const host = useWorkbenchHost();
+  const goalSlot = useWorkbenchGoalSlot();
+  const setHasGoalPlan = host?.setHasGoalPlan ?? NOOP;
   // Agent 调用内置浏览器工具（browser_*）时自动展开工作台并切到 Browser Tab，
   // 复用 Goal 计划创建时的自动切 Tab 先例，避免 webview 隐藏导致用户看不到 Agent 操作。
   const handleBrowserToolActivity = useCallback(() => {
-    setWorkbenchTab('browser');
-    setWorkbenchOpen(true);
-  }, [setWorkbenchTab, setWorkbenchOpen]);
+    host?.setActiveTab('browser');
+    host?.setOpen(true);
+  }, [host]);
 
   useEffect(() => registerBrowserToolReveal(conversationId, handleBrowserToolActivity), [
     conversationId,
@@ -2251,20 +2247,21 @@ export function ChatSurface({
     setGoalRunnerStatus(status);
   }, []);
   const handleGoalRequestFocus = useCallback(() => {
-    if (workbenchOpen && workbenchActiveTab === 'plan') {
-      setWorkbenchOpen(false);
+    const current = host?.read() ?? { open: false, activeTab: 'plan' as const };
+    if (current.open && current.activeTab === 'plan') {
+      host?.setOpen(false);
       return;
     }
-    setWorkbenchTab('plan');
-    if (!workbenchOpen) setWorkbenchOpen(true);
-  }, [workbenchOpen, workbenchActiveTab, setWorkbenchOpen, setWorkbenchTab]);
+    host?.setActiveTab('plan');
+    if (!current.open) host?.setOpen(true);
+  }, [host]);
   // 仅当「本会话内真正新建了计划」（plans 0→N，由 GoalPlanPanel 的广播 reload 路径判定）
   // 时自动展开工作台并切到 Plan tab。切换到一个本来就有计划的会话不会触发，
   // 因为 GoalPlanPanel 的 load 路径只刷新基线、不回调。
   const handleGoalPlanCreated = useCallback(() => {
-    setWorkbenchTab('plan');
-    setWorkbenchOpen(true);
-  }, [setWorkbenchTab, setWorkbenchOpen]);
+    host?.setActiveTab('plan');
+    host?.setOpen(true);
+  }, [host]);
   // hasGoalPlan 的唯一来源是 GoalPlanPanel 上报的 plans 数量（handleGoalPlansCountChange）。
   // 不要在 mode !== 'plan' 时强制清 false：goal 模式同样会创建/持有计划，
   // 清掉会导致 Workbench 的 plan tab 被 disabled，切到 browser 后无法切回。

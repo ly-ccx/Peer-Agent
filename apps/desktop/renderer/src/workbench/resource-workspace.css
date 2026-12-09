@@ -1,6 +1,7 @@
 .bot-resource-layout { position: relative; background: var(--chrome-canvas, var(--paper-sheet)); display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
 /* This is a viewport, not a scroll owner. Native focus must scroll the inner
    list/page rather than silently displacing the entire retained Bot shell. */
+/* Fixed quotes and branch pills live in this column, so it does not use layout containment. */
 .bot-resource-primary { flex: 1 1 auto; min-width: 0; min-height: 0; overflow: clip; }
 .bot-resource-primary > .bot-shell { position: relative; height: 100%; }
 /* Narrow management stays inside its own host; resource navigation remains a separate surface. */
@@ -13,6 +14,23 @@
 .bot-resource-pane > .resource-workspace-resizer::after { top: var(--space-4, 16px); bottom: var(--space-4, 16px); left: 2px; width: 2px; }
 html[data-vibrancy='true'] .bot-resource-pane > .resource-workspace-resizer { top: var(--bot-float-gap); bottom: var(--bot-float-gap); left: calc(-1 * (var(--bot-float-gap) + 6px) / 2); }
 .bot-resource-layout[data-resource-open='false'] > .bot-resource-pane { max-width: 0; }
+/* Opening snaps the flex width in one frame. The pane then only composites transform and opacity. */
+.workbench-panel.resource-workspace { transition: none; }
+.bot-resource-layout[data-resource-motion='true'] .workbench-panel.resource-workspace.workbench-panel--open {
+  --motion-enter-inline-from: 16px;
+  animation: motion-enter-slide-inline 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+.bot-resource-layout > .bot-resource-pane[data-resource-exiting='true'] {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 0;
+  max-width: none;
+  pointer-events: none;
+}
+.bot-resource-layout[data-resource-motion='true'] > .bot-resource-pane.resource-pane-exit {
+  --motion-exit-inline-to: 16px;
+  animation: motion-exit-slide-inline 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
 /* Retained paper borders must not become scrollable page width; exit owns its own clipping. */
 .bot-resource-layout[data-resource-open='false'] > .bot-resource-pane:not([data-resource-exiting='true']) { overflow: clip; }
 .bot-resource-pane[data-resource-exiting='true'] { overflow: hidden; pointer-events: none; }
@@ -28,7 +46,7 @@ html[data-vibrancy='true'] .bot-resource-layout {
 .bot-resource-layout[data-resource-maximized='true'] .workbench-resizer { display: none; }
 .bot-resource-layout[data-resource-maximized='true']:not([data-resource-compact='true']) > .bot-resource-primary { position: absolute; visibility: hidden; pointer-events: none; width: 0; height: 0; overflow: hidden; }
 .bot-resource-layout[data-resource-maximized='true'] > .bot-resource-pane { flex: 1; width: 100%; max-width: 100%; }
-.resource-workspace { display: flex; flex-direction: column; flex-shrink: 1; min-width: 0; background: var(--paper-sheet); border-inline-start: 1px solid var(--ui-border-subtle, var(--chrome-hairline)); }
+.resource-workspace { display: flex; flex-direction: column; flex-shrink: 1; min-width: 0; background: var(--paper-sheet); border-inline-start: 1px solid var(--ui-border-subtle, var(--chrome-hairline)); contain: layout style; }
 .resource-workspace .workbench-view-slot { padding-block-start: 0; }
 .resource-workspace .workbench-view { inset: 0; }
 .resource-workspace .document-view { height: 100%; min-height: 0; }
@@ -111,7 +129,7 @@ html[data-vibrancy='true'] .bot-resource-layout {
   color: var(--graphite-soft);
 }
 .resource-workspace-controls .ui-button:hover:not(:disabled) { background: var(--control-fill-hover); color: var(--graphite-base); }
-.resource-launcher { width: 100%; max-width: 640px; height: 100%; overflow: auto; margin-inline: auto; padding: var(--space-6, 24px); min-width: 0; }
+.resource-launcher { width: 100%; max-width: 640px; height: 100%; overflow: auto; margin-inline: auto; padding: var(--space-6, 24px); min-width: 0; contain: content; }
 .resource-launcher h2 { margin-block: var(--space-6, 24px) var(--space-2, 8px); font-size: var(--ui-font-meta); font-weight: 500; color: var(--graphite-muted); }
 .resource-address { display: flex; align-items: center; gap: var(--space-2, 8px); min-height: var(--ui-control-height); padding: var(--space-2, 8px) var(--space-3, 12px); border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-panel); background: transparent; }
 .resource-address input { flex: 1; width: 100%; min-width: 0; border: 0; outline: none; font: inherit; font-size: var(--ui-font-body); line-height: var(--ui-line-control); color: inherit; background: transparent; }

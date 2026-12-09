@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { clientApi } from '../../../clientApi';
 import { ImageLightbox } from '../thread/ImageLightbox';
-import { useWorkbenchOptional } from '../../../workbench/WorkbenchContext';
+import { useWorkbenchFileActions } from '../../../workbench/WorkbenchContext';
 import {
   isLocalImagePath,
   loadLocalImageDataUrl,
@@ -112,7 +112,7 @@ function FilePathCode({ raw, alt, children }: { raw: string; alt?: string; child
   const candidate = preview ? documentReferencePath(raw) : null;
   const reference = candidate && preview?.resolve ? preview.resolve(candidate) : candidate;
   const workspacePath = useContext(WorkspacePathContext);
-  const workbench = useWorkbenchOptional();
+  const files = useWorkbenchFileActions();
   const parsed = parseFilePathToken(raw);
   const absPath = parsed ? resolveAbsolutePath(parsed, workspacePath) : null;
   // 透传原始相对路径：当 absPath 在当前 workspace 解析不到时，
@@ -193,13 +193,13 @@ function FilePathCode({ raw, alt, children }: { raw: string; alt?: string; child
   }
 
   const handleOpen = () => {
-    if (workbench) {
+    if (files) {
       if (isDir) {
         // 目录：打开右侧 Workbench 的「文件」视图并定位/展开到该目录。
-        workbench.revealInFiles(absPath, workspacePath ?? undefined, relPath);
+        files.revealInFiles(absPath, workspacePath ?? undefined, relPath);
       } else {
         // 文件：打开 Diff 视图。
-        workbench.openDiff(absPath, workspacePath ?? undefined, relPath);
+        files.openDiff(absPath, workspacePath ?? undefined, relPath);
       }
     } else {
       void clientApi.openPath(absPath);

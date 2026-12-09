@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Overlay } from '../../app/components/Overlay';
 import { CraftedObjectIcon, resolveCraftedObjectKind, PeerIcon } from '../../ui/icons';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceActions, useResourceWorkspaceOwner } from '../../workbench/ResourceWorkspaceContext';
 import { DiffViewer } from '../../workbench/file-preview/DiffViewer';
 import type { BotDocumentReference } from '@peer-agent/protocol';
 import type { BotWorkMaterial } from '../state/botWorkPanelState';
@@ -12,12 +12,13 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
   readonly i18n: I18nRuntime;
   readonly onOpenTask: (sessionId: string) => void;
 }) {
-  const workspace = useResourceWorkspace();
+  const actions = useResourceWorkspaceActions();
+  const owner = useResourceWorkspaceOwner();
   const [preview, setPreview] = useState<BotWorkMaterial | null>(null);
   const trigger = useRef<HTMLElement | null>(null);
-  const canOpen = (material: BotWorkMaterial) => Boolean(material.reference && workspace?.ready
-    && workspace.owner?.workspaceId === material.reference.workspaceId);
-  const openFile = (reference: BotDocumentReference) => workspace?.openReference(reference, { literalPath: true, fileClick: {} });
+  const canOpen = (material: BotWorkMaterial) => Boolean(material.reference && owner?.ready
+    && owner.workspaceId === material.reference.workspaceId);
+  const openFile = (reference: BotDocumentReference) => actions?.openReference(reference, { literalPath: true, fileClick: {} });
   const open = (material: BotWorkMaterial, element: HTMLButtonElement) => {
     trigger.current = element;
     if (material.reference && !material.preview && canOpen(material)) openFile(material.reference);

@@ -12,11 +12,14 @@ export function useResourceNavigation(owner: string | undefined, tab: WorkbenchT
   useLayoutEffect(() => {
     const node = ref.current; if (!node) return;
     const measure = () => {
+      if (!node.isConnected) return;
       const next = node.clientWidth;
-      if (next < RESOURCE_AUXILIARY_MIN_WIDTH && node.contains(document.activeElement) && document.activeElement?.closest('.resource-aux-pane')) {
+      setWidth(current => current === next ? current : next);
+      // A hidden pane reports 0. Skip focus work until it has a real width.
+      if (next <= 0 || next >= RESOURCE_AUXILIARY_MIN_WIDTH) return;
+      if (node.contains(document.activeElement) && document.activeElement?.closest('.resource-aux-pane')) {
         node.querySelector<HTMLElement>('[data-navigator][aria-pressed="true"]')?.focus({ preventScroll: true });
       }
-      setWidth(next);
     };
     measure(); const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     observer?.observe(node); window.addEventListener('resize', measure);

@@ -41,7 +41,7 @@ import { BotCapabilitiesButton } from './BotCapabilitiesPopover';
 import { BotConversation } from './conversation/BotConversation';
 import type { CiteTaskRequest } from './conversation/BotConversationComposer';
 import { BotDocumentPreview } from './conversation/BotDocumentPreview';
-import { BotResourceButton, useResourceWorkspace, useBotResourceOwner, type BotResourceOwner } from '../workbench/ResourceWorkspaceContext';
+import { BotResourceButton, ResourceWorkspaceOpenMirror, useResourceDetailsVisible, useResourceNavigationCollapsed, useResourceWorkspaceActions, useBotResourceOwner, type BotResourceOwner } from '../workbench/ResourceWorkspaceContext';
 import { BotAccessPolicyScope } from './BotAccessControl';
 import type { DrawerRoute } from './state/drawerState';
 import { BotProfileDrawer } from './drawer/BotProfileDrawer';
@@ -171,8 +171,11 @@ export function BotListShell({
   notificationFocus = null,
 }: BotListShellProps) {
   const list = useBotList(activePage !== 'settings', activePage === 'chat');
-  const resources = useResourceWorkspace();
-  const revealPrimary = resources?.revealPrimary;
+  const actions = useResourceWorkspaceActions();
+  const navigationCollapsed = useResourceNavigationCollapsed();
+  const resourceDetailsVisible = useResourceDetailsVisible();
+  const resourceOpenRef = useRef(false);
+  const revealPrimary = actions?.revealPrimary;
   const resizeGesture = usePointerResize();
   const createTrigger = useRef<HTMLButtonElement>(null);
   const sidebarToggle = useRef<HTMLButtonElement>(null);
@@ -321,12 +324,20 @@ export function BotListShell({
   const currentDrawerMemory = drawerLoadedFor === opened?.workspaceId ? drawerMemory : closeDrawer(drawerMemory);
   const settingsOpen = currentDrawerMemory.open && !inspect
     && currentDrawerMemory.tab !== 'watch' && currentDrawerMemory.tab !== 'timeline';
-  const detailsVisible = inspect && resources ? resources.detailsVisible : currentDrawerMemory.open;
+  const detailsVisible = inspect && resourceDetailsVisible !== null ? resourceDetailsVisible : currentDrawerMemory.open;
   const closeInspect = () => {
     if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
     setInspect(current => current?.evidence && current.replyId
       ? { replyId: current.replyId, evidence: null, rounds: null } : null);
   };
+  const inspectRef = useRef(inspect);
+  const closeInspectRef = useRef(closeInspect);
+  inspectRef.current = inspect;
+  closeInspectRef.current = closeInspect;
+  const onCloseReplyDetails = useCallback(() => {
+    if (resourceOpenRef.current && !inspectRef.current?.evidence) actions?.close();
+    else closeInspectRef.current();
+  }, [actions]);
 
   const activeNavView = currentNavigationView(nav);
   const activeTaskSessionId = activeNavView?.kind === 'task' && activeNavView.workspaceId === opened?.workspaceId
@@ -499,17 +510,13 @@ export function BotListShell({
   }, [activeTaskSessionId, activePage]);
 
   const openInspectorTab = useCallback((tab: InspectorTab) => {
-    if (resources?.open) resources.close();
+    if (resourceOpenRef.current) actions?.close();
     setInspectorTab(tab);
-  }, [resources]);
+  }, [actions]);
   const toggleInspector = useCallback(() => {
     if (inspectorOpen) closeInspector();
     else openInspectorTab('brief');
   }, [inspectorOpen, closeInspector, openInspectorTab]);
-
-  useEffect(() => {
-    if (resources?.open) closeInspector();
-  }, [resources?.open, closeInspector]);
 
   useEffect(() => {
     setInspect(null);
@@ -609,11 +616,11 @@ export function BotListShell({
     void clientApi.projectAgentMarkRead({ workspaceId }).catch(() => {});
   }, [lookingAtBot, opened?.workspaceId]);
 
-  const sidebarHidden = nav.sidebarCollapsed || Boolean(resources?.navigationCollapsed);
+  const sidebarHidden = nav.sidebarCollapsed || navigationCollapsed;
   const toggleSidebar = () => {
     focusSidebarToggle.current = document.activeElement === sidebarToggle.current
       || (!sidebarHidden && Boolean(document.activeElement?.closest('.bot-column')));
-    if (resources?.navigationCollapsed) resources.close();
+    if (navigationCollapsed) actions?.close();
     setNav(current => toggleSidebarCollapsed(current, !sidebarHidden));
   };
   useLayoutEffect(() => {
@@ -624,7 +631,7 @@ export function BotListShell({
 
   const openListSearch = () => {
     setSearchOpen(true);
-    if (resources?.navigationCollapsed) resources.close();
+    if (navigationCollapsed) actions?.close();
     if (nav.sidebarCollapsed) setNav(current => toggleSidebarCollapsed(current, false));
     if (searchRef.current && !sidebarHidden) {
       searchRef.current.focus();
@@ -817,7 +824,7 @@ export function BotListShell({
     ? liveAvatar
     : catalogRuntime(opened ?? { profile: { kind: 'global' } });
   return (
-    <BotChannelProvider entries={runtimeDirectory.entries}><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
+    <BotChannelProvider entries={runtimeDirectory.entries}><ResourceWorkspaceOpenMirror openRef={resourceOpenRef} onOpen={closeInspector} /><OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
       className={`bot-shell${sidebarHidden ? ' is-sidebar-collapsed' : ''}`}
       data-bot-shell="open"
@@ -1159,7 +1166,7 @@ export function BotListShell({
                   replyDetailsId={inspect?.replyId ?? null}
                   replyDetailsTarget={replyDetailsTarget}
                   expandedReplyId={detailsVisible && !inspect?.evidence ? inspect?.replyId : null}
-                  onCloseReplyDetails={resources?.open && !inspect?.evidence ? resources.close : closeInspect}
+                  onCloseReplyDetails={onCloseReplyDetails}
                   onInspect={(next) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;
@@ -1362,7 +1369,7 @@ export function BotListShell({
           triggerRef={drawerTriggerRef}
           i18n={i18n}
           isZh={isZh}
-          onMemory={next => { if (next.open) { revealPrimary?.(); setInspect(null); } else if (inspect) resources?.close(); setDrawerMemory(next); }}
+          onMemory={next => { if (next.open) { revealPrimary?.(); setInspect(null); } else if (inspect) actions?.close(); setDrawerMemory(next); }}
           onProfile={list.updateProfile}
           onOpenAutomations={() => openDirectory('routines')}
           onOpenRules={onOpenRules}
