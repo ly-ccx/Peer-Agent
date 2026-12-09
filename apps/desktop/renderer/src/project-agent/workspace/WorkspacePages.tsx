@@ -101,8 +101,9 @@ function PageDetail({
       setBusy(false);
     }
   }
+  const previewing = Boolean(current && !('matterRef' in current) && current.version.format === 'html_canvas' && !source && !canvasFailed);
   return (
-    <section className="ws-document">
+    <section className="ws-document" data-page-id={page.id} data-page-preview={previewing ? 'canvas' : undefined}>
       <header className="ws-actions">
         <CraftedObjectIcon kind={resolveCraftedObjectKind(page.title, page.kind === 'matter_dossier' ? page.kind : page.format)} size={32} /><h3>{page.title}</h3>
         {current && 'version' in current && (
@@ -212,7 +213,7 @@ export function WorkspacePages({ zh, botId, initialPage, onMatter }: { initialPa
     }
   }
   return (
-    <article className="ws-paper">
+    <article className="ws-paper" data-selected-page={selected || undefined}>
       <div className="ws-actions">
         <input
           type="search"
@@ -237,7 +238,7 @@ export function WorkspacePages({ zh, botId, initialPage, onMatter }: { initialPa
       </div>
       {rows.map((row) => (
         <div key={row.id} className="ws-line">
-          <button className="ws-page-title" aria-pressed={row.id === selected} onClick={() => setSelected(row.id)}>
+          <button type="button" className="ws-page-title" data-page-id={row.id} aria-pressed={row.id === selected} onClick={() => setSelected(row.id)}>
             <CraftedObjectIcon kind={resolveCraftedObjectKind(row.title, row.kind === 'matter_dossier' ? row.kind : row.format)} size={28} /><span>{row.title}</span>
           </button>
           <small>

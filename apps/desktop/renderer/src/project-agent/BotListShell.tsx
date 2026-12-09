@@ -199,7 +199,7 @@ export function BotListShell({
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
   const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
   const directory = useWorkspaceDirectory();
-  const [utility, setUtility] = useState<{ view: WorkDirectory; workspaceId: string; automationId?: string } | null>(null);
+  const [utility, setUtility] = useState<{ view: WorkDirectory; workspaceId: string; automationId?: string; pageId?: string } | null>(null);
   const [projectMaterialsTarget, setProjectMaterialsTarget] = useState<HTMLDivElement | null>(null);
   const directoryTrigger = useRef<HTMLElement | null>(null);
   const [groupId, setGroupId] = useState<string | null>(null);
@@ -279,11 +279,11 @@ export function BotListShell({
   const pageOverride = activePage === 'automations' || activePage === 'tools';
   const opened = list.catalog.find((item) => item.workspaceId === list.openedId) ?? null;
   const visibleUtility = !splitRun && utility?.workspaceId === opened?.workspaceId ? utility : null;
-  const openDirectory = (view: WorkDirectory, trigger?: HTMLElement, automationId?: string) => {
+  const openDirectory = (view: WorkDirectory, trigger?: HTMLElement, automationId?: string, pageId?: string) => {
     if (!opened) return;
     directoryTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     revealPrimary?.();
-    setUtility({ view, workspaceId: opened.workspaceId, automationId });
+    setUtility({ view, workspaceId: opened.workspaceId, automationId, ...(pageId ? { pageId } : {}) });
   };
   const closeDirectory = () => {
     setUtility(null);
@@ -1121,6 +1121,7 @@ export function BotListShell({
                   onOpenWorkSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
                   onOpenDocuments={trigger => openDirectory('pages', trigger)}
+                  onOpenPage={pageId => { setSplit(null); setFull(false); openDirectory('pages', undefined, undefined, pageId); }}
                   onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
                   wideWorkPanelPreference={wideWorkPanelPreference}
                   onWideWorkPanelPreference={setWideWorkPanelPreference}
@@ -1293,8 +1294,9 @@ export function BotListShell({
           </div>
         )}
         {opened && visibleUtility && !pageOverride && <WorkspaceWorkDirectory
-          key={JSON.stringify([opened.workspaceId, visibleUtility.view, visibleUtility.automationId])}
+          key={JSON.stringify([opened.workspaceId, visibleUtility.view, visibleUtility.automationId, visibleUtility.pageId])}
           view={visibleUtility.view}
+          focusPage={visibleUtility.pageId}
           onProjectMaterialsTarget={setProjectMaterialsTarget}
           automationId={visibleUtility.automationId}
           workspaceId={isGlobalBotProfile(opened.profile) ? undefined : opened.workspaceId}

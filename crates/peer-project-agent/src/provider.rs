@@ -87,6 +87,7 @@ pub struct TurnExecutionState {
     pub(crate) matter: crate::matter::tools::TurnMatterAuthorization,
     pub(crate) matter_changes: Vec<Value>,
     pub(crate) pending_handoff: Option<(String, DelegationHandoff)>,
+    pub(crate) turn_action: crate::turn_action::TurnActionFacts,
 }
 
 #[derive(Clone, Debug)]
@@ -1878,6 +1879,7 @@ pub(crate) fn commit_composed_reply(
     if fallback {
         msg["meta"]["fallback"] = json!(true);
     }
+    crate::turn_action::stamp_reply(&mut msg, &state.turn_action);
 
     if surfacing == Surfacing::Digest {
         DigestQueue::new(data_home).hold(

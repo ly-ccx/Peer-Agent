@@ -3,7 +3,7 @@
 use super::ModelError;
 use crate::{
     CancellationToken,
-    tool_result_content::{ArchivePolicy, ToolOutputKind, archive},
+    tool_result_content::{ArchivePolicy, ToolOutputKind, archive, skips_archive},
 };
 use peer_protocol::{javascript_json_string, javascript_trim};
 use serde_json::{Value, json};
@@ -384,9 +384,15 @@ impl ToolResultEncoding {
                 return Err(error("CANCELLED"));
             }
             let parsed = result_object(&e.original);
-            let needs = match &parsed {
-                Some(r) => needs_snapshot(r, &e.name)?,
-                None => e.original.encode_utf16().count() > INLINE,
+            // A paged read is already the archived snapshot. Wrapping it again
+            // hides the page behind a new ref and the model loops forever.
+            let needs = if skips_archive(e.name.as_str().unwrap_or(""), "") {
+                false
+            } else {
+                match &parsed {
+                    Some(r) => needs_snapshot(r, &e.name)?,
+                    None => e.original.encode_utf16().count() > INLINE,
+                }
             };
             let value = if needs {
                 let (home, conversation) =
@@ -728,5 +734,31 @@ mod preview_availability_tests {
         assert_eq!(view["sourceKind"], "outputPreview");
         assert_eq!(view["originalOutputAvailable"], false);
         assert!(view.get("sourceTruncated").is_none());
+    }
+}
+
+#[cfg(test)]
+mod read_tool_result_inline_tests {
+    use super::*;
+
+    #[test]
+    fn read_tool_result_pages_stay_inline_for_the_model() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("conversations")).unwrap();
+        std::fs::write(home.path().join("conversations/c.jsonl"), "{}").unwrap();
+        let page = "H".repeat(12_000);
+        let result = json!({"toolCallId":"wire-call","status":"success","output":{"content":page,"offset":0,"bytes":12000,"totalBytes":25000,"complete":false,"hasMore":true,"nextOffset":12000}});
+        let mut history = json!({"messages":[{"role":"tool","toolCallId":"wire-call","name":"read_tool_result","content":result.to_string()}]});
+        let encoding = ToolResultEncoding::collect(&history)
+            .unwrap()
+            .materialize(home.path(), "c", &CancellationToken::new())
+            .unwrap();
+        encoding
+            .apply_projected(history["messages"].as_array_mut().unwrap())
+            .unwrap();
+        let encoded = history["messages"][0]["content"].as_str().unwrap();
+        assert!(!encoded.contains("local_tool_result_ref"));
+        assert!(encoded.contains(&page));
+        assert!(!encoded.contains("\\\"content\\\":\\\"HHHH"));
     }
 }

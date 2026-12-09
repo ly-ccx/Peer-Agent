@@ -6,7 +6,7 @@ use crate::{
     input_diagnostic::{InputDiagnostic, PrepareError},
     providers::{EffectOutcome, interaction},
     sandbox_runtime::{HookPhase, LifecycleIdentity, RuntimeSandboxFacade},
-    tool_result_content::{ArchivePolicy, archive},
+    tool_result_content::{ArchivePolicy, publish_tool_output},
     turn_loop::ToolStep,
 };
 use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool, ExecutionResourceScope};
@@ -748,12 +748,15 @@ impl Host<'_> {
         }
         let home = self.home.clone();
         let conversation = self.identity.conversation_id.clone();
+        let tool_name = name.clone();
+        let tool_capability = capability.clone();
         // Effect completion has already been observed. Content publication is a
         // separately owned task; caller cancellation cannot discard its result.
         let task = tokio::task::spawn_blocking(move || {
             let shell_start =
                 background.then(|| crate::providers::background_start_fields(&result));
-            let mut result = archive(
+            let mut result = publish_tool_output(
+                (&tool_name, &tool_capability),
                 &home,
                 &conversation,
                 result,
