@@ -1,5 +1,5 @@
 import { desktopScenarios, stories, t } from './copy.mjs';
-import { androidApkUrl } from './mobile-download.mjs';
+import { androidApkUrl, iosSourceUrl } from './mobile-download.mjs';
 import { currentLanguage, onLanguage } from './site.mjs';
 
 let activeStage = 'desktop';
@@ -236,16 +236,18 @@ onLanguage(() => {
   renderStory();
 });
 
-async function applyAndroidDownload() {
-  const link = document.getElementById('download-android');
-  if (!(link instanceof HTMLAnchorElement)) return;
+async function applyMobileDownloads() {
+  const android = document.getElementById('download-android');
+  const ios = document.getElementById('download-ios-source');
   try {
     const response = await fetch('./changelog-data/manifest.json');
     if (!response.ok) return;
-    link.href = androidApkUrl(await response.json());
+    const manifest = await response.json();
+    if (android instanceof HTMLAnchorElement) android.href = androidApkUrl(manifest);
+    if (ios instanceof HTMLAnchorElement) ios.href = iosSourceUrl(manifest);
   } catch {
-    // The anchor already points at the releases index.
+    // The anchors already point at the releases index and the development branch.
   }
 }
 
-void applyAndroidDownload();
+void applyMobileDownloads();

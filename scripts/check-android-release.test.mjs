@@ -22,6 +22,7 @@ test('release.yml publishes an Android APK beside the desktop artifacts', () => 
   assert.match(android, /--platform 28/);
   assert.match(android, /:ffi:assembleRelease/);
   assert.match(android, /ANDROID_KEYSTORE_BASE64/);
+  assert.match(android, /tr -d ' \\t\\r\\n' \| base64 --decode/);
   assert.match(android, /ANDROID_KEYSTORE_PASSWORD/);
   assert.match(android, /ANDROID_KEY_ALIAS/);
   assert.match(android, /ANDROID_KEY_PASSWORD/);

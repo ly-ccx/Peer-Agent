@@ -347,7 +347,7 @@ jobs:
           ./gradlew --stop >/dev/null 2>&1 || true
           if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
             umask 077
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/release.keystore"
             export PEER_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
             export PEER_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
             export PEER_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"

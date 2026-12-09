@@ -1,11 +1,12 @@
 // Hidden, unfocused capture of the mobile-download popover and settings row.
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { openCraftFixture } from './craft-electron-fixture.mjs';
 
-const output = '/Users/yinliang/.gemini/antigravity-cli/brain/71d2dce5-5321-4860-b86b-b7cf7bbdfbf8/scratch/item-304-mobile-download';
+const output = process.env.PEER_CAPTURE_OUT || path.join(os.tmpdir(), 'item-304-mobile-download');
 
 function installFixtureApi() {
   const off = () => () => {};
