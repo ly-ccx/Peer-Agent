@@ -20,17 +20,32 @@ const DEDUPED_REGISTRY_IDS = new Set([
   'qwen-code',
 ]);
 
-/** PATH names for products whose registry row only publishes npx/uvx. */
-const KNOWN_CLI: Readonly<Record<string, readonly string[]>> = {
-  'github-copilot-cli': ['copilot'],
-  cline: ['cline'],
-  goose: ['goose'],
-  'amp-acp': ['amp'],
-  kilo: ['kilo'],
-  'factory-droid': ['droid'],
-  'mistral-vibe': ['vibe'],
-  junie: ['junie'],
+/**
+ * Local executable and the ACP arguments that belong only to that executable.
+ * `undefined` means the manifest default applies. Bare TUI binaries (`amp`, `vibe`)
+ * are omitted so discovery starts the registry adapter instead of an interactive CLI.
+ */
+const NATIVE_CLI: Readonly<Record<string, readonly (readonly [string, readonly string[] | undefined])[]>> = {
+  'antigravity-acp': [['agy', ['acp']]],
+  'github-copilot-cli': [['copilot', undefined]],
+  'gitlab-duo': [['duo', undefined]],
+  poolside: [['pool', undefined]],
+  'codebuddy-code': [['codebuddy', undefined]],
+  dirac: [['dirac', undefined]],
+  'grok-build': [['grok', undefined]],
+  'factory-droid': [['droid', undefined]],
+  qoder: [['qodercli', undefined]],
+  cline: [['cline', undefined]],
+  goose: [['goose', undefined]],
+  kilo: [['kilo', undefined]],
+  junie: [['junie', undefined]],
+  'minimax-code': [['minimax-code', undefined], ['code-acp', undefined]],
 };
+
+const GENERIC_BINARY_NAMES = new Set([
+  'cli', 'agent', 'code', 'mcp', 'acp', 'app', 'bin', 'run', 'tool', 'ai',
+  'node', 'python', 'python3', 'npx', 'uvx',
+]);
 
 const FEATURED = [
   'codex', 'claude_code', 'opencode', 'cursor_agent', 'gemini_cli',
@@ -41,7 +56,6 @@ const FEATURED = [
 ] as const;
 
 const FEATURED_RANK = new Map<string, number>(FEATURED.map((id, index) => [id, index]));
-type AcpArg = 'acp' | '--acp' | '--experimental-acp';
 const COMMAND_TOKEN = /^[A-Za-z0-9@._+:/=,-]+$/;
 const VERSION_REGEX = String.raw`(?:^|\s)v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s|$)`;
 const PLATFORM_PREFERENCE = [
@@ -117,22 +131,48 @@ function readArgs(value: readonly string[] | undefined) {
   return (value ?? []).filter(arg => typeof arg === 'string');
 }
 
-function singleAcp(args: readonly string[]): AcpArg | undefined {
-  const value = args.length === 1 ? args[0] : undefined;
-  return value === 'acp' || value === '--acp' || value === '--experimental-acp' ? value : undefined;
-}
-
 function commandArgs(args: readonly string[]) {
-  return args.every(arg => COMMAND_TOKEN.test(arg)) ? args : [];
+  const kept = args.filter(arg => !arg.startsWith('--uid='));
+  return kept.every(arg => COMMAND_TOKEN.test(arg)) ? kept : [];
 }
 
-function runner(kind: 'npx' | 'uvx', spec: RegistryDistribution | undefined) {
-  if (!spec?.package || !COMMAND_TOKEN.test(spec.package)) return {};
+function acpLaunchArgs(args: readonly string[]) {
+  const kept = commandArgs(args);
+  return kept.length >= 1 && kept.length <= 8 ? kept : [];
+}
+
+function packageBaseName(packageName: string) {
+  let rest = packageName;
+  if (packageName.startsWith('@')) {
+    const slash = packageName.indexOf('/');
+    if (slash < 0) return undefined;
+    rest = packageName.slice(slash + 1);
+  }
+  const name = rest.split(/[@=><~^]/, 1)[0] ?? '';
+  return name || undefined;
+}
+
+function packageCliName(packageName: string, reserved: ReadonlySet<string>) {
+  if (!COMMAND_TOKEN.test(packageName)) return undefined;
+  const name = packageBaseName(packageName);
+  if (!name || !binaryToken(name) || reserved.has(name) || GENERIC_BINARY_NAMES.has(name)) return undefined;
+  return name;
+}
+
+function acceptBinary(names: string[], name: string, reserved: ReadonlySet<string>) {
+  if (!binaryToken(name) || reserved.has(name) || names.includes(name)) return false;
+  names.push(name);
+  return true;
+}
+
+function runner(kind: 'npx' | 'uvx', spec: RegistryDistribution | undefined): { command?: string; acp: readonly string[] } {
+  if (!spec?.package || !COMMAND_TOKEN.test(spec.package)) return { acp: [] };
   const args = readArgs(spec.args);
+  const hinted = commandArgs(args);
   const head = kind === 'npx' ? ['npx', '-y', spec.package] : ['uvx', spec.package];
   return {
-    command: [...head, ...commandArgs(args)].join(' '),
-    acp: singleAcp(args),
+    command: [...head, ...hinted].join(' '),
+    acp: acpLaunchArgs(args),
   };
 }
 
@@ -170,14 +210,24 @@ function normalizeAgent(
   const binary = preferredBinary(agent.distribution?.binary);
   const binaryArgs = readArgs(binary?.args);
   const extracted = typeof binary?.cmd === 'string' ? commandBasename(binary.cmd) : undefined;
-  const binaryNames = [...(KNOWN_CLI[agent.id] ?? []), ...(extracted ? [extracted] : [])]
-    .filter((name, index, all) => binaryToken(name) && !reserved.has(name) && all.indexOf(name) === index);
+  const binaryNames: string[] = [];
+  const binaryAcpArgs: Record<string, readonly string[]> = {};
+  for (const [name, perBinary] of NATIVE_CLI[agent.id] ?? []) {
+    if (!acceptBinary(binaryNames, name, reserved)) continue;
+    const owned = perBinary ? acpLaunchArgs(perBinary) : [];
+    if (owned.length) binaryAcpArgs[name] = owned;
+  }
+  if (extracted) acceptBinary(binaryNames, extracted, reserved);
+  for (const spec of [agent.distribution?.npx, agent.distribution?.uvx]) {
+    const derived = spec?.package ? packageCliName(spec.package, reserved) : undefined;
+    if (derived) acceptBinary(binaryNames, derived, reserved);
+  }
   const hintedArgs = commandArgs(binaryArgs);
   const binaryCommand = extracted ? [extracted, ...hintedArgs].join(' ') : '';
   const installHint = npx.command
     ?? uvx.command
     ?? (binaryCommand ? `Install ${displayName}. Command: ${binaryCommand}` : `Install ${displayName} from its official distribution.`);
-  const defaultAcp = npx.acp ?? uvx.acp ?? singleAcp(binaryArgs);
+  const defaultAcpArgs = npx.acp.length ? npx.acp : uvx.acp.length ? uvx.acp : acpLaunchArgs(binaryArgs);
   return {
     manifestVersion: 1,
     id,
@@ -194,7 +244,8 @@ function normalizeAgent(
       versionRegex: VERSION_REGEX,
       installHint,
       loginHint: "Use the agent's native sign-in flow.",
-      defaultAcpArgs: defaultAcp ? [defaultAcp] : [],
+      defaultAcpArgs,
+      ...(Object.keys(binaryAcpArgs).length ? { binaryAcpArgs } : {}),
     },
     authModes: [{ id: 'byos', label: 'Native account' }],
     permissionMapping: PERMISSIONS,

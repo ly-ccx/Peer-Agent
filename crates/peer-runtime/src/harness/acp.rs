@@ -1064,7 +1064,7 @@ impl AcpLease {
         )?;
         let key = LaunchKey::new(home, instance, &cwd, fingerprint);
         let ttl = Duration::from_secs(u64::from(settings.idle_release_minutes) * 60);
-        let args = super::instance::acp_args(instance);
+        let args = super::instance::acp_args(instance, &launch);
         let lease = RuntimePool::global()
             .acquire(key, instance.revision, ttl, async move || {
                 let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;

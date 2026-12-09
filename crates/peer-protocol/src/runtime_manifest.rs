@@ -85,6 +85,10 @@ pub struct RuntimeDiscoverySpec {
     pub static_dirs_win: Vec<String>,
     pub version_args: Vec<String>,
     pub default_acp_args: Vec<String>,
+    /// ACP arguments for one resolved executable. Empty maps stay off the wire
+    /// so older catalogs and the cross-platform digest keep their shape.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub binary_acp_args: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_regex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

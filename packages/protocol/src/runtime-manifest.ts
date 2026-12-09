@@ -19,7 +19,9 @@ export interface RuntimeDiscoverySpec {
   readonly minVersion?: string;
   readonly installHint?: string;
   readonly loginHint?: string;
-  readonly defaultAcpArgs: readonly RuntimeAcpMode[];
+  readonly defaultAcpArgs: readonly string[];
+  /** Arguments used only when the resolved executable name matches a key. */
+  readonly binaryAcpArgs?: Readonly<Record<string, readonly string[]>>;
   readonly windowsNpmEntry?: string;
 }
 

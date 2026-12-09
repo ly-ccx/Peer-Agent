@@ -523,6 +523,7 @@ pub(crate) fn locate_host_tool(name: &str) -> Option<PathBuf> {
         static_dirs_win: base.static_dirs_win.clone(),
         version_args: Vec::new(),
         default_acp_args: Vec::new(),
+        binary_acp_args: std::collections::BTreeMap::new(),
         version_regex: None,
         min_version: None,
         install_hint: None,
