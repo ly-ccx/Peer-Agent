@@ -26,6 +26,9 @@ pub struct ConversationHandoffRequest {
     pub source_revision: Option<String>,
     pub target_revision: Option<u64>,
     pub operation_id: Option<String>,
+    /// Drop unread queued inputs when they are the only reason handoff cannot commit.
+    #[serde(default)]
+    pub discard_queued_inputs: bool,
 }
 
 enum RuntimeState {
@@ -98,6 +101,64 @@ impl HistoricalRuntime {
             self.identity = Some((identity, at));
         }
     }
+}
+
+fn external_session_established(
+    store: &ConversationStore,
+    conversation_id: &str,
+) -> Result<bool, ProjectError> {
+    let (established, _) = store.fold_committed(
+        conversation_id,
+        || false,
+        |established, row, _| {
+            if *established {
+                return Ok(());
+            }
+            let protocol = &row["runtimeProtocol"];
+            let session = protocol["sessionId"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+                || protocol["threadId"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty());
+            let reply = row["kind"] == "agent_reply";
+            let completed = row["kind"] == "agent_turn"
+                && matches!(
+                    row["meta"]["diagnosticTiming"]["outcome"].as_str(),
+                    Some("done" | "success" | "completed")
+                );
+            if session || reply || completed {
+                *established = true;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(established)
+}
+
+pub(super) fn adopt_locked_selection(
+    store: &ConversationStore,
+    home: &Path,
+    workspace_path: &Path,
+    conversation_id: &str,
+    locked: &LockedConversationRuntime,
+    preference: Option<&RuntimeBinding>,
+) -> Result<DirectRuntimeSelection, ProjectError> {
+    let resolved = DirectRuntimeSelection::resolve_locked_turn(
+        home,
+        workspace_path,
+        locked,
+        preference,
+        || external_session_established(store, conversation_id),
+    )?;
+    if let Some(lock) = &resolved.refreshed
+        && store
+            .refresh_locked_runtime(conversation_id, lock)?
+            .is_none()
+    {
+        return Err(ProjectError::code("NOT_FOUND"));
+    }
+    Ok(resolved.selection)
 }
 
 impl NativeProjectHost {
@@ -277,13 +338,10 @@ impl NativeProjectHost {
                 result["runtimeState"] = json!("legacy_mixed_readonly");
             }
             RuntimeState::Locked(lock) => {
-                let available = self.direct_workspace_path(workspace).and_then(|path| {
-                    DirectRuntimeSelection::for_locked(&self.data_home, &path, &lock, None)
-                });
-                result["runtimeState"] = json!(if available.is_ok() {
-                    "locked"
-                } else {
-                    "unavailable"
+                let projected = self.direct_workspace_path(workspace).and_then(|path| {
+                    DirectRuntimeSelection::project_locked(&self.data_home, &path, &lock, || {
+                        external_session_established(&self.conversations, &id)
+                    })
                 });
                 result["lockedRuntime"] = json!(lock);
                 if let Some(binding) = queued
@@ -294,8 +352,18 @@ impl NativeProjectHost {
                 {
                     result["runtimeCandidate"] = json!(binding);
                 }
-                if let Err(error) = available {
-                    result["runtimeDiagnostic"] = json!(error.detail);
+                match projected {
+                    Ok(crate::runtime_binding::LockProjection::Ready) => {
+                        result["runtimeState"] = json!("locked");
+                    }
+                    Ok(crate::runtime_binding::LockProjection::Unavailable { detail }) => {
+                        result["runtimeState"] = json!("unavailable");
+                        result["runtimeDiagnostic"] = json!(detail);
+                    }
+                    Err(error) => {
+                        result["runtimeState"] = json!("unavailable");
+                        result["runtimeDiagnostic"] = json!(error.detail);
+                    }
                 }
             }
         }
@@ -342,9 +410,11 @@ impl NativeProjectHost {
                             .filter(|preference| {
                                 check_conversation_override(&locked, preference).is_ok()
                             });
-                        let selection = DirectRuntimeSelection::for_locked(
+                        let selection = adopt_locked_selection(
+                            &self.conversations,
                             &self.data_home,
                             &workspace_path,
+                            &id,
                             &locked,
                             preference.as_ref(),
                         )?;
@@ -354,7 +424,13 @@ impl NativeProjectHost {
                             row,
                             probe_external && requested.is_some(),
                         )?;
-                        (*locked, selection)
+                        let row_lock =
+                            selection.conversation_lock(&workspace_path, locked.locked_at.clone());
+                        let row_lock = LockedConversationRuntime {
+                            handoff_origin: locked.handoff_origin.clone(),
+                            ..row_lock
+                        };
+                        (row_lock, selection)
                     }
                     RuntimeState::Empty => {
                         let candidate: Option<RuntimeBinding> =
@@ -587,10 +663,12 @@ struct HandoffFacts {
     files: Vec<String>,
     omitted: bool,
     unsettled: HashMap<String, bool>,
+    failed_inputs: HashSet<String>,
 }
 
 impl HandoffFacts {
     fn observe(&mut self, row: &Value) {
+        self.note_terminal_failure(row);
         let protocol = &row["runtimeProtocol"];
         if let Some(turn) = row["runtimeIdentity"]["attemptId"].as_str() {
             match (protocol["phase"].as_str(), protocol["status"].as_str()) {
@@ -649,6 +727,36 @@ impl HandoffFacts {
         }
     }
 
+    fn note_terminal_failure(&mut self, row: &Value) {
+        let card = row["kind"] == "system_card"
+            && (row["card"] == "agent_unavailable"
+                || row["cards"].as_array().is_some_and(|cards| {
+                    cards.iter().any(|card| card["kind"] == "agent_unavailable")
+                }));
+        let errored = row["kind"] == "agent_turn"
+            && matches!(
+                row["meta"]["diagnosticTiming"]["outcome"].as_str(),
+                Some("error" | "failed")
+            );
+        if !card && !errored {
+            return;
+        }
+        for key in ["replyTo", "userInputs"] {
+            let Some(anchors) = row[key].as_array() else {
+                continue;
+            };
+            for anchor in anchors {
+                let Some(value) = anchor.as_str() else {
+                    continue;
+                };
+                let bare = value.strip_prefix("input-").unwrap_or(value);
+                if !bare.is_empty() {
+                    self.failed_inputs.insert(bare.to_owned());
+                }
+            }
+        }
+    }
+
     fn push_recent(&mut self, speaker: &str, text: &str) {
         if self.recent.len() == 4 {
             self.recent.pop_front();
@@ -668,6 +776,8 @@ struct HandoffSource {
     source_instance_id: String,
     source_kind: Option<RuntimeKind>,
     revision: String,
+    settle_ids: Vec<String>,
+    abandon_unread: bool,
 }
 
 impl HandoffSource {
@@ -725,9 +835,9 @@ impl NativeProjectHost {
         profile: &BotProfile,
         id: &str,
         meta: &Value,
-        queued: &[ProjectInput],
-        pending: bool,
+        access: &crate::input_queue::ThreadQueueAccess<'_>,
         active: bool,
+        discard_queued_inputs: bool,
     ) -> Result<HandoffSource, ProjectError> {
         let (facts, snapshot) =
             self.conversations
@@ -749,7 +859,17 @@ impl NativeProjectHost {
         if active || execution.is_some_and(|run| !run.permits_new_run()) {
             blockers.push("active_run");
         }
-        if pending {
+        let target = thread_target(profile, id);
+        let mut settle_ids = Vec::new();
+        let mut queued_input = false;
+        for (consumed, row) in access.pending_for(&target) {
+            if consumed && facts.failed_inputs.contains(&row.input_id) {
+                settle_ids.push(row.input_id.clone());
+            } else {
+                queued_input = true;
+            }
+        }
+        if queued_input {
             blockers.push("queued_input");
         }
         if !meta["handoffDestinationId"].is_null() {
@@ -763,10 +883,13 @@ impl NativeProjectHost {
         {
             blockers.push("pending_approval");
         }
+        let abandon_unread = discard_queued_inputs && blockers == ["queued_input"];
+        if abandon_unread {
+            blockers.clear();
+        }
 
-        let target = thread_target(profile, id);
         let (source_instance_id, source_kind) =
-            match self.thread_runtime(id, &target, meta, queued)? {
+            match self.thread_runtime(id, &target, meta, access.inputs())? {
                 RuntimeState::Locked(lock) => (lock.instance_id, Some(lock.kind)),
                 RuntimeState::LegacyReadonly => ("legacy-unverified".into(), None),
                 RuntimeState::Empty => ("empty".into(), None),
@@ -798,6 +921,8 @@ impl NativeProjectHost {
             truncated,
             source_instance_id,
             source_kind,
+            settle_ids,
+            abandon_unread,
         })
     }
 
@@ -811,14 +936,14 @@ impl NativeProjectHost {
         let thread = thread_target(&profile, &id);
         let source = self
             .inputs
-            .with_thread_snapshot(workspace, &thread, |pending, queued| {
+            .with_thread_snapshot(workspace, &thread, |access| {
                 self.inspect_handoff(
                     &profile,
                     &id,
                     &meta,
-                    queued,
-                    pending,
+                    access,
                     self.conversation_busy(&id),
+                    false,
                 )
             })?;
         let target = self.handoff_target(&profile, request, &source.source_instance_id);
@@ -889,6 +1014,7 @@ impl NativeProjectHost {
             request.target_instance_id,
             request.target_model,
             request.target_effort,
+            request.discard_queued_inputs,
         ]));
         let receipt = || -> Result<Option<Value>, ProjectError> {
             let target = self.conversations.read_metadata(&target_id)?.metadata;
@@ -912,15 +1038,15 @@ impl NativeProjectHost {
         // Commit samples both again once the probed target is ready.
         let preflight = self
             .inputs
-            .with_thread_snapshot(workspace, &thread, |pending, queued| {
+            .with_thread_snapshot(workspace, &thread, |access| {
                 let (_, _, meta) = self.direct_scope(workspace, Some(&id))?;
                 let source = self.inspect_handoff(
                     &profile,
                     &id,
                     &meta,
-                    queued,
-                    pending,
+                    access,
                     self.conversation_busy(&id),
+                    request.discard_queued_inputs,
                 )?;
                 source.require_settled(revision)?;
                 Ok(source)
@@ -938,82 +1064,81 @@ impl NativeProjectHost {
         let at = now_iso();
         let path = self.direct_workspace_path(workspace)?;
         let mut locked = target.conversation_lock(&path, at.clone());
-        let committed =
-            self.inputs
-                .with_thread_snapshot(workspace, &thread, |pending, queued| {
-                    if let Some(receipt) = receipt()? {
-                        return Ok(receipt);
-                    }
-                    let (profile, _, meta) = self.direct_scope(workspace, Some(&id))?;
-                    let admission = self.admit_conversation(
-                        workspace,
-                        &id,
-                        Some(if profile.is_global() && thread.is_main() {
-                            workspace
-                        } else {
-                            &id
-                        }),
-                    )?;
-                    let source = self.inspect_handoff(
-                        &profile,
-                        &id,
-                        &meta,
-                        queued,
-                        pending,
-                        admission.is_none(),
-                    )?;
-                    source.require_settled(revision)?;
-                    if source.source_instance_id == locked.instance_id {
-                        return Err(ProjectError::code("HANDOFF_TARGET_SCOPE_MISMATCH"));
-                    }
-                    let pack = source
-                        .pack
-                        .ok_or_else(|| ProjectError::code("HANDOFF_GOAL_UNAVAILABLE"))?;
-                    let title = meta["title"]
-                        .as_str()
-                        .filter(|title| admits_handoff_text(title))
-                        .unwrap_or("Bot conversation");
-                    locked.handoff_origin = Some(ConversationHandoffOrigin {
-                        source_conversation_id: id.to_owned(),
-                        source_title: title.to_owned(),
-                        source_instance_id: source.source_instance_id,
-                        source_kind: source.source_kind,
-                        pack_bytes: pack_bytes(&pack),
-                        created_at: at.clone(),
-                    });
-                    if let Some(lock) = admission
-                        .as_ref()
-                        .and_then(|guard| guard.process_lock.as_ref())
-                    {
-                        lock.check_owned()?;
-                    }
-                    let root = profile
-                        .agent_conversation_id
-                        .as_deref()
-                        .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-                    let target = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
-                        .with_revision(target.instance.revision, || {
-                            self.conversations.create_direct_conversation(
-                                &NewProjectConversation {
-                                    id: Some(&target_id),
-                                    title,
-                                    workspace_id: workspace,
-                                    workspace_path: path.to_str(),
-                                    role: "project_agent",
-                                    mode: "project_agent",
-                                    parent_conversation_id: None,
-                                    created_at: &at,
-                                },
-                                root,
-                                &target.exact_binding(),
-                                Some((&source.snapshot, &locked, &pack, &request_key)),
-                            )
-                        })
-                        .map_err(|error| {
-                            ProjectError::new("HANDOFF_TARGET_CHANGED", error.code)
-                        })??;
-                    Ok(handoff_receipt(&target))
-                })?;
+        let committed = self
+            .inputs
+            .with_thread_snapshot(workspace, &thread, |access| {
+                if let Some(receipt) = receipt()? {
+                    return Ok(receipt);
+                }
+                let (profile, _, meta) = self.direct_scope(workspace, Some(&id))?;
+                let admission = self.admit_conversation(
+                    workspace,
+                    &id,
+                    Some(if profile.is_global() && thread.is_main() {
+                        workspace
+                    } else {
+                        &id
+                    }),
+                )?;
+                let source = self.inspect_handoff(
+                    &profile,
+                    &id,
+                    &meta,
+                    access,
+                    admission.is_none(),
+                    request.discard_queued_inputs,
+                )?;
+                source.require_settled(revision)?;
+                access.settle(&thread, &source.settle_ids, source.abandon_unread)?;
+                if source.source_instance_id == locked.instance_id {
+                    return Err(ProjectError::code("HANDOFF_TARGET_SCOPE_MISMATCH"));
+                }
+                let pack = source
+                    .pack
+                    .ok_or_else(|| ProjectError::code("HANDOFF_GOAL_UNAVAILABLE"))?;
+                let title = meta["title"]
+                    .as_str()
+                    .filter(|title| admits_handoff_text(title))
+                    .unwrap_or("Bot conversation");
+                locked.handoff_origin = Some(ConversationHandoffOrigin {
+                    source_conversation_id: id.to_owned(),
+                    source_title: title.to_owned(),
+                    source_instance_id: source.source_instance_id,
+                    source_kind: source.source_kind,
+                    pack_bytes: pack_bytes(&pack),
+                    created_at: at.clone(),
+                });
+                if let Some(lock) = admission
+                    .as_ref()
+                    .and_then(|guard| guard.process_lock.as_ref())
+                {
+                    lock.check_owned()?;
+                }
+                let root = profile
+                    .agent_conversation_id
+                    .as_deref()
+                    .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+                let target = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                    .with_revision(target.instance.revision, || {
+                        self.conversations.create_direct_conversation(
+                            &NewProjectConversation {
+                                id: Some(&target_id),
+                                title,
+                                workspace_id: workspace,
+                                workspace_path: path.to_str(),
+                                role: "project_agent",
+                                mode: "project_agent",
+                                parent_conversation_id: None,
+                                created_at: &at,
+                            },
+                            root,
+                            &target.exact_binding(),
+                            Some((&source.snapshot, &locked, &pack, &request_key)),
+                        )
+                    })
+                    .map_err(|error| ProjectError::new("HANDOFF_TARGET_CHANGED", error.code))??;
+                Ok(handoff_receipt(&target))
+            })?;
         self.activate_handoff_receipt(workspace, committed)
     }
 }
@@ -1034,7 +1159,9 @@ fn handoff_receipt(target: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput;
+    use peer_protocol::runtime_manifest::{
+        RuntimeInstanceMutationInput, RuntimeInstanceUpsertInput,
+    };
     use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
 
     fn bind() -> (
@@ -1068,6 +1195,19 @@ mod tests {
             history_snapshot_id: None,
             history_confirmed: None,
         }
+    }
+
+    #[cfg(unix)]
+    fn install_codex_fixture(data: &Path, directory: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = directory.join("codex-fixture");
+        fs::write(
+            &binary,
+            include_bytes!("../../../peer-core-rpc/tests/fixtures/codex-direct.py"),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        install(data, Some(&binary));
     }
 
     fn install(data: &Path, binary: Option<&Path>) -> RuntimeBinding {
@@ -1285,6 +1425,7 @@ mod tests {
             source_revision: None,
             target_revision: None,
             operation_id: None,
+            discard_queued_inputs: false,
         };
         let preview = host.preview_conversation_handoff(&request).unwrap();
         assert_eq!(preview["settled"], false);
@@ -1328,6 +1469,7 @@ mod tests {
             source_revision: None,
             target_revision: None,
             operation_id: None,
+            discard_queued_inputs: false,
         };
         let pending = host.preview_conversation_handoff(&request).unwrap();
         assert_eq!(pending["settled"], false);
@@ -1490,6 +1632,7 @@ mod tests {
             source_revision: None,
             target_revision: None,
             operation_id: None,
+            discard_queued_inputs: false,
         };
         let ready = host.preview_conversation_handoff(&to_peer).unwrap();
         assert_eq!(ready["settled"], true, "{ready}");
@@ -1518,6 +1661,7 @@ mod tests {
             source_revision: None,
             target_revision: None,
             operation_id: Some("global-to-codex".into()),
+            discard_queued_inputs: false,
         };
         let preview = host.preview_conversation_handoff(&to_codex).unwrap();
         assert_eq!(preview["settled"], true, "{preview}");
@@ -1707,5 +1851,509 @@ mod tests {
             lines.push(value.to_string());
         }
         fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    fn fingerprint(home: &Path) -> String {
+        DirectRuntimeSelection::explicit(home, "codex-default", None, None)
+            .unwrap()
+            .account_fingerprint(Path::new("/"))
+    }
+
+    fn failure_card(input_id: &str) -> Value {
+        json!({
+            "id": format!("card-{input_id}"),
+            "role": "assistant",
+            "kind": "system_card",
+            "card": "agent_unavailable",
+            "replyTo": [format!("input-{input_id}")],
+            "content": "代理暂时无法处理这条消息，请重试。",
+            "meta": {"errorCode": "CONVERSATION_RUNTIME_UNAVAILABLE"},
+            "createdAt": now_iso(),
+        })
+    }
+
+    #[test]
+    fn handoff_request_defaults_discard_and_accepts_camel_case() {
+        let missing: ConversationHandoffRequest = serde_json::from_value(json!({
+            "workspaceId": "ws",
+            "sourceConversationId": "conversation",
+            "targetInstanceId": "peer-builtin",
+        }))
+        .unwrap();
+        assert!(!missing.discard_queued_inputs);
+        let enabled: ConversationHandoffRequest = serde_json::from_value(json!({
+            "workspaceId": "ws",
+            "sourceConversationId": "conversation",
+            "targetInstanceId": "peer-builtin",
+            "discardQueuedInputs": true,
+        }))
+        .unwrap();
+        assert!(enabled.discard_queued_inputs);
+        assert!(
+            serde_json::from_value::<ConversationHandoffRequest>(json!({
+                "workspaceId": "ws",
+                "sourceConversationId": "conversation",
+                "targetInstanceId": "peer-builtin",
+                "unknown": true,
+            }))
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_external_session_adopts_a_replaced_binary_and_refreshes_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let (data, directory, host, profile) = bind();
+        let first_binary = directory.path().join("engine-a");
+        let second_binary = directory.path().join("engine-b");
+        for path in [&first_binary, &second_binary] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let binding = install(data.path(), Some(&first_binary));
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        let locked = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "opened", "Start without an external session."),
+                Some(&binding),
+            )
+            .unwrap();
+        let original = locked.locked_runtime.unwrap().account_scope_fingerprint;
+        assert_eq!(original, fingerprint(data.path()));
+        let store = RuntimeInstanceStore::new(data.path());
+        let snapshot = store.list().unwrap();
+        let mut settings = snapshot
+            .instances
+            .iter()
+            .find(|row| row.settings.instance_id == "codex-default")
+            .unwrap()
+            .settings
+            .clone();
+        settings.binary_path = Some(second_binary.to_string_lossy().into_owned());
+        store
+            .upsert(RuntimeInstanceUpsertInput {
+                expected_revision: Some(snapshot.revision),
+                instance: settings,
+            })
+            .unwrap();
+        let index = fs::read(data.path().join("conversations/index.jsonl")).unwrap();
+        let projected = host
+            .direct_thread_projection(&workspace, Some(&conversation))
+            .unwrap();
+        assert_eq!(projected["runtimeState"], "locked");
+        assert!(projected.get("runtimeDiagnostic").is_none());
+        assert_eq!(
+            fs::read(data.path().join("conversations/index.jsonl")).unwrap(),
+            index
+        );
+        let resumed = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "resumed", "Continue on the new binary."),
+                Some(&binding),
+            )
+            .unwrap();
+        let refreshed = resumed.locked_runtime.unwrap();
+        assert_eq!(refreshed.instance_id, "codex-default");
+        assert_eq!(refreshed.manifest_id, "codex");
+        assert_eq!(refreshed.kind, RuntimeKind::Codex);
+        assert_eq!(
+            refreshed.account_scope_fingerprint,
+            fingerprint(data.path())
+        );
+        assert_ne!(refreshed.account_scope_fingerprint, original);
+        let meta = host
+            .conversations
+            .read_metadata(&conversation)
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(
+            meta["lockedRuntime"]["accountScopeFingerprint"],
+            refreshed.account_scope_fingerprint
+        );
+        host.inputs
+            .consume(&workspace, &conversation, &host.conversations, true)
+            .unwrap();
+        assert!(
+            host.inputs
+                .requeue_for_retry(&workspace, "opened", true, Some("retry-opened"))
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_external_session_persists_a_discovered_preset_with_the_same_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        // Discovery reads the process PATH, and this crate forbids unsafe env mutation.
+        // Re-exec this one test with a temporary executable prepended to PATH.
+        if std::env::var_os("PEER_ITEM_319_DISCOVERY").is_none() {
+            let bin = tempfile::tempdir().unwrap();
+            let program = bin.path().join("codex");
+            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut path = std::ffi::OsString::from(bin.path());
+            path.push(":");
+            if let Some(existing) = std::env::var_os("PATH") {
+                path.push(&existing);
+            }
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .env("PEER_ITEM_319_DISCOVERY", "1")
+                    .env("PATH", path)
+                    .args([
+                        "--test-threads=1",
+                        "zero_external_session_persists_a_discovered_preset_with_the_same_identity",
+                    ])
+                    .output()
+                    .expect("re-exec discovery test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "discovery child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+        let (data, _directory, host, profile) = bind();
+        let binding = install(data.path(), None);
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        host.submit_user_input_with_runtime(
+            &input(
+                &workspace,
+                "preset",
+                "Lock before the saved row disappears.",
+            ),
+            Some(&binding),
+        )
+        .unwrap();
+        let store = RuntimeInstanceStore::new(data.path());
+        let revision = store.list().unwrap().revision;
+        store
+            .delete(RuntimeInstanceMutationInput {
+                instance_id: "codex-default".into(),
+                expected_revision: Some(revision),
+            })
+            .unwrap();
+        let projected = host
+            .direct_thread_projection(&workspace, Some(&conversation))
+            .unwrap();
+        assert_eq!(projected["runtimeState"], "locked", "{projected}");
+        assert!(
+            !store
+                .list()
+                .unwrap()
+                .instances
+                .iter()
+                .any(|row| row.settings.instance_id == "codex-default")
+        );
+        host.submit_user_input_with_runtime(
+            &input(&workspace, "adopted", "Persist the discovered preset."),
+            Some(&binding),
+        )
+        .unwrap();
+        let saved = store.list().unwrap();
+        assert!(
+            saved
+                .instances
+                .iter()
+                .any(|row| row.settings.instance_id == "codex-default"
+                    && row.settings.manifest_id == "codex"
+                    && row.settings.enabled)
+        );
+        let meta = host
+            .conversations
+            .read_metadata(&conversation)
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(meta["lockedRuntime"]["instanceId"], "codex-default");
+        assert_eq!(meta["lockedRuntime"]["manifestId"], "codex");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_external_session_keeps_the_lock_boundary_and_the_fine_code() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (data, directory, host, profile) = bind();
+        let first_binary = directory.path().join("engine-a");
+        let second_binary = directory.path().join("engine-b");
+        for path in [&first_binary, &second_binary] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let binding = install(data.path(), Some(&first_binary));
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        host.submit_user_input_with_runtime(
+            &input(
+                &workspace,
+                "session",
+                "This turn reached an external session.",
+            ),
+            Some(&binding),
+        )
+        .unwrap();
+        let at = now_iso();
+        host.conversations
+            .append_message_idempotent(
+                &conversation,
+                &json!({
+                    "id": "external-reply",
+                    "kind": "agent_reply",
+                    "role": "assistant",
+                    "content": "The external session is open.",
+                    "replyTo": ["input-session"],
+                    "runtimeProtocol": {"sessionId": "external-session"},
+                    "createdAt": at,
+                }),
+                &at,
+                None,
+            )
+            .unwrap();
+        let store = RuntimeInstanceStore::new(data.path());
+        let snapshot = store.list().unwrap();
+        let mut settings = snapshot
+            .instances
+            .iter()
+            .find(|row| row.settings.instance_id == "codex-default")
+            .unwrap()
+            .settings
+            .clone();
+        settings.binary_path = Some(second_binary.to_string_lossy().into_owned());
+        store
+            .upsert(RuntimeInstanceUpsertInput {
+                expected_revision: Some(snapshot.revision),
+                instance: settings,
+            })
+            .unwrap();
+        let projected = host
+            .direct_thread_projection(&workspace, Some(&conversation))
+            .unwrap();
+        assert_eq!(projected["runtimeState"], "unavailable");
+        assert_eq!(
+            projected["runtimeDiagnostic"],
+            "runtime_account_generation_changed"
+        );
+        let rejected = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "again", "Do not cross the session boundary."),
+                Some(&binding),
+            )
+            .unwrap_err();
+        assert_eq!(rejected.code, "CONVERSATION_RUNTIME_UNAVAILABLE");
+        assert_eq!(rejected.detail, "runtime_account_generation_changed");
+        runtime.block_on(async {
+            host.ensure_lease(&workspace).unwrap();
+            host.recover_workspace_barrier(&workspace, &CancellationToken::new())
+                .await
+                .unwrap();
+        });
+        let changed = host.prepare_input_delivery(&workspace).unwrap();
+        let stored = host.profiles().read(&workspace).unwrap();
+        assert_eq!(
+            changed
+                .first_runtime_selection(data.path(), &stored, None)
+                .unwrap_err()
+                .code,
+            "runtime_account_generation_changed"
+        );
+        let revision = store.list().unwrap().revision;
+        store
+            .delete(RuntimeInstanceMutationInput {
+                instance_id: "codex-default".into(),
+                expected_revision: Some(revision),
+            })
+            .unwrap();
+        let removed = host.prepare_input_delivery(&workspace).unwrap();
+        assert_eq!(
+            removed
+                .first_runtime_selection(data.path(), &stored, None)
+                .unwrap_err()
+                .code,
+            "RUNTIME_INSTANCE_NOT_FOUND"
+        );
+        let after_delete = host
+            .direct_thread_projection(&workspace, Some(&conversation))
+            .unwrap();
+        assert_eq!(after_delete["runtimeState"], "unavailable");
+        assert_eq!(
+            after_delete["runtimeDiagnostic"],
+            "RUNTIME_INSTANCE_NOT_FOUND"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_consumed_failure_does_not_block_handoff_and_retry_still_requeues() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (data, directory, host, profile) = bind();
+        install_codex_fixture(data.path(), directory.path());
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        host.submit_user_input_with_runtime(
+            &input(
+                &workspace,
+                "stuck",
+                "Decision: Keep going after the failure.",
+            ),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        host.inputs
+            .consume(&workspace, &conversation, &host.conversations, true)
+            .unwrap();
+        let at = now_iso();
+        host.conversations
+            .append_message_idempotent(&conversation, &failure_card("stuck"), &at, None)
+            .unwrap();
+        let before = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert_eq!(before.cursor.as_deref(), Some("stuck"));
+        assert_ne!(before.executed_cursor.as_deref(), Some("stuck"));
+        assert!(before.execution_depth >= 1);
+        let request = ConversationHandoffRequest {
+            workspace_id: workspace.clone(),
+            source_conversation_id: conversation.clone(),
+            target_instance_id: "codex-default".into(),
+            target_model: None,
+            target_effort: None,
+            source_revision: None,
+            target_revision: None,
+            operation_id: None,
+            discard_queued_inputs: false,
+        };
+        let preview = host.preview_conversation_handoff(&request).unwrap();
+        assert_eq!(preview["settled"], true, "{preview}");
+        assert_eq!(preview["blockers"], json!([]), "{preview}");
+        assert!(
+            host.inputs
+                .requeue_for_retry(&workspace, "stuck", true, Some("retry-stuck"))
+                .unwrap()
+        );
+        let still = host.preview_conversation_handoff(&request).unwrap();
+        assert_eq!(still["blockers"], json!([]), "{still}");
+        let committed = host
+            .commit_conversation_handoff(&ConversationHandoffRequest {
+                source_revision: still["sourceRevision"].as_str().map(str::to_owned),
+                target_revision: still["targetAdmission"]["revision"].as_u64(),
+                operation_id: Some("settle-stuck".into()),
+                ..request
+            })
+            .unwrap();
+        assert_eq!(committed["ok"], true, "{committed}");
+        let after = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert_eq!(after.execution_depth, 0, "{after:?}");
+        assert!(
+            host.inputs
+                .requeue_for_retry(&workspace, "stuck", true, Some("retry-after-settle"))
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_queued_inputs_commits_only_when_that_is_the_only_blocker() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (data, directory, host, profile) = bind();
+        install_codex_fixture(data.path(), directory.path());
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        host.submit_user_input_with_runtime(
+            &input(&workspace, "history", "Decision: Keep the existing scope."),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        host.inputs
+            .consume(&workspace, &conversation, &host.conversations, true)
+            .unwrap();
+        host.inputs
+            .mark_executed(&workspace, &["history".into()], &[], true)
+            .unwrap();
+        host.submit_user_input_with_runtime(
+            &input(&workspace, "queued", "This input is still waiting."),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        let mut request = ConversationHandoffRequest {
+            workspace_id: workspace.clone(),
+            source_conversation_id: conversation.clone(),
+            target_instance_id: "codex-default".into(),
+            target_model: None,
+            target_effort: None,
+            source_revision: None,
+            target_revision: None,
+            operation_id: Some("drop-queue".into()),
+            discard_queued_inputs: false,
+        };
+        let blocked = host.preview_conversation_handoff(&request).unwrap();
+        assert_eq!(blocked["blockers"], json!(["queued_input"]), "{blocked}");
+        request.source_revision = blocked["sourceRevision"].as_str().map(str::to_owned);
+        request.target_revision = blocked["targetAdmission"]["revision"].as_u64();
+        let refused = host.commit_conversation_handoff(&request).unwrap_err();
+        assert_eq!(refused.code, "HANDOFF_SOURCE_NOT_SETTLED");
+        assert_eq!(refused.detail, "queued_input");
+        host.active_conversations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(conversation.clone(), "turn-live".into());
+        request.discard_queued_inputs = true;
+        let busy = host.commit_conversation_handoff(&request).unwrap_err();
+        assert_eq!(busy.code, "HANDOFF_SOURCE_NOT_SETTLED");
+        assert!(busy.detail.contains("active_run"), "{busy:?}");
+        host.active_conversations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&conversation);
+        let at = now_iso();
+        let opened = host
+            .approvals
+            .open(
+                &peer_store::HostApproval {
+                    approval_id: "approval-queued",
+                    workspace_id: Some(&workspace),
+                    conversation_id: &conversation,
+                    stream_id: "stream-queued",
+                    plan_id: None,
+                    session_id: None,
+                    capability_id: "local.shell.exec",
+                    args_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    policy_revision: "1",
+                    created_at: &at,
+                    deadline_at: None,
+                },
+                None,
+            )
+            .unwrap();
+        let waiting = host.commit_conversation_handoff(&request).unwrap_err();
+        assert_eq!(waiting.code, "HANDOFF_SOURCE_NOT_SETTLED");
+        assert!(waiting.detail.contains("pending_approval"), "{waiting:?}");
+        assert!(!waiting.detail.contains("active_run"));
+        host.approvals
+            .decide(
+                &opened,
+                peer_store::ApprovalState::Denied,
+                peer_store::ApprovalDecision::LocalUser,
+                &at,
+                None,
+                None,
+            )
+            .unwrap();
+        let committed = host.commit_conversation_handoff(&request).unwrap();
+        assert_eq!(committed["ok"], true, "{committed}");
+        let after = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert_eq!(after.depth, 0, "{after:?}");
+        assert_eq!(
+            host.preview_conversation_handoff(&request).unwrap()["blockers"],
+            json!(["already_handed_off"])
+        );
     }
 }

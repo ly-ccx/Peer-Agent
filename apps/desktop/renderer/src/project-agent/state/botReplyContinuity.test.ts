@@ -361,6 +361,20 @@ test('a restored input waits on its bubble before and after an earlier retry end
   assert.equal(userRow(idleRows, newer.id).replyWait, 'waiting');
 });
 
+test('an open failure card claims its input so the bubble does not say it is still waiting', () => {
+  const older = message('input-old', 'user_input', { inputId: 'old', content: '还在吗' });
+  const failure = message('turn-fail-card', 'system_card', {
+    turnId: 'turn-fail',
+    replyTo: [older.id],
+    card: 'agent_unavailable',
+    cards: [{ cardId: 'card:agent_unavailable:turn-fail', kind: 'agent_unavailable', content: '失败' }],
+  });
+  const rows = continuousReplyRows([row(older), row(failure)], [older, failure], [], []);
+  const bubble = userRow(rows, older.id);
+  assert.equal(bubble.replyWait, undefined);
+  assert.equal(userReceipt(bubble.message, false, bubble.replyWait).labelKey, 'projectAgent.chat.received');
+});
+
 
 const pendingInput = (inputId: string, state: PendingBotInput['state']): PendingBotInput => ({
   inputId, state, text: inputId, quoteRefs: [], attachments: [], createdAt: at,

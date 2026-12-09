@@ -135,10 +135,12 @@
 
 .unified-runtime-pop.model-selection-popover {
   box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
   width: min(338px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
   max-height: min(580px, calc(100vh - 24px));
-  overflow: auto;
+  overflow: hidden;
   border: 1px solid var(--ui-border-subtle);
   border-radius: var(--ui-radius-sheet);
   background: var(--paper-sheet);
@@ -166,6 +168,9 @@
 }
 
 .unified-runtime-pop .model-selection-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   width: 100%;
   min-width: 0;
   min-height: 0;
@@ -177,13 +182,27 @@
   background: transparent;
   box-shadow: none;
   backdrop-filter: none;
-  overflow: visible;
+  overflow: hidden;
+}
+
+.unified-runtime-head,
+.unified-runtime-foot {
+  flex: 0 0 auto;
 }
 
 .unified-runtime-stage {
   position: relative;
-  overflow: hidden;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   transition: height 250ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.unified-runtime-stage .unified-runtime-scroll,
+.unified-runtime-stage .unified-runtime-models {
+  max-height: none;
+  overflow: visible;
 }
 
 .unified-runtime-pane {

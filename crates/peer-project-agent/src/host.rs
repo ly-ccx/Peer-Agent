@@ -252,13 +252,19 @@ impl PreparedInputDelivery {
                         .ok_or_else(|| {
                             peer_runtime::manifest::InstanceStoreError::new("WORKSPACE_NOT_FOUND")
                         })?;
-                    return DirectRuntimeSelection::for_locked(
+                    return conversation_runtime::adopt_locked_selection(
+                        &ConversationStore::new(home),
                         home,
                         &workspace_path,
+                        input.thread_target.conversation(parent),
                         locked,
                         input.runtime_override.as_ref(),
                     )
-                    .map_err(|error| peer_runtime::manifest::InstanceStoreError::new(error.code));
+                    .map_err(|error| {
+                        peer_runtime::manifest::InstanceStoreError::new(
+                            crate::runtime_binding::unavailable_static(&error),
+                        )
+                    });
                 }
                 DirectRuntimeSelection::resolve(
                     home,
@@ -1270,9 +1276,11 @@ impl NativeProjectHost {
                     .map_err(|error| ProjectError::code(error.code))?
             } else {
                 next_selection = if let Some(locked) = &input.locked_runtime {
-                    DirectRuntimeSelection::for_locked(
+                    conversation_runtime::adopt_locked_selection(
+                        &self.conversations,
                         &self.data_home,
                         &ws_path,
+                        input_conversation,
                         locked,
                         input.runtime_override.as_ref(),
                     )?
