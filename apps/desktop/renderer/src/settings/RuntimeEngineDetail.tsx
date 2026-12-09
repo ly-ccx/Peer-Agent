@@ -125,10 +125,10 @@ function fieldFilled(value: unknown) {
   return value !== undefined && value !== null && value !== '';
 }
 
-export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, globalDefault, modelCount, onOpenProviders, onInstall, onChoosePath }: {
+export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, globalDefault, modelCount, onOpenProviders, onChoosePath }: {
   entry: RuntimeDirectoryEntry; zh: boolean; isDefault: boolean; checking: boolean;
   actions: ReactNode; globalDefault: ReactNode; modelCount: number;
-  onOpenProviders?: () => void; onInstall?: () => void; onChoosePath?: () => void;
+  onOpenProviders?: () => void; onChoosePath?: () => void;
 }) {
   const [tab, setTab] = useState<RuntimeSettingSection>('overview');
   const tabId = useId();
@@ -206,11 +206,14 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
           </button>}
         </div>}
         {missing && <div className="runtime-detail-banner">
-          <p>{zh
-            ? '未在本机可执行路径检测到 CLI，可一键安装到 Peer 受管目录或手动指定路径。'
-            : 'No CLI was found on the local executable path. Install it into the Peer managed directory, or choose a path.'}</p>
+          <p>{runtimeOffersManagedInstall(entry)
+            ? (zh
+              ? '未在本机可执行路径检测到 CLI，可点击右上角「一键安装」部署到 Peer 受管目录，或手动指定本机路径。'
+              : 'No CLI was found on the local executable path. Use Install above to deploy into the Peer managed directory, or choose a local path.')
+            : (zh
+              ? '未在本机可执行路径检测到 CLI，安装后点击「重新检测」，或手动指定本机路径。'
+              : 'No CLI was found on the local executable path. Install it and click Re-check, or choose a local path.')}</p>
           <div className="runtime-detail-banner-actions">
-            {onInstall && <button type="button" className="runtime-detail-probe" onClick={onInstall}>{zh ? '一键安装' : 'Install'}</button>}
             {onChoosePath && <button type="button" className="runtime-detail-probe" onClick={onChoosePath}>{zh ? '指定路径' : 'Choose a path'}</button>}
           </div>
         </div>}

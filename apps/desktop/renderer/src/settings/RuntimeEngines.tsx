@@ -51,9 +51,10 @@ function RuntimeDetailActions({ entry, zh, busy, onProbe, onEdit, onClone, onIns
   onProbe: () => void; onEdit: () => void; onClone: () => void; onInstall: () => void; onDelete: () => void;
 }) {
   const oneClick = runtimeOffersManagedInstall(entry);
+  const probeLabel = zh ? '重新检测' : 'Re-check';
   const items: RuntimeDetailMenuItem[] = [];
   if (entry.manifest.category !== 'builtin') {
-    if (oneClick) items.push({ key: 'probe', label: zh ? '重新检测' : 'Probe again', disabled: busy, onSelect: onProbe });
+    if (oneClick) items.push({ key: 'probe', label: probeLabel, disabled: busy, onSelect: onProbe });
     items.push({ key: 'edit', label: zh ? '编辑配置' : 'Edit configuration', onSelect: onEdit });
     items.push({ key: 'clone', label: zh ? '克隆账号' : 'Clone account', onSelect: onClone });
     if (entry.source === 'configured') items.push({
@@ -63,7 +64,7 @@ function RuntimeDetailActions({ entry, zh, busy, onProbe, onEdit, onClone, onIns
   return <>
     {oneClick
       ? <button type="button" className="runtime-detail-primary" onClick={onInstall}>{zh ? '一键安装' : 'Install'}</button>
-      : <button type="button" className="runtime-detail-probe" disabled={busy} onClick={onProbe}>{zh ? '重新检测' : 'Probe again'}</button>}
+      : <button type="button" className="runtime-detail-probe" disabled={busy} onClick={onProbe}>{probeLabel}</button>}
     <RuntimeDetailMenu zh={zh} items={items} />
   </>;
 }
@@ -252,7 +253,6 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       <RuntimeEngineDetail key={selected.instance.instanceId} entry={selected} zh={zh} isDefault={selected.instance.instanceId === defaultId}
         checking={checking.has(selected.instance.instanceId)} modelCount={modelCount}
         onOpenProviders={onOpenProviders}
-        onInstall={runtimeOffersManagedInstall(selected) ? () => openInstall(selected) : undefined}
         onChoosePath={runtimeCliMissing(selected) ? () => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected) : undefined}
         globalDefault={<button type="button" className="runtime-stat-action" disabled={busy || !runtimeSelectable(selected) || checking.has(selected.instance.instanceId)}
           title={engineDetails(selected, zh)}
