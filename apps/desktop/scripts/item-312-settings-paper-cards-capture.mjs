@@ -25,6 +25,7 @@ const report = {
   consoleErrors: [],
   brainTabCardCount: 0,
   brainCards: [],
+  generalDrawerCards: [],
   hasRawUnicodeArrowsInDrawer: null,
   globalGeneralCardCount: 0,
   globalGeneralCards: [],
@@ -155,8 +156,23 @@ try {
 
   await theme('light');
   await generalTab.click();
-  await page.locator('.bot-settings-tab .frost-settings-group').first().waitFor();
+  await page.locator('.bot-settings-tab .bot-settings-hero').waitFor();
+  await page.locator('.bot-settings-tab .bot-overview-section').waitFor();
+  report.generalDrawerCards = await page.locator('.bot-settings-tab').evaluate(root => {
+    return [...root.querySelectorAll('.bot-settings-hero, .bot-overview-section, .frost-settings-group, .bot-runtime-settings')].map(node => {
+      const style = getComputedStyle(node);
+      return {
+        className: node.className,
+        title: node.querySelector('h2, summary')?.textContent?.trim() ?? '',
+        backgroundColor: style.backgroundColor,
+        borderTopWidth: style.borderTopWidth,
+      };
+    });
+  });
   await shot('03-bot-general-perms-paper.png');
+  await page.locator(`#bot-tab-${workspaceId}-permissions`).click();
+  await page.locator('.bot-permissions-tab .bot-access-segments').waitFor();
+  await shot('07-bot-permissions-paper.png');
 
   await openSettings('general');
   await page.locator('.general-panel .frost-settings-group').nth(1).waitFor();
@@ -191,10 +207,37 @@ try {
   const providersSection = report.providersPage === 'providers' ? 'providers' : 'routing';
   await page.locator(`[data-settings-section="${providersSection}"]`).click();
   await page.locator(providersSection === 'providers' ? '.provider-detail, .provider-master-detail' : '.routing-section-block').first().waitFor();
+  report.routingHeadsStacked = await page.locator('.routing-section-head-left').evaluateAll(nodes => nodes.map(node => {
+    const title = node.querySelector('.routing-section-title')?.getBoundingClientRect();
+    const sub = node.querySelector('.routing-section-sub')?.getBoundingClientRect();
+    return Boolean(title && sub && sub.top >= title.bottom - 1 && sub.left <= title.right);
+  }));
   await shot('06-global-providers-routing-paper.png');
+  await page.locator('[data-settings-section="usage"]').click();
+  await page.locator('.usage-channel-section').waitFor();
+  await page.locator('.usage-channel-section').scrollIntoViewIfNeeded();
+  report.usageCards = await page.locator('.usage-settings').evaluate(root => {
+    const section = root.querySelector('.usage-channel-section');
+    const sectionStyle = section ? getComputedStyle(section) : null;
+    return {
+      sectionBorderTopWidth: sectionStyle?.borderTopWidth ?? null,
+      sectionBackground: sectionStyle?.backgroundColor ?? null,
+      channelCards: [...root.querySelectorAll('.usage-channel-section .quota-channel-card')].map(node => {
+        const style = getComputedStyle(node);
+        return { borderTopWidth: style.borderTopWidth, backgroundColor: style.backgroundColor };
+      }),
+    };
+  });
+  await shot('08-global-usage-paper.png');
 
   assert.ok(report.brainTabCardCount >= 4, JSON.stringify(report.brainCards));
   assert.ok(report.brainCards.every(card => card.backgroundColor !== 'rgba(0, 0, 0, 0)' && card.borderTopWidth === '1px'));
+  assert.ok(report.generalDrawerCards.length >= 3, JSON.stringify(report.generalDrawerCards));
+  assert.ok(report.generalDrawerCards.every(card => card.backgroundColor !== 'rgba(0, 0, 0, 0)' && card.borderTopWidth === '1px'), JSON.stringify(report.generalDrawerCards));
+  if (providersSection === 'routing') assert.ok(report.routingHeadsStacked.length >= 2 && report.routingHeadsStacked.every(Boolean), JSON.stringify(report.routingHeadsStacked));
+  assert.equal(report.usageCards.sectionBorderTopWidth, '1px');
+  assert.notEqual(report.usageCards.sectionBackground, 'rgba(0, 0, 0, 0)');
+  assert.ok(report.usageCards.channelCards.every(card => card.borderTopWidth === '0px'), JSON.stringify(report.usageCards));
   assert.equal(report.hasRawUnicodeArrowsInDrawer, false);
   assert.ok(report.globalGeneralCardCount >= 2, JSON.stringify(report.globalGeneralCards));
   assert.ok(report.globalGeneralCards.every(card => card.backgroundColor !== 'rgba(0, 0, 0, 0)' && card.borderTopWidth === '1px' && card.scrollWidth <= card.clientWidth));

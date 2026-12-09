@@ -94,7 +94,7 @@
 .settings-content :is(.llm-instructions-header, .llm-group-header) { padding: 14px 0 8px; background: transparent; border: 0; border-radius: 0; }
 .settings-content :is(.llm-instructions-header strong, .llm-group-header strong) { font-size: 13px; font-weight: 620; color: var(--graphite-base); }
 .settings-content :is(.llm-instructions-hint) { font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
-.settings-content .llm-instructions-card > :is(.llm-instructions-hint, textarea, .llm-instructions-actions) { margin: 12px var(--settings-group-inset); width: auto; }
+.settings-content .llm-instructions-card > :is(.llm-instructions-hint, textarea, .llm-instructions-actions) { margin: 12px 0; width: auto; }
 .settings-content .settings-help-links { padding: var(--settings-row-padding); }
 .settings-content .appearance-group { padding: 2px 18px 8px; gap: 0; }
 .settings-content .appearance-group .frost-group-content { padding: 0; }
@@ -223,13 +223,48 @@ html[data-vibrancy='true'] .settings-content {
 .settings-content :is(.security-section, .shortcut-group, .remote-access-card, .routing-section-block, .archived-conversations-panel, .settings-user-memory) { padding: 2px 18px 8px; }
 .settings-content .provider-detail { padding: 14px 18px 16px; }
 .settings-content :is(.usage-summary, .usage-trend, .usage-channel-section, .usage-attribution) { margin-bottom: 0; padding: 14px 18px; }
+.settings-content :is(.usage-summary, .usage-trend) { border-bottom: 0; }
+.settings-content .usage-channel-section .quota-channel-card {
+  border: 0;
+  background: var(--paper-sunken);
+  box-shadow: none;
+}
 .settings-content :is(.security-section, .shortcut-group, .remote-access-card, .routing-section-block, .archived-conversations-panel, .provider-detail, .settings-user-memory):last-child { margin-bottom: 0; }
-.settings-content :is(.security-section, .routing-section-block, .shortcut-group) :is(h2, h3) {
+.settings-content :is(.security-section > .security-section-heading > :is(h2, h3), .shortcut-group > h3) {
   margin: 0;
   padding: 14px 0 8px;
   color: var(--graphite-base);
   font-size: 13px;
   font-weight: 620;
+}
+.settings-content .routing-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 0 0;
+}
+.settings-content .routing-section-head-left {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  min-width: 0;
+}
+.settings-content .routing-section-title {
+  margin: 0;
+  padding: 0;
+  color: var(--graphite-base);
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.4;
+}
+.settings-content .routing-section-sub {
+  margin-top: 4px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
 }
 .settings-content :is(.security-row, .shortcut-row, .archived-conversation-row) {
   margin-inline: 0;
