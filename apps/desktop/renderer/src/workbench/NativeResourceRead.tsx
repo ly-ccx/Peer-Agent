@@ -7,6 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import type { ResourceWindowContext, ResourceWindowReadRequest } from '@peer-agent/protocol';
 import { createNativeResourceReader } from './nativeResourceReadState';
 import { SourceViewer } from './file-preview/SourceViewer';
+import { HtmlDocumentPreview } from './file-preview/HtmlDocumentPreview';
 import { MarkdownDocument } from './file-preview/MarkdownDocument';
 import { RasterImageView } from './file-preview/RasterImageView';
 import { DiffViewer } from './file-preview/DiffViewer';
@@ -69,7 +70,7 @@ export function NativeResourceDocument({ context, isZh, path, initialPositions, 
   }, [navigation, path, mode, diff, !!read.value]);
   useLayoutEffect(() => { if (!draft) reading.restore(); }, [!!draft, reading.restore]);
   const comparison = context.resource.kind === 'comparison' ? context.resource : context.resource.kind === 'document' && context.resource.mode === 'diff' ? { fromRef: 'HEAD', comparison: context.resource.comparison } : null;
-  const canPreview = kind === 'markdown';
+  const canPreview = kind === 'markdown' || kind === 'html';
   const sourceContent = !diff && value?.media === 'text' && !(canPreview && mode === 'preview') && content === value.content ? value.content : undefined;
   if (draft) return <ResourceEditor key={`${draft.workspaceId}:${draft.draftId}`} session={draft} active isZh={isZh}
     source={draft.source ?? (!diff && value?.observation ? { kind: 'native', identity: { viewId: context.viewId, windowId: context.windowId, generation: context.generation }, ...(path ? { path } : {}), observed: { resourceId: value.observation.resourceId, contentVersion: value.observation.contentVersion } } : undefined)}
@@ -84,7 +85,7 @@ export function NativeResourceDocument({ context, isZh, path, initialPositions, 
       digestText={diff && read.value?.diff ? JSON.stringify(read.value.diff) : undefined} sourceContent={sourceContent} />
     {!diff && documentAdapterNotice(target, isZh) ? <p className="resource-adapter-notice">{documentAdapterNotice(target, isZh)}</p> : null}
     {context.resource.kind === 'document' && context.resource.delivery ? <p className="resource-source-label">{isZh ? '正在查看当前文件；原交付依据保留在原会话中。' : 'Viewing the current file. Original delivery evidence remains in the source conversation.'}</p> : null}
-    <div ref={reading.ref} onScroll={reading.onScroll} className="resource-document-body">
+    <div ref={reading.ref} onScroll={reading.onScroll} className="resource-document-body" data-html-preview={!diff && kind === 'html' && mode === 'preview' ? 'true' : undefined}>
     {diff ? read.value?.diff ? <><p className="resource-source-label">{comparison ? documentComparisonLabel(comparison, isZh) : ''}</p>
       {read.value.diff.diffText ? <DiffViewer diffText={read.value.diff.diffText} isZh={isZh} /> : <p>{isZh ? '此比较没有已跟踪文件的差异。' : 'No tracked file differences in this comparison.'}</p>}
       {read.value.diff.untracked?.length ? <details><summary><PeerIcon name="chevronRight" size={12} />{isZh ? '未跟踪文件（不包含在上述 Diff 中）' : 'Untracked files (not included in the diff above)'}</summary><ul>{read.value.diff.untracked.map(path => <li key={path}>{path}</li>)}</ul></details> : null}
@@ -92,6 +93,8 @@ export function NativeResourceDocument({ context, isZh, path, initialPositions, 
       : value ? value.media === 'image' ? <RasterImageView dataUrl={value.dataUrl ?? ''} name={target} isZh={isZh} onReady={reading.restore} onRetry={() => void read.reload()} />
         : <LocalDocumentRenderingContext.Provider value={true}>{kind === 'markdown' && mode === 'preview'
           ? <MarkdownDocument content={value.content} isZh={isZh} emptyLabel={isZh ? '文档为空。' : 'Empty document.'} copyLabel={isZh ? '复制' : 'Copy'} copiedLabel={isZh ? '已复制' : 'Copied'} />
+          : kind === 'html' && mode === 'preview'
+          ? <HtmlDocumentPreview content={value.content} path={target} isZh={isZh} />
           : <SourceViewer content={content} language={highlightLanguageForPath(target)} isZh={isZh} emptyLabel={isZh ? '文件为空。' : 'Empty file.'} />}</LocalDocumentRenderingContext.Provider> : null}
     </div>
   </section>;

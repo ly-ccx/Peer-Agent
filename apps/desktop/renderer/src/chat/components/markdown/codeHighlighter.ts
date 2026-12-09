@@ -208,7 +208,9 @@ function highlightWithinBudget(code: string, rawLanguage: string | undefined, ma
     if (!failedLanguages.has(canonical)) void loadHighlightLanguage(requested).catch(() => { failedLanguages.add(canonical); });
     return FALLBACK;
   }
-  const language = definition.name?.toLowerCase() ?? requested;
+  // definition.name is a display label ("HTML, XML"), not always a registered id.
+  const named = definition.name?.toLowerCase() ?? '';
+  const language = /^[a-z0-9_+#.-]+$/.test(named) && hljs.getLanguage(named) ? named : requested;
   const cacheKey = highlightCacheKey(requested, code);
   const cached = useCache ? readHighlightCache(cacheKey) : undefined;
   if (cached) return cached;
