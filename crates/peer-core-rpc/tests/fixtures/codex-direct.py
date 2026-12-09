@@ -92,6 +92,15 @@ def notify(method, params):
 def finish(status, error=None):
     notify("turn/completed", {"threadId": thread, "turn": {"id": turn, "status": status, "error": error}})
 
+def user_prompt(text):
+    # Direct turns prepend DIRECT_LEAD_NOTE and a blank line. The fixture
+    # classifies the caller's scenario, not that note.
+    if isinstance(text, str) and text.startswith("You are this project's lead."):
+        _note, separator, prompt = text.partition("\n\n")
+        if separator:
+            return prompt
+    return text
+
 def text_reply(text):
     notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": text[:5]})
     notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": text[5:]})
@@ -135,7 +144,7 @@ for line in sys.stdin:
     elif method == "turn/start":
         turn = str(uuid.uuid4())
         identity = {"threadId": thread, "turnId": turn}
-        prompt = params["input"][0]["text"]
+        prompt = user_prompt(params["input"][0]["text"])
         reply(request, {"turn": {"id": turn}})
         if worker and "wait for stop" in prompt:
             notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": "STARTED"})

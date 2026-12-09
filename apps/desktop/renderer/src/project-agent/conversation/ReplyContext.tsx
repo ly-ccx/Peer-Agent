@@ -54,24 +54,31 @@ export function ReplyDetailsContext({ workspaceId, message, i18n, children }: {
     if (!result.ok || !result.policy) throw Error(result.code);
     return result.policy;
   }, hasMemoryRefs);
+  // A policy refresh must replace the memory rows without unmounting the disclosure.
+  // Treating `loading` as hidden drops the open state, so the list never returns.
+  const [memoryRefresh, setMemoryRefresh] = useState(0);
   useEffect(() => {
     if (!hasMemoryRefs) return;
     return clientApi.onProjectAgentChanged(event => {
-      if (event.memoryPolicyChanged && event.workspaceIds?.includes(workspaceId)) void policy.reload();
+      if (event.memoryPolicyChanged && event.workspaceIds?.includes(workspaceId)) {
+        void policy.reload();
+        setMemoryRefresh(value => value + 1);
+      }
     });
   }, [hasMemoryRefs, workspaceId, policy.reload]);
-  const showMemory = hasMemoryRefs && !policy.loading && !policy.error
-    && policy.value?.useMemory === true && (!policy.value.rootStatus.readOnly || policy.value.rootStatus.status === 'legacy_memory_writer_fenced');
+  const admitsMemory = policy.value?.useMemory === true
+    && (!policy.value.rootStatus.readOnly || policy.value.rootStatus.status === 'legacy_memory_writer_fenced');
+  const showMemory = hasMemoryRefs && policy.loaded && !policy.error && admitsMemory;
   const showMeta = verdicts.length > 0 || Boolean(surfacing && surfacing in SURFACING);
   const nodes = Children.toArray(children).filter(Boolean);
   if (!nodes.length && !showMemory && !showMeta) return null;
   return <div className="bot-reply-context-body">
       {nodes}
       {showMemory ? <section className="bot-trace-card bot-trace-memory-card">
-        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.explicitRead?.length ? meta.explicitRead.map(ref => ref.id) : meta?.memoryUsed ?? []} references={meta?.explicitRead} i18n={i18n} label="projectAgent.chat.memoryUsed" />
-        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.autoInjected?.map(ref => ref.id) ?? []} references={meta?.autoInjected} i18n={i18n} label="projectAgent.chat.memoryAutoInjected" />
-        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.userCorrected?.map(ref => ref.id) ?? []} references={meta?.userCorrected} i18n={i18n} label="projectAgent.chat.memoryUserCorrected" />
-        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.memoryLearned ?? []} references={meta?.learned} i18n={i18n} label="projectAgent.chat.memoryLearned" />
+        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.explicitRead?.length ? meta.explicitRead.map(ref => ref.id) : meta?.memoryUsed ?? []} references={meta?.explicitRead} refresh={memoryRefresh} i18n={i18n} label="projectAgent.chat.memoryUsed" />
+        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.autoInjected?.map(ref => ref.id) ?? []} references={meta?.autoInjected} refresh={memoryRefresh} i18n={i18n} label="projectAgent.chat.memoryAutoInjected" />
+        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.userCorrected?.map(ref => ref.id) ?? []} references={meta?.userCorrected} refresh={memoryRefresh} i18n={i18n} label="projectAgent.chat.memoryUserCorrected" />
+        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.memoryLearned ?? []} references={meta?.learned} refresh={memoryRefresh} i18n={i18n} label="projectAgent.chat.memoryLearned" />
       </section> : null}
       {showMeta ? <div className="bot-trace-card bot-context-metadata">
         {verdicts.map((mark, index) => <span key={index}>{i18n.t(VERDICTS[mark.outcome as keyof typeof VERDICTS])}</span>)}
@@ -80,23 +87,24 @@ export function ReplyDetailsContext({ workspaceId, message, i18n, children }: {
   </div>;
 }
 
-function MemoryContext({ workspaceId, ids, i18n, references, label, admitted }: {
+function MemoryContext({ workspaceId, ids, i18n, references, label, admitted, refresh }: {
   readonly workspaceId: string; readonly ids: readonly string[]; readonly references?: readonly MemoryRef[]; readonly i18n: I18nRuntime;
   readonly label: 'projectAgent.chat.memoryUsed' | 'projectAgent.chat.memoryLearned' | 'projectAgent.chat.memoryAutoInjected' | 'projectAgent.chat.memoryUserCorrected'; readonly admitted: boolean;
+  readonly refresh: number;
 }) {
   const [open, setOpen] = useState(false);
   if (!admitted || !ids.length) return null;
   return <div className="bot-memory-chip"><button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
     <PeerIcon name="fileText" size={13} />{i18n.t(label, { count: ids.length })}
     <PeerIcon name={open ? 'chevronUp' : 'chevronDown'} size={12} /></button>
-    {open && <MemoryRows workspaceId={workspaceId} ids={ids} references={references} i18n={i18n} />}
+    {open && <MemoryRows workspaceId={workspaceId} ids={ids} references={references} refresh={refresh} i18n={i18n} />}
   </div>;
 }
 
-function MemoryRows({ workspaceId, ids, references, i18n }: {
-  readonly workspaceId: string; readonly ids: readonly string[]; readonly references?: readonly MemoryRef[]; readonly i18n: I18nRuntime;
+function MemoryRows({ workspaceId, ids, references, refresh, i18n }: {
+  readonly workspaceId: string; readonly ids: readonly string[]; readonly references?: readonly MemoryRef[]; readonly refresh: number; readonly i18n: I18nRuntime;
 }) {
-  const rows = useResourceRead(JSON.stringify([workspaceId, ids, references]), async () => {
+  const rows = useResourceRead(JSON.stringify([workspaceId, ids, references, refresh]), async () => {
     const result = await clientApi.projectMemoryList({ workspaceId, ids, ...(references?.length ? { references } : {}) });
     return readMemoryRecords(result?.items).filter(item => ids.includes(item.id));
   });

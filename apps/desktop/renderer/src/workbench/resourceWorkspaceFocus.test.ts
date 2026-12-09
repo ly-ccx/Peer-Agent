@@ -49,7 +49,7 @@ function fixture({ threadAvailable = true, composerAvailable = true, replacement
     fileLink,
   ]);
   const replacement = replacementReplyId
-    ? new Element('.bot-message-action-details, .bot-reply-context > button, .bot-recovery-history-body > button')
+    ? new Element('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button')
     : null;
   if (replacement && replacementReplyId) {
     const host = new Element(`#bot-msg-${replacementReplyId}`, [replacement]);

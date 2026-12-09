@@ -13,6 +13,16 @@ def receive():
     return json.loads(sys.stdin.readline())
 
 
+def scenario_text(content):
+    # Direct turns prepend DIRECT_LEAD_NOTE and a blank line. Match the
+    # caller's scenario, not that note.
+    if isinstance(content, str) and content.startswith("You are this project's lead."):
+        _note, separator, prompt = content.partition("\n\n")
+        if separator:
+            return prompt
+    return content
+
+
 def send(event_type, **data):
     print(json.dumps({"type": event_type, "session_id": session, **data}), flush=True)
 
@@ -44,7 +54,7 @@ import uuid
 
 message = json.loads(line)
 assert message["type"] == "user" and message["session_id"] == session
-scenario = message["message"]["content"]
+scenario = scenario_text(message["message"]["content"])
 worker = "worktrees" in Path.cwd().parts and "goal-plans" in Path.cwd().parts
 if worker:
     scenario = "worker"

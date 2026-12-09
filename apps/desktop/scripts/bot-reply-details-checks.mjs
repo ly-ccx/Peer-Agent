@@ -2,7 +2,7 @@ import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE, BOT_DETAIL_TITLE } from './bot-de
 import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 
-const REPLY_DETAILS_BUTTON = '.bot-message-action-details, .bot-reply-context > button';
+const REPLY_DETAILS_BUTTON = '.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button';
 
 /** Search results can retain the previous snapshot while the new query loads. */
 export async function selectBotByName(page, name) {
@@ -90,6 +90,17 @@ export async function openReplyDetails(page, message) {
   const details = page.locator(BOT_DETAIL_SURFACE).locator('.bot-reply-details');
   if (await button.getAttribute('aria-expanded') === 'true') {
     await details.waitFor({ state: 'visible' });
+    return details;
+  }
+  const traceInline = await button.evaluate(node => node.classList.contains('bot-trace-inline'));
+  if (traceInline) {
+    await button.focus();
+    await button.press('Enter');
+    await details.waitFor({ state: 'visible' });
+    await settleBotLayout(page);
+    assert.equal(await details.evaluate(node => Boolean(node.closest('.bot-drawer-body'))), true);
+    assert.equal(await message.locator('.bot-turn-process, .bot-evidence-list, .bot-context-error').count(), 0);
+    assert.equal(await page.locator(BOT_DETAIL_TITLE).innerText(), '回复详情');
     return details;
   }
   assert.equal(await message.locator(':is(.bot-message-actions, .bot-reply-context) :is(details, summary)').count(), 0);

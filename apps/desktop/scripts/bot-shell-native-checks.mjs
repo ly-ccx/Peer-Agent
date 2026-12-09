@@ -239,7 +239,7 @@ async function checkMatterDelivery(page, matterId, completion) {
   await row.click();
   const dossier = page.locator('.bot-work-panel .matter-detail-layer, .ws-matter');
   await dossier.getByText(completion, { exact: true }).waitFor();
-  await dossier.getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await dossier.getByRole('button', { name: '关闭面板', exact: true }).click();
 }
 
 export async function checkNativeBotInterruptedQueue({ page, model, until, report, bots, home, captureDirectory }) {

@@ -106,7 +106,8 @@ test('work directories and permissions settings are available through the curren
   assert.equal(await footer.locator('.bot-settings-button').count(), 1);
   assert.equal(await footer.locator('.ws-footer-version').count(), 1);
   assert.equal(await footer.locator('.bot-usage-button').count(), 1);
-  assert.equal(await footer.getByRole('button').count(), 2, 'the footer actions are Settings and the usage indicator');
+  assert.equal(await footer.getByRole('button').count(), 3, 'the footer actions are Settings, usage, and mobile remote');
+  assert.equal(await footer.getByRole('button', { name: '手机远程连接', exact: true }).count(), 1);
   const docEntry = work.getByRole('button', { name: '产出与文档', exact: true });
   const automationEntry = work.getByRole('button', { name: '自动任务与事件提醒', exact: true });
   await docEntry.waitFor();

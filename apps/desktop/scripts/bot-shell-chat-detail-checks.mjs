@@ -22,7 +22,7 @@ async function evaluateElectronMain(app, pageFunction, arg) {
 // deterministic display samples to the persisted rounds when the fixture reads
 // details. The calls, outcomes, conversation and answer receipts stay native.
 export function withChatDetailClocks(messages) {
-  const elapsed = { list_sessions: 240, read_file: 2250, get_session: null };
+  const elapsed = { list_files: 240, read_file: 2250, search_files: null };
   return messages.map(message => {
     if (!message.rounds?.some(round => round.toolCalls?.some(call =>
       call.name === 'post_reply' && call.input?.text === '你希望统计哪类记录？'))) return message;
@@ -150,7 +150,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   const durations = steps.locator('summary .bot-trace-duration');
   await durations.first().waitFor();
   const times = await durations.allTextContents();
-  assert.deepEqual(await steps.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
+  assert.deepEqual(await steps.locator('.bot-trace-verb').allTextContents(), ['list_files', 'read', 'grep']);
   if (traceOnly) {
     assert.ok(times.every(time => /^(<0\.1|\d+(\.\d+)?)s$/.test(time)), JSON.stringify(times));
     for (const lane of ['model', 'tool']) {

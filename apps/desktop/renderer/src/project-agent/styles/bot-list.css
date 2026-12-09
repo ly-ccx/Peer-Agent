@@ -569,29 +569,37 @@
   padding-inline: min(var(--space-1), var(--bot-footer-update-space));
 }
 
-:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) :is(.bot-usage-button, .bot-remote-button) {
+:lang(en) .bot-column-footer:has(.bot-upgrade) :is(.bot-usage-button, .bot-remote-button) {
   width: min(26px, calc(22px + var(--bot-footer-update-space)));
   margin-inline-start: min(2px, var(--bot-footer-update-space));
 }
 
-:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) {
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) {
   padding-inline: 2px;
 }
 
-:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
   gap: 2px;
   padding-inline: 0;
 }
 
-:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
   min-width: 0;
 }
 
-:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
+  flex: none;
+  min-width: max-content;
   gap: 4px;
 }
 
-:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-upgrade:not(.is-progress, .is-error) {
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-version-subtitle {
+  flex: none;
+  min-width: max-content;
+  overflow: visible;
+}
+
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-upgrade:not(.is-progress, .is-error) {
   padding-inline: 4px;
 }
 
