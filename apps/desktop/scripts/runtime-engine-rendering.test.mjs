@@ -73,6 +73,27 @@ test('catalog and setup form render an additional engine from its manifest', asy
       phase: 'failed', phaseBeforeFailure: 'extracting', failed: true, cached: false, probing: false,
     });
     assert.deepEqual(blocked, ['done', 'failed', 'pending', 'pending']);
+    const signedInPending = installStepStates({
+      phase: 'done', failed: false, cached: false, probing: false,
+      probe: { protocol: 'acp_stdio', diagnostic: 'runtime_acp_auth_required' },
+    });
+    assert.deepEqual(signedInPending, ['done', 'done', 'done', 'pending']);
+    assert.equal(signedInPending.includes('failed'), false);
+    assert.equal(signedInPending.includes('active'), false);
+    const signedInWithoutProtocol = installStepStates({
+      phase: 'done', failed: false, cached: false, probing: false,
+      probe: { diagnostic: 'runtime_auth_required' },
+    });
+    assert.deepEqual(signedInWithoutProtocol, ['done', 'done', 'pending', 'pending']);
+    assert.equal(signedInWithoutProtocol.includes('failed'), false);
+    assert.equal(signedInWithoutProtocol.includes('active'), false);
+    const login = renderToStaticMarkup(createElement(ManagedInstallSteps, {
+      zh: true, failed: false, cached: false, probing: false,
+      progress: { operationId: 'op', manifestId: 'antigravity_acp', phase: 'done' },
+      probe: { protocol: 'acp_stdio', diagnostic: 'runtime_acp_auth_required', version: '1.5.27' },
+    }));
+    assert.match(login, /acp_stdio · 待登录/);
+    assert.doesNotMatch(login, /握手未完成/);
     assert.doesNotMatch(`${offer}${action}${progress}${unknown}`, /agy_acp_server\.par|#[0-9a-f]{3,8}|blue/i);
   } finally {
     await vite.close();

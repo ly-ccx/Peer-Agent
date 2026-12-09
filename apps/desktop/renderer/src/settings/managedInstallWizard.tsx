@@ -40,7 +40,7 @@ export function specificLoginHint(hint?: string) {
 
 export function needsRuntimeLogin(probe?: RuntimeInstanceProbeResult) {
   if (!probe) return false;
-  return [probe.diagnostic, probe.admissionCode, ...probe.admissionBlockers.map(item => item.code)]
+  return [probe.diagnostic, probe.admissionCode, ...(probe.admissionBlockers ?? []).map(item => item.code)]
     .some(code => code === 'runtime_acp_auth_required' || code === 'unauthenticated'
       || /(?:^|_)(?:auth|login)_required$/i.test(code ?? ''));
 }
@@ -85,6 +85,13 @@ export function installStepStates(input: {
   if (!deployDone) return states;
   if (!input.probe) {
     states[2] = input.probing ? 'active' : 'pending';
+    return states;
+  }
+  // Sign-in still outstanding is not a failed handshake. A known protocol
+  // means the engine answered; the last step stays pending until models exist.
+  if (!input.probing && needsRuntimeLogin(input.probe)) {
+    states[2] = input.probe.protocol ? 'done' : 'pending';
+    states[3] = 'pending';
     return states;
   }
   // A finished probe that never produced a handshake is a failure. Leaving the
@@ -241,6 +248,11 @@ export function ManagedInstallSteps({ zh, progress, failed, cached, probing, pro
   const failedPhase = progress?.phase === 'failed' ? phaseBeforeFailure : progress?.phase;
   const amount = formatInstallAmount(progress, zh);
   const handshake = [probe?.protocol, versionFact(probe?.version)].filter(Boolean).join(' · ');
+  const loginNeeded = needsRuntimeLogin(probe);
+  const loginFact = zh ? '待登录' : 'Sign in required';
+  const handshakeFact = loginNeeded
+    ? (probe?.protocol ? `${probe.protocol} · ${loginFact}` : loginFact)
+    : handshake || undefined;
   const deployDetail = progress?.detail?.trim();
   const deployVersion = deployDetail && /^v?\d+\.\d+/.test(deployDetail) ? versionFact(deployDetail) : undefined;
   const packageBytes = progress?.totalBytes ?? progress?.downloadedBytes;
@@ -251,8 +263,9 @@ export function ManagedInstallSteps({ zh, progress, failed, cached, probing, pro
     states[1] === 'done' ? (deployVersion ?? (zh ? '已隔离部署' : 'Isolated'))
       : states[1] === 'active' ? (deployVersion ?? (deployDetail && deployDetail !== '已命中受管缓存' ? deployDetail : undefined))
       : states[1] === 'failed' ? failureFact(failedPhase, progress?.detail, zh) : undefined,
-    states[2] === 'done' ? handshake || undefined
+    states[2] === 'done' ? handshakeFact
       : states[2] === 'failed' ? (probe?.diagnostic === 'runtime_probe_timeout' ? (zh ? '检测超时' : 'Timed out') : (zh ? '握手未完成' : 'Handshake failed'))
+      : states[2] === 'pending' && loginNeeded ? loginFact
       : states[2] === 'active' ? (probe?.protocol || transport) : undefined,
     states[3] === 'done' && probe?.capabilities
       ? (zh ? `${probe.capabilities.models.length} 个模型` : `${probe.capabilities.models.length} models`) : undefined,
