@@ -332,7 +332,7 @@
 .bot-access-options:disabled label { cursor: default; }
 .bot-permissions-tab .ws-bot-rules {
   display: grid;
-  gap: 0;
+  gap: 8px;
   margin: 0;
   padding: 2px 14px 8px;
   border: 1px solid var(--chrome-hairline);
@@ -361,6 +361,7 @@
   margin: 0;
   padding: 10px 0;
   border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
   border-radius: 0;
   background: transparent;
   text-align: start;

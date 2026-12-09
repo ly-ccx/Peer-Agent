@@ -223,7 +223,6 @@ html[data-vibrancy='true'] .settings-content {
 .settings-content :is(.security-section, .shortcut-group, .remote-access-card, .routing-section-block, .archived-conversations-panel, .settings-user-memory) { padding: 2px 18px 8px; }
 .settings-content .provider-detail { padding: 14px 18px 16px; }
 .settings-content :is(.usage-summary, .usage-trend, .usage-channel-section, .usage-attribution) { margin-bottom: 0; padding: 14px 18px; }
-.settings-content :is(.usage-summary, .usage-trend) { border-bottom: 0; }
 .settings-content .usage-channel-section .quota-channel-card {
   border: 0;
   background: var(--paper-sunken);

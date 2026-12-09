@@ -219,9 +219,15 @@ try {
   report.usageCards = await page.locator('.usage-settings').evaluate(root => {
     const section = root.querySelector('.usage-channel-section');
     const sectionStyle = section ? getComputedStyle(section) : null;
+    const edge = selector => {
+      const node = root.querySelector(selector);
+      return node ? getComputedStyle(node).borderBottomWidth : null;
+    };
     return {
       sectionBorderTopWidth: sectionStyle?.borderTopWidth ?? null,
       sectionBackground: sectionStyle?.backgroundColor ?? null,
+      summaryBorderBottomWidth: edge('.usage-summary'),
+      trendBorderBottomWidth: edge('.usage-trend'),
       channelCards: [...root.querySelectorAll('.usage-channel-section .quota-channel-card')].map(node => {
         const style = getComputedStyle(node);
         return { borderTopWidth: style.borderTopWidth, backgroundColor: style.backgroundColor };
@@ -235,6 +241,8 @@ try {
   assert.ok(report.generalDrawerCards.length >= 3, JSON.stringify(report.generalDrawerCards));
   assert.ok(report.generalDrawerCards.every(card => card.backgroundColor !== 'rgba(0, 0, 0, 0)' && card.borderTopWidth === '1px'), JSON.stringify(report.generalDrawerCards));
   if (providersSection === 'routing') assert.ok(report.routingHeadsStacked.length >= 2 && report.routingHeadsStacked.every(Boolean), JSON.stringify(report.routingHeadsStacked));
+  assert.equal(report.usageCards.summaryBorderBottomWidth, '1px');
+  assert.equal(report.usageCards.trendBorderBottomWidth, '1px');
   assert.equal(report.usageCards.sectionBorderTopWidth, '1px');
   assert.notEqual(report.usageCards.sectionBackground, 'rgba(0, 0, 0, 0)');
   assert.ok(report.usageCards.channelCards.every(card => card.borderTopWidth === '0px'), JSON.stringify(report.usageCards));
