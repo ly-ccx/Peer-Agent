@@ -394,10 +394,7 @@ fn parse_openrouter(facts: &mut RemoteFacts, payload: &Value) -> Option<()> {
             "monthly" => ("monthly", "Key 月限额"),
             _ => ("key", "Key 限额"),
         };
-        if let (Some(limit), Some(limit_value)) = (
-            number(&key_body["limit"]),
-            json_f64(&key_body["limit"]).filter(|value| *value > 0.0),
-        ) {
+        if let Some(limit_value) = json_f64(&key_body["limit"]).filter(|value| *value > 0.0) {
             let remaining_amount = json_f64(&key_body["limit_remaining"]);
             let consumed = json_f64(
                 &key_body[match reset {
@@ -421,7 +418,6 @@ fn parse_openrouter(facts: &mut RemoteFacts, payload: &Value) -> Option<()> {
                     Some(label.into()),
                     "currency",
                 ));
-                let _ = limit;
             }
         }
     }
@@ -527,18 +523,42 @@ fn glm_identity(row: &Value) -> Option<(String, &'static str, &'static str)> {
 }
 
 fn glm_used_percent(row: &Value) -> Option<f64> {
-    let percentage = json_f64(&row["percentage"]).filter(|value| (0.0..=100.0).contains(value))?;
+    let percentage = json_f64(&row["percentage"]).filter(|value| (0.0..=100.0).contains(value));
     let Some(limit) = number(&row["usage"]).filter(|limit| *limit > 0) else {
-        return Some(percentage);
+        return percentage;
     };
     let current = number(&row["currentValue"]);
     let remaining = number(&row["remaining"]);
     let used = match (remaining, current) {
         (Some(remaining), current) => limit.saturating_sub(remaining).max(current.unwrap_or(0)),
         (None, Some(current)) => current,
-        (None, None) => return Some(percentage),
+        (None, None) => return percentage,
     };
     Some((used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0))
+}
+
+fn model_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut gap = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if gap && !slug.is_empty() {
+                slug.push('_');
+            }
+            gap = false;
+            slug.push(ch.to_ascii_lowercase());
+            if slug.len() >= 32 {
+                break;
+            }
+        } else {
+            gap = true;
+        }
+    }
+    if slug.is_empty() {
+        "model".to_owned()
+    } else {
+        slug
+    }
 }
 
 fn parse_minimax(facts: &mut RemoteFacts, payload: &Value, now_ms: i64) -> Option<()> {
@@ -551,6 +571,7 @@ fn parse_minimax(facts: &mut RemoteFacts, payload: &Value, now_ms: i64) -> Optio
     }
     let models = field(data, "model_remains");
     let rows = models.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let multiple = rows.len() > 1;
     for row in rows {
         let service = field(row, "model_name")
             .as_str()
@@ -611,14 +632,27 @@ fn parse_minimax(facts: &mut RemoteFacts, payload: &Value, now_ms: i64) -> Optio
                     now_ms.saturating_add(i64::try_from(remains).unwrap_or(0))
                 ))
             });
-            let (id, kind, label) = if weekly {
-                ("weekly", "weekly", format!("{service} · 周"))
+            let (kind, label) = if weekly {
+                ("weekly", format!("{service} · 周"))
             } else {
-                ("5h", "rolling_5h", format!("{service} · 5h"))
+                ("rolling_5h", format!("{service} · 5h"))
             };
+            let base = if weekly { "weekly" } else { "5h" };
+            let mut id = if multiple {
+                format!("{}_{base}", model_slug(&service))
+            } else {
+                base.to_owned()
+            };
+            if facts
+                .windows
+                .iter()
+                .any(|window| window["id"].as_str() == Some(id.as_str()))
+            {
+                id = format!("{id}-{}", facts.windows.len());
+            }
             if let Some(percent) = percent {
                 facts.windows.push(percent_window(
-                    id,
+                    &id,
                     kind,
                     None,
                     Some(percent),
@@ -631,7 +665,7 @@ fn parse_minimax(facts: &mut RemoteFacts, payload: &Value, now_ms: i64) -> Optio
                 && left <= total
             {
                 facts.windows.push(counted_window(
-                    id,
+                    &id,
                     kind,
                     "requests",
                     total - left,
@@ -1127,6 +1161,19 @@ mod tests {
         assert_eq!(fraction.windows[0]["usedPercent"], 9.5);
         assert_eq!(fraction.windows[0]["remainingPercent"], 90.5);
         assert_eq!(fraction.windows[0]["kind"], "weekly");
+        let counted = parse_at(
+            "glm-coding-plan-cn",
+            &json!({
+                "code": 200, "success": true,
+                "data": {"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"usage":100,"remaining":64,"nextResetTime": now + 3_600_000}]}
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(counted.windows.len(), 1);
+        assert_eq!(counted.windows[0]["id"], "5h");
+        assert_eq!(counted.windows[0]["usedPercent"], 36.0);
+        assert_eq!(counted.windows[0]["remainingPercent"], 64.0);
     }
 
     #[test]
@@ -1166,6 +1213,28 @@ mod tests {
         .unwrap();
         assert_eq!(camel.windows[0]["remainingPercent"], 40.0);
         assert_eq!(camel.channel_id, "minimax-global");
+        let multi = parse_at(
+            "minimax-cn",
+            &json!({"data":{"model_remains":[
+                {"model_name":"MiniMax-M2","current_interval_remaining_percent":40,"end_time":end},
+                {"model_name":"MiniMax-M2.5","current_interval_remaining_percent":10,"current_weekly_remaining_percent":20,"end_time":end,"weekly_end_time":end}
+            ]}}),
+            now,
+        )
+        .unwrap();
+        let ids: Vec<_> = multi
+            .windows
+            .iter()
+            .map(|window| window["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["minimax_m2_5h", "minimax_m2_5_5h", "minimax_m2_5_weekly"]
+        );
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            ids.len()
+        );
     }
 
     #[test]
@@ -1229,6 +1298,15 @@ mod tests {
         assert_eq!(router.windows[0]["usedPercent"], 25.0);
         assert_eq!(router.windows[0]["remainingPercent"], 75.0);
         assert_ne!(router.windows[0]["id"], "credits");
+        let fractional_limit = parse(
+            "openrouter",
+            &json!({"key":{"data":{"limit":2.5,"limit_remaining":1.0,"limit_reset":"daily"}}}),
+        )
+        .unwrap();
+        assert_eq!(fractional_limit.windows[0]["id"], "daily");
+        assert_eq!(fractional_limit.windows[0]["kind"], "key_limit");
+        assert_eq!(fractional_limit.windows[0]["usedPercent"], 60.0);
+        assert_eq!(fractional_limit.windows[0]["remainingPercent"], 40.0);
 
         let deepseek = parse("deepseek", &json!({"balance_infos":[
             {"currency":"USD","total_balance":"1.00","topped_up_balance":"0.40","granted_balance":"0.60"},

@@ -84,7 +84,7 @@ async function takeChannel(
       const request = clientApi.usageGetSnapshot({
         window: query.window, timezone: query.timezone, filters: { groupId, limit: 1 },
         includeLocalLedger: false, refreshSubscription: refresh === 'both', refreshVendor: true,
-        refreshRuntime: refresh === 'both', forceRefresh: force,
+        refreshRuntime: false, forceRefresh: force,
       });
       inFlight.add(request);
       let snapshot;

@@ -14,10 +14,17 @@ function varint(value) {
 }
 
 function grokFrame(used, reset) {
-  const payload = [(1 << 3) | 1];
-  const view = new DataView(new ArrayBuffer(8));
-  view.setFloat64(0, used, true);
-  payload.push(...new Uint8Array(view.buffer));
+  return grokFloats([used], reset);
+}
+
+function grokFloats(values, reset) {
+  const payload = [];
+  for (const used of values) {
+    payload.push((1 << 3) | 1);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, used, true);
+    payload.push(...new Uint8Array(view.buffer));
+  }
   payload.push((2 << 3) | 0, ...varint(reset));
   const body = new Uint8Array(5 + payload.length);
   new DataView(body.buffer).setUint32(1, payload.length);
@@ -114,4 +121,16 @@ test('grok/weekly-percent-and-ratio-share-one-reset', async () => {
     assert.equal(result.resetsAt, new Date(reset * 1000).toISOString());
     assert.equal(JSON.stringify(result).includes('credits'), false);
   }
+  const mixed = await fetchGrokQuota({
+    accessToken: 'fixture-mixed',
+    fetchImpl: async () => new Response(grokFloats([36, 1], reset), { status: 200 }),
+  });
+  assert.equal(mixed.usedPercent, 36);
+  assert.equal(mixed.remainingPercent, 64);
+  const ratio = await fetchGrokQuota({
+    accessToken: 'fixture-ratio',
+    fetchImpl: async () => new Response(grokFloats([0.36], reset), { status: 200 }),
+  });
+  assert.equal(ratio.usedPercent, 36);
+  assert.equal(ratio.remainingPercent, 64);
 });

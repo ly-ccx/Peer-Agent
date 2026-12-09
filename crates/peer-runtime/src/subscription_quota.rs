@@ -836,26 +836,28 @@ fn plan_label_text(bytes: &[u8]) -> Option<String> {
         .flatten()
 }
 
-/// A 0–1 ratio and a 0–100 percent are the same observation. The larger
-/// normalized candidate wins, so 0.36 and 36 both become 36 used percent.
+/// One protobuf frame is either a 0–100 percent or a 0–1 ratio.
+/// A value above 1 selects the percent scale for the whole frame, so a
+/// stray 1.0 or 0.64 cannot outrank a real 36.
 fn grok_used_percent(floats: &[f64]) -> Option<f64> {
-    let mut best = None;
-    for &value in floats {
-        if !value.is_finite() {
-            continue;
-        }
-        let mut candidates = Vec::new();
-        if (0.0..=100.0).contains(&value) {
-            candidates.push(value);
-        }
-        if (0.0..=1.0001).contains(&value) {
-            candidates.push((value * 100.0).clamp(0.0, 100.0));
-        }
-        for candidate in candidates {
-            best = Some(best.map_or(candidate, |current: f64| current.max(candidate)));
-        }
+    let finite: Vec<f64> = floats
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+        .collect();
+    if finite.is_empty() {
+        return None;
     }
-    best
+    let percent_scale = finite.iter().any(|value| *value > 1.0);
+    let used = if percent_scale {
+        finite.into_iter().fold(0.0_f64, f64::max)
+    } else {
+        finite
+            .into_iter()
+            .map(|value| value * 100.0)
+            .fold(0.0_f64, f64::max)
+    };
+    Some(used.clamp(0.0, 100.0))
 }
 
 fn earliest_future_reset(timestamps: &[i64], now: i64) -> Option<String> {
@@ -1075,6 +1077,8 @@ mod tests {
             let encoded = serde_json::to_string(&grok).unwrap();
             assert!(!encoded.contains("credits"));
         }
+        assert_eq!(grok_used_percent(&[36.0, 1.0]), Some(36.0));
+        assert_eq!(grok_used_percent(&[0.36]), Some(36.0));
     }
 
     #[test]

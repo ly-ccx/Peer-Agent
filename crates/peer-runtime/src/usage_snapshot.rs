@@ -15,6 +15,7 @@ use peer_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -344,6 +345,11 @@ pub async fn snapshot(
             .as_deref()
             .and_then(|group| configured_account_key(home, group));
         let mut cards = provider_quota_cards(&official.l3, official.vendor.as_ref(), account);
+        let runtime = if channel.is_none() && refresh_runtime {
+            suppress_duplicate_codex(runtime, &chatgpt_oauth_accounts(home))
+        } else {
+            runtime
+        };
         cards.extend(runtime);
         crate::quota_projection::dedup_channels(cards)
     };
@@ -372,6 +378,46 @@ pub async fn snapshot(
         classic,
         quota_channels,
     })
+}
+
+fn chatgpt_oauth_accounts(home: &Path) -> HashSet<String> {
+    let Ok(config) = crate::model_config::read(&home.join("llm-providers.json")) else {
+        return HashSet::new();
+    };
+    enabled_chatgpt_accounts(&config)
+}
+
+fn enabled_chatgpt_accounts(config: &Value) -> HashSet<String> {
+    config["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["authMethod"] == "oauth_chatgpt"
+                && row["enabled"] != false
+                && row["oauthConfigured"] == true
+        })
+        .filter_map(|row| {
+            row["oauthAccountId"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// An unscoped runtime refresh has no provider card to merge with. Drop a
+/// Codex CLI card when its account is already the enabled ChatGPT OAuth login.
+fn suppress_duplicate_codex(cards: Vec<Value>, accounts: &HashSet<String>) -> Vec<Value> {
+    cards
+        .into_iter()
+        .filter(|card| {
+            card["channelId"] != "codex"
+                || card["accountKey"]
+                    .as_str()
+                    .is_none_or(|key| !accounts.contains(key))
+        })
+        .collect()
 }
 
 fn configured_account_key(home: &Path, group: &str) -> Option<String> {
@@ -578,5 +624,50 @@ mod tests {
                 assert!(result.get("daily").is_none());
             }
         }
+    }
+
+    #[test]
+    fn unscoped_codex_drops_only_the_same_chatgpt_account() {
+        use std::collections::HashSet;
+        let card = |account: &str| {
+            json!({
+                "channelId": "codex",
+                "sourceKind": "runtime",
+                "freshness": "fresh",
+                "planTier": "Pro",
+                "accountKey": account,
+                "windows": []
+            })
+        };
+        let accounts = HashSet::from(["acct-1".to_owned()]);
+        assert!(suppress_duplicate_codex(vec![card("acct-1")], &accounts).is_empty());
+        let other = crate::quota_projection::dedup_channels(suppress_duplicate_codex(
+            vec![
+                card("acct-2"),
+                json!({"channelId":"cursor","sourceKind":"runtime","windows":[]}),
+            ],
+            &accounts,
+        ));
+        assert_eq!(other[0]["channelId"], "codex");
+        assert_eq!(other.len(), 2);
+        assert!(other.iter().all(|row| row.get("accountKey").is_none()));
+        assert!(!serde_json::to_string(&other).unwrap().contains("acct-2"));
+        let kept = crate::quota_projection::dedup_channels(suppress_duplicate_codex(
+            vec![card("acct-1")],
+            &HashSet::new(),
+        ));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["channelId"], "codex");
+        assert!(kept[0].get("accountKey").is_none());
+        assert!(!serde_json::to_string(&kept).unwrap().contains("acct-1"));
+
+        let ids = enabled_chatgpt_accounts(&json!({"channels":[
+            {"id":"chatgpt","authMethod":"oauth_chatgpt","oauthConfigured":true,"oauthAccountId":"acct-1","enabled":true},
+            {"id":"off","authMethod":"oauth_chatgpt","oauthConfigured":true,"oauthAccountId":"acct-off","enabled":false},
+            {"id":"plain","authMethod":"oauth_chatgpt","oauthConfigured":false,"oauthAccountId":"acct-plain"},
+            {"id":"grok","authMethod":"oauth_grok","oauthConfigured":true,"oauthAccountId":"acct-grok"}
+        ]}));
+        assert!(ids.contains("acct-1"));
+        assert_eq!(ids.len(), 1);
     }
 }

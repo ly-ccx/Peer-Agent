@@ -32,9 +32,10 @@ export function parseGlmUsage(payload, now = Date.now()) {
   const windows = [];
   if (payload?.success === true && payload.code === 200 && Array.isArray(payload.data?.limits)) {
     for (const item of payload.data.limits) {
-      const percentage = Number(item?.percentage);
-      if (!item || !['TOKENS_LIMIT', 'CREDIT_LIMIT', 'TIME_LIMIT'].includes(item.type)
-        || !Number.isFinite(percentage) || percentage < 0 || percentage > 100) continue;
+      const rawPercentage = Number(item?.percentage);
+      const percentage = Number.isFinite(rawPercentage) && rawPercentage >= 0 && rawPercentage <= 100
+        ? rawPercentage : undefined;
+      if (!item || !['TOKENS_LIMIT', 'CREDIT_LIMIT', 'TIME_LIMIT'].includes(item.type)) continue;
       const identity = glmIdentity(item);
       if (!identity) continue;
       const [id, kind, label] = identity;
@@ -44,7 +45,9 @@ export function parseGlmUsage(payload, now = Date.now()) {
       const remaining = count(item.remaining);
       const used = limit !== undefined && remaining !== undefined
         ? Math.max(0, limit - remaining, current ?? 0) : current;
-      const usedPercent = Math.max(0, Math.min(100, limit > 0 && used !== undefined ? used / limit * 100 : percentage));
+      const measured = limit > 0 && used !== undefined ? used / limit * 100 : percentage;
+      if (measured === undefined) continue;
+      const usedPercent = Math.max(0, Math.min(100, measured));
       const units = { 1: ['天', 1440], 3: ['小时', 60], 5: ['月', 43200], 6: ['周', 10080] };
       const duration = count(item.number);
       const unit = units[item.unit];

@@ -31,6 +31,13 @@ function clampPercent(value) {
   return Math.max(0, Math.min(100, value));
 }
 
+function grokUsedPercent(floats) {
+  const finite = floats.filter((value) => Number.isFinite(value) && value >= 0 && value <= 100);
+  if (finite.length === 0) return null;
+  if (finite.some((value) => value > 1)) return clampPercent(Math.max(...finite));
+  return clampPercent(Math.max(...finite.map((value) => value * 100)));
+}
+
 function remainingFromUsed(usedPercent) {
   const used = clampPercent(usedPercent);
   if (used == null) return null;
@@ -348,17 +355,9 @@ function parseGrokGrpcWeb(body) {
     timestamps.push(...scan.timestamps);
   }
 
-  // CodexBar：取 0..100 的 fixed32/float 作为 usedPercent；若没有用量字段但有周期，则视为 0。
-  const percentCandidates = [];
-  for (const value of floats) {
-    if (!Number.isFinite(value)) continue;
-    if (value >= 0 && value <= 100) percentCandidates.push(value);
-    if (value >= 0 && value <= 1.0001) percentCandidates.push(Math.min(100, value * 100));
-  }
-
-  let usedPercent = percentCandidates.length > 0
-    ? clampPercent(Math.max(...percentCandidates))
-    : null;
+  // One frame is either a 0–100 percent or a 0–1 ratio. A value above 1
+  // selects the percent scale for the whole frame.
+  let usedPercent = grokUsedPercent(floats);
 
   if (usedPercent == null && timestamps.length > 0) {
     usedPercent = 0;

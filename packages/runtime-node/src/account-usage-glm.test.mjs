@@ -43,4 +43,9 @@ test('glm/credit/mcp/reset-plausibility/zero', () => {
   assert.equal(fractional.windows[0].kind, 'weekly');
   assert.equal(fractional.windows[0].usedPercent, 9.5);
   assert.equal(fractional.windows[0].remainingPercent, 90.5);
+  const counted = parseGlmUsage({ success: true, code: 200, data: { limits: [
+    { type: 'TOKENS_LIMIT', unit: 3, number: 5, usage: 100, remaining: 64, nextResetTime: now + 3600000 },
+  ] } }, now);
+  assert.equal(counted.windows[0].usedPercent, 36);
+  assert.equal(counted.windows[0].remainingPercent, 64);
 });
