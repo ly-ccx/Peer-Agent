@@ -22,7 +22,7 @@ function loadDetail() {
     RuntimeEngineDetail?: (props: {
       entry: RuntimeDirectoryEntry; zh: boolean; isDefault: boolean; checking: boolean;
       actions: ReactNode; globalDefault: ReactNode; modelCount: number;
-      onOpenProviders?: () => void; onInstall?: () => void; onChoosePath?: () => void;
+      onOpenProviders?: () => void; onChoosePath?: () => void;
     }) => ReactNode;
   } = {};
   const compiled = ts.transpileModule(readFileSync(new URL('./RuntimeEngineDetail.tsx', import.meta.url), 'utf8'), {
@@ -141,7 +141,7 @@ test('overview uses a full-width summary and keeps probed facts', () => {
   assert.equal((html.match(/runtime-detail-actions/g) ?? []).length, 1);
 });
 
-test('a missing managed CLI offers install without a four-button header', () => {
+test('a missing managed CLI offers one install button in the header and only path selection in the banner', () => {
   const base = loadManifestCatalog().find(item => item.id === 'codex');
   assert.ok(base);
   const manifest = { ...base, managedInstall: { supported: true, kind: 'npm' as const } };
@@ -149,14 +149,38 @@ test('a missing managed CLI offers install without a four-button header', () => 
   assert.equal(runtimeCliMissing(entry), true);
   assert.equal(runtimeOffersManagedInstall(entry), true);
   const html = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
-    entry, zh: true, isDefault: false, checking: false, modelCount: 0, actions: 'PRIMARY', globalDefault: '设为新对话默认',
-    onInstall() {}, onChoosePath() {},
+    entry, zh: true, isDefault: false, checking: false, modelCount: 0, globalDefault: '设为新对话默认',
+    actions: createElement('button', { type: 'button', className: 'runtime-detail-primary' }, '一键安装'),
+    onChoosePath() {},
   }));
-  assert.match(html, /未在本机可执行路径检测到 CLI，可一键安装到 Peer 受管目录或手动指定路径/);
-  assert.match(html, /一键安装/);
-  assert.match(html, /指定路径/);
+  const installButton = /<button\b[^>]*>一键安装<\/button>/g;
+  const header = html.match(/<header class="runtime-detail-header">(.*?)<\/header>/s)?.[1];
+  const banner = html.match(/<div class="runtime-detail-banner">(.*?)<\/div><\/div>/s)?.[1];
+  assert.ok(header);
+  assert.ok(banner);
+  assert.equal([...html.matchAll(installButton)].length, 1);
+  assert.equal([...header.matchAll(installButton)].length, 1);
+  assert.deepEqual([...banner.matchAll(/<button\b[^>]*>(.*?)<\/button>/g)].map(match => match[1]), ['指定路径']);
+  assert.match(banner, /未在本机可执行路径检测到 CLI，可点击右上角「一键安装」部署到 Peer 受管目录，或手动指定本机路径。/);
   assert.match(html, /设为新对话默认/);
-  assert.match(html, /PRIMARY/);
+});
+
+test('a missing manual CLI points to re-checking after installation in both locales', () => {
+  const manifest = loadManifestCatalog().find(item => item.id === 'custom_acp');
+  assert.ok(manifest);
+  const entry: RuntimeDirectoryEntry = { manifest, instance: newRuntimeInstance(manifest), source: 'configured' };
+  assert.equal(runtimeCliMissing(entry), true);
+  assert.equal(runtimeOffersManagedInstall(entry), false);
+  for (const [zh, copy] of [
+    [true, '未在本机可执行路径检测到 CLI，安装后点击「重新检测」，或手动指定本机路径。'],
+    [false, 'No CLI was found on the local executable path. Install it and click Re-check, or choose a local path.'],
+  ] as const) {
+    const html = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
+      entry, zh, isDefault: false, checking: false, modelCount: 0, globalDefault: null, actions: null,
+      onChoosePath() {},
+    }));
+    assert.ok(html.includes(copy));
+  }
 });
 
 test('secondary engine actions stay in the overflow menu and remain buttons', () => {

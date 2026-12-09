@@ -11,7 +11,7 @@ import { launchElectronTest } from './electron-test-launch.mjs';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 import { closeDesktop } from '../../../scripts/release/pre-release-realworld-desktop.mjs';
 
-const output = '/Users/yinliang/.gemini/antigravity-cli/brain/71d2dce5-5321-4860-b86b-b7cf7bbdfbf8/scratch/item-274-runtime-fullbleed';
+const output = process.env.PEER_RUNTIME_CAPTURE_OUTPUT ?? path.join(os.tmpdir(), 'item-280-single-install-cta');
 const source = fileURLToPath(new URL('../../../', import.meta.url));
 const desktop = path.join(source, 'apps/desktop');
 
@@ -44,6 +44,10 @@ function measure(scene) {
   const buttons = actions
     ? [...actions.querySelectorAll('button')].filter(button => !button.closest('.runtime-detail-menu-pop') && button.getClientRects().length)
     : [];
+  const installButtonCount = [...document.querySelectorAll('.llm-runtime-engines button')]
+    .filter(button => button.textContent?.trim() === '一键安装').length;
+  const bannerButtons = [...document.querySelectorAll('.runtime-detail-banner button')]
+    .map(button => button.textContent?.trim());
   const pageStyle = page ? getComputedStyle(document.querySelector('.llm-runtime-engines')) : null;
   const columns = stats ? getComputedStyle(document.querySelector('.runtime-stat-grid')).gridTemplateColumns.split(' ').filter(Boolean) : [];
   const subtitle = document.querySelector('.llm-runtime-copy > small');
@@ -59,6 +63,8 @@ function measure(scene) {
     listColumn: grid ? getComputedStyle(grid).gridTemplateColumns.split(' ')[0] : null,
     subtitleNowrap: subtitle ? getComputedStyle(subtitle).whiteSpace : null,
     headerButtons: buttons.map(button => (button.getAttribute('aria-label') || button.textContent || '').trim()),
+    installButtonCount,
+    bannerButtons,
     statColumns: columns.length,
     statWidth: stats ? Math.round(stats.width * 10) / 10 : null,
     detailWidth: detail ? Math.round(detail.width * 10) / 10 : null,
@@ -188,6 +194,8 @@ test('hidden unfocused shell captures the full-bleed runtime engines page', { ti
     for (const metrics of [report.scenes['01-engines-peer-obsidian.png'], report.scenes['02-engines-peer-paper.png']]) {
       expectLayout(metrics);
       assert.deepEqual(metrics.headerButtons, ['重新检测']);
+      assert.equal(metrics.installButtonCount, 0);
+      assert.deepEqual(metrics.bannerButtons, ['查看模型提供商']);
       assert.equal(metrics.listColumn, '276px');
     }
 
@@ -201,8 +209,10 @@ test('hidden unfocused shell captures the full-bleed runtime engines page', { ti
     for (const metrics of [report.scenes['03-engines-antigravity-obsidian.png'], report.scenes['04-engines-antigravity-paper.png']]) {
       expectLayout(metrics);
       assert.deepEqual(metrics.headerButtons, ['一键安装', '更多操作']);
-      assert.match(await page.locator('.runtime-detail-banner').innerText(), /未在本机可执行路径检测到 CLI/);
+      assert.equal(metrics.installButtonCount, 1);
+      assert.deepEqual(metrics.bannerButtons, ['指定路径']);
     }
+    assert.match(await page.locator('.runtime-detail-banner').innerText(), /可点击右上角「一键安装」部署到 Peer 受管目录/);
 
     await page.getByRole('button', { name: '更多操作', exact: true }).click();
     await page.locator('.runtime-detail-menu-pop').waitFor();
