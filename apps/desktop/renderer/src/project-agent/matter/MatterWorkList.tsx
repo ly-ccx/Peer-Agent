@@ -27,6 +27,8 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
   }, [active]);
   const row = (item: WorkPanelRow, quick = false) => <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
     selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} onQuickCancel={quick ? onQuickCancel : undefined} />;
+  const emptyLead = i18n.t('projectAgent.workPanel.noActiveMatters');
+  const emptyJoiner = i18n.locale.startsWith('zh') && !/[。！？；]$/.test(emptyLead) ? '；' : ' ';
   return <>
     <section className="bot-work-panel-section" data-work-matters>
       <header className="bot-work-panel-section-head"><h3>{i18n.t('projectAgent.workPanel.matters')}</h3>
@@ -34,7 +36,7 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
       </header>
       <div className="bot-work-panel-rows">{matters.map(item => row(item, true))}</div>
       {available && !matters.length && <p className="bot-work-panel-empty">
-        {i18n.t('projectAgent.workPanel.noActiveMatters')} {i18n.t('projectAgent.workPanel.matterHint')}
+        <span>{emptyLead}</span>{emptyJoiner}{i18n.t('projectAgent.workPanel.matterHint')}
       </p>}
       {more && <button type="button" className="bot-work-panel-more" disabled={loading} onClick={more}>{i18n.t('projectAgent.workPanel.loadMore')}</button>}
     </section>

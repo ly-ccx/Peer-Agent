@@ -228,6 +228,7 @@ try {
       if (expanded) {
         await page.locator('.bot-work-panel-archive > summary').click();
         await page.locator('.bot-work-panel-archive[open] .bot-work-panel-row').first().waitFor();
+        await page.locator('.bot-work-panel-heading').hover();
       }
       const sample = await page.evaluate(measureWorkPanel);
       scenes[name] = sample;
