@@ -268,7 +268,7 @@ async fn observe_instance(
         .await?;
         observed.version = Some(version.clone());
         if kind == RuntimeKind::Acp {
-            let args = acp_args(instance);
+            let args = acp_args(instance, &launch);
             let mut client =
                 GenericAcpClientDriver::connect(manifest, &launch, &args, dir.path(), true).await?;
             let verified = acp_policy_matches(manifest, &client, &version);
@@ -413,14 +413,60 @@ async fn observe_instance(
     (result, admission, outcome.ok().flatten())
 }
 
-pub(super) fn acp_args(instance: &FrozenRuntimeInstance) -> Vec<&str> {
+pub(super) fn acp_args<'a>(
+    instance: &'a FrozenRuntimeInstance,
+    launch: &ResolvedLaunch,
+) -> Vec<&'a str> {
     let custom = &instance.instance.settings.launch_args;
-    let args = if custom.is_empty() {
-        &instance.manifest().discovery.default_acp_args
-    } else {
-        custom
-    };
-    args.iter().map(String::as_str).collect()
+    if !custom.is_empty() {
+        return custom.iter().map(String::as_str).collect();
+    }
+    let discovery = &instance.manifest().discovery;
+    if let Some(args) = binary_acp_args_for(discovery, launch_executable(launch)) {
+        return args.iter().map(String::as_str).collect();
+    }
+    discovery
+        .default_acp_args
+        .iter()
+        .map(String::as_str)
+        .collect()
+}
+
+fn launch_executable(launch: &ResolvedLaunch) -> &Path {
+    #[cfg(windows)]
+    {
+        launch.script.as_deref().unwrap_or(launch.program.as_path())
+    }
+    #[cfg(not(windows))]
+    {
+        launch.program.as_path()
+    }
+}
+
+/// Exact lowercase file name, then the name without `.exe` / `.cmd` / `.bat`.
+/// Other suffixes, including `.par`, stay part of the lookup key.
+fn binary_acp_args_for<'a>(
+    discovery: &'a RuntimeDiscoverySpec,
+    executable: &Path,
+) -> Option<&'a [String]> {
+    let exact = executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stripped = [".exe", ".cmd", ".bat"].into_iter().find_map(|suffix| {
+        let name = exact.strip_suffix(suffix)?;
+        (!name.is_empty()).then(|| name.to_owned())
+    });
+    discovery
+        .binary_acp_args
+        .get(&exact)
+        .or_else(|| {
+            stripped
+                .as_deref()
+                .and_then(|name| discovery.binary_acp_args.get(name))
+        })
+        .map(Vec::as_slice)
 }
 
 pub(super) fn acp_policy_matches(
@@ -567,5 +613,55 @@ mod tests {
             version_from_output(discovery, "2.4.5+sk-synthetic-test-value"),
             Err("runtime_invalid_version")
         );
+    }
+
+    fn launch_at(program: &str) -> ResolvedLaunch {
+        ResolvedLaunch {
+            program: std::path::PathBuf::from(program),
+            effective_path: std::ffi::OsString::new(),
+            config_override: None,
+            #[cfg(windows)]
+            script: None,
+        }
+    }
+
+    #[test]
+    fn acp_args_prefer_custom_then_named_binary_then_manifest_default() {
+        let manifest = ManifestCatalog::get("antigravity_acp").unwrap();
+        let mut frozen = FrozenRuntimeInstance {
+            revision: 1,
+            instance: crate::manifest::preset(manifest),
+        };
+        assert_eq!(acp_args(&frozen, &launch_at("/usr/local/bin/agy")), ["acp"]);
+        assert_eq!(
+            acp_args(&frozen, &launch_at("/usr/local/bin/agy.exe")),
+            ["acp"]
+        );
+        assert_eq!(
+            acp_args(&frozen, &launch_at("/usr/local/bin/agy.cmd")),
+            ["acp"]
+        );
+        assert_eq!(
+            acp_args(&frozen, &launch_at("/usr/local/bin/AGY.BAT")),
+            ["acp"]
+        );
+        assert_eq!(
+            acp_args(&frozen, &launch_at("/opt/agy_acp_server.par")),
+            Vec::<&str>::new()
+        );
+        frozen.instance.settings.launch_args = vec!["--user-defined".into()];
+        assert_eq!(
+            acp_args(&frozen, &launch_at("/usr/local/bin/agy")),
+            ["--user-defined"]
+        );
+        #[cfg(windows)]
+        {
+            let mut windows_launch = launch_at(r"C:\Program Files\nodejs\node.exe");
+            windows_launch.script = Some(std::path::PathBuf::from(
+                r"C:\Users\peer\AppData\npm\agy.cmd",
+            ));
+            frozen.instance.settings.launch_args.clear();
+            assert_eq!(acp_args(&frozen, &windows_launch), ["acp"]);
+        }
     }
 }

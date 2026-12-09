@@ -105,7 +105,11 @@ fn official_registry_is_deduped_and_does_not_treat_npx_as_installed() {
     );
     assert_eq!(copilot.discovery.default_acp_args, ["--acp"]);
     let fast = ManifestCatalog::get("fast_agent").unwrap();
-    assert!(fast.discovery.binary_names.is_empty());
+    assert_eq!(
+        string_list(&fast.discovery.binary_names),
+        ["fast-agent-acp"]
+    );
+    assert_eq!(string_list(&fast.discovery.default_acp_args), ["-x"]);
     assert!(
         fast.discovery
             .install_hint
@@ -124,6 +128,140 @@ fn official_registry_is_deduped_and_does_not_treat_npx_as_installed() {
         assert_eq!(
             preset(manifest).settings.idle_release_minutes,
             IDLE_RELEASE_MINUTES
+        );
+    }
+}
+
+fn string_list(values: &[String]) -> Vec<&str> {
+    values.iter().map(String::as_str).collect()
+}
+
+const PROJECTED: &[(&str, &[&str], &[&str])] = &[
+    ("agoragentic_acp", &["agoragentic-mcp"], &["--acp"]),
+    ("amp_acp", &["amp-acp"], &[]),
+    ("antigravity_acp", &["agy", "agy_acp_server.par"], &[]),
+    ("auggie", &["auggie"], &["--acp"]),
+    ("autohand", &["autohand"], &["--acp"]),
+    ("bob", &["bob"], &["acp"]),
+    ("cline", &["cline"], &["--acp"]),
+    (
+        "codebuddy_code",
+        &["codebuddy", "codebuddy-code"],
+        &["--acp"],
+    ),
+    ("cortex_code", &["cortex"], &["acp", "serve"]),
+    ("corust_agent", &["corust-agent-acp"], &[]),
+    ("crow_cli", &["crow-cli"], &["acp"]),
+    ("deepagents", &["deepagents-acp"], &[]),
+    ("devin", &["devin"], &["acp"]),
+    ("dimcode", &["dimcode"], &["acp"]),
+    ("dirac", &["dirac", "dirac-cli"], &["--acp"]),
+    (
+        "factory_droid",
+        &["droid"],
+        &["exec", "--output-format", "acp-daemon"],
+    ),
+    ("fast_agent", &["fast-agent-acp"], &["-x"]),
+    ("github_copilot_cli", &["copilot"], &["--acp"]),
+    ("gitlab_duo", &["duo"], &["acp"]),
+    ("glm_acp_agent", &["glm-acp-agent"], &[]),
+    ("goose", &["goose"], &["acp"]),
+    ("grok_build", &["grok"], &["agent", "stdio"]),
+    ("harn", &["harn"], &["serve", "acp"]),
+    ("junie", &["junie"], &["--acp=true"]),
+    ("kilo", &["kilo"], &["acp"]),
+    ("kimchi", &["kimchi"], &["--mode", "acp"]),
+    ("kimi_code", &["kimi-code"], &["acp"]),
+    ("minimax_code", &["minimax-code", "code-acp"], &["acp"]),
+    ("minion_code", &["minion-code"], &["acp"]),
+    ("mistral_vibe", &["vibe-acp"], &[]),
+    ("muse_code", &["muse"], &["acp"]),
+    ("nova", &["nova"], &["acp"]),
+    ("poolside", &["pool"], &["acp"]),
+    ("qoder", &["qodercli"], &["--acp"]),
+    ("sigit", &["sigit"], &[]),
+    ("stakpak", &["stakpak"], &["acp"]),
+    ("vtcode", &["vtcode"], &["acp"]),
+];
+
+#[test]
+fn every_external_engine_has_a_local_binary_and_official_acp_args() {
+    let handwritten: BTreeSet<_> = MANIFESTS.iter().map(|(id, _)| *id).collect();
+    let projected: BTreeSet<_> = PROJECTED.iter().map(|(id, _, _)| *id).collect();
+    let listed: Vec<_> = ManifestCatalog::list().collect();
+    let listed_ids: BTreeSet<_> = listed.iter().map(|manifest| manifest.id.as_str()).collect();
+    assert_eq!(handwritten.len(), 11);
+    assert_eq!(projected.len(), 37);
+    assert!(projected.is_disjoint(&handwritten));
+    let mut expected_ids = handwritten.clone();
+    expected_ids.extend(projected.iter().copied());
+    assert_eq!(listed_ids, expected_ids);
+    assert_eq!(listed_ids.len(), 48);
+    const GENERIC: &[&str] = &[
+        "npx", "uvx", "cli", "agent", "code", "mcp", "acp", "app", "bin", "run", "tool", "ai",
+        "node", "python", "python3",
+    ];
+    let mut external = 0;
+    for manifest in &listed {
+        let hint = manifest.discovery.install_hint.as_deref().unwrap_or("");
+        assert!(!hint.contains("--uid="), "{}", manifest.id);
+        assert!(
+            manifest
+                .discovery
+                .default_acp_args
+                .iter()
+                .all(|arg| !arg.starts_with("--uid=")),
+            "{}",
+            manifest.id
+        );
+        if manifest.id == "antigravity_acp" {
+            assert_eq!(manifest.discovery.binary_acp_args.len(), 1);
+            assert_eq!(
+                string_list(manifest.discovery.binary_acp_args.get("agy").unwrap()),
+                ["acp"]
+            );
+        } else {
+            assert!(
+                manifest.discovery.binary_acp_args.is_empty(),
+                "{}",
+                manifest.id
+            );
+        }
+        if manifest.id == "peer" || manifest.id == "custom_acp" {
+            assert!(
+                manifest.discovery.binary_names.is_empty(),
+                "{}",
+                manifest.id
+            );
+            continue;
+        }
+        external += 1;
+        assert!(
+            !manifest.discovery.binary_names.is_empty(),
+            "{}",
+            manifest.id
+        );
+        for name in &manifest.discovery.binary_names {
+            let cursor_alias = manifest.id == "cursor_agent" && name == "agent";
+            assert!(
+                cursor_alias || !GENERIC.contains(&name.as_str()),
+                "{} binary {name}",
+                manifest.id
+            );
+        }
+    }
+    assert_eq!(external, 46);
+    for (id, binaries, args) in PROJECTED {
+        let manifest = ManifestCatalog::get(id).unwrap();
+        assert_eq!(
+            string_list(&manifest.discovery.binary_names),
+            *binaries,
+            "{id}"
+        );
+        assert_eq!(
+            string_list(&manifest.discovery.default_acp_args),
+            *args,
+            "{id}"
         );
     }
 }

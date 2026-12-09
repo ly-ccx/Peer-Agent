@@ -67,7 +67,7 @@ struct Binary {
 #[derive(Default)]
 struct Launch {
     command: Option<String>,
-    acp: Option<String>,
+    acp: Vec<String>,
 }
 
 pub(super) fn display_rank(id: &str) -> i32 {
@@ -149,25 +149,16 @@ fn normalize(
     } else {
         description
     };
-    let npx = runner("npx", agent.distribution.npx.as_ref());
-    let uvx = runner("uvx", agent.distribution.uvx.as_ref());
+    let mut npx = runner("npx", agent.distribution.npx.as_ref());
+    let mut uvx = runner("uvx", agent.distribution.uvx.as_ref());
     let binary = preferred_binary(&agent.distribution.binary);
     let binary_args = binary.map_or(&[][..], |item| item.args.as_slice());
     let extracted = binary.and_then(|item| command_basename(&item.cmd));
-    let mut binary_names = Vec::new();
-    for name in known_cli(&agent.id)
-        .iter()
-        .copied()
-        .map(str::to_owned)
-        .chain(extracted.clone())
-    {
-        if binary_token(&name) && !reserved.contains(&name) && !binary_names.contains(&name) {
-            binary_names.push(name);
-        }
-    }
+    let (binary_names, binary_acp_args) =
+        discover_local_binaries(agent, reserved, extracted.as_deref());
     let binary_command = extracted.as_ref().map(|name| {
         let mut parts = vec![name.clone()];
-        parts.extend_from_slice(command_args(binary_args));
+        parts.extend(command_args(binary_args));
         parts.join(" ")
     });
     let install_hint = npx
@@ -177,7 +168,13 @@ fn normalize(
             binary_command.map(|command| format!("Install {display_name}. Command: {command}"))
         })
         .unwrap_or_else(|| format!("Install {display_name} from its official distribution."));
-    let default_acp = npx.acp.or(uvx.acp).or_else(|| single_acp(binary_args));
+    let default_acp_args = if !npx.acp.is_empty() {
+        std::mem::take(&mut npx.acp)
+    } else if !uvx.acp.is_empty() {
+        std::mem::take(&mut uvx.acp)
+    } else {
+        acp_launch_args(binary_args)
+    };
     let installed_candidates = !binary_names.is_empty();
     RuntimeManifest {
         manifest_version: 1,
@@ -204,7 +201,8 @@ fn normalize(
             min_version: None,
             install_hint: Some(install_hint),
             login_hint: Some("Use the agent's native sign-in flow.".into()),
-            default_acp_args: default_acp.into_iter().collect(),
+            default_acp_args,
+            binary_acp_args,
             windows_npm_entry: None,
         },
         auth_modes: vec![RuntimeAuthModeSpec {
@@ -260,36 +258,141 @@ fn normalize(
     }
 }
 
-fn known_cli(id: &str) -> &'static [&'static str] {
+/// Local executable and the ACP arguments that belong only to that executable.
+/// `None` means the manifest default applies. Bare TUI binaries (`amp`, `vibe`)
+/// are omitted so discovery starts the registry adapter instead of an interactive CLI.
+fn native_cli_rules(id: &str) -> &'static [(&'static str, Option<&'static [&'static str]>)] {
     match id {
-        "github-copilot-cli" => &["copilot"],
-        "cline" => &["cline"],
-        "goose" => &["goose"],
-        "amp-acp" => &["amp"],
-        "kilo" => &["kilo"],
-        "factory-droid" => &["droid"],
-        "mistral-vibe" => &["vibe"],
-        "junie" => &["junie"],
+        "antigravity-acp" => &[("agy", Some(&["acp"]))],
+        "github-copilot-cli" => &[("copilot", None)],
+        "gitlab-duo" => &[("duo", None)],
+        "poolside" => &[("pool", None)],
+        "codebuddy-code" => &[("codebuddy", None)],
+        "dirac" => &[("dirac", None)],
+        "grok-build" => &[("grok", None)],
+        "factory-droid" => &[("droid", None)],
+        "qoder" => &[("qodercli", None)],
+        "cline" => &[("cline", None)],
+        "goose" => &[("goose", None)],
+        "kilo" => &[("kilo", None)],
+        "junie" => &[("junie", None)],
+        "minimax-code" => &[("minimax-code", None), ("code-acp", None)],
         _ => &[],
     }
+}
+
+fn discover_local_binaries(
+    agent: &Agent,
+    reserved: &BTreeSet<String>,
+    extracted: Option<&str>,
+) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
+    let mut binary_names = Vec::new();
+    let mut binary_acp_args = BTreeMap::new();
+    for (name, per_binary) in native_cli_rules(&agent.id) {
+        if !accept_binary(&mut binary_names, name, reserved) {
+            continue;
+        }
+        let Some(args) = *per_binary else {
+            continue;
+        };
+        let owned = acp_launch_args(&args.iter().copied().map(str::to_owned).collect::<Vec<_>>());
+        if !owned.is_empty() {
+            binary_acp_args.insert((*name).to_owned(), owned);
+        }
+    }
+    if let Some(name) = extracted {
+        accept_binary(&mut binary_names, name, reserved);
+    }
+    for package in [
+        agent.distribution.npx.as_ref(),
+        agent.distribution.uvx.as_ref(),
+    ] {
+        let Some(package) = package else {
+            continue;
+        };
+        if let Some(name) = package_cli_name(&package.package, reserved) {
+            accept_binary(&mut binary_names, &name, reserved);
+        }
+    }
+    (binary_names, binary_acp_args)
+}
+
+fn accept_binary(names: &mut Vec<String>, name: &str, reserved: &BTreeSet<String>) -> bool {
+    if !binary_token(name)
+        || reserved.contains(name)
+        || names.iter().any(|existing| existing == name)
+    {
+        return false;
+    }
+    names.push(name.to_owned());
+    true
+}
+
+/// Basename of an npx/uvx package, after the version suffix, when it is safe to
+/// search for as a locally installed executable.
+fn package_cli_name(package: &str, reserved: &BTreeSet<String>) -> Option<String> {
+    if !command_token(package) {
+        return None;
+    }
+    let name = package_base_name(package)?;
+    if !binary_token(&name) || reserved.contains(&name) || generic_binary_name(&name) {
+        return None;
+    }
+    Some(name)
+}
+
+fn package_base_name(package: &str) -> Option<String> {
+    let rest = if let Some(scoped) = package.strip_prefix('@') {
+        scoped.split_once('/')?.1
+    } else {
+        package
+    };
+    let name = rest
+        .split(['@', '=', '>', '<', '~', '^'])
+        .next()
+        .unwrap_or("");
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn generic_binary_name(name: &str) -> bool {
+    matches!(
+        name,
+        "cli"
+            | "agent"
+            | "code"
+            | "mcp"
+            | "acp"
+            | "app"
+            | "bin"
+            | "run"
+            | "tool"
+            | "ai"
+            | "node"
+            | "python"
+            | "python3"
+            | "npx"
+            | "uvx"
+    )
 }
 
 fn runner(kind: &str, package: Option<&Package>) -> Launch {
     let Some(package) = package.filter(|spec| command_token(&spec.package)) else {
         return Launch::default();
     };
+    let hinted = command_args(&package.args);
     let mut parts = if kind == "npx" {
         vec!["npx", "-y", package.package.as_str()]
     } else {
         vec!["uvx", package.package.as_str()]
     };
-    parts.extend(command_args(&package.args).iter().map(String::as_str));
+    parts.extend(hinted.iter().map(String::as_str));
     Launch {
         command: Some(parts.join(" ")),
-        acp: single_acp(&package.args),
+        acp: acp_launch_args(&package.args),
     }
 }
 
+/// Same archive on every OS. Host-only placeholders never enter the static catalog.
 fn preferred_binary(binary: &BTreeMap<String, Binary>) -> Option<&Binary> {
     PLATFORMS
         .iter()
@@ -297,20 +400,25 @@ fn preferred_binary(binary: &BTreeMap<String, Binary>) -> Option<&Binary> {
         .or_else(|| binary.values().next())
 }
 
-fn single_acp(args: &[String]) -> Option<String> {
-    match args {
-        [arg] if matches!(arg.as_str(), "acp" | "--acp" | "--experimental-acp") => {
-            Some(arg.clone())
-        }
-        _ => None,
+fn acp_launch_args(args: &[String]) -> Vec<String> {
+    let kept = command_args(args);
+    if (1..=8).contains(&kept.len()) {
+        kept
+    } else {
+        Vec::new()
     }
 }
 
-fn command_args(args: &[String]) -> &[String] {
-    if args.iter().all(|arg| command_token(arg)) {
-        args
+fn command_args(args: &[String]) -> Vec<String> {
+    let kept: Vec<String> = args
+        .iter()
+        .filter(|arg| !arg.starts_with("--uid="))
+        .cloned()
+        .collect();
+    if kept.iter().all(|arg| command_token(arg)) {
+        kept
     } else {
-        &[]
+        Vec::new()
     }
 }
 
