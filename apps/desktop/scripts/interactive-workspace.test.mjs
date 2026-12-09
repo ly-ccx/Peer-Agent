@@ -10,6 +10,14 @@ import { build, transformWithEsbuild } from 'vite';
 const desktop = fileURLToPath(new URL('..', import.meta.url)), repo = path.resolve(desktop, '../..');
 const require = createRequire(new URL('../package.json', import.meta.url));
 const href = file => pathToFileURL(path.join(repo, file)).href;
+async function closeNative(page) {
+  await page.evaluate(async () => {
+    const binding = await window.peerResource.bootstrap();
+    if (!binding.ok) throw new Error(binding.status);
+    const result = await window.peerResource.close({ viewId: binding.context.viewId, windowId: binding.context.windowId, generation: binding.context.generation });
+    if (!result.ok) throw new Error(result.status);
+  });
+}
 
 async function renderer(output) {
   const entry = '\0peer-interactive-workspace.tsx';
@@ -399,7 +407,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     const checkpoint = await electron.evaluate(() => globalThis.workspaceFixture.snapshot());
     assert.equal(checkpoint.inputDrafts.$name, '中断输入'); assert.equal(checkpoint.values.$name, 'Workspace trial');
     assert.deepEqual(errors, []);
-    const nativeClosed = native.waitForEvent('close'); await native.getByRole('button', { name: 'Close this window', exact: true }).click(); await nativeClosed;
+    const nativeClosed = native.waitForEvent('close'); await closeNative(native); await nativeClosed;
     const surfaceChunk = readdirSync(path.join(output, 'assets')).find(name => /^InteractiveSurface-.*\.js$/.test(name));
     assert.ok(surfaceChunk); const chunk = path.join(output, 'assets', surfaceChunk), missing = `${chunk}.unavailable`;
     renameSync(chunk, missing);
@@ -527,7 +535,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     const remainingView = ownerRecovery.filter({ hasNot: preservedInput });
     await mainRecovery.getByLabel('Preserved local input', { exact: true }).waitFor();
     await remainingView.getByRole('button', { name: 'Discard local changes', exact: true }).waitFor();
-    await revised.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(revised);
     const nativeRecovery = revised.getByRole('region', { name: 'Previous view input recovery' });
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).waitFor();
     assert.equal(await nativeRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).count(), 0);
@@ -553,7 +561,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await revised.getByText('Local input in this view was discarded.', { exact: true }).waitFor();
     assert.equal(revised.isClosed(), false, 'confirming discard does not close a window');
     const closedReplacement = revised.waitForEvent('close');
-    await revised.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(revised);
     await closedReplacement;
     const nativeConfirmed = await electron.evaluate((_electron, reference) => globalThis.workspaceFixture.snapshot(reference), next);
     assert.equal(nativeConfirmed.values.$x, 7);
@@ -563,14 +571,14 @@ test('the main workspace opens canonical interactive deliveries, restores result
       node.scrollTop = 370; node.dispatchEvent(new Event('scroll')); return node.scrollTop;
     });
     assert.ok(previousTop > 0, 'the old view has a real unsaved reading position');
-    await previous.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(previous);
     const readingRecovery = previous.getByRole('region', { name: 'Previous view input recovery' });
     await readingRecovery.getByRole('button', { name: 'Discard local changes', exact: true }).waitFor();
     await previous.getByRole('button', { name: 'Discard local reading position', exact: true }).waitFor();
     await discard(previous, readingRecovery, 0);
     await previous.getByText('Local input in this view was discarded.', { exact: true }).waitFor();
     const closedReading = previous.waitForEvent('close');
-    await previous.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(previous);
     await closedReading;
 
     assert.ok((await mainRecovery.getByLabel('Preserved local input', { exact: true }).inputValue()).includes('Trial name: Main local recovery'));
@@ -591,7 +599,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
       node.scrollTop = 200; node.dispatchEvent(new Event('scroll')); return node.scrollTop;
     });
     assert.ok(cleanedTop > 0, 'the static tombstone has a real reading position without a condition session');
-    await cleaned.getByRole('button', { name: 'Close this window', exact: true }).click();
+    await closeNative(cleaned);
     const discardReading = cleaned.getByRole('button', { name: 'Discard local reading position', exact: true });
     await discardReading.waitFor();
     assert.equal(await cleaned.getByRole('region', { name: 'Previous view input recovery' }).count(), 0);

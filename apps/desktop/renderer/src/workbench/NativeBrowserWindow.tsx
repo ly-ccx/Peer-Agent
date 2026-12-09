@@ -6,11 +6,13 @@ import type { BrowserWindowAction, BrowserWindowState } from '@peer-agent/protoc
 import { normalizeBrowserWindowUrl } from '@peer-agent/protocol';
 import { createCompositionGuard } from '../chat/state/compositionGuard';
 import { PeerIcon, type PeerIconName } from '../ui/icons';
+import { useNativeWindowFrame } from './nativeResourceChrome';
 import './resource-native-window.css';
 
 
 export function NativeBrowserWindow() {
   const api = window.peerBrowserWindow;
+  useNativeWindowFrame(api);
   const isZh = (api?.initialLocale || navigator.language).startsWith('zh');
   const [state, setState] = useState<BrowserWindowState | null>(null), [notice, setNotice] = useState('');
   const [feedbackNotice, setFeedbackNotice] = useState<BrowserResourceFeedbackNotice | null>(null);
@@ -60,11 +62,20 @@ export function NativeBrowserWindow() {
   const feedbackText = feedbackNotice ? browserFeedbackNoticeText(feedbackNotice, isZh) : '';
   const button = (label: string, icon: PeerIconName, action: BrowserWindowAction, disabled = false) => <button type="button" className="ui-button resource-native-icon"
     aria-label={label} title={label} disabled={!state || disabled} onClick={() => void act(action)}><PeerIcon name={icon} size={16} /></button>;
+  const hint = feedbackText || (isZh ? '独立页面，共享登录；未复制原页面的表单和浏览历史。' : 'Independent page with shared sign-in. Forms and browsing history were not copied.');
   return <main className="resource-native-shell native-browser-shell">
-    <header className="resource-native-header"><PeerIcon name="globe" size={16} /><h1 title={state?.title}>{state?.title || (isZh ? '网页副本' : 'Page copy')}</h1>
-      <span className="resource-source-label native-browser-feedback-notice" role={feedbackNotice?.phase === 'failed' ? 'alert' : 'status'} title={feedbackText || (isZh ? '独立页面，共享登录；未复制原页面的表单和浏览历史。' : 'Independent page with shared sign-in. Forms and browsing history were not copied.')}>{feedbackText || (isZh ? '网址副本' : 'Address copy')}</span>
-      {button(isZh ? '返回原会话' : 'Return to source conversation', 'back', 'return', returning)}
-      {button(isZh ? '关闭此窗口' : 'Close this window', 'close', 'close')}
+    <header className="resource-native-header">
+      <div className="resource-native-header-start">
+        <div className="resource-native-title-trigger is-static"><PeerIcon name="globe" size={14} /><h1 className="resource-native-title" title={state?.title}>{state?.title || (isZh ? '网页副本' : 'Page copy')}</h1></div>
+      </div>
+      <div className="resource-native-header-center">
+        <span className="resource-native-center-label native-browser-feedback-notice" role={feedbackNotice?.phase === 'failed' ? 'alert' : 'status'} title={hint}>{feedbackText || (isZh ? '网址副本' : 'Address copy')}</span>
+      </div>
+      <div className="resource-native-header-end">
+        <button type="button" className="resource-native-return-btn" disabled={!state || returning} aria-label={isZh ? '返回原会话' : 'Return to source conversation'} title={isZh ? '返回原会话' : 'Return to source conversation'} onClick={() => void act('return')}>
+          <PeerIcon name="back" size={13} /><span>{isZh ? '返回会话' : 'Return'}</span>
+        </button>
+      </div>
     </header>
     <div className="native-browser-toolbar">
       {button(isZh ? '后退' : 'Back', 'chevronLeft', 'back', !state?.canBack)}

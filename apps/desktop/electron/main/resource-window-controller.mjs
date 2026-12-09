@@ -1,4 +1,5 @@
 import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
+import { bindNativeFullscreen, nativeInsetChrome } from './native-window-chrome.mjs';
 import { createResourceWindowEditSource } from './resource-window-edit-source.mjs';
 import { createResourceWindowFeedback } from './resource-window-feedback.mjs';
 import { createResourceViewRegistry } from './resource-view-registry.mjs';
@@ -8,7 +9,7 @@ import { createResourceWindowHandoffs } from './resource-window-handoffs.mjs';
 
 const fail = status => ({ ok: false, status });
 /** Owns only read-only native views. No runtime/task/write port is admitted here. */
-export function createResourceWindowController({ BrowserWindow, trustedWindows, rendererLocation, preloadPath, resolveDocument, fileAccess, getOwner, getAppearance = () => ({}), getLocale = () => '', readHistory, writeHistory, prepareFeedback, interactiveResources }) {
+export function createResourceWindowController({ BrowserWindow, trustedWindows, rendererLocation, preloadPath, resolveDocument, fileAccess, getOwner, getAppearance = () => ({}), getLocale = () => '', nativeTheme = { shouldUseDarkColors: false }, readHistory, writeHistory, prepareFeedback, interactiveResources }) {
   const reader = createResourceWindowReader({ resolveDocument, fileAccess, getOwner, interactiveResources });
   const history = createResourceWindowHistory({ read: readHistory, write: writeHistory });
   const handoffs = createResourceWindowHandoffs();
@@ -77,10 +78,12 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       const captured = scopes.get(context.viewId);
       if (!scope.ok || !captured || resourceWindowSourceBinding(scope) !== resourceWindowSourceBinding(captured) || scope.owner.conversationId !== context.owner.conversationId || disposed) throw new Error('source_unavailable');
       win = new BrowserWindow({ width: 1040, height: 780, minWidth: 480, minHeight: 400, show: false,
+        ...nativeInsetChrome(process.platform, getAppearance(), nativeTheme),
         ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
         title: context.title || (context.resource.kind === 'interactive' ? 'Peer' : context.resource.reference.path.split(/[\\/]/).pop()) || 'Peer',
         webPreferences: { preload: preloadPath, contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
           ...(silentElectronTest ? { backgroundThrottling: false } : {}) } });
+      bindNativeFullscreen(win);
       trustedWindows.registerWindow({ window: win, role: 'resource', allowedLocations: [rendererLocation] });
       const attached = registry.attach(context, win.webContents);
       if (!attached.ok) throw new Error(attached.status);

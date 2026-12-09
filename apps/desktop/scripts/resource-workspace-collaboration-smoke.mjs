@@ -156,7 +156,7 @@ try {
   await app.evaluate(({ BrowserWindow }) => { const target = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('window=resource')); target.close(); });
   await native.getByText(/窗口已保留/).first().waitFor(); assert.equal(await nativeInput.inputValue(), '保留原生组合输入'); await shot('07-native-close-preserved', native);
   await nativeInput.dispatchEvent('compositionend'); await native.getByRole('button', { name: '保存草稿', exact: true }).click();
-  await native.getByRole('button', { name: '关闭此窗口', exact: true }).click(); await until(() => app.windows().some(w => w.url().includes('window=resource')), value => !value, 'safe native close');
+  await native.evaluate(async () => { const binding = await window.peerResource.bootstrap(); if (!binding.ok) throw new Error(binding.status); const result = await window.peerResource.close({ viewId: binding.context.viewId, windowId: binding.context.windowId, generation: binding.context.generation }); if (!result.ok) throw new Error(result.status); }); await until(() => app.windows().some(w => w.url().includes('window=resource')), value => !value, 'safe native close');
   report.checks.push('R5w1/R9 native sender isolation, composition/save-blocked close retains input, safe retry closes only that view');
 
   for (const kind of ['directory', 'comparison']) {
@@ -167,7 +167,7 @@ try {
     child.on('pageerror', error => report.pageErrors.push(error.message));
     if (kind === 'directory') await child.locator('.workbench-tree-row').filter({ hasText: 'collaboration.md' }).waitFor();
     else await child.locator('.diff-line--add').first().waitFor();
-    await shot(`08-native-${kind}`, child); await child.getByRole('button', { name: '关闭此窗口', exact: true }).click();
+    await shot(`08-native-${kind}`, child); await child.evaluate(async () => { const binding = await window.peerResource.bootstrap(); if (!binding.ok) throw new Error(binding.status); const result = await window.peerResource.close({ viewId: binding.context.viewId, windowId: binding.context.windowId, generation: binding.context.generation }); if (!result.ok) throw new Error(result.status); });
     await until(() => app.windows().some(w => w.url().includes('window=resource')), value => !value, 'native copy close');
   }
   report.checks.push('R5w1 actual native directory and Git comparison windows share scoped readers, render real content, and close independently');
@@ -196,7 +196,7 @@ try {
   report.screenshots.push({ name: '09b-native-browser-content', path: guestShot, sha256: createHash('sha256').update(readFileSync(guestShot)).digest('hex'), scope: 'Actual WebContentsView pixels; separate from native chrome screenshot' });
   assert.equal(await guest.evaluate(wv => wv.getWebContentsId()), guestId);
   assert.equal(await guest.evaluate(wv => wv.executeJavaScript('document.querySelector("#draft").value')), '原网页未发送输入');
-  await browser.getByRole('button', { name: '关闭此窗口', exact: true }).click();
+  await browser.evaluate(async () => { const result = await window.peerBrowserWindow.bootstrap(); if (!result.ok) throw new Error(result.status); const closed = await window.peerBrowserWindow.action({ identity: result.state.identity, action: 'close' }); if (!closed.ok) throw new Error(closed.status); });
   await until(() => app.windows().some(w => w.url().includes('window=browser-resource')), value => !value, 'browser copy close');
   report.checks.push('R5w2 actual WebContentsView address copy; original embedded guest identity and unsent form preserved');
 
