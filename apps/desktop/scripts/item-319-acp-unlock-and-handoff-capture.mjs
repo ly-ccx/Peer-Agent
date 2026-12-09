@@ -193,6 +193,11 @@ try {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 780, deviceScaleFactor: 2, mobile: false });
 
   async function save(filename) {
+    await page.waitForFunction(() => {
+      const surface = document.querySelector('.bot-handoff-modal') || document.querySelector('.unified-runtime-pop');
+      return Boolean(surface && getComputedStyle(surface).opacity === '1');
+    });
+    await page.waitForTimeout(260);
     await page.evaluate(() => document.fonts.ready);
     const { data } = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     await writeFile(path.join(output, filename), Buffer.from(data, 'base64'));

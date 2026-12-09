@@ -16,5 +16,6 @@ test('queued input is the only handoff blocker that can be discarded', () => {
   assert.equal(handoffCanDiscardQueued(['active_run']), false);
   assert.equal(handoffCanDiscardQueued(['pending_approval']), false);
   assert.equal(handoffCanDiscardQueued([]), false);
-  assert.match(queuedInputHandoffNote(true), /放弃后会继续交接/);
+  assert.equal(queuedInputHandoffNote(true), '源对话有尚未发送的排队输入；放弃后会继续交接，这些输入不会进入新对话。');
+  assert.match(queuedInputHandoffNote(false), /will not enter the new chat/);
 });

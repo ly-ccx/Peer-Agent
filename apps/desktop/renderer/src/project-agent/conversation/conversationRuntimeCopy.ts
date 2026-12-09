@@ -18,6 +18,6 @@ export function handoffCanDiscardQueued(blockers: readonly string[]): boolean {
 
 export function queuedInputHandoffNote(zh: boolean): string {
   return zh
-    ? '有尚未发送的排队输入。放弃后会继续交接，这些输入不会进入新对话。'
-    : 'There is a queued input that has not been sent. Discarding it continues the handoff, and it will not enter the new chat.';
+    ? '源对话有尚未发送的排队输入；放弃后会继续交接，这些输入不会进入新对话。'
+    : 'The source conversation has a queued input that has not been sent; discarding it continues the handoff, and those inputs will not enter the new chat.';
 }

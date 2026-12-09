@@ -133,7 +133,9 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, res
   ] : [];
   const status = readyPreview
     ? (readyPreview.settled ? (zh ? '源对话已停稳' : 'Source conversation has settled')
-      : [readyPreview.blockers.map(code => handoffReason(code, zh)).join(' · '), discardQueued ? queuedInputHandoffNote(zh) : ''].filter(Boolean).join(' '))
+      : discardQueued
+        ? queuedInputHandoffNote(zh)
+        : readyPreview.blockers.map(code => handoffReason(code, zh)).join(' · '))
     : receipt ? handoffReason(receipt.ok ? 'HANDOFF_GOAL_UNAVAILABLE' : receipt.code, zh)
       : (targetId ? (zh ? '正在检查源对话' : 'Checking the source conversation')
         : (zh ? '暂无已准入的目标引擎' : 'No eligible target engine'));

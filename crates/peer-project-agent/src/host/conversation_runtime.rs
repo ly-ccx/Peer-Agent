@@ -144,10 +144,11 @@ pub(super) fn adopt_locked_selection(
     locked: &LockedConversationRuntime,
     preference: Option<&RuntimeBinding>,
 ) -> Result<DirectRuntimeSelection, ProjectError> {
+    let locked = conversation_lock_for_turn(store, conversation_id, locked);
     let resolved = DirectRuntimeSelection::resolve_locked_turn(
         home,
         workspace_path,
-        locked,
+        &locked,
         preference,
         || external_session_established(store, conversation_id),
     )?;
@@ -159,6 +160,36 @@ pub(super) fn adopt_locked_selection(
         return Err(ProjectError::code("NOT_FOUND"));
     }
     Ok(resolved.selection)
+}
+
+/// A queue row keeps the fingerprint it had when it was admitted. After an
+/// earlier row refreshes the conversation lock, later rows of the same engine
+/// must be checked against that current lock.
+fn conversation_lock_for_turn(
+    store: &ConversationStore,
+    conversation_id: &str,
+    queued: &LockedConversationRuntime,
+) -> LockedConversationRuntime {
+    let current = store
+        .read_metadata(conversation_id)
+        .ok()
+        .and_then(|record| record.metadata)
+        .and_then(|meta| {
+            meta.get("lockedRuntime")
+                .filter(|value| !value.is_null())
+                .cloned()
+        })
+        .and_then(|value| serde_json::from_value::<LockedConversationRuntime>(value).ok());
+    match current {
+        Some(current)
+            if current.instance_id == queued.instance_id
+                && current.manifest_id == queued.manifest_id
+                && current.kind == queued.kind =>
+        {
+            current
+        }
+        _ => queued.clone(),
+    }
 }
 
 impl NativeProjectHost {
@@ -886,6 +917,14 @@ impl NativeProjectHost {
         let abandon_unread = discard_queued_inputs && blockers == ["queued_input"];
         if abandon_unread {
             blockers.clear();
+            // Unread rows are abandoned. A consumed row that never reached a
+            // failure card still sits in the execution window and must be
+            // marked finished in the same settlement.
+            for (consumed, row) in access.pending_for(&target) {
+                if consumed && !settle_ids.iter().any(|id| id == &row.input_id) {
+                    settle_ids.push(row.input_id.clone());
+                }
+            }
         }
 
         let (source_instance_id, source_kind) =
@@ -1089,7 +1128,6 @@ impl NativeProjectHost {
                     request.discard_queued_inputs,
                 )?;
                 source.require_settled(revision)?;
-                access.settle(&thread, &source.settle_ids, source.abandon_unread)?;
                 if source.source_instance_id == locked.instance_id {
                     return Err(ProjectError::code("HANDOFF_TARGET_SCOPE_MISMATCH"));
                 }
@@ -1137,6 +1175,7 @@ impl NativeProjectHost {
                         )
                     })
                     .map_err(|error| ProjectError::new("HANDOFF_TARGET_CHANGED", error.code))??;
+                access.settle(&thread, &source.settle_ids, source.abandon_unread)?;
                 Ok(handoff_receipt(&target))
             })?;
         self.activate_handoff_receipt(workspace, committed)
@@ -2354,6 +2393,214 @@ mod tests {
         assert_eq!(
             host.preview_conversation_handoff(&request).unwrap()["blockers"],
             json!(["already_handed_off"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_handoff_keeps_queued_inputs_when_discard_was_requested() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (data, directory, host, profile) = bind();
+        install_codex_fixture(data.path(), directory.path());
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        // No admitted goal, so commit passes the queue fence and then fails
+        // before the destination exists. Settlement used to run in that gap.
+        host.submit_user_input_with_runtime(
+            &input(&workspace, "queued", "This input is still waiting."),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        let preview = host
+            .preview_conversation_handoff(&ConversationHandoffRequest {
+                workspace_id: workspace.clone(),
+                source_conversation_id: conversation.clone(),
+                target_instance_id: "codex-default".into(),
+                target_model: None,
+                target_effort: None,
+                source_revision: None,
+                target_revision: None,
+                operation_id: Some("missing-goal".into()),
+                discard_queued_inputs: true,
+            })
+            .unwrap();
+        assert_eq!(preview["blockers"], json!(["queued_input"]), "{preview}");
+        let before = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert!(before.depth >= 1, "{before:?}");
+        let failed = host
+            .commit_conversation_handoff(&ConversationHandoffRequest {
+                workspace_id: workspace.clone(),
+                source_conversation_id: conversation,
+                target_instance_id: "codex-default".into(),
+                target_model: None,
+                target_effort: None,
+                source_revision: preview["sourceRevision"].as_str().map(str::to_owned),
+                target_revision: preview["targetAdmission"]["revision"].as_u64(),
+                operation_id: Some("missing-goal".into()),
+                discard_queued_inputs: true,
+            })
+            .unwrap_err();
+        assert_eq!(failed.code, "HANDOFF_GOAL_UNAVAILABLE", "{failed:?}");
+        let after = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert_eq!(after.depth, before.depth, "{after:?}");
+        assert_eq!(after.execution_depth, before.execution_depth, "{after:?}");
+        assert_eq!(after.cursor, before.cursor, "{after:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_clears_a_consumed_input_that_has_no_failure_card() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (data, directory, host, profile) = bind();
+        install_codex_fixture(data.path(), directory.path());
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        host.submit_user_input_with_runtime(
+            &input(
+                &workspace,
+                "held",
+                "Decision: This turn was consumed without a failure card.",
+            ),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        host.inputs
+            .consume(&workspace, &conversation, &host.conversations, true)
+            .unwrap();
+        host.submit_user_input_with_runtime(
+            &input(&workspace, "waiting", "This input has not been sent."),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
+        let before = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert!(before.execution_depth >= 1, "{before:?}");
+        assert!(before.depth >= 1, "{before:?}");
+        let preview = host
+            .preview_conversation_handoff(&ConversationHandoffRequest {
+                workspace_id: workspace.clone(),
+                source_conversation_id: conversation.clone(),
+                target_instance_id: "codex-default".into(),
+                target_model: None,
+                target_effort: None,
+                source_revision: None,
+                target_revision: None,
+                operation_id: None,
+                discard_queued_inputs: true,
+            })
+            .unwrap();
+        assert_eq!(preview["blockers"], json!(["queued_input"]), "{preview}");
+        let committed = host
+            .commit_conversation_handoff(&ConversationHandoffRequest {
+                workspace_id: workspace.clone(),
+                source_conversation_id: conversation,
+                target_instance_id: "codex-default".into(),
+                target_model: None,
+                target_effort: None,
+                source_revision: preview["sourceRevision"].as_str().map(str::to_owned),
+                target_revision: preview["targetAdmission"]["revision"].as_u64(),
+                operation_id: Some("clear-held".into()),
+                discard_queued_inputs: true,
+            })
+            .unwrap();
+        assert_eq!(committed["ok"], true, "{committed}");
+        let after = host.inputs.diagnostic_snapshot(&workspace).unwrap();
+        assert_eq!(after.depth, 0, "{after:?}");
+        assert_eq!(after.execution_depth, 0, "{after:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refreshed_lock_covers_an_older_queued_row_after_an_external_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let (data, directory, host, profile) = bind();
+        let first_binary = directory.path().join("engine-a");
+        let second_binary = directory.path().join("engine-b");
+        for path in [&first_binary, &second_binary] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let binding = install(data.path(), Some(&first_binary));
+        let workspace = profile.workspace_id.clone();
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        let first = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "first", "Queue the old fingerprint."),
+                Some(&binding),
+            )
+            .unwrap();
+        let second = host
+            .submit_user_input_with_runtime(
+                &input(
+                    &workspace,
+                    "second",
+                    "Keep the old fingerprint on this row.",
+                ),
+                Some(&binding),
+            )
+            .unwrap();
+        let stale = second.locked_runtime.clone().unwrap();
+        assert_eq!(stale.account_scope_fingerprint, fingerprint(data.path()));
+        let store = RuntimeInstanceStore::new(data.path());
+        let snapshot = store.list().unwrap();
+        let mut settings = snapshot
+            .instances
+            .iter()
+            .find(|row| row.settings.instance_id == "codex-default")
+            .unwrap()
+            .settings
+            .clone();
+        settings.binary_path = Some(second_binary.to_string_lossy().into_owned());
+        store
+            .upsert(RuntimeInstanceUpsertInput {
+                expected_revision: Some(snapshot.revision),
+                instance: settings,
+            })
+            .unwrap();
+        let path = host.direct_workspace_path(&workspace).unwrap();
+        adopt_locked_selection(
+            &host.conversations,
+            data.path(),
+            &path,
+            &conversation,
+            first.locked_runtime.as_ref().unwrap(),
+            Some(&binding),
+        )
+        .unwrap();
+        let at = now_iso();
+        host.conversations
+            .append_message_idempotent(
+                &conversation,
+                &json!({
+                    "id": "external-reply",
+                    "kind": "agent_reply",
+                    "role": "assistant",
+                    "content": "The external session is open.",
+                    "replyTo": ["input-first"],
+                    "runtimeProtocol": {"sessionId": "external-session"},
+                    "createdAt": at,
+                }),
+                &at,
+                None,
+            )
+            .unwrap();
+        let resumed = adopt_locked_selection(
+            &host.conversations,
+            data.path(),
+            &path,
+            &conversation,
+            &stale,
+            Some(&binding),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.account_fingerprint(Path::new("/")),
+            fingerprint(data.path())
+        );
+        assert_ne!(
+            resumed.account_fingerprint(Path::new("/")),
+            stale.account_scope_fingerprint
         );
     }
 }

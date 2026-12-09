@@ -490,6 +490,7 @@ export function UnifiedRuntimeModelCapsule({
             <p>{unavailableRuntimeNote(unavailableDiagnostic, zh)}</p>
             {allowHandoff ? <div className="unified-runtime-catalog-actions">
               <button type="button" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'handoff' }, true)}>
+                <PeerIcon name="refresh" size={14} />
                 <span className="pa-dropdown-item-label">{zh ? '交接上下文到新对话…' : 'Hand off context to a new chat…'}</span>
               </button>
             </div> : null}
