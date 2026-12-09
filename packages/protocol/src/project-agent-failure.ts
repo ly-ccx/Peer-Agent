@@ -18,6 +18,17 @@ export interface ProviderRequestRecovery {
 
 const RECOVERABLE = new Set<ProjectRecoveryFailureKind>(['response_headers_timeout', 'network', 'stream_interrupted', 'provider_transient', 'rate_limited']);
 const FAILURE_KINDS = new Set<ProjectRecoveryFailureKind>([...RECOVERABLE, 'authentication', 'invalid_request', 'configuration', 'permission', 'budget_exhausted', 'execution_outcome_unknown', 'cancelled', 'fatal']);
+const DIAGNOSTIC_PREFIX = /^(?:代理暂时不可用：|Assistant temporarily unavailable:)\s*/;
+/** Rust diagnostics may end, continue after whitespace, or append `: ...` / `[failure_phase=...]`. */
+const RUST_DIAGNOSTIC_TAIL = String.raw`(?:\s*[:\[]|\s|$)`;
+
+function diagnosticCode(reason: unknown): string {
+  return typeof reason === 'string' ? reason.trim().replace(DIAGNOSTIC_PREFIX, '') : '';
+}
+
+function matchesRustCode(code: string, name: string): boolean {
+  return new RegExp(`^${name}${RUST_DIAGNOSTIC_TAIL}`).test(code);
+}
 
 /** Legacy diagnostics are admitted only at this seam; structured host failure takes precedence. */
 export function classifyProjectAgentFailure(reason: unknown, detail?: unknown): { kind: ProjectRecoveryFailureKind; retryable: boolean } {
@@ -25,14 +36,21 @@ export function classifyProjectAgentFailure(reason: unknown, detail?: unknown): 
     const kind = detail.kind as ProjectRecoveryFailureKind;
     return { kind, retryable: RECOVERABLE.has(kind) && !('retryable' in detail && detail.retryable === false) };
   }
-  const code = typeof reason === 'string' ? reason.trim().replace(/^代理暂时不可用：\s*/, '') : '';
+  const code = diagnosticCode(reason);
   let kind: ProjectRecoveryFailureKind = 'fatal';
   if (/^(agent_tool_budget_exhausted|agent_loop_exhausted|work_budget_limited)(?:\s*:|$)/.test(code)) kind = 'budget_exhausted';
   else if (/^(execution_outcome_unknown|checkpoint_persistence_failed)(?:\s*:|$)/.test(code)) kind = 'execution_outcome_unknown';
   else if (/^(work_execution_stopped|aborted|AbortError|user_stopped)(?:\s*:|$)/i.test(code)) kind = 'cancelled';
   else if (/^(permission_denied|permission_revoked|authorization_denied)(?:\s*:|$)/i.test(code)) kind = 'permission';
+  else if (matchesRustCode(code, 'model_timeout')) {
+    kind = /(?:^|[\[,\s])failure_phase=MidStream(?=,|\]|\s|$)/.test(code) ? 'stream_interrupted' : 'response_headers_timeout';
+  }
+  else if (matchesRustCode(code, 'model_stream_interrupted') || /^(provider_stream_idle_timeout|provider_stream_interrupted)(?:\s*:|$)/.test(code)) kind = 'stream_interrupted';
+  else if (matchesRustCode(code, 'model_transport_failed')) kind = 'network';
+  else if (matchesRustCode(code, 'model_auth_rejected')) kind = 'authentication';
+  else if (matchesRustCode(code, 'model_request_invalid')) kind = 'invalid_request';
+  else if (matchesRustCode(code, 'gemini_rate_limited')) kind = 'rate_limited';
   else if (/^(connect timeout after|response_headers_timeout)|ConnectTimeoutError/.test(code)) kind = 'response_headers_timeout';
-  else if (/^(provider_stream_idle_timeout|provider_stream_interrupted)(?:\s*:|$)/.test(code)) kind = 'stream_interrupted';
   else if (/^(HTTP\s*)?(401|403)(?:\s|:|$)|^(authentication_error|invalid_api_key|credential_unavailable)(?:\s*:|$)/i.test(code)) kind = 'authentication';
   else if (/^(HTTP\s*)?429(?:\s|:|$)/i.test(code)) kind = 'rate_limited';
   else if (/^(HTTP\s*)?(500|502|503|504)(?:\s|:|$)|^(server_error|server_is_overloaded)(?:\s*:|$)/i.test(code)) kind = 'provider_transient';
@@ -44,8 +62,8 @@ export function classifyProjectAgentFailure(reason: unknown, detail?: unknown): 
 
 /** Host failure classification, including the persisted diagnostic prefix used by older cards. */
 export function projectAgentFailureKind(reason: unknown): 'budget_exhausted' | 'unavailable' {
-  if (typeof reason !== 'string') return 'unavailable';
-  const code = reason.trim().replace(/^代理暂时不可用：\s*/, '');
+  const code = diagnosticCode(reason);
+  if (!code) return 'unavailable';
   return /^(agent_tool_budget_exhausted|agent_loop_exhausted|work_budget_limited)(?:\s*:|$)/.test(code)
     ? 'budget_exhausted' : 'unavailable';
 }

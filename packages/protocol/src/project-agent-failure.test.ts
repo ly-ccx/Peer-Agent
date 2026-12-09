@@ -35,6 +35,31 @@ test('classifies recoverable host diagnostics and keeps terminal gates closed', 
   ] as const) assert.deepEqual(classifyProjectAgentFailure(reason), { kind, retryable });
 });
 
+test('classifies Rust model diagnostics, including bracketed failure phases', () => {
+  const midstream = '代理暂时不可用：model_timeout [failure_phase=MidStream, http_status=200, attempts_used=2]';
+  assert.deepEqual(classifyProjectAgentFailure(midstream), { kind: 'stream_interrupted', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('Assistant temporarily unavailable: model_timeout [failure_phase=MidStream, http_status=200, attempts_used=2]'),
+    { kind: 'stream_interrupted', retryable: true });
+  for (const phase of ['Headers', 'Connect', 'FirstByte']) {
+    assert.deepEqual(classifyProjectAgentFailure(`model_timeout [failure_phase=${phase}, http_status=200, attempts_used=2]`),
+      { kind: 'response_headers_timeout', retryable: true });
+  }
+  assert.deepEqual(classifyProjectAgentFailure('model_timeout'), { kind: 'response_headers_timeout', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('model_timeout: stalled before headers'), { kind: 'response_headers_timeout', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('model_stream_interrupted [failure_phase=MidStream, http_status=200]'),
+    { kind: 'stream_interrupted', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('model_transport_failed [failure_phase=Connect, attempts_used=2]'),
+    { kind: 'network', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('model_auth_rejected [failure_phase=Headers, http_status=401, attempts_used=1]'),
+    { kind: 'authentication', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure('model_request_invalid [failure_phase=Connect]'),
+    { kind: 'invalid_request', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure('gemini_rate_limited [failure_phase=Terminal, http_status=429]'),
+    { kind: 'rate_limited', retryable: true });
+  assert.deepEqual(classifyProjectAgentFailure('model_timeout_not_a_code'), { kind: 'fatal', retryable: false });
+  assert.deepEqual(classifyProjectAgentFailure('not_model_timeout'), { kind: 'fatal', retryable: false });
+});
+
 test('typed host metadata takes precedence without making terminal failures retryable', () => {
   assert.deepEqual(classifyProjectAgentFailure('opaque provider body', { kind: 'network', retryable: true }), { kind: 'network', retryable: true });
   assert.deepEqual(classifyProjectAgentFailure('fetch failed', { kind: 'permission', retryable: true }), { kind: 'permission', retryable: false });

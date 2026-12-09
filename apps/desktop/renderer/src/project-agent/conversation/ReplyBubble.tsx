@@ -82,7 +82,7 @@ export const ReplyBubble = memo(function ReplyBubble({
           <ReplyResourceContext references={message.resourceReferences} messageId={message.id}><MarkdownMessage content={displayContent} /></ReplyResourceContext>
         </div>
       </div>
-      {message.kind === 'agent_reply' ? <PageArtifactCards artifacts={message.meta.pageArtifacts ?? []} i18n={i18n} onOpen={onOpenPage} /> : null}
+      {message.kind === 'agent_reply' ? <PageArtifactCards artifacts={message.meta?.pageArtifacts ?? []} i18n={i18n} onOpen={onOpenPage} /> : null}
       {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, message.turnId, message.id])}
         steps={message.directSteps} i18n={i18n} beforeToggle={beforeProcessToggle} /> : null}
       {blockedClaim && <WorkspaceProtection key={blockedClaim} workspaceId={workspaceId} claimId={blockedClaim} i18n={i18n} />}
