@@ -49,15 +49,15 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
     [
         ("list_routines", "List authorized Bot routines and latest and active run status.",
             json!([]), json!({"targetKind":{"enum":["bot"]},"targetId":target,"limit":{"type":"integer","minimum":1,"maximum":20},"cursor":{"type":"string"},"enabled":{"type":"boolean"}})),
-        ("create_routine", "Schedule a prompt for yourself, or an active Bot if you are global Peer. Omit targetId to use yourself. Requires approval.",
+        ("create_routine", "Schedule a prompt for yourself, or an active Bot if you are global Peer. Omit targetId to use yourself. Ask-before access reviews this change.",
             json!(["definition"]), json!({"definition":definition(false)})),
-        ("update_routine", "Edit an authorized Routine at its current revision. Requires approval.",
+        ("update_routine", "Edit an authorized Routine at its current revision. Ask-before access reviews this change.",
             json!(["routineId","expectedRevision","patch"]), json!({"routineId":target,"expectedRevision":revision,"patch":definition(true)})),
-        ("toggle_routine", "Enable or pause an authorized Routine at its current revision. Requires approval.",
+        ("toggle_routine", "Enable or pause an authorized Routine at its current revision. Ask-before access reviews this change.",
             json!(["routineId","expectedRevision","enabled"]), json!({"routineId":target,"expectedRevision":revision,"enabled":{"type":"boolean"}})),
-        ("delete_routine", "Archive an authorized Routine and preserve run history. Requires approval.",
+        ("delete_routine", "Archive an authorized Routine and preserve run history. Ask-before access reviews this change.",
             json!(["routineId","expectedRevision","confirmed"]), json!({"routineId":target,"expectedRevision":revision,"confirmed":{"type":"boolean"}})),
-        ("run_routine_now", "Request a manual run of an authorized Routine at its current revision. Requires approval.",
+        ("run_routine_now", "Request a manual run of an authorized Routine at its current revision. Ask-before access reviews this change.",
             json!(["routineId","expectedRevision"]), json!({"routineId":target,"expectedRevision":revision})),
     ]
     .into_iter().zip(CAPABILITIES)
