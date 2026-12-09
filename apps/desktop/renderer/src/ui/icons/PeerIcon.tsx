@@ -89,7 +89,12 @@ export type PeerIconName =
   | 'arrowRightOff'
   | 'bolt'
   | 'sun'
-  | 'moon';
+  | 'moon'
+  | 'messageSquarePlus'
+  | 'pinOff'
+  | 'checkCheck'
+  | 'folderOpen'
+  | 'users';
 
 const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   download: <><circle cx="12" cy="12" r="9" /><path d="M12 7v9" /><path d="m8.5 12.5 3.5 3.5 3.5-3.5" /></>,
@@ -206,6 +211,11 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
       <path d="m5 12 7 7 7-7" />
     </>
   ),
+  messageSquarePlus: <><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h7" /><path d="M16 5h6M19 2v6" /></>,
+  pinOff: <><path d="M12 17v5" /><path d="M15 9.34V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4H7.89" /><path d="m2 2 20 20" /><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h11" /></>,
+  checkCheck: <><path d="M18 6 7 17l-5-5" /><path d="m22 10-7.5 7.5L13 16" /></>,
+  folderOpen: <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />,
+  users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></>,
 };
 
 export function PeerIcon({

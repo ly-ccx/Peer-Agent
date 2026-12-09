@@ -51,7 +51,7 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   assert.equal(await firstBadge.evaluate(node => document.activeElement === node), true);
 
   await firstRow.click({ button: 'right' });
-  await page.getByRole('menuitem', { name: '置顶到顶部大头像区', exact: true }).click();
+  await page.getByRole('menuitem', { name: '置顶到顶部', exact: true }).click();
   const firstTile = page.locator(`.ws-pin[id="bot-row-${first.workspaceId}"]`);
   const pinnedBadge = firstTile.locator('.bot-badge');
   await pinnedBadge.waitFor({ state: 'visible' });

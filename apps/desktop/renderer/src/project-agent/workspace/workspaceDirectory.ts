@@ -33,11 +33,32 @@ export function useWorkspaceDirectory() {
     },
     [team],
   );
+  const assignTeam = useCallback(async (workspaceId: string, teamId: string | null) => {
+    const current = team.data;
+    if (!current) return;
+    const groups = current.groups.map((group) => {
+      const remaining = group.memberBotIds.filter((id) => id !== workspaceId);
+      const next = group.id === teamId
+        ? (group.memberBotIds.includes(workspaceId) ? group.memberBotIds : [...group.memberBotIds, workspaceId])
+        : remaining;
+      const same = next.length === group.memberBotIds.length && next.every((id, index) => id === group.memberBotIds[index]);
+      return same ? group : { ...group, memberBotIds: next };
+    });
+    if (groups.every((group, index) => group === current.groups[index])) return;
+    const result = await clientApi.projectAgentBotTeamsUpdate({
+      expectedRevision: current.revision,
+      operationId: crypto.randomUUID(),
+      groups,
+    });
+    team.refresh();
+    if (!result.ok) throw new Error(result.code);
+  }, [team]);
   return {
     chats,
     states: states.data,
     teams: team.data?.groups ?? [],
     toggle,
+    assignTeam,
     error: chats.error || states.error || team.error,
   };
 }

@@ -44,16 +44,28 @@ import { BotInputContext } from './BotInputContext';
 import '../styles/bot-conversation.css';
 import { taskConversationContext, type TaskConversationContext, type TaskConversationRequest } from '../state/taskConversationState';
 
-type BotConversationProps = Omit<Parameters<typeof BotConversationContent>[0], 'activeConversationId' | 'onOpenThread' | 'focusOnThreadOpen'>;
+type BotConversationProps = Omit<Parameters<typeof BotConversationContent>[0], 'activeConversationId' | 'onOpenThread' | 'focusOnThreadOpen'> & {
+  readonly openConversationRequest?: { readonly workspaceId: string; readonly conversationId: string; readonly token: number } | null;
+  readonly seenConversationToken?: { current: number | undefined };
+};
 
-export function BotConversation(props: BotConversationProps) {
+export function BotConversation({ openConversationRequest, seenConversationToken, ...props }: BotConversationProps) {
   const [selection, setSelection] = useState<{ workspaceId: string; id: string; focus: boolean }>();
+  const [epoch, setEpoch] = useState(0);
   const selectedId = selection?.workspaceId === props.workspaceId ? selection.id : undefined;
   const defaultConversationId = props.profile.activeConversationId || props.profile.agentConversationId;
   const currentConversationId = selectedId ?? defaultConversationId;
   const siblingId = currentConversationId && currentConversationId !== props.profile.agentConversationId ? currentConversationId : undefined;
   const { slot } = useSelectedBotSwitchView(siblingId ? props.workspaceId : null, siblingId, true);
-  const content = <BotConversationContent key={siblingId ?? props.workspaceId} {...props}
+  useEffect(() => {
+    const request = openConversationRequest;
+    if (!request || request.workspaceId !== props.workspaceId || !request.conversationId) return;
+    if (seenConversationToken?.current === request.token) return;
+    if (seenConversationToken) seenConversationToken.current = request.token;
+    setSelection({ workspaceId: props.workspaceId, id: request.conversationId, focus: true });
+    setEpoch((value) => value + 1);
+  }, [openConversationRequest, props.workspaceId, seenConversationToken]);
+  const content = <BotConversationContent key={`${siblingId ?? props.workspaceId}:${epoch}`} {...props}
     activeConversationId={siblingId} focusOnThreadOpen={selection?.focus === true && selectedId !== undefined}
     onOpenThread={(id, focus = false) => setSelection({ workspaceId: props.workspaceId, id, focus })} />;
   return siblingId ? <BotSwitchScope.Provider value={slot}>{content}</BotSwitchScope.Provider> : content;

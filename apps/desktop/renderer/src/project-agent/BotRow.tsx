@@ -7,6 +7,7 @@ import { BotAttentionBadge } from './BotAttentionBadge';
 import { PeerIcon } from '../ui/icons';
 import { SidebarSubtaskDisclosure, type SidebarSubtaskActivity } from './SidebarSubtaskDisclosure';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
+import { stripPreviewMarkdown } from './workspace/rosterPreviewFormat';
 
 interface BotRowProps {
   readonly item: BotListItem;
@@ -47,7 +48,7 @@ export const BotRow = memo(function BotRow({
   const hasDisclosure = Boolean(subtasks && onToggleExpand);
   const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
-    : item.preview.trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
+    : stripPreviewMarkdown(item.preview).trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
 
   return (
     <div
