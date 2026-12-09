@@ -274,6 +274,29 @@ test('capture hidden Item 287 quota screenshots', { timeout: 300_000 }, async t 
   assert.doesNotMatch(provider.text, /暂无观测|no_observation|glm-0/);
   assert.equal(await page.locator('.account-usage .quota-plan-tier').textContent(), '· Pro');
   await shot('05-provider-usage-tab-paper.png');
+  async function providerUsage(groupId, readyText) {
+    await click(page.locator(`[data-llm-group-id="${groupId}"]`));
+    await click(page.getByRole('tab', { name: '额度与用量' }));
+    await page.locator('.account-usage').getByText(readyText).waitFor({ timeout: 20_000 });
+    return page.evaluate(measureQuota, '.account-usage');
+  }
+  const glmTab = await providerUsage('glm', '5h 窗口');
+  assert.match(glmTab.text, /Max/);
+  assert.match(glmTab.text, /5h 窗口/);
+  assert.match(glmTab.text, /每周窗口/);
+  assert.match(glmTab.text, /72%/);
+  assert.match(glmTab.text, /40%/);
+  assert.match(glmTab.text, /后重置/);
+  assert.doesNotMatch(glmTab.text, /额度窗口/);
+  const goTab = await providerUsage('opencode', '每月窗口');
+  assert.match(goTab.text, /5h 窗口/);
+  assert.match(goTab.text, /每周窗口/);
+  assert.match(goTab.text, /每月窗口/);
+  assert.match(goTab.text, /91%/);
+  assert.match(goTab.text, /70%/);
+  assert.match(goTab.text, /88%/);
+  assert.match(goTab.text, /后重置/);
+  assert.doesNotMatch(goTab.text, /额度窗口/);
 
   const closed = await windowState();
   assert.equal(closed.visible, false, JSON.stringify(closed));
@@ -284,6 +307,7 @@ test('capture hidden Item 287 quota screenshots', { timeout: 300_000 }, async t 
   const antigravity = overview.cards.find(card => card.id === 'antigravity');
   const grok = overview.cards.find(card => card.id === 'grok');
   const glm = overview.cards.find(card => card.id === 'glm-coding-plan-cn');
+  const opencode = overview.cards.find(card => card.id === 'opencode-go');
   const deepseek = overview.cards.find(card => card.id === 'deepseek');
   assert.equal(overview.dots, 0);
   assert.ok(overview.cards.every(card => card.brand > 0));
@@ -299,6 +323,20 @@ test('capture hidden Item 287 quota screenshots', { timeout: 300_000 }, async t 
   assert.equal(antigravity?.subs.length, 4);
   assert.match(grok?.text ?? '', /后重置/);
   assert.match(glm?.text ?? '', /后重置/);
+  assert.deepEqual(glm?.subs, ['5h 窗口', '每周窗口']);
+  assert.deepEqual(opencode?.subs, ['5h 窗口', '每周窗口', '每月窗口']);
+  assert.match(glm?.text ?? '', /72%/);
+  assert.match(glm?.text ?? '', /40%/);
+  assert.match(opencode?.text ?? '', /91%/);
+  assert.match(opencode?.text ?? '', /70%/);
+  assert.match(opencode?.text ?? '', /88%/);
+  assert.match(opencode?.text ?? '', /后重置/);
+  for (const card of [glm, opencode]) assert.doesNotMatch(card?.text ?? '', /额度窗口/);
+  const settingsGlm = settings.cards.find(card => card.id === 'glm-coding-plan-cn');
+  const settingsGo = settings.cards.find(card => card.id === 'opencode-go');
+  assert.deepEqual(settingsGlm?.subs, ['5h 窗口', '每周窗口']);
+  assert.deepEqual(settingsGo?.subs, ['5h 窗口', '每周窗口', '每月窗口']);
+  assert.doesNotMatch(`${settingsGlm?.text ?? ''}\n${settingsGo?.text ?? ''}`, /额度窗口/);
   assert.match(drill.text, /4,739/);
   assert.match(drill.text, /可重置速率限制 2 次/);
   assert.equal(settings.dots, 0);

@@ -53,3 +53,30 @@ test('presentation/quota-channel/credits-and-plan', () => {
   assert.equal(described?.view.credits?.value, '4,739');
   assert.equal(described?.view.rows.some(row => row.label === 'credits'), false);
 });
+
+test('presentation/quota-channel/glm-and-opencode-windows', () => {
+  const now = Date.parse('2026-12-07T00:00:00.000Z');
+  const hours = (value: number) => new Date(now + value * 60 * 60 * 1000).toISOString();
+  const glm = describeQuotaChannel({
+    channelId: 'glm-coding-plan-cn', sourceKind: 'provider', planTier: 'Max', freshness: 'fresh',
+    windows: [
+      { id: '5h', kind: 'rolling_5h', window: '5h', remainingPercent: 72, usedPercent: 28, resetsAt: hours(6) },
+      { id: 'weekly', kind: 'weekly', window: 'weekly', remainingPercent: 40, usedPercent: 60, resetsAt: hours(24 * 6 + 1) },
+    ],
+  }, true, now, 'GLM Coding Plan（国区）');
+  assert.equal(glm?.card.planTier, 'Max');
+  assert.deepEqual(glm?.view.rows.map(row => [row.label, row.valueText]), [['5h 窗口', '72%'], ['每周窗口', '40%']]);
+  assert.match(glm?.view.summary ?? '', /后重置/);
+  assert.equal(glm?.view.rows.some(row => row.label === '额度窗口' || row.valueText === '—'), false);
+  const go = describeQuotaChannel({
+    channelId: 'opencode-go', sourceKind: 'provider', freshness: 'fresh',
+    windows: [
+      { id: '5h', kind: 'rolling_5h', window: '5h', remainingPercent: 91, usedPercent: 9, resetsAt: hours(4) },
+      { id: 'weekly', kind: 'weekly', window: 'weekly', remainingPercent: 70, usedPercent: 30, resetsAt: hours(20) },
+      { id: 'monthly', kind: 'monthly', window: 'monthly', remainingPercent: 88, usedPercent: 12, resetsAt: hours(200) },
+    ],
+  }, true, now, 'OpenCode Go');
+  assert.deepEqual(go?.view.rows.map(row => [row.label, row.valueText]), [['5h 窗口', '91%'], ['每周窗口', '70%'], ['每月窗口', '88%']]);
+  assert.match(go?.view.summary ?? '', /后重置/);
+  assert.equal(go?.view.rows.some(row => row.label === '额度窗口' || row.valueText === '—'), false);
+});

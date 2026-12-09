@@ -568,9 +568,18 @@ pub(super) fn cursor_windows(payload: &Value) -> Vec<Value> {
     .collect()
 }
 
+/// `agy usage --json` sometimes takes 6–10s. This wait stays on the antigravity
+/// branch of the parallel join and still returns when the caller cancels.
+const ANTIGRAVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn antigravity_card(cancel: &CancellationToken) -> Option<Value> {
     let binary = agy_binary()?;
-    let result = bounded(8, cancel, antigravity_usage(&binary, cancel)).await;
+    let result = bounded(
+        ANTIGRAVITY_PROBE_TIMEOUT.as_secs(),
+        cancel,
+        antigravity_usage(&binary, cancel),
+    )
+    .await;
     Some(match result {
         Ok(Ok(card)) => card,
         Ok(Err(reason)) | Err(reason) => unavailable("antigravity", reason),
@@ -811,6 +820,11 @@ pub(super) fn decrypt_cursor_safe_storage(password: &[u8], stored: &[u8]) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_probe_timeout_covers_a_slow_local_cli() {
+        assert!(ANTIGRAVITY_PROBE_TIMEOUT >= Duration::from_secs(15));
+    }
 
     #[test]
     fn claude_usage_keeps_percent_points_and_plan() {

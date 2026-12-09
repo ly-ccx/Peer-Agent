@@ -249,8 +249,12 @@ class UsageReadEntry {
           const resets = [
             ...[observed?.snapshot.l3.windows, observed?.snapshot.l3.vendor?.windows].flatMap(windows =>
               windows?.flatMap(item => {
-                const window = (item.window ?? item) as { reset?: string; resetsAt?: string };
-                const reset = timestamp(window.reset ?? window.resetsAt);
+                const nested = item.window;
+                const source = nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+                  ? nested as Readonly<Record<string, unknown>>
+                  : item;
+                const raw = source.reset ?? source.resetsAt;
+                const reset = timestamp(typeof raw === 'number' || typeof raw === 'string' ? raw : undefined);
                 return Number.isFinite(reset) ? [reset] : [];
               }) ?? []),
             ...observed?.snapshot.quotaChannels?.flatMap(entry => entry.windows.flatMap(window => {
