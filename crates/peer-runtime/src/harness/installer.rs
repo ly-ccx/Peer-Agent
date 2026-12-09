@@ -317,20 +317,29 @@ where
             ..
         } => {
             let payload = staging.0.join(".payload");
-            let digest = download(archive_url, &payload, request.allow_loopback, request, progress)
-                .await?;
+            let digest = download(
+                archive_url,
+                &payload,
+                request.allow_loopback,
+                request,
+                progress,
+            )
+            .await?;
             emit(progress, request, InstallPhase::Verifying, None, None, None);
             verify_sha(&digest, sha256.as_deref())?;
-            emit(progress, request, InstallPhase::Extracting, None, None, None);
+            emit(
+                progress,
+                request,
+                InstallPhase::Extracting,
+                None,
+                None,
+                None,
+            );
             let binary = extract_archive(&payload, &staging.0, cmd)?;
             let _ = fs::remove_file(&payload);
             (binary, digest)
         }
-        PlanKind::Npm {
-            package,
-            bin,
-            ..
-        } => {
+        PlanKind::Npm { package, bin, .. } => {
             emit(
                 progress,
                 request,
@@ -339,8 +348,15 @@ where
                 None,
                 Some(format!("正在通过本机 npm 隔离预装 {package}")),
             );
-            let binary = install_npm(&staging.0, package, bin.as_deref(), tools, request, progress)
-                .await?;
+            let binary = install_npm(
+                &staging.0,
+                package,
+                bin.as_deref(),
+                tools,
+                request,
+                progress,
+            )
+            .await?;
             (binary, None)
         }
         PlanKind::Uvx { package, .. } => {
@@ -535,7 +551,8 @@ fn extract_archive(payload: &Path, staging: &Path, cmd: &str) -> Result<PathBuf,
         ArchiveKind::Raw => {
             let name = command_basename(cmd)?;
             let dest = join_within(staging, Path::new(&name))?;
-            fs::copy(payload, &dest).map_err(|error| io_failure("无法保存官方可执行文件", error))?;
+            fs::copy(payload, &dest)
+                .map_err(|error| io_failure("无法保存官方可执行文件", error))?;
         }
     }
     resolve_command(staging, cmd)
@@ -603,9 +620,27 @@ fn unpack_zip(payload: &Path, staging: &Path) -> Result<(), Failure> {
             return Err(too_large());
         }
         let dest = join_within(staging, Path::new(&name))?;
+        #[cfg(unix)]
+        let mode = entry.unix_mode();
         write_entry(staging, &dest, &mut entry, &mut remaining)?;
+        // Keep a companion binary executable. Drop setuid, setgid, sticky, and
+        // world-write instead of replaying the archive mode.
+        #[cfg(unix)]
+        apply_zip_mode(&dest, mode)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn apply_zip_mode(dest: &Path, mode: Option<u32>) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+    let bits = if mode.is_some_and(|mode| (mode & 0o111) != 0) {
+        0o755
+    } else {
+        0o644
+    };
+    fs::set_permissions(dest, fs::Permissions::from_mode(bits))
+        .map_err(|error| io_failure("无法设置解压权限", error))
 }
 
 fn unpack_tar(payload: &Path, staging: &Path, compression: TarCompression) -> Result<(), Failure> {
@@ -655,7 +690,8 @@ fn unpack_tar_entries<R: Read>(decoder: R, staging: &Path) -> Result<(), Failure
             let link = join_within(staging, &path)?;
             let resolved = resolve_link(staging, &link, &target)?;
             if let Some(parent) = link.parent() {
-                fs::create_dir_all(parent).map_err(|error| io_failure("无法创建解压目录", error))?;
+                fs::create_dir_all(parent)
+                    .map_err(|error| io_failure("无法创建解压目录", error))?;
             }
             symlink_file(&resolved, &link)?;
             continue;
@@ -1028,7 +1064,11 @@ fn package_dir(spec: &str) -> PathBuf {
 fn bin_filenames(name: &str) -> Vec<String> {
     #[cfg(windows)]
     {
-        vec![format!("{name}.cmd"), format!("{name}.exe"), name.to_owned()]
+        vec![
+            format!("{name}.cmd"),
+            format!("{name}.exe"),
+            name.to_owned(),
+        ]
     }
     #[cfg(not(windows))]
     {
@@ -1388,7 +1428,9 @@ fn marker_env_allowed(key: &str, value: &str) -> bool {
         && !key.starts_with("DYLD_")
         && !value.is_empty()
         && value.len() <= 4096
-        && !value.chars().any(|char| char == '\n' || char == '\r' || char == '\0')
+        && !value
+            .chars()
+            .any(|char| char == '\n' || char == '\r' || char == '\0')
 }
 
 #[cfg(test)]
@@ -1494,7 +1536,8 @@ mod tests {
         raw.extend_from_slice(&[0u8; 1024]);
         let mut encoded = Vec::new();
         {
-            let mut encoder = flate2::write::GzEncoder::new(&mut encoded, flate2::Compression::default());
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut encoded, flate2::Compression::default());
             encoder.write_all(&raw).unwrap();
             encoder.finish().unwrap();
         }
@@ -1516,7 +1559,8 @@ mod tests {
         }
         let mut encoded = Vec::new();
         {
-            let mut encoder = flate2::write::GzEncoder::new(&mut encoded, flate2::Compression::default());
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut encoded, flate2::Compression::default());
             encoder.write_all(&raw).unwrap();
             encoder.finish().unwrap();
         }
@@ -1577,7 +1621,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_ne!(
-                fs::metadata(&done.binary_path).unwrap().permissions().mode() & 0o111,
+                fs::metadata(&done.binary_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
                 0
             );
         }
@@ -1599,7 +1647,9 @@ mod tests {
         };
         assert_eq!(error.code, "RUNTIME_INSTALL_CHECKSUM_MISMATCH");
         let root = home.path().join("runtimes/managed/bad_hash");
-        let leftovers = fs::read_dir(&root).map(|entries| entries.count()).unwrap_or(0);
+        let leftovers = fs::read_dir(&root)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
         assert_eq!(leftovers, 0, "staging must not remain");
     }
 
@@ -1643,7 +1693,12 @@ mod tests {
         };
         assert_eq!(error.code, "RUNTIME_INSTALL_EXTRACT_REJECTED");
         assert!(!home.path().join("escape.txt").exists());
-        assert!(!home.path().join("runtimes/managed/zip_slip/escape.txt").exists());
+        assert!(
+            !home
+                .path()
+                .join("runtimes/managed/zip_slip/escape.txt")
+                .exists()
+        );
 
         let tar = slip_targz(b"../escape.txt", b"nope");
         let url = serve(tar.clone());
@@ -1652,7 +1707,12 @@ mod tests {
             panic!("tar slip should fail");
         };
         assert_eq!(error.code, "RUNTIME_INSTALL_EXTRACT_REJECTED");
-        assert!(!home.path().join("runtimes/managed/tar_slip/escape.txt").exists());
+        assert!(
+            !home
+                .path()
+                .join("runtimes/managed/tar_slip/escape.txt")
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -1710,5 +1770,49 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing.code, "RUNTIME_INSTALL_PREREQ_MISSING");
         assert_eq!(missing.missing_tool, Some("npm"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_keeps_companion_executable_bits_without_setuid() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("bundle.zip");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let stored = zip::CompressionMethod::Stored;
+            let executable = zip::write::SimpleFileOptions::default()
+                .compression_method(stored)
+                .unix_permissions(0o100755);
+            writer
+                .start_file("localharness_external", executable)
+                .unwrap();
+            writer.write_all(b"companion").unwrap();
+            let plain = zip::write::SimpleFileOptions::default()
+                .compression_method(stored)
+                .unix_permissions(0o100644);
+            writer.start_file("readme.txt", plain).unwrap();
+            writer.write_all(b"note").unwrap();
+            let setuid = zip::write::SimpleFileOptions::default()
+                .compression_method(stored)
+                .unix_permissions(0o104755);
+            writer.start_file("setuid-bin", setuid).unwrap();
+            writer.write_all(b"nope").unwrap();
+            writer.finish().unwrap();
+        }
+        fs::write(&payload, cursor.into_inner()).unwrap();
+        let staging = dir.path().join("out");
+        fs::create_dir(&staging).unwrap();
+        unpack_zip(&payload, &staging).unwrap();
+        let mode = |name: &str| {
+            fs::metadata(staging.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+        };
+        assert_eq!(mode("localharness_external") & 0o7777, 0o755);
+        assert_eq!(mode("readme.txt") & 0o7777, 0o644);
+        assert_eq!(mode("setuid-bin") & 0o7777, 0o755);
     }
 }

@@ -1,8 +1,6 @@
 //! Host-specific managed install plans projected from the official ACP registry.
 //! Download URLs stay inside Core. The desktop only receives [`ManagedInstallSummary`].
-use peer_protocol::runtime_manifest::{
-    ManagedInstallKind, ManagedInstallSummary, RuntimeManifest,
-};
+use peer_protocol::runtime_manifest::{ManagedInstallKind, ManagedInstallSummary, RuntimeManifest};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -82,9 +80,9 @@ impl RuntimeInstallPlan {
 
     pub(crate) fn launch_args(&self) -> &[String] {
         match &self.kind {
-            PlanKind::Binary { args, .. } | PlanKind::Npm { args, .. } | PlanKind::Uvx { args, .. } => {
-                args
-            }
+            PlanKind::Binary { args, .. }
+            | PlanKind::Npm { args, .. }
+            | PlanKind::Uvx { args, .. } => args,
         }
     }
 
@@ -149,15 +147,18 @@ pub(crate) fn plan_for(manifest_id: &str, platform: &str) -> Option<RuntimeInsta
     {
         return Some(RuntimeInstallPlan {
             manifest_id: manifest_id.to_owned(),
-            version: package_version(native.package).unwrap_or("latest").to_owned(),
+            version: package_version(native.package)
+                .unwrap_or("latest")
+                .to_owned(),
             kind: PlanKind::Npm {
                 package: native.package.to_owned(),
                 bin: Some(native.bin.to_owned()),
                 args: Vec::new(),
                 env: BTreeMap::new(),
             },
-            website: registry_agent(&registry_id(manifest_id).unwrap_or_default())
-                .and_then(|agent| https_url(agent.website.as_deref().or(agent.repository.as_deref()))),
+            website: registry_agent(&registry_id(manifest_id).unwrap_or_default()).and_then(
+                |agent| https_url(agent.website.as_deref().or(agent.repository.as_deref())),
+            ),
             manual_command: Some(native.manual.to_owned()),
         });
     }
@@ -298,12 +299,12 @@ fn package_version(spec: &str) -> Option<&str> {
 }
 
 fn package_bin_guess(spec: &str) -> Option<String> {
-    let name = spec
-        .split_once("==")
-        .map(|(name, _)| name)
-        .unwrap_or(spec);
+    let name = spec.split_once("==").map(|(name, _)| name).unwrap_or(spec);
     let name = if let Some(scoped) = name.strip_prefix('@') {
-        scoped.split_once('@').map(|(name, _)| name).unwrap_or(scoped)
+        scoped
+            .split_once('@')
+            .map(|(name, _)| name)
+            .unwrap_or(scoped)
     } else {
         name.split_once('@').map(|(name, _)| name).unwrap_or(name)
     };
@@ -429,7 +430,11 @@ mod tests {
         let mut count = 0;
         for manifest in ManifestCatalog::list() {
             if matches!(manifest.id.as_str(), "peer" | "custom_acp") {
-                assert!(plan_for(&manifest.id, "darwin-aarch64").is_none(), "{}", manifest.id);
+                assert!(
+                    plan_for(&manifest.id, "darwin-aarch64").is_none(),
+                    "{}",
+                    manifest.id
+                );
                 continue;
             }
             count += 1;
@@ -445,8 +450,13 @@ mod tests {
     #[test]
     fn native_clis_prefer_npm_and_antigravity_is_a_verified_binary() {
         let codex = plan_for("codex", "darwin-aarch64").unwrap();
-        assert!(matches!(codex.kind, PlanKind::Npm { ref package, .. } if package == "@openai/codex"));
-        assert_eq!(codex.manual_command.as_deref(), Some("npm install -g @openai/codex"));
+        assert!(
+            matches!(codex.kind, PlanKind::Npm { ref package, .. } if package == "@openai/codex")
+        );
+        assert_eq!(
+            codex.manual_command.as_deref(),
+            Some("npm install -g @openai/codex")
+        );
         let antigravity = plan_for("antigravity_acp", "darwin-aarch64").unwrap();
         match antigravity.kind {
             PlanKind::Binary {
@@ -463,8 +473,16 @@ mod tests {
         }
         assert_eq!(antigravity.version, "1.5.2");
         assert!(antigravity.manual_command.is_none());
+        let pi = plan_for("pi", "darwin-aarch64").unwrap();
+        assert!(matches!(
+            pi.kind,
+            PlanKind::Npm { ref package, bin: Some(ref name), .. }
+                if package == "pi-acp@0.0.35" && name == "pi-acp"
+        ));
         let fast = plan_for("fast_agent", "darwin-aarch64").unwrap();
-        assert!(matches!(fast.kind, PlanKind::Uvx { ref package, .. } if package.contains("fast-agent-acp")));
+        assert!(
+            matches!(fast.kind, PlanKind::Uvx { ref package, .. } if package.contains("fast-agent-acp"))
+        );
         assert!(plan_for("peer", "darwin-aarch64").is_none());
         assert!(plan_for("custom_acp", "darwin-aarch64").is_none());
     }
@@ -482,9 +500,9 @@ mod tests {
             } => {
                 archive_url.starts_with("https://")
                     && !cmd.is_empty()
-                    && sha256
-                        .as_ref()
-                        .is_none_or(|value| value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()))
+                    && sha256.as_ref().is_none_or(|value| {
+                        value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+                    })
             }
             PlanKind::Npm { package, .. } | PlanKind::Uvx { package, .. } => !package.is_empty(),
         }

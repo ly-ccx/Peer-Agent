@@ -39,7 +39,7 @@ test('catalog and setup form render an additional engine from its manifest', asy
     assert.match(editor, /Executable/);
     assert.match(editor, /ACP launch arguments/);
     assert.match(editor, /Idle release threshold/);
-    const { ManagedInstallOffer, ManagedInstallAction, ManagedInstallSteps } = await vite.ssrLoadModule('/renderer/src/settings/managedInstallWizard.tsx');
+    const { ManagedInstallOffer, ManagedInstallAction, ManagedInstallSteps, installStepStates, formatInstallAmount } = await vite.ssrLoadModule('/renderer/src/settings/managedInstallWizard.tsx');
     const offer = renderToStaticMarkup(createElement(ManagedInstallOffer, {
       install: { supported: true, kind: 'binary', version: '1.5.2', website: 'https://antigravity.google/docs/ide/extensions' },
       zh: true, busy: false, checking: false, manualOpen: false, onProbe() {},
@@ -53,7 +53,48 @@ test('catalog and setup form render an additional engine from its manifest', asy
     assert.match(offer, /将从官方源下载并隔离部署（v1\.5\.2/);
     assert.match(action, /一键安装并接入/);
     assert.match(progress, /12\.4 \/ 28\.0 MB · 44%/);
-    assert.doesNotMatch(`${offer}${action}${progress}`, /agy_acp_server\.par|#[0-9a-f]{3,8}|blue/i);
+    assert.equal(formatInstallAmount({ downloadedBytes: 524288 }, true), '已下载 0.5 MB');
+    assert.doesNotMatch(formatInstallAmount({ downloadedBytes: 524288 }, true), /\/ .*MB/);
+    const unknown = renderToStaticMarkup(createElement(ManagedInstallSteps, {
+      zh: true, failed: false, cached: false, probing: false,
+      progress: { operationId: 'op', manifestId: 'antigravity_acp', phase: 'downloading', downloadedBytes: 524288 },
+    }));
+    assert.match(unknown, /已下载 0\.5 MB/);
+    assert.match(unknown, /is-indeterminate/);
+    assert.doesNotMatch(unknown, /\/ .*MB/);
+    assert.doesNotMatch(unknown, /M5 12h14/);
+    const timedOut = installStepStates({
+      phase: 'done', failed: false, cached: false, probing: false,
+      probe: { diagnostic: 'runtime_probe_timeout' },
+    });
+    assert.deepEqual(timedOut, ['done', 'done', 'failed', 'pending']);
+    assert.equal(timedOut.includes('active'), false);
+    const blocked = installStepStates({
+      phase: 'failed', phaseBeforeFailure: 'extracting', failed: true, cached: false, probing: false,
+    });
+    assert.deepEqual(blocked, ['done', 'failed', 'pending', 'pending']);
+    const signedInPending = installStepStates({
+      phase: 'done', failed: false, cached: false, probing: false,
+      probe: { protocol: 'acp_stdio', diagnostic: 'runtime_acp_auth_required' },
+    });
+    assert.deepEqual(signedInPending, ['done', 'done', 'done', 'pending']);
+    assert.equal(signedInPending.includes('failed'), false);
+    assert.equal(signedInPending.includes('active'), false);
+    const signedInWithoutProtocol = installStepStates({
+      phase: 'done', failed: false, cached: false, probing: false,
+      probe: { diagnostic: 'runtime_auth_required' },
+    });
+    assert.deepEqual(signedInWithoutProtocol, ['done', 'done', 'pending', 'pending']);
+    assert.equal(signedInWithoutProtocol.includes('failed'), false);
+    assert.equal(signedInWithoutProtocol.includes('active'), false);
+    const login = renderToStaticMarkup(createElement(ManagedInstallSteps, {
+      zh: true, failed: false, cached: false, probing: false,
+      progress: { operationId: 'op', manifestId: 'antigravity_acp', phase: 'done' },
+      probe: { protocol: 'acp_stdio', diagnostic: 'runtime_acp_auth_required', version: '1.5.27' },
+    }));
+    assert.match(login, /acp_stdio · 待登录/);
+    assert.doesNotMatch(login, /握手未完成/);
+    assert.doesNotMatch(`${offer}${action}${progress}${unknown}`, /agy_acp_server\.par|#[0-9a-f]{3,8}|blue/i);
   } finally {
     await vite.close();
   }

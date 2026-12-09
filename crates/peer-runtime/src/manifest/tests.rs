@@ -95,6 +95,15 @@ fn official_registry_is_deduped_and_does_not_treat_npx_as_installed() {
     assert_eq!(listed[listed.len() - 1].id, "custom_acp");
     let copilot = ManifestCatalog::get("github_copilot_cli").unwrap();
     assert_eq!(copilot.discovery.binary_names, ["copilot"]);
+    let pi = ManifestCatalog::get("pi").unwrap();
+    assert_eq!(pi.discovery.binary_names, ["pi-acp"]);
+    assert!(
+        pi.discovery
+            .install_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("pi-acp")
+    );
     assert!(
         copilot
             .discovery

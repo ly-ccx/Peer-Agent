@@ -259,18 +259,48 @@ async fn observe_instance(
             .to_str()
             .filter(|path| !contains_secret(path))
             .map(str::to_owned);
-        let version = probe_version(
+        let probed = probe_version(
             manifest,
             &launch,
             dir.path(),
             &instance.instance.settings.launch_args,
         )
-        .await?;
-        observed.version = Some(version.clone());
+        .await;
+        // ACP engines such as Google Antigravity print a build banner instead of
+        // a semver, and a cold interpreter can outlast a short `--version` budget.
+        // Those two failures must not skip the real initialize handshake.
+        let soft_version_failure = probed.as_ref().err().copied().filter(|code| {
+            kind == RuntimeKind::Acp
+                && matches!(*code, "runtime_invalid_version" | "runtime_probe_timeout")
+        });
+        if let Err(code) = &probed
+            && soft_version_failure.is_none()
+        {
+            return Err(*code);
+        }
+        if let Ok(version) = &probed {
+            observed.version = Some(version.clone());
+        }
         if kind == RuntimeKind::Acp {
             let args = acp_args(instance, &launch);
             let mut client =
                 GenericAcpClientDriver::connect(manifest, &launch, &args, dir.path(), true).await?;
+            let version = match probed {
+                Ok(version) => version,
+                Err(_) => match client
+                    .agent_version()
+                    .or_else(|| installed_release_version(executable_path, &manifest.id))
+                    .or_else(|| managed_manifest_version(manifest))
+                {
+                    Some(version) => version,
+                    None => {
+                        let error = soft_version_failure.unwrap_or("runtime_invalid_version");
+                        let _ = client.stop().await;
+                        return Err(error);
+                    }
+                },
+            };
+            observed.version = Some(version.clone());
             let verified = acp_policy_matches(manifest, &client, &version);
             observed.protocol = Some("acp_stdio".into());
             let mut capabilities = client.capabilities(manifest, verified);
@@ -312,6 +342,7 @@ async fn observe_instance(
             }
             return Ok(None);
         }
+        let version = probed?;
         match kind {
             RuntimeKind::ClaudeCode => {
                 claude::verify_version(&version)?;
@@ -411,6 +442,41 @@ async fn observe_instance(
         routing_models,
     };
     (result, admission, outcome.ok().flatten())
+}
+
+pub(super) fn bounded_release(reported: &str) -> Option<String> {
+    let token = reported.split_whitespace().next()?;
+    let token = token.strip_prefix('v').unwrap_or(token);
+    (token.len() <= 48
+        && token.contains('.')
+        && !contains_secret(token)
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)))
+    .then(|| token.to_owned())
+}
+
+fn installed_release_version(program: &Path, manifest_id: &str) -> Option<String> {
+    let mut dir = program.parent()?;
+    for _ in 0..8 {
+        if let Some(version) = marker_release(&dir.join(".peer-installed.json"), manifest_id) {
+            return Some(version);
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+fn marker_release(path: &Path, manifest_id: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if value.get("manifestId").and_then(|item| item.as_str()) != Some(manifest_id) {
+        return None;
+    }
+    bounded_release(value.get("version").and_then(|item| item.as_str())?)
+}
+
+fn managed_manifest_version(manifest: &RuntimeManifest) -> Option<String> {
+    bounded_release(manifest.managed_install.as_ref()?.version.as_deref()?)
 }
 
 pub(super) fn acp_args<'a>(
@@ -663,5 +729,91 @@ mod tests {
             frozen.instance.settings.launch_args.clear();
             assert_eq!(acp_args(&frozen, &windows_launch), ["acp"]);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_probe {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const NON_SEMVER_BANNER: &str = r#"#!/usr/bin/env python3
+import json
+import sys
+
+if sys.argv[1:] == ["--version"]:
+    print("Built on Fri Nov 20 2026 Build ID: 19f39bff-1111-2222-3333-444444444444")
+    raise SystemExit(0)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    frame = json.loads(line)
+    if frame.get("method") == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": frame["id"],
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "fixture", "version": "2.4.5"},
+                "agentCapabilities": {"loadSession": True},
+            },
+        }), flush=True)
+    elif "id" in frame:
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": frame["id"],
+            "error": {"code": -32601, "message": "unsupported"},
+        }), flush=True)
+"#;
+
+    #[tokio::test]
+    async fn non_semver_version_banner_still_completes_acp_initialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agy-fixture");
+        fs::write(&binary, NON_SEMVER_BANNER).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest = ManifestCatalog::get("opencode").unwrap();
+        let mut instance = crate::manifest::preset(manifest);
+        instance.settings.binary_path = Some(binary.to_string_lossy().into_owned());
+        let frozen = FrozenRuntimeInstance {
+            revision: 1,
+            instance,
+        };
+        let result = probe_instance(&frozen).await;
+        assert_eq!(result.observed.protocol.as_deref(), Some("acp_stdio"));
+        assert!(result.observed.capabilities.is_some());
+        assert_eq!(result.observed.version.as_deref(), Some("2.4.5"));
+        assert_ne!(
+            result.observed.diagnostic.as_deref(),
+            Some("runtime_invalid_version")
+        );
+        assert_ne!(
+            result.observed.diagnostic.as_deref(),
+            Some("runtime_probe_timeout")
+        );
+    }
+
+    #[test]
+    fn managed_marker_supplies_a_release_when_the_binary_has_no_semver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity_acp").join("1.5.2");
+        fs::create_dir_all(&root).unwrap();
+        let binary = root.join("agy_acp_server.par");
+        fs::write(&binary, "banner").unwrap();
+        fs::write(
+            root.join(".peer-installed.json"),
+            r#"{"manifestId":"antigravity_acp","version":"1.5.2","binaryPath":"/managed/agy","launchArgs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_release_version(&binary, "antigravity_acp").as_deref(),
+            Some("1.5.2")
+        );
+        assert_eq!(installed_release_version(&binary, "opencode"), None);
+        assert_eq!(
+            bounded_release("Built on Fri Nov 20 Build ID: 19f39bff"),
+            None
+        );
     }
 }
