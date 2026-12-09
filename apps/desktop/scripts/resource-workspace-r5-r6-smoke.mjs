@@ -115,12 +115,19 @@ try {
   await browseDirectory();
   await row('item-69.txt').waitFor(); await shot('03-directory-restored'); report.checks.push('R5-03 expanded directory branches persist and recover through the real host without opening the selected file');
 
-  for (const name of ['safe.html', 'safe.svg']) { await open(`./${name}`); await body().locator('.source-line').first().waitFor();
-    assert.equal(await body().locator('iframe,webview,object,img,script').count(), 0); assert.equal(externalRequests, 0); }
+  await open('./safe.html');
+  const sandbox = body().locator('iframe[data-peer-html-preview="sandbox"]');
+  await sandbox.waitFor();
+  assert.equal(await sandbox.getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(await sandbox.getAttribute('referrerpolicy'), 'no-referrer');
+  assert.equal(await body().locator('webview,object').count(), 0);
+  assert.equal(externalRequests, 0);
+  await open('./safe.svg'); await body().locator('.source-line').first().waitFor();
+  assert.equal(await body().locator('iframe,webview,object,img,script').count(), 0); assert.equal(externalRequests, 0);
   await open('./remote.md'); await body().getByRole('button', { name: /打开外部图片/ }).waitFor();
   assert.equal(await body().locator('img,script').count(), 0); assert.equal(externalRequests, 0); await shot('04-static-markdown');
   await open('./huge.txt'); await until(() => body().locator('[data-source-line]').count(), count => count === 4000, 'bounded source');
-  assert.ok((await active().innerText()).includes('50001')); report.checks.push('R6 local HTML/SVG never execute or request embeds; Markdown remote image is explicit; 50,001-line source bounded to 4,000 rows');
+  assert.ok((await active().innerText()).includes('50001')); report.checks.push('R6 local HTML renders in the zero-privilege sandbox without requesting embeds; SVG stays inert source; Markdown remote image is explicit; 50,001-line source bounded to 4,000 rows');
 
   await open('./pixel.png'); const image = body().locator('img.resource-raster-image'); await until(() => image.evaluate(el => el.complete && el.naturalWidth > 0), Boolean, 'native image decode');
   await body().getByRole('button', { name: '放大图片', exact: true }).click(); assert.ok((await body().innerText()).includes('125%'));

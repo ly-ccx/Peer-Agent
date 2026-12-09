@@ -13,6 +13,7 @@ import { useObservedDocument } from './useObservedDocument';
 import { clientApi } from '../clientApi';
 import { useResourceRead } from '../ui/resources/useResourceState';
 import { DocumentPreviewContext } from '../chat/components/markdown/DocumentPreviewContext';
+import { HtmlDocumentPreview } from './file-preview/HtmlDocumentPreview';
 import { MarkdownDocument } from './file-preview/MarkdownDocument';
 import { SourceViewer } from './file-preview/SourceViewer';
 import { DiffViewer } from './file-preview/DiffViewer';
@@ -122,7 +123,7 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
       sourceContent={tab.mode === 'source' && loaded?.media === 'text' ? loaded.content : undefined} /> : null}
     <div ref={reading.ref} onScrollCapture={event => {
       if (event.target === event.currentTarget || (event.target instanceof HTMLElement && event.target.matches('[data-document-horizontal-scroll]'))) reading.onScroll();
-    }} className="resource-document-body" aria-busy={busy}
+    }} className="resource-document-body" data-html-preview={kind === 'html' && tab.mode === 'preview' ? 'true' : undefined} aria-busy={busy}
       id={`${modeId}-panel`} role="tabpanel" aria-labelledby={`${modeId}-tab-${tab.mode}`}>
       <div className="resource-document-sheet">
         <ResourceDocumentMetadata key={identity} path={path} relativePath={external ? undefined : relativePath} external={external}
@@ -164,6 +165,8 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
             ? <RasterImageView dataUrl={loaded.dataUrl ?? ''} name={path.split(/[\\/]/).pop() ?? ''} isZh={isZh} onReady={reading.restore} onRetry={() => void document.reload()} />
             : <DocumentPreviewContext.Provider value={nested}>{kind === 'markdown' && tab.mode === 'preview'
               ? <MarkdownDocument isZh={isZh} content={loaded.content ?? ''} emptyLabel={isZh ? '文档为空。' : 'The document is empty.'} copyLabel={isZh ? '复制' : 'Copy'} copiedLabel={isZh ? '已复制' : 'Copied'} />
+              : kind === 'html' && tab.mode === 'preview'
+              ? <HtmlDocumentPreview isZh={isZh} path={path} content={loaded.content ?? ''} />
               : <SourceViewer isZh={isZh} content={kind === 'json' && tab.mode === 'preview' ? formattedJson ?? loaded.content ?? '' : loaded.content ?? ''} language={highlightLanguageForPath(path)} emptyLabel={isZh ? '文件为空。' : 'The file is empty.'} />}</DocumentPreviewContext.Provider>
             : !failure && !document.error ? <ResourceReadState active={active} title={isZh ? '正在读取文件' : 'Reading file'}
               detail={isZh ? '正在核对文件来源与内容。' : 'Checking the file source and content.'} /> : null}
