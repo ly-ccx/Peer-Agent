@@ -240,16 +240,24 @@ class UsageReadEntry {
           if (previous) results.set(groupId, { ...previous, snapshot: { ...previous.snapshot,
             l3: { ...previous.snapshot.l3, freshness: 'stale' },
             l4: { ...previous.snapshot.l4, vendor: previous.snapshot.l4.vendor && { ...previous.snapshot.l4.vendor, freshness: 'stale' } },
+            quotaChannels: previous.snapshot.quotaChannels?.map(entry => ({ ...entry, freshness: 'stale', refreshFailure: status })),
           } });
         }
         if (!reading) {
           this.pending.delete(groupId);
-          const resets = [channel?.snapshot.l3.windows, channel?.snapshot.l3.vendor?.windows].flatMap(windows =>
-            windows?.flatMap(item => {
-              const window = (item.window ?? item) as { reset?: string; resetsAt?: string };
-              const reset = timestamp(window.reset ?? window.resetsAt);
+          const observed = channel ?? results.get(groupId);
+          const resets = [
+            ...[observed?.snapshot.l3.windows, observed?.snapshot.l3.vendor?.windows].flatMap(windows =>
+              windows?.flatMap(item => {
+                const window = (item.window ?? item) as { reset?: string; resetsAt?: string };
+                const reset = timestamp(window.reset ?? window.resetsAt);
+                return Number.isFinite(reset) ? [reset] : [];
+              }) ?? []),
+            ...observed?.snapshot.quotaChannels?.flatMap(entry => entry.windows.flatMap(window => {
+              const reset = timestamp(window.resetsAt ?? window.reset);
               return Number.isFinite(reset) ? [reset] : [];
-            }) ?? []);
+            })) ?? [],
+          ];
           this.targetExpiry.set(groupId, Math.min(at + (channelFailed(outcome) ? failureTtl : cacheTtl), ...resets));
         }
         publishChannels(results, outcomes);

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
-import type { LlmProviderConfigView, UnifiedUsageSnapshot } from '@peer-agent/protocol';
+import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageQuotaChannel, UsageQuotaWindow } from '@peer-agent/protocol';
 import {
-  groupQuotaEntriesByChannel, presentQuotaChannel, stripChannelPrefix,
+  formatResetCountdown, groupQuotaEntriesByChannel, presentQuotaChannel, stripChannelPrefix,
 } from './groupQuotaEntriesByChannel.ts';
 import type { ChannelUsage } from './usageQuotaModel.ts';
 
@@ -49,14 +49,14 @@ test('OpenCode Go time windows collapse to one card at the minimum remaining per
   const view = presentQuotaChannel(card, zh, 'zh-CN', now);
   assert.deepEqual(view.rows.map(row => row.label), ['5h 窗口', '每周窗口', '每月窗口']);
   assert.equal(view.metricText, '80%');
-  assert.equal(view.summary, '额度充足 · 3 个窗口均健康');
+  assert.equal(view.summary, '额度充足 · 20小时后重置');
 });
 
 test('full OpenCode windows use the full-window summary', () => {
   const card = groupQuotaEntriesByChannel([channel('opencode-go', 'OpenCode Go', snapshot([
     windowRow('5h', 100, hours(5)), windowRow('weekly', 100, hours(48)), windowRow('monthly', 100, hours(400)),
   ]))], { now }).cards[0]!;
-  assert.equal(presentQuotaChannel(card, zh, 'zh-CN', now).summary, '额度充足 · 3 个周期窗口满额');
+  assert.equal(presentQuotaChannel(card, zh, 'zh-CN', now).summary, '额度充足 · 5小时后重置');
 });
 
 test('GLM pools collapse to one card and drop the repeated channel prefix', () => {
@@ -69,7 +69,7 @@ test('GLM pools collapse to one card and drop the repeated channel prefix', () =
   assert.equal(card.metric.kind === 'percent' && card.metric.value, 85);
   assert.deepEqual(view.rows.map(row => row.label), ['glm-5', 'MCP / 扩展池']);
   assert.equal(view.rows.some(row => row.label.includes(`${name} ·`) || row.label.endsWith('...')), false);
-  assert.equal(view.summary, '额度充足 · 2 个子池均健康');
+  assert.equal(view.summary, '额度充足 · 3小时 30分钟后重置');
   assert.equal(stripChannelPrefix(name, `${name} · glm-5`), 'glm-5');
 });
 
@@ -92,9 +92,9 @@ test('Codex keeps each window reset and sorts the exhausted channel first', () =
   assert.equal(week?.resetAt, weeklyReset);
   assert.notEqual(five?.resetAt, week?.resetAt);
   const view = presentQuotaChannel(cards[0]!, zh, 'zh-CN', now);
-  assert.equal(view.summary, '受限于 5h 窗口 · 2h 14m 后恢复');
-  assert.equal(view.rows.find(row => row.label === '5h 窗口')?.resetText, '2h 14m');
-  assert.equal(view.rows.find(row => row.label === '每周窗口')?.resetText, '2d 20h');
+  assert.equal(view.summary, '受限于 5h 窗口 · 2小时 14分钟后重置');
+  assert.equal(view.rows.find(row => row.label === '5h 窗口')?.resetText, '2小时 14分');
+  assert.equal(view.rows.find(row => row.label === '每周窗口')?.resetText, '2天 20小时');
 });
 
 test('a 5h window does not display a reset copied from the weekly window', () => {
@@ -130,16 +130,16 @@ test('overview preview keeps the bottleneck when a channel has more than four su
   const rows = ['pool-a', 'pool-b', 'pool-c', 'pool-d', 'pool-e'].map((name, index) => windowRow(name, index === 4 ? 0 : 90 - index));
   const card = groupQuotaEntriesByChannel([channel('wide', 'Wide', snapshot(rows))], { now }).cards[0]!;
   assert.equal(card.subItems.length, 5);
-  assert.equal(card.preview.length, 3);
-  assert.equal(card.hiddenCount, 2);
+  assert.equal(card.preview.length, 4);
+  assert.equal(card.hiddenCount, 1);
   assert.equal(card.preview.some(item => item.bottleneck && item.remainingPct === 0), true);
   const overview = presentQuotaChannel(card, zh, 'zh-CN', now, false);
   const drilled = presentQuotaChannel(card, zh, 'zh-CN', now, true);
-  assert.equal(overview.rows.length, 3);
-  assert.equal(overview.hiddenCount, 2);
+  assert.equal(overview.rows.length, 4);
+  assert.equal(overview.hiddenCount, 1);
   assert.equal(drilled.rows.length, 5);
   assert.equal(drilled.hiddenCount, 0);
-  assert.match(zh('projectAgent.usageQuota.moreWindows', { count: overview.hiddenCount }), /\+2/);
+  assert.match(zh('projectAgent.usageQuota.moreWindows', { count: overview.hiddenCount }), /\+1 更多窗口/);
 });
 
 test('empty, loading, and refresh-failed projections degrade without inventing quotas', () => {
@@ -167,4 +167,199 @@ test('warn and danger summaries follow the shortfall thresholds', () => {
   ]), { channelId: 'codex' })], { now }).cards[0]!;
   assert.equal(danger.tone, 'danger');
   assert.equal(presentQuotaChannel(danger, zh, 'zh-CN', now).summary, '受限于 5h 窗口 · 额度已耗尽');
+});
+
+function quotaWindow(partial: UsageQuotaWindow): UsageQuotaWindow {
+  return { available: true, ...partial };
+}
+
+function quotaCard(groupId: string, name: string, entry: UsageQuotaChannel, extra: Partial<LlmProviderConfigView> = {}) {
+  return channel(groupId, name, { ...snapshot([]), quotaChannels: [entry] }, extra);
+}
+
+test('formatResetCountdown writes Chinese sentences and compact English units', () => {
+  assert.equal(formatResetCountdown(hours(30), now, 'zh-CN', 'full'), '1天 6小时后重置');
+  assert.equal(formatResetCountdown(hours(4 + 57 / 60), now, 'zh-CN', 'full'), '4小时 57分钟后重置');
+  assert.equal(formatResetCountdown(hours(28 / 60), now, 'zh-CN', 'full'), '28分钟后重置');
+  assert.equal(formatResetCountdown(hours(30), now, 'zh-CN', 'compact'), '1天 6小时');
+  assert.equal(formatResetCountdown(hours(4 + 57 / 60), now, 'zh-CN', 'compact'), '4小时 57分');
+  assert.equal(formatResetCountdown(hours(40), now, 'en', 'full'), 'Resets in 1d 16h');
+  assert.equal(formatResetCountdown(hours(4 + 57 / 60), now, 'en', 'compact'), '4h 57m');
+});
+
+test('quota channels name GLM and Grok windows and keep a healthy reset', () => {
+  const glm = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('glm', 'GLM Coding Plan', {
+    channelId: 'glm-coding-plan-cn', sourceKind: 'provider', planTier: 'Max', freshness: 'fresh',
+    windows: [
+      quotaWindow({ id: 'glm-0', kind: 'rolling_5h', remainingPercent: 72, resetsAt: hours(6) }),
+      quotaWindow({ id: 'glm-1', kind: 'weekly', remainingPercent: 40, resetsAt: hours(24 * 6 + 1) }),
+    ],
+  })]).cards[0]!, zh, 'zh-CN', now);
+  assert.equal(glm.rows.map(row => row.label).join('|'), '5h 窗口|每周窗口');
+  assert.match(glm.summary, /后重置/);
+  assert.equal(groupQuotaEntriesByChannel([quotaCard('glm', 'GLM Coding Plan', {
+    channelId: 'glm-coding-plan-cn', sourceKind: 'provider', planTier: 'Max', freshness: 'fresh',
+    windows: [quotaWindow({ id: 'glm-0', kind: 'rolling_5h', remainingPercent: 72, resetsAt: hours(6) })],
+  })]).cards[0]?.planTier, 'Max');
+  assert.doesNotMatch(glm.rows.map(row => row.label).join(' '), /glm-0|子池/);
+  const grok = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('grok', 'Grok', {
+    channelId: 'grok', sourceKind: 'provider', freshness: 'fresh',
+    windows: [quotaWindow({ id: 'weekly', kind: 'weekly', label: 'weekly', remainingPercent: 64, resetsAt: hours(40) })],
+  })], { now }).cards[0]!, zh, 'zh-CN', now);
+  assert.equal(grok.rows[0]?.label, '每周窗口');
+  assert.match(grok.summary, /额度充足 · .+后重置/);
+});
+
+test('ChatGPT credits soften a spent weekly window, and a spent window without credits stays red', () => {
+  const withCredits = groupQuotaEntriesByChannel([quotaCard('chatgpt', 'ChatGPT 订阅', {
+    channelId: 'openai', sourceKind: 'provider', planTier: 'Pro', freshness: 'fresh',
+    credits: { hasCredits: true, unlimited: false, balance: 4739, resetTokensRemaining: 2 },
+    windows: [quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 0, resetsAt: hours(30) })],
+  }, { authMethod: 'oauth_chatgpt', channelId: 'openai' })]).cards[0]!;
+  const view = presentQuotaChannel(withCredits, zh, 'zh-CN', now);
+  assert.equal(withCredits.tone, 'warn');
+  assert.equal(withCredits.planTier, 'Pro');
+  assert.match(view.summary, /每周已用完 · 仍有 4,739 积分可用/);
+  assert.match(view.summary, /后重置/);
+  assert.equal(view.navSummary, '周已用完 · 4,739 积分');
+  assert.equal(view.credits?.value, '4,739');
+  assert.match(view.credits?.detail ?? '', /可重置速率限制 2 次/);
+  const spent = groupQuotaEntriesByChannel([quotaCard('chatgpt', 'ChatGPT 订阅', {
+    channelId: 'openai', sourceKind: 'provider', planTier: 'Pro', freshness: 'fresh',
+    windows: [quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 0, resetsAt: hours(30) })],
+  })]).cards[0]!;
+  assert.equal(spent.tone, 'danger');
+  assert.match(presentQuotaChannel(spent, zh, 'zh-CN', now).summary, /受限于 每周窗口/);
+});
+
+test('Cursor, Antigravity, and OpenCode Go keep every pool on the overview card', () => {
+  const cursor = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('cursor', 'Cursor', {
+    channelId: 'cursor', sourceKind: 'runtime', planTier: 'Ultra', freshness: 'fresh',
+    windows: [
+      quotaWindow({ id: 'cursor-models', kind: 'model_pool', label: 'Cursor Models', remainingPercent: 80, resetsAt: hours(10) }),
+      quotaWindow({ id: 'other-models', kind: 'model_pool', label: 'Other Models', remainingPercent: 6, resetsAt: hours(10) }),
+      quotaWindow({ id: '30d', kind: 'monthly', remainingPercent: 90, resetsAt: hours(200) }),
+    ],
+  })]).cards[0]!, zh, 'zh-CN', now);
+  assert.equal(cursor.rows.map(row => row.label).join('|'), 'Cursor Models|Other Models|30 天');
+  assert.equal(cursor.hiddenCount, 0);
+  const anti = groupQuotaEntriesByChannel([quotaCard('anti', 'Antigravity', {
+    channelId: 'antigravity', sourceKind: 'runtime', freshness: 'fresh',
+    windows: ['Gemini 周', 'Gemini 5h', 'Claude/GPT 周', 'Claude/GPT 5h'].map((label, index) => quotaWindow({
+      id: `bucket-${index}`, kind: 'model_pool', label, remainingPercent: 50 + index, resetsAt: hours(12),
+    })),
+  })]).cards[0]!;
+  const antiView = presentQuotaChannel(anti, zh, 'zh-CN', now);
+  assert.equal(antiView.hiddenCount, 0);
+  assert.equal(antiView.rows.length, 4);
+  assert.deepEqual(antiView.rows.map(row => row.label), ['Gemini 周', 'Gemini 5h', 'Claude/GPT 周', 'Claude/GPT 5h']);
+  const open = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('go', 'OpenCode Go', {
+    channelId: 'opencode-go', sourceKind: 'provider', freshness: 'fresh',
+    windows: [
+      quotaWindow({ id: '5h', kind: 'rolling_5h', remainingPercent: 91, resetsAt: hours(4) }),
+      quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 70, resetsAt: hours(20) }),
+      quotaWindow({ id: 'monthly', kind: 'monthly', remainingPercent: 88, resetsAt: hours(200) }),
+    ],
+  })]).cards[0]!, zh, 'zh-CN', now);
+  assert.deepEqual(open.rows.map(row => row.label), ['5h 窗口', '每周窗口', '每月窗口']);
+});
+
+test('pure balances drop the duplicate row and keep an unlabeled currency honest', () => {
+  const deepseek = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('deepseek', 'DeepSeek', {
+    channelId: 'deepseek', sourceKind: 'provider', freshness: 'fresh', windows: [],
+    balances: [{ currency: 'CNY', total: '764.46', paid: '700.00', granted: '64.46' }],
+  })]).cards[0]!, zh, 'zh-CN', now);
+  assert.equal(deepseek.metricText, '¥764.46');
+  assert.match(deepseek.summary, /充值 ¥700\.00 · 赠送 ¥64\.46/);
+  assert.equal(deepseek.rows.length, 0);
+  const moonshot = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('moonshot', 'Moonshot', {
+    channelId: 'moonshot', sourceKind: 'provider', freshness: 'fresh', windows: [],
+    balances: [{ total: '12.50', currencyMissing: true }],
+  })]).cards[0]!, zh, 'zh-CN', now);
+  assert.equal(moonshot.summary, '币种未标注');
+  assert.doesNotMatch(moonshot.metricText, /[¥$]/);
+  assert.equal(moonshot.rows.length, 0);
+});
+
+test('stale cache stays visible and an unavailable engine leaves the active grid', () => {
+  const stale = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('grok', 'Grok', {
+    channelId: 'grok', sourceKind: 'provider', freshness: 'stale', refreshFailure: 'auth_expired',
+    windows: [quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 64, resetsAt: hours(40) })],
+  })]).cards[0]!, zh, 'zh-CN', now);
+  assert.equal(stale.staleNote, '显示缓存 · 刷新失败');
+  assert.equal(stale.staleTitle, '凭证已过期，请重新登录');
+  const cards = groupQuotaEntriesByChannel([
+    quotaCard('claude', 'Claude Code', {
+      channelId: 'claude-code', sourceKind: 'runtime', freshness: 'unavailable', refreshFailure: 'not_logged_in', windows: [],
+    }),
+    quotaCard('grok', 'Grok', {
+      channelId: 'grok', sourceKind: 'provider', freshness: 'fresh',
+      windows: [quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 64, resetsAt: hours(40) })],
+    }),
+  ]).cards;
+  assert.equal(cards.filter(card => card.freshness !== 'unavailable').length, 1);
+  const offline = cards.find(card => card.channelId === 'claude-code');
+  assert.equal(offline?.tone, 'muted');
+  assert.equal(presentQuotaChannel(offline!, zh, 'zh-CN', now).navSummary, '未登录');
+});
+
+test('an unavailable window and a credits window never become a fake pool', () => {
+  const card = groupQuotaEntriesByChannel([quotaCard('openai', 'ChatGPT 订阅', {
+    channelId: 'openai', sourceKind: 'provider', freshness: 'fresh',
+    windows: [
+      quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 55, resetsAt: hours(20) }),
+      { id: 'primary_window', kind: 'rolling_5h', available: false, label: 'glm-0' },
+      { id: 'credits', kind: 'session', label: 'credits', remainingPercent: 0 },
+    ],
+  })]).cards[0]!;
+  const view = presentQuotaChannel(card, zh, 'zh-CN', now, true);
+  assert.equal(card.tone, 'ok');
+  assert.equal(card.metric.kind === 'percent' && card.metric.value, 55);
+  assert.equal(view.rows.some(row => row.valueText === '暂不可用'), true);
+  assert.equal(view.rows.some(row => /glm-0|credits|子池/.test(row.label)), false);
+});
+
+test('runtime cards dedupe by channel and a ChatGPT subscription hides the local Codex engine', () => {
+  const runtime = { ...snapshot([]), quotaChannels: [
+    { channelId: 'cursor', sourceKind: 'runtime' as const, freshness: 'fresh' as const, windows: [quotaWindow({ id: '30d', kind: 'monthly' as const, remainingPercent: 80, resetsAt: hours(10) })] },
+    { channelId: 'codex', sourceKind: 'runtime' as const, freshness: 'fresh' as const, windows: [quotaWindow({ id: 'weekly', kind: 'weekly' as const, remainingPercent: 10, resetsAt: hours(10) })] },
+  ] };
+  const cards = groupQuotaEntriesByChannel([
+    quotaCard('cursor', 'Cursor', { channelId: 'cursor', sourceKind: 'provider', freshness: 'fresh', planTier: 'Ultra', windows: [quotaWindow({ id: 'models', kind: 'model_pool', label: 'Cursor Models', remainingPercent: 40, resetsAt: hours(10) })] }),
+    quotaCard('chatgpt', 'ChatGPT 订阅', { channelId: 'openai', sourceKind: 'provider', freshness: 'fresh', windows: [quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 20, resetsAt: hours(10) })] }, { authMethod: 'oauth_chatgpt', channelId: 'openai' }),
+  ], { now, runtimeSnapshot: runtime }).cards;
+  assert.equal(cards.filter(card => card.channelId === 'cursor').length, 1);
+  assert.equal(cards.some(card => card.channelId === 'codex'), false);
+  assert.equal(cards.find(card => card.channelId === 'cursor')?.planTier, 'Ultra');
+});
+
+test('two provider accounts with the same channel id both stay visible', () => {
+  const cards = groupQuotaEntriesByChannel([
+    quotaCard('deepseek-work', 'DeepSeek 工作', {
+      channelId: 'deepseek', sourceKind: 'provider', freshness: 'fresh', windows: [],
+      balances: [{ currency: 'CNY', total: '10.00' }],
+    }),
+    quotaCard('deepseek-personal', 'DeepSeek 个人', {
+      channelId: 'deepseek', sourceKind: 'provider', freshness: 'fresh', windows: [],
+      balances: [{ currency: 'CNY', total: '20.00' }],
+    }),
+  ], {
+    now,
+    runtimeSnapshot: { ...snapshot([]), quotaChannels: [{
+      channelId: 'deepseek', sourceKind: 'runtime', freshness: 'fresh', windows: [],
+      balances: [{ currency: 'CNY', total: '99.00' }],
+    }] },
+  }).cards;
+  assert.deepEqual(cards.map(card => card.id), ['deepseek-work', 'deepseek-personal']);
+  assert.equal(cards.filter(card => card.channelId === 'deepseek').length, 2);
+});
+
+test('english presentation uses the same credits and countdown words', () => {
+  const view = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('chatgpt', 'ChatGPT', {
+    channelId: 'openai', sourceKind: 'provider', planTier: 'Pro', freshness: 'fresh',
+    credits: { hasCredits: true, unlimited: false, balance: 4739, resetTokensRemaining: 2 },
+    windows: [quotaWindow({ id: 'weekly', kind: 'weekly', remainingPercent: 0, resetsAt: hours(30) })],
+  })]).cards[0]!, createI18n('en').t, 'en', now);
+  assert.match(view.summary, /Weekly exhausted · 4,739 credits left/);
+  assert.match(view.summary, /Resets in 1d 6h/);
 });

@@ -67,6 +67,7 @@ export function ProviderUsagePanel({ provider, groupId, zh, budgets, usage }: {
   const view = budgets.views[groupId];
   const gemini = provider.channelId === 'google-ai' && provider.authMethod === 'api_key';
   return <AccountUsageDetails groupId={groupId} accountIdentity={accountUsageViewIdentity(provider)}
+    providerName={provider.name} channelId={provider.channelId}
     quota={usage.quota} loading={usage.loading} zh={zh} onRefresh={usage.refresh}
     budget={gemini || provider.spendBudget || view?.localBudget
       ? <ChannelSpendBudget groupId={groupId} selectedGroup={groupId} onSelectGroup={() => {}} gemini={gemini}
