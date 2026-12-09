@@ -160,6 +160,40 @@
 .security-pairing-info { display: grid; gap: 6px; flex: 1 1 240px; }
 .security-qr { display: block; max-inline-size: 100%; height: auto; flex: 0 0 auto; }
 
+.security-download {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: var(--ui-radius-control);
+  background: var(--paper-sunken);
+}
+.security-download-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.security-download-title { color: var(--graphite-base); font-size: 12.5px; font-weight: 620; }
+.security-download-copy p { margin: 0; }
+.security-download-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.security-download-url {
+  font-family: var(--ui-font-mono, monospace);
+  font-size: 11px;
+  color: var(--graphite-soft);
+  background: var(--control-fill);
+  padding: 4px 8px;
+  border-radius: var(--ui-radius-chip);
+  overflow-wrap: anywhere;
+}
+
 @container (width < 540px) {
   .security-row { grid-template-columns: 1fr; }
   .security-row-action { justify-content: flex-start; }

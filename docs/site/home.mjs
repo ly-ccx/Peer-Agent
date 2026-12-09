@@ -1,4 +1,5 @@
 import { desktopScenarios, stories, t } from './copy.mjs';
+import { androidApkUrl } from './mobile-download.mjs';
 import { currentLanguage, onLanguage } from './site.mjs';
 
 let activeStage = 'desktop';
@@ -234,3 +235,17 @@ onLanguage(() => {
   renderStage();
   renderStory();
 });
+
+async function applyAndroidDownload() {
+  const link = document.getElementById('download-android');
+  if (!(link instanceof HTMLAnchorElement)) return;
+  try {
+    const response = await fetch('./changelog-data/manifest.json');
+    if (!response.ok) return;
+    link.href = androidApkUrl(await response.json());
+  } catch {
+    // The anchor already points at the releases index.
+  }
+}
+
+void applyAndroidDownload();

@@ -4,6 +4,8 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { RemoteAccessConfigPatch, RemoteAccessConfirmation, RemoteAccessDevice, RemoteAccessStatus } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
+import { MOBILE_APP_DOWNLOAD_URL, mobileDownloadAffordances } from '../app/components/settings/mobileDownload';
+import { MobileDownloadView } from '../app/components/settings/mobileDownloadView';
 import { pairingQr, remainingPairingTime } from '../app/components/settings/pairingQr';
 import { Switch } from '../ui/boolean-controls/Switch';
 import { PeerIcon } from '../ui/icons';
@@ -318,6 +320,8 @@ function MobileRemotePopover({ i18n, panelRef, triggerRef, remote, onOpenSetting
   const [relayEdit, setRelayEdit] = useState(false);
   const [relayDraft, setRelayDraft] = useState('');
   const [pairingRequested, setPairingRequested] = useState(false);
+  const [downloadOrigin, setDownloadOrigin] = useState<'connect' | 'pair' | null>(null);
+  const downloadOpen = downloadOrigin !== null;
   const autoKey = useRef('');
   const {
     status, devices, readFailed, feedback, busy, pairing, now, acceptedId, dismissedIds,
@@ -360,11 +364,12 @@ function MobileRemotePopover({ i18n, panelRef, triggerRef, remote, onOpenSetting
       const left = `${next.left}px`;
       const top = `${next.top}px`;
       const width = `${next.width}px`;
-      if (panel.style.left === left && panel.style.top === top && panel.style.width === width) return;
-      panel.style.left = left;
-      panel.style.top = top;
-      panel.style.width = width;
-      panel.dataset.placed = 'true';
+      if (panel.style.left !== left || panel.style.top !== top || panel.style.width !== width) {
+        panel.style.left = left;
+        panel.style.top = top;
+        panel.style.width = width;
+      }
+      if (panel.dataset.placed !== 'true') panel.dataset.placed = 'true';
     };
     place();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
@@ -374,7 +379,7 @@ function MobileRemotePopover({ i18n, panelRef, triggerRef, remote, onOpenSetting
       observer?.disconnect();
       window.removeEventListener('resize', place);
     };
-  }, [panelRef, triggerRef, showPair, pending, relayEdit, devices, readFailed, feedback, livePair]);
+  }, [panelRef, triggerRef, showPair, pending, relayEdit, devices, readFailed, feedback, livePair, downloadOpen]);
 
   function selectLan() {
     setRelayEdit(false);
@@ -398,6 +403,15 @@ function MobileRemotePopover({ i18n, panelRef, triggerRef, remote, onOpenSetting
 
   const relaySelected = Boolean(status?.relayUrl);
   const lanSelected = Boolean(status && !status.relayUrl && status.directEndpoints.length === 0);
+  const downloadPhase = downloadOpen ? 'download' : status?.enabled === true ? 'connect' : status ? 'off' : 'loading';
+  const downloadAffordance = mobileDownloadAffordances(downloadPhase);
+  if (downloadAffordance.view === 'download') {
+    return <div ref={panelRef} className="mobile-remote-popover motion-enter-rise" data-placed="false" role="dialog" aria-labelledby={titleId} aria-busy={busy}>
+      <MobileDownloadView i18n={i18n} backToPairing={downloadOrigin === 'pair'} titleId={titleId}
+        onBack={() => setDownloadOrigin(null)}
+        onOpen={() => { void clientApi.openBrowserExternal(MOBILE_APP_DOWNLOAD_URL); }} />
+    </div>;
+  }
   return <div ref={panelRef} className="mobile-remote-popover motion-enter-rise" data-placed="false" role="dialog" aria-labelledby={titleId} aria-busy={busy}>
     <div className="mobile-remote-head">
       <div className="mobile-remote-identity">
@@ -498,6 +512,9 @@ function MobileRemotePopover({ i18n, panelRef, triggerRef, remote, onOpenSetting
         <li className="mobile-remote-point"><PeerIcon name="shieldCheck" size={13} />{t('mobileRemote.offE2ee')}</li>
       </ul>
       <div className="mobile-remote-actions">
+        {downloadAffordance.cardDownload === 1 && <button type="button" className="mobile-remote-ghost" onClick={() => setDownloadOrigin('connect')}>
+          <PeerIcon name="download" size={13} /><span>{t('mobileRemote.downloadApp')}</span>
+        </button>}
         <button type="button" className="mobile-remote-primary" disabled={busy} onClick={() => void enableAndPair()}>{t('mobileRemote.enableAndPair')}</button>
       </div>
     </section>}
@@ -505,7 +522,11 @@ function MobileRemotePopover({ i18n, panelRef, triggerRef, remote, onOpenSetting
       <button type="button" className="mobile-remote-link" onClick={onOpenSettings}>
         <span>{t('mobileRemote.fullSettings')}</span><PeerIcon name="arrowRight" size={12} />
       </button>
-      <span className="mobile-remote-e2ee"><PeerIcon name="shieldCheck" size={12} />{t('mobileRemote.e2ee')}</span>
+      {downloadAffordance.footerDownload === 1
+        ? <button type="button" className="mobile-remote-link is-end" onClick={() => setDownloadOrigin('pair')}>
+          <PeerIcon name="download" size={12} /><span>{t('mobileRemote.downloadApp')}</span>
+        </button>
+        : <span className="mobile-remote-e2ee"><PeerIcon name="shieldCheck" size={12} />{t('mobileRemote.e2ee')}</span>}
     </div>
   </div>;
 }

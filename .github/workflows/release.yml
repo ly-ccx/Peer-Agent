@@ -12,7 +12,10 @@
 #   build-cli → 构建 CLI 归档（peer + peer-credential-helper 同目录），
 #               当前矩阵：darwin-arm64（macos-15）+ linux-x64（ubuntu-latest）。
 #               关键失败阻断整个 Release。
-#   release   → 单个 job 下载 Desktop + CLI 产物，一次性创建/更新同一个 GitHub Release。
+#   build-android → 与 build 并行构建 Android APK。配置了正式 keystore secrets
+#               时 assembleRelease，否则 assembleDebug（可安装到 Android 9+）。
+#               产物 Peer-Mobile-<version>-android.apk。
+#   release   → 单个 job 下载 Desktop + CLI + Android 产物，一次性创建/更新同一个 GitHub Release。
 #
 # 为什么拆分：mac、win、linux 三个 matrix job 若各自 --publish 到同一 tag，会并发
 #   抢建 Release，导致同一 tag 出现多个 Release、产物被劈开（electron-builder
@@ -274,6 +277,129 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  # ── Android APK 一等发布。工具链与 mobile-android.yml 相同（cargo-ndk、API 28、
+  #    NDK 28.2.13676358、peer-mobile-bindgen）。正式 keystore 四个 secrets 都存在
+  #    时签 release；否则产出可直接安装的 debug APK。──
+  build-android:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Stamp version from tag
+        shell: bash
+        run: node scripts/stamp-version.mjs "${{ needs.meta.outputs.version }}"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-android-api28
+          cache-on-failure: true
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Rust API 28 libraries and Kotlin bindings
+        env:
+          NDK_VERSION: '28.2.13676358'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          cargo install --locked --version 4.1.2 cargo-ndk
+          cargo build --locked -p peer-mobile-ffi --features bindgen
+          ffi=apps/mobile-android/ffi/src/main
+          mkdir -p "$ffi/kotlin" "$ffi/jniLibs"
+          cargo ndk --target arm64-v8a --target x86_64 --platform 28 --output-dir "$ffi/jniLibs" \
+            build --locked --release -p peer-mobile-ffi
+          target/debug/peer-mobile-bindgen generate --library target/debug/libpeer_mobile_ffi.so \
+            --language kotlin --config crates/peer-mobile-ffi/uniffi.toml --no-format --out-dir "$ffi/kotlin"
+
+      - name: Assemble the Android APK
+        working-directory: apps/mobile-android
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PEER_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./gradlew --stop >/dev/null 2>&1 || true
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            export PEER_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            export PEER_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            export PEER_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            export PEER_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+            variant=release
+          else
+            echo "Android release keystore secrets are unset; building the installable debug APK."
+            variant=debug
+          fi
+          ./gradlew :ffi:assembleRelease
+          mkdir -p app/libs
+          cp ffi/build/outputs/aar/ffi-release.aar app/libs/peer-mobile-ffi.aar
+          for abi in arm64-v8a x86_64; do
+            unzip -t app/libs/peer-mobile-ffi.aar "jni/$abi/libpeer_mobile_ffi.so"
+          done
+          if [[ "$variant" == release ]]; then
+            ./gradlew :app:assembleRelease
+            apk=app/build/outputs/apk/release/app-release.apk
+          else
+            ./gradlew :app:assembleDebug
+            apk=app/build/outputs/apk/debug/app-debug.apk
+          fi
+          test -s "$apk"
+          mkdir -p "$GITHUB_WORKSPACE/android-dist"
+          cp "$apk" "$GITHUB_WORKSPACE/android-dist/Peer-Mobile-${PEER_VERSION}-android.apk"
+
+      - name: Verify the Android APK
+        shell: bash
+        env:
+          PEER_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk="$GITHUB_WORKSPACE/android-dist/Peer-Mobile-${PEER_VERSION}-android.apk"
+          test -s "$apk"
+          for entry in \
+            "lib/arm64-v8a/libpeer_mobile_ffi.so" \
+            "lib/arm64-v8a/libjnidispatch.so" \
+            "lib/x86_64/libpeer_mobile_ffi.so" \
+            "lib/x86_64/libjnidispatch.so"
+          do
+            unzip -t "$apk" "$entry"
+          done
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-android
+          path: android-dist/Peer-Mobile-${{ needs.meta.outputs.version }}-android.apk
+          if-no-files-found: error
+          retention-days: 5
+
   # ── CLI 一等发布：peer + peer-credential-helper 同归档 ──
   # 当前矩阵：macos-15 → peer-darwin-arm64.tar.gz
   #           ubuntu-latest → peer-linux-x64.tar.gz
@@ -393,7 +519,7 @@ jobs:
 
   # ── 单 job 集中发布：下载所有平台产物，一次性写入同一个 Release ──
   release:
-    needs: [meta, build, build-cli]
+    needs: [meta, build, build-cli, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (release notes source)
@@ -433,6 +559,7 @@ jobs:
           win_exes=(release-assets/Peer-Agent-Setup-*.exe)
           test "${#win_exes[@]}" -ge 1
           test -f release-assets/latest.yml -o -f release-assets/beta.yml
+          test -f "release-assets/Peer-Mobile-${{ needs.meta.outputs.version }}-android.apk"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
