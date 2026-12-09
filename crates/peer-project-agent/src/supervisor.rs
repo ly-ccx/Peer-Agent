@@ -839,6 +839,70 @@ fn canonical_model_selection_snapshot(worker_raw: &Value, resolved_at: &str) -> 
     })
 }
 
+fn placeholder_model_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default")
+}
+
+fn is_placeholder_provider(value: &str) -> bool {
+    placeholder_model_name(value) || value.eq_ignore_ascii_case("native")
+}
+
+/// A slot the dispatcher did not choose. `{ modelProviderId: "m-1" }` is explicit
+/// even without a model id; `"default"` plus a native provider is not.
+fn worker_slot_is_unspecified(raw: &Value) -> bool {
+    if let Some(text) = raw.as_str() {
+        return placeholder_model_name(text);
+    }
+    if !raw.is_object() {
+        return true;
+    }
+    let model = raw["modelId"].as_str().unwrap_or("").trim();
+    if !placeholder_model_name(model) {
+        return false;
+    }
+    let provider = raw["modelProviderId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            raw["providerId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+    provider.is_none_or(is_placeholder_provider)
+}
+
+/// Peer dispatches with no override used to freeze the placeholder `"default"`.
+/// Persist the same role resolution the episode loads when nothing is frozen.
+fn resolved_dispatch_worker_selection(
+    home: &Path,
+    read_only: bool,
+    peer: bool,
+    profile_policy: Option<&Value>,
+    explicit: &Value,
+) -> Value {
+    if !peer || !worker_slot_is_unspecified(explicit) {
+        return explicit.clone();
+    }
+    peer_runtime::model_catalog::resolve_role_model(
+        home,
+        if read_only {
+            "explorer"
+        } else {
+            "session_worker"
+        },
+        profile_policy,
+        None,
+        None,
+        None,
+        false,
+    )
+    .map(|selection| selection.selection)
+    .unwrap_or_else(|_| explicit.clone())
+}
+
 fn plan_approval_required(policy: &str, read_only: bool) -> bool {
     match policy {
         "always" => true,
@@ -2803,13 +2867,18 @@ impl SessionSupervisor {
         } else {
             "accepted"
         };
-        let model_selection = canonical_model_selection_snapshot(
-            selection
-                .model_selection
-                .as_ref()
-                .unwrap_or(&req.worker_model_selection),
-            &at,
+        let explicit_worker = selection
+            .model_selection
+            .as_ref()
+            .unwrap_or(&req.worker_model_selection);
+        let resolved_worker = resolved_dispatch_worker_selection(
+            &self.data_home,
+            req.read_only,
+            selection.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer,
+            profile.as_ref().and_then(|item| item.model_policy.as_ref()),
+            explicit_worker,
         );
+        let model_selection = canonical_model_selection_snapshot(&resolved_worker, &at);
         let declared_caps: Vec<String> = {
             let mut seen = HashSet::new();
             req.required_capabilities
@@ -3231,6 +3300,55 @@ impl SessionSupervisor {
         Ok(())
     }
 
+    /// When spawn could not resolve a catalog, record the model object that
+    /// actually started the Worker. A family-only mock is left untouched.
+    fn record_launched_worker_model(
+        &self,
+        plan: &mut Value,
+        model: &NativeModel,
+    ) -> Result<(), ProjectError> {
+        if !worker_slot_is_unspecified(&plan["delegationOrigin"]["modelSelection"]["worker"]) {
+            return Ok(());
+        }
+        let provider_id = model.provider_id();
+        let model_id = model.model_id();
+        if provider_id.is_empty()
+            || provider_id == model.provider()
+            || placeholder_model_name(model_id)
+        {
+            return Ok(());
+        }
+        let mut raw = json!({
+            "providerId": provider_id,
+            "modelProviderId": provider_id,
+            "modelId": model_id,
+            "family": model.provider(),
+        });
+        if let Some(effort) = model
+            .reasoning_effort()
+            .filter(|effort| !placeholder_model_name(effort))
+        {
+            raw["reasoningEffort"] = json!(effort);
+        }
+        let slot = normalize_model_selection_slot(&raw);
+        let plan_id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+            .to_owned();
+        let _guard = self.transition_lock()?;
+        let mut latest = self.read_plan(&plan_id)?;
+        let current = &latest["delegationOrigin"]["modelSelection"]["worker"];
+        if !worker_slot_is_unspecified(current) {
+            plan["delegationOrigin"]["modelSelection"]["worker"] = current.clone();
+            return Ok(());
+        }
+        latest["delegationOrigin"]["modelSelection"]["worker"] = slot.clone();
+        latest["updatedAt"] = json!(now_iso());
+        self.write_plan(&latest)?;
+        plan["delegationOrigin"]["modelSelection"]["worker"] = slot;
+        Ok(())
+    }
+
     /// Execute one delegated session episode via the existing native `NativeSessionHost`
     /// Execute one delegated session episode via the unified native runtime
     /// (`NativeConversationRuntime` for native-spawned worker sessions, or
@@ -3324,7 +3442,7 @@ impl SessionSupervisor {
             .await
             .map_err(|_| ProjectError::code("SCHEDULER_CLOSED"))?;
 
-        let plan = {
+        let mut plan = {
             let _transition = self.transition_lock()?;
             if !owns_lease() {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -3458,6 +3576,7 @@ impl SessionSupervisor {
                 );
                 return Err(ProjectError::new("WORKSPACE_NOT_FOUND", detail));
             }
+            self.record_launched_worker_model(&mut plan, worker_model)?;
             // The session follows the Bot's current policy on every call. A
             // policy that cannot be read fails the session rather than falling
             // back to another level (ADR101 §2.3, §6.1, §6.3).
@@ -5871,6 +5990,140 @@ mod tests {
         let unresolved =
             json!({"modelSelection":canonical_model_selection_snapshot(&json!({}), "legacy")});
         assert!(frozen_worker_selection(&unresolved).is_none());
+    }
+
+    #[test]
+    fn unspecified_peer_worker_persists_the_resolved_role_model() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        fs::write(
+            home.join("llm-providers.json"),
+            json!({
+                "version": 2,
+                "channels": [{
+                    "id": "glm-coding-plan-cn",
+                    "name": "GLM",
+                    "provider": "openai",
+                    "providerType": "openai",
+                    "authMethod": "api_key",
+                    "apiKeyConfigured": true,
+                    "enabled": true
+                }],
+                "models": [{
+                    "id": "glm-5-4",
+                    "groupId": "glm-coding-plan-cn",
+                    "model": "glm-5.4",
+                    "isDefault": true,
+                    "enabled": true,
+                    "reasoningEffortLevels": ["low", "high"],
+                    "reasoningDefaultEffort": "high"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join("settings.json"),
+            json!({
+                "modelRouting": {
+                    "roles": {
+                        "session_worker": {
+                            "mode": "fixed",
+                            "modelProviderId": "glm-5-4",
+                            "reasoningEffort": "high"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ws = home.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let profiles = BotProfileStore::new(home);
+        let (mut prof, _) = profiles
+            .create(&CreateBotProfile {
+                workspace_id: "ws-311",
+                display_name: "Main Bot",
+                managed: false,
+                agent_conversation_id: "conv-parent",
+                avatar_salt: "",
+            })
+            .unwrap();
+        prof.runtime_binding = Some(peer_protocol::runtime_harness::RuntimeBinding::default());
+        profiles.save(prof).unwrap();
+        let sup = SessionSupervisor::new(home, Some(2));
+        let spawn = |title: &str, selection: Value| {
+            sup.spawn_session(
+                SpawnSessionRequest {
+                    workspace_id: "ws-311".into(),
+                    workspace_path: ws.clone(),
+                    parent_conversation_id: "conv-parent".into(),
+                    anchor_message_ids: vec!["input-1".into()],
+                    input_id: "1".into(),
+                    surface: "desktop".into(),
+                    title: title.into(),
+                    brief: "Use the real model".into(),
+                    kind: "code".into(),
+                    read_only: false,
+                    resource_tags: Vec::new(),
+                    required_capabilities: Vec::new(),
+                    success_criteria: vec![SpawnCriterion {
+                        id: Some("c1".into()),
+                        kind: "model_review".into(),
+                        description: "Done".into(),
+                        command: None,
+                        path: None,
+                        expect: None,
+                    }],
+                    priority: "normal".into(),
+                    depends_on: vec![],
+                    supersedes: None,
+                    objective_id: None,
+                    isolation: "none".into(),
+                    target_repo: None,
+                    base_ref: None,
+                    runtime_spec: None,
+                    worker_model_selection: selection,
+                },
+                true,
+            )
+            .unwrap()
+        };
+        let unspecified = spawn(
+            "placeholder",
+            json!({ "modelId": "default", "modelProviderId": "native" }),
+        );
+        let worker = &sup.read_plan(&unspecified.plan_id).unwrap()["delegationOrigin"]["modelSelection"]
+            ["worker"];
+        assert_eq!(worker["modelId"], "glm-5.4");
+        assert_ne!(worker["modelId"], "default");
+        assert_eq!(worker["modelProviderId"], "glm-5-4");
+        assert_eq!(worker["providerId"], "glm-coding-plan-cn");
+        assert_eq!(worker["reasoningEffort"], "high");
+        let projected =
+            crate::session_projection::get_session_projected(home, &unspecified.session_id, None)
+                .unwrap();
+        assert_eq!(
+            projected["origin"]["modelSelection"]["worker"]["modelId"],
+            "glm-5.4"
+        );
+        assert!(frozen_worker_selection(&projected["origin"]).is_some());
+
+        let explicit = spawn(
+            "explicit",
+            json!({
+                "providerId": "env",
+                "modelProviderId": "worker-config",
+                "modelId": "worker-model",
+                "reasoningEffort": "low",
+            }),
+        );
+        let kept = &sup.read_plan(&explicit.plan_id).unwrap()["delegationOrigin"]["modelSelection"]
+            ["worker"];
+        assert_eq!(kept["modelId"], "worker-model");
+        assert_eq!(kept["modelProviderId"], "worker-config");
+        assert_eq!(kept["reasoningEffort"], "low");
     }
 
     #[test]

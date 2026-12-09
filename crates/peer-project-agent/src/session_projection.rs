@@ -1847,6 +1847,132 @@ pub(crate) fn approval_runtime_identity<'a>(
     frozen_runtime_identity(plan)
 }
 
+fn placeholder_model_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default")
+}
+
+fn recorded_model_token(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !placeholder_model_name(text))
+        .map(str::to_owned)
+}
+
+struct RecordedWorkerModel {
+    model: String,
+    provider: Option<String>,
+    effort: Option<String>,
+}
+
+fn recorded_provider(value: &Value) -> Option<String> {
+    recorded_model_token(value).filter(|id| !id.eq_ignore_ascii_case("native"))
+}
+
+fn model_from_conversation(meta: &Value) -> Option<RecordedWorkerModel> {
+    let attribution = &meta["runtimeExecution"]["attribution"];
+    let model = recorded_model_token(&meta["model"])
+        .or_else(|| recorded_model_token(&attribution["model"]))?;
+    Some(RecordedWorkerModel {
+        model,
+        provider: recorded_provider(&meta["modelProviderId"])
+            .or_else(|| recorded_provider(&attribution["modelProviderId"])),
+        effort: recorded_model_token(&meta["effort"]),
+    })
+}
+
+fn model_from_admission(origin: &Map<String, Value>) -> Option<RecordedWorkerModel> {
+    let identity = origin.get("runtimeAdmission")?.get("identity")?;
+    Some(RecordedWorkerModel {
+        model: recorded_model_token(&identity["model"])?,
+        provider: recorded_provider(&identity["modelProviderId"]),
+        effort: recorded_model_token(&identity["effort"]),
+    })
+}
+
+fn worker_model_needs_fact(selection: Option<&Value>) -> bool {
+    let Some(worker) = selection.and_then(|value| value.get("worker")) else {
+        return true;
+    };
+    if let Some(text) = worker.as_str() {
+        return placeholder_model_name(text);
+    }
+    worker
+        .get("modelId")
+        .and_then(Value::as_str)
+        .is_none_or(placeholder_model_name)
+}
+
+fn split_recorded_model(value: &str) -> (Option<&str>, &str) {
+    match value.rsplit_once("::") {
+        Some((provider, model))
+            if !placeholder_model_name(provider) && !placeholder_model_name(model) =>
+        {
+            (Some(provider), model)
+        }
+        _ => (None, value),
+    }
+}
+
+/// Historical plans can still say `worker.modelId = "default"`. The public
+/// snapshot borrows the bound conversation or admission identity and does not
+/// rewrite the plan file.
+fn hydrate_projected_worker_model(
+    origin: &mut Map<String, Value>,
+    index: Option<&peer_store::ConversationIndexSnapshot>,
+    conversation_ids: &[&str],
+) {
+    if !worker_model_needs_fact(origin.get("modelSelection")) {
+        return;
+    }
+    let fact = conversation_ids
+        .iter()
+        .find_map(|id| {
+            index
+                .and_then(|snapshot| snapshot.metadata(id))
+                .and_then(model_from_conversation)
+        })
+        .or_else(|| model_from_admission(origin));
+    let Some(fact) = fact else {
+        return;
+    };
+    let (_, model_id) = split_recorded_model(&fact.model);
+    if placeholder_model_name(model_id) {
+        return;
+    }
+    let model_id = model_id.to_owned();
+    let existing_effort = origin
+        .get("modelSelection")
+        .and_then(|selection| selection.get("worker"))
+        .and_then(|worker| worker.get("reasoningEffort"))
+        .and_then(recorded_model_token);
+    let mut slot = origin
+        .get("modelSelection")
+        .and_then(|selection| selection.get("worker"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    slot.insert("modelId".into(), json!(model_id));
+    if let Some(raw) = fact.provider.clone() {
+        let provider_id = split_recorded_model(&raw).0.unwrap_or(raw.as_str());
+        if !placeholder_model_name(provider_id) && !provider_id.eq_ignore_ascii_case("native") {
+            slot.insert("providerId".into(), json!(provider_id));
+        }
+        slot.insert("modelProviderId".into(), json!(raw));
+    }
+    if let Some(effort) = existing_effort.or(fact.effort) {
+        slot.insert("reasoningEffort".into(), json!(effort));
+    }
+    let selection = origin
+        .entry("modelSelection".to_owned())
+        .or_insert_with(|| json!({}));
+    if !selection.is_object() {
+        *selection = json!({});
+    }
+    selection["worker"] = Value::Object(slot);
+}
+
 fn project_session_value(
     supervisor: &SessionSupervisor,
     plan: &Value,
@@ -1972,6 +2098,16 @@ fn project_session_value(
         {
             *prompt = json!(brief);
         }
+        let mut conversation_ids = Vec::new();
+        if !summary.conversation_id.is_empty() {
+            conversation_ids.push(summary.conversation_id.as_str());
+        }
+        if let Some(plan_conversation) = opt_str(&plan["conversationId"])
+            && !conversation_ids.contains(&plan_conversation)
+        {
+            conversation_ids.push(plan_conversation);
+        }
+        hydrate_projected_worker_model(fields, index, &conversation_ids);
     }
     session.insert("origin".into(), public_origin);
     if let Some(binding) = session_delivery_binding(plan) {
@@ -3314,5 +3450,227 @@ mod tests {
             detail["report"]["contentSource"]["conversationId"],
             worker_id
         );
+    }
+
+    #[test]
+    fn projected_worker_model_replaces_default_from_execution_facts() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let ws_dir = dir.path().join("repo");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let reg = ProjectRegistry::new(home)
+            .register(&ws_dir.to_string_lossy(), None)
+            .unwrap();
+        let ws_id = reg.workspace_id;
+        let store = ConversationStore::new(home);
+        let parent = store
+            .create_project_conversation(
+                &NewProjectConversation {
+                    id: None,
+                    title: "Bot",
+                    workspace_id: &ws_id,
+                    workspace_path: Some(&reg.path),
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: "2026-12-09T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let parent_id = parent["id"].as_str().unwrap();
+
+        let write_plan = |plan_id: &str,
+                          session_id: &str,
+                          worker_id: &str,
+                          worker: Value,
+                          admission: Option<Value>| {
+            let plan_dir = home.join("goal-plans");
+            fs::create_dir_all(&plan_dir).unwrap();
+            let mut origin = json!({
+                "workspaceId": ws_id,
+                "sessionId": session_id,
+                "parentConversationId": parent_id,
+                "workerConversationId": worker_id,
+                "phase": "completed",
+                "modelSelection": { "worker": worker },
+            });
+            if let Some(identity) = admission {
+                origin["runtimeAdmission"] = json!({ "identity": identity });
+            }
+            let plan = json!({
+                "planId": plan_id,
+                "conversationId": worker_id,
+                "title": plan_id,
+                "goal": "Show the real model",
+                "status": "completed",
+                "createdAt": "2026-12-09T00:00:00.000Z",
+                "updatedAt": "2026-12-09T00:01:00.000Z",
+                "tasks": [{ "taskId": "task-1", "title": plan_id, "status": "completed", "evidenceRefs": [] }],
+                "delegationOrigin": origin,
+            });
+            fs::write(plan_dir.join(format!("{plan_id}.json")), plan.to_string()).unwrap();
+            let index = plan_dir.join("index.jsonl");
+            let mut lines = fs::read_to_string(&index).unwrap_or_default();
+            lines.push_str(&format!("{{\"planId\":\"{plan_id}\"}}\n"));
+            fs::write(index, lines).unwrap();
+        };
+        let placeholder = json!({
+            "providerId": "native",
+            "modelProviderId": "native",
+            "modelId": "default",
+            "family": "openai",
+        });
+
+        let modeled = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "modeled",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:01.000Z",
+                },
+                Some(&peer_store::ConversationModelSelection {
+                    provider_id: "glm-coding-plan-cn",
+                    model: "glm-5.4",
+                    effort: "high",
+                }),
+                None,
+            )
+            .unwrap();
+        let modeled_id = modeled["id"].as_str().unwrap().to_owned();
+        write_plan(
+            "plan-modeled",
+            "session-modeled",
+            &modeled_id,
+            placeholder.clone(),
+            None,
+        );
+        let modeled_detail = get_session_projected(home, "session-modeled", None).unwrap();
+        let modeled_worker = &modeled_detail["origin"]["modelSelection"]["worker"];
+        assert_eq!(modeled_worker["modelId"], "glm-5.4");
+        assert_eq!(modeled_worker["modelProviderId"], "glm-coding-plan-cn");
+        assert_eq!(modeled_worker["providerId"], "glm-coding-plan-cn");
+        assert_eq!(modeled_worker["reasoningEffort"], "high");
+        let stored_plan: Value = serde_json::from_str(
+            &fs::read_to_string(home.join("goal-plans/plan-modeled.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_plan["delegationOrigin"]["modelSelection"]["worker"]["modelId"],
+            "default"
+        );
+
+        let attributed = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "attributed",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:02.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let attributed_id = attributed["id"].as_str().unwrap().to_owned();
+        let index_path = home.join("conversations/index.jsonl");
+        let mut rewritten = String::new();
+        for line in fs::read_to_string(&index_path).unwrap().lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["id"] == attributed_id {
+                row["runtimeExecution"] = json!({
+                    "attribution": {
+                        "model": "glm-5.4",
+                        "modelProviderId": "glm-coding-plan-cn::glm-5.4",
+                    }
+                });
+            }
+            rewritten.push_str(&row.to_string());
+            rewritten.push('\n');
+        }
+        fs::write(&index_path, rewritten).unwrap();
+        write_plan(
+            "plan-attributed",
+            "session-attributed",
+            &attributed_id,
+            json!({ "modelId": "Default", "modelProviderId": "native" }),
+            None,
+        );
+        let attributed_worker = &get_session_projected(home, "session-attributed", None).unwrap()["origin"]
+            ["modelSelection"]["worker"];
+        assert_eq!(attributed_worker["modelId"], "glm-5.4");
+        assert_eq!(
+            attributed_worker["modelProviderId"],
+            "glm-coding-plan-cn::glm-5.4"
+        );
+        assert_eq!(attributed_worker["providerId"], "glm-coding-plan-cn");
+
+        let admitted = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "admitted",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:03.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let admitted_id = admitted["id"].as_str().unwrap().to_owned();
+        write_plan(
+            "plan-admitted",
+            "session-admitted",
+            &admitted_id,
+            placeholder,
+            Some(json!({
+                "model": "glm-5.4",
+                "modelProviderId": "glm-coding-plan-cn",
+                "effort": "high",
+            })),
+        );
+        let admitted_worker = &get_session_projected(home, "session-admitted", None).unwrap()["origin"]
+            ["modelSelection"]["worker"];
+        assert_eq!(admitted_worker["modelId"], "glm-5.4");
+        assert_eq!(admitted_worker["modelProviderId"], "glm-coding-plan-cn");
+        assert_eq!(admitted_worker["reasoningEffort"], "high");
+
+        let kept = store
+            .create_with_model(
+                &peer_store::NewConversation {
+                    title: "kept",
+                    workspace_path: Some(&reg.path),
+                    mode: "chat",
+                    created_at: "2026-12-09T00:00:04.000Z",
+                },
+                Some(&peer_store::ConversationModelSelection {
+                    provider_id: "other",
+                    model: "other-model",
+                    effort: "low",
+                }),
+                None,
+            )
+            .unwrap();
+        write_plan(
+            "plan-kept",
+            "session-kept",
+            kept["id"].as_str().unwrap(),
+            json!({
+                "providerId": "glm-coding-plan-cn",
+                "modelProviderId": "glm-coding-plan-cn",
+                "modelId": "glm-5.4",
+                "reasoningEffort": "high",
+            }),
+            None,
+        );
+        let kept_worker = &get_session_projected(home, "session-kept", None).unwrap()["origin"]["modelSelection"]
+            ["worker"];
+        assert_eq!(kept_worker["modelId"], "glm-5.4");
+        assert_eq!(kept_worker["reasoningEffort"], "high");
     }
 }

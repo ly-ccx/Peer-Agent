@@ -418,4 +418,15 @@ test('frozen worker selection carries only the recorded and recognized effort', 
   }
   assert.equal(read('legacy-model').modelLabel, 'legacy-model');
   assert.equal(read('legacy-model').modelEffort, undefined);
+  assert.equal(read('default').modelLabel, '');
+  assert.equal(read('Default').modelId, undefined);
+  const placeholder = read({ modelId: 'default', modelProviderId: 'native', reasoningEffort: 'default' });
+  assert.equal(placeholder.modelLabel, '');
+  assert.equal(placeholder.modelId, undefined);
+  assert.equal(placeholder.modelProviderId, undefined);
+  assert.equal(placeholder.modelEffort, 'default');
+  const glm = read({ modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn', reasoningEffort: 'high' });
+  assert.equal(glm.modelLabel, 'glm-5.4');
+  assert.equal(glm.modelId, 'glm-5.4');
+  assert.equal(glm.modelProviderId, 'glm-coding-plan-cn');
 });

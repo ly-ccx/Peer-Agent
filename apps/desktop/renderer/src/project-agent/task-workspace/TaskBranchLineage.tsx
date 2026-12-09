@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { WorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import { PeerIcon } from '../../ui/icons';
@@ -26,16 +27,19 @@ function childRepositoryName(target: string | undefined, workspace: string | und
   return child && !child.includes('/') ? child : undefined;
 }
 
-export function TaskBranchLineage({ binding, workspacePath, i18n, onOpen }: {
+export function TaskBranchLineage({ binding, workspacePath, i18n, onOpen, accessory }: {
   readonly binding?: WorkSessionDeliveryBinding;
   readonly workspacePath?: string;
   readonly i18n: I18nRuntime;
   readonly onOpen: () => void;
+  readonly accessory?: ReactNode;
 }) {
-  if (!binding) return null;
+  if (!binding) return accessory ? <div className="task-origin-bar">{accessory}</div> : null;
   const base = baseline(binding);
   const isolation = isolationLabel(binding, i18n);
-  if (!base && !binding.taskBranch && !isolation) return null;
+  if (!base && !binding.taskBranch && !isolation) {
+    return accessory ? <div className="task-origin-bar">{accessory}</div> : null;
+  }
   const repo = binding.repoKey && binding.repoKey !== '.'
     ? binding.repoKey : childRepositoryName(binding.targetWorkspacePath, workspacePath);
   return <div className="task-branch-lineage">
@@ -48,6 +52,7 @@ export function TaskBranchLineage({ binding, workspacePath, i18n, onOpen }: {
       {binding.taskBranch ? <bdi className="task-branch-lineage-ref">{binding.taskBranch}</bdi> : null}
       {isolation ? <span className="task-branch-lineage-isolation" data-separated={Boolean(repo || base || binding.taskBranch)}>{isolation}</span> : null}
     </button>
+    {accessory}
   </div>;
 }
 

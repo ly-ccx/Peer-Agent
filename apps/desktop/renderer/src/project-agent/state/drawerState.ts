@@ -488,16 +488,23 @@ export function briefFromMemories(items: readonly DrawerMemoryItem[]): string {
   return pinned?.text ?? '';
 }
 
+function isPlaceholderModelToken(value: string) {
+  return value.trim().toLowerCase() === 'default';
+}
+
 function readFrozenWorkerModel(selection: unknown): Pick<DrawerSession, 'modelLabel' | 'modelProviderId' | 'modelId' | 'modelEffort'> {
   const worker = (selection as { worker?: unknown } | null)?.worker;
   const record = worker && typeof worker === 'object' ? worker as Record<string, unknown> : {};
   const modelId = readString(record.modelId);
   const modelProviderId = readString(record.modelProviderId);
+  const usableId = isPlaceholderModelToken(modelId) ? '' : modelId;
+  const usableProvider = isPlaceholderModelToken(modelProviderId) || modelProviderId.toLowerCase() === 'native' ? '' : modelProviderId;
+  const usableLiteral = isPlaceholderModelToken(readString(worker)) ? '' : readString(worker);
   const modelEffort = record.reasoningEffort;
   return {
-    modelLabel: modelId || modelProviderId || readString(worker),
-    ...(modelId ? { modelId } : {}),
-    ...(modelProviderId ? { modelProviderId } : {}),
+    modelLabel: usableId || usableProvider || usableLiteral,
+    ...(usableId ? { modelId: usableId } : {}),
+    ...(usableProvider ? { modelProviderId: usableProvider } : {}),
     ...(isModelReasoningEffort(modelEffort) ? { modelEffort } : {}),
   };
 }
