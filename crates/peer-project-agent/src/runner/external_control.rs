@@ -546,9 +546,14 @@ fn error_code(error: &crate::matter::MatterError) -> &'static str {
 mod tests {
     use super::*;
     use crate::matter::{MatterService, admit_external_run, auto_submit_external};
-    use peer_runtime::CancellationToken;
     use peer_runtime::providers::ProviderCall;
-    use std::process::Command;
+    use peer_runtime::{
+        CancellationToken,
+        conversation_host::{DirectTurnOptions, NativeConversationRuntime},
+        model::ModelToolCall,
+        session_host::{LocalPermissionDecision, PermissionInput},
+    };
+    use std::{future::Future, pin::Pin, process::Command, sync::Mutex};
 
     const SCOPE: &str = "ws-adr159";
 
@@ -821,6 +826,232 @@ mod tests {
                     home.path(),
                 )
                 .is_ok()
+        );
+    }
+
+    struct Review {
+        decision: LocalPermissionDecision,
+        prompts: std::sync::Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl PermissionInput for Review {
+        fn supports_project_creation_review(&self) -> bool {
+            true
+        }
+
+        fn decide<'a>(
+            &'a mut self,
+            prompt: Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+            self.prompts.lock().unwrap().push(prompt);
+            let decision = self.decision;
+            Box::pin(async move { decision })
+        }
+    }
+
+    #[tokio::test]
+    async fn external_control_create_and_mail_pass_the_direct_turn_gate() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let recipient_dir = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let global = host.ensure_global_bot().unwrap();
+        host.ensure_lease(&global.workspace_id).unwrap();
+        let (recipient, _) = host
+            .bind_workspace(recipient_dir.path(), Some("Inbox"))
+            .unwrap();
+        let epoch = host
+            .coordination()
+            .lease_epoch(&global.workspace_id)
+            .unwrap();
+        let turn_epoch = epoch.clone();
+        let main = global.profile.agent_conversation_id.clone().unwrap();
+        let sandbox = home.path().join("global-workspace");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let sandbox = sandbox.canonicalize().unwrap();
+        let folder = outside.path().canonicalize().unwrap();
+        let steward = GlobalSteward {
+            supervisor: std::sync::Arc::clone(host.runner().supervisor()),
+            activities: std::sync::Arc::default(),
+            statuses: std::sync::Arc::default(),
+            coordination: std::sync::Arc::clone(host.coordination()),
+            epoch,
+            review_available: true,
+            routine_hooks: crate::routines::RoutineToolHooks::default(),
+            main_conversation_id: main.clone(),
+        };
+        let provider = ExternalControlProvider {
+            workspace_id: global.workspace_id.clone(),
+            conversation_id: main.clone(),
+            root: sandbox.clone(),
+            matter_id: None,
+            run_id: "run-global".into(),
+            is_global: true,
+            steward: Some(steward),
+        };
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            crate::verifier::delegated_access(home.path(), &global.workspace_id).unwrap(),
+        );
+        let allowlist = [GLOBAL_CREATE, MAIL].map(str::to_owned);
+        let create_args =
+            json!({"mode":"bind","folderPath":folder,"displayName":"Reviewed external"});
+        let bots = || host.registry().diagnostic_snapshot().unwrap().len();
+        let before = bots();
+
+        let prompts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut approval = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: std::sync::Arc::clone(&prompts),
+        };
+        let lease = || host.holds_lease(&global.workspace_id);
+        let cancel = CancellationToken::new();
+        let mut closed = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &global.workspace_id,
+                    workspace: &sandbox,
+                    conversation_id: &main,
+                    turn_id: "create-closed",
+                    host_epoch: &turn_epoch,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut approval,
+                None,
+                &cancel,
+                vec![Box::new(provider.clone())],
+            )
+            .await
+            .unwrap();
+        let refused = closed
+            .execute_with_id(
+                "create-closed".into(),
+                ModelToolCall {
+                    name: "peer_control_global_bot_create".into(),
+                    arguments: create_args.clone(),
+                    native_chat: None,
+                },
+            )
+            .await;
+        closed.finish().await.unwrap();
+        // ProjectWrite on a direct turn is rejected in resource admission while
+        // direct_global is false, before permission.rs can emit out_of_scope.
+        assert!(
+            matches!(refused, Err(error) if error.0 == "execution_resource_scope_denied"),
+            "missing direct_global must refuse before decide: {refused:?}"
+        );
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(bots(), before);
+
+        let mut project = provider.clone();
+        project.is_global = false;
+        project.steward = None;
+        let mut mismatched = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &global.workspace_id,
+                    workspace: &sandbox,
+                    conversation_id: &main,
+                    turn_id: "create-project",
+                    host_epoch: &turn_epoch,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut approval,
+                None,
+                &cancel,
+                vec![Box::new(project)],
+            )
+            .await
+            .unwrap();
+        mismatched.require_global_local_approval();
+        let scope = mismatched
+            .execute_with_id(
+                "create-project".into(),
+                ModelToolCall {
+                    name: "peer_control_global_bot_create".into(),
+                    arguments: create_args.clone(),
+                    native_chat: None,
+                },
+            )
+            .await
+            .unwrap();
+        mismatched.finish().await.unwrap();
+        assert_eq!(scope.result["error"]["code"], "runtime_scope_mismatch");
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(bots(), before);
+
+        let mut opened = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &global.workspace_id,
+                    workspace: &sandbox,
+                    conversation_id: &main,
+                    turn_id: "create-open",
+                    host_epoch: &turn_epoch,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut approval,
+                None,
+                &cancel,
+                vec![Box::new(provider.clone())],
+            )
+            .await
+            .unwrap();
+        opened.require_global_local_approval();
+        let created = opened
+            .execute_with_id(
+                "create-open".into(),
+                ModelToolCall {
+                    name: "peer_control_global_bot_create".into(),
+                    arguments: create_args,
+                    native_chat: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 1, "{:?}", created.result);
+        assert_eq!(created.result["output"]["ok"], true, "{:?}", created.result);
+        let workspace = created.result["output"]["workspaceId"].as_str().unwrap();
+        assert!(crate::is_uuid_v4(workspace));
+        assert_eq!(bots(), before + 1);
+        let mailed = opened
+            .execute_with_id(
+                "mail-open".into(),
+                ModelToolCall {
+                    name: "peer_control_inter_bot_mail".into(),
+                    arguments: json!({
+                        "recipientBotId": recipient.workspace_id,
+                        "mailKind": "status",
+                        "idempotencyKey": "global-peer-mail",
+                        "title": "Sandbox note",
+                        "summary": "The global Peer delivered this.",
+                        "parentDeliveryId": ""
+                    }),
+                    native_chat: None,
+                },
+            )
+            .await
+            .unwrap();
+        opened.finish().await.unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 2, "{:?}", mailed.result);
+        assert!(
+            mailed.result["output"]["deliveryId"].is_string(),
+            "{:?}",
+            mailed.result
+        );
+        let bus = host.runner().supervisor().scheduler().bus().unwrap();
+        let inbox = bus
+            .store
+            .transaction(|tx| tx.read_passive(&recipient.workspace_id, crate::bot_bus::now()))
+            .unwrap();
+        assert!(
+            inbox.iter().any(|item| item.title == "Sandbox note"
+                && item.summary == "The global Peer delivered this."),
+            "{inbox:?}"
         );
     }
 }

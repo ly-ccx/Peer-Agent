@@ -34,7 +34,7 @@ import { useBotRuntimeEntries } from '../botChannelCatalog';
 import { botAvatarRuntimeProps, type BotAvatarRuntimeProps } from '../botChannelBadge';
 import { BotMessageList } from './BotMessageList';
 import { GlobalConciergeContext } from './GlobalConciergeContext';
-import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
+import { isProjectCreationCapability } from '../state/globalConcierge';
 import { DirectToolApprovalCards, useDirectToolApprovalCards } from './DirectToolApprovalCards';
 import { ObligationGrantList } from './ObligationGrantCard';
 import { useObligationGrants } from '../state/useObligationGrants';
@@ -324,12 +324,12 @@ function BotConversationContent({
     else thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus({ preventScroll: true });
     return true;
   }, viewing && !taskWorkspace && !matterPane);
-  const creationCards = directCards.filter(card => card.refs?.capabilityId === PROJECT_CREATION_CAPABILITY);
+  const creationCards = directCards.filter(card => isProjectCreationCapability(card.refs?.capabilityId));
   const visibleTurns = new Set(conversation.viewRows.flatMap(row => row.type === 'reply'
     ? [row.activity?.turnId, ...row.messages.map(message => message.turnId)] : []));
   const lastCreationTurn = creationCards.at(-1)?.refs?.turnId;
-  const tailCards = global ? directCards.filter(card => card.refs?.capabilityId !== PROJECT_CREATION_CAPABILITY
-    || !visibleTurns.has(card.refs.turnId) && (card.resolvedState !== 'resolved' || card.refs.turnId === lastCreationTurn)) : undefined;
+  const tailCards = global ? directCards.filter(card => !isProjectCreationCapability(card.refs?.capabilityId)
+    || !visibleTurns.has(card.refs?.turnId) && (card.resolvedState !== 'resolved' || card.refs?.turnId === lastCreationTurn)) : undefined;
   return (
     <CanvasWorkspaceContext.Provider value={workspaceId}>
     <BrowserEvidenceContext.Provider value={onInspect ? openEvidence : null}>

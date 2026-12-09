@@ -119,6 +119,11 @@ impl ProjectAgentRunner {
             prior_work_trace: None,
         });
 
+        let global_bot = profile.is_global();
+        let remote_turn = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
         let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
@@ -209,6 +214,7 @@ impl ProjectAgentRunner {
                     },
                     port.as_mut(), None, &approval_cancel, providers,
                 ).await.map_err(|error| error.0)?);
+                external_launch::admit_external_direct_turn(host, global_bot, remote_turn);
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
                 let revoked = async {
                     loop {

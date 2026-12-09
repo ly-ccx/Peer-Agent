@@ -148,6 +148,11 @@ impl ProjectAgentRunner {
             turn_id: turn_id.clone(),
             attempt_id: turn_id.clone(),
         });
+        let global_bot = profile.is_global();
+        let remote_turn = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
         let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
@@ -242,6 +247,9 @@ impl ProjectAgentRunner {
                     },
                     port.as_mut(), None, &approval_cancel, providers,
                 ).await.map_err(|err| ProjectError::code(err.0))?);
+                if let Some(executor) = direct.as_mut() {
+                    external_launch::admit_external_direct_turn(executor, global_bot, remote_turn);
+                }
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),

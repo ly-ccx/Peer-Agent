@@ -126,6 +126,11 @@ impl ProjectAgentRunner {
             model_spans: vec![],
         });
         let mut content = TurnContent::default();
+        let global_bot = profile.is_global();
+        let remote_turn = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
         let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
@@ -262,6 +267,9 @@ impl ProjectAgentRunner {
                         .await
                         .map_err(|err| ProjectError::code(err.0))?,
                 );
+                if let Some(executor) = host.as_mut() {
+                    external_launch::admit_external_direct_turn(executor, global_bot, remote_turn);
+                }
                 driver
                     .start(frozen.clone(), transcript(), &prompt)
                     .await

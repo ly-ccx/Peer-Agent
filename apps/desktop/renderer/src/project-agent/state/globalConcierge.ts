@@ -2,6 +2,12 @@ import type { BotDirectStep, ProjectAgentActivity } from '@peer-agent/protocol';
 import type { TranslationKey } from '@peer-agent/i18n';
 
 export const PROJECT_CREATION_CAPABILITY = 'local.project.concierge.create';
+export const EXTERNAL_PROJECT_CREATION_CAPABILITY = 'local.peer_control.global_bot_create';
+
+export function isProjectCreationCapability(capabilityId: string | undefined): boolean {
+  return capabilityId === PROJECT_CREATION_CAPABILITY
+    || capabilityId === EXTERNAL_PROJECT_CREATION_CAPABILITY;
+}
 
 export type ConciergeStep = BotDirectStep & {
   readonly evidenceRef?: string;
@@ -16,6 +22,7 @@ export const conciergeStepTitle: ReadonlyMap<string, TranslationKey> = new Map([
   ['list_project_bots', 'globalBot.step.list'],
   ['inspect_project_bot', 'globalBot.step.inspect'],
   ['create_project_bot', 'globalBot.step.create'],
+  ['peer_control_global_bot_create', 'globalBot.step.create'],
 ]);
 
 export function activeConciergeSteps(activity: ProjectAgentActivity | null | undefined): ConciergeStep[] {

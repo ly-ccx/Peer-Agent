@@ -205,6 +205,22 @@ fn mail_recipients(home: &Path, self_id: &str) -> std::collections::BTreeSet<Str
         .collect()
 }
 
+/// The native runner sets these flags after opening a direct turn. External
+/// engines share that executor, so a global Peer must opt into once-approval
+/// and a remote entry must keep project writes closed.
+pub(crate) fn admit_external_direct_turn(
+    executor: &mut peer_runtime::conversation_host::DirectTurnToolExecutor<'_>,
+    global: bool,
+    remote: bool,
+) {
+    if global {
+        executor.require_global_local_approval();
+    }
+    if remote {
+        executor.restrict_remote();
+    }
+}
+
 pub(crate) struct ControlProjection {
     capabilities: Vec<String>,
     provider: ExternalControlProvider,

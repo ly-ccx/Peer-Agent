@@ -21,6 +21,10 @@ test('creation destinations require an exact turn, a settled effect and a real w
   assert.equal(step.durationMs, 22);
   const [prior] = globalConciergeSteps([reply, turn({ ...call, result: { ...result, ok: false, code: 'ALREADY_BOUND' } })], 'reply');
   assert.deepEqual(prior.destination, { workspaceId, displayName: 'Nova', alreadyBound: true });
+  const external = { ...call, name: 'peer_control_global_bot_create', capabilityId: 'local.peer_control.global_bot_create', result };
+  const [opened] = globalConciergeSteps([reply, turn(external)], 'reply');
+  assert.equal(opened.tool, 'peer_control_global_bot_create');
+  assert.deepEqual(opened.destination, { workspaceId, displayName: 'Nova', alreadyBound: false });
 });
 
 test('the approval ledger replaces a challenge with a scoped read-only receipt', () => {
@@ -33,4 +37,9 @@ test('the approval ledger replaces a challenge with a scoped read-only receipt',
   assert.equal(cards[0].resolution.state, 'denied');
   assert.deepEqual(cards[0].actions, []);
   assert.equal(JSON.parse(cards[0].approvalReview).approvalScope.path, '/tmp/project');
+  const externalId = 'local.peer_control.global_bot_create';
+  const external = globalCreationCards([], [{ ...row, capabilityId: externalId, approvalId: 'external', state: 'approved' }], workspaceId, 'conversation');
+  assert.equal(external.length, 1);
+  assert.equal(external[0].refs.capabilityId, externalId);
+  assert.equal(external[0].content, externalId);
 });

@@ -130,6 +130,11 @@ test('hidden unfocused Electron captures global Peer engine equality', { timeout
   const settle = async () => {
     await page.evaluate(async () => {
       await document.fonts.ready;
+      await Promise.all(document.getAnimations().map(animation => {
+        const iterations = animation.effect?.getComputedTiming?.().iterations;
+        if (iterations === Infinity) return Promise.resolve();
+        return animation.finished.catch(() => undefined);
+      }));
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
   };
