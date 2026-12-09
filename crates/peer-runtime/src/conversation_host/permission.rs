@@ -333,6 +333,14 @@ impl Host<'_> {
         }
         Ok(())
     }
+    fn bound_matter_root(&self) -> Option<std::path::PathBuf> {
+        let id = self
+            .delegated_contract
+            .as_ref()
+            .and_then(|contract| contract.matter_id.as_deref())?;
+        crate::providers::canonical_matter_root(&self.home, id)
+    }
+
     pub(super) async fn authorize(
         &mut self,
         operation: PermissionCall<'_>,
@@ -406,7 +414,8 @@ impl Host<'_> {
             .map_err(|_| HostError("permission_arguments_invalid"))?;
         let (level, revision) = self.access.snapshot()?;
         let admission = self.tool_admission()?;
-        let (scope, inside, read_path_error) = if let Some((path, path_unavailable)) = read_path {
+        let (scope, mut inside, read_path_error) = if let Some((path, path_unavailable)) = read_path
+        {
             let workspace = self.workspace.clone();
             match self
                 .wait_owned(ResolvedReadScope::observe_request(
@@ -432,6 +441,14 @@ impl Host<'_> {
         } else {
             (None, None, None)
         };
+        if inside == Some(false)
+            && permission == ProviderPermission::Read
+            && let Some(root) = self.bound_matter_root()
+            && let Some(scope) = &scope
+            && Path::new(&scope.facts.path).starts_with(&root)
+        {
+            inside = Some(true);
+        }
         let mut vault_binding = self.bind_vault(capability, args)?;
         let scope_value = scope
             .as_ref()

@@ -564,6 +564,14 @@ impl NativeConversationRuntime {
         Ok(self)
     }
 
+    /// Read-only access to the origin project. Writes remain on the execution root.
+    pub fn with_verified_read_root(mut self, path: &Path) -> Self {
+        if let Some(scope) = self.delegated_write_scope.as_mut() {
+            let _ = scope.allow_read_root(path);
+        }
+        self
+    }
+
     pub fn with_parent_notice_handler(
         mut self,
         notify: impl Fn(
@@ -1364,6 +1372,15 @@ impl NativeConversationRuntime {
         }
         for extra in extra_providers.drain(..) {
             providers.register(extra);
+        }
+        if delegated
+            && let Some(root) = self
+                .delegated_contract
+                .as_ref()
+                .and_then(|contract| contract.matter_id.as_deref())
+                .and_then(|id| crate::providers::canonical_matter_root(&self.home, id))
+        {
+            providers.mount_matter_reads(root);
         }
         let mut delegated_allowlist = None;
         if delegated {

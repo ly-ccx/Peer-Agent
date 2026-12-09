@@ -623,7 +623,12 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: worker_brief(&doc, &request.instruction, Some(&spec_path)),
+                    brief: worker_brief(
+                        &doc,
+                        &request.instruction,
+                        Some(&spec_path),
+                        spec_files::absolute_artifact(&self.home, id, &spec_path).as_deref(),
+                    ),
                     kind: if request.execution_mode == ExecutionMode::ReadOnlyResearch {
                         "research"
                     } else {
@@ -791,10 +796,16 @@ pub(super) fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
         .as_str()
 }
 
-pub(super) fn worker_brief(doc: &Value, instruction: &str, spec_path: Option<&str>) -> String {
+pub(super) fn worker_brief(
+    doc: &Value,
+    instruction: &str,
+    spec_path: Option<&str>,
+    absolute: Option<&Path>,
+) -> String {
     spec_files::bounded_handoff_text(
         &spec_files::render_matter_spec(doc, instruction),
         spec_path.unwrap_or("spec.md"),
+        absolute,
     )
 }
 

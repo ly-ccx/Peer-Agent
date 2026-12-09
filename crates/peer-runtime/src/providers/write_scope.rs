@@ -20,7 +20,7 @@ pub(super) const COMMAND_DENIED: InputDiagnostic = InputDiagnostic::new(
     "write_scope_denied",
     "command_outside_execution_scope",
     "command",
-    "Use a single command with task-local paths. Shell expressions, directory changes and Git metadata writes require a governed capability.",
+    "That command leaves this task's execution root, changes Git metadata, reads credentials, or uses an unsupported shell expression.",
 );
 pub(super) const BUILD_CONFLICT: InputDiagnostic = InputDiagnostic::new(
     "execution_resource_conflict",
@@ -47,6 +47,7 @@ pub struct WriteScope {
     temporary: PathBuf,
     root_identity: String,
     temporary_identity: String,
+    read_roots: Vec<PathBuf>,
 }
 
 fn identity(path: &Path) -> Result<String, HostError> {
@@ -85,12 +86,29 @@ impl WriteScope {
             temporary,
             root_identity,
             temporary_identity,
+            read_roots: Vec::new(),
         })
+    }
+
+    /// A verified origin workspace may be read. Writes stay on the execution root.
+    pub(crate) fn allow_read_root(&mut self, path: &Path) -> Result<(), HostError> {
+        let path = fs::canonicalize(path).map_err(|_| HostError("write_scope_changed"))?;
+        if !path.is_dir() || has_git_component(&path) || sensitive_path(&path) {
+            return Err(HostError("write_scope_changed"));
+        }
+        if !self.read_roots.iter().any(|root| root == &path) {
+            self.read_roots.push(path);
+        }
+        Ok(())
     }
 
     pub(crate) fn check_current(&self) -> Result<(), HostError> {
         if identity(&self.root)? != self.root_identity
             || identity(&self.temporary)? != self.temporary_identity
+            || self
+                .read_roots
+                .iter()
+                .any(|root| fs::canonicalize(root).as_deref().ok() != Some(root.as_path()))
         {
             return Err(HostError("write_scope_changed"));
         }
@@ -114,22 +132,36 @@ impl WriteScope {
     }
 
     pub(crate) fn file(&self, base: &Path, input: &str) -> Result<PathBuf, InputDiagnostic> {
-        self.resolve(base, input, true).ok_or(PATH_DENIED)
+        self.resolve(base, input, true, false).ok_or(PATH_DENIED)
+    }
+
+    pub(crate) fn file_read(&self, base: &Path, input: &str) -> Result<PathBuf, InputDiagnostic> {
+        self.resolve(base, input, true, true).ok_or(PATH_DENIED)
     }
 
     pub(super) fn cwd(&self, input: Option<&str>) -> Result<PathBuf, InputDiagnostic> {
-        let path = self.resolve(&self.root, input.unwrap_or("."), false);
+        let path = self.resolve(&self.root, input.unwrap_or("."), false, false);
         path.filter(|path| path.starts_with(&self.root) && path.is_dir())
             .ok_or(CWD_DENIED)
     }
 
-    fn resolve(&self, base: &Path, input: &str, allow_missing: bool) -> Option<PathBuf> {
+    fn resolve(
+        &self,
+        base: &Path,
+        input: &str,
+        allow_missing: bool,
+        read: bool,
+    ) -> Option<PathBuf> {
         self.check_current().ok()?;
         let input = input.trim();
         if input.is_empty() || input.len() > 8192 || input.contains('\0') {
             return None;
         }
-        let input = Path::new(input);
+        let expanded = expand_user(input);
+        if sensitive_path(Path::new(&expanded)) {
+            return None;
+        }
+        let input = Path::new(&expanded);
         // Join rejects drive-relative and root-relative Windows paths through the
         // is_absolute check below instead of silently adopting the active drive.
         if cfg!(windows) && input.components().any(|c| c == Component::ParentDir) {
@@ -147,13 +179,56 @@ impl WriteScope {
             return None;
         }
         let resolved = resolve_prefix(&absolute, allow_missing)?;
-        self.contains(&resolved).then_some(resolved)
+        let allowed = if read {
+            self.contains_read(&resolved)
+        } else {
+            self.contains(&resolved)
+        };
+        allowed.then_some(resolved)
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
         !has_git_component(path)
             && (path.starts_with(&self.root) || path.starts_with(&self.temporary))
     }
+
+    fn contains_read(&self, path: &Path) -> bool {
+        self.contains(path) || self.read_roots.iter().any(|root| path.starts_with(root))
+    }
+}
+
+fn expand_user(input: &str) -> String {
+    if input != "~" && !input.starts_with("~/") {
+        return input.to_owned();
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return input.to_owned();
+    };
+    let mut path = PathBuf::from(home);
+    if let Some(rest) = input.strip_prefix("~/") {
+        path.push(rest);
+    }
+    path.to_string_lossy().into_owned()
+}
+
+pub(super) fn sensitive_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    if text.contains(".peer-agent/credential") {
+        return true;
+    }
+    path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".netrc"
+        ) || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || name.starts_with("id_dsa")
+            || name.contains("credentials")
+    })
 }
 
 fn has_git_component(path: &Path) -> bool {

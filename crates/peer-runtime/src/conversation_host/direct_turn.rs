@@ -209,6 +209,14 @@ impl NativeConversationRuntime {
         {
             providers.confine_writes(scope.clone());
         }
+        if let Some(root) = self
+            .delegated_contract
+            .as_ref()
+            .and_then(|contract| contract.matter_id.as_deref())
+            .and_then(|id| crate::providers::canonical_matter_root(&self.home, id))
+        {
+            providers.mount_matter_reads(root);
+        }
         for provider in extra_providers {
             providers.register(provider);
         }

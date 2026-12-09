@@ -232,9 +232,11 @@ impl NativeSessionHost {
             if bound != Some(workspace.as_path()) {
                 return Err(HostError("runtime_scope_unverified"));
             }
-            providers.confine_writes(crate::providers::WriteScope::open(
-                &self.home, &workspace, plan_id,
-            )?);
+            let mut scope = crate::providers::WriteScope::open(&self.home, &workspace, plan_id)?;
+            if let Some(origin) = raw["originWorkspacePath"].as_str() {
+                let _ = scope.allow_read_root(Path::new(origin));
+            }
+            providers.confine_writes(scope);
         }
         let projection = if current.resource.read_only {
             providers.project_read_only()?

@@ -1288,9 +1288,12 @@ impl MatterService {
             .chars()
             .take(500)
             .collect();
-        let brief = format!(
-            "{instruction}\n\nAuthoritative specification: {}\nsha256: {}\nRead that file with read_file. This message does not include the specification text.\n",
-            written.relative_path, written.sha256
+        let absolute = files.managed_path(&matter_id, &written.relative_path).ok();
+        let brief = super::spec_files::specification_brief(
+            &instruction,
+            &written.relative_path,
+            &written.sha256,
+            absolute.as_deref(),
         );
         let anchors = if turn.anchors.is_empty() {
             vec![request.operation_id.to_owned()]
@@ -1391,8 +1394,21 @@ impl MatterService {
         let binding =
             RunBinding::from_previous(&plan["delegationOrigin"], &plan["deliveryBinding"])
                 .ok_or_else(invalid)?;
+        let files = MatterFiles::new(&self.home);
+        let spec_absolute = files.managed_path(matter_id, "spec.md").ok();
+        let report_absolute = files
+            .managed_path(matter_id, &format!("runs/{run_id}/report.md"))
+            .ok();
+        let spec_line = spec_absolute
+            .as_ref()
+            .map(|path| format!(" spec absolutePath {}", path.display()))
+            .unwrap_or_default();
+        let report_line = report_absolute
+            .as_ref()
+            .map(|path| format!(" report absolutePath {}", path.display()))
+            .unwrap_or_default();
         let mut text = format!(
-            "{body}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree. Read spec.md and the latest report.md. This message does not include those documents."
+            "{body}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree. Read spec.md and the latest report.md with read_file.{spec_line}{report_line} The host resolves those relative names to the Matter files and does not copy them into the worktree. This message does not include those documents."
         );
         if let Some(items) = must_fix.as_array() {
             text.push_str("\nmustFix:\n");
@@ -1476,12 +1492,13 @@ impl MatterService {
         if let Some(receipt) = self.replay(turn.scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
-        let pack = json!({
+        let mut pack = json!({
             "spec": self.artifact(turn.scope, id, "spec"),
             "report": self.artifact(turn.scope, id, "report"),
             "diff": self.artifact(turn.scope, id, "diff"),
             "brief": brief,
         });
+        attach_absolute_paths(&self.home, id, &mut pack);
         let encoded = serde_json::to_string(&pack).map_err(|_| invalid())?;
         if encoded.len() > HANDOFF_PACK_LIMIT {
             return Err(MatterError::ArtifactTooLarge {
@@ -1787,13 +1804,21 @@ impl MatterService {
 
     fn artifact_for_home(&self, matter_id: &str) -> (String, String) {
         let files = MatterFiles::new(&self.home);
-        let path = "spec.md";
+        let path = files
+            .managed_path(matter_id, "spec.md")
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "spec.md".to_owned());
         let sha = files
-            .read_artifact_slice(matter_id, path, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
+            .read_artifact_slice(
+                matter_id,
+                "spec.md",
+                0,
+                peer_store::MAX_MATTER_ARTIFACT_BYTES,
+            )
             .ok()
             .map(|slice| crate::sha256_hex(&slice.bytes))
             .unwrap_or_default();
-        (path.to_owned(), sha)
+        (path, sha)
     }
 }
 
@@ -1945,6 +1970,18 @@ fn run_document(mode: &str, state: &str, host_status: &str, session: &str) -> Va
         "sessionId": session,
         "startedAt": now(),
     })
+}
+
+fn attach_absolute_paths(home: &Path, matter_id: &str, pack: &mut Value) {
+    let files = MatterFiles::new(home);
+    for key in ["spec", "report", "diff", "brief"] {
+        let Some(relative) = pack[key]["relativePath"].as_str() else {
+            continue;
+        };
+        if let Ok(path) = files.managed_path(matter_id, relative) {
+            pack[key]["absolutePath"] = json!(path.display().to_string());
+        }
+    }
 }
 
 fn pointer(kind: &str, written: &WrittenArtifact) -> Value {

@@ -137,7 +137,10 @@ impl CapabilityProvider for ShellProvider {
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
             .transpose()?;
         let risk = shell_risk::classify(&command).map_err(HostError)?;
-        if scoped.as_ref().is_some_and(|spec| spec.echo().is_none()) {
+        if scoped
+            .as_ref()
+            .is_some_and(|spec| spec.echo().is_none() && !spec.governed())
+        {
             return Err(crate::sandbox_runtime::SHELL_UNAVAILABLE.into());
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -249,6 +252,7 @@ impl PreparedEffect for ShellEffect {
             .port
             .take()
             .ok_or(HostError("execution_admission_closed"))?;
+        let timeout = self.timeout;
         if let Some(scoped) = self.scoped.take() {
             return Ok(Box::pin(async move {
                 if let Err(error) = port.check().await.and_then(|()| scoped.check_current()) {
@@ -257,20 +261,44 @@ impl PreparedEffect for ShellEffect {
                 if cancel.is_cancelled() {
                     return EffectOutcome::not_dispatched("CANCELLED");
                 }
-                let Some(stdout) = scoped.echo() else {
+                if let Some(stdout) = scoped.echo() {
+                    return EffectOutcome {
+                        status: "success",
+                        output: json!({"stdout":stdout,"stderr":"","exitCode":0,"timedOut":false,"cancelled":false}),
+                        error: None,
+                        artifacts: vec![],
+                        ended: true,
+                        materialization: None,
+                        input_diagnostic: None,
+                        not_dispatched: false,
+                    };
+                }
+                if !scoped.governed() {
                     return EffectOutcome::not_dispatched(
                         crate::sandbox_runtime::SANDBOX_UNAVAILABLE,
                     );
-                };
-                EffectOutcome {
-                    status: "success",
-                    output: json!({"stdout":stdout,"stderr":"","exitCode":0,"timedOut":false,"cancelled":false}),
-                    error: None,
-                    artifacts: vec![],
-                    ended: true,
-                    materialization: None,
-                    input_diagnostic: None,
-                    not_dispatched: false,
+                }
+                let ran = tokio::time::timeout(
+                    timeout,
+                    tokio::task::spawn_blocking(move || scoped.run()),
+                )
+                .await;
+                match ran {
+                    Ok(Ok(Ok((code, stdout, stderr)))) => EffectOutcome {
+                        status: if code == 0 { "success" } else { "failed" },
+                        output: json!({"stdout":stdout,"stderr":stderr,"exitCode":code,"timedOut":false,"cancelled":false}),
+                        error: None,
+                        artifacts: vec![],
+                        ended: true,
+                        materialization: None,
+                        input_diagnostic: None,
+                        not_dispatched: false,
+                    },
+                    Ok(Ok(Err(_))) => {
+                        EffectOutcome::not_dispatched(crate::sandbox_runtime::SANDBOX_UNAVAILABLE)
+                    }
+                    Ok(Err(_)) => EffectOutcome::failed("execution_outcome_unknown"),
+                    Err(_) => EffectOutcome::failed("shell_timeout"),
                 }
             }));
         }

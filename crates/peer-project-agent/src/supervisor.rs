@@ -3887,27 +3887,29 @@ impl SessionSupervisor {
             {
                 let binding = plan["deliveryBinding"].clone();
                 let generation = plan["delegationOrigin"]["executionGeneration"].clone();
-                runtime = runtime
-                    .with_verified_delivery_scope(Path::new(root), &plan_id)?
-                    .with_delegated_action_gate(move || {
-                        use peer_runtime::capability::CapabilityError;
-                        let current: Value = fs::read(&scoped_plan_path)
-                            .ok()
-                            .and_then(|data| serde_json::from_slice(&data).ok())
-                            .ok_or(CapabilityError("delegation_plan_unavailable"))?;
-                        let origin = &current["delegationOrigin"];
-                        if current["deliveryBinding"] != binding
-                            || origin["executionGeneration"] != generation
-                            || origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
-                            || origin["phase"] != "running"
-                            || origin["supersededBy"].is_string()
-                            || origin["cancellation"].is_object()
-                            || !current["worktreeOperation"].is_null()
-                        {
-                            return Err(CapabilityError("write_scope_changed"));
-                        }
-                        Ok(())
-                    });
+                runtime = runtime.with_verified_delivery_scope(Path::new(root), &plan_id)?;
+                if let Some(origin) = plan["originWorkspacePath"].as_str() {
+                    runtime = runtime.with_verified_read_root(Path::new(origin));
+                }
+                runtime = runtime.with_delegated_action_gate(move || {
+                    use peer_runtime::capability::CapabilityError;
+                    let current: Value = fs::read(&scoped_plan_path)
+                        .ok()
+                        .and_then(|data| serde_json::from_slice(&data).ok())
+                        .ok_or(CapabilityError("delegation_plan_unavailable"))?;
+                    let origin = &current["delegationOrigin"];
+                    if current["deliveryBinding"] != binding
+                        || origin["executionGeneration"] != generation
+                        || origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
+                        || origin["phase"] != "running"
+                        || origin["supersededBy"].is_string()
+                        || origin["cancellation"].is_object()
+                        || !current["worktreeOperation"].is_null()
+                    {
+                        return Err(CapabilityError("write_scope_changed"));
+                    }
+                    Ok(())
+                });
             }
             session_profile
                 .allowlist
@@ -4247,12 +4249,42 @@ impl SessionSupervisor {
             updated["updatedAt"] = json!(at);
             updated["delegationOrigin"]["lastWorkerOutput"] = json!(outcome.content);
             crate::matter::record_worker_delivery(&self.data_home, &mut updated, &outcome.content);
-            if final_status == "completed" && external_worker::external(&updated) {
-                let _ = crate::matter::auto_submit_external(
+            let mut delivery_failure: Option<String> = None;
+            if final_status == "completed" {
+                match crate::matter::ensure_matter_delivery(
                     &self.data_home,
                     &updated,
                     &outcome.content,
-                );
+                ) {
+                    Ok(Some(body)) => {
+                        if outcome.content.trim().is_empty()
+                            && updated["delegationOrigin"]["reportBytes"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                == 0
+                        {
+                            crate::matter::record_worker_delivery(
+                                &self.data_home,
+                                &mut updated,
+                                &body,
+                            );
+                        }
+                        let _ =
+                            crate::matter::auto_submit_external(&self.data_home, &updated, &body);
+                    }
+                    Ok(None) if external_worker::external(&updated) => {
+                        let _ = crate::matter::auto_submit_external(
+                            &self.data_home,
+                            &updated,
+                            &outcome.content,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(detail) => {
+                        final_status = "failed";
+                        delivery_failure = Some(detail);
+                    }
+                }
             }
             if let Some(ref wcid) = worker_conv_id {
                 updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
@@ -4363,15 +4395,23 @@ impl SessionSupervisor {
                 updated["status"] = json!(final_status);
                 updated["delegationOrigin"]["phase"] = json!(final_status);
                 if final_status == "failed" {
-                    let err_code = outcome.stop["error"]
-                        .as_str()
-                        .unwrap_or("WORKER_FAILED")
-                        .to_owned();
-                    let detail = outcome.failure_detail.as_deref().unwrap_or(
-                        "The delegated task ended before the host could confirm completion.",
-                    );
+                    let err_code = delivery_failure
+                        .as_ref()
+                        .map(|_| "artifact_invalid".to_owned())
+                        .unwrap_or_else(|| {
+                            outcome.stop["error"]
+                                .as_str()
+                                .unwrap_or("WORKER_FAILED")
+                                .to_owned()
+                        });
+                    let detail = delivery_failure.clone().unwrap_or_else(|| {
+                        outcome.failure_detail.clone().unwrap_or_else(|| {
+                            "The delegated task ended before the host could confirm completion."
+                                .to_owned()
+                        })
+                    });
                     updated["delegationOrigin"]["error"] = json!(err_code);
-                    updated["delegationOrigin"]["errorDetail"] = json!(detail);
+                    updated["delegationOrigin"]["errorDetail"] = json!(detail.clone());
                     updated["failure"] = json!({
                         "code": err_code,
                         "message": detail,

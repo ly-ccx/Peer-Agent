@@ -123,6 +123,20 @@ test('localizes a historical Git path failure while keeping its diagnostic in De
   }
 });
 
+test('artifact_invalid explains the missing delivery report', () => {
+  for (const [locale, label] of [
+    ['zh-CN', '子任务结束时未产出有效交付报告（artifact_invalid），可点击详情查看执行轨迹或重新派发。'],
+    ['en-US', 'The delegated task ended without a valid delivery report (artifact_invalid). Open Details for the trace, or dispatch it again.'],
+  ] as const) {
+    const markup = render(1, undefined, locale, undefined, {
+      code: 'artifact_invalid',
+      message: 'host detail',
+    });
+    assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
+    assert.ok(markup.includes('host detail'));
+  }
+});
+
 test('unknown failure codes get a localized banner and preserve the original diagnostic in Details', () => {
   for (const [code, message] of [
     ['legacy_worker_error', 'The delegated task ended before the host could confirm completion.'],

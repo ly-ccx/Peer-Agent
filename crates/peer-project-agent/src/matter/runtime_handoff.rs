@@ -321,6 +321,7 @@ impl MatterService {
                     brief: spec_files::bounded_handoff_text(
                         &format!("Matter goal: {}\n\n{instruction}", pack.current_goal),
                         &spec_path,
+                        spec_files::absolute_artifact(&self.home, id, &spec_path).as_deref(),
                     ),
                     kind: if read_only { "research" } else { "code" }.into(),
                     read_only,

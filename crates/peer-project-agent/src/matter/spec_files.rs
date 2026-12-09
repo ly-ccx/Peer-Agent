@@ -89,15 +89,96 @@ pub(super) fn render_matter_spec(doc: &Value, instruction: &str) -> String {
     )
 }
 
-pub(super) fn bounded_handoff_text(full: &str, spec_path: &str) -> String {
+pub(super) fn absolute_artifact(
+    home: &Path,
+    matter_id: &str,
+    relative: &str,
+) -> Option<std::path::PathBuf> {
+    MatterFiles::new(home)
+        .managed_path(matter_id, relative)
+        .ok()
+}
+
+const DELIVERY_SENTENCE: &str = "Before you finish, call matter_submit with the full report when that tool is projected. Otherwise put the complete delivery in your final message. The host stores that text as report.md. An empty report does not complete the task.\n";
+
+pub(super) fn specification_brief(
+    instruction: &str,
+    relative: &str,
+    sha: &str,
+    absolute: Option<&Path>,
+) -> String {
+    let absolute = absolute
+        .map(|path| format!("absolutePath: {}\n", path.display()))
+        .unwrap_or_default();
+    format!(
+        "{instruction}\n\nAuthoritative specification: {relative}\n{absolute}sha256: {sha}\nRead that file with read_file. Use absolutePath when it is present, or `{relative}` when the Git worktree does not contain the file. The host resolves the relative name to this Matter file and does not copy it into the worktree.\nThis message does not include the specification text.\n{DELIVERY_SENTENCE}"
+    )
+}
+
+pub(super) fn bounded_handoff_text(full: &str, spec_path: &str, absolute: Option<&Path>) -> String {
+    let absolute = absolute
+        .map(|path| format!("absolutePath: {}\n", path.display()))
+        .unwrap_or_default();
     if full.chars().count() <= 3_500 {
-        return format!("{full}\n\nspecPath: {spec_path}\n");
+        return format!(
+            "{full}\n\nspecPath: {spec_path}\n{absolute}Read that file with read_file. The host resolves the relative name to this Matter file and does not copy it into the worktree.\n{DELIVERY_SENTENCE}"
+        );
     }
     let head: String = full.chars().take(1_200).collect();
     format!(
-        "{head}\n\nThe full specification is {chars} characters and continues in `{spec_path}`. Read that file with read_file. This excerpt is not the complete specification.\n",
+        "{head}\n\nThe full specification is {chars} characters and continues in `{spec_path}`.\n{absolute}Read that file with read_file. This excerpt is not the complete specification.\n{DELIVERY_SENTENCE}",
         chars = full.chars().count()
     )
+}
+
+pub(crate) const MISSING_DELIVERY: &str = "The delegated task ended without a valid delivery report (artifact_invalid: missing_delivery_report). The final reply was empty and the worktree has no changes. If the specification could not be read, open the trace and dispatch the task again.";
+
+/// `Ok(None)` is not a Matter plan. `Ok(Some)` is a non-empty report body to store.
+/// `Err` is a real empty delivery and must fail as `artifact_invalid`.
+pub(crate) fn ensure_matter_delivery(
+    home: &Path,
+    plan: &Value,
+    output: &str,
+) -> std::result::Result<Option<String>, String> {
+    if plan["delegationOrigin"]["matterId"]
+        .as_str()
+        .is_none_or(|id| id.is_empty())
+    {
+        return Ok(None);
+    }
+    let text = output.trim();
+    if !text.is_empty() {
+        return Ok(Some(text.to_owned()));
+    }
+    if let Some(existing) = stored_report(home, plan) {
+        return Ok(Some(existing));
+    }
+    let changed = plan["delegationOrigin"]["diffSummary"]["filesChanged"]
+        .as_u64()
+        .unwrap_or(0);
+    if changed > 0 {
+        let summary = plan["delegationOrigin"]["diffSummary"].to_string();
+        return Ok(Some(format!(
+            "# Delivery\n\nThe worker changed {changed} worktree file(s) and left no prose report.\n\n```json\n{summary}\n```\n"
+        )));
+    }
+    Err(MISSING_DELIVERY.to_owned())
+}
+
+fn stored_report(home: &Path, plan: &Value) -> Option<String> {
+    let matter = plan["delegationOrigin"]["matterId"].as_str()?;
+    let run = canonical_matter_run_id(plan)?;
+    let relative = plan["delegationOrigin"]["reportPath"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("runs/{run}/report.md"));
+    let slice = MatterFiles::new(home)
+        .read_artifact_slice(matter, &relative, 0, MAX_MATTER_ARTIFACT_BYTES)
+        .ok()?;
+    let text = String::from_utf8(slice.bytes).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 pub(super) fn publish_spec(
@@ -161,24 +242,26 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
         .as_u64()
         .unwrap_or(0)
         .saturating_add(1);
-    match files.write_run_report(&matter_id, &run_id, version, output) {
-        Ok(written) => {
-            plan["delegationOrigin"]["reportPath"] = json!(written.relative_path);
-            plan["delegationOrigin"]["reportBytes"] = json!(written.bytes);
-            plan["delegationOrigin"]["reportVersion"] = json!(version);
-            if let Some(origin) = plan["delegationOrigin"].as_object_mut() {
-                origin.remove("reportError");
+    if !output.trim().is_empty() {
+        match files.write_run_report(&matter_id, &run_id, version, output) {
+            Ok(written) => {
+                plan["delegationOrigin"]["reportPath"] = json!(written.relative_path);
+                plan["delegationOrigin"]["reportBytes"] = json!(written.bytes);
+                plan["delegationOrigin"]["reportVersion"] = json!(version);
+                if let Some(origin) = plan["delegationOrigin"].as_object_mut() {
+                    origin.remove("reportError");
+                }
+                if let Some(scope) = scope.as_deref()
+                    && let Err(error) = register_written(
+                        home, scope, &matter_id, &run_id, "report", version, &written,
+                    )
+                {
+                    plan["delegationOrigin"]["reportRegisterError"] = json!(error);
+                }
             }
-            if let Some(scope) = scope.as_deref()
-                && let Err(error) = register_written(
-                    home, scope, &matter_id, &run_id, "report", version, &written,
-                )
-            {
-                plan["delegationOrigin"]["reportRegisterError"] = json!(error);
+            Err(error) => {
+                plan["delegationOrigin"]["reportError"] = json!(error.to_string());
             }
-        }
-        Err(error) => {
-            plan["delegationOrigin"]["reportError"] = json!(error.to_string());
         }
     }
     let base = plan["deliveryBinding"]["baselineCommit"]
