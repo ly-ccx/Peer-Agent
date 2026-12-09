@@ -20,11 +20,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const PREVIEW_MAX: usize = 80;
-use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
 use peer_protocol::CONTEXT_BOUNDARY_KIND;
+use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
 
 const VISIBLE_KINDS: [&str; 5] = [
     "user_input",
@@ -916,7 +917,10 @@ fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
 }
 
 fn binding_from_thread_metadata(metadata: &Value) -> Option<RuntimeBinding> {
-    if let Some(locked) = metadata.get("lockedRuntime").filter(|value| !value.is_null()) {
+    if let Some(locked) = metadata
+        .get("lockedRuntime")
+        .filter(|value| !value.is_null())
+    {
         let locked = serde_json::from_value::<LockedConversationRuntime>(locked.clone()).ok()?;
         return Some(binding_from_locked(&locked));
     }
@@ -1010,20 +1014,81 @@ pub struct BotDirectory {
     histories: Mutex<DirectoryHistories>,
 }
 
+const REBUILD_WAIT: Duration = Duration::from_millis(120);
+const VERSION_BACKOFF_MS: [u64; 4] = [8, 16, 32, 64];
+
 fn retry_version_changed<T>(
     mut read: impl FnMut() -> Result<T, ProjectError>,
 ) -> Result<T, ProjectError> {
-    const MAX_ATTEMPTS: usize = 5;
-    for attempt in 0..MAX_ATTEMPTS - 1 {
+    for delay in VERSION_BACKOFF_MS {
         match read() {
             Err(error) if error.code == StoreError::VersionChanged.code() => {
                 // Give an atomic writer time to finish publishing its sources.
-                std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+                // 8+16+32+64 ms stays inside one interactive budget.
+                std::thread::sleep(Duration::from_millis(delay));
             }
             result => return result,
         }
     }
     read()
+}
+
+/// Interactive reads wait out a rebuild that is already running. The budget is
+/// the whole call, and a finished build is observed at once instead of spinning.
+fn read_settling<T>(
+    deadline: Instant,
+    mut read: impl FnMut() -> Result<T, ProjectError>,
+) -> Result<T, ProjectError> {
+    loop {
+        let seen = peer_store::interaction_model_epoch();
+        match read() {
+            Err(error) if error.code == StoreError::ReadModelRebuilding.code() => {
+                let now = Instant::now();
+                let epoch = peer_store::interaction_model_epoch();
+                if now >= deadline && epoch == seen {
+                    return Err(error);
+                }
+                if now >= deadline {
+                    return read();
+                }
+                if epoch == seen {
+                    peer_store::wait_for_interaction_model(
+                        seen,
+                        deadline.saturating_duration_since(now),
+                    );
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+fn interaction_availability(code: &str) -> &'static str {
+    match code {
+        "INTERACTION_MODEL_REBUILDING" => "rebuilding",
+        "BACKGROUND_VERSION_CHANGED" | "VERSION_CHANGED" => "version_changed",
+        _ => "damaged",
+    }
+}
+
+fn pending_availability(code: &str) -> Option<&'static str> {
+    match code {
+        "INTERACTION_MODEL_REBUILDING" => Some("rebuilding"),
+        "BACKGROUND_VERSION_CHANGED" | "VERSION_CHANGED" => Some("version_changed"),
+        _ => None,
+    }
+}
+
+fn pending_inputs_failure(error: &ProjectError) -> Value {
+    let mut payload = json!({
+        "pendingInputsErrorCode": crate::input_delivery::InputDeliveryBlocker::new(
+            crate::input_delivery::InputDeliveryStage::Queue, error.code, None,
+        ).error_code,
+    });
+    if let Some(state) = pending_availability(error.code) {
+        payload["pendingInputsAvailability"] = json!(state);
+    }
+    payload
 }
 
 struct ProfileSnapshot {
@@ -1515,12 +1580,33 @@ impl BotDirectory {
         opts: &ReadConversationOptions,
         verify_on_miss: bool,
     ) -> Result<InteractionPage, ProjectError> {
-        retry_version_changed(|| {
-            let mut snapshot = self.active_profile_snapshot(workspace_id)?;
-            if let Some(id) = opts.conversation_id.as_deref() {
-                self.scope_direct_snapshot(&mut snapshot, id)?;
-            }
-            self.read_interaction_window_once(&snapshot, limit, before, opts, verify_on_miss)
+        self.read_interaction_window_until(
+            workspace_id,
+            limit,
+            before,
+            opts,
+            verify_on_miss,
+            Instant::now() + REBUILD_WAIT,
+        )
+    }
+
+    fn read_interaction_window_until(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        before: Option<&str>,
+        opts: &ReadConversationOptions,
+        verify_on_miss: bool,
+        deadline: Instant,
+    ) -> Result<InteractionPage, ProjectError> {
+        read_settling(deadline, || {
+            retry_version_changed(|| {
+                let mut snapshot = self.active_profile_snapshot(workspace_id)?;
+                if let Some(id) = opts.conversation_id.as_deref() {
+                    self.scope_direct_snapshot(&mut snapshot, id)?;
+                }
+                self.read_interaction_window_once(&snapshot, limit, before, opts, verify_on_miss)
+            })
         })
     }
 
@@ -1970,28 +2056,42 @@ impl BotDirectory {
         thread: &ConversationThreadTarget,
         verify_on_miss: bool,
     ) -> Value {
-        match self.read_pending_inputs(workspace_id, thread, verify_on_miss) {
+        self.project_pending_inputs_until(
+            workspace_id,
+            thread,
+            verify_on_miss,
+            Instant::now() + REBUILD_WAIT,
+        )
+    }
+
+    fn project_pending_inputs_until(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
+        deadline: Instant,
+    ) -> Value {
+        match self.read_pending_inputs_until(workspace_id, thread, verify_on_miss, deadline) {
             Ok((rows, total)) => json!({
                 "pendingInputsTruncated": total > rows.len(),
                 "pendingInputs": rows,
                 "pendingInputsTotal": total,
             }),
-            Err(error) => json!({
-                "pendingInputsErrorCode": crate::input_delivery::InputDeliveryBlocker::new(
-                    crate::input_delivery::InputDeliveryStage::Queue, error.code, None,
-                ).error_code,
-            }),
+            Err(error) => pending_inputs_failure(&error),
         }
     }
 
-    fn read_pending_inputs(
+    fn read_pending_inputs_until(
         &self,
         workspace_id: &str,
         thread: &ConversationThreadTarget,
         verify_on_miss: bool,
+        deadline: Instant,
     ) -> Result<(Vec<Value>, usize), ProjectError> {
-        retry_version_changed(|| {
-            self.read_pending_inputs_once(workspace_id, thread, verify_on_miss)
+        read_settling(deadline, || {
+            retry_version_changed(|| {
+                self.read_pending_inputs_once(workspace_id, thread, verify_on_miss)
+            })
         })
     }
 
@@ -2068,15 +2168,17 @@ impl BotDirectory {
                     })
                 })
                 .unwrap_or(ConversationThreadTarget::MainChat);
+            let deadline = Instant::now() + REBUILD_WAIT;
             let pending = before
                 .is_none()
-                .then(|| self.project_pending_inputs(workspace_id, &thread, false));
-            let mut result = match self.read_interaction_window(
+                .then(|| self.project_pending_inputs_until(workspace_id, &thread, false, deadline));
+            let mut result = match self.read_interaction_window_until(
                 workspace_id,
                 size,
                 before,
                 opts,
                 false,
+                deadline,
             ) {
                 Ok(page) => {
                     use peer_store::InteractionChange;
@@ -2116,12 +2218,11 @@ impl BotDirectory {
                     return json!({ "ok": false, "code": err.code });
                 }
                 Err(err) => {
-                    let availability = match err.code {
-                        "INTERACTION_MODEL_REBUILDING" => "rebuilding",
-                        "BACKGROUND_VERSION_CHANGED" => "version_changed",
-                        _ => "damaged",
-                    };
-                    json!({ "ok": false, "code": err.code, "availability": availability })
+                    json!({
+                        "ok": false,
+                        "code": err.code,
+                        "availability": interaction_availability(err.code),
+                    })
                 }
             };
             if let Some(Value::Object(pending)) = pending {
@@ -2724,6 +2825,158 @@ mod tests {
     }
 
     #[test]
+    fn pending_inputs_failure_keeps_the_blocker_code_and_marks_transient_reads() {
+        let rebuilding = pending_inputs_failure(&StoreError::ReadModelRebuilding.into());
+        assert_eq!(
+            rebuilding["pendingInputsErrorCode"],
+            "INPUT_QUEUE_UNAVAILABLE"
+        );
+        assert_eq!(rebuilding["pendingInputsAvailability"], "rebuilding");
+
+        let changed = pending_inputs_failure(&StoreError::VersionChanged.into());
+        assert_eq!(
+            changed["pendingInputsErrorCode"],
+            "BACKGROUND_VERSION_CHANGED"
+        );
+        assert_eq!(changed["pendingInputsAvailability"], "version_changed");
+
+        let damaged = pending_inputs_failure(&StoreError::HistoryCorrupt.into());
+        assert_eq!(
+            damaged["pendingInputsErrorCode"],
+            "BACKGROUND_HISTORY_CORRUPT"
+        );
+        assert!(damaged.get("pendingInputsAvailability").is_none());
+    }
+
+    #[test]
+    fn long_conversation_rebuild_publishes_once_and_streaming_does_not_stick() {
+        use std::sync::{Arc, Mutex};
+
+        let home = tempdir().unwrap();
+        let checkout = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host.bind_workspace(checkout.path(), Some("Bot")).unwrap();
+        let workspace_id = workspace.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        let at = "2026-11-19T03:00:00.000Z";
+        let append = |id: &str, content: &str| {
+            host.conversations()
+                .append_message_idempotent(
+                    &conversation,
+                    &json!({
+                        "id": id, "role": "assistant", "kind": "agent_reply",
+                        "content": content, "createdAt": at
+                    }),
+                    at,
+                    None,
+                )
+                .unwrap();
+        };
+        append("reply-anchor", "anchor");
+        // One record stays inside the 1MiB canonical encoder. Two records pass the tail.
+        let bulk = "x".repeat(700_000);
+        append("reply-bulk-a", &bulk);
+        append("reply-bulk-b", &bulk);
+        host.submit_user_input(&workspace_id, "queued-1", "waiting", None)
+            .unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let slot = Arc::clone(&seen);
+        let watch = workspace_id.clone();
+        let _subscription =
+            peer_store::subscribe_interaction_model_published(move |workspace, version| {
+                if workspace == watch {
+                    slot.lock().unwrap().push(version.to_owned());
+                }
+            });
+        let opts = ReadConversationOptions {
+            view: Some("interactions".into()),
+            ..ReadConversationOptions::default()
+        };
+        let settled = |value: &Value| {
+            value["ok"] == true
+                && value.get("availability").is_none()
+                && value.get("pendingInputsErrorCode").is_none()
+        };
+        let mut warm = Value::Null;
+        for _ in 0..400 {
+            warm = host.directory().read_conversation(&workspace_id, &opts);
+            if settled(&warm) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(settled(&warm), "{warm}");
+        assert!(
+            warm["pendingInputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["inputId"] == "queued-1")
+        );
+
+        let before = seen.lock().unwrap().len();
+        std::fs::remove_dir_all(home.path().join("cache/read-models/interactions")).unwrap();
+        append("reply-next", "after the index was dropped");
+        let mut healed = Value::Null;
+        for _ in 0..400 {
+            healed = host.directory().read_conversation(&workspace_id, &opts);
+            if settled(&healed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(settled(&healed), "{healed}");
+        let published: Vec<String> = seen.lock().unwrap()[before..].to_vec();
+        assert_eq!(
+            published.len(),
+            1,
+            "publishes after the drop: {published:?}"
+        );
+        host.directory().read_conversation(&workspace_id, &opts);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|version| *version == &published[0])
+                .count(),
+            1
+        );
+
+        let marker = home
+            .path()
+            .join("conversations")
+            .join(format!("{conversation}.stream.json"));
+        let write_marker = |patch: &str| {
+            std::fs::write(
+                &marker,
+                serde_json::to_string(&json!({
+                    "version": 1,
+                    "conversationId": conversation,
+                    "messageId": "reply-anchor",
+                    "patch": { "content": patch }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_marker("partial");
+        let mut streaming = Value::Null;
+        for _ in 0..400 {
+            streaming = host.directory().read_conversation(&workspace_id, &opts);
+            if settled(&streaming) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(settled(&streaming), "{streaming}");
+        write_marker("later-token");
+        let once = host.directory().read_conversation(&workspace_id, &opts);
+        assert!(settled(&once), "{once}");
+    }
+
+    #[test]
     fn bot_directory_lists_active_bots_with_unread_and_attention() {
         let dir = tempdir().unwrap();
         let profiles = BotProfileStore::new(dir.path());
@@ -2803,21 +3056,22 @@ mod tests {
         let convs = ConversationStore::new(dir.path());
         let at = "2026-12-08T00:00:00.000Z";
         let seed = |workspace: &str, root: &str| {
-            convs.create_project_conversation(
-                &NewProjectConversation {
-                    id: Some(root),
-                    title: workspace,
-                    workspace_id: workspace,
-                    workspace_path: None,
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: at,
-                },
-                None,
-                None,
-            )
-            .unwrap();
+            convs
+                .create_project_conversation(
+                    &NewProjectConversation {
+                        id: Some(root),
+                        title: workspace,
+                        workspace_id: workspace,
+                        workspace_path: None,
+                        role: "project_agent",
+                        parent_conversation_id: None,
+                        mode: "project_agent",
+                        created_at: at,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
             profiles
                 .create(&CreateBotProfile {
                     workspace_id: workspace,
@@ -2829,22 +3083,23 @@ mod tests {
                 .unwrap();
         };
         let open_tail = |workspace: &str, root: &str, id: &str, candidate: &RuntimeBinding| {
-            convs.create_direct_conversation(
-                &NewProjectConversation {
-                    id: Some(id),
-                    title: id,
-                    workspace_id: workspace,
-                    workspace_path: None,
-                    role: "project_agent",
-                    parent_conversation_id: None,
-                    mode: "project_agent",
-                    created_at: at,
-                },
-                root,
-                candidate,
-                None,
-            )
-            .unwrap();
+            convs
+                .create_direct_conversation(
+                    &NewProjectConversation {
+                        id: Some(id),
+                        title: id,
+                        workspace_id: workspace,
+                        workspace_path: None,
+                        role: "project_agent",
+                        parent_conversation_id: None,
+                        mode: "project_agent",
+                        created_at: at,
+                    },
+                    root,
+                    candidate,
+                    None,
+                )
+                .unwrap();
         };
 
         seed("ws-engine-codex", "conv-codex-root");
@@ -2924,24 +3179,36 @@ mod tests {
             Some("conv-codex-tail")
         );
         assert_eq!(
-            codex.profile.runtime_binding.as_ref().map(|binding| binding.kind),
+            codex
+                .profile
+                .runtime_binding
+                .as_ref()
+                .map(|binding| binding.kind),
             Some(RuntimeKind::Peer)
         );
         let codex_engine = codex.active_runtime_binding.clone().unwrap();
         assert_eq!(codex_engine.kind, RuntimeKind::Codex);
         assert_eq!(codex_engine.instance_id.as_deref(), Some("codex-default"));
         assert_eq!(
-            directory.get_bot("ws-engine-codex", &sessions).unwrap().item,
+            directory
+                .get_bot("ws-engine-codex", &sessions)
+                .unwrap()
+                .item,
             *codex
         );
 
         let peer = item("ws-engine-peer");
         assert_eq!(
-            peer.profile.runtime_binding.as_ref().map(|binding| binding.kind),
+            peer.profile
+                .runtime_binding
+                .as_ref()
+                .map(|binding| binding.kind),
             Some(RuntimeKind::Codex)
         );
         assert_eq!(
-            peer.active_runtime_binding.as_ref().map(|binding| binding.kind),
+            peer.active_runtime_binding
+                .as_ref()
+                .map(|binding| binding.kind),
             Some(RuntimeKind::Peer)
         );
         assert_eq!(

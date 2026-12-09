@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
+import { ConversationTransientError } from './conversationTransient.ts';
 
 test('unchanged refresh retains historical message identity but publishes a changed source status', async () => {
   let raw = { id: 'reply', role: 'assistant', kind: 'agent_reply', content: 'actual reply', createdAt: '2026-01-01',
@@ -313,4 +314,30 @@ test('an append-only conditional fallback preserves an anchor more than five pag
   assert.equal(published[1]!.historyReplaced, true);
   assert.equal(pager.windowFor('m-75')?.anchor, undefined);
   assert.equal(published[1]!.messages[0]?.id, 'm-351');
+});
+
+test('rebuilding and version changes stay transient while a damaged read is a hard failure', async () => {
+  const cases = [
+    { ok: false, code: 'INTERACTION_MODEL_REBUILDING', availability: 'rebuilding' as const, pendingInputsAvailability: 'rebuilding' as const, pendingInputsErrorCode: 'INPUT_QUEUE_UNAVAILABLE' },
+    { ok: false, code: 'BACKGROUND_VERSION_CHANGED', availability: 'version_changed' as const },
+    { ok: false, code: 'VERSION_CHANGED' },
+  ];
+  for (const result of cases) {
+    const pager = createConversationPager({ read: async () => result, publish: () => {} });
+    await assert.rejects(pager.refresh(), (error: unknown) => {
+      assert.ok(error instanceof ConversationTransientError);
+      assert.equal(error.message, result.code);
+      assert.equal(error.availability, result.availability ?? 'version_changed');
+      return true;
+    });
+  }
+  const damaged = createConversationPager({
+    read: async () => ({ ok: false, code: 'HISTORY_CORRUPT', availability: 'damaged' as const }),
+    publish: () => {},
+  });
+  await assert.rejects(damaged.refresh(), (error: unknown) => {
+    assert.equal(error instanceof ConversationTransientError, false);
+    assert.match((error as Error).message, /HISTORY_CORRUPT/);
+    return true;
+  });
 });

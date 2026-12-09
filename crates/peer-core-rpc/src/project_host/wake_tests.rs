@@ -485,3 +485,86 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
     );
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn published_interaction_model_notifies_once_after_a_long_rebuild() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let engine = start_engine(home.path(), None);
+    let runtime = &engine.project_host;
+    let (workspace, profile) = runtime
+        .host
+        .bind_workspace(checkout.path(), Some("Bot"))
+        .unwrap();
+    let workspace_id = workspace.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    let at = "2026-11-19T03:00:00.000Z";
+    let append = |id: &str, content: &str| {
+        runtime
+            .host
+            .conversations()
+            .append_message_idempotent(
+                &conversation,
+                &json!({
+                    "id": id, "role": "assistant", "kind": "agent_reply",
+                    "content": content, "createdAt": at
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+    };
+    let bulk = "x".repeat(700_000);
+    append("reply-bulk-a", &bulk);
+    append("reply-bulk-b", &bulk);
+    let opts = peer_project_agent::ReadConversationOptions {
+        view: Some("interactions".into()),
+        ..Default::default()
+    };
+    let settled = |value: &Value| {
+        value["ok"] == true
+            && value.get("availability").is_none()
+            && value.get("pendingInputsErrorCode").is_none()
+    };
+    let mut warm = Value::Null;
+    for _ in 0..400 {
+        warm = runtime
+            .host
+            .directory()
+            .read_conversation(&workspace_id, &opts);
+        if settled(&warm) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled(&warm), "{warm}");
+    let before = runtime.model_publish_notices.load(Ordering::Relaxed);
+    std::fs::remove_dir_all(home.path().join("cache/read-models/interactions")).unwrap();
+    append("reply-next", "after the index was dropped");
+    let mut healed = Value::Null;
+    for _ in 0..400 {
+        healed = runtime
+            .host
+            .directory()
+            .read_conversation(&workspace_id, &opts);
+        if settled(&healed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled(&healed), "{healed}");
+    assert_eq!(
+        runtime.model_publish_notices.load(Ordering::Relaxed),
+        before + 1
+    );
+    runtime
+        .host
+        .directory()
+        .read_conversation(&workspace_id, &opts);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        runtime.model_publish_notices.load(Ordering::Relaxed),
+        before + 1
+    );
+    engine.shutdown_and_drain().await;
+}

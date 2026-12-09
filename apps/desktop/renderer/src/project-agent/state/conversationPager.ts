@@ -1,4 +1,5 @@
 import { CONVERSATION_PAGE_SIZE, normalizeBotMessage, type BotChatMessage } from './botConversationState.ts';
+import { ConversationTransientError, transientAvailability } from './conversationTransient.ts';
 import { conversationValuesEqual } from './conversationValueEquality.ts';
 
 type DecisionSnapshot = import('@peer-agent/protocol').BotDecisionSnapshot;
@@ -85,6 +86,8 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
   const readPage = async (params: Pick<WindowCondition, 'sourceVersion' | 'deltaCursor'> & { before?: string }) => {
     const result = await read({ latest: true, limit: CONVERSATION_PAGE_SIZE, ...params });
     if (!stopped && (!result?.ok || result.availability)) {
+      const availability = transientAvailability(result);
+      if (availability) throw new ConversationTransientError(result?.code || availability, availability);
       throw new Error(result?.code ?? 'Conversation read failed');
     }
     return result;
