@@ -1,11 +1,10 @@
 import type { MemoryRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useEffect, useState, type ReactNode } from 'react';
+import { Children, useEffect, useState, type ReactNode } from 'react';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatMessage } from '../state/botConversationState';
 import { readMemoryRecords } from '../state/drawerState';
-import { EvidenceList } from './EvidenceList';
 import '../styles/bot-reply-context.css';
 import { TracePulse } from './BotProcess';
 import { useReplyFooterBounds } from './useReplyFooterBounds';
@@ -42,12 +41,10 @@ export function ReplyContext({ i18n, onOpenDetails, statusLabel: label, busy = f
 }
 
 /** Read-only metadata, rendered exclusively inside the reply detail drawer. */
-export function ReplyDetailsContext({ workspaceId, message, evidenceRefs = [], i18n, onOpenEvidence, children }: {
+export function ReplyDetailsContext({ workspaceId, message, i18n, children }: {
   readonly workspaceId: string; readonly message?: BotChatMessage; readonly i18n: I18nRuntime;
-  readonly onOpenEvidence?: (id: string) => void; readonly children?: ReactNode;
-  readonly evidenceRefs?: readonly string[];
+  readonly children?: ReactNode;
 }) {
-  const refs = [...new Set([...(message?.meta.evidenceRefs ?? []), ...evidenceRefs])];
   const surfacing = message?.meta.surfacing;
   const verdicts = message?.marks.filter(mark => mark.outcome && mark.outcome in VERDICTS) ?? [];
   const meta = message?.meta;
@@ -65,16 +62,18 @@ export function ReplyDetailsContext({ workspaceId, message, evidenceRefs = [], i
   }, [hasMemoryRefs, workspaceId, policy.reload]);
   const showMemory = hasMemoryRefs && !policy.loading && !policy.error
     && policy.value?.useMemory === true && (!policy.value.rootStatus.readOnly || policy.value.rootStatus.status === 'legacy_memory_writer_fenced');
+  const showMeta = verdicts.length > 0 || Boolean(surfacing && surfacing in SURFACING);
+  const nodes = Children.toArray(children).filter(Boolean);
+  if (!nodes.length && !showMemory && !showMeta) return null;
   return <div className="bot-reply-context-body">
-      {children}
-      {refs.length ? <EvidenceList refs={refs} i18n={i18n} context={{ workspaceId }} onOpen={onOpenEvidence} /> : null}
-      {hasMemoryRefs && (policy.loading || showMemory) ? <>
+      {nodes}
+      {showMemory ? <section className="bot-trace-card bot-trace-memory-card">
         <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.explicitRead?.length ? meta.explicitRead.map(ref => ref.id) : meta?.memoryUsed ?? []} references={meta?.explicitRead} i18n={i18n} label="projectAgent.chat.memoryUsed" />
         <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.autoInjected?.map(ref => ref.id) ?? []} references={meta?.autoInjected} i18n={i18n} label="projectAgent.chat.memoryAutoInjected" />
         <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.userCorrected?.map(ref => ref.id) ?? []} references={meta?.userCorrected} i18n={i18n} label="projectAgent.chat.memoryUserCorrected" />
         <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.memoryLearned ?? []} references={meta?.learned} i18n={i18n} label="projectAgent.chat.memoryLearned" />
-      </> : null}
-      {verdicts.length || surfacing && surfacing in SURFACING ? <div className="bot-context-metadata">
+      </section> : null}
+      {showMeta ? <div className="bot-trace-card bot-context-metadata">
         {verdicts.map((mark, index) => <span key={index}>{i18n.t(VERDICTS[mark.outcome as keyof typeof VERDICTS])}</span>)}
         {surfacing && surfacing in SURFACING ? <span className="bot-reply-delivery"><PeerIcon name="info" size={13} />{i18n.t('projectAgent.chat.surfacingLabel')}{i18n.t(SURFACING[surfacing as keyof typeof SURFACING])}</span> : null}
       </div> : null}

@@ -58,7 +58,7 @@ function seedBotFilePreview({ root, workspace, messages }) {
   messages.push({ id: 'preview-reply', role: 'assistant', kind: 'agent_reply', createdAt: new Date().toISOString(),
     replyTo: ['preview-input'], meta: { evidenceRefs: [evidenceRef] }, content: '已核对 144 条远端分支。完整报告包含每条分支的原提交号和处理结果。\n\n'
       + `[查看 144 条分支的完整名称、原提交号和逐条结果](<${markdownPath(report)}>) · [查看清理摘要](<${markdownPath(notes)}>)\n\n`
-      + `[查看后续记录](<${markdownPath(restricted)}>) · [验证受保护路径](<${markdownPath(protectedPath)}>)` });
+      + `[打开验收记录](<${markdownPath(document)}>) · [查看后续记录](<${markdownPath(restricted)}>) · [验证受保护路径](<${markdownPath(protectedPath)}>)` });
   return { report: markdownPath(report), restricted: markdownPath(restricted), commit };
 }
 

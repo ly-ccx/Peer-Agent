@@ -67,7 +67,7 @@ export function CardView({
 /** Provider diagnostics are preserved for inspection, separate from actionable cards. */
 export function CardDiagnostics({ cards, i18n }: { readonly cards: readonly BotChatCard[]; readonly i18n: I18nRuntime }) {
   return <>{cards.filter(card => card.kind === 'agent_unavailable' && card.content).map(card => (
-    <section className="bot-context-error" key={card.cardId}>
+    <section className="bot-trace-card bot-context-error" key={card.cardId}>
       <h3>{i18n.t('projectAgent.chat.context.error')}</h3>
       <pre>{card.content}</pre>
     </section>

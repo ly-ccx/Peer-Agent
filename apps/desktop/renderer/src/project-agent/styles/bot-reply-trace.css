@@ -2,12 +2,13 @@
 .bot-trace-header { min-width: 0; box-sizing: border-box; display: flex; align-items: center; flex: none; height: var(--shell-card-header-height); min-height: var(--shell-card-header-height); max-height: var(--shell-card-header-height); gap: 4px; padding: 0 12px 0 14px; overflow: hidden; border-bottom: 1px solid var(--chrome-hairline); }
 .bot-trace-heading { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
 .bot-trace-heading :is(strong, h2) { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.bot-trace-heading-meta { flex: none; white-space: nowrap; font-size: 11px; color: var(--graphite-soft); }
-.bot-trace-status { flex: none; min-width: 0; display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: var(--ui-radius-control); background: var(--paper-sunken); color: var(--graphite-soft); font-size: 11px; white-space: nowrap; }
+.bot-trace-heading-meta { flex: none; white-space: nowrap; font-size: 11px; color: var(--graphite-soft); font-variant-numeric: tabular-nums; }
+.bot-trace-status { flex: none; min-width: 0; display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border: 0; border-radius: var(--ui-radius-pill); background: var(--paper-sunken); color: var(--graphite-base); font-size: 11px; font-weight: 550; white-space: nowrap; }
 .bot-trace-status > span { overflow: hidden; text-overflow: ellipsis; }
 .bot-trace-status:has(> .bot-trace-dot[data-active="true"]) { flex: 0 1 auto; max-width: 48%; }
 .bot-trace-status[data-state="running"] { background: var(--state-warn-soft); }
 .bot-trace-status[data-state="issue"] { background: var(--state-danger-soft); color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base)); }
+.bot-trace-status[data-state="done"] { background: var(--state-success-soft); }
 .bot-trace-status[data-state="done"] .bot-trace-dot { color: var(--state-success); }
 .bot-trace-dot { flex: none; }
 .bot-trace-dot[data-active="true"] { color: var(--state-info); }
@@ -26,29 +27,47 @@
   outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: -2px;
 }
 .bot-trace-inline:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 0; }
-.bot-trace-body { min-width: 0; }
-.bot-trace-facts {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 8px 14px;
-  background: var(--paper-sheet); border-bottom: 1px solid var(--chrome-hairline);
+.bot-trace-body { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.bot-trace-card {
+  background: var(--paper-raised);
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--ui-radius-panel);
+  box-shadow: var(--matter-card-shadow);
 }
-.bot-trace-facts button, .bot-trace-toolbar button { padding: 2px 6px; border-color: var(--chrome-hairline); font-size: 11px; min-height: 24px; }
-.bot-trace-facts button[data-filter="failure"] {
-  border-color: color-mix(in srgb, var(--state-danger) 42%, transparent);
+.bot-trace-overview-card { display: flex; flex-direction: column; gap: 11px; padding: 12px 14px; }
+.bot-trace-steps-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 10px 8px; }
+.bot-trace-card-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.bot-trace-card-head .bot-trace-heading { flex: 1; }
+.bot-trace-panel .bot-trace-card-head .bot-trace-expand {
+  flex: none; height: 26px; min-height: 26px; padding: 0 8px; border: 0; border-radius: calc(var(--ui-radius-control) - 3px);
+  background: var(--control-fill); color: var(--graphite-soft); font-size: 11px; font-weight: 500;
+}
+.bot-trace-panel .bot-trace-card-head .bot-trace-expand:hover { background: var(--control-fill-hover); color: var(--graphite-base); }
+.bot-trace-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0; background: transparent; border: 0; }
+.bot-trace-panel .bot-trace-facts button {
+  padding: 0 9px; border: 0; border-radius: calc(var(--ui-radius-control) - 3px); min-height: 25px; height: 25px;
+  background: var(--control-fill); color: var(--graphite-soft); font-size: 11.5px; font-weight: 500;
+}
+.bot-trace-panel .bot-trace-facts button:hover { background: var(--control-fill-hover); color: var(--graphite-base); }
+.bot-trace-panel .bot-trace-facts button[data-filter="failure"] {
+  border: 0; background: var(--state-danger-soft); color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base));
+}
+.bot-trace-panel .bot-trace-facts button[data-filter="failure"]:hover {
   background: var(--state-danger-soft); color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base));
 }
-.bot-trace-facts button[aria-pressed="true"] { background: var(--graphite-base); color: var(--paper-raised); }
-.bot-trace-facts button[data-filter="failure"][aria-pressed="true"] {
-  background: color-mix(in srgb, var(--state-danger) 67%, var(--graphite-base)); color: var(--paper-raised);
+.bot-trace-panel .bot-trace-facts button[aria-pressed="true"] { background: var(--chrome-keycap-bg); color: var(--chrome-keycap-fg); font-weight: 600; }
+.bot-trace-panel .bot-trace-facts button[data-filter="failure"][aria-pressed="true"] { background: var(--state-danger); color: var(--chrome-keycap-fg); }
+.bot-trace-waterfall {
+  padding: 9px 11px; display: grid; gap: 6px; border: 0; border-radius: var(--ui-radius-control); background: var(--paper-base);
 }
-.bot-trace-waterfall { padding: 10px 14px; display: grid; gap: 5px; border-bottom: 1px solid var(--chrome-hairline); }
 .bot-trace-axis { display: flex; justify-content: space-between; padding-inline-start: 80px; font: 10.5px var(--font-mono); color: var(--graphite-soft); }
 .bot-trace-lane { display: grid; align-items: center; grid-template-columns: 74px minmax(0, 1fr); gap: 6px; }
 .bot-trace-lane-label { color: var(--graphite-soft); font-size: 11px; display: flex; justify-content: space-between; gap: 3px; }
 .bot-trace-lane-label > span { font: 10.5px var(--font-mono); text-align: end; }
-.bot-trace-track { position: relative; height: 10px; border-radius: var(--ui-radius-control-compact); background: var(--paper-sunken); }
+.bot-trace-track { position: relative; height: 8px; border-radius: var(--ui-radius-pill); background: var(--control-fill); }
 .bot-trace-track .bot-trace-segment {
   position: absolute; inset-block: 0; min-width: 4px; padding: 0;
-  border: 0; border-radius: var(--ui-radius-control-compact); background: var(--state-info);
+  border: 0; border-radius: var(--ui-radius-pill); background: var(--state-info);
 }
 .bot-trace-track .bot-trace-segment[data-lane="model"] { background: var(--state-success); }
 .bot-trace-track .bot-trace-segment[data-lane="model"][data-alternate="true"] { background: var(--state-thinking); }
@@ -56,24 +75,44 @@
 .bot-trace-track .bot-trace-segment:is(:hover, [aria-pressed="true"], :focus-visible) { z-index: 1; outline: 1px solid var(--graphite-base); outline-offset: 1px; }
 .bot-trace-insight { color: var(--graphite-soft); margin: 1px 0 0; padding-inline-start: 80px; font-size: 11px; }
 .bot-trace-insight > span { color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base)); }
-.bot-trace-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 6px 14px; border-bottom: 1px solid var(--chrome-hairline); }
-.bot-trace-toolbar input { flex: 1; min-width: 35px; max-width: 240px; min-height: 26px; padding: 2px 6px; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control-compact); background: var(--paper-sunken); color: var(--graphite-base); font: inherit; font-size: 11px; }
-.bot-trace-toolbar input::placeholder { color: var(--graphite-soft); }
-.bot-trace-toolbar > div { display: flex; gap: 3px; }
-.bot-trace-toolbar button { white-space: nowrap; }
-.bot-trace-toolbar button[aria-pressed="true"] { background: var(--paper-active); color: var(--graphite-base); }
-.bot-trace-stream .bot-tool-step, .bot-trace-stream .bot-trace-burst { margin: 0; background: transparent; border: 0; border-bottom: 1px solid var(--chrome-hairline); border-radius: 0; }
-.bot-trace-stream .bot-tool-step:last-child, .bot-trace-stream .bot-trace-burst:last-child { border-bottom: 0; }
+.bot-trace-toolbar { display: flex; align-items: center; gap: 8px; padding: 0 2px; border: 0; }
+.bot-trace-search {
+  flex: 1; min-width: 0; height: 28px; padding: 0 9px; display: flex; align-items: center; gap: 6px;
+  border-radius: var(--ui-radius-chip); background: var(--control-fill); color: var(--graphite-fade);
+}
+.bot-trace-search > svg { flex: none; }
+.bot-trace-search input {
+  flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--graphite-base); font: inherit; font-size: 11.5px; outline: none;
+}
+.bot-trace-search input::placeholder { color: var(--graphite-fade); }
+.bot-trace-modes.ui-choice-strip {
+  display: inline-flex; flex: none; align-items: center; height: 28px; padding: 2px; gap: 2px;
+  border: 0; border-radius: var(--ui-radius-chip); background: var(--segment-track);
+}
+.bot-trace-panel .bot-trace-modes.ui-choice-strip > button {
+  min-block-size: 0; min-height: 0; height: 22px; padding: 0 8px; border: 0; background: transparent; box-shadow: none;
+  border-radius: calc(var(--ui-radius-chip) - 3px); color: var(--graphite-soft); font-size: 11px; font-weight: 500; white-space: nowrap;
+}
+.bot-trace-panel .bot-trace-modes.ui-choice-strip > button:hover { background: transparent; color: var(--graphite-base); }
+.bot-trace-panel .bot-trace-modes.ui-choice-strip > button:is(.active, [aria-checked='true'], [aria-selected='true']) {
+  background: var(--segment-active-bg); color: var(--segment-active-fg); font-weight: 600; box-shadow: var(--segment-active-shadow);
+}
+.bot-trace-stream { display: flex; flex-direction: column; gap: 2px; }
+.bot-trace-stream .bot-tool-step, .bot-trace-stream .bot-trace-burst { margin: 0; background: transparent; border: 0; border-radius: var(--ui-radius-chip); }
+.bot-trace-stream .bot-tool-step[data-failed="true"] { background: var(--state-danger-soft); }
 .bot-trace-stream .bot-trace-row {
-  width: 100%; box-sizing: border-box; min-width: 0; min-height: 32px; padding: 3px 14px; background: transparent;
+  width: 100%; box-sizing: border-box; min-width: 0; min-height: 32px; padding: 4px 8px; background: transparent;
   display: grid; align-items: center; grid-template-columns: 48px 18px minmax(0, 1fr) minmax(26px, auto);
-  gap: 4px; border: 0; border-radius: 0; list-style: none; cursor: pointer;
+  gap: 6px; border: 0; border-radius: var(--ui-radius-chip); list-style: none; cursor: pointer;
 }
 .bot-trace-stream .bot-trace-step::details-content { overflow: clip; }
 .bot-trace-stream .bot-trace-row::-webkit-details-marker { display: none; }
-.bot-trace-stream .bot-trace-row:hover, .bot-trace-step[data-highlighted="true"] { background: var(--paper-hover); }
+.bot-trace-stream .bot-trace-row:hover { background: var(--control-fill); }
+.bot-trace-stream .bot-tool-step[data-failed="true"] > .bot-trace-row:hover { background: color-mix(in srgb, var(--state-danger) 14%, transparent); }
+.bot-trace-step[data-highlighted="true"] > .bot-trace-row { background: var(--control-fill); }
 .bot-trace-step[data-highlighted="true"] > summary { box-shadow: inset 2px 0 var(--azure-seal); }
-.bot-trace-offset, .bot-trace-duration { min-width: 0; font: 10.5px var(--font-mono); color: var(--graphite-soft); white-space: nowrap; }
+.bot-trace-offset, .bot-trace-duration { min-width: 0; font: 10.5px var(--font-mono); color: var(--graphite-soft); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .bot-trace-duration { text-align: end; }
 .bot-trace-icon { display: inline-flex; color: var(--graphite-soft); }
 .bot-trace-step[data-failed="true"] .bot-trace-icon { color: var(--state-danger); }
@@ -87,28 +126,31 @@
 .bot-trace-target { flex: 0 1 auto; color: var(--graphite-soft); }
 .bot-trace-match { flex: none; color: var(--graphite-soft); font-size: 10px; }
 .bot-trace-error {
-  flex: 0 0 auto; max-width: 65%; padding: 1px 4px;
-  font: 10px var(--font-mono); color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base));
-  background: var(--state-danger-soft); border: 1px solid color-mix(in srgb, var(--state-danger) 42%, transparent);
-  border-radius: var(--ui-radius-control-compact);
+  flex: 0 0 auto; max-width: 65%; padding: 1px 6px;
+  font: 500 10px var(--font-mono); color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base));
+  background: var(--state-danger-soft); border: 0;
+  border-radius: calc(var(--ui-radius-chip) - 3px);
 }
 .bot-trace-thought { flex: 1; min-width: 0; padding: 3px 6px; border-radius: var(--ui-radius-control-compact); background: var(--paper-hover); }
-.bot-trace-burst > summary { color: var(--graphite-soft); background: var(--paper-sheet); }
+.bot-trace-burst > summary { color: var(--graphite-soft); background: transparent; }
 .bot-trace-burst:not([open]) > summary > svg { transform: rotate(-90deg); }
 .bot-trace-burst > .bot-trace-step { padding-inline-start: 8px; }
-.bot-trace-note { margin: 0; padding: 10px 14px; color: var(--graphite-soft); }
-.bot-trace-step-detail { min-width: 0; display: grid; gap: 5px; padding: 2px 14px 10px 66px; }
+.bot-trace-note { margin: 0; padding: 8px; color: var(--graphite-soft); }
+.bot-trace-step-detail {
+  min-width: 0; display: grid; gap: 5px; margin: 2px 8px 8px 54px; padding: 7px 9px;
+  border-radius: calc(var(--ui-radius-control) - 3px); background: var(--paper-base);
+}
 .bot-trace-tool-name { color: var(--graphite-soft); font: 11px var(--font-mono); overflow-wrap: anywhere; }
 .bot-trace-preview { min-width: 0; color: var(--graphite-soft); }
 .bot-trace-preview > div { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
 .bot-trace-preview button { padding: 3px; display: inline-grid; place-items: center; }
 .bot-trace-step-detail pre {
-  min-width: 0; box-sizing: border-box; margin: 0; padding: 6px 8px;
-  border-radius: var(--ui-radius-control-compact); background: var(--paper-sunken); color: var(--graphite-base);
+  min-width: 0; box-sizing: border-box; margin: 0; padding: 0;
+  border-radius: 0; background: transparent; color: var(--graphite-base);
   font: 11px/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .bot-trace-preview pre { max-block-size: calc(13lh + 12px); overflow-y: auto; }
-.bot-trace-preview[data-error="true"] pre { color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base)); background: var(--state-danger-soft); }
+.bot-trace-preview[data-error="true"] pre { color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base)); background: transparent; }
 .bot-trace-inline { align-self: flex-start; display: inline-flex; align-items: center; gap: 3px; min-height: 26px; max-width: 100%; padding: 2px 6px; margin-inline-start: -6px; border: 0; border-radius: var(--ui-radius-control-compact); background: transparent; color: var(--graphite-soft); font: inherit; font-size: 12px; cursor: pointer; flex-wrap: wrap; }
 .bot-trace-inline-issue { color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base)); }
 .bot-trace-inline-link { display: inline-flex; align-items: center; gap: 2px; color: var(--graphite-base); margin-inline-start: 4px; }
@@ -117,14 +159,14 @@
 .pa-overlay-backdrop.bot-trace-backdrop { background: color-mix(in srgb, var(--chrome-sunken) 37%, transparent); }
 .pa-overlay-panel.bot-trace-dialog { width: min(880px, calc(100vw - 64px)); min-width: 0; max-height: min(84vh, 760px); border-radius: var(--ui-radius-sheet); background: var(--paper-raised); }
 .bot-trace-dialog .bot-trace-panel { display: flex; flex-direction: column; max-height: min(84vh, 760px); }
-.bot-trace-dialog .bot-trace-body { min-height: 0; overflow: auto; overscroll-behavior: contain; border-radius: 0 0 var(--ui-radius-sheet) var(--ui-radius-sheet); }
+.bot-trace-dialog .bot-trace-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px; background: var(--paper-base); border-radius: 0 0 var(--ui-radius-sheet) var(--ui-radius-sheet); }
 .bot-trace-dialog .bot-trace-header { flex: none; padding-inline-end: 14px; }
 .bot-trace-dialog .bot-trace-target { overflow-wrap: anywhere; white-space: normal; }
 .bot-trace-part {
-  display: flex; align-items: center; gap: 10px; margin: 10px 14px;
+  display: flex; align-items: center; gap: 8px; margin: 4px 8px; padding: 2px 0;
   color: var(--graphite-soft); font-size: 11px; background: transparent; border: 0;
 }
-.bot-trace-part::before, .bot-trace-part::after { content: ""; flex: 1; height: 1px; background: var(--chrome-hairline); }
+.bot-trace-part::before, .bot-trace-part::after { content: none; }
 .bot-trace-part span { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
 .bot-trace-part small { font-size: 10.5px; }
 .bot-trace-panel button.bot-trace-earlier {
