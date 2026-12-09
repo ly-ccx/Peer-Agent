@@ -17,15 +17,14 @@ import { botModelPolicyKey } from '../state/botModelState';
 import type { BotModelsControlState } from '../state/useBotModels';
 import { UnifiedRuntimeModelCapsule } from './UnifiedRuntimeModelCapsule';
 import type { ThreadAction } from './ConversationRuntimeControls';
-import type { CapsuleCommit, CapsuleEngineChoice, CapsuleModelChoice, CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
+import { externalEffortLevels, type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelChoice, type CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
 
 const ROLE = 'project_agent';
 
-function externalEffortLevels(efforts: readonly string[] | undefined): EffortLevel[] {
-  const declared = (efforts ?? []).filter(isEffortLevel);
-  if (!declared.length) return [];
-  const levels: EffortLevel[] = ['default', ...declared.filter(level => level !== 'default')];
-  return levels.length > 1 ? levels : [];
+function runtimeModelEfforts(entry: RuntimeDirectoryEntry | undefined, modelId: string | undefined) {
+  const probe = entry?.probe;
+  return externalEffortLevels(probe?.routingModels?.find(model => model.id === modelId)?.reasoningEffortLevels
+    ?? probe?.capabilities?.efforts);
 }
 
 function runtimeModels(entry: RuntimeDirectoryEntry | undefined, zh: boolean): CapsuleModelChoice[] {
@@ -120,8 +119,8 @@ export function ComposerRuntimeCapsule({
   const current = engines.find(engine => engine.id === currentId);
   const engineName = current?.name ?? (row ? runtimeDisplayName(row, zh) : 'Peer Core');
   const externalDefault = !isPeer && !binding?.model;
-  const externalEffort = isEffortLevel(binding?.effort) ? binding.effort : 'default';
-  const effortLevels = isPeer ? modelEffortLevels(found?.model) : externalEffortLevels(row?.probe?.capabilities?.efforts);
+  const effortLevels = isPeer ? modelEffortLevels(found?.model) : runtimeModelEfforts(row, binding?.model);
+  const externalEffort = isEffortLevel(binding?.effort) && effortLevels.includes(binding.effort) ? binding.effort : 'default';
   const handedOff = Boolean(threadRuntime?.handoffDestinationId);
   const locked = Boolean(threadRuntime && threadRuntime.runtimeState !== 'empty');
   const pendingRole = Boolean(modelControls.pending
@@ -176,7 +175,10 @@ export function ComposerRuntimeCapsule({
         return undefined;
       }
       if (!binding) return undefined;
-      session.edit({ runtimeOverride: { ...binding, model: action.modelId === ':runtime-default' ? undefined : action.modelId } });
+      const model = action.modelId === ':runtime-default' ? undefined : action.modelId;
+      const effort = isEffortLevel(binding.effort) && binding.effort !== 'default'
+        && runtimeModelEfforts(row, model).includes(binding.effort) ? binding.effort : undefined;
+      session.edit({ runtimeOverride: { ...binding, model, effort } });
       return undefined;
     }
     const failure = await ensureConfigured(action.engineId);

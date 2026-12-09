@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  filterDirectory, rememberEngine, resolveEnginePick, searchEngines, segmentThumbStyle, triggerLabel, triggerTitle,
+  externalEffortLevels, filterDirectory, rememberEngine, resolveEnginePick, searchEngines, segmentThumbStyle, triggerLabel, triggerTitle,
   type CapsuleEngineChoice,
 } from './unifiedRuntimeCapsuleModel.ts';
 
@@ -24,6 +24,13 @@ function engine(index: number, ready = true): CapsuleEngineChoice {
 }
 
 const fleet = Array.from({ length: 32 }, (_, index) => engine(index, index % 4 !== 0));
+
+test('external model efforts are ordered after the engine default', () => {
+  assert.deepEqual(externalEffortLevels(['high', 'low', 'medium', 'xhigh']), ['default', 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(externalEffortLevels(['max', 'default', 'off', 'max', 'future']), ['default', 'off', 'max']);
+  assert.deepEqual(externalEffortLevels(['default', 'future']), []);
+  assert.deepEqual(externalEffortLevels(undefined), []);
+});
 
 test('one pill label keeps the engine name only for an external default model', () => {
   assert.equal(triggerLabel('Codex CLI', '引擎默认模型', true), 'Codex CLI');

@@ -2,6 +2,7 @@ use super::{
     cli_resolve::ResolvedLaunch,
     process::{ManagedCli, PROBE_CLEANUP_BUDGET},
 };
+use peer_protocol::model_routing::{RoutingRuntimeModel, sort_reasoning_efforts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::path::Path;
 pub(super) struct CodexModels {
     pub models: Vec<String>,
     pub shared_efforts: Vec<String>,
-    pub routing_models: Vec<peer_protocol::model_routing::RoutingRuntimeModel>,
+    pub routing_models: Vec<RoutingRuntimeModel>,
 }
 
 #[derive(Deserialize)]
@@ -588,7 +589,7 @@ impl CodexAppServerHarness {
         let mut seen_cursors = BTreeSet::new();
         let mut models = BTreeSet::new();
         let mut routing_models = std::collections::BTreeMap::new();
-        let mut shared_efforts: Option<BTreeSet<String>> = None;
+        let mut shared_efforts: Option<Vec<String>> = None;
         for _ in 0..4 {
             let reply = self
                 .request(
@@ -603,32 +604,32 @@ impl CodexAppServerHarness {
                     return Err("runtime_invalid_frame");
                 }
                 models.insert(row.model.clone());
-                let supported: BTreeSet<_> = row
-                    .supported_reasoning_efforts
-                    .into_iter()
-                    .map(|option| option.reasoning_effort)
-                    .collect();
+                let supported = sort_reasoning_efforts(
+                    row.supported_reasoning_efforts
+                        .into_iter()
+                        .map(|option| option.reasoning_effort),
+                );
+                match &mut shared_efforts {
+                    Some(shared) => shared.retain(|effort| supported.contains(effort)),
+                    None => shared_efforts = Some(supported.clone()),
+                }
                 routing_models.insert(
                     row.model.clone(),
-                    peer_protocol::model_routing::RoutingRuntimeModel {
+                    RoutingRuntimeModel {
                         label: row.model.clone(),
                         id: row.model,
                         family: "openai".into(),
                         supports_vision: row.input_modalities.iter().any(|kind| kind == "image"),
-                        reasoning_effort_levels: supported.iter().cloned().collect(),
+                        reasoning_effort_levels: supported,
                         default_reasoning_effort: row.default_reasoning_effort,
                     },
                 );
-                match &mut shared_efforts {
-                    Some(shared) => shared.retain(|effort| supported.contains(effort)),
-                    None => shared_efforts = Some(supported),
-                }
             }
             match page.next_cursor {
                 None => {
                     return Ok(CodexModels {
                         models: models.into_iter().collect(),
-                        shared_efforts: shared_efforts.unwrap_or_default().into_iter().collect(),
+                        shared_efforts: shared_efforts.unwrap_or_default(),
                         routing_models: routing_models.into_values().collect(),
                     });
                 }

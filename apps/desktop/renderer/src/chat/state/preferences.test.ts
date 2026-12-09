@@ -4,6 +4,7 @@ import {
   BASE_EFFORT_LEVELS,
   LAST_MODEL_PROVIDER_KEY,
   effortLabel,
+  effortShortLabel,
   hasTunableEffortLevels,
   normalizeEffortLevels,
   readLastModelProviderId,
@@ -22,6 +23,15 @@ describe('effortLabel', () => {
     assert.equal(effortLabel('xhigh', true), '超高强度思考');
     assert.equal(effortLabel('max', true), '最大强度思考');
     assert.notEqual(effortLabel('xhigh', false), effortLabel('max', false));
+  });
+});
+
+describe('effortShortLabel', () => {
+  it('distinguishes the engine default from a standard intensity', () => {
+    assert.equal(effortShortLabel('default', true, true), '默认');
+    assert.equal(effortShortLabel('default', false, true), 'Auto');
+    assert.equal(effortShortLabel('default', true), '标准');
+    assert.equal(effortShortLabel('xhigh', true), '超高');
   });
 });
 

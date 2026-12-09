@@ -202,7 +202,20 @@ async fn codex_isolated_model_list_keeps_only_visible_models_and_shared_efforts(
         .await
         .unwrap();
     assert_eq!(catalog.models, ["codex-a", "codex-b"]);
-    assert_eq!(catalog.shared_efforts, ["medium"]);
+    assert_eq!(catalog.shared_efforts, ["low", "medium", "high", "xhigh"]);
+    let [a, b] = catalog.routing_models.as_slice() else {
+        panic!("expected both visible routing models");
+    };
+    assert_eq!(a.id, "codex-a");
+    assert_eq!(
+        a.reasoning_effort_levels,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(b.id, "codex-b");
+    assert_eq!(
+        b.reasoning_effort_levels,
+        ["low", "medium", "high", "xhigh"]
+    );
 }
 
 #[tokio::test]

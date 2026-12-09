@@ -48,11 +48,12 @@ function useSlidingThumb(track: RefObject<HTMLElement | null>, signature: string
 }
 
 function CapsuleEffort({
-  effort, levels, zh, disabled, onChange, onDisplay,
+  effort, levels, zh, defaultIsAuto, disabled, onChange, onDisplay,
 }: {
   readonly effort: EffortLevel;
   readonly levels: readonly EffortLevel[];
   readonly zh: boolean;
+  readonly defaultIsAuto: boolean;
   readonly disabled: boolean;
   readonly onChange: (level: EffortLevel) => void | Promise<unknown>;
   readonly onDisplay?: (level: EffortLevel) => void;
@@ -106,7 +107,7 @@ function CapsuleEffort({
   return <div className="unified-runtime-effort">
     <div className="unified-runtime-effort-label">
       <span>{zh ? '思考力度' : 'Reasoning effort'}</span>
-      <strong>{effortShortLabel(displayed, zh)}</strong>
+      <strong>{effortShortLabel(displayed, zh, defaultIsAuto)}</strong>
     </div>
     <div ref={trackRef} className="unified-runtime-seg" role="group" aria-label={zh ? '思考力度' : 'Reasoning effort'}>
       <span ref={thumb} className="unified-runtime-seg-thumb" aria-hidden="true" />
@@ -116,7 +117,7 @@ function CapsuleEffort({
         aria-pressed={level === displayed}
         disabled={disabled}
         onClick={() => { if (!disabled && level !== effort) void onChange(level); }}
-      >{effortShortLabel(level, zh)}</button>)}
+      >{effortShortLabel(level, zh, defaultIsAuto)}</button>)}
       <input
         ref={sliderRef}
         className="reasoning-effort-slider"
@@ -128,7 +129,7 @@ function CapsuleEffort({
         disabled={disabled}
         defaultValue={selectedValue}
         aria-label={zh ? '思考强度' : 'Reasoning effort'}
-        aria-valuetext={effortLabel(displayed, zh)}
+        aria-valuetext={effortLabel(displayed, zh, defaultIsAuto)}
         onInput={event => { edited.current = true; cancelled.current = false; setDirty(true); setDragValue(Number(event.currentTarget.value)); }}
         onChange={event => { edited.current = true; cancelled.current = false; setDirty(true); setDragValue(Number(event.currentTarget.value)); }}
         onKeyDown={event => {
@@ -211,8 +212,9 @@ export function UnifiedRuntimeModelCapsule({
   viewRef.current = view;
   queryRef.current = mainQuery;
   const showEffort = effortLevels.length > 1 && Boolean(onEffortChange);
+  const defaultIsAuto = kind !== 'peer' || effortLevels.includes('medium');
   const visibleLabel = triggerLabel(engineName, modelLabel, externalDefault);
-  const title = triggerTitle(engineName, externalDefault ? (zh ? '引擎默认模型' : 'Engine default model') : modelLabel, showEffort ? effortShortLabel(displayedEffort, zh) : undefined);
+  const title = triggerTitle(engineName, externalDefault ? (zh ? '引擎默认模型' : 'Engine default model') : modelLabel, showEffort ? effortShortLabel(displayedEffort, zh, defaultIsAuto) : undefined);
   const lockedLabel = `${engineName} · ${zh ? '已锁定' : 'Locked'}`;
   const search = useMemo(() => searchEngines(engines, mainQuery), [engines, mainQuery]);
   const hits = useMemo(() => [...search.pairs, ...search.engines], [search]);
@@ -484,7 +486,7 @@ export function UnifiedRuntimeModelCapsule({
             </button>
             {modelList}
           </>}
-          {showEffort ? <CapsuleEffort effort={effort} levels={effortLevels} zh={zh} disabled={!selectionEnabled || busy} onChange={level => onEffortChange?.(level)} onDisplay={showDisplay} /> : null}
+          {showEffort ? <CapsuleEffort effort={effort} levels={effortLevels} zh={zh} defaultIsAuto={defaultIsAuto} disabled={!selectionEnabled || busy} onChange={level => onEffortChange?.(level)} onDisplay={showDisplay} /> : null}
           {fastAvailable && onFastModeChange ? <RequestChannelToggle fastMode={fastMode} isZh={zh} disabled={!selectionEnabled || busy} onChange={onFastModeChange} /> : null}
           {locked ? <div className="unified-runtime-actions">
             {allowHandoff ? <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'handoff' }, true)}>
@@ -587,7 +589,7 @@ export function UnifiedRuntimeModelCapsule({
       <span className={`model-selection-trigger-label${swap ? ' motion-label-swap' : ''}`}>{visibleLabel}</span>
       {showEffort ? <span className="unified-runtime-dot" aria-hidden="true" /> : null}
       {showEffort ? <span className="model-selection-trigger-effort">
-        {effortLevels.map(level => <span key={level} className={level === displayedEffort ? undefined : 'is-reserve'} aria-hidden={level === displayedEffort ? undefined : true}>{effortShortLabel(level, zh)}</span>)}
+        {effortLevels.map(level => <span key={level} className={level === displayedEffort ? undefined : 'is-reserve'} aria-hidden={level === displayedEffort ? undefined : true}>{effortShortLabel(level, zh, defaultIsAuto)}</span>)}
       </span> : null}
       <PeerIcon name="chevronDown" size={12} className="unified-runtime-chevron" />
     </button>

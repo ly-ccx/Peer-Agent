@@ -29,11 +29,14 @@ const detailTabs = [
   ['diagnostics', '协议与诊断', 'Protocol & diagnostics'],
 ] as const;
 
-const REASONING_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const REASONING_EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'default', 'high', 'xhigh', 'max'] as const;
 const REASONING_EFFORT_ZH: Record<(typeof REASONING_EFFORT_ORDER)[number], string> = {
+  off: '关',
+  none: '无',
   minimal: '极简',
   low: '低',
   medium: '中',
+  default: '默认',
   high: '高',
   xhigh: '超高',
   max: '最大',

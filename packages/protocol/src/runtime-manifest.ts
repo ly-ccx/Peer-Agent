@@ -1,3 +1,4 @@
+import type { RoutingRuntimeModel } from './model-routing.ts';
 import type { RuntimePoolReleaseInput, RuntimePoolReleaseResult, RuntimePoolStatus, RuntimeProbeResult } from './project.ts';
 
 export type RuntimeCategory = 'builtin' | 'native_cli' | 'acp' | 'custom_acp';
@@ -158,6 +159,10 @@ export interface RuntimeInstanceProbeResult extends Omit<RuntimeProbeResult, 'ad
   readonly elapsedMs?: number;
   readonly admitted: boolean;
   readonly admissionCode: string | null;
+  readonly routingModels?: readonly (Omit<RoutingRuntimeModel, 'reasoningEffortLevels' | 'defaultReasoningEffort'> & {
+    readonly reasoningEffortLevels: readonly string[];
+    readonly defaultReasoningEffort?: string;
+  })[];
 }
 
 export interface RuntimeInstancesProbeResult {

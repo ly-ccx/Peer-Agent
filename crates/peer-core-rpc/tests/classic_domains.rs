@@ -409,6 +409,7 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
                 "groupId": "prov-1",
                 "model": "gpt-5",
                 "modelLabel": "GPT 5 Pro",
+                "reasoningEffortLevels": ["xhigh", "high", "off", "default", "low"],
                 "enabled": true
             }]
         }))
@@ -637,6 +638,10 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
     );
     let native = client.call("runtime.probe", json!({"kind":"peer"})).await;
     assert_eq!(native["result"]["capabilities"]["supportsDirectChat"], true);
+    assert_eq!(
+        native["result"]["capabilities"]["efforts"],
+        json!(["off", "low", "default", "high", "xhigh"])
+    );
     assert_eq!(native["result"]["admitted"], true);
     let reserved = client.call("runtime.probe", json!({"kind":"acp"})).await;
     assert_eq!(reserved["result"]["admitted"], false);
