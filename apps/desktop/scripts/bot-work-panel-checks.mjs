@@ -149,7 +149,7 @@ export function assertWorkPanelGeometry(bounds, appearance) {
   assert.equal(bounds.panelHeader.height, 48);
   assert.ok(bounds.auxiliaryBottomGap >= 0);
   assert.equal(bounds.horizontalOverflow, 0);
-  assert.equal(bounds.background, appearance === 'dark' ? 'rgb(33, 33, 37)' : 'rgb(255, 255, 255)');
+  assert.equal(bounds.background, appearance === 'dark' ? 'rgb(25, 25, 28)' : 'rgb(250, 250, 251)');
   const border = appearance === 'dark' ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 15, 22, 0.09)';
   assert.ok(bounds.borderToken, 'the Frost border token must resolve');
   assert.deepEqual(bounds.borders, Array.from({ length: 4 }, () => ['1px', 'solid', border]));
