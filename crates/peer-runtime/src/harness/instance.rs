@@ -275,17 +275,33 @@ async fn observe_instance(
             observed.protocol = Some("acp_stdio".into());
             let mut capabilities = client.capabilities(manifest, verified);
             if verified && manifest.capabilities.model_catalog {
-                capabilities.models = client.probe_models().await;
-                routing_models = capabilities
+                let preferred = binding.and_then(|row| row.model.as_deref());
+                let catalog = client.probe_catalog(preferred).await;
+                capabilities.models = catalog
                     .models
-                    .iter()
-                    .map(|id| peer_protocol::model_routing::RoutingRuntimeModel {
-                        id: id.clone(),
-                        label: id.clone(),
-                        family: manifest.id.clone(),
-                        supports_vision: client.supports_image_prompt(),
-                        reasoning_effort_levels: vec![],
-                        default_reasoning_effort: None,
+                    .into_iter()
+                    .filter(|model| safe_catalog_id(model))
+                    .collect();
+                capabilities.efforts = catalog
+                    .efforts
+                    .into_iter()
+                    .filter(|effort| safe_catalog_id(effort))
+                    .collect();
+                let default_effort = catalog.default_effort.filter(|effort| {
+                    safe_catalog_id(effort)
+                        && capabilities.efforts.iter().any(|level| level == effort)
+                });
+                routing_models = catalog
+                    .routing_models
+                    .into_iter()
+                    .filter(|model| safe_catalog_id(&model.id))
+                    .map(|mut model| {
+                        model.family.clone_from(&manifest.id);
+                        model
+                            .reasoning_effort_levels
+                            .retain(|effort| safe_catalog_id(effort));
+                        model.default_reasoning_effort.clone_from(&default_effort);
+                        model
                     })
                     .collect();
             }

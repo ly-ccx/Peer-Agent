@@ -92,22 +92,37 @@ fn rows(value: &Value) -> Result<Vec<Value>, ModelError> {
     Ok(rows)
 }
 
+fn safe_effort_token(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 fn declared_effort_levels(value: &Value) -> Option<Vec<String>> {
+    const KNOWN: [&str; 9] = [
+        "off", "none", "minimal", "low", "medium", "default", "high", "xhigh", "max",
+    ];
     let declared = value.as_array()?;
-    let levels: Vec<_> = ["off", "low", "medium", "default", "high", "xhigh", "max"]
-        .into_iter()
-        .filter(|level| {
-            declared.iter().filter_map(Value::as_str).any(|value| {
-                let value = trim(value);
-                value.eq_ignore_ascii_case(level)
-                    || (*level == "off"
-                        && (value.eq_ignore_ascii_case("none")
-                            || value.eq_ignore_ascii_case("minimal")))
-            })
-        })
-        .map(str::to_owned)
-        .collect();
-    (!levels.is_empty()).then_some(levels)
+    let mut levels = Vec::new();
+    for raw in declared.iter().filter_map(Value::as_str) {
+        let trimmed = trim(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canonical = KNOWN
+            .into_iter()
+            .find(|level| trimmed.eq_ignore_ascii_case(level))
+            .unwrap_or(trimmed);
+        if safe_effort_token(canonical) && !levels.iter().any(|level| level == canonical) {
+            levels.push(canonical.to_owned());
+        }
+    }
+    (!levels.is_empty()).then(|| peer_protocol::model_routing::sort_reasoning_efforts(levels))
 }
 
 pub(crate) fn project(value: &Value) -> Result<Vec<ModelCatalogEntry>, ModelError> {

@@ -336,7 +336,14 @@ impl WorkerTransport<'_> {
                 return Err("unknown_outcome");
             }
             let opened = driver
-                .open(self.resume.as_deref(), episode.identity.model.as_deref())
+                .open(
+                    self.resume.as_deref(),
+                    episode.identity.model.as_deref(),
+                    self.binding
+                        .effort
+                        .as_deref()
+                        .or(episode.identity.effort.as_deref()),
+                )
                 .await?;
             if let Some(session) = driver.session_id()
                 && let Ok(mut slot) = self.external_session.lock()
@@ -344,6 +351,9 @@ impl WorkerTransport<'_> {
                 *slot = Some(session.to_owned());
             }
             episode.identity.model = opened.model;
+            if opened.effort.is_some() {
+                episode.identity.effort = opened.effort;
+            }
             (episode.freeze)(&episode.identity)?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);

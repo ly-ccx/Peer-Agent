@@ -53,7 +53,7 @@ export async function checkQuickChatBots({ app, quick, native, fixture, until, r
     const options = await quick.evaluate(async id => (await window.peerAgent.projectAgentGet({ workspaceId: id })).modelOptions, fixture.bots[0].workspaceId);
     const second = options.find(item => item.label === 'RC Bot model B');
     const highest = second.reasoningEffortLevels.at(-1);
-    const effortLabel = highest === 'max' ? '最大强度思考' : highest === 'xhigh' ? '超高强度思考' : '深度思考';
+    const effortLabel = highest === 'max' ? '最大' : highest === 'xhigh' ? '超高' : '高';
     await selectNative(strength, effortLabel);
     await until(() => strength.isEnabled(), Boolean);
     await until(() => getBot(fixture.bots[0].workspaceId), profile => profile.modelPolicy?.overrides?.project_agent?.reasoningEffort === highest);

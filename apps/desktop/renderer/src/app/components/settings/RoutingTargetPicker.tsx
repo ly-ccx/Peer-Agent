@@ -1,20 +1,27 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { PEER_ROUTING_RUNTIME, routingRuntimeId, type ModelReasoningEffort, type RoutingRuntimeOption, type RoutingTargetBinding } from '@peer-agent/protocol';
+import { PEER_ROUTING_RUNTIME, routingRuntimeId, type KnownModelReasoningEffort, type ModelReasoningEffort, type RoutingRuntimeOption, type RoutingTargetBinding } from '@peer-agent/protocol';
 import { ExecutorIcon } from '../../../project-agent/ExecutorIcon';
 import { Switch } from '../../../ui/boolean-controls';
 import { PeerIcon } from '../../../ui/icons';
 import { useInteractionLayer } from '../../hooks/useInteractionLayer';
 import { routingModel, routingPickerDirectory, routingPickerEfforts, routingPickerSelection } from './routingTargetPickerState';
 
-const effortLabels: Record<ModelReasoningEffort, readonly [string, string]> = {
-  default: ['默认', 'Default'], off: ['关闭', 'Off'], low: ['轻量', 'Low'], medium: ['标准', 'Medium'],
-  high: ['深度', 'High'], xhigh: ['超高', 'Extra high'], max: ['最大', 'Max'],
+const effortLabels: Record<KnownModelReasoningEffort, readonly [string, string]> = {
+  off: ['关闭', 'Off'],
+  none: ['无', 'None'],
+  minimal: ['极低', 'Minimal'],
+  low: ['低', 'Low'],
+  medium: ['中', 'Medium'],
+  default: ['默认', 'Default'],
+  high: ['高', 'High'],
+  xhigh: ['超高', 'Extra high'],
+  max: ['最大', 'Max'],
 };
 
-export function routingEffortLabel(effort: ModelReasoningEffort, zh: boolean, compact = false, standard = false) {
-  const label = effort === 'default' && standard ? (zh ? '标准' : 'Standard') : effortLabels[effort][zh ? 0 : 1];
-  return compact ? label : zh ? `${label}思考` : `${label} reasoning`;
+export function routingEffortLabel(effort: ModelReasoningEffort, zh: boolean, _compact = false, _standard = false) {
+  const known = effortLabels[effort as KnownModelReasoningEffort];
+  return known ? known[zh ? 0 : 1] : effort;
 }
 
 export function RoutingTargetLabel({ value, runtimes, zh, resolvedLabel, showEffort = true }: {
@@ -36,7 +43,7 @@ export function RoutingTargetLabel({ value, runtimes, zh, resolvedLabel, showEff
       {label ? <span className="routing-picker-model-name">{label}</span> : null}
     </span>
     {showEffort && effort && model?.reasoningEffortLevels?.includes(effort) ?
-      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh, false, !model.reasoningEffortLevels.includes('medium'))}</span> : null}
+      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh)}</span> : null}
     {showEffort && value.fastMode && model?.supportsFastMode ?
       <span className="routing-picker-effort-tag">{zh ? '快速' : 'Fast'}</span> : null}
   </>;
@@ -178,7 +185,7 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
                     <button key={effort ?? '__auto__'} type="button" className="routing-pop-effort-opt"
                       aria-pressed={displayedEffort === effort}
                       onClick={() => setDraft({ ...draft, reasoningEffort: effort })}>
-                      {effort ? routingEffortLabel(effort, zh, true, true) : zh ? '默认' : 'Default'}
+                      {effort ? routingEffortLabel(effort, zh) : zh ? '默认' : 'Default'}
                     </button>)}
                 </div>
               </> : null}

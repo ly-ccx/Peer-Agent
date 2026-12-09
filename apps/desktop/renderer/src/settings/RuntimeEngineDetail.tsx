@@ -31,15 +31,26 @@ const detailTabs = [
 
 const REASONING_EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'default', 'high', 'xhigh', 'max'] as const;
 const REASONING_EFFORT_ZH: Record<(typeof REASONING_EFFORT_ORDER)[number], string> = {
-  off: '关',
+  off: '关闭',
   none: '无',
-  minimal: '极简',
+  minimal: '极低',
   low: '低',
   medium: '中',
   default: '默认',
   high: '高',
   xhigh: '超高',
   max: '最大',
+};
+const REASONING_EFFORT_EN: Record<(typeof REASONING_EFFORT_ORDER)[number], string> = {
+  off: 'Off',
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  default: 'Default',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
 };
 
 /** Fixed low-to-high order. Chinese uses short labels; English keeps the canonical ids. */
@@ -56,7 +67,7 @@ export function formatReasoningEfforts(efforts: readonly string[], zh: boolean):
     if (index === undefined) extra.push(effort.trim());
     else {
       const id = REASONING_EFFORT_ORDER[index]!;
-      known.push({ index, label: zh ? REASONING_EFFORT_ZH[id] : id });
+      known.push({ index, label: zh ? REASONING_EFFORT_ZH[id] : REASONING_EFFORT_EN[id] });
     }
   }
   known.sort((left, right) => left.index - right.index);

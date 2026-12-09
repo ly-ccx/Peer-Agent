@@ -587,7 +587,7 @@ test('normalizeReasoningEffortLevels matches Desktop UI rules', () => {
   assert.deepEqual(normalizeReasoningEffortLevels([]), ['off', 'low', 'default', 'high']);
   assert.deepEqual(
     normalizeReasoningEffortLevels(['high', 'off', 'xhigh', 'bogus', 'low']),
-    ['off', 'low', 'high', 'xhigh'],
+    ['off', 'low', 'high', 'xhigh', 'bogus'],
   );
   assert.deepEqual(
     normalizeReasoningEffortLevels(['medium', 'high', 'low']),

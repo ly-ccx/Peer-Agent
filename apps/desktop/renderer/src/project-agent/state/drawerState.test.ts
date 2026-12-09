@@ -410,7 +410,9 @@ test('frozen worker selection carries only the recorded and recognized effort', 
   assert.equal(recorded.modelProviderId, 'worker-id');
   assert.equal(recorded.modelEffort, 'xhigh');
   assert.equal(read({ ...worker, reasoningEffort: 'off' }).modelEffort, 'off');
-  for (const legacy of [worker, { ...worker, reasoningEffort: 'unknown' }, { ...worker, reasoningEffort: null }]) {
+  assert.equal(read({ ...worker, reasoningEffort: 'ultra' }).modelEffort, 'ultra');
+  assert.equal(read({ ...worker, reasoningEffort: 'minimal' }).modelEffort, 'minimal');
+  for (const legacy of [worker, { ...worker, reasoningEffort: 'bad effort' }, { ...worker, reasoningEffort: null }]) {
     assert.equal(read(legacy).modelLabel, 'worker-model');
     assert.equal('modelEffort' in read(legacy), false);
   }

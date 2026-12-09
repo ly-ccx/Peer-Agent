@@ -35,7 +35,16 @@ const MODEL_POLICY_ROLES: [&str; 8] = [
     "compactor",
 ];
 const MODEL_POLICY_TIERS: [&str; 4] = ["strong", "fast", "economy", "vision"];
-const REASONING_EFFORTS: [&str; 7] = ["off", "low", "medium", "default", "high", "xhigh", "max"];
+fn accepts_reasoning_effort(effort: &str) -> bool {
+    (1..=64).contains(&effort.len())
+        && effort
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && effort
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
 const ACTIVE_PLAN_STATUSES: [&str; 8] = [
     "drafting",
     "awaiting_approval",
@@ -176,7 +185,7 @@ fn validate_model_policy_shape(policy: &Value) -> Result<(), &'static str> {
                 let Some(effort) = effort_val.as_str() else {
                     return Err("INVALID_REASONING_EFFORT");
                 };
-                if !REASONING_EFFORTS.contains(&effort) {
+                if !accepts_reasoning_effort(effort) {
                     return Err("INVALID_REASONING_EFFORT");
                 }
             }

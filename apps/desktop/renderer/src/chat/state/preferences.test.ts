@@ -18,10 +18,14 @@ import {
 
 describe('effortLabel', () => {
   it('uses distinct labels for xhigh and max', () => {
-    assert.equal(effortLabel('xhigh', false), 'Extra-high reasoning');
-    assert.equal(effortLabel('max', false), 'Max reasoning');
-    assert.equal(effortLabel('xhigh', true), '超高强度思考');
-    assert.equal(effortLabel('max', true), '最大强度思考');
+    assert.equal(effortLabel('xhigh', false), 'Extra high');
+    assert.equal(effortLabel('max', false), 'Max');
+    assert.equal(effortLabel('xhigh', true), '超高');
+    assert.equal(effortLabel('max', true), '最大');
+    assert.equal(effortLabel('none', true), '无');
+    assert.equal(effortLabel('minimal', false), 'Minimal');
+    assert.equal(effortLabel('ultra', true), 'ultra');
+    assert.equal(effortLabel('extended', false), 'extended');
     assert.notEqual(effortLabel('xhigh', false), effortLabel('max', false));
   });
 });
@@ -29,9 +33,12 @@ describe('effortLabel', () => {
 describe('effortShortLabel', () => {
   it('distinguishes the engine default from a standard intensity', () => {
     assert.equal(effortShortLabel('default', true, true), '默认');
-    assert.equal(effortShortLabel('default', false, true), 'Auto');
-    assert.equal(effortShortLabel('default', true), '标准');
+    assert.equal(effortShortLabel('default', false, true), 'Default');
+    assert.equal(effortShortLabel('default', true), '默认');
+    assert.equal(effortShortLabel('off', true), '关闭');
+    assert.equal(effortShortLabel('none', false), 'None');
     assert.equal(effortShortLabel('xhigh', true), '超高');
+    assert.equal(effortShortLabel('ultra', false), 'ultra');
   });
 });
 
@@ -69,13 +76,21 @@ describe('normalizeEffortLevels', () => {
     assert.deepEqual(result, ['low', 'medium', 'default', 'high', 'xhigh']);
   });
 
-  it('drops invalid values; falls back to BASE when nothing valid remains', () => {
-    assert.deepEqual(normalizeEffortLevels(['bogus', 'nope']), BASE_EFFORT_LEVELS);
+  it('keeps factory ids and falls back only when nothing legal remains', () => {
+    assert.deepEqual(normalizeEffortLevels(['bogus', 'nope']), ['bogus', 'nope']);
+    assert.deepEqual(normalizeEffortLevels(['bad effort', '']), BASE_EFFORT_LEVELS);
   });
 
-  it('drops invalid values but keeps valid ones without inventing off', () => {
-    const result = normalizeEffortLevels(['low', 'bogus', 'high']);
-    assert.deepEqual(result, ['low', 'high']);
+  it('keeps factory ids beside known levels without inventing off', () => {
+    const result = normalizeEffortLevels(['low', 'bogus', 'high', 'ultra']);
+    assert.deepEqual(result, ['low', 'high', 'bogus', 'ultra']);
+  });
+
+  it('orders the nine known ranks and keeps unknown factory ids after them', () => {
+    assert.deepEqual(
+      normalizeEffortLevels(['max', 'none', 'ultra', 'minimal', 'off']),
+      ['off', 'none', 'minimal', 'max', 'ultra'],
+    );
   });
 
   it('keeps the model-native max level after normalization', () => {
@@ -93,15 +108,18 @@ describe('hasTunableEffortLevels', () => {
     assert.equal(hasTunableEffortLevels([]), false);
   });
 
-  it('returns false when the only level is off (degenerate channel)', () => {
-    // supportsReasoning=true but effortLevels=['off']
+  it('returns false when the only levels are off or none', () => {
     assert.equal(hasTunableEffortLevels(['off']), false);
+    assert.equal(hasTunableEffortLevels(['none']), false);
+    assert.equal(hasTunableEffortLevels(['off', 'none']), false);
   });
 
-  it('returns true when there is at least one non-off level', () => {
+  it('returns true when there is at least one thinking level', () => {
     assert.equal(hasTunableEffortLevels(['off', 'default']), true);
     assert.equal(hasTunableEffortLevels(['low', 'medium', 'high']), true);
     assert.equal(hasTunableEffortLevels(['high']), true);
+    assert.equal(hasTunableEffortLevels(['none', 'minimal']), true);
+    assert.equal(hasTunableEffortLevels(['ultra']), true);
   });
 });
 

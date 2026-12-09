@@ -295,3 +295,26 @@ impl RuntimeFrozenIdentity {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RuntimeBinding;
+
+    #[test]
+    fn binding_keeps_factory_efforts() {
+        for effort in [
+            "minimal", "none", "ultra", "extended", "x-high", "level_1", "gpt.5",
+        ] {
+            let binding = RuntimeBinding {
+                effort: Some(effort.into()),
+                ..RuntimeBinding::default()
+            };
+            assert!(binding.validate().is_ok(), "{effort}");
+        }
+        let spaced = RuntimeBinding {
+            effort: Some(" bad".into()),
+            ..RuntimeBinding::default()
+        };
+        assert!(spaced.validate().is_err());
+    }
+}

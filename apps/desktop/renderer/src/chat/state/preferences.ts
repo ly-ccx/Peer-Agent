@@ -22,9 +22,9 @@ export const OPENAI_EFFORT_LEVELS: readonly EffortLevel[] = ['off', 'low', 'defa
  * 把后端透传的 provider 原生档位（reasoningEffortLevels）归一化成 UI 可直接渲染的档位列表。
  *
  * 归一化规则（解决 channel 各自档位口径不一致的问题）：
- * - 过滤掉非法值（非 EffortLevel 的字符串一律丢弃）。
+ * - 保留安全的原厂档位（含 minimal / none / ultra），只丢掉空白、控制字符和超长串。
  * - 渠道声明什么就渲染什么：Grok 仅 low/medium/high，不强制补 off。
- * - 按固定顺序排序，确保 UI 档位顺序稳定。
+ * - 已知九档按由低到高排前，未知原厂档位保持首次出现顺序。
  * - 入参为空 / 全部非法 / 未提供时，回退到通用四档 BASE_EFFORT_LEVELS。
  */
 export function normalizeEffortLevels(raw: readonly string[] | undefined | null): readonly EffortLevel[] {
@@ -33,14 +33,13 @@ export function normalizeEffortLevels(raw: readonly string[] | undefined | null)
 }
 
 /**
- * 判断档位列表是否还有「除 off 外」的可调档位。
+ * 判断档位列表是否还有可调档位。
  *
- * 退化场景：supportsReasoning=true 但渠道只上报 ['off']。
- * 此时 UI 不应再渲染思考强度滑块/按钮，避免「只有关闭思考的单点滑块」。
+ * `off` 与 `none` 都表示不思考。只上报这两档时不渲染强度控件。
  */
 export function hasTunableEffortLevels(levels: readonly EffortLevel[] | undefined | null): boolean {
   if (!levels || levels.length === 0) return false;
-  return levels.some((level) => level !== 'off');
+  return levels.some((level) => level !== 'off' && level !== 'none');
 }
 
 /** EffortLevel 类型守卫。 */
@@ -252,27 +251,28 @@ export function modeTitle(mode: ChatMode, isZh: boolean): string {
     : 'Plan and execute automatically; interrupt only for high-risk decisions';
 }
 
-export function effortLabel(level: EffortLevel, isZh: boolean, defaultIsAuto = false): string {
-  if (level === 'off') return isZh ? '关闭思考' : 'Reasoning off';
-  if (level === 'low') return isZh ? '简洁思考' : 'Low reasoning';
-  if (level === 'medium') return isZh ? '均衡思考' : 'Medium reasoning';
-  if (level === 'high') return isZh ? '深度思考' : 'High reasoning';
-  if (level === 'xhigh') return isZh ? '超高强度思考' : 'Extra-high reasoning';
-  if (level === 'max') return isZh ? '最大强度思考' : 'Max reasoning';
-  if (defaultIsAuto) return isZh ? '跟随默认思考力度' : 'Use default reasoning effort';
-  return isZh ? '标准思考' : 'Default reasoning';
+const EFFORT_LABELS: Record<string, readonly [string, string]> = {
+  off: ['关闭', 'Off'],
+  none: ['无', 'None'],
+  minimal: ['极低', 'Minimal'],
+  low: ['低', 'Low'],
+  medium: ['中', 'Medium'],
+  default: ['默认', 'Default'],
+  high: ['高', 'High'],
+  xhigh: ['超高', 'Extra high'],
+  max: ['最大', 'Max'],
+};
+
+/** Known ranks use one short label. Unknown factory ids are shown as declared. */
+export function effortLabel(level: EffortLevel, isZh: boolean, _defaultIsAuto = false): string {
+  const known = EFFORT_LABELS[level];
+  if (!known) return level;
+  return known[isZh ? 0 : 1];
 }
 
-/** Compact effort shown beside the model name. */
+/** Compact effort shown beside the model name. Same words as `effortLabel`. */
 export function effortShortLabel(level: EffortLevel, isZh: boolean, defaultIsAuto = false): string {
-  if (level === 'off') return isZh ? '关' : 'Off';
-  if (level === 'low') return isZh ? '低' : 'Low';
-  if (level === 'medium') return isZh ? '中' : 'Med';
-  if (level === 'high') return isZh ? '高' : 'High';
-  if (level === 'xhigh') return isZh ? '超高' : 'Max+';
-  if (level === 'max') return isZh ? '最大' : 'Max';
-  if (defaultIsAuto) return isZh ? '默认' : 'Auto';
-  return isZh ? '标准' : 'Std';
+  return effortLabel(level, isZh, defaultIsAuto);
 }
 
 /** 合法对话模式枚举。 */

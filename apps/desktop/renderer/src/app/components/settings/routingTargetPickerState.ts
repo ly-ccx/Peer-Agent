@@ -7,7 +7,7 @@ export function routingModel(runtime: RoutingRuntimeOption | undefined, id: stri
 export function routingPickerEfforts(model: RoutingRuntimeModel | undefined): readonly (ModelReasoningEffort | null)[] {
   const levels = model ? modelReasoningLevels(model) : [];
   if (!levels.length) return [];
-  return [null, ...levels.filter(effort => effort !== 'default' || !levels.includes('medium'))];
+  return [null, ...levels];
 }
 
 export function routingPickerDirectory(
