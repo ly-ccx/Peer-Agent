@@ -200,6 +200,15 @@ async fn catalog_reads_thought_level_and_refreshes_the_preferred_model() {
     let catalog = opened(driver.probe_catalog(None).await);
     assert_eq!(catalog.models, ["model-a", "model-b", "model-c"]);
     assert_eq!(
+        catalog
+            .routing_models
+            .iter()
+            .find(|model| model.id == "model-a")
+            .unwrap()
+            .label,
+        "Model A"
+    );
+    assert_eq!(
         catalog.efforts,
         ["none", "minimal", "low", "high", "max", "ultra"]
     );
@@ -405,5 +414,17 @@ async fn catalog_probe_timeout_is_a_failed_probe() {
         probe,
         AcpCatalogProbe::Failed("runtime_catalog_probe_timeout")
     ));
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_close_does_not_wait_out_a_silent_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-close-hang").await;
+    let started = std::time::Instant::now();
+    let catalog = opened(driver.probe_catalog(None).await);
+    assert!(catalog.models.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
     driver.stop().await.unwrap();
 }

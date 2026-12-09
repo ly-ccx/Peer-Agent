@@ -30,6 +30,8 @@ pub(super) const INITIALIZE_BUDGET: Duration = Duration::from_secs(8);
 pub(super) const CATALOG_PROBE_BUDGET: Duration = Duration::from_secs(15);
 const WRITE_BUDGET: Duration = Duration::from_secs(2);
 const CANCEL_BUDGET: Duration = Duration::from_millis(1500);
+/// Best-effort `session/close` after a catalog read. A silent agent must not add the setup budget.
+const CLOSE_BUDGET: Duration = Duration::from_millis(500);
 
 pub struct GenericAcpClientDriver {
     cli: ManagedCli,
@@ -310,7 +312,7 @@ impl GenericAcpClientDriver {
         let models = models.into_iter().map(|model| model.id).collect();
         if let Some(session) = self.session.clone() {
             let _ = self
-                .request("session/close", json!({"sessionId": session}))
+                .request_within(CLOSE_BUDGET, "session/close", json!({"sessionId": session}))
                 .await;
             self.forget_session();
         }
@@ -1026,7 +1028,6 @@ fn offered_models(options: &Value) -> Vec<OfferedModel> {
         choices.push(OfferedModel { id, label });
     };
     if let Some(config) = model_config(options) {
-        add(&config["currentValue"], &config["currentValue"]);
         for option in config["options"].as_array().into_iter().flatten() {
             if let Some(group) = option["options"].as_array() {
                 for nested in group {
@@ -1036,6 +1037,7 @@ fn offered_models(options: &Value) -> Vec<OfferedModel> {
                 add(&option["value"], option_label(option, &option["value"]));
             }
         }
+        add(&config["currentValue"], &config["currentValue"]);
     } else {
         let models = &options["models"];
         for model in models["availableModels"].as_array().into_iter().flatten() {

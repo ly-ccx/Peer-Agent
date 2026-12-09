@@ -5,7 +5,7 @@ import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
-import { engineDetails, engineState, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
+import { acpCatalogNotice, engineDetails, engineState, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
 import { AddRuntimeWizard } from './AddRuntimeWizard';
 import {
   RuntimeDetailMenu, RuntimeEngineDetail, RuntimeStatus, runtimeCliMissing, runtimeOffersManagedInstall,
@@ -255,7 +255,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
       <RuntimeEngineDetail key={selected.instance.instanceId} entry={selected} zh={zh} isDefault={selected.instance.instanceId === defaultId}
         checking={checking.has(selected.instance.instanceId)} modelCount={modelCount}
         onOpenProviders={onOpenProviders}
-        onChoosePath={runtimeCliMissing(selected) || engineState(selected) === 'needsLogin' ? () => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected) : undefined}
+        onChoosePath={runtimeCliMissing(selected) || engineState(selected) === 'needsLogin' || acpCatalogNotice(selected) === 'failed' ? () => openEditor(selected.source === 'configured' ? 'edit' : 'connect', selected) : undefined}
         onProbe={() => { void Promise.all([probeRuntimeDirectory([selected.instance.instanceId]), refreshPool()]); }}
         globalDefault={<button type="button" className="runtime-stat-action" disabled={busy || !runtimeSelectable(selected) || checking.has(selected.instance.instanceId)}
           title={engineDetails(selected, zh)}

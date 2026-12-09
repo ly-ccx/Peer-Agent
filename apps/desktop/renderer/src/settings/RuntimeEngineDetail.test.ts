@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import type { RuntimeCapabilities, RuntimeInstanceProbeResult } from '@peer-agent/protocol';
 import { loadManifestCatalog } from '../../../../../packages/runtime-manifest/src/index.ts';
-import { acpBoundaryNote, engineDetails, engineState, engineStatus } from './runtimeCatalog.ts';
+import { acpBoundaryNote, acpCatalogNotice, engineDetails, engineState, engineStatus } from './runtimeCatalog.ts';
 import * as runtimeCatalog from './runtimeCatalog.ts';
 import { newRuntimeInstance, type RuntimeDirectoryEntry } from './runtimeDirectoryState.ts';
 import * as runtimeDirectoryState from './runtimeDirectoryState.ts';
@@ -298,4 +298,41 @@ test('an ACP engine that needs sign-in says so and offers a local path', () => {
   assert.match(html, /该引擎当前未登录，暂无法拉取可用模型/);
   assert.match(html, /重新探测/);
   assert.match(html, /改用本机路径/);
+});
+
+test('a failed ACP catalog probe shows the retry banner and a local path', () => {
+  const manifest = loadManifestCatalog().find(item => item.id === 'antigravity_acp');
+  assert.ok(manifest);
+  const instance = newRuntimeInstance(manifest);
+  const probe = (diagnostic: string): RuntimeDirectoryEntry => ({
+    manifest, instance, source: 'configured',
+    probe: {
+      kind: 'acp', instanceId: instance.instanceId, manifestId: manifest.id, transport: 'acp_stdio',
+      version: '1.5.2', protocol: 'acp_stdio', admitted: false, admissionBlockers: [],
+      capabilities: {
+        supportsDirectChat: true, supportsPersistentThread: true, supportsMidTurnSteer: false,
+        supportsApprovalBridge: 'callback', supportsMcpPassthrough: false, supportsBrowserNative: false,
+        supportsResume: true, supportsCancel: true, supportsPreDispatchRoundLimit: false,
+        supportsProcessTreeContainment: true, quotaSource: 'log', models: [], efforts: [],
+      },
+      admissionCode: diagnostic, diagnostic, installationPath: '/usr/local/bin/agy', elapsedMs: 4,
+    },
+  });
+  for (const diagnostic of ['runtime_catalog_probe_timeout', 'runtime_acp_request_failed']) {
+    const entry = probe(diagnostic);
+    assert.equal(acpCatalogNotice(entry), 'failed');
+    if (diagnostic === 'runtime_catalog_probe_timeout') assert.equal(engineState(entry), 'timedOut');
+    const html = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
+      entry, zh: true, isDefault: false, checking: false, modelCount: 0, actions: null, globalDefault: '设为默认',
+      onChoosePath() {}, onProbe() {},
+    }));
+    assert.match(html, /未能拉取模型列表（探测超时或出错）/);
+    assert.match(html, /重新探测/);
+    assert.match(html, /改用本机路径/);
+    const checking = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
+      entry, zh: true, isDefault: false, checking: true, modelCount: 0, actions: null, globalDefault: '设为默认',
+      onChoosePath() {}, onProbe() {},
+    }));
+    assert.doesNotMatch(checking, /未能拉取模型列表/);
+  }
 });

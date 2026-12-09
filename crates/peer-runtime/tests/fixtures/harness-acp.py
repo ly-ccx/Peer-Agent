@@ -11,13 +11,14 @@ if sys.argv[1:] == ["--version"]:
     sys.exit(0)
 assert sys.argv[1:] in (
     ["acp"], ["acp-v2"], ["acp-catalog"], ["acp-effort-id"], ["acp-effort"],
-    ["acp-auth"], ["acp-v2-models"], ["acp-hang"],
+    ["acp-auth"], ["acp-v2-models"], ["acp-hang"], ["acp-close-hang"],
 )
 v2 = sys.argv[1] in ("acp-v2", "acp-v2-models")
 effort_mode = sys.argv[1] if sys.argv[1] in ("acp-catalog", "acp-effort-id", "acp-effort") else ""
 auth_required = sys.argv[1] == "acp-auth"
 v2_models = sys.argv[1] == "acp-v2-models"
 hang = sys.argv[1] == "acp-hang"
+close_hang = sys.argv[1] == "acp-close-hang"
 worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
 assert "OPENAI_API_KEY" not in os.environ
 assert "OPENCODE_CONFIG_CONTENT" in os.environ
@@ -59,7 +60,7 @@ def serve_effort(mode):
                 {
                     "id": "model", "type": "select", "category": "model", "currentValue": "model-a",
                     "options": [
-                        {"value": "model-a"}, {"value": "model-b"},
+                        {"value": "model-a", "name": "Model A"}, {"value": "model-b"},
                         {"name": "Grouped", "options": [{"value": "model-c"}]},
                     ],
                 },
@@ -261,7 +262,8 @@ for line in sys.stdin:
             finish("cancelled")
             prompt = None
     elif method == "session/close":
-        reply(rpc_id)
+        if not close_hang:
+            reply(rpc_id)
     elif rpc_id == "ask-1":
         outcome = frame["result"]["outcome"]
         selected = outcome.get("optionId")

@@ -3,7 +3,7 @@ import type { RuntimeDeclaredCapabilities, RuntimeSettingKey, RuntimeSettingSect
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
-import { acpBoundaryNote, engineDetails, engineState, engineStatus, quotaSourceLabel } from './runtimeCatalog';
+import { acpBoundaryNote, acpCatalogNotice, engineDetails, engineState, engineStatus, quotaSourceLabel } from './runtimeCatalog';
 import { bindingForRuntime, runtimeDisplayName, runtimeProtocol, type RuntimeDirectoryEntry } from './runtimeDirectoryState';
 
 export const runtimeFieldLabels: Record<RuntimeSettingKey, readonly [string, string]> = {
@@ -152,7 +152,7 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
   const missing = runtimeCliMissing(entry);
   const state = engineState(entry, checking);
   const needsLogin = state === 'needsLogin';
-  const catalogFailed = state === 'timedOut' && entry.probe?.diagnostic === 'runtime_catalog_probe_timeout';
+  const catalogFailed = !checking && !missing && acpCatalogNotice(entry) === 'failed';
   const models = observedCaps?.models ?? [];
   const efforts = observedCaps?.efforts ?? [];
   const binding = bindingForRuntime(entry);
