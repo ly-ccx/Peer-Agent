@@ -69,7 +69,10 @@ const plan = {
   epoch: 1, revision: 2, updatedAt: '2026-11-27T00:00:00Z', total: 1, completed: 0, blocked: 0,
   steps: [{ title: 'Verify', status: 'in_progress' }],
 };
-const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
+const models = [
+  { id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' },
+  { id: 'uuid-glm', groupId: 'glm-coding-plan-cn', model: 'glm-5.4', label: 'GLM-5.4' },
+];
 function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object,
   failure?: { code: string; message?: string },
   extra?: {
@@ -216,4 +219,48 @@ test('task failures report concurrent state changes and show the details action'
   assert.match(en, /State changed concurrently during execution.*>Details<\/button>/);
   const zh = render(1, undefined, 'zh-CN', undefined, failure);
   assert.match(zh, /执行期间状态发生并发变更.*>详情<\/button>/);
+});
+
+const originBinding = {
+  targetBranch: 'PeerAgent/rc-55-train', baseCommit: 'e81be11b1c86cce74fd1cd905b740b637e14dc4a',
+  taskBranch: 'PeerAgent/fix-item-311', executionIsolation: 'worktree',
+};
+
+test('a placeholder worker model is never shown as the word default', () => {
+  for (const worker of [
+    { modelId: 'default', modelProviderId: 'native' },
+    { modelId: 'Default', modelProviderId: 'native', reasoningEffort: 'default' },
+    { modelProviderId: 'native' },
+  ]) {
+    const markup = render(1, worker as Record<string, string>, 'zh-CN');
+    assert.doesNotMatch(markup, /bot-task-frozen-model/);
+    assert.doesNotMatch(markup, /bot-task-frozen-model-name">default/i);
+  }
+  const named = render(1, { modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn', reasoningEffort: 'default' }, 'zh-CN');
+  assert.match(named, /bot-task-frozen-model-name">GLM-5.4<\/span>/);
+  assert.doesNotMatch(named, /bot-task-frozen-model-effort|· 默认|· Default/);
+  const composite = render(1, { modelProviderId: 'glm-coding-plan-cn::glm-5.4' }, 'en-US');
+  assert.match(composite, /bot-task-frozen-model-name">GLM-5.4<\/span>/);
+  assert.doesNotMatch(composite, /default/i);
+});
+
+test('the origin jump sits in the lineage row and still targets the originating message', () => {
+  const binding = originBinding;
+  const zh = render(1, { modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn' }, 'zh-CN', binding, undefined, {
+    context: { question: null, messageId: 'msg-origin', content: '' },
+  });
+  assert.match(zh, /class="task-branch-lineage">.*class="task-origin-jump".*定位发起消息.*class="bot-task-coordination-facts"/s);
+  assert.doesNotMatch(zh, /回到发起消息|matter-text-button/);
+  const en = render(1, undefined, 'en-US', binding, undefined, {
+    context: { question: null, messageId: 'msg-origin', content: '' },
+  });
+  assert.match(en, /class="task-origin-jump"[^>]*>.*Jump to origin/);
+  const bare = render(1, undefined, 'zh-CN', undefined, undefined, {
+    context: { question: null, messageId: 'msg-origin', content: '' },
+  });
+  assert.match(bare, /class="task-origin-bar".*class="task-origin-jump".*定位发起消息/s);
+  assert.doesNotMatch(render(1, undefined, 'zh-CN', originBinding), /task-origin-jump|回到发起消息/);
+  const source = readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8');
+  assert.match(source, /className="task-origin-jump"[\s\S]*onClick=\{handleBackFromScene\}/);
+  assert.match(source, /onBackToBot\(originMessageId\)/);
 });

@@ -449,13 +449,21 @@ function TaskWorkspace({
     void cancellation.cancel({ ...session, title }, i18n).then(finishFocus, () => finishFocus(false));
   } : undefined;
   const model = frozenTaskModel(session, models, i18n);
+  // Work opened from the task list has the bot breadcrumb but no matter route.
+  // The jump only locates the originating message, on the lineage row.
+  const originJump = !matterId && originMessageId ? (
+    <button type="button" className="task-origin-jump" onClick={handleBackFromScene}>
+      <PeerIcon name="chevronLeft" size={12} />
+      {isZh ? '定位发起消息' : 'Jump to origin'}
+    </button>
+  ) : null;
 
   return (
     <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
-        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} /></div>
+        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} />{originJump}</div>
           : <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
-            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />}
+            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} accessory={originJump} />}
 
         {(pendingApproval || approvalUnreadable) && <section className="bot-task-decision">
           <strong><PeerIcon name="info" size={16} />{isZh ? '待你决定' : 'Your decision'}</strong>
@@ -481,9 +489,6 @@ function TaskWorkspace({
               }
             } catch { setVerifyUnknown(true); }
           }}>{isZh ? '重读状态' : 'Refresh status'}</button></div>}
-        {!matterId && originMessageId && <button type="button" className="matter-text-button" onClick={handleBackFromScene}>
-          <PeerIcon name="back" size={14} />{isZh ? '回到发起消息' : 'Return to originating message'}</button>}
-
         <div className="bot-task-coordination-facts">
           <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
             card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
