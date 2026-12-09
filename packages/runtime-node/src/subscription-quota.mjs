@@ -66,8 +66,9 @@ function planTier(value) {
 }
 
 function windowKind(id) {
-  if (id === '5h') return 'rolling_5h';
-  if (id === 'daily' || id === 'weekly' || id === 'monthly') return id;
+  const suffix = String(id).includes('_') ? String(id).slice(String(id).lastIndexOf('_') + 1) : String(id);
+  if (suffix === '5h') return 'rolling_5h';
+  if (suffix === 'daily' || suffix === 'weekly' || suffix === 'monthly') return suffix;
   return 'session';
 }
 
@@ -146,36 +147,17 @@ export async function fetchChatGptUsage({ accessToken, accountId, fetchImpl } = 
 
   const payload = await readJsonResponse(response);
   const rateLimit = payload?.rate_limit || payload?.rateLimit || null;
-  const owned = (key, camel) => rateLimit && Object.prototype.hasOwnProperty.call(rateLimit, key)
-    ? rateLimit[key]
-    : rateLimit && Object.prototype.hasOwnProperty.call(rateLimit, camel) ? rateLimit[camel] : undefined;
-  const primary = owned('primary_window', 'primaryWindow');
-  const secondary = owned('secondary_window', 'secondaryWindow');
-
   const windows = [];
-  for (const [fallback, window] of [['5h', primary], ['weekly', secondary]]) {
-    if (window === undefined) continue;
-    if (window === null) {
-      if (fallback === '5h' && secondary && typeof secondary === 'object') {
-        windows.push({ id: '5h', kind: 'rolling_5h', label: '5h', available: false });
-      }
-      continue;
+  pushLimitWindows(windows, rateLimit, '', true);
+  pushLimitWindows(windows, payload?.code_review_rate_limit ?? payload?.codeReviewRateLimit, 'code_review', false);
+  const additional = payload?.additional_rate_limits ?? payload?.additionalRateLimits;
+  if (Array.isArray(additional)) {
+    for (const row of additional) {
+      const slug = limitSlug(row);
+      if (!slug) continue;
+      const nested = row?.rate_limit ?? row?.rateLimit;
+      pushLimitWindows(windows, nested && typeof nested === 'object' ? nested : row, slug, false);
     }
-    if (typeof window !== 'object') continue;
-    const used = clampPercent(Number(window.used_percent ?? window.usedPercent));
-    if (used == null) continue;
-    const remaining = remainingFromUsed(used);
-    const limitSeconds = Number(window.limit_window_seconds ?? window.limitWindowSeconds);
-    const label = windowLabel(limitSeconds) || fallback;
-    windows.push({
-      id: label,
-      kind: windowKind(label),
-      label,
-      available: true,
-      remainingPercent: remaining ?? undefined,
-      usedPercent: used,
-      resetsAt: plausibleReset(window, limitSeconds),
-    });
   }
 
   if (windows.length === 0) {
@@ -183,6 +165,7 @@ export async function fetchChatGptUsage({ accessToken, accountId, fetchImpl } = 
   }
 
   const primaryWindow = windows.find((window) => window.available !== false) ?? windows[0];
+  const credits = chatgptCredits(payload);
   return {
     success: true,
     status: 'ok',
@@ -191,9 +174,85 @@ export async function fetchChatGptUsage({ accessToken, accountId, fetchImpl } = 
     remainingPercent: primaryWindow.remainingPercent,
     usedPercent: primaryWindow.usedPercent,
     resetsAt: primaryWindow.resetsAt,
+    ...(credits ? { credits } : {}),
     windows,
     fetchedAt: nowIso(),
   };
+}
+
+function plainNumber(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value.trim().replace(/,/g, ''))) return undefined;
+  const number = Number(value.trim().replace(/,/g, ''));
+  return Number.isFinite(number) ? number : undefined;
+}
+
+function limitSlug(row) {
+  const raw = row?.metered_feature ?? row?.meteredFeature ?? row?.id ?? row?.limit_name ?? row?.limitName ?? row?.title;
+  if (typeof raw !== 'string') return undefined;
+  const slug = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 32);
+  return slug || undefined;
+}
+
+function pushLimitWindows(windows, limits, prefix, keepNullPrimary) {
+  if (!limits || typeof limits !== 'object') return;
+  const owned = (key, camel) => Object.prototype.hasOwnProperty.call(limits, key)
+    ? limits[key]
+    : Object.prototype.hasOwnProperty.call(limits, camel) ? limits[camel] : undefined;
+  const primary = owned('primary_window', 'primaryWindow');
+  const secondary = owned('secondary_window', 'secondaryWindow');
+  for (const [fallback, window, name] of [['5h', primary, 'primary'], ['weekly', secondary, 'secondary']]) {
+    if (window === undefined) continue;
+    if (window === null) {
+      if (keepNullPrimary && name === 'primary' && secondary && typeof secondary === 'object') {
+        windows.push({ id: '5h', kind: 'rolling_5h', label: '5h', available: false });
+      }
+      continue;
+    }
+    if (typeof window !== 'object') continue;
+    const used = clampPercent(Number(window.used_percent ?? window.usedPercent));
+    if (used == null) continue;
+    const limitSeconds = Number(window.limit_window_seconds ?? window.limitWindowSeconds);
+    const base = windowLabel(limitSeconds) || fallback;
+    const id = prefix ? `${prefix}_${base}` : base;
+    if (windows.some((item) => item.id === id)) continue;
+    windows.push({
+      id,
+      kind: windowKind(id),
+      label: id,
+      available: true,
+      remainingPercent: remainingFromUsed(used) ?? undefined,
+      usedPercent: used,
+      resetsAt: plausibleReset(window, limitSeconds),
+    });
+  }
+}
+
+function chatgptCredits(payload) {
+  const raw = payload?.credits && typeof payload.credits === 'object' ? payload.credits : null;
+  const resets = payload?.rate_limit_reset_credits ?? payload?.rateLimitResetCredits;
+  const resetObject = resets && typeof resets === 'object' ? resets : null;
+  if (!raw && !resetObject) return undefined;
+  const credits = {
+    hasCredits: raw?.has_credits === true || raw?.hasCredits === true,
+    unlimited: raw?.unlimited === true,
+  };
+  const balance = plainNumber(raw?.balance);
+  if (balance != null) credits.balance = balance;
+  const messages = plainNumber(raw?.approx_local_messages ?? raw?.approxLocalMessages);
+  if (messages != null) credits.approxLocalMessages = messages;
+  const remaining = plainNumber(resetObject?.available_count ?? resetObject?.availableCount);
+  if (remaining != null) credits.resetTokensRemaining = remaining;
+  const applicable = plainNumber(resetObject?.applicable_available_count ?? resetObject?.applicableAvailableCount);
+  if (applicable != null) credits.applicableResetTokens = applicable;
+  const expires = isoFromMaybeDate(
+    resetObject?.next_reset_token_expires_at
+      ?? resetObject?.nextResetTokenExpiresAt
+      ?? resetObject?.expires_at
+      ?? resetObject?.expiresAt,
+  );
+  if (expires) credits.nextResetTokenExpiresAt = expires;
+  return credits;
 }
 
 

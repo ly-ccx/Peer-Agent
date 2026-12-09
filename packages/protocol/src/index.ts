@@ -95,6 +95,7 @@ export type {
   UnifiedUsageQuery,
   UnifiedUsageSnapshot,
   UsageQuotaChannel,
+  UsageQuotaCredits,
   UsageQuotaKind,
   UsageQuotaWindow,
   UsageObservationPage,
@@ -686,6 +687,7 @@ export interface LlmSubscriptionQuota {
   readonly authMethod?: LlmAuthMethod;
   readonly provider?: 'chatgpt' | 'grok';
   readonly planLabel?: string;
+  readonly credits?: import('./usage-accounting.ts').UsageQuotaCredits;
   readonly remainingPercent?: number;
   readonly usedPercent?: number;
   readonly resetsAt?: string;

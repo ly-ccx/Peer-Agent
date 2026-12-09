@@ -29,14 +29,24 @@ pub struct SubscriptionQuotaSnapshot {
 }
 
 pub(crate) fn kind_for_window(id: &str) -> &'static str {
-    match id {
+    let suffix = id.rsplit_once('_').map(|(_, suffix)| suffix).unwrap_or(id);
+    match suffix {
         "5h" => "rolling_5h",
         "daily" => "daily",
         "weekly" => "weekly",
         "monthly" => "monthly",
-        "session" => "session",
         _ => "session",
     }
+}
+
+pub(crate) struct SubscriptionObservation {
+    pub windows: Vec<SubscriptionQuotaSnapshot>,
+    pub credits: Option<Value>,
+}
+
+pub(crate) struct ChatgptFacts {
+    pub windows: Vec<SubscriptionQuotaSnapshot>,
+    pub credits: Option<Value>,
 }
 
 fn clamp_percent(value: f64) -> Option<u8> {
@@ -138,7 +148,10 @@ pub async fn fetch_subscription_windows(
     provider_id: &str,
     cancel: &CancellationToken,
 ) -> Option<Vec<SubscriptionQuotaSnapshot>> {
-    fetch_windows(home, provider_id, cancel, None).await.ok()
+    fetch_windows(home, provider_id, cancel, None)
+        .await
+        .ok()
+        .map(|observation| observation.windows)
 }
 
 pub(crate) async fn read_usage_windows(
@@ -146,7 +159,7 @@ pub(crate) async fn read_usage_windows(
     provider_id: &str,
     stamp: &str,
     cancel: &CancellationToken,
-) -> Result<Vec<SubscriptionQuotaSnapshot>, &'static str> {
+) -> Result<SubscriptionObservation, &'static str> {
     fetch_windows(home, provider_id, cancel, Some(stamp)).await
 }
 
@@ -155,7 +168,7 @@ async fn fetch_windows(
     provider_id: &str,
     cancel: &CancellationToken,
     stamp: Option<&str>,
-) -> Result<Vec<SubscriptionQuotaSnapshot>, &'static str> {
+) -> Result<SubscriptionObservation, &'static str> {
     let target = find_quota_target(home, provider_id).ok_or("subscription_unavailable")?;
     let config = model_config::read(&home.join("llm-providers.json"))
         .map_err(|_| "account_state_unavailable")?;
@@ -216,11 +229,14 @@ async fn fetch_windows(
             .await?;
             let val = decode_bounded_json(&bytes).ok_or("invalid_vendor_response")?;
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            let mut windows = chatgpt_windows_from_payload(provider_id, &val, now)?;
-            for window in &mut windows {
+            let mut facts = chatgpt_facts_from_payload(provider_id, &val, now)?;
+            for window in &mut facts.windows {
                 window.channel_id = Some(target.channel_id.clone());
             }
-            Ok(windows)
+            Ok(SubscriptionObservation {
+                windows: facts.windows,
+                credits: facts.credits,
+            })
         }
         "oauth_grok" => {
             let headers = vec![
@@ -253,7 +269,10 @@ async fn fetch_windows(
             parse_grok_grpc_web(provider_id, &bytes)
                 .map(|mut window| {
                     window.channel_id = Some(target.channel_id.clone());
-                    vec![window]
+                    SubscriptionObservation {
+                        windows: vec![window],
+                        credits: None,
+                    }
                 })
                 .ok_or("invalid_vendor_response")
         }
@@ -388,11 +407,20 @@ fn plausible_window_reset(window: &Value, limit: Option<i64>, now: i64) -> Optio
         .ok()
 }
 
+#[cfg(test)]
 pub(crate) fn chatgpt_windows_from_payload(
     provider_id: &str,
     val: &Value,
     now: i64,
 ) -> Result<Vec<SubscriptionQuotaSnapshot>, &'static str> {
+    Ok(chatgpt_facts_from_payload(provider_id, val, now)?.windows)
+}
+
+pub(crate) fn chatgpt_facts_from_payload(
+    provider_id: &str,
+    val: &Value,
+    now: i64,
+) -> Result<ChatgptFacts, &'static str> {
     let limits = val
         .get("rate_limit")
         .or_else(|| val.get("rateLimit"))
@@ -403,6 +431,66 @@ pub(crate) fn chatgpt_windows_from_payload(
         .and_then(Value::as_str)
         .and_then(crate::quota_projection::plan_tier);
     let mut windows = Vec::new();
+    append_limit_windows(&mut windows, limits, "", provider_id, &plan, now, true);
+    if let Some(review) = val
+        .get("code_review_rate_limit")
+        .or_else(|| val.get("codeReviewRateLimit"))
+        .filter(|value| value.is_object())
+    {
+        append_limit_windows(
+            &mut windows,
+            review,
+            "code_review",
+            provider_id,
+            &plan,
+            now,
+            false,
+        );
+    }
+    if let Some(rows) = val
+        .get("additional_rate_limits")
+        .or_else(|| val.get("additionalRateLimits"))
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            let limits = row
+                .get("rate_limit")
+                .or_else(|| row.get("rateLimit"))
+                .filter(|value| value.is_object())
+                .unwrap_or(row);
+            let Some(prefix) = limit_slug(row) else {
+                continue;
+            };
+            append_limit_windows(
+                &mut windows,
+                limits,
+                &prefix,
+                provider_id,
+                &plan,
+                now,
+                false,
+            );
+        }
+    }
+    if windows.is_empty() {
+        Err("invalid_vendor_response")
+    } else {
+        Ok(ChatgptFacts {
+            windows,
+            credits: chatgpt_credits(val),
+        })
+    }
+}
+
+fn append_limit_windows(
+    windows: &mut Vec<SubscriptionQuotaSnapshot>,
+    limits: &Value,
+    prefix: &str,
+    provider_id: &str,
+    plan: &Option<String>,
+    now: i64,
+    keep_explicit_null_primary: bool,
+) {
     for (snake, camel, fallback) in [
         ("primary_window", "primaryWindow", "5h"),
         ("secondary_window", "secondaryWindow", "weekly"),
@@ -414,15 +502,26 @@ pub(crate) fn chatgpt_windows_from_payload(
             let secondary = limits
                 .get("secondary_window")
                 .or_else(|| limits.get("secondaryWindow"));
-            if snake == "primary_window" && secondary.is_some_and(|value| !value.is_null()) {
+            if keep_explicit_null_primary
+                && snake == "primary_window"
+                && secondary.is_some_and(|value| !value.is_null())
+            {
                 windows.push(chatgpt_unavailable(provider_id, "5h", plan.clone()));
             }
             continue;
         }
         let limit = limit_window_seconds(window);
-        let id = window_name_from_limit(limit, fallback);
+        let base = window_name_from_limit(limit, fallback);
+        let id = if prefix.is_empty() {
+            base
+        } else {
+            format!("{prefix}_{base}")
+        };
+        if windows.iter().any(|item| item.id == id) {
+            continue;
+        }
         let payload = json!({
-            "plan_type": val.get("plan_type").or_else(|| val.get("planType")),
+            "plan_type": plan.as_deref().map(|value| value.to_ascii_lowercase()),
             "rate_limit": { "primary_window": window }
         });
         if let Some(mut parsed) = parse_chatgpt_usage(provider_id, &payload) {
@@ -432,15 +531,127 @@ pub(crate) fn chatgpt_windows_from_payload(
                 parsed.plan_label = Some(plan);
             }
             windows.push(parsed);
-        } else {
+        } else if prefix.is_empty() {
             windows.push(chatgpt_unavailable(provider_id, &id, plan.clone()));
         }
     }
-    if windows.is_empty() {
-        Err("invalid_vendor_response")
-    } else {
-        Ok(windows)
+}
+
+fn limit_slug(row: &Value) -> Option<String> {
+    let raw = [
+        "metered_feature",
+        "meteredFeature",
+        "id",
+        "limit_name",
+        "limitName",
+        "title",
+    ]
+    .iter()
+    .find_map(|key| row.get(*key).and_then(Value::as_str))
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+    let mut slug = String::new();
+    let mut pending = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending && !slug.is_empty() {
+                slug.push('_');
+            }
+            pending = false;
+            slug.push(ch);
+        } else {
+            pending = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
     }
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// Credit balance is a ChatGPT usage-credit count, never a cash total.
+pub(crate) fn chatgpt_credits(payload: &Value) -> Option<Value> {
+    use serde_json::Map;
+    let raw = payload.get("credits").filter(|value| value.is_object());
+    let resets = payload
+        .get("rate_limit_reset_credits")
+        .or_else(|| payload.get("rateLimitResetCredits"))
+        .filter(|value| value.is_object());
+    if raw.is_none() && resets.is_none() {
+        return None;
+    }
+    let mut fields = Map::new();
+    let source = raw.unwrap_or(&Value::Null);
+    fields.insert(
+        "hasCredits".into(),
+        json!(bool_field(source, &["has_credits", "hasCredits"]).unwrap_or(false)),
+    );
+    fields.insert(
+        "unlimited".into(),
+        json!(bool_field(source, &["unlimited"]).unwrap_or(false)),
+    );
+    if let Some(balance) = source.get("balance").and_then(plain_number) {
+        fields.insert("balance".into(), json!(balance));
+    }
+    if let Some(messages) = source
+        .get("approx_local_messages")
+        .or_else(|| source.get("approxLocalMessages"))
+        .and_then(plain_number)
+    {
+        fields.insert("approxLocalMessages".into(), json!(messages));
+    }
+    if let Some(resets) = resets {
+        if let Some(count) = resets
+            .get("available_count")
+            .or_else(|| resets.get("availableCount"))
+            .and_then(plain_number)
+        {
+            fields.insert("resetTokensRemaining".into(), json!(count));
+        }
+        if let Some(count) = resets
+            .get("applicable_available_count")
+            .or_else(|| resets.get("applicableAvailableCount"))
+            .and_then(plain_number)
+        {
+            fields.insert("applicableResetTokens".into(), json!(count));
+        }
+        if let Some(expires) = resets
+            .get("next_reset_token_expires_at")
+            .or_else(|| resets.get("nextResetTokenExpiresAt"))
+            .or_else(|| resets.get("expires_at"))
+            .or_else(|| resets.get("expiresAt"))
+            .and_then(extract_reset)
+            .as_deref()
+            .and_then(normalized_reset)
+        {
+            fields.insert("nextResetTokenExpiresAt".into(), json!(expires));
+        }
+    }
+    Some(Value::Object(fields))
+}
+
+fn bool_field(value: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|key| value.get(*key)?.as_bool())
+}
+
+fn plain_number(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => {
+            let trimmed = text.trim().replace(',', "");
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
+            {
+                return None;
+            }
+            trimmed.parse().ok()?
+        }
+        _ => return None,
+    };
+    number.is_finite().then_some(number)
 }
 
 fn chatgpt_unavailable(
@@ -893,5 +1104,81 @@ mod tests {
         assert_eq!(windows[1].remaining_percent, 72);
         assert_eq!(windows[1].plan_label.as_deref(), Some("Pro"));
         assert!(windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn chatgpt_exhausted_weekly_keeps_the_credit_balance() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let payload = json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 100,
+                    "limit_window_seconds": 604800,
+                    "reset_at": now + 3 * 24 * 3600
+                },
+                "secondary_window": null
+            },
+            "credits": {
+                "has_credits": true,
+                "unlimited": false,
+                "balance": "4739",
+                "approx_local_messages": 12
+            },
+            "rate_limit_reset_credits": {"available_count": 2},
+            "code_review_rate_limit": {
+                "primary_window": {
+                    "used_percent": 10,
+                    "limit_window_seconds": 604800,
+                    "reset_at": now + 4 * 24 * 3600
+                }
+            }
+        });
+        let facts = chatgpt_facts_from_payload("codex", &payload, now).unwrap();
+        assert_eq!(facts.windows[0].id, "weekly");
+        assert_eq!(facts.windows[0].kind, "weekly");
+        assert_eq!(facts.windows[0].remaining_percent, 0);
+        assert_eq!(facts.windows[0].used_percent, 100);
+        assert_eq!(facts.windows[0].plan_label.as_deref(), Some("Pro"));
+        assert_eq!(facts.windows[1].id, "code_review_weekly");
+        assert_eq!(facts.windows[1].kind, "weekly");
+        let credits = facts.credits.unwrap();
+        assert_eq!(credits["hasCredits"], true);
+        assert_eq!(credits["unlimited"], false);
+        assert_eq!(credits["balance"].as_f64(), Some(4739.0));
+        assert_eq!(credits["approxLocalMessages"].as_f64(), Some(12.0));
+        assert_eq!(credits["resetTokensRemaining"].as_f64(), Some(2.0));
+        let mut card = crate::quota_projection::channel_card(
+            "codex",
+            "runtime",
+            Some("Pro".to_owned()),
+            "fresh",
+            None,
+            None,
+            vec![json!({
+                "id": "weekly",
+                "kind": "weekly",
+                "available": true,
+                "usedPercent": 100,
+                "remainingPercent": 0
+            })],
+            Vec::new(),
+            Vec::new(),
+        );
+        crate::quota_projection::copy_credits(&mut card, &credits);
+        assert_eq!(card["planTier"], "Pro");
+        assert_eq!(card["windows"][0]["remainingPercent"], 0);
+        assert_eq!(card["credits"]["balance"].as_f64(), Some(4739.0));
+        assert!(card.get("balances").is_none());
+        let decimal = chatgpt_credits(&json!({
+            "credits": {"has_credits": true, "unlimited": false, "balance": "4739.00"}
+        }))
+        .unwrap();
+        assert_eq!(decimal["balance"].as_f64(), Some(4739.0));
+        let cash = chatgpt_credits(&json!({
+            "credits": {"has_credits": true, "unlimited": false, "balance": "$4.20"}
+        }))
+        .unwrap();
+        assert!(cash.get("balance").is_none());
     }
 }

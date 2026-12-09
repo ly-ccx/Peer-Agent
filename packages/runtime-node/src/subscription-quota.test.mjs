@@ -49,6 +49,57 @@ test('chatgpt/null-primary-string-percent-keeps-plan', async () => {
   assert.equal(JSON.stringify(result).includes('fixture-token'), false);
 });
 
+test('chatgpt/exhausted-weekly-keeps-credit-balance', async () => {
+  const reset = Math.floor(Date.now() / 1000) + 3 * 24 * 3600;
+  const payload = {
+    plan_type: 'pro',
+    rate_limit: {
+      primary_window: { used_percent: 100, limit_window_seconds: 604800, reset_at: reset },
+      secondary_window: null,
+    },
+    credits: { has_credits: true, unlimited: false, balance: '4739', approx_local_messages: 12 },
+    rate_limit_reset_credits: { available_count: 2 },
+    code_review_rate_limit: {
+      primary_window: { used_percent: 10, limit_window_seconds: 604800, reset_at: reset },
+    },
+  };
+  const result = await fetchChatGptUsage({
+    accessToken: 'fixture-token',
+    fetchImpl: async () => new Response(JSON.stringify(payload), { status: 200 }),
+  });
+  assert.equal(result.planLabel, 'Pro');
+  assert.equal(result.windows[0].id, 'weekly');
+  assert.equal(result.windows[0].kind, 'weekly');
+  assert.equal(result.windows[0].usedPercent, 100);
+  assert.equal(result.windows[0].remainingPercent, 0);
+  assert.equal(result.credits.hasCredits, true);
+  assert.equal(result.credits.unlimited, false);
+  assert.equal(result.credits.balance, 4739);
+  assert.equal(result.credits.approxLocalMessages, 12);
+  assert.equal(result.credits.resetTokensRemaining, 2);
+  assert.equal(result.windows[1].id, 'code_review_weekly');
+  assert.equal(result.balances, undefined);
+  const decimal = await fetchChatGptUsage({
+    accessToken: 'fixture-token',
+    fetchImpl: async () => new Response(JSON.stringify({
+      plan_type: 'pro',
+      rate_limit: { primary_window: { used_percent: 100, limit_window_seconds: 604800, reset_at: reset } },
+      credits: { has_credits: true, unlimited: false, balance: '4739.00' },
+    }), { status: 200 }),
+  });
+  assert.equal(decimal.credits.balance, 4739);
+  const cash = await fetchChatGptUsage({
+    accessToken: 'fixture-token',
+    fetchImpl: async () => new Response(JSON.stringify({
+      plan_type: 'pro',
+      rate_limit: { primary_window: { used_percent: 1, limit_window_seconds: 18000, reset_at: reset } },
+      credits: { has_credits: true, unlimited: false, balance: '$4.20' },
+    }), { status: 200 }),
+  });
+  assert.equal(cash.credits.balance, undefined);
+  assert.equal(JSON.stringify(cash).includes('USD'), false);
+});
+
 test('grok/weekly-percent-and-ratio-share-one-reset', async () => {
   const reset = Math.floor(Date.now() / 1000) + 7 * 24 * 3600;
   for (const used of [36, 0.36]) {

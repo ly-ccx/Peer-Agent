@@ -167,6 +167,17 @@ pub(crate) fn channel_card(
     Value::Object(fields)
 }
 
+pub(crate) fn copy_credits(card: &mut Value, credits: &Value) {
+    if !credits.is_object() {
+        return;
+    }
+    if let Some(fields) = card.as_object_mut() {
+        fields
+            .entry("credits".to_owned())
+            .or_insert_with(|| credits.clone());
+    }
+}
+
 fn score(card: &Value) -> i32 {
     let mut score = match card["freshness"].as_str() {
         Some("fresh") => 3,
@@ -212,18 +223,14 @@ pub(crate) fn dedup_channels(cards: Vec<Value>) -> Vec<Value> {
             .iter_mut()
             .find(|existing| same_subscription(existing, &card))
         {
-            if score(&card) > score(existing) {
-                *existing = card;
-            }
+            keep_richer(existing, card);
             continue;
         }
         if let Some(existing) = kept.iter_mut().find(|existing| {
             existing["channelId"].as_str().is_some()
                 && existing["channelId"].as_str() == card["channelId"].as_str()
         }) {
-            if score(&card) > score(existing) {
-                *existing = card;
-            }
+            keep_richer(existing, card);
             continue;
         }
         kept.push(card);
@@ -234,6 +241,17 @@ pub(crate) fn dedup_channels(cards: Vec<Value>) -> Vec<Value> {
         }
     }
     kept
+}
+
+fn keep_richer(existing: &mut Value, incoming: Value) {
+    if score(&incoming) > score(existing) {
+        let previous = std::mem::replace(existing, incoming);
+        if let Some(credits) = previous.get("credits").cloned() {
+            copy_credits(existing, &credits);
+        }
+    } else if let Some(credits) = incoming.get("credits") {
+        copy_credits(existing, credits);
+    }
 }
 
 pub(crate) fn static_kind(kind: &str) -> &'static str {

@@ -217,14 +217,21 @@ async fn codex_usage(
     let payload =
         crate::subscription_quota::decode_bounded_json(&bytes).ok_or("invalid_vendor_response")?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let windows = crate::subscription_quota::chatgpt_windows_from_payload("codex", &payload, now)?;
-    let plan = windows.iter().find_map(|window| window.plan_label.clone());
-    Ok(fresh_card(
+    let facts = crate::subscription_quota::chatgpt_facts_from_payload("codex", &payload, now)?;
+    let plan = facts
+        .windows
+        .iter()
+        .find_map(|window| window.plan_label.clone());
+    let mut card = fresh_card(
         "codex",
         plan,
         None,
-        windows.iter().map(subscription_window).collect(),
-    ))
+        facts.windows.iter().map(subscription_window).collect(),
+    );
+    if let Some(credits) = facts.credits {
+        crate::quota_projection::copy_credits(&mut card, &credits);
+    }
+    Ok(card)
 }
 
 async fn claude_card(cancel: &CancellationToken) -> Option<Value> {

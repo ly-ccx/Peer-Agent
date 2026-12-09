@@ -440,7 +440,7 @@ fn provider_quota_cards(
         .as_str()
         .or_else(|| vendor.and_then(|layer| layer["planTier"].as_str()))
         .map(str::to_owned);
-    vec![crate::quota_projection::channel_card(
+    let mut card = crate::quota_projection::channel_card(
         channel_id,
         "provider",
         plan,
@@ -450,7 +450,11 @@ fn provider_quota_cards(
         windows,
         balances,
         spend,
-    )]
+    );
+    if l3["credits"].is_object() {
+        crate::quota_projection::copy_credits(&mut card, &l3["credits"]);
+    }
+    vec![card]
 }
 
 #[cfg(test)]

@@ -284,12 +284,24 @@ export interface UsageQuotaWindow {
   readonly remaining?: number;
 }
 
+/** ChatGPT usage credits and banked rate-limit resets. This is not a cash balance. */
+export interface UsageQuotaCredits {
+  readonly hasCredits: boolean;
+  readonly unlimited: boolean;
+  readonly balance?: number;
+  readonly approxLocalMessages?: number;
+  readonly resetTokensRemaining?: number;
+  readonly applicableResetTokens?: number;
+  readonly nextResetTokenExpiresAt?: string;
+}
+
 export interface UsageQuotaChannel {
   readonly channelId: string;
   readonly sourceKind: 'provider' | 'runtime';
   readonly planTier?: string;
   readonly freshness: 'fresh' | 'stale' | 'unavailable';
   readonly refreshFailure?: string;
+  readonly credits?: UsageQuotaCredits;
   readonly windows: readonly UsageQuotaWindow[];
   readonly balances?: readonly {
     readonly currency?: string;
@@ -318,6 +330,7 @@ export interface UnifiedUsageSnapshot {
     readonly sourceKind?: 'provider' | 'runtime';
     readonly channelId?: string;
     readonly planTier?: string;
+    readonly credits?: UsageQuotaCredits;
     readonly refreshFailure?: string;
     readonly missingReason?: string;
     readonly observedAt?: number | string;

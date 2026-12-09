@@ -297,7 +297,9 @@ async fn refresh(
         let mut store = (persist || generation.is_some()).then(|| UsageAccounts::open(&key.home).ok()).flatten();
         let mut l3 = match subscription {
             Err(reason) => unavailable(reason),
-            Ok(windows) => {
+            Ok(observation) => {
+                let credits = observation.credits;
+                let windows = observation.windows;
                 let plan = windows.iter().find_map(|window| window.plan_label.clone());
                 let channel_id = windows.iter().find_map(|window| window.channel_id.clone());
                 let facts: Vec<_> = windows.into_iter().map(|mut window| {
@@ -338,6 +340,9 @@ async fn refresh(
                 }
                 if let Some(channel_id) = channel_id {
                     observed_layer["channelId"] = json!(channel_id);
+                }
+                if let Some(credits) = credits {
+                    observed_layer["credits"] = credits;
                 }
                 observed_layer
             }
