@@ -2035,6 +2035,7 @@ const resourceWindowController = createResourceWindowController({
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request),
   getAppearance: () => settingsStore.getAll().appearance,
   getLocale: () => sessionStore.getSession().locale,
+  nativeTheme,
   readHistory: () => settingsStore.getAll().resourceWindowReadingHistory,
   writeHistory: value => settingsStore.merge({ resourceWindowReadingHistory: value }),
   getOwner: workspaceId => {
@@ -2086,7 +2087,7 @@ browserWindowController = createBrowserWindowController({
     return { conversationId, ...(workspaceId ? { workspaceId } : {}) };
   },
   canFocus: conversationId => !!viewingBotWorkspaceId && projectAgentDirectory.workspaceIdForConversation(conversationId) === viewingBotWorkspaceId,
-  getAppearance: () => settingsStore.getAll().appearance, getLocale: () => sessionStore.getSession().locale,
+  getAppearance: () => settingsStore.getAll().appearance, getLocale: () => sessionStore.getSession().locale, nativeTheme,
 });
 
 const goalApplicationService = createGoalApplicationService({

@@ -63,6 +63,11 @@ test('fresh instance owns minimal chrome and isolated remote contents; closing d
   assert.equal(a.ok, true); assert.equal(b.ok, true); assert.notEqual(a.state.browserTabId, 'source-tab');
   assert.notEqual(a.state.browserTabId, b.state.browserTabId);
   assert.equal(h.windows[0].options.webPreferences.webviewTag, false);
+  if (process.platform === 'darwin') {
+    assert.equal(h.windows[0].options.titleBarStyle, 'hiddenInset');
+    assert.deepEqual(h.windows[0].options.trafficLightPosition, { x: 16, y: 18 });
+    assert.equal(h.windows[0].options.backgroundColor, '#FAFAFB');
+  } else assert.equal(h.windows[0].options.titleBarStyle, undefined);
   assert.equal(h.guests[0].options.webPreferences.preload, undefined);
   assert.equal(h.guests[0].options.webPreferences.nodeIntegration, false);
   assert.deepEqual(h.guests[0].webContents.loads, ['https://example.com/original']);

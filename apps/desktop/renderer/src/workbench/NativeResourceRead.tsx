@@ -3,9 +3,12 @@ import { EditDraftButton } from './editing/EditDraftButton';
 import { ResourceEditor } from './editing/ResourceEditor';
 import type { ResourceEditSession } from './editing/resourceEditSession';
 import { ResourceSelectionFeedback } from './feedback/ResourceSelectionFeedback';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ResourceWindowContext, ResourceWindowReadRequest } from '@peer-agent/protocol';
+import { ChoiceStrip } from '../ui/forms/ChoiceStrip';
 import { createNativeResourceReader } from './nativeResourceReadState';
+import { NativeResourceChromeProvider, useChromeSlot, useNativeResourceChrome } from './nativeResourceChrome';
 import { SourceViewer } from './file-preview/SourceViewer';
 import { HtmlDocumentPreview } from './file-preview/HtmlDocumentPreview';
 import { MarkdownDocument } from './file-preview/MarkdownDocument';
@@ -29,12 +32,15 @@ export function useNativeRead(context: ResourceWindowContext, operation: Resourc
   useEffect(() => { void reader.reload(); return () => reader.cancel(); }, [reader]);
   return { ...state, reload: reader.reload, loadCurrent: reader.loadCurrent };
 }
-export function ReadingNotice({ read, isZh, children }: { readonly read: ReturnType<typeof useNativeRead>; readonly isZh: boolean; readonly children?: ReactNode }) {
+export function ReadingNotice({ read, isZh }: { readonly read: ReturnType<typeof useNativeRead>; readonly isZh: boolean }) {
+  const chrome = useNativeResourceChrome();
+  const refresh = <button type="button" className="resource-native-icon-btn" disabled={read.loading} aria-label={isZh ? '刷新' : 'Refresh'} title={isZh ? '刷新' : 'Refresh'} onClick={() => void read.reload()}><PeerIcon name="refresh" size={14} className={read.loading ? 'motion-spin' : undefined} /></button>;
+  const failure = read.failure ? <p className="resource-native-notice" role="alert">{documentReadError(read.failure, isZh)}{read.value ? (isZh ? ' 已保留上次阅读内容。' : ' Previous reading is preserved.') : ''}
+    {read.failure === 'version_changed' ? <button type="button" className="ui-button is-compact" disabled={read.loading} onClick={() => void read.loadCurrent()}>{isZh ? '加载当前版本' : 'Load current version'}</button> : null}</p> : null;
   return <>
-    <div className="resource-native-read-actions"><button type="button" className="ui-button is-compact" disabled={read.loading} onClick={() => void read.reload()}>{isZh ? '刷新' : 'Refresh'}</button>{children}</div>
-    {read.failure ? <p className="resource-source-label" role="alert">{documentReadError(read.failure, isZh)}{read.value ? (isZh ? ' 已保留上次阅读内容。' : ' Previous reading is preserved.') : ''}
-      {read.failure === 'version_changed' ? <button type="button" className="ui-button is-compact" disabled={read.loading} onClick={() => void read.loadCurrent()}>{isZh ? '加载当前版本' : 'Load current version'}</button> : null}</p> : null}
-    {!read.loaded ? <p role="status">{isZh ? '正在读取…' : 'Reading…'}</p> : null}
+    {chrome.actions ? createPortal(refresh, chrome.actions) : null}
+    {failure && chrome.notices ? createPortal(failure, chrome.notices) : null}
+    {!read.loaded ? <p className="resource-native-reading-status" role="status">{isZh ? '正在读取…' : 'Reading…'}</p> : null}
   </>;
 }
 export function NativeResourceDocument({ context, isZh, path, initialPositions, onPositions }: { readonly context: ResourceWindowContext; readonly isZh: boolean; readonly path?: string;
@@ -69,24 +75,34 @@ export function NativeResourceDocument({ context, isZh, path, initialPositions, 
     return dispose;
   }, [navigation, path, mode, diff, !!read.value]);
   useLayoutEffect(() => { if (!draft) reading.restore(); }, [!!draft, reading.restore]);
+  const chrome = useNativeResourceChrome();
   const comparison = context.resource.kind === 'comparison' ? context.resource : context.resource.kind === 'document' && context.resource.mode === 'diff' ? { fromRef: 'HEAD', comparison: context.resource.comparison } : null;
   const canPreview = kind === 'markdown' || kind === 'html';
   const sourceContent = !diff && value?.media === 'text' && !(canPreview && mode === 'preview') && content === value.content ? value.content : undefined;
+  const editSource = !diff && !context.resource.reference.revision && value?.media === 'text' && value.observation ? { kind: 'native' as const, identity: { viewId: context.viewId, windowId: context.windowId, generation: context.generation }, ...(path ? { path } : {}), observed: { resourceId: value.observation.resourceId, contentVersion: value.observation.contentVersion } } : null;
+  const center = !diff && canPreview
+    ? <ChoiceStrip value={mode} label={isZh ? '文档模式' : 'Document mode'} idPrefix={`native-doc-${context.viewId}`} panelId={`native-doc-${context.viewId}-panel`}
+      className="resource-document-modes" itemClassName="resource-document-mode" onChange={setMode}
+      options={(['preview', 'source'] as const).map(choice => ({ value: choice, label: choice === 'source' ? (isZh ? '源码' : 'Source') : (isZh ? '正文' : 'Preview') }))} />
+    : diff && comparison ? <span className="resource-native-center-label">{documentComparisonLabel(comparison, isZh)}</span> : null;
+  const delivery = context.resource.kind === 'document' && context.resource.delivery
+    ? <p className="resource-native-notice">{isZh ? '正在查看当前文件；原交付依据保留在原会话中。' : 'Viewing the current file. Original delivery evidence remains in the source conversation.'}</p> : null;
   if (draft) return <ResourceEditor key={`${draft.workspaceId}:${draft.draftId}`} session={draft} active isZh={isZh}
     source={draft.source ?? (!diff && value?.observation ? { kind: 'native', identity: { viewId: context.viewId, windowId: context.windowId, generation: context.generation }, ...(path ? { path } : {}), observed: { resourceId: value.observation.resourceId, contentVersion: value.observation.contentVersion } } : undefined)}
     onNewBase={setDraft} onReturn={() => { setDraft(null); void read.loadCurrent(); }} onDiscarded={() => setDraft(null)} />;
   return <section className="resource-native-reading" aria-busy={read.loading}>
-    <ReadingNotice read={read} isZh={isZh}><EditDraftButton active={!read.loading} isZh={isZh} text={value?.media === 'text' ? value.content : undefined}
-      source={!diff && !context.resource.reference.revision && value?.media === 'text' && value.observation ? { kind: 'native', identity: { viewId: context.viewId, windowId: context.windowId, generation: context.generation }, ...(path ? { path } : {}), observed: { resourceId: value.observation.resourceId, contentVersion: value.observation.contentVersion } } : null} onOpen={setDraft} />{!diff && canPreview ? <div role="group" aria-label={isZh ? '文档模式' : 'Document mode'}>{(['preview', 'source'] as const).map(value => <button key={value} type="button" className="ui-button is-compact" aria-pressed={mode === value} onClick={() => setMode(value)}>{value === 'source' ? (isZh ? '源码' : 'Source') : (isZh ? '正文' : 'Preview')}</button>)}</div> : null}</ReadingNotice>
+    <ReadingNotice read={read} isZh={isZh} />
+    {center && chrome.center ? createPortal(center, chrome.center) : null}
+    {chrome.actions ? createPortal(<EditDraftButton iconOnly active={!read.loading} isZh={isZh} text={value?.media === 'text' ? value.content : undefined} source={editSource} onOpen={setDraft} />, chrome.actions) : null}
+    {delivery && chrome.notices ? createPortal(delivery, chrome.notices) : null}
     <ResourceSelectionFeedback container={reading.ref} isZh={isZh} active={!read.loading && !!read.value}
       resource={diff ? context.resource : value?.media === 'text' && (value.observation || value.revision) ? { kind: 'document', mode: sourceContent !== undefined ? 'source' : 'preview', reference: { ...context.resource.reference, kind: 'file', path: target,
         ...(value.observation ? { expectedObservation: { resourceId: value.observation.resourceId, contentVersion: value.observation.contentVersion } } : {}) } } : null}
       version={!diff && value?.media === 'text' ? value.revision ? { kind: 'git', commit: value.revision.commit } : value.observation ? { kind: 'content', resourceId: value.observation.resourceId, contentVersion: value.observation.contentVersion } : undefined : undefined}
       digestText={diff && read.value?.diff ? JSON.stringify(read.value.diff) : undefined} sourceContent={sourceContent} />
     {!diff && documentAdapterNotice(target, isZh) ? <p className="resource-adapter-notice">{documentAdapterNotice(target, isZh)}</p> : null}
-    {context.resource.kind === 'document' && context.resource.delivery ? <p className="resource-source-label">{isZh ? '正在查看当前文件；原交付依据保留在原会话中。' : 'Viewing the current file. Original delivery evidence remains in the source conversation.'}</p> : null}
     <div ref={reading.ref} onScroll={reading.onScroll} className="resource-document-body" data-html-preview={!diff && kind === 'html' && mode === 'preview' ? 'true' : undefined}>
-    {diff ? read.value?.diff ? <><p className="resource-source-label">{comparison ? documentComparisonLabel(comparison, isZh) : ''}</p>
+    {diff ? read.value?.diff ? <>
       {read.value.diff.diffText ? <DiffViewer diffText={read.value.diff.diffText} isZh={isZh} /> : <p>{isZh ? '此比较没有已跟踪文件的差异。' : 'No tracked file differences in this comparison.'}</p>}
       {read.value.diff.untracked?.length ? <details><summary><PeerIcon name="chevronRight" size={12} />{isZh ? '未跟踪文件（不包含在上述 Diff 中）' : 'Untracked files (not included in the diff above)'}</summary><ul>{read.value.diff.untracked.map(path => <li key={path}>{path}</li>)}</ul></details> : null}
       {read.value.diff.untrackedTruncated ? <p role="status">{isZh ? '未跟踪文件列表已截断。' : 'The untracked file list is truncated.'}</p> : null}</> : null
@@ -123,7 +139,29 @@ export function NativeResourceDirectory({ context, isZh }: { readonly context: R
   return <div className="resource-native-directory">
     <section className="resource-native-list"><FilesView isZh={isZh} workspacePath={root} botWorkspaceId={context.owner.workspaceId} task={context.owner.task}
       reading={initial} readScopedDirectory={readDirectory} onOpenFile={setSelected} onReadingReady={bindCapture} onRememberReading={remember} /></section>
-    {selected ? <section className="resource-native-selection" key={selected}><p className="resource-source-label">{selected}</p>
-      <NativeResourceDocument context={context} path={selected} isZh={isZh} initialPositions={positions.current.get(selected)} onPositions={rememberPositions} /></section> : null}
+    {selected ? <NativeDirectorySelection key={selected} context={context} selected={selected} isZh={isZh} initialPositions={positions.current.get(selected)} onPositions={rememberPositions} /> : null}
   </div>;
+}
+
+function NativeDirectorySelection({ context, selected, isZh, initialPositions, onPositions }: {
+  readonly context: ResourceWindowContext;
+  readonly selected: string;
+  readonly isZh: boolean;
+  readonly initialPositions?: Readonly<Record<string, { top: number; left: number }>>;
+  readonly onPositions: (positions: Readonly<Record<string, { top: number; left: number }>>) => void;
+}) {
+  const parent = useNativeResourceChrome();
+  const [center, bindCenter] = useChromeSlot();
+  const [actions, bindActions] = useChromeSlot();
+  const name = selected.split(/[\\/]/).pop() || selected;
+  return <section className="resource-native-selection">
+    <div className="resource-native-subfile">
+      <span className="resource-native-subfile-name" title={selected}>{name}</span>
+      <div className="resource-native-subfile-center" ref={bindCenter} />
+      <div className="resource-native-subfile-actions" ref={bindActions} />
+    </div>
+    <NativeResourceChromeProvider center={center} actions={actions} notices={parent.notices}>
+      <NativeResourceDocument context={context} path={selected} isZh={isZh} initialPositions={initialPositions} onPositions={onPositions} />
+    </NativeResourceChromeProvider>
+  </section>;
 }
