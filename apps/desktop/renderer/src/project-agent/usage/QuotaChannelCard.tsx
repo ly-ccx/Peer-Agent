@@ -37,7 +37,7 @@ export function QuotaChannelGrid({ cards, expandedId, onSelect, t, locale }: {
             <span className="quota-channel-copy">
               <span className="quota-channel-name-row">
                 <strong className="quota-channel-name">{card.name}</strong>
-                {card.planTier ? <span className="quota-plan-tier"> · {card.planTier}</span> : null}
+                {card.planTier ? <span className="quota-plan-tier">{`· ${card.planTier}`}</span> : null}
               </span>
               <span className="quota-channel-summary">
                 {view.summary}

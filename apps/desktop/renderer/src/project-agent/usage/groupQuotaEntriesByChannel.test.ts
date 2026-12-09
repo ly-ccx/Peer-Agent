@@ -333,6 +333,27 @@ test('runtime cards dedupe by channel and a ChatGPT subscription hides the local
   assert.equal(cards.find(card => card.channelId === 'cursor')?.planTier, 'Ultra');
 });
 
+test('two provider accounts with the same channel id both stay visible', () => {
+  const cards = groupQuotaEntriesByChannel([
+    quotaCard('deepseek-work', 'DeepSeek 工作', {
+      channelId: 'deepseek', sourceKind: 'provider', freshness: 'fresh', windows: [],
+      balances: [{ currency: 'CNY', total: '10.00' }],
+    }),
+    quotaCard('deepseek-personal', 'DeepSeek 个人', {
+      channelId: 'deepseek', sourceKind: 'provider', freshness: 'fresh', windows: [],
+      balances: [{ currency: 'CNY', total: '20.00' }],
+    }),
+  ], {
+    now,
+    runtimeSnapshot: { ...snapshot([]), quotaChannels: [{
+      channelId: 'deepseek', sourceKind: 'runtime', freshness: 'fresh', windows: [],
+      balances: [{ currency: 'CNY', total: '99.00' }],
+    }] },
+  }).cards;
+  assert.deepEqual(cards.map(card => card.id), ['deepseek-work', 'deepseek-personal']);
+  assert.equal(cards.filter(card => card.channelId === 'deepseek').length, 2);
+});
+
 test('english presentation uses the same credits and countdown words', () => {
   const view = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('chatgpt', 'ChatGPT', {
     channelId: 'openai', sourceKind: 'provider', planTier: 'Pro', freshness: 'fresh',

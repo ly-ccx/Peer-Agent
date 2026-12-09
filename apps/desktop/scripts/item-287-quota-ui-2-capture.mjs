@@ -136,8 +136,15 @@ function installUnifiedFixture() {
       return {
         schemaVersion: 1, catalogVersion: '2026-12-09', observedAt, account: null,
         l1, l2: [], interruptions: [],
-        l3: group ? { status: 'observed', source: 'official_subscription', freshness: 'fresh', observedAt, windows: [] } : unavailable,
-        l4: group ? { status: 'observed', vendor: { status: 'observed', freshness: 'fresh', balances: [] } } : unavailable,
+        l3: group === 'chatgpt'
+          ? { status: 'observed', source: 'official_subscription', freshness: 'fresh', observedAt, windows: [
+            { window: { window: 'weekly', remainingPercent: 0, resetsAt: hours(30) } },
+            { id: 'glm-0', remainingPercent: 40, resetsAt: hours(6) },
+          ] }
+          : group ? { status: 'observed', source: 'official_subscription', freshness: 'fresh', observedAt, windows: [] } : unavailable,
+        l4: group === 'chatgpt'
+          ? { status: 'unavailable', missingReason: 'no_observation' }
+          : group ? { status: 'observed', vendor: { status: 'observed', freshness: 'fresh', balances: [] } } : unavailable,
         quotaChannels,
         ...(query.includeDaily ? { daily: [] } : {}),
         ...(query.includeActivity ? { activity } : {}),
@@ -225,6 +232,13 @@ test('capture hidden Item 287 quota screenshots', { timeout: 300_000 }, async t 
   await ready('light');
   await showModal();
   const overview = await page.evaluate(measureQuota, '.usage-quota-modal');
+  const cursorRow = await page.locator('.quota-channel-card[data-channel-id="cursor"] .quota-channel-name-row').evaluate(row => ({
+    gap: getComputedStyle(row).gap,
+    tier: row.querySelector('.quota-plan-tier')?.textContent ?? '',
+  }));
+  assert.equal(cursorRow.gap, '4px');
+  assert.equal(cursorRow.tier, '· Ultra');
+  assert.equal(await page.locator('.quota-channel-card[data-channel-id="glm-coding-plan-cn"] .quota-plan-tier').textContent(), '· Max');
   await shot('01-quota-modal-overview-paper.png');
   await click(page.locator('.quota-channel-card[data-channel-id="openai"]'));
   await page.getByText('可用积分').waitFor();
@@ -256,6 +270,9 @@ test('capture hidden Item 287 quota screenshots', { timeout: 300_000 }, async t 
   await page.getByText('可用积分').waitFor({ timeout: 20_000 });
   await page.locator('.account-usage').evaluate(section => section.scrollIntoView({ block: 'center' }));
   const provider = await page.evaluate(measureQuota, '.account-usage');
+  assert.equal(await page.locator('.account-usage .usage-official-window').count(), 0);
+  assert.doesNotMatch(provider.text, /暂无观测|no_observation|glm-0/);
+  assert.equal(await page.locator('.account-usage .quota-plan-tier').textContent(), '· Pro');
   await shot('05-provider-usage-tab-paper.png');
 
   const closed = await windowState();

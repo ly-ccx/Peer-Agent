@@ -1,5 +1,5 @@
-import { useUnifiedUsage } from '../../settings/unifiedUsage';
-import { AccountLayerDetails } from '../../settings/UsageAccountLayers';
+import { useUnifiedUsage, type UsageRead } from '../../settings/unifiedUsage';
+import { AccountLayerDetails, UsageReadStatus } from '../../settings/UsageAccountLayers';
 import { PeerIcon } from '../../ui/icons';
 import type { ReactNode } from "react";
 import type { LlmSubscriptionQuota } from '@peer-agent/protocol';
@@ -7,6 +7,30 @@ import { describeQuotaChannel, usageAuth, usageDimension, usageFailure, usageMon
 import { QuotaChannelBrandIcon } from '../../project-agent/usage/QuotaChannelBrandIcon';
 import '../../styles/account-usage.css';
 import '../../styles/channel-spend.css';
+
+function ProjectedLayerDetails({ read, zh, described }: {
+  read: UsageRead;
+  zh: boolean;
+  described: NonNullable<ReturnType<typeof describeQuotaChannel>>;
+}) {
+  const layer = read.snapshot?.l4;
+  const budget = layer?.budget?.localBudget;
+  const shown = [
+    described.view.summary, described.view.metricText,
+    ...described.view.rows.flatMap(row => [row.label, row.valueText, row.resetText]),
+    described.view.credits?.label, described.view.credits?.value, described.view.credits?.detail,
+  ].filter(Boolean).join('\n');
+  const spend = (layer?.vendor?.spend ?? []).filter(item => !shown.includes(`${item.currency} ${item.amount}`));
+  return <>
+    <UsageReadStatus read={read} zh={zh} />
+    {budget && <>
+      <p>{zh ? '本月估算 / 限额' : 'Monthly estimate / limit'} · {budget.estimatedSpendUsd ?? '—'} / {budget.effectiveLimitUsd ?? '—'} USD</p>
+      {budget.percentUsed != null && <progress aria-label={zh ? '月预算' : 'Monthly budget'} max={100} value={budget.percentUsed} />}
+      {layer?.warning && <small className="usage-soft-warning">{zh ? '已使用至少 85% 的月预算' : 'At least 85% of monthly budget used'}</small>}
+    </>}
+    {spend.map((item, index) => <p key={`${item.period}-${item.currency}-${index}`}>{zh ? '官方账单' : 'Official spend'} · {item.period} · {item.currency} {item.amount}</p>)}
+  </>;
+}
 
 export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, groupId, accountIdentity, providerName, channelId }: {
   groupId?: string; accountIdentity?: string; budget?: ReactNode; quota?: LlmSubscriptionQuota; loading: boolean; zh: boolean; onRefresh: () => void;
@@ -52,9 +76,12 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, gro
         </div>
         {described && <div className="account-usage-channel" data-tone={described.card.tone} data-channel-id={described.card.channelId}>
           <div className="account-usage-section-heading">
-            <h4><QuotaChannelBrandIcon channelId={described.card.channelId} providerName={providerName ?? described.card.name} />
-              {providerName ?? described.card.name}
-              {described.card.planTier && <span className="quota-plan-tier"> · {described.card.planTier}</span>}
+            <h4>
+              <QuotaChannelBrandIcon channelId={described.card.channelId} providerName={providerName ?? described.card.name} />
+              <span className="quota-channel-name-row">
+                <strong className="quota-channel-name">{providerName ?? described.card.name}</strong>
+                {described.card.planTier ? <span className="quota-plan-tier">{`· ${described.card.planTier}`}</span> : null}
+              </span>
             </h4>
           </div>
           <p>{described.view.summary}{described.view.staleNote && <span className="quota-stale-note" title={described.view.staleTitle}>{` · ${described.view.staleNote}`}</span>}</p>
@@ -91,7 +118,9 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, gro
         {!!quota?.spend?.length && <div className="account-usage-spend"><h5>{zh ? '消费' : 'Spend'}</h5><dl className="account-usage-metrics">{quota?.spend.map((item, index) => <div key={`${item.scope}-${item.period}-${index}`}><dt>{usageScope(item.scope, zh)} · {usagePeriod(item.period, zh)}</dt><dd title={`${item.currency} ${item.amount}`}>{usageMoney(item.amount, item.currency, zh)}</dd></div>)}</dl></div>}
         {!!quota?.unavailable?.length && <ul className="account-usage-notes">{quota?.unavailable.map((item, index) => <li key={index}><span className="account-usage-note-label">{usageDimension(item.dimension, zh)}</span><span>{item.reason}{item.requiredAuth && <span className="account-usage-auth">{usageAuth(item.requiredAuth, zh)}</span>}</span></li>)}</ul>}
       </section>}
-      <AccountLayerDetails read={unified.read} zh={zh} />
+      {described
+        ? <ProjectedLayerDetails read={unified.read} zh={zh} described={described} />
+        : <AccountLayerDetails read={unified.read} zh={zh} />}
       {budget}
       {local && <section className="account-usage-local" aria-label={zh ? 'Peer Agent 本地统计' : 'Peer Agent local usage'}>
         <div className="account-usage-section-heading"><h4>Peer Agent <span>{zh ? '本地统计' : 'local usage'}</span><span className="account-usage-badge">{zh ? '非账户总账' : 'Not the account ledger'}</span></h4>{local.estimatedCostUsd !== undefined && <span className="account-usage-estimate" title={String(local.estimatedCostUsd)}>{zh ? '估算费用 ' : 'Estimated ' }<strong>{usageMoney(local.estimatedCostUsd, 'USD', zh)}</strong></span>}</div>

@@ -75,7 +75,8 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
     if (!selection.startsWith('channel:')) return;
     if (!cards.some(card => selection === `channel:${card.id}`)) setSelection('overview');
   }, [cards, selection]);
-  const hasUpcomingReset = items.some(item => item.kind === 'window' && timestamp(item.reset) > now);
+  const hasUpcomingReset = items.some(item => item.kind === 'window' && timestamp(item.reset) > now)
+    || cards.some(card => card.subItems.some(item => item.kind === 'window' && timestamp(item.resetAt) > now));
   useEffect(() => {
     if (!hasUpcomingReset) return undefined;
     const timer = window.setInterval(() => setClock(Date.now()), 60_000);
@@ -91,9 +92,11 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
         : overviewSources;
   const totals = sources.length === 0 ? activityTotals([]) : sources.length === 1 ? activityTotals(daily, sources[0]) : all;
   const failures = accounts.outcomes.filter(channelFailed);
-  const alert = hasQuotaAlert(snapshot, accounts.channels, items);
+  const alert = hasQuotaAlert(snapshot, accounts.channels, items)
+    || activeCards.some(card => card.tone === 'danger' || card.tone === 'warn');
   const loading = Boolean(read.loading || accounts.loading);
-  const budgetNeeded = needsBudgetSetup(items, accounts.loading, accounts.directoryFailed === true || failures.length > 0);
+  const budgetNeeded = activeCards.length === 0
+    && needsBudgetSetup(items, accounts.loading, accounts.directoryFailed === true || failures.length > 0);
   const covered = new Set<ActivitySource>(cards.flatMap(card => card.activitySource ? [card.activitySource] : []));
   const extraEngines = activitySources.filter(source => !covered.has(source) && (source !== 'peer' || budgetNeeded));
   const showBudgetSetup = budgetNeeded && (selection === 'overview' || selectedEngine === 'peer');

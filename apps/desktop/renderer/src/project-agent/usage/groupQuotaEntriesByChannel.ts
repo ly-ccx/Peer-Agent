@@ -549,7 +549,8 @@ export function groupQuotaEntriesByChannel(channels: readonly ChannelUsage[], op
     current.snapshot = channel.snapshot;
     grouped.set(channel.groupId, current);
   }
-  const seen = new Set<string>();
+  const seenInGroup = new Set<string>();
+  const seenProviderChannels = new Set<string>();
   let suppressCodex = options.suppressRuntimeCodex === true;
   const cards: QuotaChannelCardModel[] = [];
   for (const [groupId, group] of grouped) {
@@ -558,29 +559,32 @@ export function groupQuotaEntriesByChannel(channels: readonly ChannelUsage[], op
       const providerCards = projected.filter(entry => entry.sourceKind !== 'runtime');
       const entries = providerCards.length ? providerCards : projected.filter(entry => entry.sourceKind === 'runtime');
       for (const entry of entries) {
-        if (seen.has(entry.channelId)) continue;
+        const key = `${groupId}:${entry.channelId}`;
+        if (seenInGroup.has(key)) continue;
         const card = cardFromQuota(entry, groupId, group.name, group.order, group.provider, now);
         if (!card) continue;
-        seen.add(entry.channelId);
+        seenInGroup.add(key);
+        seenProviderChannels.add(entry.channelId);
         if (sameSubscription(entry.channelId, group.provider)) suppressCodex = true;
         cards.push(card);
       }
       continue;
     }
     const card = cardFromLegacy(groupId, group.provider, group.snapshot, group.items, group.order, now);
-    if (!card || seen.has(card.channelId)) continue;
-    seen.add(card.channelId);
+    if (!card || seenInGroup.has(`${groupId}:${card.channelId}`)) continue;
+    seenInGroup.add(`${groupId}:${card.channelId}`);
+    seenProviderChannels.add(card.channelId);
     if (sameSubscription(card.channelId, group.provider)) suppressCodex = true;
     cards.push(card);
   }
   let runtimeOrder = grouped.size;
   for (const entry of options.runtimeSnapshot?.quotaChannels ?? []) {
-    if (entry.sourceKind !== 'runtime' || seen.has(entry.channelId)) continue;
-    if (entry.channelId === 'codex' && (suppressCodex || seen.has('openai'))) continue;
+    if (entry.sourceKind !== 'runtime' || seenProviderChannels.has(entry.channelId)) continue;
+    if (entry.channelId === 'codex' && (suppressCodex || seenProviderChannels.has('openai'))) continue;
     const card = cardFromQuota(entry, `runtime:${entry.channelId}`, runtimeDisplayName(entry.channelId), runtimeOrder, undefined, now);
     runtimeOrder += 1;
     if (!card) continue;
-    seen.add(entry.channelId);
+    seenProviderChannels.add(entry.channelId);
     cards.push(card);
   }
   cards.sort((left, right) => {
