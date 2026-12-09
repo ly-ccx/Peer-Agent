@@ -276,6 +276,7 @@ function MainApp() {
                       automationRunTarget={automationRunTarget}
                       onOpenSettings={trigger => openSettings('general', undefined, trigger)}
                       onOpenUsageSettings={trigger => openSettings('usage', undefined, trigger)}
+                      onOpenRemoteSettings={trigger => openSettings('remote', undefined, trigger)}
                       usageProviders={providers}
                       onOpenRules={ruleId => openSettings('rules', ruleId)}
                       onOpenProviders={() => openSettings('providers')}

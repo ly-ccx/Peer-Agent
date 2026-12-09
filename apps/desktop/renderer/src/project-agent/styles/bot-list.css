@@ -569,9 +569,30 @@
   padding-inline: min(var(--space-1), var(--bot-footer-update-space));
 }
 
-:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-usage-button {
-  width: min(26px, calc(24px + var(--bot-footer-update-space)));
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) :is(.bot-usage-button, .bot-remote-button) {
+  width: min(26px, calc(22px + var(--bot-footer-update-space)));
   margin-inline-start: min(2px, var(--bot-footer-update-space));
+}
+
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) {
+  padding-inline: 2px;
+}
+
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  gap: 2px;
+  padding-inline: 0;
+}
+
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
+  min-width: 0;
+}
+
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
+  gap: 4px;
+}
+
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-upgrade:not(.is-progress, .is-error) {
+  padding-inline: 4px;
 }
 
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
@@ -630,6 +651,46 @@
   background: var(--chrome-active);
   color: var(--graphite-base);
 }
+
+.bot-remote-button {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-inline-start: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-soft);
+  cursor: pointer;
+}
+
+.bot-remote-button:hover {
+  background: var(--chrome-hover);
+  color: var(--graphite-base);
+}
+
+.bot-remote-button:active,
+.bot-remote-button.is-active {
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
+}
+
+.bot-remote-dot {
+  position: absolute;
+  inset: 4px 4px auto auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ui-radius-circle);
+  box-shadow: 0 0 0 1.5px var(--chrome-canvas);
+  pointer-events: none;
+}
+
+.bot-remote-dot[data-tone='ok'] { background: var(--state-success); }
+.bot-remote-dot[data-tone='warn'] { background: var(--state-warning); }
 
 .bot-usage-alert {
   position: absolute;
@@ -696,6 +757,7 @@
 
 .bot-settings-button:focus-visible,
 .bot-usage-button:focus-visible,
+.bot-remote-button:focus-visible,
 .bot-sidebar-attention:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;

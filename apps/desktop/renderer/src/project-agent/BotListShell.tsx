@@ -21,6 +21,7 @@ import { usePointerResize } from '../app/hooks/usePointerResize';
 import { AutomationCenter, CapabilitiesPanel } from '../app/components/deferredPanels';
 import { VersionBadge } from '../app/components/VersionBadge';
 import { UsageQuotaModal } from './usage/UsageQuotaModal';
+import { MobileRemoteEntry } from './MobileRemotePopover';
 import { AttentionSheet } from './AttentionSheet';
 import { BotAvatar } from './BotAvatar';
 import { botAvatarRuntimeProps, type BotAvatarRuntimeProps } from './botChannelBadge';
@@ -117,6 +118,7 @@ export interface BotListShellProps {
   readonly automationRunTarget: { automationId: string; runId: string } | null;
   readonly usageProviders?: readonly LlmProviderConfigView[];
   readonly onOpenUsageSettings: (trigger?: HTMLButtonElement) => void;
+  readonly onOpenRemoteSettings: (trigger?: HTMLButtonElement) => void;
   readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
   readonly onOpenRules: (ruleId?: string) => void;
   readonly onOpenProviders?: () => void;
@@ -155,6 +157,7 @@ export function BotListShell({
   automationRunTarget,
   onOpenSettings,
   onOpenUsageSettings,
+  onOpenRemoteSettings,
   usageProviders,
   onOpenRules,
   onOpenProviders,
@@ -910,6 +913,8 @@ export function BotListShell({
             <PeerIcon name="usageChart" size={15} strokeWidth={1.45} />
             {usageAlert && <span className="bot-usage-alert" aria-hidden="true" />}
           </button>
+          <MobileRemoteEntry i18n={i18n} usageOpen={usageModalOpen} onOpen={() => setUsageModalOpen(false)}
+            onOpenRemoteSettings={onOpenRemoteSettings} />
           <span className="bot-footer-spacer" aria-hidden="true" />
           <div className="ws-footer-version">
             <VersionBadge i18n={i18n} variant="bot-subtitle" />
