@@ -99,8 +99,20 @@ function measureDrawer() {
       && width(style.borderRightWidth) === 0;
   };
   const text = root.innerText;
+  const expand = root.querySelector('.bot-trace-expand');
+  const icon = expand.querySelector('svg').getBoundingClientRect();
+  const range = document.createRange();
+  const label = [...expand.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+  range.selectNodeContents(label);
+  const labelBox = range.getBoundingClientRect();
+  const expandRect = expand.getBoundingClientRect();
   return {
     topGapFromDrawerHeaderToFirstCardPx: Math.round((cardBox.top - chromeBox.bottom) * 10) / 10,
+    expandButton: {
+      height: Math.round(expandRect.height),
+      width: Math.round(expandRect.width * 10) / 10,
+      iconTextCenterDeltaY: Math.round(Math.abs((icon.top + icon.height / 2) - (labelBox.top + labelBox.height / 2)) * 10) / 10,
+    },
     stepRowBorderBottomCount: [...root.querySelectorAll('.bot-tool-step, .bot-trace-burst')]
       .filter(element => width(getComputedStyle(element).borderBottomWidth) !== 0).length,
     sectionDividerBorderBottomCount: [...root.querySelectorAll('*')].filter(isDivider).length,
@@ -179,6 +191,7 @@ try {
     const report = {
       ...paper,
       obsidianTopGapFromDrawerHeaderToFirstCardPx: obsidian.topGapFromDrawerHeaderToFirstCardPx,
+      obsidianExpandButton: obsidian.expandButton,
       wideDialogHeaderHeight,
       ...windowState,
       pageErrors,
@@ -196,6 +209,9 @@ try {
     if (windowState.windowVisible !== false || windowState.windowFocused !== false) problems.push('window visible or focused');
     if (pageErrors.length || consoleErrors.length) problems.push('errors ' + JSON.stringify({ pageErrors, consoleErrors }));
     if (!paper.failedOpen || paper.readError) problems.push('failed step or read error ' + JSON.stringify(paper));
+    for (const sample of [paper.expandButton, obsidian.expandButton]) {
+      if (sample.iconTextCenterDeltaY > 2 || sample.height !== 26 || sample.width < 58) problems.push('expand button ' + JSON.stringify(sample));
+    }
     if (problems.length) throw new Error(problems.join('; ') + ' ' + JSON.stringify(report));
     console.log(JSON.stringify(report, null, 2));
   } finally {

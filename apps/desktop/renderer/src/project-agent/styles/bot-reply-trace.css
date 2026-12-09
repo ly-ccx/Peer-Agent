@@ -39,9 +39,12 @@
 .bot-trace-card-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .bot-trace-card-head .bot-trace-heading { flex: 1; }
 .bot-trace-panel .bot-trace-card-head .bot-trace-expand {
-  flex: none; height: 26px; min-height: 26px; padding: 0 8px; border: 0; border-radius: calc(var(--ui-radius-control) - 3px);
+  display: inline-flex; align-items: center; justify-content: center; flex-direction: row; gap: 4px;
+  white-space: nowrap; flex: none; height: 26px; min-height: 26px; line-height: 1; padding: 0 9px;
+  border: 0; border-radius: calc(var(--ui-radius-control) - 3px);
   background: var(--control-fill); color: var(--graphite-soft); font-size: 11px; font-weight: 500;
 }
+.bot-trace-panel .bot-trace-card-head .bot-trace-expand > svg { display: block; flex: none; max-width: none; }
 .bot-trace-panel .bot-trace-card-head .bot-trace-expand:hover { background: var(--control-fill-hover); color: var(--graphite-base); }
 .bot-trace-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0; background: transparent; border: 0; }
 .bot-trace-panel .bot-trace-facts button {
