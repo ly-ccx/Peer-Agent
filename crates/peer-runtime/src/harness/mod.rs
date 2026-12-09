@@ -18,8 +18,8 @@ pub use checkout::WorkerCheckout;
 mod cli_resolve;
 mod installer;
 pub use installer::{
-    install_managed_runtime, ArchiveOverride, HostTools, InstallProgress, InstallReceipt,
-    ManagedInstallRequest,
+    ArchiveOverride, HostTools, InstallProgress, InstallReceipt, ManagedInstallRequest,
+    install_managed_runtime,
 };
 mod codex;
 mod codex_approval;
@@ -53,8 +53,10 @@ use std::{sync::LazyLock, time::Duration};
 pub use transcript::HarnessTranscript;
 
 // The first process also pays for its interpreter or native CLI cold start.
-// Handshake, schema, and login-shell discovery each have their own deadline.
-const VERSION_PROBE_BUDGET: Duration = Duration::from_secs(2);
+// A Python .par or a cold Node/uvx launch can spend several seconds before
+// `--version` prints. Handshake, schema, and login-shell discovery each have
+// their own deadline.
+const VERSION_PROBE_BUDGET: Duration = Duration::from_secs(6);
 
 pub struct RuntimeCatalog;
 

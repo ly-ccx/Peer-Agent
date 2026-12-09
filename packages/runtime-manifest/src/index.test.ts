@@ -33,6 +33,9 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
   }
   const copilot = manifests.find(manifest => manifest.id === 'github_copilot_cli');
   assert.deepEqual(copilot?.discovery.binaryNames, ['copilot']);
+  const pi = manifests.find(manifest => manifest.id === 'pi');
+  assert.deepEqual(pi?.discovery.binaryNames, ['pi-acp']);
+  assert.match(pi?.discovery.installHint ?? '', /pi-acp/);
   assert.match(copilot?.discovery.installHint ?? '', /^npx -y @github\/copilot@/);
   assert.deepEqual(copilot?.discovery.defaultAcpArgs, ['--acp']);
   const fast = manifests.find(manifest => manifest.id === 'fast_agent');

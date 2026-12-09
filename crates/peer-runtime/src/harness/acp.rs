@@ -278,6 +278,24 @@ impl GenericAcpClientDriver {
         }
     }
 
+    pub(super) fn agent_version(&self) -> Option<String> {
+        let primary = if self.wire_version == 1 {
+            "agentInfo"
+        } else {
+            "info"
+        };
+        let secondary = if self.wire_version == 1 {
+            "info"
+        } else {
+            "agentInfo"
+        };
+        [primary, secondary].into_iter().find_map(|key| {
+            self.agent[key]["version"]
+                .as_str()
+                .and_then(super::instance::bounded_release)
+        })
+    }
+
     pub(super) fn agent_matches_version(&self, version: &str) -> bool {
         let info = if self.wire_version == 1 {
             "agentInfo"
