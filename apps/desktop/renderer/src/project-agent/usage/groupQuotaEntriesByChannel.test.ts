@@ -288,6 +288,16 @@ test('stale cache stays visible and an unavailable engine leaves the active grid
   })]).cards[0]!, zh, 'zh-CN', now);
   assert.equal(stale.staleNote, '显示缓存 · 刷新失败');
   assert.equal(stale.staleTitle, '凭证已过期，请重新登录');
+  const cachedCard = groupQuotaEntriesByChannel([quotaCard('go', 'OpenCode Go', {
+    channelId: 'opencode-go', sourceKind: 'provider', freshness: 'stale',
+    windows: [quotaWindow({ id: '5h', kind: 'rolling_5h', remainingPercent: 80, resetsAt: hours(4) })],
+  })]).cards[0]!;
+  const cached = presentQuotaChannel(cachedCard, zh, 'zh-CN', now);
+  assert.equal(cached.staleNote, '显示缓存');
+  assert.equal(cached.staleTitle, undefined);
+  const cachedEn = presentQuotaChannel(cachedCard, createI18n('en').t, 'en', now);
+  assert.equal(cachedEn.staleNote, 'Cached');
+  assert.equal(cachedEn.staleTitle, undefined);
   const cards = groupQuotaEntriesByChannel([
     quotaCard('claude', 'Claude Code', {
       channelId: 'claude-code', sourceKind: 'runtime', freshness: 'unavailable', refreshFailure: 'not_logged_in', windows: [],
@@ -301,6 +311,53 @@ test('stale cache stays visible and an unavailable engine leaves the active grid
   const offline = cards.find(card => card.channelId === 'claude-code');
   assert.equal(offline?.tone, 'muted');
   assert.equal(presentQuotaChannel(offline!, zh, 'zh-CN', now).navSummary, '未登录');
+});
+
+test('string windows from a dirty cache never render as empty shells', () => {
+  const card = groupQuotaEntriesByChannel([quotaCard('glm', 'GLM Coding Plan', {
+    channelId: 'glm-coding-plan-cn', sourceKind: 'provider', planTier: 'Max', freshness: 'fresh',
+    windows: [
+      '5h',
+      quotaWindow({ id: 'weekly', kind: 'weekly', window: 'weekly', remainingPercent: 40, usedPercent: 60, resetsAt: hours(20) }),
+      'monthly',
+    ] as unknown as UsageQuotaChannel['windows'],
+  })], { now }).cards[0]!;
+  const view = presentQuotaChannel(card, zh, 'zh-CN', now);
+  assert.deepEqual(view.rows.map(row => [row.label, row.valueText]), [['每周窗口', '40%']]);
+  assert.equal(view.rows.some(row => row.label === '额度窗口' || row.valueText === '—'), false);
+  assert.match(view.summary, /后重置/);
+  const shells = groupQuotaEntriesByChannel([quotaCard('go', 'OpenCode Go', {
+    channelId: 'opencode-go', sourceKind: 'provider', freshness: 'fresh',
+    windows: ['5h', 'weekly', 'monthly'] as unknown as UsageQuotaChannel['windows'],
+  })], { now }).cards[0]!;
+  const empty = presentQuotaChannel(shells, zh, 'zh-CN', now);
+  assert.equal(empty.rows.length, 0);
+  assert.doesNotMatch(empty.summary, /额度窗口/);
+});
+
+test('flat vendor window objects keep their names, percents, and resets', () => {
+  const card = groupQuotaEntriesByChannel([quotaCard('glm', 'GLM Coding Plan（国区）', {
+    channelId: 'glm-coding-plan-cn', sourceKind: 'provider', planTier: 'Max', freshness: 'fresh',
+    windows: [
+      quotaWindow({ id: '5h', kind: 'rolling_5h', window: '5h', remainingPercent: 72, usedPercent: 28, resetsAt: hours(6) }),
+      quotaWindow({ id: 'weekly', kind: 'weekly', window: 'weekly', remainingPercent: 40, usedPercent: 60, resetsAt: hours(24 * 6 + 1) }),
+    ],
+  })], { now }).cards[0]!;
+  const glm = presentQuotaChannel(card, zh, 'zh-CN', now, true);
+  assert.equal(card.planTier, 'Max');
+  assert.deepEqual(glm.rows.map(row => [row.label, row.valueText]), [['5h 窗口', '72%'], ['每周窗口', '40%']]);
+  assert.match(glm.summary, /后重置/);
+  assert.equal(glm.rows.some(row => row.valueText === '—'), false);
+  const go = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('go', 'OpenCode Go', {
+    channelId: 'opencode-go', sourceKind: 'provider', freshness: 'fresh',
+    windows: [
+      quotaWindow({ id: '5h', kind: 'rolling_5h', window: '5h', remainingPercent: 91, usedPercent: 9, resetsAt: hours(4) }),
+      quotaWindow({ id: 'weekly', kind: 'weekly', window: 'weekly', remainingPercent: 70, usedPercent: 30, resetsAt: hours(20) }),
+      quotaWindow({ id: 'monthly', kind: 'monthly', window: 'monthly', remainingPercent: 88, usedPercent: 12, resetsAt: hours(200) }),
+    ],
+  })], { now }).cards[0]!, zh, 'zh-CN', now, true);
+  assert.deepEqual(go.rows.map(row => [row.label, row.valueText]), [['5h 窗口', '91%'], ['每周窗口', '70%'], ['每月窗口', '88%']]);
+  assert.equal(go.rows.some(row => row.label === '额度窗口' || row.valueText === '—'), false);
 });
 
 test('an unavailable window and a credits window never become a fake pool', () => {

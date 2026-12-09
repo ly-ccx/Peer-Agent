@@ -433,7 +433,10 @@ fn configured_account_key(home: &Path, group: &str) -> Option<String> {
 }
 
 fn quota_window(item: &Value) -> Value {
-    item.get("window").cloned().unwrap_or_else(|| item.clone())
+    item.get("window")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| item.clone())
 }
 
 fn provider_quota_cards(
@@ -501,6 +504,77 @@ fn provider_quota_cards(
         crate::quota_projection::copy_credits(&mut card, &l3["credits"]);
     }
     vec![card]
+}
+
+#[cfg(test)]
+fn project_vendor_layer(channel: &str, payload: &Value, now_ms: i64) -> (Value, Value) {
+    let facts = vendor::parse_at(channel, payload, now_ms).expect("vendor parse");
+    let channel_id = facts.channel_id.clone();
+    let mut layer = json!({
+        "status": "observed",
+        "source": "official_api",
+        "sourceKind": "provider",
+        "freshness": "fresh",
+        "observedAt": now_ms / 1000,
+        "channelId": channel_id.clone(),
+        "windows": facts.windows,
+    });
+    if let Some(plan) = facts.plan_tier {
+        layer["planTier"] = json!(plan);
+    }
+    let cards = provider_quota_cards(&layer, None, None);
+    assert_eq!(cards.len(), 1, "{channel}");
+    assert_eq!(cards[0]["channelId"], channel_id);
+    let card = cards.into_iter().next().expect("provider card");
+    (layer, card)
+}
+
+#[cfg(test)]
+fn assert_projected_window(window: &Value, id: &str, kind: &str) {
+    assert!(window.is_object(), "quota window collapsed: {window}");
+    assert!(window.get("window").is_none_or(Value::is_string));
+    assert_eq!(window["id"], id);
+    assert_eq!(window["kind"], kind);
+    assert!(window["remainingPercent"].as_f64().is_some(), "{window}");
+    assert!(window["usedPercent"].as_f64().is_some(), "{window}");
+    assert!(window["resetsAt"].as_str().is_some(), "{window}");
+}
+
+#[cfg(test)]
+struct OauthWindow<'a> {
+    provider: &'a str,
+    auth: &'a str,
+    channel: &'a str,
+    id: &'a str,
+    kind: &'a str,
+    remaining: u8,
+    used: u8,
+    reset: &'a str,
+    plan: Option<&'a str>,
+}
+
+#[cfg(test)]
+fn oauth_window(window: OauthWindow<'_>) -> Value {
+    let snapshot = crate::subscription_quota::SubscriptionQuotaSnapshot {
+        provider_id: window.provider.to_owned(),
+        auth_method: window.auth.to_owned(),
+        window: window.id.to_owned(),
+        id: window.id.to_owned(),
+        kind: window.kind.to_owned(),
+        available: true,
+        remaining_percent: window.remaining,
+        used_percent: window.used,
+        plan_label: window.plan.map(str::to_owned),
+        resets_at: Some(window.reset.to_owned()),
+        channel_id: Some(window.channel.to_owned()),
+    };
+    let mut item = json!({
+        "warning": null,
+        "unit": "percent",
+        "burnRate": null,
+    });
+    item["window"] = serde_json::to_value(snapshot).expect("oauth window");
+    item
 }
 
 #[cfg(test)]
@@ -669,5 +743,136 @@ mod tests {
         ]}));
         assert!(ids.contains("acct-1"));
         assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn vendor_and_oauth_windows_stay_objects_after_projection() {
+        let now_ms = 1_765_200_000_000i64;
+        let (_, glm) = project_vendor_layer(
+            "glm-coding-plan-cn",
+            &json!({
+                "code": 200, "success": true,
+                "data": {"level": "max", "limits": [
+                    {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":28,"nextResetTime": now_ms + 3_600_000},
+                    {"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":60,"nextResetTime": now_ms + 86_400_000}
+                ]}
+            }),
+            now_ms,
+        );
+        assert_eq!(glm["planTier"], "Max");
+        let glm_windows = glm["windows"].as_array().unwrap();
+        assert_eq!(glm_windows.len(), 2);
+        assert_projected_window(&glm_windows[0], "5h", "rolling_5h");
+        assert_projected_window(&glm_windows[1], "weekly", "weekly");
+        assert_eq!(glm_windows[0]["remainingPercent"], 72.0);
+        assert_eq!(glm_windows[0]["usedPercent"], 28.0);
+        assert_eq!(glm_windows[1]["remainingPercent"], 40.0);
+        assert_eq!(glm_windows[0]["window"], "5h");
+
+        let (_, go) = project_vendor_layer(
+            "opencode-go",
+            &json!({"usage":{
+                "rolling":{"usagePercent":16,"resetAt":"2026-12-06T13:07:00Z"},
+                "weekly":{"used_percent":"63","resetsAt":1796568000000u64},
+                "monthly":{"utilization":34,"resetInSec":120}
+            }}),
+            now_ms,
+        );
+        let go_windows = go["windows"].as_array().unwrap();
+        assert_eq!(go_windows.len(), 3);
+        assert_projected_window(&go_windows[0], "5h", "rolling_5h");
+        assert_projected_window(&go_windows[1], "weekly", "weekly");
+        assert_projected_window(&go_windows[2], "monthly", "monthly");
+        assert_eq!(go_windows[0]["remainingPercent"], 84.0);
+        assert_eq!(go_windows[1]["remainingPercent"], 37.0);
+        assert_eq!(go_windows[2]["remainingPercent"], 66.0);
+
+        let (_, minimax) = project_vendor_layer(
+            "minimax-cn",
+            &json!({"data":{"model_remains":[{
+                "model_name": "MiniMax-M2",
+                "current_interval_remaining_percent": 40,
+                "end_time": now_ms + 3_600_000
+            }]}}),
+            now_ms,
+        );
+        assert_projected_window(&minimax["windows"][0], "5h", "rolling_5h");
+        assert_eq!(minimax["windows"][0]["remainingPercent"], 40.0);
+        assert_eq!(minimax["windows"][0]["usedPercent"], 60.0);
+
+        let (_, kimi) = project_vendor_layer(
+            "kimi-coding-plan",
+            &json!({
+                "usage": {"limit": 100, "used": 10, "resetTime": "2026-12-10T00:00:00Z"},
+                "limits": [{"window":{"timeUnit":"TIME_UNIT_HOUR","duration":5},"detail":{"limit":50,"used":5,"resetAt":"2026-12-09T02:00:00Z"}}]
+            }),
+            now_ms,
+        );
+        let kimi_windows = kimi["windows"].as_array().unwrap();
+        assert_eq!(kimi_windows.len(), 2);
+        assert_projected_window(&kimi_windows[0], "plan", "session");
+        assert_projected_window(&kimi_windows[1], "5h", "rolling_5h");
+
+        let (_, bailian) = project_vendor_layer(
+            "aliyun-bailian",
+            &json!({"success": true, "data": {"codingPlanInstanceInfos": [
+                {"status":"VALID","endTime":"2030-01-01T00:00:00Z","codingPlanQuotaInfo":{
+                    "per5HourTotalQuota":100,"per5HourUsedQuota":10,"per5HourQuotaNextRefreshTime": now_ms + 3_600_000,
+                    "perWeekTotalQuota":200,"perWeekUsedQuota":20,"perWeekQuotaNextRefreshTime":1735689600000u64,
+                    "perBillMonthTotalQuota":300,"perBillMonthUsedQuota":30,"perBillMonthQuotaNextRefreshTime":"2030-02-01T00:00:00Z"
+                }}
+            ]}}),
+            now_ms,
+        );
+        let bailian_windows = bailian["windows"].as_array().unwrap();
+        assert_eq!(bailian_windows.len(), 3);
+        assert_projected_window(&bailian_windows[0], "5h", "rolling_5h");
+        assert_projected_window(&bailian_windows[1], "weekly", "weekly");
+        assert_projected_window(&bailian_windows[2], "monthly", "monthly");
+        assert_eq!(bailian_windows[0]["remainingPercent"], 90.0);
+
+        let chatgpt = oauth_window(OauthWindow {
+            provider: "openai",
+            auth: "oauth_chatgpt",
+            channel: "openai",
+            id: "5h",
+            kind: "rolling_5h",
+            remaining: 40,
+            used: 60,
+            reset: "2030-01-01T00:00:00Z",
+            plan: Some("Plus"),
+        });
+        let grok = oauth_window(OauthWindow {
+            provider: "grok",
+            auth: "oauth_grok",
+            channel: "grok",
+            id: "weekly",
+            kind: "weekly",
+            remaining: 64,
+            used: 36,
+            reset: "2030-01-01T00:00:00Z",
+            plan: None,
+        });
+        for (channel, item, id, kind, remaining) in [
+            ("openai", chatgpt, "5h", "rolling_5h", 40.0),
+            ("grok", grok, "weekly", "weekly", 64.0),
+        ] {
+            let cards = provider_quota_cards(
+                &json!({
+                    "status": "observed",
+                    "source": "official_subscription",
+                    "sourceKind": "provider",
+                    "freshness": "fresh",
+                    "channelId": channel,
+                    "windows": [item],
+                }),
+                None,
+                None,
+            );
+            let window = &cards[0]["windows"][0];
+            assert_projected_window(window, id, kind);
+            assert_eq!(window["remainingPercent"].as_f64(), Some(remaining));
+            assert!(window["usedPercent"].as_f64().is_some());
+        }
     }
 }
