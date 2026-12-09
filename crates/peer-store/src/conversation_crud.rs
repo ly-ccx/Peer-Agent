@@ -1128,6 +1128,46 @@ impl ConversationStore {
         Ok(Some(updated))
     }
 
+    /// Refresh the account fingerprint of an existing conversation lock.
+    /// The instance, manifest, and kind stay the ones the thread already bound.
+    pub fn refresh_locked_runtime(
+        &self,
+        id: &str,
+        locked: &peer_protocol::runtime_harness::LockedConversationRuntime,
+    ) -> Result<Option<Value>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let directory = self.write_directory()?;
+        let _held = crate::conversation_write::locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let mut index = log::read_records(&file, None)?;
+        let Some(pos) = find_position(&index, id) else {
+            return Ok(None);
+        };
+        if let Some(existing) = index[pos]
+            .get("lockedRuntime")
+            .filter(|value| !value.is_null())
+        {
+            let existing: peer_protocol::runtime_harness::LockedConversationRuntime =
+                serde_json::from_value(existing.clone()).map_err(|_| StoreError::InvalidInput)?;
+            if existing.instance_id != locked.instance_id
+                || existing.manifest_id != locked.manifest_id
+                || existing.kind != locked.kind
+            {
+                return Err(StoreError::InvalidInput);
+            }
+        }
+        let now = now_iso()?;
+        index[pos]["lockedRuntime"] = json!(locked);
+        index[pos]["updatedAt"] = json!(now);
+        preview(&mut index[pos], &[]);
+        let updated = with_message_count(normalize_meta(index[pos].clone()));
+        log::replace_records(&file, &index, None)?;
+        self.write_change_event(&updated, "metadata-updated");
+        Ok(Some(updated))
+    }
+
     pub fn update_mode_classic(&self, id: &str, mode: &str) -> Result<Option<Value>, StoreError> {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);

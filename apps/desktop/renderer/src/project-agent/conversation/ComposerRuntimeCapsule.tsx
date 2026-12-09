@@ -235,6 +235,7 @@ export function ComposerRuntimeCapsule({
     allowHandoff={allowConversationHandoff(locked, handedOff)}
     destinationId={threadRuntime?.handoffDestinationId ?? undefined}
     selectionEnabled={runtimeReady && !preserved && !generating}
+    unavailableDiagnostic={threadRuntime?.runtimeState === 'unavailable' ? threadRuntime.runtimeDiagnostic ?? '' : null}
     disabled={generating || !threadRuntime}
     busy={isPeer && modelControls.busy}
     zh={zh}

@@ -8,6 +8,7 @@ import { runtimeDisplayName, runtimeSelectable, type RuntimeDirectoryEntry } fro
 import { useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
 import { PeerIcon } from '../../ui/icons';
 import { blankConversationLabel, handoffActionLabel, threadEngineEligible } from './globalPeerEngines';
+import { handoffCanDiscardQueued, queuedInputHandoffNote } from './conversationRuntimeCopy';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
 import '../styles/conversation-runtime.css';
 
@@ -114,8 +115,10 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, res
 
   const receipt = preview?.target === targetId ? preview.result : undefined;
   const readyPreview = receipt?.ok ? receipt : undefined;
+  const blockers = readyPreview?.blockers ?? [];
+  const discardQueued = handoffCanDiscardQueued(blockers);
   const canCommit = Boolean(targetId) && (action === 'blank' ||
-    Boolean(readyPreview?.settled && readyPreview.pack && readyPreview.targetAdmission.admitted));
+    Boolean(readyPreview?.pack && readyPreview.targetAdmission.admitted && (readyPreview.settled || discardQueued)));
   const title = action === 'handoff'
     ? zh ? '交接上下文到新对话' : 'Hand off context to a new chat'
     : zh ? '新开空白对话' : 'Start a blank chat';
@@ -130,7 +133,9 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, res
   ] : [];
   const status = readyPreview
     ? (readyPreview.settled ? (zh ? '源对话已停稳' : 'Source conversation has settled')
-      : readyPreview.blockers.map(code => handoffReason(code, zh)).join(' · '))
+      : discardQueued
+        ? queuedInputHandoffNote(zh)
+        : readyPreview.blockers.map(code => handoffReason(code, zh)).join(' · '))
     : receipt ? handoffReason(receipt.ok ? 'HANDOFF_GOAL_UNAVAILABLE' : receipt.code, zh)
       : (targetId ? (zh ? '正在检查源对话' : 'Checking the source conversation')
         : (zh ? '暂无已准入的目标引擎' : 'No eligible target engine'));
@@ -146,11 +151,12 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, res
       } else {
         if (!readyPreview || !sourceId) return;
         const targetRevision = readyPreview.targetAdmission.revision;
-        const key = JSON.stringify([sourceId, targetId, readyPreview.sourceRevision, targetRevision]);
+        const key = JSON.stringify([sourceId, targetId, readyPreview.sourceRevision, targetRevision, discardQueued]);
         if (retry.current?.key !== key) retry.current = { key, operationId: crypto.randomUUID() };
         result = await clientApi.projectConversationHandoffCommit({
           workspaceId, sourceConversationId: sourceId, targetInstanceId: targetId,
           targetRevision, sourceRevision: readyPreview.sourceRevision, operationId: retry.current.operationId,
+          ...(discardQueued ? { discardQueuedInputs: true } : {}),
         });
       }
       if (!result.ok) {
@@ -221,7 +227,9 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, res
         <button type="button" className="bot-handoff-cancel" disabled={inFlight} onClick={requestClose}>{zh ? '取消' : 'Cancel'}</button>
         <button type="button" className="bot-handoff-confirm" disabled={!canCommit || inFlight} onClick={() => void submit(requestClose)}>
           {inFlight ? (zh ? '正在创建…' : 'Creating…') : action === 'handoff'
-            ? (zh ? '创建新对话并交接' : 'Create chat and hand off')
+            ? (discardQueued
+              ? (zh ? '放弃排队输入并交接' : 'Discard queued input and hand off')
+              : (zh ? '创建新对话并交接' : 'Create chat and hand off'))
             : (zh ? '创建空白对话' : 'Create blank chat')}
         </button>
       </footer>

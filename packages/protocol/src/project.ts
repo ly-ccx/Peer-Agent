@@ -250,6 +250,8 @@ export interface ConversationHandoffCommitRequest extends ConversationHandoffPre
   readonly operationId: string;
   readonly sourceRevision: string;
   readonly targetRevision?: number;
+  /** Drop unread queued inputs when they are the only reason the source cannot settle. */
+  readonly discardQueuedInputs?: boolean;
 }
 
 export type ConversationHandoffPreviewResult =
