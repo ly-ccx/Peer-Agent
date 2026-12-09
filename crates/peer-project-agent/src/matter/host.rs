@@ -473,7 +473,17 @@ impl MatterService {
                 run["git"] = old["git"].clone();
                 run["liveIsolationLost"] = true.into();
             }
-            if run == old {
+            execution::retain_human_timeline_evidence(&mut run);
+            let mut comparable = old.clone();
+            execution::retain_human_timeline_evidence(&mut comparable);
+            if run == comparable {
+                // Process refs already on disk are not a new settlement. Rewrite the run quietly.
+                if old.get("evidenceRefs") != run.get("evidenceRefs") {
+                    self.store.write(scope, |tx| -> Result<()> {
+                        tx.link_run(id, &summary.session_id, epoch, &run)?;
+                        Ok(())
+                    })?;
+                }
                 continue;
             }
             let operation = format!(

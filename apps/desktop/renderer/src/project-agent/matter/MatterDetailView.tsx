@@ -1,4 +1,5 @@
-import { MatterEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
+import { MatterEvidence, MatterSettledEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
+import { filterHumanTimelineEvidenceRefs } from './timelineEvidence';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -34,7 +35,19 @@ const activityLabels: Record<string, string> = {
 
 function references(activity: MatterActivity): string[] {
   const value = activity.payload?.evidenceRefs;
-  return Array.isArray(value) ? [...new Set(value.filter((ref): ref is string => typeof ref === 'string'))] : [];
+  return Array.isArray(value) ? filterHumanTimelineEvidenceRefs(value.filter((ref): ref is string => typeof ref === 'string')) : [];
+}
+
+function settledTraceRun(found: MatterRun | undefined, target: Record<string, unknown>): MatterRun | undefined {
+  if (found?.sessionId) return found;
+  if (typeof target.sessionId !== 'string' || !target.sessionId) return;
+  return {
+    sessionId: target.sessionId,
+    followUpEpoch: typeof target.followUpEpoch === 'number' ? target.followUpEpoch : 0,
+    role: typeof target.role === 'string' ? target.role : 'worker',
+    state: typeof target.state === 'string' ? target.state : 'settled',
+    ...(typeof target.planId === 'string' ? { planId: target.planId } : {}),
+  };
 }
 
 const milestoneKinds = new Set([
@@ -293,13 +306,17 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                 const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
                 const actor = isZh ? actorLabels[activity.actorKind] ?? activity.actorKind : activity.actorKind.replaceAll('_', ' ');
                 const body = activity.body || message?.content;
+                const settledRun = kind === 'run_settled' ? settledTraceRun(run, target) : undefined;
                 const coordinate = payload.exchangeKind === 'delivery' ? (isZh ? '决定已投递' : 'Decision delivered')
                   : payload.exchangeKind === 'parent_answer' ? (isZh ? '主持机器人已答复' : 'Host Bot answered') : undefined;
                 return <li key={activity.activityId} data-matter-seq={activity.seq}>
                   <header><strong>{coordinate || `${label} · ${actor}`}</strong><MatterTime value={activity.createdAt} isZh={isZh} /></header>
                   {body && <p>{body}</p>}
-                  <MatterEvidence i18n={i18n} owner={label} refs={references(activity)} onOpen={ref => onEvidence(ref, turnId, task)}
-                    context={{ workspaceId, matterId, turnId, task }} />
+                  {kind === 'run_settled' ? <MatterSettledEvidence i18n={i18n} owner={label} refs={references(activity)}
+                    traceLabel={i18n.t('projectAgent.matter.viewExecutionTrace')} onTrace={settledRun ? () => onRun(settledRun) : undefined}
+                    onOpen={ref => onEvidence(ref, turnId, task)} context={{ workspaceId, matterId, turnId, task }} />
+                    : <MatterEvidence i18n={i18n} owner={label} refs={references(activity)} onOpen={ref => onEvidence(ref, turnId, task)}
+                      context={{ workspaceId, matterId, turnId, task }} />}
                   {activity.body && <button type="button" className="matter-text-button"
                     onClick={() => { setQuote(activity); setMode('message'); textarea.current?.focus({ preventScroll: true }); }}>
                     {isZh ? '引用' : 'Quote'}

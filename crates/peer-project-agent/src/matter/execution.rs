@@ -809,6 +809,93 @@ pub(super) fn worker_brief(
     )
 }
 
+/// Whether a ref belongs on the human Matter timeline.
+/// Plan and task evidence stay complete for the verifier; this only drops process locators.
+pub(super) fn is_human_timeline_evidence_ref(reference: &str) -> bool {
+    let reference = reference.trim();
+    !reference.is_empty()
+        && !process_timeline_scheme(reference)
+        && !machine_tool_archive(reference)
+        && !machine_cache_basename(reference)
+}
+
+pub(super) fn human_timeline_evidence_refs(refs: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    for reference in refs {
+        let reference = reference.trim();
+        if reference.is_empty() || !is_human_timeline_evidence_ref(reference) {
+            continue;
+        }
+        if !kept.iter().any(|existing| existing == reference) {
+            kept.push(reference.to_owned());
+        }
+    }
+    kept
+}
+
+pub(super) fn retain_human_timeline_evidence(run: &mut Value) {
+    let Some(current) = run.get("evidenceRefs").cloned() else {
+        return;
+    };
+    run["evidenceRefs"] = json!(human_timeline_evidence_list(&current));
+}
+
+fn human_timeline_evidence_list(value: &Value) -> Vec<String> {
+    human_timeline_evidence_refs(
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str().map(str::to_owned)),
+    )
+}
+
+fn process_timeline_scheme(reference: &str) -> bool {
+    let Some((scheme, _)) = reference.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    scheme == "tool-result"
+        || scheme == "tool-attempt"
+        || scheme == "working-plan"
+        || (scheme.starts_with("local-") && scheme.ends_with("-artifact"))
+}
+
+fn machine_tool_archive(reference: &str) -> bool {
+    let lowered = reference.to_ascii_lowercase();
+    lowered.contains(".tool-results/") || lowered.contains(".tool-results\\")
+}
+
+fn machine_cache_basename(reference: &str) -> bool {
+    let name = reference
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(reference)
+        .to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".json")
+        .or_else(|| name.strip_suffix(".txt"))
+        .unwrap_or(&name);
+    call_uuid_basename(stem) || hex_cache_basename(stem)
+}
+
+fn call_uuid_basename(stem: &str) -> bool {
+    let Some(rest) = stem.strip_prefix("call-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let widths = [8, 4, 4, 4, 12];
+    widths.iter().all(|width| {
+        parts.next().is_some_and(|part| {
+            part.len() == *width && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }) && parts.next().is_none()
+}
+
+fn hex_cache_basename(stem: &str) -> bool {
+    (32..=64).contains(&stem.len()) && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub(super) fn run_fact(
     plan: &Value,
     summary: &crate::WorkSessionSummary,
@@ -871,7 +958,7 @@ pub(super) fn run_fact(
             || plan["deliveryReview"]["snapshot"]["taskHead"].clone(),
             |commit| json!(commit),
         );
-        run["evidenceRefs"] = json!(review::result_evidence(plan));
+        run["evidenceRefs"] = json!(human_timeline_evidence_refs(review::result_evidence(plan)));
         run["acceptance"] = plan["resultAcceptance"].clone();
     }
     if state == "blocked" {
@@ -1484,5 +1571,104 @@ mod tests {
             .unwrap();
         assert_ne!(checkout.worktree_path, handle.worktree_path);
         assert_eq!(checkout.baseline_commit, handle.baseline_commit);
+    }
+
+    #[test]
+    fn run_fact_projects_human_timeline_refs_without_changing_plan_evidence() {
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let archive = format!("/tmp/conversations/c.tool-results/{hash}.json");
+        let archive_win = format!("C:\\tmp\\conversations\\c.tool-results\\{other}.json");
+        let call = "tool-result://call-00491945-902c-46d4-aa1f-5b3c6b1e1234";
+        let shell = "local-shell-artifact://handle/stdout";
+        let report = "runs/run-1/report.md";
+        let diff = "runs/run-1/diff.json";
+        let file = "src/app.tsx";
+        let plan = json!({
+            "evidenceRefs": [archive, call, report],
+            "verificationReport": {"evidenceRefs": [shell, diff]},
+            "tasks": [{"taskId": "write", "evidenceRefs": [archive_win, file, "working-plan://plan-1"]}],
+        });
+        let before = plan.clone();
+        let summary = crate::WorkSessionSummary {
+            session_id: "session-1".into(),
+            workspace_id: "ws".into(),
+            conversation_id: "conv".into(),
+            plan_id: "plan-1".into(),
+            title: "Matter".into(),
+            status: "result_ready".into(),
+            phase: "reporting".into(),
+            read_only: false,
+            priority: "normal".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            accepted: false,
+            result_accepted_at: None,
+            matter_id: None,
+            accepted_by: None,
+            worktree_path: None,
+            approval_id: None,
+            handoff_status: None,
+            anchor_message_ids: Vec::new(),
+            follow_up_epoch: Some(0),
+        };
+        let run = run_fact(&plan, &summary, "delegated", 1);
+        assert_eq!(plan, before);
+        assert_eq!(
+            plan["evidenceRefs"],
+            json!([
+                format!("/tmp/conversations/c.tool-results/{hash}.json"),
+                call,
+                report,
+            ])
+        );
+        let refs: Vec<_> = run["evidenceRefs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(refs, vec![diff, report, file]);
+
+        let digest = "c".repeat(32);
+        let long = "d".repeat(64);
+        let dropped = [
+            call.to_owned(),
+            format!("{call}.json"),
+            "TOOL-RESULT://CALL-00491945-902C-46D4-AA1F-5B3C6B1E1234".into(),
+            "local-file-artifact://handle".into(),
+            "local-git-artifact://repo".into(),
+            shell.into(),
+            "working-plan://plan-1".into(),
+            "tool-attempt://call-00491945-902c-46d4-aa1f-5b3c6b1e1234".into(),
+            archive,
+            archive_win,
+            "call-00491945-902c-46d4-aa1f-5b3c6b1e1234".into(),
+            digest,
+            format!("{long}.txt"),
+            format!("{long}.JSON"),
+            "  ".into(),
+        ];
+        assert!(
+            dropped
+                .iter()
+                .all(|reference| !is_human_timeline_evidence_ref(reference))
+        );
+        let short = "e".repeat(31);
+        let longer = "f".repeat(65);
+        for reference in [
+            report,
+            diff,
+            file,
+            "notes.txt",
+            "https://github.com/org/repo/pull/12",
+            "local-file://src/app.tsx",
+            short.as_str(),
+            longer.as_str(),
+        ] {
+            assert!(is_human_timeline_evidence_ref(reference), "{reference}");
+        }
+        let mut bare = json!({"state": "running"});
+        retain_human_timeline_evidence(&mut bare);
+        assert!(bare.get("evidenceRefs").is_none());
     }
 }

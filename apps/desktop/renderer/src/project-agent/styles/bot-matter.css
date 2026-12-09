@@ -70,6 +70,8 @@
   font-size: 11.5px;
 }
 .matter-text-button:hover { text-decoration: underline; }
+.matter-trace-button { gap: 6px; background: transparent; box-shadow: none; }
+.matter-trace-button:hover { text-decoration: none; background: transparent; }
 .bot-main-head.is-matter {
   box-sizing: border-box;
   display: flex;

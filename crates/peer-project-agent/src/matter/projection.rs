@@ -192,6 +192,27 @@ fn attach_collaboration(
     Ok(())
 }
 
+/// The model catalog uses the plan's acceptance set. The stored run keeps the human timeline projection.
+fn acceptance_evidence_refs(home: &std::path::Path, run: &Value) -> Vec<String> {
+    run["planId"]
+        .as_str()
+        .and_then(|plan_id| {
+            peer_store::GoalStore::new(home)
+                .read_plan_snapshot(plan_id)
+                .ok()
+                .flatten()
+                .map(|plan| review::result_evidence(&plan))
+        })
+        .unwrap_or_else(|| {
+            run["evidenceRefs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+}
+
 impl MatterService {
     pub fn list(&self, scope: &str, page: &ListPage) -> Result<Value> {
         if !is_valid_workspace_id(scope) {
@@ -614,11 +635,12 @@ impl MatterService {
             for run in &mut runs {
                 let indexed = run["planId"].as_str()
                     .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();
+                let accepted = acceptance_evidence_refs(&self.home, run);
                 run["evidenceCatalog"] = json!(indexed.iter()
                     .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
                             || row["planId"].is_null() && run["workerConversationId"].is_string()
                                 && row["conversationId"] == run["workerConversationId"])
-                        && run["evidenceRefs"].as_array().is_some_and(|refs| refs.contains(&row["evidenceRef"])))
+                        && row["evidenceRef"].as_str().is_some_and(|reference| accepted.iter().any(|kept| kept == reference)))
                     .map(|row| json!({"evidenceRef":row["evidenceRef"],"toolName":row["toolName"]}))
                     .collect::<Vec<_>>());
             }
