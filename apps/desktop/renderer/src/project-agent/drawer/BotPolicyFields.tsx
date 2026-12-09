@@ -79,45 +79,45 @@ export function BotPolicyFields({ profile, models, views, busy, feedback, modelF
       <BotRuntimeBinding key={profile.workspaceId} profile={profile} onProfile={onProfile} zh={i18n.locale.startsWith('zh')} busy={busy}>
         {roleField('project_agent')}
       </BotRuntimeBinding>
+      <MotionDetails className="bot-settings-disclosure bot-model-advanced">
+        <summary>{i18n.t('projectAgent.drawer.settings.advancedModels')}<PeerIcon name="chevronDown" size={14} /></summary>
+        <div className="bot-settings-disclosure-body">
+          {ROLES.slice(1).map(roleField)}
+          <div className="bot-settings-row">
+            <span>{i18n.t('projectAgent.policy.scope')}</span>
+            <Dropdown value={scopeIds ? 'restricted' : 'all'} disabled={busy || models.length === 0}
+              ariaLabel={i18n.t('projectAgent.policy.scope')}
+              options={[{ value: 'all', label: i18n.t('projectAgent.policy.scope.all') }, { value: 'restricted', label: i18n.t('projectAgent.policy.scope.restricted') }]}
+              onChange={value => {
+                const scope = { ...policy.scope };
+                if (value === 'all') delete scope.modelProviderIds;
+                else scope.modelProviderIds = models.map(model => model.id);
+                setPolicy({ ...policy, scope });
+              }} />
+          </div>
+          {scopeIds ? <div className="bot-settings-row">
+            <span>{i18n.t('projectAgent.policy.scope.restricted')}</span>
+            <ModelPicker variant="field" selectedModelIds={scopeIds}
+              groups={scopeGroups}
+              emptyLabel={i18n.locale.startsWith('zh') ? '至少保留一个模型。' : 'Keep at least one model.'}
+              selectionDisabled={busy} busy={busy} isZh={i18n.locale.startsWith('zh')}
+              label={scopeIds.map(id => models.find(model => model.id === id)?.label
+                ?? i18n.t('projectAgent.model.unavailable')).join(' / ')}
+              ariaLabel={i18n.t('projectAgent.policy.scope')}
+              onSelectModel={id => {
+                if (busy || scopeIds.length === 1 && scopeIds.includes(id)) return;
+                return setPolicy({ ...policy, scope: { ...policy.scope,
+                  modelProviderIds: scopeIds.includes(id) ? scopeIds.filter(value => value !== id) : [...scopeIds, id] } });
+              }} />
+          </div> : null}
+          <div className="bot-settings-row bot-settings-toggle-row">
+            <label htmlFor="bot-local-models">{i18n.t('projectAgent.policy.localOnly')}</label>
+            <Switch id="bot-local-models" checked={policy.scope?.localOnly === true} disabled={busy}
+              onCheckedChange={value => setPolicy({ ...policy, scope: { ...policy.scope, localOnly: value } })} />
+          </div>
+        </div>
+      </MotionDetails>
+      {feedback}
     </SettingsGroup>
-    <MotionDetails className="bot-settings-disclosure bot-model-advanced">
-      <summary>{i18n.t('projectAgent.drawer.settings.advancedModels')}<PeerIcon name="chevronDown" size={14} /></summary>
-      <div className="bot-settings-disclosure-body">
-        {ROLES.slice(1).map(roleField)}
-        <div className="bot-settings-row">
-          <span>{i18n.t('projectAgent.policy.scope')}</span>
-          <Dropdown value={scopeIds ? 'restricted' : 'all'} disabled={busy || models.length === 0}
-            ariaLabel={i18n.t('projectAgent.policy.scope')}
-            options={[{ value: 'all', label: i18n.t('projectAgent.policy.scope.all') }, { value: 'restricted', label: i18n.t('projectAgent.policy.scope.restricted') }]}
-            onChange={value => {
-              const scope = { ...policy.scope };
-              if (value === 'all') delete scope.modelProviderIds;
-              else scope.modelProviderIds = models.map(model => model.id);
-              setPolicy({ ...policy, scope });
-            }} />
-        </div>
-        {scopeIds ? <div className="bot-settings-row">
-          <span>{i18n.t('projectAgent.policy.scope.restricted')}</span>
-          <ModelPicker variant="field" selectedModelIds={scopeIds}
-            groups={scopeGroups}
-            emptyLabel={i18n.locale.startsWith('zh') ? '至少保留一个模型。' : 'Keep at least one model.'}
-            selectionDisabled={busy} busy={busy} isZh={i18n.locale.startsWith('zh')}
-            label={scopeIds.map(id => models.find(model => model.id === id)?.label
-              ?? i18n.t('projectAgent.model.unavailable')).join(' / ')}
-            ariaLabel={i18n.t('projectAgent.policy.scope')}
-            onSelectModel={id => {
-              if (busy || scopeIds.length === 1 && scopeIds.includes(id)) return;
-              return setPolicy({ ...policy, scope: { ...policy.scope,
-                modelProviderIds: scopeIds.includes(id) ? scopeIds.filter(value => value !== id) : [...scopeIds, id] } });
-            }} />
-        </div> : null}
-        <div className="bot-settings-row bot-settings-toggle-row">
-          <label htmlFor="bot-local-models">{i18n.t('projectAgent.policy.localOnly')}</label>
-          <Switch id="bot-local-models" checked={policy.scope?.localOnly === true} disabled={busy}
-            onCheckedChange={value => setPolicy({ ...policy, scope: { ...policy.scope, localOnly: value } })} />
-        </div>
-      </div>
-    </MotionDetails>
-    {feedback}
   </>;
 }

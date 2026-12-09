@@ -249,6 +249,8 @@
   --shadow-popover: 0 6px 20px rgba(26, 29, 33, 0.07), 0 1px 3px rgba(26, 29, 33, 0.04);
   --shadow-panel: 0 2px 12px rgba(26, 29, 33, 0.06);
   --shadow-xs: none;
+  /* Quiet lift for settings paper cards. Dark themes clear it below. */
+  --shadow-row: 0 1px 2px rgba(0, 0, 0, 0.03);
   --shadow-drag: 0 4px 16px rgba(26, 29, 33, 0.10);
   --ui-focus-glow: rgba(26, 27, 30, 0.14);
   /* 弹窗专用磨砂：浅色主题不能整块发白，面板采样顶部浮条的 blur，但用更薄的冷灰玻璃和明确边界。 */
@@ -635,6 +637,7 @@
   --shadow-popover: 0 6px 20px rgba(0, 0, 0, 0.20), 0 1px 3px rgba(0, 0, 0, 0.12);
   --shadow-panel: 0 2px 12px rgba(0, 0, 0, 0.40);
   --shadow-drag: 0 4px 16px rgba(0, 0, 0, 0.55);
+  --shadow-row: none;
   /* 弹窗专用磨砂：深色主题保持顶部浮条的真实 blur，但用深色玻璃，避免浅色 token 把暗底洗灰。 */
   --glass-modal-scrim: color-mix(in srgb, var(--chrome-canvas) 62%, transparent);
   --glass-modal-background:

@@ -21,18 +21,22 @@ function refusesRowStroke(css: string, selector: string) {
   assert.doesNotMatch(body, /border:\s*1px\s+solid/);
 }
 
-test('settings rows and groups no longer draw hairline dividers', () => {
+test('settings groups are paper cards and rows separate with a quiet hairline', () => {
+  const group = rule(frost, '.frost-settings-group {');
+  assert.match(group, /background:\s*var\(--paper-raised\)/);
+  assert.match(group, /border:\s*1px solid var\(--chrome-hairline\)/);
+  assert.match(group, /border-radius:\s*var\(--ui-radius-panel\)/);
+  assert.match(group, /box-shadow:\s*var\(--shadow-row\)/);
+  assert.match(group, /padding:\s*2px 18px 8px/);
   refusesRowStroke(frost, '.settings-content .general-setting-row {');
-  refusesRowStroke(frost, '.settings-content .settings-flat-page .frost-settings-group {');
   refusesRowStroke(frost, '.frost-settings-group > .frost-group-heading {');
-  assert.doesNotMatch(frost, /\.general-setting-row \+ \.general-setting-row \{[^}]*border-top:\s*1px/);
+  assert.match(frost, /\.general-setting-row \+ \.general-setting-row \{[^}]*border-top:\s*1px solid color-mix/);
   assert.doesNotMatch(page, /\.general-quiet-setting[^{]*\{[^}]*border-top:\s*1px/);
   assert.doesNotMatch(page, /\.shortcut-row[^{]*\{[^}]*border-top:\s*1px/);
-  assert.doesNotMatch(page, /\.archived-conversation-row \+ \.archived-conversation-row/);
   assert.doesNotMatch(page, /\.archived-conversations-list \{[^}]*border-top:\s*1px/);
-  assert.match(rule(frost, '.settings-content .general-setting-row:hover {'), /background:\s*var\(--control-fill\)/);
-  assert.match(rule(page, '.shortcut-row:hover,'), /background:\s*var\(--control-fill\)/);
-  assert.match(rule(page, '.archived-conversation-row:hover {'), /background:\s*var\(--control-fill\)/);
+  assert.match(rule(frost, '.settings-content .general-setting-row:hover {'), /background:\s*transparent/);
+  assert.match(rule(page, '.shortcut-row:hover,'), /background:\s*transparent/);
+  assert.match(rule(page, '.archived-conversation-row:hover {'), /background:\s*transparent/);
 });
 
 test('settings search, time fields and dropdowns use a borderless well', () => {
@@ -61,11 +65,11 @@ test('settings search, time fields and dropdowns use a borderless well', () => {
   assert.match(rule(page, '.shortcuts-panel kbd {'), /border:\s*0;/);
 });
 
-test('section titles stay quieter than body rows and groups separate by space', () => {
+test('section titles use the paper ink and flat pages no longer gap over card margins', () => {
   const heading = rule(frost, '.frost-settings-group > .frost-group-heading h2 {');
   assert.match(heading, /font-size:\s*13px/);
-  assert.match(heading, /font-weight:\s*600/);
-  assert.match(heading, /color:\s*var\(--graphite-soft\)/);
-  assert.match(rule(frost, '.settings-content > .settings-flat-page {'), /gap:\s*24px/);
-  assert.match(rule(page, '.shortcuts-panel {'), /gap:\s*24px/);
+  assert.match(heading, /font-weight:\s*620/);
+  assert.match(heading, /color:\s*var\(--graphite-base\)/);
+  assert.match(rule(frost, '.settings-content > .settings-flat-page {'), /gap:\s*0/);
+  assert.match(rule(frost, '.settings-content > .llm-runtime-engines.settings-flat-page {'), /gap:\s*24px/);
 });

@@ -569,7 +569,7 @@
 }
 
 .archived-conversation-row:hover {
-  background: var(--control-fill);
+  background: transparent;
 }
 
 .archived-conversation-copy {
@@ -748,7 +748,7 @@
 }
 .shortcut-row:hover,
 .shortcut-reference > div:hover {
-  background: var(--control-fill);
+  background: transparent;
 }
 
 .shortcut-description {

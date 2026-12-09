@@ -6,6 +6,39 @@ import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import type { BotCapabilitiesState, BotMountedMcpItem } from '../state/useBotCapabilities';
 import '../styles/bot-capabilities.css';
 
+const BUILTIN_ICONS = { files: 'fileText', shell: 'terminal', web: 'globe' } as const;
+
+function DrawerCapActions({
+  i18n,
+  saving,
+  showReset,
+  onReset,
+  onOpenGlobalPlugins,
+}: {
+  readonly i18n: I18nRuntime;
+  readonly saving: boolean;
+  readonly showReset: boolean;
+  readonly onReset: () => void;
+  readonly onOpenGlobalPlugins?: () => void;
+}) {
+  if (!showReset && !onOpenGlobalPlugins) return null;
+  return (
+    <>
+      {showReset ? (
+        <button type="button" className="settings-ghost-action" disabled={saving} onClick={onReset}>
+          {i18n.t('projectAgent.capabilities.resetGlobal')}
+        </button>
+      ) : null}
+      {onOpenGlobalPlugins ? (
+        <button type="button" className="settings-ghost-action" onClick={onOpenGlobalPlugins}>
+          <span>{i18n.t('projectAgent.capabilities.manageGlobal')}</span>
+          <PeerIcon name="externalLink" size={12} />
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 function DrawerMcpRow({
   server,
   saving,
@@ -105,33 +138,17 @@ export function BotCapabilitiesTab({
     void capabilities.refresh();
   }, [capabilities.refresh]);
 
+  const libraryAction = (
+    <DrawerCapActions
+      i18n={i18n}
+      saving={capabilities.saving}
+      showReset={capabilities.hasOverrides}
+      onReset={() => { void capabilities.resetOverrides(); }}
+      onOpenGlobalPlugins={onOpenGlobalPlugins}
+    />
+  );
   return (
     <div className="bot-drawer-tab bot-capabilities-tab">
-      <div className="bot-cap-drawer-intro">
-        <div className="bot-cap-drawer-intro-actions">
-          {capabilities.hasOverrides ? (
-            <button
-              type="button"
-              className="ui-button"
-              disabled={capabilities.saving}
-              onClick={() => { void capabilities.resetOverrides(); }}
-            >
-              {i18n.t('projectAgent.capabilities.resetGlobal')}
-            </button>
-          ) : null}
-          {onOpenGlobalPlugins ? (
-            <button
-              type="button"
-              className="ui-button"
-              onClick={onOpenGlobalPlugins}
-            >
-              <span>{i18n.t('projectAgent.capabilities.manageGlobal')}</span>
-              <PeerIcon name="arrowUpRight" size={14} />
-            </button>
-          ) : null}
-        </div>
-      </div>
-
       {capabilities.error ? (
         <p className="bot-cap-error" role="alert">
           {i18n.t('projectAgent.capabilities.saveFailed')}
@@ -141,6 +158,7 @@ export function BotCapabilitiesTab({
       <SettingsGroup
         className="bot-cap-drawer-group"
         title={`${i18n.t('projectAgent.capabilities.group.skills')} · ${capabilities.mountedSkillCount}/${capabilities.skills.length}`}
+        action={capabilities.hasOverrides || onOpenGlobalPlugins ? libraryAction : undefined}
       >
         {capabilities.loading && capabilities.skills.length === 0 ? (
           <p className="bot-cap-empty">{i18n.t('projectAgent.capabilities.loading')}</p>
@@ -198,6 +216,12 @@ export function BotCapabilitiesTab({
       <SettingsGroup
         className="bot-cap-drawer-group"
         title={`${i18n.t('projectAgent.capabilities.group.mcp')} · ${capabilities.mountedMcpCount}/${capabilities.mcps.length}`}
+        action={onOpenGlobalPlugins ? (
+          <button type="button" className="settings-ghost-action" onClick={onOpenGlobalPlugins}>
+            <span>{i18n.t('projectAgent.capabilities.manageGlobal')}</span>
+            <PeerIcon name="externalLink" size={12} />
+          </button>
+        ) : null}
       >
         {capabilities.loading && capabilities.mcps.length === 0 ? (
           <p className="bot-cap-empty">{i18n.t('projectAgent.capabilities.loading')}</p>
@@ -219,17 +243,21 @@ export function BotCapabilitiesTab({
       </SettingsGroup>
 
       <SettingsGroup className="bot-cap-drawer-group bot-cap-builtins"
-        title={i18n.t('projectAgent.capabilities.group.builtin')}>
+        title={i18n.t('projectAgent.capabilities.group.builtin')}
+        action={(
+          <button type="button" className="settings-ghost-action" onClick={onOpenPermissions}>
+            <span>{i18n.t('projectAgent.drawer.settings.builtinsPermissions')}</span>
+            <PeerIcon name="chevronRight" size={12} />
+          </button>
+        )}>
         <div className="bot-cap-drawer-builtins">
           {capabilities.builtins.map((item) => (
             <span key={item.key} className="bot-cap-builtin-pill">
+              <PeerIcon name={BUILTIN_ICONS[item.key]} size={12} />
               {i18n.t(`projectAgent.capabilities.builtin.${item.key}`)}
             </span>
           ))}
         </div>
-        <button type="button" className="bot-settings-link" onClick={onOpenPermissions}>
-          {i18n.t('projectAgent.drawer.settings.builtinsPermissions')}<PeerIcon name="arrowRight" size={14} />
-        </button>
       </SettingsGroup>
     </div>
   );

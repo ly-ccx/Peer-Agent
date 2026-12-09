@@ -55,7 +55,7 @@
   margin-inline: -10px;
   border-radius: var(--ui-radius-row);
 }
-.security-row:hover { background: var(--control-fill); }
+.security-row:hover { background: transparent; }
 
 .security-row-main { min-width: 0; }
 .security-row-main p { margin-top: 3px; }
@@ -84,7 +84,7 @@
   overflow-wrap: anywhere;
   border-radius: var(--ui-radius-row);
 }
-.security-list > li:hover { background: var(--control-fill); }
+.security-list > li:hover { background: transparent; }
 .security-list strong { font-weight: 560; }
 .security-list .security-list-note { justify-content: flex-start; }
 
