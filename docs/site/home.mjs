@@ -1,4 +1,5 @@
 import { desktopScenarios, stories, t } from './copy.mjs';
+import { androidApkUrl, iosSourceUrl } from './mobile-download.mjs';
 import { currentLanguage, onLanguage } from './site.mjs';
 
 let activeStage = 'desktop';
@@ -234,3 +235,19 @@ onLanguage(() => {
   renderStage();
   renderStory();
 });
+
+async function applyMobileDownloads() {
+  const android = document.getElementById('download-android');
+  const ios = document.getElementById('download-ios-source');
+  try {
+    const response = await fetch('./changelog-data/manifest.json');
+    if (!response.ok) return;
+    const manifest = await response.json();
+    if (android instanceof HTMLAnchorElement) android.href = androidApkUrl(manifest);
+    if (ios instanceof HTMLAnchorElement) ios.href = iosSourceUrl(manifest);
+  } catch {
+    // The anchors already point at the releases index and the development branch.
+  }
+}
+
+void applyMobileDownloads();

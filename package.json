@@ -20,7 +20,7 @@
     "check:packaged-main": "node scripts/check-packaged-main-imports.mjs && node apps/desktop/scripts/check-browser-runtime.cjs",
     "marketplace:build": "node marketplace/build-catalog.mjs",
     "marketplace:test": "node --test marketplace/*.test.mjs",
-    "changelog:test": "node --test scripts/build-changelog.test.mjs scripts/check-release-readiness.test.mjs scripts/package-cli-archive.test.mjs scripts/check-desktop-release-matrix.test.mjs",
+    "changelog:test": "node --test scripts/build-changelog.test.mjs scripts/check-release-readiness.test.mjs scripts/package-cli-archive.test.mjs scripts/check-desktop-release-matrix.test.mjs scripts/check-android-release.test.mjs docs/site/mobile-download.test.mjs",
     "dev:cli": "cargo run --locked -p peer-cli --bin peer-native --",
     "package:cli": "node scripts/package-cli-archive.mjs",
     "version:check": "node scripts/check-version.mjs",

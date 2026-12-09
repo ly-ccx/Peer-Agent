@@ -6,6 +6,8 @@ import { useUnsavedChanges } from '../../../ui/forms/UnsavedChanges';
 import { Switch } from '../../../ui/boolean-controls/Switch';
 import { PeerIcon } from '../../../ui/icons';
 import { SecurityReadFailure, SecurityRow, SecuritySection, SecurityStatus } from './SecurityRows';
+import { MOBILE_APP_DOWNLOAD_URL } from './mobileDownload';
+import { MobileAppDownloadRow } from './mobileDownloadView';
 import { pairingQr, remainingPairingTime } from './pairingQr';
 
 type Pairing = { readonly pairingId: string; readonly expiresAtMs: number; readonly drawing: ReturnType<typeof pairingQr>; readonly revision: number };
@@ -24,6 +26,7 @@ export function MobileRemoteAccess({ i18n, children }: { i18n: I18nRuntime; chil
   const [now, setNow] = useState(Date.now);
   const [legacy, setLegacy] = useState(false);
   const [accepted, setAccepted] = useState<string>();
+  const [downloadQrOpen, setDownloadQrOpen] = useState(false);
   const busyRef = useRef(false);
   const mounted = useRef(false);
   const readId = useRef(0);
@@ -202,6 +205,9 @@ export function MobileRemoteAccess({ i18n, children }: { i18n: I18nRuntime; chil
             <button type="button" className="security-button" onClick={() => { setRelayEdit(false); setRelayDirty(false); }}>{t('security.cancel')}</button>
           </form>}
         </SecurityRow>
+        <MobileAppDownloadRow i18n={i18n} open={downloadQrOpen}
+          onToggle={() => setDownloadQrOpen(value => !value)}
+          onOpen={() => { void clientApi.openBrowserExternal(MOBILE_APP_DOWNLOAD_URL); }} />
         {enabled && <div className="security-pairing">
           {livePair && !pending && <svg className="security-qr" role="img" aria-label={t('mobileRemote.qrLabel')}
             width={livePair.drawing.size * 3} height={livePair.drawing.size * 3}
