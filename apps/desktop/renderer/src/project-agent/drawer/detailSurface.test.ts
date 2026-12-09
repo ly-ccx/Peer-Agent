@@ -72,14 +72,16 @@ test('task Evidence stays in the same reading surface and only selects the origi
 test('task file navigation carries exact structured provenance and does not turn missing hints into a global search', () => {
   const opened: any[] = [], searched: any[] = [];
   const preview = moduleFrom('../conversation/BotDocumentPreview.tsx', {
-    react: { useMemo: (factory: () => any) => factory() }, 'react/jsx-runtime': jsx,
+    react: { useMemo: (factory: () => any) => factory(), useRef: (value: unknown) => ({ current: value }) }, 'react/jsx-runtime': jsx,
     '../../chat/components/markdown/DocumentPreviewContext': { DocumentPreviewContext: { Provider: 'provider' } },
     '../state/botResourceReference': { resolveBotResourceDisplay: (value: string) => value },
-    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({
-      documentPreviewAccess: {},
-      openReference: (reference: unknown, options: unknown) => opened.push({ reference, options }),
-      locate: (value: unknown) => searched.push(value),
-    }) },
+    '../../workbench/ResourceWorkspaceContext': {
+      useResourceWorkspaceActions: () => ({
+        openReference: (reference: unknown, options: unknown) => opened.push({ reference, options }),
+        locate: (value: unknown) => searched.push(value),
+      }),
+      useResourcePreviewAccess: () => true,
+    },
   });
   const task = { sessionId: 'work', planId: 'plan' };
   const fromDetail = { workspaceId: 'A', kind: 'reply', replyId: 'reply-id' };

@@ -306,7 +306,7 @@ test('real composer and markdown components keep long-history state local for ke
         }));
         build.onLoad({ filter: /.*/, namespace: 'raw-empty' }, () => ({ contents: 'export default "";', loader: 'js' }));
         build.onLoad({ filter: /.*/, namespace: 'workspace-stub' }, () => ({
-          contents: 'export const useResourceWorkspace = () => null; export function useBotResourceOwner() {}',
+          contents: 'export const useResourceWorkspace = () => null; export const useResourceWorkspaceActions = () => null; export const useResourceNavigationCollapsed = () => false; export const useResourceDetailsVisible = () => null; export const useResourcePreviewAccess = () => false; export const useResourceWorkspaceReady = () => false; export const useResourceWorkspaceOwner = () => null; export function useBotResourceOwner() {} export function ResourceWorkspaceOpenMirror() { return null; }',
           loader: 'js',
         }));
       },

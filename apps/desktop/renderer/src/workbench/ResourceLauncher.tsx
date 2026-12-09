@@ -1,56 +1,77 @@
 import { ResourceDraftLibrary } from './editing/ResourceDraftLibrary';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
 import { isImeKey } from '../chat/state/compositionGuard';
-import { useResourceRead } from '../ui/resources/useResourceState';
 import { useWorkbench } from './WorkbenchContext';
-import { useResourceWorkspace } from './ResourceWorkspaceContext';
+import { useResourceWorkspace, type BotResourceOwner, type ResourceWorkspaceActions } from './ResourceWorkspaceContext';
 import { resourceWebUrl } from './resourceWorkspaceState';
 import { ResourceSearchResults } from './ResourceSearchResults';
 import { documentComparisonLabel } from './documentSessionState';
 import { normalizeResourceRecentReference } from '@peer-agent/protocol';
 import { documentFileLabel } from './documentRevisionState';
 import { ResourceWindowHistory } from './ResourceWindowHistory';
+import { mapLimited, readRecentMetadata, retainRecentMetadataWorkspace, writeRecentMetadata, type RecentMetadataRecord } from './recentResourceMetadata';
 
-function RecentResource({ raw, active, isZh }: { readonly raw: string; readonly active: boolean; readonly isZh: boolean }) {
-  const workspace = useResourceWorkspace();
-  const descriptor = useMemo(() => {
-    try {
-      return normalizeResourceRecentReference(JSON.parse(raw)) ?? null;
-    } catch { /* Ignore unknown metadata. */ }
-    return null;
-  }, [raw]);
-  const owner = workspace?.owner;
-  const document = descriptor?.kind === 'document' || descriptor?.kind === 'comparison' ? descriptor : null;
-  const reference = owner && document ? { workspaceId: owner.workspaceId, path: document.path,
-    ...(document.task ? { task: document.task } : {}),
-    ...(document.kind === 'document' && document.revision ? { revision: document.revision } : {}),
-    ...(document.relativeTo ? { relativeTo: document.relativeTo } : {}), ...(document.kind === 'comparison' ? { kind: 'directory' as const } : {}), metadataOnly: true } : null;
-  const metadata = useResourceRead(JSON.stringify(reference), () => clientApi.readFile('', undefined, undefined, reference!), active && !!workspace?.ready && !!reference);
-  if (!descriptor || !workspace?.ready) return null;
+type RecentDescriptor = NonNullable<ReturnType<typeof normalizeResourceRecentReference>>;
+
+function parseRecent(raw: string): RecentDescriptor | null {
+  try {
+    return normalizeResourceRecentReference(JSON.parse(raw)) ?? null;
+  } catch { /* Ignore unknown metadata. */ }
+  return null;
+}
+
+function recentProbe(owner: BotResourceOwner, descriptor: RecentDescriptor) {
+  if (descriptor.kind !== 'document' && descriptor.kind !== 'comparison') return null;
+  return { workspaceId: owner.workspaceId, path: descriptor.path,
+    ...(descriptor.task ? { task: descriptor.task } : {}),
+    ...(descriptor.kind === 'document' && descriptor.revision ? { revision: descriptor.revision } : {}),
+    ...(descriptor.relativeTo ? { relativeTo: descriptor.relativeTo } : {}),
+    ...(descriptor.kind === 'comparison' ? { kind: 'directory' as const } : {}), metadataOnly: true as const };
+}
+
+function useDeferredActive(active: boolean) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!active) { setArmed(false); return; }
+    let timer = 0;
+    const arm = () => { timer = window.setTimeout(() => setArmed(true), 40); };
+    const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(arm) : arm();
+    return () => {
+      if (typeof cancelAnimationFrame === 'function' && typeof frame === 'number') cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [active]);
+  return active && armed;
+}
+
+function RecentResource({ descriptor, record, owner, actions, isZh }: {
+  readonly descriptor: RecentDescriptor; readonly record: RecentMetadataRecord | null;
+  readonly owner: BotResourceOwner; readonly actions: ResourceWorkspaceActions; readonly isZh: boolean;
+}) {
   if (descriptor.kind === 'interactive') {
-    if (!owner || descriptor.reference.owner.workspaceId !== owner.workspaceId || descriptor.reference.owner.conversationId !== owner.conversationId) return null;
-    return <button className="resource-recent" type="button" onClick={() => workspace.openInteractive(descriptor.reference, descriptor.title)}>
+    if (descriptor.reference.owner.workspaceId !== owner.workspaceId || descriptor.reference.owner.conversationId !== owner.conversationId) return null;
+    return <button className="resource-recent" type="button" onClick={() => actions.openInteractive(descriptor.reference, descriptor.title)}>
       <PeerIcon name="blocks" size={18} /><span>{descriptor.title || (isZh ? '交互结果' : 'Interactive result')}</span></button>;
   }
   // 目录最近项是事实描述符：标签身份就是引用本身，来源核对由标签内容完成（ADR 125）。
   if (descriptor.kind === 'directory') {
-    if (!owner) return null;
     const label = descriptor.path.replace(/[/\\]+$/, '').split(/[/\\]/).filter(Boolean).at(-1) || (isZh ? '当前项目' : 'Project');
-    return <button className="resource-recent" type="button" title={descriptor.path} onClick={() => workspace.openReference({ kind: 'directory', workspaceId: owner.workspaceId, path: descriptor.path,
+    return <button className="resource-recent" type="button" title={descriptor.path} onClick={() => actions.openReference({ kind: 'directory', workspaceId: owner.workspaceId, path: descriptor.path,
       ...(descriptor.task ? { task: descriptor.task } : {}), ...(descriptor.relativeTo ? { relativeTo: descriptor.relativeTo } : {}) })}>
       <PeerIcon name="folder" size={18} /><span>{label}</span>
     </button>;
   }
-  if (descriptor.kind !== 'browser' && (!metadata.value?.ok || !metadata.value.metadataOnly || !metadata.value.resolvedPath)) return null;
-  const path = metadata.value?.resolvedPath;
+  const probe = recentProbe(owner, descriptor);
+  if (descriptor.kind !== 'browser' && (!record?.ok || !record.resolvedPath || !probe)) return null;
+  const path = record?.resolvedPath;
   return <button className="resource-recent" type="button" onClick={() => descriptor.kind === 'browser'
-    ? workspace.openUrl(descriptor.url!) : descriptor.kind === 'comparison' && descriptor.comparison
-      ? workspace.openComparison({ ...reference!, path: path!, kind: 'directory' }, descriptor.comparison)
-      : workspace.openReference({ ...reference!, path: path!, kind: 'file' })}>
+    ? actions.openUrl(descriptor.url!) : descriptor.kind === 'comparison' && descriptor.comparison && probe
+      ? actions.openComparison({ ...probe, path: path!, kind: 'directory' }, descriptor.comparison)
+      : actions.openReference({ ...probe!, path: path!, kind: 'file' })}>
     <PeerIcon name={descriptor.kind === 'browser' ? 'globe' : 'fileText'} size={18} />
-    <span title={descriptor.kind === 'document' ? descriptor.revision?.commit : undefined}>{descriptor.kind === 'browser' ? new URL(descriptor.url).hostname : descriptor.kind === 'comparison' ? documentComparisonLabel(descriptor.comparison, isZh) : documentFileLabel(path ?? descriptor.path, descriptor.revision, isZh)}</span>
+    <span title={descriptor.kind === 'document' ? descriptor.revision?.commit : undefined}>{descriptor.kind === 'browser' ? new URL(descriptor.url).hostname : descriptor.kind === 'comparison' ? documentComparisonLabel(descriptor.comparison, isZh) : documentFileLabel(path ?? descriptor.path, descriptor.kind === 'document' ? descriptor.revision : undefined, isZh)}</span>
   </button>;
 }
 
@@ -60,11 +81,56 @@ export function ResourceLauncher({ isZh, active, recent, onChanges, onBrowseFile
 }) {
   const workspace = useResourceWorkspace();
   const workbench = useWorkbench();
+  const fetchActive = useDeferredActive(active);
+  const [metadataRevision, setMetadataRevision] = useState(0);
+  const recentKey = recent.join('\u0001');
+  const recentRef = useRef(recent);
+  recentRef.current = recent;
   const [input, setInput] = useState('');
   const [notice, setNotice] = useState('');
   const [search, setSearch] = useState<{ query: string; candidates: readonly string[]; id: number } | null>(null);
   const intent = workspace?.searchIntent;
+  const owner = workspace?.ready ? workspace.owner ?? null : null;
+  const ownerRef = useRef(owner);
+  ownerRef.current = owner;
   useEffect(() => { if (intent) { setInput(intent.query); setSearch(intent); setNotice(''); } }, [intent?.id, intent?.query]);
+  useEffect(() => {
+    const current = ownerRef.current;
+    if (!fetchActive || !current) return;
+    retainRecentMetadataWorkspace(current.workspaceId);
+    const misses = recentRef.current.flatMap(raw => {
+      const descriptor = parseRecent(raw);
+      const reference = descriptor ? recentProbe(current, descriptor) : null;
+      if (!descriptor || !reference || readRecentMetadata(current.workspaceId, raw)) return [];
+      return [{ raw, reference }];
+    });
+    if (!misses.length) return;
+    let cancelled = false;
+    void mapLimited(misses, 4, async item => {
+      try {
+        const result = await clientApi.readFile('', undefined, undefined, item.reference);
+        const resolvedPath = result?.ok && result.metadataOnly ? result.resolvedPath : undefined;
+        return { raw: item.raw, ok: !!resolvedPath, resolvedPath };
+      } catch {
+        return { raw: item.raw, ok: false as const, resolvedPath: undefined };
+      }
+    }).then(rows => {
+      if (cancelled) return;
+      for (const row of rows) writeRecentMetadata(current.workspaceId, row.raw, { ok: row.ok, resolvedPath: row.resolvedPath });
+      setMetadataRevision(value => value + 1);
+    });
+    return () => { cancelled = true; };
+  }, [fetchActive, recentKey, owner?.workspaceId, owner?.conversationId]);
+  const recentRows = useMemo(() => {
+    if (!owner) return [];
+    return recent.flatMap(raw => {
+      const descriptor = parseRecent(raw);
+      if (!descriptor) return [];
+      const record = descriptor.kind === 'document' || descriptor.kind === 'comparison'
+        ? readRecentMetadata(owner.workspaceId, raw) : null;
+      return [{ raw, descriptor, record }];
+    });
+  }, [owner, recent, metadataRevision]);
   const submit = () => {
     if (!input.trim() || !workspace?.ready || !workspace.owner) return;
     const url = resourceWebUrl(input);
@@ -93,10 +159,10 @@ export function ResourceLauncher({ isZh, active, recent, onChanges, onBrowseFile
       <button type="button" className="resource-tool" onClick={() => { setNotice(''); onChanges(); }}><PeerIcon name="fileText" size={18} /><span>{isZh ? '查看更改' : 'View changes'}</span><PeerIcon name="chevronRight" size={14} /></button>
     </div>
     {notice ? <p className="resource-launcher-notice" role="status">{notice}</p> : null}
-    {workspace?.ready && recent.length ? <><h2>{isZh ? '最近' : 'Recent'}</h2><div className="resource-recent-list">
-      {recent.map(raw => <RecentResource key={raw} raw={raw} active={active} isZh={isZh} />)}
+    {workspace && owner && recentRows.length ? <><h2>{isZh ? '最近' : 'Recent'}</h2><div className="resource-recent-list">
+      {recentRows.map(row => <RecentResource key={row.raw} descriptor={row.descriptor} record={row.record} owner={owner} actions={workspace} isZh={isZh} />)}
     </div></> : null}
-    {workspace?.ready && workspace.owner ? <ResourceDraftLibrary key={`drafts:${workspace.owner.workspaceId}:${workspace.owner.conversationId}`} scope={{ workspaceId: workspace.owner.workspaceId }} isZh={isZh} active={active} onOpen={workspace.openDraft} /> : null}
-    {workspace?.ready && workspace.owner ? <ResourceWindowHistory key={workspace.owner.workspaceId} workspaceId={workspace.owner.workspaceId} isZh={isZh} active={active} /> : null}
+    {workspace && owner ? <ResourceDraftLibrary key={`drafts:${owner.workspaceId}:${owner.conversationId}`} scope={{ workspaceId: owner.workspaceId }} isZh={isZh} active={fetchActive} onOpen={workspace.openDraft} /> : null}
+    {workspace && owner ? <ResourceWindowHistory key={owner.workspaceId} workspaceId={owner.workspaceId} isZh={isZh} active={fetchActive} /> : null}
   </section>;
 }

@@ -23,7 +23,7 @@ function stub(id: string): unknown | undefined {
   if (id.includes('/ui/icons') || id.endsWith('/PeerIcon')) return { PeerIcon: () => null };
   if (id.endsWith('/clientApi') || id.endsWith('/clientApi.ts')) return { clientApi: {} };
   if (id.endsWith('/ImageLightbox')) return { ImageLightbox: () => null };
-  if (id.endsWith('/WorkbenchContext')) return { useWorkbenchOptional: () => null };
+  if (id.endsWith('/WorkbenchContext')) return { useWorkbenchOptional: () => null, useWorkbenchFileActions: () => null, useWorkbenchHost: () => null, useWorkbenchGoalSlot: () => null };
   if (id.endsWith('/localImagePreview')) return { isLocalImagePath: () => false, loadLocalImageDataUrl: async () => '' };
   if (id.endsWith('/RichMediaBlocks')) return { InlineMathView: () => null };
   if (id.endsWith('/streamingTailStabilizer.ts')) return { STREAMING_LINK_PREFIX: '\u0000stream:' };
