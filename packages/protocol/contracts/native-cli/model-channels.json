@@ -858,9 +858,7 @@
           "promptCaching": true,
           "fastMode": false
         },
-        "headers": {
-          "openai-beta": "responses=experimental"
-        },
+        "headers": {},
         "request": {
           "model": "gpt-4o",
           "instructions": "shared system",
@@ -13227,9 +13225,7 @@
           "promptCaching": false,
           "fastMode": false
         },
-        "headers": {
-          "openai-beta": "responses=experimental"
-        },
+        "headers": {},
         "request": {
           "model": "gpt-4o",
           "instructions": "shared system",

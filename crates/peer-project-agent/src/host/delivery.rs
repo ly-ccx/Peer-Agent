@@ -366,6 +366,7 @@ mod tests {
             question: None,
             failure_hold: None,
             delivery_commit_failed: false,
+            halt_foreground: false,
         };
         let now = 1_000;
         let attempts = host

@@ -73,3 +73,18 @@ test('admission blockers expose only known reason-specific copy and use factual 
   assert.equal(accountAdmissionMessage('account_version_changed'), 'projectAgent.delivery.accountVersionChanged');
   assert.equal(accountAdmissionMessage('private diagnostic'), undefined);
 });
+
+test('a circuit-wrapped HTTP 400 and structured meta stay an invalid request', () => {
+  const wrapped = {
+    cardId: 'wrapped', kind: 'agent_unavailable',
+    content: '代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（HTTP 400 (model_http_rejected) [failure_phase=Terminal, http_status=400, provider_code=invalid_request_error, attempts_used=1]）',
+  };
+  assert.equal(agentFailurePresentation(wrapped).messageKey, 'projectAgent.chat.recoveryInvalidRequest');
+  const plain = { cardId: 'plain', kind: 'agent_unavailable', content: '代理暂时不可用：HTTP 400 (model_http_rejected) [failure_phase=Terminal, http_status=400, provider_code=invalid_request_error, attempts_used=1]' };
+  assert.equal(agentFailurePresentation(plain).messageKey, 'projectAgent.chat.recoveryInvalidRequest');
+  const fromMeta = {
+    cardId: 'meta', kind: 'agent_unavailable', content: '主机器人本次回复未完成',
+    meta: { errorCode: 'model_http_rejected', httpStatus: 400, providerCode: 'invalid_request_error', providerParam: 'reasoning_effort', httpDetail: 'chat_tools_reasoning_unsupported' },
+  };
+  assert.equal(agentFailurePresentation(fromMeta).messageKey, 'projectAgent.chat.recoveryInvalidRequest');
+});

@@ -26,6 +26,7 @@ import {
   type ProjectWorkState,
   type ProjectReplyFailureStatus,
   type ProjectReplyRecoveryAction,
+  type ProjectAgentFailureFacts,
 } from '@peer-agent/protocol';
 
 import { coalesceAgentActivity, readAgentActivity, agentActivityPresentationId } from './agentActivityState.ts';
@@ -69,6 +70,7 @@ export interface BotChatCard {
   readonly recoveryWorkState?: ProjectWorkState;
   readonly failureStatus?: ProjectReplyFailureStatus;
   readonly recoveryAction?: ProjectReplyRecoveryAction;
+  readonly meta?: ProjectAgentFailureFacts;
 }
 
 export { agentFailurePresentation } from './recoveryPresentation.ts';
@@ -235,7 +237,10 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
   const kind = explicitKind || (role === 'user' ? 'user_input' : '');
   const agentActivity = readAgentActivity(raw.agentActivity);
   if (kind === 'agent_activity' && agentActivity && ['verifying', 'verified'].includes(agentActivity.state)) return null;
-  const cards = readBotCards(raw.cards);
+  const failureFacts = readFailureFacts(raw.meta);
+  const cards = readBotCards(raw.cards).map((card) => (
+    card.kind === 'agent_unavailable' && !card.meta && failureFacts ? { ...card, meta: failureFacts } : card
+  ));
   if (kind === 'system_card' && cards.length && cards.every(card => card.kind === 'verdict')) return null;
   const material = projectResourceFeedbackTransport(raw.resourceFeedback, raw.attachments);
   const meta = readMeta(raw);
@@ -849,9 +854,38 @@ export function readBotCards(value: unknown): BotChatCard[] {
         deadlineAt: readString((record.refs as Record<string, unknown>).deadlineAt),
       } } : {}),
       ...(record.resolution && typeof record.resolution === 'object' ? { resolution: { state: readString((record.resolution as Record<string, unknown>).state) } } : {}),
+      ...(readFailureFacts(record.meta) ? { meta: readFailureFacts(record.meta) } : {}),
     });
   }
   return cards;
+}
+
+function safeFailureToken(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : undefined;
+}
+
+function safeFailureParam(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_.[\]-]{0,63}$/.test(value) && !/bearer/i.test(value)
+    ? value : undefined;
+}
+
+function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const errorCode = safeFailureToken(record.errorCode);
+  const providerCode = safeFailureToken(record.providerCode);
+  const httpDetail = safeFailureToken(record.httpDetail);
+  const providerParam = safeFailureParam(record.providerParam);
+  const httpStatus = typeof record.httpStatus === 'number' && Number.isInteger(record.httpStatus)
+    && record.httpStatus >= 100 && record.httpStatus <= 599 ? record.httpStatus : undefined;
+  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined) return undefined;
+  return {
+    ...(errorCode ? { errorCode } : {}),
+    ...(providerCode ? { providerCode } : {}),
+    ...(httpDetail ? { httpDetail } : {}),
+    ...(providerParam ? { providerParam } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+  };
 }
 
 function readFailureStatus(value: unknown): ProjectReplyFailureStatus | undefined {

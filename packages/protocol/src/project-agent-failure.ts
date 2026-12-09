@@ -4,6 +4,15 @@ export type ProjectRecoveryFailureKind = 'response_headers_timeout' | 'network' 
   | 'provider_transient' | 'rate_limited' | 'authentication' | 'invalid_request' | 'configuration'
   | 'permission' | 'budget_exhausted' | 'execution_outcome_unknown' | 'cancelled' | 'fatal';
 
+/** Structured host facts. Message text and credentials are never copied here. */
+export interface ProjectAgentFailureFacts {
+  readonly errorCode?: string;
+  readonly httpStatus?: number;
+  readonly providerCode?: string;
+  readonly httpDetail?: string;
+  readonly providerParam?: string;
+}
+
 /** Produced by the host request boundary; never inferred from assistant prose. */
 export interface ProviderRequestRecovery {
   readonly kind: ProjectRecoveryFailureKind;
@@ -30,12 +39,39 @@ function matchesRustCode(code: string, name: string): boolean {
   return new RegExp(`^${name}${RUST_DIAGNOSTIC_TAIL}`).test(code);
 }
 
+const QUOTA_CODES = new Set(['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'billing_not_active', 'billing_error', 'usage_limit_reached', 'monthly_limit_exceeded', 'credits_exhausted']);
+
+function isUsageFact(facts: ProjectAgentFailureFacts): boolean {
+  return facts.httpStatus === 429
+    || QUOTA_CODES.has(facts.providerCode || '')
+    || facts.errorCode === 'model_usage_limit'
+    || (facts.providerCode || '').includes('rate_limit');
+}
+
+function isAuthFact(facts: ProjectAgentFailureFacts): boolean {
+  return facts.httpStatus === 401
+    || facts.httpStatus === 403
+    || facts.errorCode === 'model_auth_rejected'
+    || facts.providerCode === 'authentication_error'
+    || facts.providerCode === 'invalid_api_key';
+}
+
+function classifyFacts(facts: ProjectAgentFailureFacts | undefined): { kind: ProjectRecoveryFailureKind; retryable: boolean } | undefined {
+  if (!facts || isAuthFact(facts) || isUsageFact(facts)) return undefined;
+  if (facts.httpStatus === 400 || facts.httpStatus === 422 || facts.errorCode === 'model_request_invalid') {
+    return { kind: 'invalid_request', retryable: false };
+  }
+  return undefined;
+}
+
 /** Legacy diagnostics are admitted only at this seam; structured host failure takes precedence. */
-export function classifyProjectAgentFailure(reason: unknown, detail?: unknown): { kind: ProjectRecoveryFailureKind; retryable: boolean } {
+export function classifyProjectAgentFailure(reason: unknown, detail?: unknown, facts?: ProjectAgentFailureFacts): { kind: ProjectRecoveryFailureKind; retryable: boolean } {
   if (detail && typeof detail === 'object' && 'kind' in detail && FAILURE_KINDS.has(detail.kind as ProjectRecoveryFailureKind)) {
     const kind = detail.kind as ProjectRecoveryFailureKind;
     return { kind, retryable: RECOVERABLE.has(kind) && !('retryable' in detail && detail.retryable === false) };
   }
+  const fromFacts = classifyFacts(facts);
+  if (fromFacts) return fromFacts;
   const code = diagnosticCode(reason);
   let kind: ProjectRecoveryFailureKind = 'fatal';
   if (/^(agent_tool_budget_exhausted|agent_loop_exhausted|work_budget_limited)(?:\s*:|$)/.test(code)) kind = 'budget_exhausted';
@@ -51,10 +87,15 @@ export function classifyProjectAgentFailure(reason: unknown, detail?: unknown): 
   else if (matchesRustCode(code, 'model_request_invalid')) kind = 'invalid_request';
   else if (matchesRustCode(code, 'gemini_rate_limited')) kind = 'rate_limited';
   else if (/^(connect timeout after|response_headers_timeout)|ConnectTimeoutError/.test(code)) kind = 'response_headers_timeout';
-  else if (/^(HTTP\s*)?(401|403)(?:\s|:|$)|^(authentication_error|invalid_api_key|credential_unavailable)(?:\s*:|$)/i.test(code)) kind = 'authentication';
-  else if (/^(HTTP\s*)?429(?:\s|:|$)/i.test(code)) kind = 'rate_limited';
-  else if (/^(HTTP\s*)?(500|502|503|504)(?:\s|:|$)|^(server_error|server_is_overloaded)(?:\s*:|$)/i.test(code)) kind = 'provider_transient';
-  else if (/^(HTTP\s*)?(400|404|422)(?:\s|:|$)|^(invalid_request|provider_checkpoint_mismatch)(?:\s*:|$)/i.test(code)) kind = 'invalid_request';
+  else if (/^(HTTP\s*)?(401|403)(?:\s|:|$)|^(authentication_error|invalid_api_key|credential_unavailable)(?:\s*:|$)/i.test(code)
+    || /(?:^|[\s(（])HTTP\s*(?:401|403)\b/i.test(code)) kind = 'authentication';
+  else if (/^(HTTP\s*)?429(?:\s|:|$)/i.test(code) || /(?:^|[\s(（])HTTP\s*429\b/i.test(code)) kind = 'rate_limited';
+  else if (/^(HTTP\s*)?(500|502|503|504)(?:\s|:|$)|^(server_error|server_is_overloaded)(?:\s*:|$)/i.test(code)
+    || /(?:^|[\s(（])HTTP\s*(?:500|502|503|504)\b/i.test(code)) kind = 'provider_transient';
+  else if (/^(HTTP\s*)?(400|404|422)(?:\s|:|$)|^(invalid_request|provider_checkpoint_mismatch)(?:\s*:|$)/i.test(code)
+    || /(?:^|[\s(（])HTTP\s*(?:400|404|422)\b/i.test(code)
+    || /\bmodel_http_rejected\b/.test(code)
+    || /\bmodel_request_invalid\b/.test(code)) kind = 'invalid_request';
   else if (/^(CERT_|ERR_CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|DEPTH_ZERO_SELF_SIGNED_CERT|provider_not_configured|work_budget_host_unavailable)/i.test(code)) kind = 'configuration';
   else if (/^(fetch failed|network|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|UND_ERR_(SOCKET|CONNECT_TIMEOUT)|(?:net::)?ERR_(CONNECTION|NETWORK|TIMED_OUT|NAME_NOT_RESOLVED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|SOCKS_CONNECTION_FAILED|INTERNET_DISCONNECTED))/i.test(code)) kind = 'network';
   return { kind, retryable: RECOVERABLE.has(kind) };

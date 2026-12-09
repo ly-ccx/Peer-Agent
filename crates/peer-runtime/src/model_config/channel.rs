@@ -81,11 +81,14 @@ fn headers(
     wire: Wire,
     is_go: bool,
     auth: &str,
+    omit_responses_beta: bool,
 ) -> Result<HeaderMap, ModelError> {
     // JS object merging replaces exact spelling first; the HTTP Headers seam
     // then combines distinct spellings of one case-insensitive name.
     let mut raw = serde_json::Map::new();
-    if wire == Wire::Responses {
+    // ChatGPT Codex and other Responses gateways still send the beta header.
+    // Official api.openai.com/v1/responses is GA and does not use it.
+    if wire == Wire::Responses && !omit_responses_beta {
         raw.insert("OpenAI-Beta".into(), json!("responses=experimental"));
     }
     if wire == Wire::Anthropic {
@@ -200,18 +203,80 @@ pub(super) fn account_auth(flat: &Value) -> Result<String, ModelError> {
     }
     Ok(auth.into())
 }
+
+/// Official Chat Completions rejects function tools together with any reasoning
+/// effort for these models. Keep one Responses wire for the whole session.
+pub(crate) fn openai_official_requires_responses(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
+    let id = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized.as_str())
+        .trim();
+    if id.is_empty() {
+        return false;
+    }
+    if id.starts_with("gpt-6") || id.starts_with("codex-") {
+        return true;
+    }
+    if id.starts_with("o3-pro") || id.starts_with("o1-pro") {
+        return true;
+    }
+    let Some(rest) = id.strip_prefix("gpt-5") else {
+        return false;
+    };
+    // gpt-5*-codex* and gpt-5*-pro*, including dated snapshots.
+    rest.split('-').any(|part| {
+        let part = part.trim();
+        !part.is_empty() && (part.starts_with("codex") || part.starts_with("pro"))
+    })
+}
+
+fn official_openai_api_base(base: &str) -> bool {
+    reqwest::Url::parse(base.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+}
+
+fn select_wire_name<'a>(
+    flat: &'a Value,
+    provider: &str,
+    auth: &str,
+    model: &str,
+    descriptor: &'static Value,
+    is_go: bool,
+    route_base: Option<&str>,
+) -> Result<&'a str, ModelError> {
+    if let Some(name) = text(flat, "wireOverride").or_else(|| text(flat, "wire")) {
+        return Ok(name);
+    }
+    if is_go {
+        return Ok(go::wire(model));
+    }
+    if provider == "openai"
+        && auth == "api_key"
+        && route_base.is_some_and(official_openai_api_base)
+        && openai_official_requires_responses(model)
+    {
+        return Ok("openai-responses");
+    }
+    text(&descriptor["authMethods"][auth], "wire")
+        .or_else(|| text(descriptor, "defaultWire"))
+        .ok_or(ModelError::new("native_model_channel_unsupported"))
+}
+
 pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelError> {
     let (provider, d) = descriptor(flat)?;
     let is_go = provider == "opencode-go";
     let auth = auth_method(flat, d)?;
     let oauth = crate::model_oauth::provider(auth);
     let model = text(flat, "model").ok_or(ModelError::new("model_selection_invalid"))?;
-    let wire_name = text(flat, "wireOverride")
-        .or_else(|| text(flat, "wire"))
-        .or_else(|| is_go.then(|| go::wire(model)))
-        .or_else(|| text(&d["authMethods"][auth], "wire"))
-        .or_else(|| text(d, "defaultWire"))
-        .ok_or(ModelError::new("native_model_channel_unsupported"))?;
+    let route_base = oauth
+        .and_then(|v| v["baseUrl"].as_str())
+        .or_else(|| text(flat, "baseUrl"))
+        .or_else(|| text(&d["defaults"], "baseUrl"));
+    let wire_name = select_wire_name(flat, provider, auth, model, d, is_go, route_base)?;
     if oauth.is_some() && wire_name != d["authMethods"][auth]["wire"].as_str().unwrap() {
         return Err(ModelError::new("native_model_channel_unsupported"));
     }
@@ -301,11 +366,275 @@ pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelEr
         endpoint,
         provider: provider.into(),
         generation,
-        headers: headers(d, flat, wire, is_go, auth)?,
+        headers: headers(d, flat, wire, is_go, auth, official_openai_api_base(&base))?,
         context_window_override: crate::model_oauth::context_window(
             auth,
             model,
             &flat["modelOptionValues"],
         )?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CancellationToken,
+        model::{ModelConfig, NativeModel},
+    };
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+
+    fn flat(model: &str, base_url: Option<&str>, wire: Option<&str>) -> Value {
+        let mut value = json!({
+            "channelId": "openai",
+            "authMethod": "api_key",
+            "model": model,
+            "supportsReasoning": true,
+            "supportsVision": true,
+            "maxOutputTokens": 128000,
+        });
+        if let Some(base_url) = base_url {
+            value["baseUrl"] = json!(base_url);
+        }
+        if let Some(wire) = wire {
+            value["wireOverride"] = json!(wire);
+        }
+        value
+    }
+
+    #[test]
+    fn official_openai_routes_responses_only_models_without_touching_proxies() {
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-5.2-codex",
+            "codex-mini",
+            "o3-pro",
+            "o1-pro",
+        ] {
+            let channel = resolve(
+                &flat(model, Some("https://api.openai.com/v1"), None),
+                &json!({"reasoningEffort":"high"}),
+            )
+            .unwrap();
+            assert_eq!(channel.wire, Wire::Responses, "{model}");
+            assert_eq!(
+                channel.endpoint, "https://api.openai.com/v1/responses",
+                "{model}"
+            );
+            assert!(channel.headers.get("OpenAI-Beta").is_none(), "{model}");
+        }
+        let default_base = resolve(
+            &flat("gpt-6.2-sol", None, None),
+            &json!({"reasoningEffort":"max"}),
+        )
+        .unwrap();
+        assert_eq!(default_base.endpoint, "https://api.openai.com/v1/responses");
+        assert_eq!(default_base.generation.effort, "max");
+
+        let chat = resolve(
+            &flat("gpt-4o", Some("https://API.OPENAI.COM/v1"), None),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(chat.wire, Wire::Chat);
+        assert_eq!(chat.endpoint, "https://API.OPENAI.COM/v1/chat/completions");
+
+        for (channel_id, base) in [
+            ("openai", "https://proxy.example/v1"),
+            ("openai", "https://api.openai.com.evil.example/v1"),
+            ("openai-compatible", "https://api.openai.com/v1"),
+        ] {
+            let mut row = flat("gpt-6.2-sol", Some(base), None);
+            row["channelId"] = json!(channel_id);
+            let channel = resolve(&row, &json!({"reasoningEffort":"high"})).unwrap();
+            assert_eq!(channel.wire, Wire::Chat, "{channel_id} {base}");
+            assert!(
+                channel.endpoint.ends_with("/chat/completions"),
+                "{channel_id} {base}"
+            );
+        }
+
+        let forced = resolve(
+            &flat(
+                "gpt-6.2-sol",
+                Some("https://api.openai.com/v1"),
+                Some("openai-chat"),
+            ),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(forced.wire, Wire::Chat);
+        assert_eq!(
+            forced.endpoint,
+            "https://api.openai.com/v1/chat/completions"
+        );
+        let mut compatible = flat(
+            "gpt-4o",
+            Some("https://api.openai.com/v1"),
+            Some("openai-responses"),
+        );
+        compatible["channelId"] = json!("openai-compatible");
+        let compatible = resolve(&compatible, &json!({})).unwrap();
+        assert_eq!(compatible.wire, Wire::Responses);
+        assert!(compatible.headers.get("OpenAI-Beta").is_none());
+        let gateway = resolve(
+            &{
+                let mut row = flat(
+                    "gpt-4o",
+                    Some("https://gateway.example/v1"),
+                    Some("openai-responses"),
+                );
+                row["channelId"] = json!("openai-compatible");
+                row
+            },
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            gateway
+                .headers
+                .get("OpenAI-Beta")
+                .and_then(|value| value.to_str().ok()),
+            Some("responses=experimental")
+        );
+        assert!(!openai_official_requires_responses("gpt-5.4"));
+        assert!(!openai_official_requires_responses("o3-mini"));
+        assert!(openai_official_requires_responses("openai/gpt-6.2-sol"));
+    }
+
+    #[tokio::test]
+    async fn official_gpt6_responses_request_reaches_a_local_fixture() {
+        let channel = resolve(
+            &flat("gpt-6.2-sol", Some("https://api.openai.com/v1"), None),
+            &json!({"reasoningEffort":"high"}),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (send, capture) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            listener.set_nonblocking(true).unwrap();
+            let (mut socket, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("fixture accept: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut headers = Vec::new();
+            let mut byte = [0];
+            while !headers.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+                assert!(headers.len() < 65536);
+            }
+            let header_text = String::from_utf8(headers).unwrap();
+            let size = header_text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|s| s.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; size];
+            socket.read_exact(&mut body).unwrap();
+            let stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
+            send.send((header_text, body)).unwrap();
+        });
+        let model = NativeModel::new(
+            ModelConfig {
+                endpoint: format!("http://{address}/v1/responses"),
+                model: "gpt-6.2-sol".into(),
+                provider: "openai".into(),
+                wire: channel.wire,
+                generation: channel.generation.clone(),
+            },
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_headers(channel.headers.clone());
+        let history = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"see"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+        ]}]});
+        let tools = json!([{"type":"function","function":{
+            "name":"read_file","description":"Read","parameters":{"type":"object","properties":{}}
+        }}]);
+        let turn = model
+            .turn("Stay local.", &history, &tools, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(turn.content, "ok");
+        let (headers, body) = capture.await.unwrap();
+        let headers = headers.to_ascii_lowercase();
+        assert!(
+            headers.starts_with("post /v1/responses http/1.1"),
+            "{headers}"
+        );
+        assert!(!headers.contains("openai-beta:"));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], "gpt-6.2-sol");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["max_output_tokens"], 128000);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["parallel_tool_calls"], true);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(body["tools"][0]["name"], "read_file");
+        assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,AA=="
+        );
+        assert!(
+            body["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Stay local.")
+        );
+
+        let astra = resolve(
+            &flat("gpt-6.2-astra", Some("https://api.openai.com/v1"), None),
+            &json!({"reasoningEffort":"max"}),
+        )
+        .unwrap();
+        assert_eq!(astra.wire, Wire::Responses);
+        let messages = history["messages"].as_array().unwrap().clone();
+        let encoded = crate::model::wire::encode_runtime(
+            astra.wire,
+            &crate::model::wire::WireInput {
+                model: "gpt-6.2-astra",
+                system: "sys",
+                stable_system: None,
+                messages: &messages,
+                tools: tools.as_array().map(Vec::as_slice),
+                options: &astra.generation,
+            },
+        )
+        .unwrap();
+        assert_eq!(encoded["reasoning"]["effort"], "max");
+        assert!(encoded.get("reasoning_effort").is_none());
+        assert_eq!(encoded["input"][0]["content"][1]["type"], "input_image");
+    }
 }

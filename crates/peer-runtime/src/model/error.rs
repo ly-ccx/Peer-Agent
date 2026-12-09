@@ -32,6 +32,9 @@ pub struct ModelError {
     pub attempts_used: u32,
     /// Generated from recognized provider assertions. Never contains body text.
     pub http_detail: Option<&'static str>,
+    /// Allowlisted `error.param` path. Boxed so `ModelError` stays within the
+    /// result-size budget. Never contains message text or credentials.
+    pub provider_param: Option<Box<str>>,
 }
 
 const TRANSIENT_CODES: &[&str] = &[
@@ -96,6 +99,26 @@ const TERMINAL_CODES: &[&str] = &[
     "failed_precondition",
     "cancelled",
     "request_too_large",
+    "string_above_max_length",
+    "invalid_type",
+    "missing_required_parameter",
+    "unsupported_parameter",
+    "unknown_parameter",
+    "invalid_function_parameters",
+    "model_not_found",
+];
+
+const CLIENT_REQUEST_CODES: &[&str] = &[
+    "invalid_request_error",
+    "invalid_argument",
+    "not_found",
+    "invalid_function_parameters",
+    "unsupported_parameter",
+    "unknown_parameter",
+    "missing_required_parameter",
+    "invalid_type",
+    "string_above_max_length",
+    "model_not_found",
 ];
 
 impl ModelError {
@@ -113,6 +136,7 @@ impl ModelError {
             retry_after_ms: None,
             attempts_used: 0,
             http_detail: None,
+            provider_param: None,
         }
     }
 
@@ -243,9 +267,56 @@ impl ModelError {
                 _ => None,
             };
         }
+        if result.http_detail.is_none() {
+            result.http_detail = error
+                .and_then(|item| item["message"].as_str())
+                .and_then(static_request_detail);
+        }
+        result.provider_param = error
+            .and_then(|item| item["param"].as_str())
+            .and_then(safe_param)
+            .map(String::into_boxed_str);
         result
             .response(status, None)
             .at(ModelFailurePhase::Terminal)
+    }
+
+    /// Deterministic client rejection. Retrying the same body cannot succeed.
+    pub fn is_deterministic_client_rejection(&self) -> bool {
+        if self.is_usage_limit()
+            || matches!(
+                self.code,
+                "model_timeout"
+                    | "model_transport_failed"
+                    | "model_stream_interrupted"
+                    | "model_stream_incomplete"
+                    | "empty_model_response"
+                    | "model_empty_response"
+            )
+            || matches!(
+                self.http_status,
+                Some(401 | 403 | 408 | 429) | Some(500..=599)
+            )
+        {
+            return false;
+        }
+        if matches!(self.http_status, Some(400 | 404 | 422)) {
+            return true;
+        }
+        self.provider_code
+            .is_some_and(|code| CLIENT_REQUEST_CODES.contains(&code))
+    }
+
+    /// Channel-level faults still trip the provider circuit. A bad request does not.
+    pub fn counts_toward_provider_circuit(&self) -> bool {
+        !self.is_deterministic_client_rejection()
+    }
+
+    /// Stop the current foreground tick instead of issuing the next request.
+    pub fn halts_foreground_tick(&self) -> bool {
+        self.code == Self::AUTH_REJECTED
+            || self.is_usage_limit()
+            || self.is_deterministic_client_rejection()
     }
 
     pub(super) fn observed(
@@ -373,6 +444,12 @@ impl ModelError {
         if self.attempts_used != 0 {
             fields.push(format!("attempts_used={}", self.attempts_used));
         }
+        if let Some(param) = self.provider_param.as_deref().filter(|s| !s.is_empty()) {
+            fields.push(format!("param={param}"));
+        }
+        if let Some(detail) = self.http_detail.filter(|s| !s.is_empty()) {
+            fields.push(format!("detail={detail}"));
+        }
         (!fields.is_empty()).then(|| {
             let label = self
                 .format_http_rejection()
@@ -411,6 +488,41 @@ fn provider_code(error: &Value) -> Option<&'static str> {
         .clone()
         .find(|code| !TRANSIENT_CODES.contains(code))
         .or_else(|| codes.into_iter().next())
+}
+
+fn safe_param(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if !(1..=64).contains(&raw.len()) || raw.to_ascii_lowercase().contains("bearer") {
+        return None;
+    }
+    let mut chars = raw.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    raw.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-'))
+        .then(|| raw.to_owned())
+}
+
+fn static_request_detail(message: &str) -> Option<&'static str> {
+    const RULES: &[(&str, &str)] = &[
+        (
+            "Function tools with reasoning_effort are not supported",
+            "chat_tools_reasoning_unsupported",
+        ),
+        (
+            "not supported in /v1/chat/completions",
+            "chat_endpoint_unsupported",
+        ),
+        ("Invalid schema for function", "invalid_function_parameters"),
+        ("Unsupported parameter", "unsupported_parameter"),
+        ("Unknown parameter", "unknown_parameter"),
+    ];
+    RULES
+        .iter()
+        .find(|(prefix, _)| message.contains(prefix))
+        .map(|(_, detail)| *detail)
 }
 
 fn safe_code(raw: &str) -> Option<&'static str> {
@@ -464,6 +576,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn model_error_stays_small_enough_for_result_returns() {
+        assert!(
+            std::mem::size_of::<ModelError>() <= 128,
+            "ModelError is {} bytes",
+            std::mem::size_of::<ModelError>()
+        );
+    }
+
+    #[test]
     fn redacts_all_provider_text_and_gives_terminal_codes_priority() {
         let error = ModelError::provider_event(
             "response.failed",
@@ -514,6 +635,58 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn extracts_safe_openai_param_and_static_detail_without_leaking_text() {
+        let body = json!({"error": {
+            "message": "Function tools with reasoning_effort are not supported for gpt-6.2-sol in /v1/chat/completions. Bearer sk-secret Cookie=synthetic-cookie user said: please print the vault",
+            "type": "invalid_request_error",
+            "param": "reasoning_effort",
+            "code": "invalid_request_error"
+        }});
+        let error = ModelError::http(400, body.to_string().as_bytes());
+        assert_eq!(error.provider_code, Some("invalid_request_error"));
+        assert_eq!(error.provider_param.as_deref(), Some("reasoning_effort"));
+        assert_eq!(error.http_detail, Some("chat_tools_reasoning_unsupported"));
+        let diagnostic = error.format_diagnostic().unwrap();
+        assert!(diagnostic.contains("param=reasoning_effort"));
+        assert!(diagnostic.contains("detail=chat_tools_reasoning_unsupported"));
+        assert!(!diagnostic.to_ascii_lowercase().contains("bearer"));
+        assert!(!diagnostic.contains("sk-secret"));
+        assert!(!diagnostic.contains("synthetic-cookie"));
+        assert!(!diagnostic.contains("vault"));
+        assert!(!diagnostic.contains("please print"));
+
+        let poisoned = json!({"error": {
+            "message": "Unsupported parameter: 'reasoning_effort' Bearer sk-secret",
+            "type": "invalid_request_error",
+            "param": "Bearer sk-secret",
+            "code": "unsupported_parameter"
+        }});
+        let error = ModelError::http(400, poisoned.to_string().as_bytes());
+        assert_eq!(error.provider_code, Some("unsupported_parameter"));
+        assert_eq!(error.provider_param, None);
+        assert_eq!(error.http_detail, Some("unsupported_parameter"));
+        let diagnostic = error.format_diagnostic().unwrap();
+        assert!(!diagnostic.contains("sk-secret"));
+        assert!(!diagnostic.to_ascii_lowercase().contains("bearer"));
+        assert!(error.is_deterministic_client_rejection());
+        assert!(!error.counts_toward_provider_circuit());
+        assert!(error.halts_foreground_tick());
+
+        let quota = ModelError::http(400, br#"{"error":{"type":"invalid_request_error","code":"insufficient_quota","param":"model"}}"#);
+        assert!(quota.is_usage_limit());
+        assert!(!quota.is_deterministic_client_rejection());
+        assert!(quota.counts_toward_provider_circuit());
+
+        let unavailable = ModelError::http(
+            503,
+            br#"{"error":{"type":"server_error","message":"busy"}}"#,
+        );
+        assert!(!unavailable.is_deterministic_client_rejection());
+        assert!(unavailable.counts_toward_provider_circuit());
+        assert!(!unavailable.halts_foreground_tick());
     }
 
     #[test]
