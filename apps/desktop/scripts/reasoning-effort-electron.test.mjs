@@ -128,7 +128,11 @@ test('hidden Electron renders ordered reasoning choices and distinct defaults', 
   }
 
   await options.filter({ hasText: '超高' }).click();
-  await page.waitForFunction(() => document.querySelector('.unified-runtime-effort-label strong')?.textContent === '超高');
+  await page.waitForFunction(() => {
+    const label = document.querySelector('.unified-runtime-effort-label strong')?.textContent;
+    const pill = document.querySelector('.model-selection-trigger-effort span:not([aria-hidden="true"])')?.textContent;
+    return label === '超高' && pill === '超高';
+  });
   assert.equal(await pillEffort.textContent(), '超高');
   await page.getByRole('option', { name: 'gpt-fixture', exact: true }).click();
   if (!(await options.first().isVisible())) await capsule.click();
@@ -146,13 +150,13 @@ test('hidden Electron renders ordered reasoning choices and distinct defaults', 
   await open('routing');
   await page.getByRole('button', { name: '选择路由' }).click();
   await routing.first().waitFor();
-  assert.deepEqual(await routing.allTextContents(), ['默认', '关闭', '低', '默认', '高', '超高', '最大']);
+  assert.deepEqual(await routing.allTextContents(), ['默认', '关闭', '低', '标准', '高', '超高', '最大']);
   assert.equal(await routing.filter({ hasText: '最大' }).getAttribute('aria-pressed'), 'true');
 
   await open('routing-medium');
   await page.getByRole('button', { name: '选择路由' }).click();
   await routing.first().waitFor();
-  assert.deepEqual(await routing.allTextContents(), ['默认', '低', '中', '默认', '高', '超高']);
+  assert.deepEqual(await routing.allTextContents(), ['默认', '低', '中', '高', '超高']);
   assert.equal(await routing.filter({ hasText: '中' }).getAttribute('aria-pressed'), 'true');
 
   await open('acp');

@@ -167,8 +167,7 @@ fn o_series_model(id: &str) -> bool {
     if chars.next() != Some('o') {
         return false;
     }
-    matches!(chars.next(), Some('1' | '3' | '4'))
-        && matches!(chars.next(), None | Some('-'))
+    matches!(chars.next(), Some('1' | '3' | '4')) && matches!(chars.next(), None | Some('-'))
 }
 
 /// Swap the chat token-limit field after one HTTP 400 that names the other field.
@@ -183,7 +182,8 @@ pub(crate) fn adapt_chat_completion_rejection(
     }
     let lower = error_text.to_ascii_lowercase();
     let object = body.as_object()?;
-    let sent_max = object.contains_key("max_tokens") && !object.contains_key("max_completion_tokens");
+    let sent_max =
+        object.contains_key("max_tokens") && !object.contains_key("max_completion_tokens");
     let sent_completion =
         object.contains_key("max_completion_tokens") && !object.contains_key("max_tokens");
     let mut next = body.clone();
@@ -204,11 +204,10 @@ pub(crate) fn adapt_chat_completion_rejection(
 
 fn floor_completion_probe(value: &mut Value) {
     let floored = match value {
-        Value::Number(number) => number.as_u64().map(|n| n < 16).or_else(|| {
-            number
-                .as_f64()
-                .map(|n| n.is_finite() && n < 16.)
-        }),
+        Value::Number(number) => number
+            .as_u64()
+            .map(|n| n < 16)
+            .or_else(|| number.as_f64().map(|n| n.is_finite() && n < 16.)),
         _ => None,
     };
     if floored == Some(true) {
@@ -311,19 +310,18 @@ fn mapped_effort(o: &GenerationOptions) -> Option<Value> {
 }
 fn effort(o: &GenerationOptions, deepseek: bool) -> Value {
     mapped_effort(o).unwrap_or_else(|| {
-        json!(match o.effort.as_str() {
+        let effort = o.effort.as_str();
+        json!(match effort {
             "low" => "low",
             "medium" | "default" if !deepseek => "medium",
             "xhigh" | "medium" | "default" if deepseek => "high",
             "max" => "max",
             "high" => "high",
             "xhigh" => "xhigh",
-            _ =>
-                if deepseek {
-                    "high"
-                } else {
-                    "medium"
-                },
+            // DeepSeek keeps its closed safe mapping. Other wires pass factory ids through.
+            _ if deepseek => "high",
+            _ if !effort.is_empty() && effort != "off" => effort,
+            _ => "medium",
         })
     })
 }
@@ -526,6 +524,66 @@ mod tests {
     }
 
     #[test]
+    fn unmapped_factory_efforts_pass_through_unless_deepseek_or_explicitly_mapped() {
+        fn input<'a>(options: &'a GenerationOptions) -> WireInput<'a> {
+            WireInput {
+                model: "gpt-5.6",
+                system: "",
+                stable_system: None,
+                messages: &[],
+                tools: None,
+                options,
+            }
+        }
+        for effort in ["none", "minimal", "ultra"] {
+            let options = GenerationOptions {
+                effort: effort.into(),
+                supports_reasoning: true,
+                reasoning_param_style: Some("openai-effort".into()),
+                ..GenerationOptions::default()
+            };
+            let body = encode_runtime(Wire::Chat, &input(&options)).unwrap();
+            assert_eq!(body["reasoning_effort"], json!(effort), "{effort}");
+        }
+        let defaulted = GenerationOptions {
+            effort: "default".into(),
+            supports_reasoning: true,
+            reasoning_param_style: Some("openai-effort".into()),
+            ..GenerationOptions::default()
+        };
+        assert_eq!(
+            encode_runtime(Wire::Chat, &input(&defaulted)).unwrap()["reasoning_effort"],
+            json!("medium")
+        );
+        let mapped = GenerationOptions {
+            effort: "ultra".into(),
+            supports_reasoning: true,
+            reasoning_param_style: Some("openai-effort".into()),
+            reasoning_effort_map: Some(json!({"ultra": "max"})),
+            ..GenerationOptions::default()
+        };
+        assert_eq!(
+            encode_runtime(Wire::Chat, &input(&mapped)).unwrap()["reasoning_effort"],
+            json!("max")
+        );
+        let deepseek = GenerationOptions {
+            effort: "none".into(),
+            supports_reasoning: true,
+            reasoning_param_style: Some("anthropic-enabled-output-effort".into()),
+            ..GenerationOptions::default()
+        };
+        let body = encode(
+            Wire::Anthropic,
+            &WireInput {
+                model: "deepseek-v4",
+                ..input(&deepseek)
+            },
+        )
+        .unwrap();
+        assert_eq!(body["output_config"]["effort"], json!("high"));
+    }
+
+    #[test]
     fn request_encoders_match_actual_ts_for_history_reasoning_cache_and_oauth() {
         let data: Value = serde_json::from_str(include_str!(
             "../../../../../packages/protocol/contracts/native-cli/model-wires.json"
@@ -594,7 +652,12 @@ mod tests {
 
     #[test]
     fn legacy_chat_models_keep_max_tokens() {
-        for model in ["gpt-4o", "deepseek-chat", "qwen3-coder-plus", "gpt-3.5-turbo"] {
+        for model in [
+            "gpt-4o",
+            "deepseek-chat",
+            "qwen3-coder-plus",
+            "gpt-3.5-turbo",
+        ] {
             let body = chat_with_limit(model, ChatDialect::Runtime);
             assert_eq!(body["max_tokens"], 128, "{model}");
             assert!(body.get("max_completion_tokens").is_none(), "{model}");

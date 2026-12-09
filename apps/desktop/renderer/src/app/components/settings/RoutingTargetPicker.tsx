@@ -19,7 +19,8 @@ const effortLabels: Record<KnownModelReasoningEffort, readonly [string, string]>
   max: ['最大', 'Max'],
 };
 
-export function routingEffortLabel(effort: ModelReasoningEffort, zh: boolean, _compact = false, _standard = false) {
+export function routingEffortLabel(effort: ModelReasoningEffort, zh: boolean, _compact = false, standard = false) {
+  if (effort === 'default' && standard) return zh ? '标准' : 'Standard';
   const known = effortLabels[effort as KnownModelReasoningEffort];
   return known ? known[zh ? 0 : 1] : effort;
 }
@@ -43,7 +44,7 @@ export function RoutingTargetLabel({ value, runtimes, zh, resolvedLabel, showEff
       {label ? <span className="routing-picker-model-name">{label}</span> : null}
     </span>
     {showEffort && effort && model?.reasoningEffortLevels?.includes(effort) ?
-      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh)}</span> : null}
+      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh, false, !model.reasoningEffortLevels.includes('medium'))}</span> : null}
     {showEffort && value.fastMode && model?.supportsFastMode ?
       <span className="routing-picker-effort-tag">{zh ? '快速' : 'Fast'}</span> : null}
   </>;
@@ -185,7 +186,7 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
                     <button key={effort ?? '__auto__'} type="button" className="routing-pop-effort-opt"
                       aria-pressed={displayedEffort === effort}
                       onClick={() => setDraft({ ...draft, reasoningEffort: effort })}>
-                      {effort ? routingEffortLabel(effort, zh) : zh ? '默认' : 'Default'}
+                      {effort ? routingEffortLabel(effort, zh, true, !selected.reasoningEffortLevels?.includes('medium')) : zh ? '默认' : 'Default'}
                     </button>)}
                 </div>
               </> : null}

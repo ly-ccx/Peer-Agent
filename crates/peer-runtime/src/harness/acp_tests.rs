@@ -288,6 +288,30 @@ async fn open_switches_model_then_effort_and_reuses_cached_options() {
 }
 
 #[tokio::test]
+async fn hot_session_switches_model_from_cached_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut driver = connect_protocol(&root, "acp-effort").await;
+    let opened = driver
+        .open(None, Some("model-b"), Some("ultra"))
+        .await
+        .unwrap();
+    let session = driver.session_id().unwrap().to_owned();
+    assert_eq!(opened.model.as_deref(), Some("model-b"));
+    let switched = driver
+        .open(Some(&session), Some("model-a"), Some("minimal"))
+        .await
+        .unwrap();
+    assert_eq!(switched.model.as_deref(), Some("model-a"));
+    assert_eq!(switched.effort.as_deref(), Some("minimal"));
+    assert_eq!(
+        config_log(&root),
+        "model=model-b\nthought_level=ultra\nmodel=model-a\nthought_level=minimal\n"
+    );
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn lease_acquire_accepts_a_factory_effort() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

@@ -466,15 +466,20 @@ impl GenericAcpClientDriver {
         if let Some(model) = model
             && self.model.as_deref() != Some(model)
         {
-            let options = options.as_ref().ok_or("runtime_model_unavailable")?;
-            if !offered_models(options, self.wire_version == 1)
+            let options = options
+                .as_ref()
+                .or(self.config_options.as_ref())
+                .ok_or("runtime_model_unavailable")?
+                .clone();
+            if !offered_models(&options, self.wire_version == 1)
                 .iter()
                 .any(|id| id == model)
             {
                 return Err("runtime_model_unavailable");
             }
             let session = self.session.clone().ok_or("runtime_invalid_transition")?;
-            if let Some(config_id) = model_config(options).and_then(|option| safe_id(&option["id"]))
+            if let Some(config_id) =
+                model_config(&options).and_then(|option| safe_id(&option["id"]))
             {
                 let selection = self
                     .request(

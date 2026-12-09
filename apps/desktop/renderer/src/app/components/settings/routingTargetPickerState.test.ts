@@ -37,7 +37,9 @@ test('effort choices keep every declared factory level', () => {
   assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['xhigh', 'default', 'off', 'high', 'low', 'default', 'max'] }),
     [null, 'off', 'low', 'default', 'high', 'xhigh', 'max']);
   assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['xhigh', 'default', 'high', 'medium', 'low'] }),
-    [null, 'low', 'medium', 'default', 'high', 'xhigh']);
+    [null, 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['ultra', 'default', 'medium'] }),
+    [null, 'medium', 'ultra']);
   assert.deepEqual(routingPickerEfforts({ ...model, reasoningEffortLevels: ['ultra', 'high', 'none', 'minimal'] }),
     [null, 'none', 'minimal', 'high', 'ultra']);
   assert.deepEqual(routingPickerEfforts(model), []);
