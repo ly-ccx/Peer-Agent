@@ -11,69 +11,37 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "activate_skill_pack",
         "bash",
         "batch_search",
-        "broadcast_to_bots",
-        "cancel_empty_draft_matter",
-        "comment_matter",
-        "create_matter",
         "create_page",
         "create_routine",
         "delete_routine",
-        "dispatch_matter_run",
         "edit_file",
-        "get_session",
         "git_query",
-        "host_lease_status",
         "list_files",
-        "list_local_bots",
-        "list_matters",
         "list_pages",
         "list_routines",
-        "list_sessions",
         "matter_dispatch",
         "matter_handoff_run",
         "matter_post",
         "matter_read",
         "matter_resolve",
-        "matter_submit",
-        "memory_search",
         "memory_propose",
         "memory_read_topic",
+        "memory_search",
         "post_reply",
         "read_file",
-        "read_matter",
         "read_page",
         "read_tool_result",
-        "release_host_lease",
-        "reply_to_bot",
-        "request_host_lease",
         "run_routine_now",
         "search_conversation",
         "search_files",
-        "send_bot_mail",
         "shell_stop",
-        "spawn_session",
         "toggle_routine",
-        "update_matter",
         "update_page",
         "update_routine",
-        "wait_for_sessions",
         "web_fetch",
         "web_search",
         "write_file",
     ];
-    if peer_runtime::providers::browser::BrowserProvider::available() {
-        expected.extend([
-            "browser_session",
-            "browser_observe",
-            "browser_navigate",
-            "browser_scroll",
-            "browser_hover",
-            "browser_wait",
-            "browser_interact",
-            "browser_dialog",
-            "browser_transfer",
-        ]);
-    }
     let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
     actual.sort_unstable();
     expected.sort_unstable();
@@ -174,10 +142,29 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         assert_eq!(requests.len(), 2, "{level:?}");
         let first = &requests[0];
         let second = &requests[1];
-        assert_eq!(first["tools"].to_string(), second["tools"].to_string());
+        let names = tool_names_from_request(first);
+        let matter_names = tool_names_from_request(second);
+        assert!(
+            matter_names.starts_with(&names),
+            "{level:?} main tools must stay a stable prefix of the matter thread\nmain={names:?}\nmatter={matter_names:?}"
+        );
+        for legacy in [
+            "create_matter",
+            "update_matter",
+            "dispatch_matter_run",
+            "read_matter",
+        ] {
+            assert!(
+                !names.iter().any(|item| item == legacy),
+                "{level:?} main chat projected {legacy}"
+            );
+            assert!(
+                matter_names.iter().any(|item| item == legacy),
+                "{level:?} matter thread missing {legacy}"
+            );
+        }
         let stable = request_text_for_role(first, "system");
         assert_eq!(stable, request_text_for_role(second, "system"));
-        let names = tool_names_from_request(first);
         for name in [
             "read_file",
             "list_files",
@@ -191,8 +178,7 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
             "shell_stop",
             "web_fetch",
             "web_search",
-            "spawn_session",
-            "update_matter",
+            "matter_dispatch",
         ] {
             assert!(
                 names.iter().any(|item| item == name),
@@ -305,9 +291,19 @@ async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
     let stable = request_text_for_role(&requests[0], "system");
     for (i, request) in requests.iter().enumerate() {
         assert_eq!(request_text_for_role(request, "system"), stable);
+        let user = request_text_for_role(request, "user");
+        assert!(
+            !user.contains("context-tail"),
+            "request {i} still wraps the hint"
+        );
+        assert!(
+            !user.contains("sha256"),
+            "request {i} still carries a checksum shell"
+        );
         assert_eq!(
-            request_text_for_role(request, "user").contains("project-agent.foreground-cost"),
-            i == 4
+            user.contains("[Runtime pacing notice]"),
+            i == 5,
+            "request {i}"
         );
     }
 }

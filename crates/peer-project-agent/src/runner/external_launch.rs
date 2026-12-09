@@ -33,6 +33,28 @@ pub(crate) struct ExternalTurn<'a> {
 
 pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
 
+/// Keep this sentence identical to `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime.
+/// Peer Control does not expose `matter_dispatch`, so this note must not name it.
+pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
+
+const DIRECT_LEAD_WITHOUT_CONTROL: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list. This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
+
+fn direct_context_note(
+    role: HarnessRole,
+    matter_thread: bool,
+    mcp: bool,
+    is_global: bool,
+) -> Option<&'static str> {
+    let lead = matches!(role, HarnessRole::Direct) && !matter_thread;
+    let steward = !mcp && is_global;
+    match (lead, steward) {
+        (true, true) => Some(DIRECT_LEAD_WITHOUT_CONTROL),
+        (true, false) => Some(DIRECT_LEAD_NOTE),
+        (false, true) => Some(STEWARD_CONTEXT_NOTE),
+        (false, false) => None,
+    }
+}
+
 pub(crate) struct ExternalLaunch {
     pub resources: ExternalLaunchResources,
     pub control: Option<ControlProjection>,
@@ -92,11 +114,13 @@ impl ExternalTurn<'_> {
         .map_err(ProjectError::code)?;
         let profile = BotProfileStore::new(self.home).read(self.workspace);
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
-        if !instance.manifest().capabilities.mcp_injection {
+        let mcp = instance.manifest().capabilities.mcp_injection;
+        let context_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
+        if !mcp {
             return Ok(ExternalLaunch {
                 resources: launch,
                 control: None,
-                context_note: is_global.then_some(STEWARD_CONTEXT_NOTE),
+                context_note,
             });
         }
         let mut allowed_tools = std::collections::BTreeSet::from([ControlTool::WorkspaceRead]);
@@ -180,7 +204,7 @@ impl ExternalTurn<'_> {
                 capabilities,
                 provider,
             }),
-            context_note: None,
+            context_note,
         })
     }
 }
@@ -236,5 +260,39 @@ impl ControlProjection {
             allowed.extend(control.capabilities.iter().cloned());
             providers.push(Box::new(control.provider.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_direct_lead_stays_inside_the_control_tool_list() {
+        assert!(!DIRECT_LEAD_NOTE.contains("matter_dispatch"));
+        assert!(!DIRECT_LEAD_NOTE.contains("spawn_session"));
+        assert!(DIRECT_LEAD_NOTE.contains("facts this turn actually observed"));
+        assert!(DIRECT_LEAD_NOTE.contains("Do not invent a tool"));
+        assert!(DIRECT_LEAD_WITHOUT_CONTROL.starts_with(DIRECT_LEAD_NOTE));
+        assert!(DIRECT_LEAD_WITHOUT_CONTROL.contains(STEWARD_CONTEXT_NOTE));
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, false, true, false),
+            Some(DIRECT_LEAD_NOTE)
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, false, false, true),
+            Some(DIRECT_LEAD_WITHOUT_CONTROL)
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Worker, false, true, false),
+            None
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, true, true, false),
+            None
+        );
+        let prompt = with_context_note(Some(DIRECT_LEAD_NOTE), "Fix the card layout.".into());
+        assert!(prompt.starts_with("You are this project's lead."));
+        assert!(prompt.ends_with("Fix the card layout."));
     }
 }

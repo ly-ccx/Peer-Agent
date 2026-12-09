@@ -17,6 +17,9 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+/// Keep this sentence identical to `DIRECT_LEAD_NOTE` in peer-project-agent.
+/// Peer Control does not expose `matter_dispatch`, so this note must not name it.
+const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
 pub struct ControlHttpMount {
     server: Loopback,
@@ -210,7 +213,11 @@ impl PeerControlMcpServer {
                     return Some(error(id.clone(), -32600, "INVALID_REQUEST"));
                 }
                 *state = Handshake::Negotiated(protocol);
-                json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
+                let mut result = json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}});
+                if self.scope.spec().matter_id.is_none() && self.scope.spec().session_id.is_none() {
+                    result["instructions"] = json!(DIRECT_LEAD_INSTRUCTIONS);
+                }
+                result
             }
             "ping" => json!({}),
             "tools/list" | "tools/call" if !matches!(handshake, Handshake::Ready(_)) => {
@@ -250,5 +257,83 @@ impl PeerControlMcpServer {
             return Some(fail(ControlError::ScopeRevoked));
         }
         Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        ControlAuditEvent, ControlCall, ControlError, ControlResult, McpScopeSpec, PeerControlHost,
+        PeerControlMcpServer,
+    };
+    use super::*;
+    use crate::manifest::ManifestCatalog;
+    use peer_protocol::runtime_manifest::RuntimePermissionLevel;
+    use std::sync::Arc;
+
+    struct SilentHost;
+
+    #[async_trait::async_trait]
+    impl PeerControlHost for SilentHost {
+        async fn dispatch(
+            &self,
+            _scope: &McpScopeSpec,
+            _call: ControlCall,
+            _cancel: &crate::CancellationToken,
+        ) -> Result<ControlResult, ControlError> {
+            Err(ControlError::ToolNotAllowed)
+        }
+
+        fn audit(&self, _event: ControlAuditEvent<'_>) {}
+    }
+
+    fn spec(matter_id: Option<&str>, session_id: Option<&str>) -> McpScopeSpec {
+        McpScopeSpec {
+            bot_id: "bot".into(),
+            workspace_id: "workspace".into(),
+            run_id: "run".into(),
+            attempt_id: "try".into(),
+            instance_id: "engine".into(),
+            matter_id: matter_id.map(str::to_owned),
+            session_id: session_id.map(str::to_owned),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools: Default::default(),
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: false,
+            mail: None,
+        }
+    }
+
+    async fn initialize(matter_id: Option<&str>, session_id: Option<&str>) -> Value {
+        let server = PeerControlMcpServer::mount(
+            ManifestCatalog::get("codex").expect("codex manifest"),
+            spec(matter_id, session_id),
+            Arc::new(SilentHost),
+        )
+        .expect("control mount");
+        let session = Mutex::new(Handshake::New);
+        let bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION}
+        }))
+        .unwrap();
+        server
+            .rpc(&session, &bytes)
+            .await
+            .expect("initialize reply")
+    }
+
+    #[tokio::test]
+    async fn lead_instructions_reach_only_an_unbound_direct_chat() {
+        let direct = initialize(None, None).await;
+        assert_eq!(direct["result"]["instructions"], DIRECT_LEAD_INSTRUCTIONS);
+        assert!(!DIRECT_LEAD_INSTRUCTIONS.contains("matter_dispatch"));
+        let worker = initialize(None, Some("sess-1")).await;
+        assert!(worker["result"].get("instructions").is_none(), "{worker}");
+        let matter = initialize(Some("m-1"), None).await;
+        assert!(matter["result"].get("instructions").is_none(), "{matter}");
     }
 }

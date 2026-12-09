@@ -30,55 +30,63 @@ impl ToolProjectionMode {
     }
 }
 
+/// Tools the lead may use directly without opening a pack.
+/// Browser control stays out of this list; it is the `browser` pack.
+const DIRECT_LOCAL_EXTRAS: [&str; 6] = [
+    "local.file.edit",
+    "local.file.write",
+    "local.shell.exec",
+    "local.shell.stop",
+    "local.web.fetch",
+    "local.web.search",
+];
+
+pub const BROWSER_CAPABILITIES: [&str; 9] = [
+    "local.browser.session",
+    "local.browser.observe",
+    "local.browser.navigate",
+    "local.browser.scroll",
+    "local.browser.hover",
+    "local.browser.wait",
+    "local.browser.interact",
+    "local.browser.dialog",
+    "local.browser.transfer",
+];
+
 /// Tier 1: core always-projected capabilities for every `project_agent` turn.
 /// Order is frozen at the prefix of `tools_json` to preserve provider prompt-cache stability.
-pub const CORE_CAPABILITIES: [&str; 46] = [
+///
+/// Routine tools stay here because a Bot must be able to schedule work on the
+/// first turn, and ADR 152 checks that those six tools are already projected.
+/// Older Matter, unbound session, browser, and cross-bot tools are packs.
+pub const CORE_CAPABILITIES: [&str; 27] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
     "local.search.aggregate",
     "local.git.query",
     "local.tool-result.read",
-    "local.delegation.spawn_session",
-    "local.delegation.list_sessions",
-    "local.delegation.get_session",
-    "local.delegation.wait_for_sessions",
     "local.delegation.post_reply",
     "local.delegation.search_history",
     "local.memory.search",
     "local.memory.propose",
     "local.memory.read_topic",
     ACTIVATE_SKILL_PACK_CAPABILITY,
-    crate::matter::tools::CAPABILITIES[0],
-    crate::matter::tools::CAPABILITIES[1],
-    crate::matter::tools::CAPABILITIES[2],
-    crate::matter::tools::CAPABILITIES[3],
-    crate::matter::tools::CAPABILITIES[4],
-    crate::matter::tools::CAPABILITIES[5],
     crate::pages::tools::CAPABILITIES[0],
     crate::pages::tools::CAPABILITIES[1],
     crate::pages::tools::CAPABILITIES[2],
     crate::pages::tools::CAPABILITIES[3],
-    crate::bot_bus::tools::CAPABILITIES[0],
-    crate::bot_bus::tools::CAPABILITIES[1],
-    crate::bot_bus::tools::CAPABILITIES[2],
-    crate::bot_bus::tools::CAPABILITIES[3],
-    crate::bot_bus::tools::CAPABILITIES[4],
-    crate::bot_bus::tools::CAPABILITIES[5],
-    crate::bot_bus::tools::CAPABILITIES[6],
     crate::routine_tools::CAPABILITIES[0],
     crate::routine_tools::CAPABILITIES[1],
     crate::routine_tools::CAPABILITIES[2],
     crate::routine_tools::CAPABILITIES[3],
     crate::routine_tools::CAPABILITIES[4],
     crate::routine_tools::CAPABILITIES[5],
-    crate::matter::tools::CAPABILITIES[6],
-    crate::matter::tools::CAPABILITIES[7],
-    crate::matter::tools::CAPABILITIES[8],
-    crate::matter::tools::CAPABILITIES[9],
-    crate::matter::tools::CAPABILITIES[10],
-    crate::matter::tools::CAPABILITIES[11],
-    crate::matter::tools::CAPABILITIES[12],
+    "local.matter.matter_dispatch",
+    "local.matter.matter_read",
+    "local.matter.matter_post",
+    "local.matter.matter_resolve",
+    "local.matter.handoff_run",
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -89,10 +97,10 @@ pub struct SkillPackSpec {
     pub guide: &'static str,
 }
 
-pub const SKILL_PACKS: [SkillPackSpec; 7] = [
+pub const SKILL_PACKS: [SkillPackSpec; 10] = [
     SkillPackSpec {
         id: "session_ops",
-        summary: "inspect verification details, verify, cancel, resume, or message delegated work sessions",
+        summary: "inspect, message, or continue an existing worker, or start an unbound session only when the user said not to open a Matter",
         capabilities: &[
             "local.delegation.get_verification_detail",
             "local.delegation.verify_session",
@@ -100,8 +108,15 @@ pub const SKILL_PACKS: [SkillPackSpec; 7] = [
             "local.delegation.resume_session",
             "local.delegation.message_session",
             "local.delegation.escalate_worker_question",
+            "local.delegation.spawn_session",
+            "local.delegation.list_sessions",
+            "local.delegation.get_session",
+            "local.delegation.wait_for_sessions",
         ],
         guide: "# Session Operations Guide\n\
+                - New verified work uses `matter_dispatch`, not `spawn_session`.\n\
+                - Use `spawn_session` only when the user explicitly said to work without a Matter, or to supersede an existing unbound session.\n\
+                - Use `list_sessions`, `get_session`, and `wait_for_sessions` to inspect that unbound session.\n\
                 - Use `get_verification_detail` to inspect verdict checks, evidence refs, and changed files before claiming verification passed.\n\
                 - Use `verify_session` on completed, unaccepted work after verifier failure. It runs a bounded independent read-only check. Supply focus only for a relevant review question.\n\
                 - Use `cancel_session` to cancel/dismiss active, queued, unaccepted `result_ready`, `failed`, `verification_failed`, or stale `cancelled` sessions; you may cancel dead `failed` / `verification_failed` / stale-cancelled sessions autonomously even during wake turns.\n\
@@ -193,6 +208,41 @@ pub const SKILL_PACKS: [SkillPackSpec; 7] = [
                 - Use `inspect_interactive_result` with `view: \"metadata\"` or `\"text\"` to inspect admitted interactive results belonging to this project.\n\
                 - Interactive controls stay local and never grant file write, shell, or approval authority.",
     },
+    SkillPackSpec {
+        id: "legacy_matter",
+        summary: "older Matter dossier tools for a thread that still uses create_matter, dispatch_matter_run, or update_matter",
+        capabilities: &[
+            "local.matter.create_matter",
+            "local.matter.update_matter",
+            "local.matter.comment_matter",
+            "local.matter.dispatch_matter_run",
+            "local.matter.list_matters",
+            "local.matter.read_matter",
+            "local.matter.cancel_empty_draft_matter",
+        ],
+        guide: "# Legacy Matter Guide\n\
+                - Prefer `matter_dispatch`, `matter_read`, `matter_post`, `matter_resolve`, and `matter_handoff_run` for new work.\n\
+                - Use this pack only to continue a dossier that already speaks `create_matter`, `dispatch_matter_run`, `update_matter`, or `read_matter`.\n\
+                - `cancel_empty_draft_matter` cancels only a pending Matter that has never had a Run, a decision, or an external claim.",
+    },
+    SkillPackSpec {
+        id: "bot_bus",
+        summary: "message another local Bot or take and release a host resource lease",
+        capabilities: &crate::bot_bus::tools::CAPABILITIES,
+        guide: "# Bot Mail Guide\n\
+                - Use `list_local_bots` to see peers and read a few silent inbox messages.\n\
+                - Use `send_bot_mail` for a question, handoff, or status. Reply with `reply_to_bot`.\n\
+                - Use `request_host_lease` before exclusive host work and `release_host_lease` when it ends.",
+    },
+    SkillPackSpec {
+        id: "browser",
+        summary: "open and operate a local browser page",
+        capabilities: &BROWSER_CAPABILITIES,
+        guide: "# Browser Guide\n\
+                - Activate this pack when the user asks you to open, inspect, or operate a web page.\n\
+                - Start with `browser_session`, then navigate and observe. Do not invent a page you have not observed.\n\
+                - Browser actions stay inside the host permission check.",
+    },
 ];
 
 pub fn find_skill_pack(id: &str) -> Option<&'static SkillPackSpec> {
@@ -212,11 +262,18 @@ pub struct TurnProjectionSignals {
     pub has_obligations: bool,
     pub has_interactive_results: bool,
     pub has_working_context: bool,
+    pub has_agent_messages: bool,
+    pub has_peer_bots: bool,
+    /// The turn is inside a Matter thread, where older dossier tools may still be required.
+    pub has_legacy_matters: bool,
+    pub wants_unbound_session: bool,
+    pub wants_legacy_matter: bool,
+    pub wants_browser: bool,
 }
 
 pub fn auto_activated_packs(signals: &TurnProjectionSignals) -> Vec<String> {
     let mut packs = Vec::new();
-    if signals.has_sessions {
+    if signals.has_sessions || signals.wants_unbound_session {
         packs.push("session_ops".to_owned());
     }
     if signals.has_objectives {
@@ -231,7 +288,40 @@ pub fn auto_activated_packs(signals: &TurnProjectionSignals) -> Vec<String> {
     if signals.has_working_context {
         packs.push("continuity".to_owned());
     }
+    if signals.has_legacy_matters || signals.wants_legacy_matter {
+        packs.push("legacy_matter".to_owned());
+    }
+    if signals.has_agent_messages || signals.has_peer_bots {
+        packs.push("bot_bus".to_owned());
+    }
+    if signals.wants_browser {
+        packs.push("browser".to_owned());
+    }
     packs
+}
+
+pub(crate) fn user_requests_browser(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("browser")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || text.contains("网页")
+        || text.contains("浏览器")
+        || text.contains("网址")
+}
+
+pub(crate) fn user_requests_legacy_matter(text: &str) -> bool {
+    if crate::matter::tools::explicitly_without_matter(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("create_matter")
+        || lower.contains("dispatch_matter_run")
+        || lower.contains("update_matter")
+        || lower.contains("open a matter")
+        || lower.contains("create a matter")
+        || text.contains("任务书")
+        || text.contains("立项")
 }
 
 /// Build an ordered capability allowlist: Tier 1 core first, then initial Tier 2 packs,
@@ -268,9 +358,8 @@ pub(crate) fn direct_allowlist(
         .iter()
         .map(|id| (*id).to_owned())
         .collect();
-    let mut local: Vec<_> = crate::verifier::WORKER_CAPABILITY_CEILING
+    let mut local: Vec<_> = DIRECT_LOCAL_EXTRAS
         .iter()
-        .filter(|id| !CORE_CAPABILITIES.contains(id))
         .map(|id| (*id).to_owned())
         .collect();
     local.sort_unstable();
@@ -402,7 +491,10 @@ mod tests {
             ..Default::default()
         });
         let base = build_allowlist(&initial, &[]);
-        assert_eq!(base.len(), CORE_CAPABILITIES.len() + 6);
+        assert_eq!(
+            base.len(),
+            CORE_CAPABILITIES.len() + find_skill_pack("session_ops").unwrap().capabilities.len()
+        );
         assert!(
             base.iter()
                 .any(|capability| capability == "local.delegation.escalate_worker_question")
@@ -430,5 +522,99 @@ mod tests {
 
         let all: Vec<String> = SKILL_PACKS.iter().map(|p| p.id.to_owned()).collect();
         assert!(render_unactivated_pack_catalog(&all).is_none());
+    }
+
+    #[test]
+    fn default_lead_projection_drops_legacy_dispatch_browser_and_bus_tools() {
+        // The previous default was CORE (46) plus the worker ceiling remainder (15) = 61,
+        // including nine browser tools. Routines stay resident (ADR 152 first-turn calls).
+        let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
+        assert_eq!(CORE_CAPABILITIES.len(), 27);
+        assert_eq!(allow.len(), 33, "{allow:?}");
+        for gone in [
+            "local.delegation.spawn_session",
+            "local.delegation.list_sessions",
+            "local.delegation.get_session",
+            "local.delegation.wait_for_sessions",
+            "local.matter.create_matter",
+            "local.matter.dispatch_matter_run",
+            "local.matter.matter_submit",
+            "local.bus.send",
+            "local.browser.navigate",
+        ] {
+            assert!(!allow.iter().any(|id| id == gone), "{gone} still resident");
+            assert!(!CORE_CAPABILITIES.contains(&gone), "{gone} still in core");
+        }
+        for kept in [
+            "local.file.write",
+            "local.file.edit",
+            "local.shell.exec",
+            "local.shell.stop",
+            "local.web.fetch",
+            "local.web.search",
+            "local.matter.matter_dispatch",
+            "local.routine.create",
+        ] {
+            assert!(allow.iter().any(|id| id == kept), "missing {kept}");
+        }
+        assert!(
+            BROWSER_CAPABILITIES
+                .iter()
+                .all(|id| !allow.iter().any(|have| have == id))
+        );
+
+        let browser = direct_allowlist(
+            ToolProjectionMode::Progressive,
+            &[],
+            &["browser".into()],
+            &[],
+            true,
+        );
+        assert_eq!(&browser[..allow.len()], &allow[..]);
+        assert!(
+            BROWSER_CAPABILITIES
+                .iter()
+                .all(|id| browser.iter().any(|have| have == id))
+        );
+
+        let sessions = direct_allowlist(
+            ToolProjectionMode::Progressive,
+            &auto_activated_packs(&TurnProjectionSignals {
+                wants_unbound_session: true,
+                ..Default::default()
+            }),
+            &[],
+            &[],
+            true,
+        );
+        assert!(
+            sessions
+                .iter()
+                .any(|id| id == "local.delegation.spawn_session")
+        );
+
+        let legacy = direct_allowlist(
+            ToolProjectionMode::Progressive,
+            &[],
+            &[
+                "legacy_matter".into(),
+                "session_ops".into(),
+                "bot_bus".into(),
+            ],
+            &[],
+            true,
+        );
+        for restored in [
+            "local.matter.create_matter",
+            "local.matter.dispatch_matter_run",
+            "local.delegation.get_session",
+            "local.bus.list_bots",
+        ] {
+            assert!(
+                legacy.iter().any(|id| id == restored),
+                "pack did not restore {restored}"
+            );
+        }
+        assert!(!legacy.iter().any(|id| id == "local.matter.matter_submit"));
     }
 }

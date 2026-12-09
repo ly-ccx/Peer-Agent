@@ -647,7 +647,7 @@ async fn dossier_model(
                         if reply_to_memory_curator(&mut socket, &body).await {
                             return;
                         }
-                        let reply = responder(&body);
+                        let reply = admit_missing_pack(&body, responder(&body));
                         eprintln!("dossier request {} tool outputs {:?} response {}", live_matter_context(&body).is_some(),
                             body["messages"].as_array().into_iter().flatten().filter(|message| message["role"] == "tool").collect::<Vec<_>>(),
                             reply.lines().next().unwrap_or_default());
@@ -1061,6 +1061,39 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     assert_eq!(cards().len(), 1);
     restarted.shutdown(handle).await;
     stop.cancel();
+}
+
+fn admit_missing_pack(body: &Value, reply: String) -> String {
+    const MAP: &[(&str, &str)] = &[
+        ("create_matter", "legacy_matter"),
+        ("update_matter", "legacy_matter"),
+        ("comment_matter", "legacy_matter"),
+        ("dispatch_matter_run", "legacy_matter"),
+        ("list_matters", "legacy_matter"),
+        ("read_matter", "legacy_matter"),
+        ("cancel_empty_draft_matter", "legacy_matter"),
+        ("spawn_session", "session_ops"),
+        ("get_session", "session_ops"),
+        ("list_sessions", "session_ops"),
+        ("wait_for_sessions", "session_ops"),
+    ];
+    for (tool, pack) in MAP {
+        let needle = format!(
+            "\"name\":{tool_json}",
+            tool_json = serde_json::to_string(tool).unwrap()
+        );
+        if reply.contains(&needle)
+            && !tool_available(body, tool)
+            && tool_available(body, "activate_skill_pack")
+        {
+            return call(
+                &format!("activate-{pack}"),
+                "activate_skill_pack",
+                json!({"packs":[pack]}),
+            );
+        }
+    }
+    reply
 }
 
 fn tool_available(body: &Value, name: &str) -> bool {
