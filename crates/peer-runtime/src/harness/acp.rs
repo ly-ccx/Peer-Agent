@@ -296,17 +296,6 @@ impl GenericAcpClientDriver {
         })
     }
 
-    pub(super) fn agent_matches_version(&self, version: &str) -> bool {
-        let info = if self.wire_version == 1 {
-            "agentInfo"
-        } else {
-            "info"
-        };
-        self.agent[info]["version"]
-            .as_str()
-            .is_some_and(|reported| reported.strip_prefix('v').unwrap_or(reported) == version)
-    }
-
     fn supports_http_mcp(&self) -> bool {
         if self.wire_version == 1 {
             self.agent["agentCapabilities"]["mcpCapabilities"]["http"] == true
@@ -1067,10 +1056,7 @@ impl AcpLease {
             return Err("runtime_process_tree_containment_unavailable");
         }
         let manifest = instance.manifest();
-        if manifest.acp_policy.is_none()
-            || !manifest.capabilities.direct_chat
-            || !manifest.capabilities.mid_turn_cancel
-        {
+        if !manifest.capabilities.direct_chat || !manifest.capabilities.mid_turn_cancel {
             return Err("runtime_acp_policy_unverified");
         }
         let launch = super::instance::resolve_instance(instance, None).await?;
@@ -1087,23 +1073,40 @@ impl AcpLease {
             .acquire(key, instance.revision, ttl, async move || {
                 let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
                 let probe = super::instance::resolve_instance(instance, Some(dir.path())).await?;
-                let version =
-                    super::instance::probe_version(manifest, &probe, dir.path(), &[]).await?;
+                let probed =
+                    super::instance::probe_version(manifest, &probe, dir.path(), &[]).await;
+                if let Err(code) = &probed
+                    && !super::instance::acp_soft_version_error(code)
+                {
+                    return Err(*code);
+                }
                 if probe.program != launch.program {
                     return Err("runtime_launch_changed");
                 }
-                if manifest
-                    .acp_policy
-                    .as_ref()
-                    .is_none_or(|policy| policy.verified_version != version)
-                {
-                    return Err("runtime_acp_policy_unverified");
-                }
+                #[cfg(windows)]
+                let executable = probe.script.as_ref().unwrap_or(&probe.program);
+                #[cfg(unix)]
+                let executable = probe.program.as_path();
                 let mut driver =
                     GenericAcpClientDriver::connect(manifest, &launch, &args, &cwd, false).await?;
-                if !super::instance::acp_policy_matches(manifest, &driver, &version) {
-                    driver.stop().await?;
-                    return Err("runtime_acp_policy_unverified");
+                let version = super::instance::acp_release_after_probe(
+                    manifest,
+                    probed,
+                    executable,
+                    driver.agent_version(),
+                );
+                let version = match version {
+                    Ok(version) => version,
+                    Err(error) => {
+                        let _ = driver.stop().await;
+                        return Err(error);
+                    }
+                };
+                if let Err(error) =
+                    super::instance::acp_policy_admitted(manifest, &driver, &version)
+                {
+                    let _ = driver.stop().await;
+                    return Err(error);
                 }
                 Ok(Process::Acp(Box::new(driver)))
             })

@@ -244,7 +244,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
             <span className="llm-runtime-tile"><ExecutorIcon size={16} manifestId={row.manifest.id} kind={executorKindFromRuntime(binding.kind, row.manifest.icon)} /></span>
             <span className="llm-runtime-copy">
               <span><strong>{runtimeDisplayName(row, zh)}</strong>{id === defaultId && <small className="runtime-default">{zh ? '新对话默认引擎' : 'Default engine for new chats'}</small>}</span>
-              <small>{runtimeProtocol[row.manifest.transport]} · <RuntimeStatus entry={row} zh={zh} checking={checking.has(id)} /></small>
+              <small className="llm-runtime-meta"><RuntimeStatus entry={row} zh={zh} checking={checking.has(id)} /><span className="llm-runtime-protocol">{runtimeProtocol[row.manifest.transport]}</span></small>
               {summary && <small>{summary}</small>}
             </span>
           </button>;

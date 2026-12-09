@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import type { RuntimeCapabilities, RuntimeInstanceProbeResult } from '@peer-agent/protocol';
 import { loadManifestCatalog } from '../../../../../packages/runtime-manifest/src/index.ts';
+import { acpBoundaryNote, engineDetails, engineStatus } from './runtimeCatalog.ts';
 import * as runtimeCatalog from './runtimeCatalog.ts';
 import { newRuntimeInstance, type RuntimeDirectoryEntry } from './runtimeDirectoryState.ts';
 import * as runtimeDirectoryState from './runtimeDirectoryState.ts';
@@ -115,8 +116,10 @@ test('runtime engine stylesheet fills the sheet and quiets the detail', () => {
   assert.match(css, /max-width:\s*none/);
   assert.match(css, /grid-template-columns:\s*276px minmax\(0, 1fr\)/);
   assert.match(css, /white-space:\s*nowrap/);
-  assert.match(css, /\.runtime-stat-grid \{[^}]*repeat\(3, minmax\(0, 1fr\)\)/s);
-  assert.match(css, /grid-template-columns:\s*128px minmax\(0, 1fr\)/);
+  assert.match(css, /\.runtime-stat-grid \{[^}]*repeat\(auto-fit, minmax\(175px, 1fr\)\)/s);
+  assert.match(css, /\.runtime-detail-row :is\(dd, ul\) \{[^}]*flex:\s*1 1 0/s);
+  assert.match(css, /overflow-wrap:\s*anywhere/);
+  assert.match(css, /\.runtime-detail-actions \{[^}]*flex:\s*0 0 auto/s);
   assert.match(css, /\.runtime-grid \{[^}]*gap: 28px;[^}]*border: 0;/s);
   assert.match(css, /\.runtime-detail-tabs \{[^}]*background: var\(--control-fill\);/s);
   assert.match(css, /button\[aria-selected="true"\] \{[^}]*background: var\(--paper-raised\);/s);
@@ -202,4 +205,66 @@ test('secondary engine actions stay in the overflow menu and remain buttons', ()
   assert.match(html, /删除实例/);
   assert.match(html, /is-danger/);
   assert.equal((html.match(/role="menuitem"/g) ?? []).length, 4);
+});
+
+test('a ready ACP engine shows a quiet permission boundary and an old build asks for an upgrade', () => {
+  const catalog = loadManifestCatalog();
+  const antigravity = catalog.find(item => item.id === 'antigravity_acp');
+  const opencode = catalog.find(item => item.id === 'opencode');
+  assert.ok(antigravity);
+  assert.ok(opencode);
+  assert.equal(antigravity.acpPolicy, undefined);
+  assert.equal(opencode.acpPolicy?.verifiedVersion, '2.4.5');
+  const capabilities: RuntimeCapabilities = {
+    supportsDirectChat: true,
+    supportsPersistentThread: true,
+    supportsMidTurnSteer: false,
+    supportsApprovalBridge: 'callback',
+    supportsMcpPassthrough: false,
+    supportsBrowserNative: false,
+    supportsResume: true,
+    supportsCancel: true,
+    supportsPreDispatchRoundLimit: false,
+    supportsProcessTreeContainment: true,
+    quotaSource: 'log',
+    models: ['gemini-3-pro', 'gemini-3-flash'],
+    efforts: [],
+  };
+  const ready = (manifest: NonNullable<typeof antigravity>, version: string, installationPath: string): RuntimeDirectoryEntry => {
+    const instance = newRuntimeInstance(manifest);
+    return {
+      manifest, instance, source: 'configured',
+      probe: {
+        kind: 'acp', instanceId: instance.instanceId, manifestId: manifest.id, transport: 'acp_stdio',
+        version, protocol: 'acp_stdio', admitted: true, admissionBlockers: [], capabilities,
+        admissionCode: null, diagnostic: null, installationPath,
+      },
+    };
+  };
+  const generic = ready(antigravity, '1.5.2', '/managed/antigravity_acp/1.5.2/agy_acp_server.par');
+  const locked = ready(opencode, '2.4.6', '/usr/local/bin/opencode');
+  assert.equal(engineStatus(generic, true), '就绪 · v1.5.2');
+  assert.equal(engineStatus(locked, true), '就绪 · v2.4.6');
+  assert.match(acpBoundaryNote(generic, true) ?? '', /已接入标准 ACP 权限回调/);
+  assert.match(acpBoundaryNote(generic, false) ?? '', /standard ACP permission callbacks/);
+  assert.match(acpBoundaryNote(locked, true) ?? '', /v2\.4\.5 及以上已验证/);
+  assert.match(acpBoundaryNote(locked, false) ?? '', /verified for v2\.4\.5\+/);
+  const genericHtml = renderToStaticMarkup(createElement(RuntimeEngineDetail, {
+    entry: generic, zh: true, isDefault: false, checking: false, modelCount: 0,
+    actions: createElement('button', { type: 'button', className: 'runtime-detail-probe' }, '重新检测'),
+    globalDefault: createElement('button', { type: 'button' }, '设为新对话默认'),
+  }));
+  assert.match(genericHtml, /runtime-boundary-note/);
+  assert.match(genericHtml, /已接入标准 ACP 权限回调；引擎进程内未触发回调的自主操作遵循其自身安全策略。/);
+  assert.match(genericHtml, /agy_acp_server\.par/);
+  assert.match(genericHtml, /已探测 2 个模型/);
+  assert.doesNotMatch(genericHtml, /runtime-detail-banner[\s\S]*runtime-boundary-note/);
+  const stale: RuntimeDirectoryEntry = {
+    ...locked,
+    probe: { ...locked.probe!, admitted: false, admissionCode: 'runtime_version_unsupported', diagnostic: 'runtime_version_unsupported' },
+  };
+  assert.match(engineStatus(stale, true), /^仅探测/);
+  assert.match(engineDetails(stale, true) ?? '', /请升级后再使用/);
+  assert.match(engineDetails(stale, false) ?? '', /Upgrade it before use/);
+  assert.equal(acpBoundaryNote(stale, true), undefined);
 });

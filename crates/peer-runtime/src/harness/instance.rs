@@ -11,11 +11,15 @@ use crate::manifest::{
 };
 use peer_protocol::{
     runtime_harness::{
-        ApprovalBridge, RuntimeAdmissionDiagnostic, RuntimeBinding, RuntimeKind, RuntimeProbeResult,
+        ApprovalBridge, RuntimeAdmissionDiagnostic, RuntimeBinding, RuntimeCapabilities,
+        RuntimeKind, RuntimeProbeResult,
     },
     runtime_manifest::*,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+};
 
 pub fn validate_binary_override(path: &Path) -> Result<(), InstanceStoreError> {
     cli_resolve::validate_override(path)
@@ -194,11 +198,12 @@ pub async fn admit_worker_instance(
         denial.role = HarnessRole::Worker;
         denial
     })?;
-    if !probe.observed.capabilities.is_some_and(|caps| {
-        caps.supports_approval_bridge == ApprovalBridge::Callback
-            && caps.supports_process_tree_containment
-            && caps.supports_cancel
-    }) {
+    if !probe
+        .observed
+        .capabilities
+        .as_ref()
+        .is_some_and(|caps| worker_permission_ready(instance.manifest(), caps))
+    {
         return Err(denied(
             "runtime_worker_permission_unverified",
             "approval_bridge".into(),
@@ -269,10 +274,11 @@ async fn observe_instance(
         // ACP engines such as Google Antigravity print a build banner instead of
         // a semver, and a cold interpreter can outlast a short `--version` budget.
         // Those two failures must not skip the real initialize handshake.
-        let soft_version_failure = probed.as_ref().err().copied().filter(|code| {
-            kind == RuntimeKind::Acp
-                && matches!(*code, "runtime_invalid_version" | "runtime_probe_timeout")
-        });
+        let soft_version_failure = probed
+            .as_ref()
+            .err()
+            .copied()
+            .filter(|code| kind == RuntimeKind::Acp && acp_soft_version_error(code));
         if let Err(code) = &probed
             && soft_version_failure.is_none()
         {
@@ -285,23 +291,18 @@ async fn observe_instance(
             let args = acp_args(instance, &launch);
             let mut client =
                 GenericAcpClientDriver::connect(manifest, &launch, &args, dir.path(), true).await?;
-            let version = match probed {
+            let version =
+                acp_release_after_probe(manifest, probed, executable_path, client.agent_version());
+            let version = match version {
                 Ok(version) => version,
-                Err(_) => match client
-                    .agent_version()
-                    .or_else(|| installed_release_version(executable_path, &manifest.id))
-                    .or_else(|| managed_manifest_version(manifest))
-                {
-                    Some(version) => version,
-                    None => {
-                        let error = soft_version_failure.unwrap_or("runtime_invalid_version");
-                        let _ = client.stop().await;
-                        return Err(error);
-                    }
-                },
+                Err(error) => {
+                    let _ = client.stop().await;
+                    return Err(error);
+                }
             };
             observed.version = Some(version.clone());
-            let verified = acp_policy_matches(manifest, &client, &version);
+            let admission = acp_policy_admitted(manifest, &client, &version);
+            let verified = admission.is_ok();
             observed.protocol = Some("acp_stdio".into());
             let mut capabilities = client.capabilities(manifest, verified);
             if verified && manifest.capabilities.model_catalog {
@@ -337,9 +338,7 @@ async fn observe_instance(
             }
             observed.capabilities = Some(capabilities);
             client.stop().await?;
-            if !verified {
-                return Err("runtime_acp_policy_unverified");
-            }
+            admission?;
             return Ok(None);
         }
         let version = probed?;
@@ -535,16 +534,171 @@ fn binary_acp_args_for<'a>(
         .map(Vec::as_slice)
 }
 
-pub(super) fn acp_policy_matches(
+/// `--version` may be a banner or may outlast the probe budget. Either one still
+/// allows the initialize handshake to supply a release.
+pub(super) fn acp_soft_version_error(code: &str) -> bool {
+    matches!(code, "runtime_invalid_version" | "runtime_probe_timeout")
+}
+
+/// Same release resolution for a settings probe and a live [`super::AcpLease`].
+pub(super) fn acp_release_after_probe(
+    manifest: &RuntimeManifest,
+    probed: Result<String, &'static str>,
+    executable: &Path,
+    agent_version: Option<String>,
+) -> Result<String, &'static str> {
+    match probed {
+        Ok(version) => Ok(version),
+        Err(code) if acp_soft_version_error(code) => agent_version
+            .or_else(|| installed_release_version(executable, &manifest.id))
+            .or_else(|| managed_manifest_version(manifest))
+            .ok_or(code),
+        Err(code) => Err(code),
+    }
+}
+
+/// Standard ACP admission shared by observation and session acquire.
+///
+/// A manifest without `acpPolicy` is admitted after `initialize` when it declares
+/// direct chat and mid-turn cancel. A manifest with `acpPolicy` is admitted when
+/// the resolved release, and any SemVer the agent actually reports, are at or
+/// above `verifiedVersion`.
+pub(super) fn acp_policy_admitted(
     manifest: &RuntimeManifest,
     driver: &GenericAcpClientDriver,
     version: &str,
+) -> Result<(), &'static str> {
+    acp_release_admitted(manifest, version, driver.agent_version().as_deref())
+}
+
+fn acp_release_admitted(
+    manifest: &RuntimeManifest,
+    version: &str,
+    agent_version: Option<&str>,
+) -> Result<(), &'static str> {
+    if manifest.transport != RuntimeTransport::AcpStdio
+        || !manifest.capabilities.direct_chat
+        || !manifest.capabilities.mid_turn_cancel
+    {
+        return Err("runtime_acp_policy_unverified");
+    }
+    let Some(policy) = manifest.acp_policy.as_ref() else {
+        return Ok(());
+    };
+    if !version_at_least(version, &policy.verified_version) {
+        return Err("runtime_version_unsupported");
+    }
+    if let Some(reported) = agent_version.filter(|reported| semver_parts(reported).is_some())
+        && !version_at_least(reported, &policy.verified_version)
+    {
+        return Err("runtime_version_unsupported");
+    }
+    Ok(())
+}
+
+/// Worker dispatch still requires the manifest bridge and the observed callback.
+pub(super) fn worker_permission_ready(
+    manifest: &RuntimeManifest,
+    caps: &RuntimeCapabilities,
 ) -> bool {
-    manifest
-        .acp_policy
-        .as_ref()
-        .is_some_and(|policy| policy.verified_version == version)
-        && driver.agent_matches_version(version)
+    manifest.capabilities.approval_bridge
+        && caps.supports_approval_bridge == ApprovalBridge::Callback
+        && caps.supports_process_tree_containment
+        && caps.supports_cancel
+}
+
+/// Numeric SemVer precedence. Build metadata is ignored. Pre-release is lower
+/// than its release. This is not a string comparison (`2.10.0` is above `2.4.5`).
+pub(super) fn version_at_least(version: &str, floor: &str) -> bool {
+    let Some(version) = semver_parts(version) else {
+        return false;
+    };
+    let Some(floor) = semver_parts(floor) else {
+        return false;
+    };
+    match (version.major, version.minor, version.patch).cmp(&(
+        floor.major,
+        floor.minor,
+        floor.patch,
+    )) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => cmp_pre(&version.pre, &floor.pre) != Ordering::Less,
+    }
+}
+
+struct SemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreId<'a>>,
+}
+
+enum PreId<'a> {
+    Number(u64),
+    Text(&'a str),
+}
+
+fn semver_parts(raw: &str) -> Option<SemVer<'_>> {
+    let token = raw.strip_prefix('v').unwrap_or(raw);
+    if !super::is_semver(token) {
+        return None;
+    }
+    let without_build = token.split_once('+').map(|(core, _)| core).unwrap_or(token);
+    let (core, pre) = without_build
+        .split_once('-')
+        .map(|(core, pre)| (core, Some(pre)))
+        .unwrap_or((without_build, None));
+    let mut segments = core.split('.');
+    let major = segments.next()?.parse().ok()?;
+    let minor = segments.next()?.parse().ok()?;
+    let patch = segments.next()?.parse().ok()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let pre = match pre {
+        None => Vec::new(),
+        Some(text) => text.split('.').map(pre_id).collect::<Option<_>>()?,
+    };
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn pre_id(part: &str) -> Option<PreId<'_>> {
+    if part.is_empty() {
+        return None;
+    }
+    if part.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(PreId::Number(part.parse().ok()?))
+    } else {
+        Some(PreId::Text(part))
+    }
+}
+
+fn cmp_pre(left: &[PreId<'_>], right: &[PreId<'_>]) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (left, right) in left.iter().zip(right.iter()) {
+                let order = match (left, right) {
+                    (PreId::Number(left), PreId::Number(right)) => left.cmp(right),
+                    (PreId::Text(left), PreId::Text(right)) => left.cmp(right),
+                    (PreId::Number(_), PreId::Text(_)) => Ordering::Less,
+                    (PreId::Text(_), PreId::Number(_)) => Ordering::Greater,
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
+    }
 }
 
 pub(super) async fn probe_version(
@@ -730,6 +884,104 @@ mod tests {
             assert_eq!(acp_args(&frozen, &windows_launch), ["acp"]);
         }
     }
+
+    #[test]
+    fn acp_policy_floor_uses_semver_precedence_not_text_order() {
+        for (version, floor, admitted) in [
+            ("2.4.5", "2.4.5", true),
+            ("2.4.6", "2.4.5", true),
+            ("2.10.0", "2.4.5", true),
+            ("3.0.0", "2.4.5", true),
+            ("v2.4.6", "2.4.5", true),
+            ("2.4.5+build.7", "2.4.5", true),
+            ("2.4.6-rc.1", "2.4.5", true),
+            ("2.4.4", "2.4.5", false),
+            ("2.3.9", "2.4.5", false),
+            ("2.4.5-rc.1", "2.4.5", false),
+            ("2.4.5-alpha", "2.4.5-alpha.1", false),
+            ("2.4.5-alpha.1", "2.4.5-alpha.beta", false),
+            ("2.4.5-alpha.beta", "2.4.5-beta", false),
+            ("2.4.5-beta.2", "2.4.5-beta.11", false),
+            ("2.4", "2.4.5", false),
+            ("02.4.6", "2.4.5", false),
+        ] {
+            assert_eq!(
+                version_at_least(version, floor),
+                admitted,
+                "{version} >= {floor}"
+            );
+        }
+        let opencode = ManifestCatalog::get("opencode").unwrap().clone();
+        assert!(acp_release_admitted(&opencode, "2.4.6", Some("2.4.6")).is_ok());
+        assert!(acp_release_admitted(&opencode, "2.10.0", None).is_ok());
+        assert!(acp_release_admitted(&opencode, "2.4.6", Some("channel.beta")).is_ok());
+        assert!(acp_release_admitted(&opencode, "2.4.6", Some("not-a-release")).is_ok());
+        assert_eq!(
+            acp_release_admitted(&opencode, "2.4.4", Some("2.4.6")).unwrap_err(),
+            "runtime_version_unsupported"
+        );
+        assert_eq!(
+            acp_release_admitted(&opencode, "2.4.6", Some("2.4.4")).unwrap_err(),
+            "runtime_version_unsupported"
+        );
+        assert_eq!(
+            acp_release_admitted(&opencode, "2.4.6", Some("2.4.5-rc.1")).unwrap_err(),
+            "runtime_version_unsupported"
+        );
+
+        let mut generic = ManifestCatalog::get("antigravity_acp").unwrap().clone();
+        assert!(generic.acp_policy.is_none());
+        assert!(acp_release_admitted(&generic, "1.5.2", None).is_ok());
+        assert!(acp_release_admitted(&generic, "1.5.2", Some("build.19")).is_ok());
+        generic.capabilities.direct_chat = false;
+        assert_eq!(
+            acp_release_admitted(&generic, "1.5.2", None).unwrap_err(),
+            "runtime_acp_policy_unverified"
+        );
+        generic.capabilities.direct_chat = true;
+        generic.capabilities.mid_turn_cancel = false;
+        assert_eq!(
+            acp_release_admitted(&generic, "1.5.2", None).unwrap_err(),
+            "runtime_acp_policy_unverified"
+        );
+        generic.capabilities.mid_turn_cancel = true;
+        generic.capabilities.approval_bridge = false;
+        assert!(
+            acp_release_admitted(&generic, "1.5.2", None).is_ok(),
+            "direct chat does not require a worker approval bridge"
+        );
+        assert!(!worker_permission_ready(
+            &generic,
+            &ready_worker_caps(ApprovalBridge::Callback)
+        ));
+        generic.capabilities.approval_bridge = true;
+        assert!(worker_permission_ready(
+            &generic,
+            &ready_worker_caps(ApprovalBridge::Callback)
+        ));
+        assert!(!worker_permission_ready(
+            &generic,
+            &ready_worker_caps(ApprovalBridge::ReadOnly)
+        ));
+    }
+
+    fn ready_worker_caps(bridge: ApprovalBridge) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            supports_direct_chat: true,
+            supports_persistent_thread: false,
+            supports_mid_turn_steer: false,
+            supports_approval_bridge: bridge,
+            supports_mcp_passthrough: false,
+            supports_browser_native: false,
+            supports_resume: false,
+            supports_cancel: true,
+            supports_pre_dispatch_round_limit: false,
+            supports_process_tree_containment: true,
+            quota_source: peer_protocol::runtime_harness::QuotaSource::Log,
+            models: vec![],
+            efforts: vec![],
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -792,6 +1044,14 @@ for line in sys.stdin:
             result.observed.diagnostic.as_deref(),
             Some("runtime_probe_timeout")
         );
+        assert!(result.admitted, "{:?}", result.observed.diagnostic);
+        assert_eq!(result.admission_code, None);
+        let capabilities = result.observed.capabilities.unwrap();
+        assert!(capabilities.supports_direct_chat);
+        assert_eq!(
+            capabilities.supports_approval_bridge,
+            ApprovalBridge::Callback
+        );
     }
 
     #[test]
@@ -815,5 +1075,187 @@ for line in sys.stdin:
             bounded_release("Built on Fri Nov 20 Build ID: 19f39bff"),
             None
         );
+    }
+
+    fn install_acp(
+        dir: &std::path::Path,
+        name: &str,
+        stdout: &str,
+        agent_version: Option<&str>,
+    ) -> std::path::PathBuf {
+        let binary = dir.join(name);
+        let agent = match agent_version {
+            Some(version) => format!(r#"{{"name":"fixture","version":"{version}"}}"#),
+            None => r#"{"name":"fixture"}"#.to_owned(),
+        };
+        let source = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:] == ['--version']:
+    print({stdout:?})
+    raise SystemExit(0)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    frame = json.loads(line)
+    if frame.get('method') == 'initialize':
+        info = {agent}
+        print(json.dumps({{'jsonrpc':'2.0','id':frame['id'],'result':{{'protocolVersion':1,'agentInfo':info,'agentCapabilities':{{'loadSession':True}}}}}}), flush=True)
+    elif 'id' in frame:
+        print(json.dumps({{'jsonrpc':'2.0','id':frame['id'],'error':{{'code':-32601,'message':'unsupported'}}}}), flush=True)
+"#,
+            stdout = stdout,
+            agent = agent,
+        );
+        fs::write(&binary, source).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        binary
+    }
+
+    fn frozen_binary(manifest_id: &str, binary: &std::path::Path) -> FrozenRuntimeInstance {
+        let manifest = ManifestCatalog::get(manifest_id).unwrap();
+        let mut instance = crate::manifest::preset(manifest);
+        instance.settings.binary_path = Some(binary.to_string_lossy().into_owned());
+        FrozenRuntimeInstance {
+            revision: 1,
+            instance,
+        }
+    }
+
+    async fn acquire_binary(
+        manifest_id: &str,
+        binary: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        let frozen = frozen_binary(manifest_id, binary);
+        let root = binary.parent().unwrap().canonicalize().unwrap();
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Acp,
+            acp_product_id: Some(manifest_id.to_owned()),
+            ..RuntimeBinding::default()
+        };
+        crate::harness::AcpLease::acquire(&root, &root, &frozen, &binding)
+            .await?
+            .finish(false)
+            .await
+    }
+
+    #[tokio::test]
+    async fn policy_floor_admits_newer_opencode_and_rejects_older_releases() {
+        for (stdout, agent, admitted, code) in [
+            ("opencode v2.4.6", Some("2.4.6"), true, None),
+            ("opencode v2.10.0", Some("2.10.0"), true, None),
+            ("opencode v3.0.0", Some("3.0.0"), true, None),
+            (
+                "opencode v2.4.4",
+                Some("2.4.4"),
+                false,
+                Some("runtime_version_unsupported"),
+            ),
+            (
+                "opencode v2.3.9",
+                Some("2.3.9"),
+                false,
+                Some("runtime_version_unsupported"),
+            ),
+            (
+                "opencode v2.4.6",
+                Some("2.4.4"),
+                false,
+                Some("runtime_version_unsupported"),
+            ),
+            ("opencode v2.4.6", Some("channel.beta"), true, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = install_acp(dir.path(), "opencode", stdout, agent);
+            let result = probe_instance(&frozen_binary("opencode", &binary)).await;
+            assert_eq!(
+                result.admitted, admitted,
+                "{stdout} agent={agent:?} {:?}",
+                result.observed.diagnostic
+            );
+            assert_eq!(result.admission_code.as_deref(), code);
+            if admitted {
+                let capabilities = result.observed.capabilities.as_ref().unwrap();
+                assert!(capabilities.supports_direct_chat);
+                assert_eq!(
+                    capabilities.supports_approval_bridge,
+                    ApprovalBridge::Callback
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_acp_without_policy_is_admitted_after_initialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = install_acp(dir.path(), "agy", "antigravity 1.5.2", Some("1.5.2"));
+        let result = probe_instance(&frozen_binary("antigravity_acp", &binary)).await;
+        assert!(result.admitted, "{:?}", result.observed.diagnostic);
+        assert_eq!(result.observed.version.as_deref(), Some("1.5.2"));
+        assert_eq!(result.observed.protocol.as_deref(), Some("acp_stdio"));
+        let capabilities = result.observed.capabilities.unwrap();
+        assert!(capabilities.supports_direct_chat);
+        assert_eq!(
+            capabilities.supports_approval_bridge,
+            ApprovalBridge::Callback
+        );
+        assert!(capabilities.supports_cancel);
+        acquire_binary("antigravity_acp", &binary).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_acquire_falls_back_when_version_probe_is_not_semver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity_acp").join("1.5.2");
+        fs::create_dir_all(&root).unwrap();
+        let binary = install_acp(
+            &root,
+            "agy",
+            "Built on Fri Nov 20 2026 Build ID: 19f39bff-1111-2222-3333-444444444444",
+            None,
+        );
+        fs::write(
+            root.join(".peer-installed.json"),
+            r#"{"manifestId":"antigravity_acp","version":"1.5.2","binaryPath":"/managed/agy","launchArgs":[]}"#,
+        )
+        .unwrap();
+        let observed = probe_instance(&frozen_binary("antigravity_acp", &binary)).await;
+        assert_eq!(observed.observed.version.as_deref(), Some("1.5.2"));
+        assert!(observed.admitted, "{:?}", observed.observed.diagnostic);
+        acquire_binary("antigravity_acp", &binary).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_acquire_falls_back_when_version_probe_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("opencode");
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+if sys.argv[1:] == ["--version"]:
+    time.sleep(30)
+    print("opencode v2.4.6")
+    raise SystemExit(0)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    frame = json.loads(line)
+    if frame.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"protocolVersion":1,"agentInfo":{"name":"fixture","version":"2.4.6"},"agentCapabilities":{"loadSession":True}}}), flush=True)
+    elif "id" in frame:
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"unsupported"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = probe_instance(&frozen_binary("opencode", &binary)).await;
+        assert_eq!(result.observed.version.as_deref(), Some("2.4.6"));
+        assert!(result.admitted, "{:?}", result.observed.diagnostic);
+        assert_ne!(
+            result.observed.diagnostic.as_deref(),
+            Some("runtime_probe_timeout")
+        );
+        acquire_binary("opencode", &binary).await.unwrap();
     }
 }

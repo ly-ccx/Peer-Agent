@@ -93,7 +93,7 @@ async fn duplex_approval_and_isolated_denial() {
         let transcript =
             || HarnessTranscript::new(&root, &conversation, "bot", None, HarnessRole::Direct);
         assert_eq!(driver.wire_version, wire);
-        assert!(driver.agent_matches_version("2.4.5"));
+        assert_eq!(driver.agent_version().as_deref(), Some("2.4.5"));
         driver.open(None, None, None).await.unwrap();
         driver
             .start(identity("first"), transcript(), input)
@@ -336,12 +336,8 @@ async fn lease_acquire_accepts_a_factory_effort() {
         ..RuntimeBinding::default()
     };
     assert!(binding.validate().is_ok());
-    let lease = AcpLease::acquire(&root, &root, &frozen, &binding).await;
-    assert_ne!(
-        lease.as_ref().err().copied(),
-        Some("runtime_instance_manifest_mismatch")
-    );
-    if let Ok(lease) = lease {
-        lease.finish(false).await.unwrap();
-    }
+    let lease = AcpLease::acquire(&root, &root, &frozen, &binding)
+        .await
+        .expect("OpenCode 2.4.5 meets the verified floor");
+    lease.finish(false).await.unwrap();
 }
