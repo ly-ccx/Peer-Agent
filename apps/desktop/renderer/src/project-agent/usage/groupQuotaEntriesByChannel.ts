@@ -492,10 +492,14 @@ function windowRemaining(window: UsageQuotaWindow): number | undefined {
   return used === undefined ? undefined : clampPercent(100 - used);
 }
 
+function isQuotaWindow(value: unknown): value is UsageQuotaWindow {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function cardFromQuota(entry: UsageQuotaChannel, id: string, name: string, order: number, provider: LlmProviderConfigView | undefined, now: number): QuotaChannelCardModel | undefined {
   const channelId = entry.channelId;
   const display = entry.sourceKind === 'runtime' && !provider?.name ? runtimeDisplayName(channelId) : name;
-  const windows = entry.windows.filter(window => !isCreditsWindow(window)).map((window, index) => {
+  const windows = entry.windows.filter(isQuotaWindow).filter(window => !isCreditsWindow(window)).map((window, index) => {
     const available = window.available !== false;
     const remaining = windowRemaining(window);
     const kind = window.kind ?? inferKind(window.label, window.id);
@@ -763,7 +767,10 @@ export function presentQuotaChannel(card: QuotaChannelCardModel, t: Presenter, l
   } : undefined;
   return {
     summary, navSummary, metricText, metricLabel, rows, hiddenCount: expanded ? 0 : card.hiddenCount, credits,
-    staleNote: card.freshness === 'stale' ? (zh ? '显示缓存 · 刷新失败' : 'Cached · refresh failed') : undefined,
-    staleTitle: card.freshness === 'stale' ? refreshFailureText(card.refreshFailure, locale) : undefined,
+    staleNote: card.freshness !== 'stale' ? undefined
+      : card.refreshFailure
+        ? (zh ? '显示缓存 · 刷新失败' : 'Cached · refresh failed')
+        : (zh ? '显示缓存' : 'Cached'),
+    staleTitle: card.freshness === 'stale' && card.refreshFailure ? refreshFailureText(card.refreshFailure, locale) : undefined,
   };
 }

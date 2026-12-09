@@ -36,10 +36,36 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
   assert.match(copilot?.discovery.installHint ?? '', /^npx -y @github\/copilot@/);
   assert.deepEqual(copilot?.discovery.defaultAcpArgs, ['--acp']);
   const fast = manifests.find(manifest => manifest.id === 'fast_agent');
-  assert.deepEqual(fast?.discovery.binaryNames, []);
+  assert.deepEqual(fast?.discovery.binaryNames, ['fast-agent-acp']);
+  assert.deepEqual(fast?.discovery.defaultAcpArgs, ['-x']);
   assert.match(fast?.discovery.installHint ?? '', /^uvx fast-agent-acp/);
-  for (const manifest of manifests) {
-    assert.ok(manifest.discovery.binaryNames.every(name => name !== 'npx' && name !== 'uvx'), manifest.id);
+  const discovery = (id: string) => manifests.find(manifest => manifest.id === id)?.discovery;
+  assert.deepEqual(discovery('amp_acp')?.binaryNames, ['amp-acp']);
+  assert.deepEqual(discovery('mistral_vibe')?.binaryNames, ['vibe-acp']);
+  assert.deepEqual(discovery('antigravity_acp')?.binaryNames, ['agy', 'agy_acp_server.par']);
+  assert.deepEqual(discovery('antigravity_acp')?.binaryAcpArgs, { agy: ['acp'] });
+  assert.deepEqual(discovery('antigravity_acp')?.defaultAcpArgs, []);
+  assert.deepEqual(discovery('factory_droid')?.defaultAcpArgs, ['exec', '--output-format', 'acp-daemon']);
+  assert.deepEqual(discovery('grok_build')?.defaultAcpArgs, ['agent', 'stdio']);
+  assert.deepEqual(discovery('cortex_code')?.defaultAcpArgs, ['acp', 'serve']);
+  assert.deepEqual(discovery('harn')?.defaultAcpArgs, ['serve', 'acp']);
+  assert.deepEqual(discovery('kimchi')?.defaultAcpArgs, ['--mode', 'acp']);
+  assert.deepEqual(discovery('junie')?.defaultAcpArgs, ['--acp=true']);
+  assert.deepEqual(discovery('auggie')?.binaryNames, ['auggie']);
+  assert.deepEqual(discovery('kilo')?.binaryNames, ['kilo']);
+  const generic = new Set([
+    'npx', 'uvx', 'cli', 'agent', 'code', 'mcp', 'acp', 'app', 'bin', 'run', 'tool', 'ai',
+    'node', 'python', 'python3',
+  ]);
+  const external = manifests.filter(manifest => manifest.id !== 'peer' && manifest.id !== 'custom_acp');
+  assert.equal(external.length, 46);
+  for (const manifest of external) {
+    assert.ok(manifest.discovery.binaryNames.length > 0, manifest.id);
+    for (const name of manifest.discovery.binaryNames) {
+      const cursorAlias = manifest.id === 'cursor_agent' && name === 'agent';
+      assert.ok(cursorAlias || !generic.has(name), `${manifest.id} ${name}`);
+    }
+    assert.ok(!JSON.stringify(manifest.discovery).includes('--uid='), manifest.id);
   }
   const rust = readFileSync(new URL('../../../crates/peer-runtime/src/manifest/mod.rs', import.meta.url), 'utf8');
   const registrations = rust.match(/const MANIFESTS:[^=]*= manifests!\(([\s\S]*?)\);/)?.[1] ?? '';

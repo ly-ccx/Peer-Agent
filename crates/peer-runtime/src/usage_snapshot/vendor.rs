@@ -211,7 +211,7 @@ fn parse(channel: &str, payload: &Value) -> Option<RemoteFacts> {
     parse_at(channel, payload, now_ms)
 }
 
-fn parse_at(channel: &str, payload: &Value, now_ms: i64) -> Option<RemoteFacts> {
+pub(super) fn parse_at(channel: &str, payload: &Value, now_ms: i64) -> Option<RemoteFacts> {
     let mut facts = RemoteFacts {
         channel_id: crate::quota_projection::canonical_channel(channel).to_owned(),
         ..RemoteFacts::default()
@@ -468,8 +468,12 @@ fn parse_kimi(facts: &mut RemoteFacts, payload: &Value) {
 }
 
 fn kimi_identity(item: &Value) -> (String, &'static str, Option<String>) {
-    let duration = number(&item["window"]["duration"]);
-    match (item["window"]["timeUnit"].as_str(), duration) {
+    let descriptor = item.get("window").filter(|value| value.is_object());
+    let duration = descriptor.and_then(|window| number(&window["duration"]));
+    match (
+        descriptor.and_then(|window| window["timeUnit"].as_str()),
+        duration,
+    ) {
         (Some("TIME_UNIT_HOUR"), Some(5)) => ("5h".into(), "rolling_5h", Some("5 小时".into())),
         (Some("TIME_UNIT_HOUR"), Some(hours)) => (
             format!("hour-{hours}"),

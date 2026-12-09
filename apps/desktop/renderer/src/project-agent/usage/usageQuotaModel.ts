@@ -70,7 +70,8 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
     const channel = provider.name;
     const appendWindows = (windows: NonNullable<typeof l3.windows>, observedAt: typeof l3.observedAt, stale: boolean) => {
       for (const [index, item] of windows.entries()) {
-        const window = typeof item.window === 'object' ? asFields(item.window) : item;
+        const nested = item.window;
+        const window = nested !== null && typeof nested === 'object' && !Array.isArray(nested) ? asFields(nested) : item;
         const name = string(window.window) ?? string(window.id);
         // This window's own reset only. A sibling window's reset must not be copied here.
         const resetValue = window.resetsAt ?? window.reset;

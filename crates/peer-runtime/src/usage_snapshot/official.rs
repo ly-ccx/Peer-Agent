@@ -72,7 +72,10 @@ impl Official {
             .filter_map(Value::as_array)
             .flatten()
             .filter_map(|item| {
-                let window = item.get("window").unwrap_or(item);
+                let window = item
+                    .get("window")
+                    .filter(|value| value.is_object())
+                    .unwrap_or(item);
                 let at = window
                     .get("resetsAt")
                     .or_else(|| window.get("reset"))?
@@ -430,5 +433,106 @@ mod tests {
         let kept = overlay_cached(changed, Some(&cached));
         assert_eq!(kept.l3["missingReason"], "account_changed");
         assert_ne!(kept.l3["freshness"], "stale");
+    }
+
+    #[test]
+    fn flat_vendor_and_nested_oauth_resets_tighten_fresh_seconds() {
+        let now = OffsetDateTime::now_utc();
+        let now_ms = now.unix_timestamp().saturating_mul(1000);
+        let soon = (now + Duration::from_secs(15)).format(&Rfc3339).unwrap();
+        let later = (now + Duration::from_secs(3600)).format(&Rfc3339).unwrap();
+        let (layer, card) = super::super::project_vendor_layer(
+            "glm-coding-plan-cn",
+            &json!({
+                "code": 200, "success": true,
+                "data": {"level": "max", "limits": [
+                    {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":28,"nextResetTime": soon},
+                    {"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":60,"nextResetTime": later}
+                ]}
+            }),
+            now_ms,
+        );
+        let windows = card["windows"].as_array().unwrap();
+        assert!(windows.iter().all(Value::is_object));
+        super::super::assert_projected_window(&windows[0], "5h", "rolling_5h");
+        super::super::assert_projected_window(&windows[1], "weekly", "weekly");
+        assert_eq!(card["planTier"], "Max");
+        assert!(windows[0]["window"].is_string());
+        let flat = Official {
+            l3: layer,
+            vendor: None,
+            observed: now.unix_timestamp(),
+        };
+        let ttl = flat.fresh_seconds();
+        assert!(
+            (8..40).contains(&ttl),
+            "flat GLM window resetsAt should tighten TTL below the 60s cap, got {ttl}"
+        );
+
+        let nested = super::super::oauth_window(super::super::OauthWindow {
+            provider: "openai",
+            auth: "oauth_chatgpt",
+            channel: "openai",
+            id: "5h",
+            kind: "rolling_5h",
+            remaining: 40,
+            used: 60,
+            reset: &soon,
+            plan: Some("Plus"),
+        });
+        let oauth_layer = json!({
+            "status": "observed",
+            "source": "official_subscription",
+            "freshness": "fresh",
+            "channelId": "openai",
+            "planTier": "Plus",
+            "windows": [nested],
+        });
+        let cards = super::super::provider_quota_cards(&oauth_layer, None, None);
+        let window = &cards[0]["windows"][0];
+        super::super::assert_projected_window(window, "5h", "rolling_5h");
+        assert_eq!(window["remainingPercent"].as_f64(), Some(40.0));
+        assert_eq!(window["usedPercent"].as_f64(), Some(60.0));
+        let oauth = Official {
+            l3: oauth_layer,
+            vendor: None,
+            observed: now.unix_timestamp(),
+        };
+        let oauth_ttl = oauth.fresh_seconds();
+        assert!(
+            (8..40).contains(&oauth_ttl),
+            "nested OAuth window resetsAt should tighten TTL, got {oauth_ttl}"
+        );
+
+        let grok = super::super::oauth_window(super::super::OauthWindow {
+            provider: "grok",
+            auth: "oauth_grok",
+            channel: "grok",
+            id: "weekly",
+            kind: "weekly",
+            remaining: 64,
+            used: 36,
+            reset: &soon,
+            plan: None,
+        });
+        let grok_cards = super::super::provider_quota_cards(
+            &json!({
+                "status": "observed",
+                "freshness": "fresh",
+                "channelId": "grok",
+                "windows": [grok],
+            }),
+            None,
+            None,
+        );
+        super::super::assert_projected_window(&grok_cards[0]["windows"][0], "weekly", "weekly");
+        assert_eq!(
+            grok_cards[0]["windows"][0]["remainingPercent"].as_f64(),
+            Some(64.0)
+        );
+        assert_eq!(
+            grok_cards[0]["windows"][0]["usedPercent"].as_f64(),
+            Some(36.0)
+        );
     }
 }
