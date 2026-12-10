@@ -398,3 +398,161 @@ html[data-vibrancy='true'] .settings-content {
 @container settings (max-width: 620px) {
   .settings-content > .settings-flat-page { padding-inline: var(--space-5); }
 }
+
+/* Frost v2 settings loading skeleton and centered initial-read error card. */
+.settings-loading-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+.settings-skeleton-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-skeleton-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.settings-skeleton-tier-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.settings-skeleton-engines-grid {
+  display: grid;
+  grid-template-columns: minmax(230px, 290px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.settings-skeleton-card {
+  background: var(--paper-raised);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-sheet);
+  box-shadow: var(--shadow-row);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-skeleton-card.is-list {
+  gap: 14px;
+  padding: 16px 20px;
+}
+.settings-skeleton-card.is-detail {
+  gap: 14px;
+  padding: 18px 20px;
+}
+.settings-skeleton-card-head,
+.settings-skeleton-engine-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.settings-skeleton-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.settings-skeleton-role-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 0;
+  border: 0;
+}
+.settings-skeleton-role-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.settings-skeleton-bar {
+  display: block;
+  border: 0;
+  background: var(--control-fill);
+  border-radius: var(--ui-radius-control-compact);
+  --motion-pulse-ceil: 0.94;
+  --motion-pulse-floor: 0.46;
+  animation: motion-pulse-soft 1.8s var(--za-ease-standard) infinite;
+}
+.settings-skeleton-bar.is-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--ui-radius-control);
+  flex-shrink: 0;
+}
+.settings-skeleton-bar.is-section-title { width: 112px; height: 14px; }
+.settings-skeleton-bar.is-section-sub { width: 260px; max-width: 68%; height: 11px; }
+.settings-skeleton-bar.is-title { width: 116px; max-width: 55%; height: 13px; }
+.settings-skeleton-bar.is-subtitle { width: 188px; max-width: 82%; height: 11px; }
+.settings-skeleton-bar.is-field { width: 100%; height: 36px; border-radius: var(--ui-radius-control); }
+.settings-skeleton-bar.is-wide { width: 82%; height: 13px; }
+.settings-skeleton-bar.is-medium { width: 64%; height: 13px; }
+.settings-skeleton-bar.is-short { width: 42%; height: 11px; border-radius: var(--ui-radius-chip); }
+.settings-skeleton-bar.is-pill { width: 92px; height: 28px; border-radius: var(--ui-radius-control-compact); }
+.settings-skeleton-bar.is-pill-wide { width: 156px; height: 28px; border-radius: var(--ui-radius-control-compact); }
+
+.settings-read-error-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+  padding: 28px 24px;
+  margin: 8px auto 0;
+  width: 100%;
+  max-width: 440px;
+  background: var(--paper-raised);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-sheet);
+  box-shadow: var(--shadow-row);
+}
+.settings-read-error-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--ui-radius-control);
+  background: var(--control-fill);
+  color: var(--graphite-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.settings-read-error-copy h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--graphite-base);
+}
+.settings-read-error-copy p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--graphite-soft);
+}
+
+@container settings (max-width: 720px) {
+  .settings-skeleton-tier-grid,
+  .settings-skeleton-engines-grid {
+    grid-template-columns: 1fr;
+  }
+  .settings-skeleton-role-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-skeleton-bar {
+    animation: none;
+  }
+}

@@ -65,6 +65,15 @@ test('an invalid selection is surfaced in the same row without competing with pr
   assert.doesNotMatch(html, /<button\b|settings-warning/);
 });
 
+test('initial loading and initial read error are suppressed in the page header when requested', () => {
+  const base = createEditableResource('', { read: async () => '', write: async () => '' }).snapshot();
+  assert.equal(render({ ...base, loading: true }, { hideInitialLoading: true }), '');
+  assert.equal(render({ ...base, readError: true }, { hideInitialReadError: true }), '');
+  // Once saving or saveError occurs, header feedback still renders.
+  assert.ok(render({ ...base, saving: true }, { hideInitialLoading: true }).includes(i18n.t('forms.saving')));
+  assert.ok(render({ ...base, saveError: true }, { hideInitialReadError: true }).includes(i18n.t('forms.saveFailed')));
+});
+
 test('the panel uses the same feedback element before its cards without parallel warning or retry rows', () => {
   const panel = readFileSync(new URL('./ModelRoutingPanel.tsx', import.meta.url), 'utf8');
   assert.equal((panel.match(/<ModelRoutingFeedback\b/g) ?? []).length, 1);

@@ -1,4 +1,4 @@
-import { readRoutingRuntimeDirectory } from './routing-runtime-directory.mjs';
+import { readRoutingRuntimeDirectory, recordRoutingRuntimeProbes } from './routing-runtime-directory.mjs';
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
@@ -2406,7 +2406,13 @@ function registerDesktopIpcHost() {
         listContextEpochEvents: (params) => promptSnapshotStore.listContextEpochEvents(params),
         getContextEpochChain: (params) => promptSnapshotStore.getContextEpochChain(params),
       },
-      runtime: classicCoreBridge,
+      runtime: {
+        ...classicCoreBridge,
+        runtimeInstancesProbe: async (params) => {
+          const observations = await classicCoreBridge.runtimeInstancesProbe(params);
+          return recordRoutingRuntimeProbes(classicCoreBridge, observations);
+        },
+      },
       usage: {
         snapshot: classicCoreBridge.usageGetSnapshot,
         stats: () => (

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import {
   PEER_ROUTING_RUNTIME, isModelReasoningEffort, isPeerOnlyRoutingRole, modelSupportsFastMode, tierRoutingTargets,
@@ -6,15 +6,18 @@ import {
 } from '@peer-agent/protocol';
 import { clientApi } from '../../../clientApi';
 import type { ModelRoutingPatch, ModelRoutingPreview, ModelRoutingPreviewRow } from '../../../preload/contracts/bootstrapPreloadApi';
+import { probeAvailableRuntimes, useRuntimeDirectory } from '../../../settings/useRuntimeDirectory';
 import { Switch } from '../../../ui/boolean-controls';
 import { useEditableResource } from '../../../ui/forms/useEditableResource';
 import { useUnsavedChanges } from '../../../ui/forms/UnsavedChanges';
 import { PeerIcon, type PeerIconName } from '../../../ui/icons';
+import { SettingsLoadingSkeleton, SettingsReadErrorCard } from '../../../ui/settings/SettingsLoadingSkeleton';
 import { Dropdown } from '../Dropdown';
 import { ModelRoutingFeedback } from './ModelRoutingFeedback';
 import { RoutingTargetLabel, RoutingTargetPicker, routingEffortLabel } from './RoutingTargetPicker';
 import { MODEL_ROLES, MODEL_TIERS, roleTranslationKey, tierTranslationKey } from './modelRoutingPanelState';
 import { editRoutingDraft, readRoutingDraft, routingDraftPatch, type RoutingDraft } from './routingDraft';
+import { mergeRoutingRuntimes } from './routingRuntimeMerge';
 import './model-routing.css';
 
 const TIER_INFO: Record<ModelTier, { icon: PeerIconName; zh: string; en: string }> = {
@@ -71,7 +74,24 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
       }
     },
   });
+  const runtimeDirectory = useRuntimeDirectory();
+  useEffect(() => {
+    void probeAvailableRuntimes();
+  }, []);
   useUnsavedChanges({ dirty: form.dirty, busy: form.saving, save: form.save, discard: form.reset });
+
+  const view = form.draft?.view;
+  const baseRuntimes: readonly RoutingRuntimeOption[] = useMemo(() => view?.runtimes ?? [{
+    instanceId: PEER_ROUTING_RUNTIME, displayName: 'Peer Core', manifestId: 'peer', kind: 'peer',
+    subtitle: 'Peer', ready: Boolean(view?.providers.length),
+    models: (view?.providers ?? []).map((provider) => ({
+      ...provider, family: provider.groupId, supportsFastMode: modelSupportsFastMode(provider),
+    })),
+  }], [view]);
+  const { runtimes, probingIds, probeSignature } = useMemo(
+    () => mergeRoutingRuntimes(baseRuntimes, runtimeDirectory.probes, runtimeDirectory.checking),
+    [baseRuntimes, runtimeDirectory.probes, runtimeDirectory.checking],
+  );
   useEffect(() => {
     if (!form.saved) return;
     let live = true;
@@ -82,16 +102,7 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
       if (live) setPreviewError(true);
     });
     return () => { live = false; };
-  }, [form.saved, previewVersion]);
-
-  const view = form.draft?.view;
-  const runtimes: readonly RoutingRuntimeOption[] = view?.runtimes ?? [{
-    instanceId: PEER_ROUTING_RUNTIME, displayName: 'Peer Core', manifestId: 'peer', kind: 'peer',
-    subtitle: 'Peer', ready: Boolean(view?.providers.length),
-    models: (view?.providers ?? []).map((provider) => ({
-      ...provider, family: provider.groupId, supportsFastMode: modelSupportsFastMode(provider),
-    })),
-  }];
+  }, [form.saved, previewVersion, probeSignature]);
   const readOnly = form.loading || form.saving;
   const save = (patch: ModelRoutingPatch) => {
     if (!form.draft || readOnly) return;
@@ -110,6 +121,7 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
           : 'Choose the engine, model and reasoning effort for each tier and role. When a target is unavailable, alternatives are tried in order.'}</p>
       </div>
       <ModelRoutingFeedback i18n={i18n} form={form} previewError={previewError} saveDetail={saveDetail ? i18n.t(saveDetail) : undefined}
+        hideInitialLoading={!view} hideInitialReadError={!view}
         onReload={form.reload} onRetry={form.save} onDiscard={form.reset}
         onRetryPreview={() => setPreviewVersion((version) => version + 1)} />
     </header>
@@ -133,7 +145,7 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
               </div>
               <div className="routing-field-row">
                 <span className="routing-field-label">{primaryLabel}</span>
-                <RoutingTargetPicker label={`${tierLabel} ${primaryLabel}`} value={primary} runtimes={runtimes}
+                <RoutingTargetPicker label={`${tierLabel} ${primaryLabel}`} value={primary} runtimes={runtimes} probingIds={probingIds}
                   zh={zh} vision={tier === 'vision'} disabled={readOnly}
                   onSelect={(target) => saveTier(tier, target, fallbacks)} />
               </div>
@@ -160,7 +172,7 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
                     </button>
                   </div>;
                 })}
-                <RoutingTargetPicker label={i18n.t('modelRouting.addFallback')} runtimes={runtimes} zh={zh}
+                <RoutingTargetPicker label={i18n.t('modelRouting.addFallback')} runtimes={runtimes} probingIds={probingIds} zh={zh}
                   vision={tier === 'vision'} disabled={readOnly || !primary} variant="add"
                   onSelect={(target) => { if (primary) saveTier(tier, primary, [...fallbacks, target]); }}>
                   <PeerIcon name="plus" size={12} />{i18n.t('modelRouting.addFallback')}
@@ -198,7 +210,11 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
         </SectionTitle>
         {backgroundOpen && <div className="routing-role-list">{BACKGROUND_ROLES.map((role) => roleRow(role))}</div>}
       </section>
-    </> : null}
+    </> : form.readError ? (
+      <SettingsReadErrorCard i18n={i18n} onRetry={form.reload} />
+    ) : (
+      <SettingsLoadingSkeleton variant="routing" label={i18n.t('forms.loading')} />
+    )}
   </div>;
 
   function roleRow(role: ModelRole) {
@@ -208,7 +224,7 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
     const previewMatches = !inputPredictor || JSON.stringify(configured) === JSON.stringify(preview?.routing.roles[role]);
     return <RoutingRoleRow key={role} role={role} i18n={i18n} setting={setting}
       preview={previewMatches ? preview?.resolutions.find((row) => row.role === role) : undefined}
-      runtimes={runtimes} cap={form.draft?.caps[role]} disabled={readOnly}
+      runtimes={runtimes} probingIds={probingIds} cap={form.draft?.caps[role]} disabled={readOnly}
       onRole={(value) => save({ roles: { [role]: value } })}
       onBudget={(value) => save({ roleSpendCaps: { [role]: value } })} />;
   }
@@ -224,12 +240,13 @@ function SectionTitle({ title, detail, children }: { title: string; detail: stri
   </header>;
 }
 
-function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled, onRole, onBudget }: {
+function RoutingRoleRow({ role, i18n, setting, preview, runtimes, probingIds, cap, disabled, onRole, onBudget }: {
   role: ModelRole;
   i18n: I18nRuntime;
   setting?: RoleSetting;
   preview?: ModelRoutingPreviewRow;
   runtimes: readonly RoutingRuntimeOption[];
+  probingIds?: ReadonlySet<string>;
   cap?: string;
   disabled: boolean;
   onRole: (setting: RoleSetting | null) => void;
@@ -288,7 +305,7 @@ function RoutingRoleRow({ role, i18n, setting, preview, runtimes, cap, disabled,
         }} />
       <div className="routing-resolved-readout">
         {fixed || pickingFixed ? <RoutingTargetPicker label={`${name} · ${scopeName}`}
-          variant="resolved" value={fixed ?? summary} runtimes={runtimes} zh={zh}
+          variant="resolved" value={fixed ?? summary} runtimes={runtimes} probingIds={probingIds} zh={zh}
           peerOnly={peerOnly} vision={role === 'visual_verifier'} disabled={disabled}
           onSelect={(target) => { setPickingFixed(false); onRole({ mode: 'fixed', target, savedAutoPool }); }} />
           : summary ? <span className="routing-resolved-pill">

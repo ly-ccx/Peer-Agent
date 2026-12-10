@@ -5,6 +5,7 @@ import { Overlay } from '../app/components/Overlay';
 import { clientApi } from '../clientApi';
 import { ExecutorIcon, executorKindFromRuntime } from '../project-agent/ExecutorIcon';
 import { PeerIcon } from '../ui/icons';
+import { SettingsLoadingSkeleton } from '../ui/settings/SettingsLoadingSkeleton';
 import { acpCatalogNotice, engineDetails, engineState, quotaSourceLabel, runtimeReason } from './runtimeCatalog';
 import { AddRuntimeWizard } from './AddRuntimeWizard';
 import {
@@ -224,7 +225,7 @@ export function RuntimeEngines({ i18n, modelCount, onOpenProviders }: {
           : `Process pool · ${slots.length} managed · ${idle} idle · ${activeTurns} running turns`}
       {poolError && <button type="button" className="ui-button is-ghost" onClick={() => void refreshPool()}>{zh ? '重试' : 'Retry'}</button>}
     </div>
-    {!snapshot && <p role="status">{!error && i18n.t('forms.loading')}</p>}
+    {!snapshot && !error && <SettingsLoadingSkeleton variant="engines" label={i18n.t('forms.loading')} />}
     {error && <div role="alert" className="runtime-feedback">{runtimeReason(error, zh)}
       <button type="button" className="ui-button is-ghost" onClick={() => void probeAvailableRuntimes()}>{zh ? '重试' : 'Retry'}</button></div>}
     {feedback && !editor && <div role={feedback.code ? 'alert' : 'status'} className="runtime-feedback">{feedback.text}
