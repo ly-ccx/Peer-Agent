@@ -1503,6 +1503,7 @@
 .bot-attachment-remove { position: absolute; right: -5px; top: -5px; display: grid; place-items: center; border: 1px solid var(--chrome-hairline); padding: 3px; border-radius: var(--ui-radius-circle); background: var(--paper-base); color: var(--graphite-soft); cursor: pointer; }
 .bot-attachment:has(.bot-attachment-remove) { margin-right: 3px; }
 .bot-attachment-error { margin: 0; font-size: 12px; color: var(--state-danger); }
+.bot-attachment-warning { margin: 0 0 6px; font-size: 12px; line-height: 1.45; color: var(--state-warning); }
 .bot-attachment-status { margin: 0; font-size: 12px; color: var(--graphite-soft); }
 
 .bot-message-author {

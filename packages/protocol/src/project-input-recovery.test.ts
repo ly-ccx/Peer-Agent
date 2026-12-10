@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeProjectInputRuntimeOverride } from './project-input-recovery.ts';
+import {
+  isDefiniteProjectInputRejectionCode,
+  normalizeProjectInputRuntimeOverride,
+} from './project-input-recovery.ts';
+import { resolveRuntimeImageInputSupport } from './project.ts';
 
 test('runtime model ids keep factory parameter lists and reject shell metacharacters', () => {
   const cursor = 'grok-4.7[context=256k,reasoning_effort=high,fast=true]';
@@ -17,4 +21,23 @@ test('runtime model ids keep factory parameter lists and reject shell metacharac
     normalizeProjectInputRuntimeOverride({ kind: 'peer', effort: 'xhigh', profileOverride: 'work' }),
     { kind: 'peer', effort: 'xhigh', profileOverride: 'work' },
   );
+});
+
+test('attachment rejection codes are definite rejections and image capability uses three-state fallback', () => {
+  for (const code of [
+    'CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED',
+    'CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED',
+    'CONVERSATION_ATTACHMENT_TOO_LARGE',
+    'CONVERSATION_ATTACHMENT_UNSUPPORTED',
+    'RUNTIME_ATTACHMENT_UNSUPPORTED',
+  ]) {
+    assert.equal(isDefiniteProjectInputRejectionCode(code), true, code);
+  }
+  assert.equal(resolveRuntimeImageInputSupport('peer', {}), true);
+  assert.equal(resolveRuntimeImageInputSupport('codex', {}), true);
+  assert.equal(resolveRuntimeImageInputSupport('claude_code', {}), true);
+  assert.equal(resolveRuntimeImageInputSupport('acp', {}), undefined);
+  assert.equal(resolveRuntimeImageInputSupport('acp', {}, [{ supportsVision: true }]), true);
+  assert.equal(resolveRuntimeImageInputSupport('acp', { supportsImageInput: false }, [{ supportsVision: true }]), false);
+  assert.equal(resolveRuntimeImageInputSupport('codex', { supportsImageInput: false }), false);
 });

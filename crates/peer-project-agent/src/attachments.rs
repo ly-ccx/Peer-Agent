@@ -4,6 +4,12 @@
 
 use crate::{ProjectError, atomic_write, is_valid_input_id, is_valid_workspace_id};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use peer_protocol::runtime_harness::RuntimeKind;
+use peer_runtime::harness::{
+    EXTERNAL_MAX_IMAGE_COUNT, EXTERNAL_MAX_TOTAL_IMAGE_BYTES, ExternalImageAttachment,
+    is_supported_external_image_mime, matches_image_magic as matches_external_image_magic,
+    max_external_image_bytes,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -202,22 +208,30 @@ pub fn normalize_input_attachments(items: &[Value]) -> Result<Vec<Value>, Projec
     items.iter().map(normalize_user_upload).collect()
 }
 
-/// Normalize untrusted incoming user uploads and spill image attachments larger than
-/// `INLINE_IMAGE_THRESHOLD_BYTES` into content-addressed raw files under
-/// `<runtime_ws_root>/attachment-blobs/<sha256>.<ext>` so JSONL logs and RPC frames remain small.
-pub fn persist_input_attachments(
-    runtime_ws_root: &Path,
+pub(crate) type StagedUpload = (Value, Option<Vec<u8>>);
+
+/// Normalize untrusted incoming user uploads in memory (without writing any blobs to disk)
+/// while keeping decoded image bytes ready for a deferred post-admission spill.
+pub(crate) fn normalize_input_attachments_with_bytes(
     items: &[Value],
-) -> Result<Vec<Value>, ProjectError> {
+) -> Result<Vec<StagedUpload>, ProjectError> {
     if items.len() > INPUT_ATTACHMENT_LIMIT {
         return Err(ProjectError::new(
             "ATTACHMENT_LIMIT",
             "attachments exceed limit of 100",
         ));
     }
+    items.iter().map(normalize_user_upload_with_bytes).collect()
+}
+
+/// Spill previously normalized attachments whose decoded image exceeds
+/// `INLINE_IMAGE_THRESHOLD_BYTES` into `<runtime_ws_root>/attachment-blobs/<sha256>.<ext>`.
+pub(crate) fn spill_normalized_attachments(
+    runtime_ws_root: &Path,
+    items: Vec<StagedUpload>,
+) -> Result<Vec<Value>, ProjectError> {
     let mut out = Vec::with_capacity(items.len());
-    for raw_item in items {
-        let (item, decoded_image) = normalize_user_upload_with_bytes(raw_item)?;
+    for (item, decoded_image) in items {
         if item["kind"].as_str() == Some("image")
             && let Some(mime) = item["mimeType"].as_str()
             && let Some(ext) = image_ext_for_mime(mime)
@@ -246,6 +260,17 @@ pub fn persist_input_attachments(
         out.push(item);
     }
     Ok(out)
+}
+
+/// Normalize untrusted incoming user uploads and spill image attachments larger than
+/// `INLINE_IMAGE_THRESHOLD_BYTES` into content-addressed raw files under
+/// `<runtime_ws_root>/attachment-blobs/<sha256>.<ext>` so JSONL logs and RPC frames remain small.
+pub fn persist_input_attachments(
+    runtime_ws_root: &Path,
+    items: &[Value],
+) -> Result<Vec<Value>, ProjectError> {
+    let normalized = normalize_input_attachments_with_bytes(items)?;
+    spill_normalized_attachments(runtime_ws_root, normalized)
 }
 
 /// Normalize an already-persisted upload record (accepts both inline `dataUrl` images and
@@ -362,6 +387,195 @@ fn read_verified_blob_bytes(path: &Path, expected_digest: &str) -> Option<Vec<u8
     }
     let actual = format!("{:x}", Sha256::digest(&bytes));
     (actual == expected_digest).then_some(bytes)
+}
+
+/// Verified image bytes extracted either from an inline base64 `dataUrl` or from a
+/// workspace content-addressed `attachment-blobs/<sha256>.<ext>` file. Never trusts
+/// any caller-supplied `filePath` and rejects symlinks or digest mismatches.
+pub(crate) fn read_verified_attachment_bytes(
+    data_home: &Path,
+    workspace_id: &str,
+    att: &Value,
+) -> Result<(String, Vec<u8>), ProjectError> {
+    if let Some(url) = att["dataUrl"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| att["url"].as_str().filter(|s| !s.trim().is_empty()))
+    {
+        let rest = url
+            .strip_prefix("data:")
+            .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"))?;
+        let (header, b64) = rest
+            .split_once(',')
+            .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"))?;
+        let url_mime = header
+            .strip_suffix(";base64")
+            .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"))?;
+        if let Some(declared) = att["mimeType"].as_str().filter(|s| !s.trim().is_empty())
+            && declared != url_mime
+        {
+            return Err(ProjectError::code(
+                "CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED",
+            ));
+        }
+        if b64.len() > MAX_IMAGE_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+            return Err(ProjectError::code("CONVERSATION_ATTACHMENT_TOO_LARGE"));
+        }
+        let decoded = base64_decode_strict(b64)
+            .map_err(|_| ProjectError::code("CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"))?;
+        return Ok((url_mime.to_owned(), decoded));
+    }
+    let mime = att["mimeType"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"))?;
+    let blob_path = verified_workspace_blob_path(data_home, workspace_id, att)
+        .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"))?;
+    let digest = att["blobDigest"]
+        .as_str()
+        .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"))?;
+    let bytes = read_verified_blob_bytes(&blob_path, digest)
+        .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"))?;
+    Ok((mime.to_owned(), bytes))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PreparedExternalAttachments {
+    pub images: Vec<ExternalImageAttachment>,
+    pub text_blocks: Vec<String>,
+}
+
+fn sanitize_attachment_label(raw: Option<&str>, fallback: &str) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '[' && *ch != ']')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+/// Validate and extract attachments for external engines (ACP, Codex, Claude Code).
+///
+/// Enforces:
+/// - `attachment_refs` or `kind == "unsupported"` → `CONVERSATION_ATTACHMENT_UNSUPPORTED`
+/// - Image MIME whitelist (`png|jpeg|webp|gif`) + magic-byte match → `CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED`
+/// - Per-turn count (`<= 8`), per-image limit (5 MiB Claude / 10 MiB ACP & Codex), total (`<= 16 MiB`) → `CONVERSATION_ATTACHMENT_TOO_LARGE`
+/// - `kind == "text"` (UTF-8, `<= 512 KiB`) formatted as `[Attached file: <name>]\n<text>`
+pub(crate) fn validate_external_input_attachments(
+    kind: RuntimeKind,
+    data_home: &Path,
+    workspace_id: &str,
+    attachments: Option<&[Value]>,
+    attachment_refs: &[String],
+) -> Result<PreparedExternalAttachments, ProjectError> {
+    if !attachment_refs.is_empty() {
+        return Err(ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"));
+    }
+    let Some(items) = attachments.filter(|items| !items.is_empty()) else {
+        return Ok(PreparedExternalAttachments::default());
+    };
+    let per_image_limit = max_external_image_bytes(kind);
+    let mut prepared = PreparedExternalAttachments::default();
+    let mut total_image_bytes = 0usize;
+    for item in items {
+        match item["kind"].as_str() {
+            Some("image") => {
+                if prepared.images.len() >= EXTERNAL_MAX_IMAGE_COUNT {
+                    return Err(ProjectError::code("CONVERSATION_ATTACHMENT_TOO_LARGE"));
+                }
+                let (mime, bytes) = read_verified_attachment_bytes(data_home, workspace_id, item)?;
+                if !is_supported_external_image_mime(&mime)
+                    || !matches_external_image_magic(&mime, &bytes)
+                {
+                    return Err(ProjectError::code(
+                        "CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED",
+                    ));
+                }
+                if bytes.len() > per_image_limit {
+                    return Err(ProjectError::code("CONVERSATION_ATTACHMENT_TOO_LARGE"));
+                }
+                total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+                if total_image_bytes > EXTERNAL_MAX_TOTAL_IMAGE_BYTES {
+                    return Err(ProjectError::code("CONVERSATION_ATTACHMENT_TOO_LARGE"));
+                }
+                let name = item["name"]
+                    .as_str()
+                    .map(|raw| sanitize_attachment_label(Some(raw), "image"));
+                prepared.images.push(ExternalImageAttachment {
+                    mime_type: mime,
+                    bytes,
+                    name,
+                });
+            }
+            Some("text") => {
+                let text = item["text"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"))?;
+                if text.len() > MAX_TEXT_ATTACHMENT_BYTES {
+                    return Err(ProjectError::code("CONVERSATION_ATTACHMENT_TOO_LARGE"));
+                }
+                let name = sanitize_attachment_label(item["name"].as_str(), "file");
+                prepared
+                    .text_blocks
+                    .push(format!("[Attached file: {name}]\n{text}"));
+            }
+            _ => {
+                return Err(ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"));
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+pub(crate) fn append_external_text_attachments(prompt: String, text_blocks: &[String]) -> String {
+    if text_blocks.is_empty() {
+        return prompt;
+    }
+    let joined = text_blocks.join("\n\n");
+    if prompt.trim().is_empty() {
+        joined
+    } else {
+        format!("{prompt}\n\n{joined}")
+    }
+}
+
+/// Produce compact, base64-free attachment placeholders for the 8 KiB cross-engine
+/// silent context bridge (`HandoffFacts::observe`). Never includes `dataUrl`,
+/// `blobDigest`, or filesystem paths.
+pub(crate) fn summarize_attachments_for_handoff(attachments: &[Value]) -> Option<String> {
+    const MAX_LISTED: usize = 4;
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(attachments.len().min(MAX_LISTED) + 1);
+    for att in attachments.iter().take(MAX_LISTED) {
+        if !att.is_object() {
+            continue;
+        }
+        if att["kind"].as_str() == Some("image") {
+            let name = sanitize_attachment_label(att["name"].as_str(), "image");
+            let mime = att["mimeType"]
+                .as_str()
+                .filter(|m| is_valid_image_mime_subtype(m) && m.len() <= 64)
+                .unwrap_or("image");
+            parts.push(format!("[attached image: {name}, {mime}]"));
+        } else {
+            let name = sanitize_attachment_label(att["name"].as_str(), "attachment");
+            parts.push(format!("[attached file: {name}]"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if attachments.len() > MAX_LISTED {
+        parts.push(format!("(+{} more)", attachments.len() - MAX_LISTED));
+    }
+    Some(parts.join(" "))
 }
 
 fn image_media_type(path: &Path) -> Option<(&'static str, &'static str)> {
@@ -870,5 +1084,168 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn external_attachment_validator_enforces_mime_magic_size_count_and_handoff_placeholders() {
+        let dir = tempdir().unwrap();
+        let data_home = dir.path();
+        let ws = "ws-ext-att";
+
+        let png = sample_png_bytes();
+        let png_url = format!("data:image/png;base64,{}", base64_encode(&png));
+        let valid_png = json!({
+            "id": "a1", "name": "shot.png", "mimeType": "image/png",
+            "size": png.len(), "kind": "image", "dataUrl": png_url,
+        });
+        let text_att = json!({
+            "id": "a2", "name": "notes.md", "mimeType": "text/markdown",
+            "size": 11, "kind": "text", "text": "hello world",
+        });
+
+        // 1. Valid PNG + text succeeds.
+        let prepared = validate_external_input_attachments(
+            RuntimeKind::Acp,
+            data_home,
+            ws,
+            Some(&[valid_png.clone(), text_att]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.images.len(), 1);
+        assert_eq!(prepared.images[0].mime_type, "image/png");
+        assert_eq!(
+            prepared.text_blocks,
+            vec!["[Attached file: notes.md]\nhello world"]
+        );
+
+        // 2. Tampered PNG magic bytes rejected.
+        let fake_png = json!({
+            "id": "bad1", "name": "fake.png", "mimeType": "image/png",
+            "size": 10, "kind": "image",
+            "dataUrl": format!("data:image/png;base64,{}", base64_encode(b"not a png!")),
+        });
+        assert_eq!(
+            validate_external_input_attachments(
+                RuntimeKind::Codex,
+                data_home,
+                ws,
+                Some(&[fake_png]),
+                &[]
+            )
+            .unwrap_err()
+            .code,
+            "CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"
+        );
+
+        // 3. SVG rejected.
+        let svg = json!({
+            "id": "bad2", "name": "x.svg", "mimeType": "image/svg+xml",
+            "size": 11, "kind": "image",
+            "dataUrl": format!("data:image/svg+xml;base64,{}", base64_encode(b"<svg></svg>")),
+        });
+        assert_eq!(
+            validate_external_input_attachments(RuntimeKind::Acp, data_home, ws, Some(&[svg]), &[])
+                .unwrap_err()
+                .code,
+            "CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED"
+        );
+
+        // 4. Unsupported binary attachment & attachment_refs rejected.
+        let bin = json!({
+            "id": "bad3", "name": "archive.zip", "mimeType": "application/zip",
+            "size": 128, "kind": "unsupported",
+        });
+        assert_eq!(
+            validate_external_input_attachments(RuntimeKind::Acp, data_home, ws, Some(&[bin]), &[])
+                .unwrap_err()
+                .code,
+            "CONVERSATION_ATTACHMENT_UNSUPPORTED"
+        );
+        assert_eq!(
+            validate_external_input_attachments(
+                RuntimeKind::Codex,
+                data_home,
+                ws,
+                None,
+                &["ref-1".into()]
+            )
+            .unwrap_err()
+            .code,
+            "CONVERSATION_ATTACHMENT_UNSUPPORTED"
+        );
+
+        // 5. >8 images rejected.
+        let nine: Vec<Value> = (0..9).map(|_| valid_png.clone()).collect();
+        assert_eq!(
+            validate_external_input_attachments(RuntimeKind::Acp, data_home, ws, Some(&nine), &[])
+                .unwrap_err()
+                .code,
+            "CONVERSATION_ATTACHMENT_TOO_LARGE"
+        );
+
+        // 6. Per-image limit: 6 MiB rejected on ClaudeCode (>5 MiB) but accepted on ACP/Codex (<=10 MiB).
+        let mut six_mib = sample_png_bytes();
+        six_mib.resize(6 * 1024 * 1024, 0x33);
+        let six_mib_att = json!({
+            "id": "big6", "name": "big.png", "mimeType": "image/png",
+            "size": six_mib.len(), "kind": "image",
+            "dataUrl": format!("data:image/png;base64,{}", base64_encode(&six_mib)),
+        });
+        assert_eq!(
+            validate_external_input_attachments(
+                RuntimeKind::ClaudeCode,
+                data_home,
+                ws,
+                Some(std::slice::from_ref(&six_mib_att)),
+                &[],
+            )
+            .unwrap_err()
+            .code,
+            "CONVERSATION_ATTACHMENT_TOO_LARGE"
+        );
+        assert!(
+            validate_external_input_attachments(
+                RuntimeKind::Acp,
+                data_home,
+                ws,
+                Some(std::slice::from_ref(&six_mib_att)),
+                &[],
+            )
+            .is_ok()
+        );
+
+        // 7. Total >16 MiB (3 x 6 MiB = 18 MiB) rejected on ACP.
+        assert_eq!(
+            validate_external_input_attachments(
+                RuntimeKind::Acp,
+                data_home,
+                ws,
+                Some(&[six_mib_att.clone(), six_mib_att.clone(), six_mib_att]),
+                &[],
+            )
+            .unwrap_err()
+            .code,
+            "CONVERSATION_ATTACHMENT_TOO_LARGE"
+        );
+
+        // 8. Handoff placeholder omits base64/blobDigest/filePath and sanitizes filenames.
+        let summary = summarize_attachments_for_handoff(&[
+            json!({
+                "kind": "image",
+                "name": "evil\n[name].png",
+                "mimeType": "image/png",
+                "dataUrl": png_url,
+                "blobDigest": "deadbeef",
+                "filePath": "/Users/secret/.peer-agent/x.png",
+            }),
+            json!({ "kind": "text", "name": "spec.txt" }),
+        ])
+        .unwrap();
+        assert!(summary.contains("[attached image: evilname.png, image/png]"));
+        assert!(summary.contains("[attached file: spec.txt]"));
+        assert!(!summary.contains("base64"));
+        assert!(!summary.contains("deadbeef"));
+        assert!(!summary.contains("/Users/secret"));
     }
 }

@@ -5,7 +5,7 @@ export type * from './computer-use.ts';
 export type * from './group-chat.ts';
 export type * from './routine.ts';
 export type * from './persistent-workspace.ts';
-export { isGlobalBotProfile } from './project.ts';
+export { isGlobalBotProfile, resolveRuntimeImageInputSupport } from './project.ts';
 export { BOT_CONTEXT_BOUNDARY_KIND } from './project.ts';
 export type { NewBotConversationResult, EnsureGlobalBotResult, GlobalBotErrorCode, GlobalBotPreferences, GlobalBotPreferencesResult, GlobalBotPreferencesUpdate, GlobalBotRpc, GlobalBotRpcFailure, GlobalBotRpcNotifications } from './project.ts';
 export type { BotTeam, BotTeams, BotTeamsResult, UpdateBotTeams, BotTeamsRpc, BotTeamsNotifications } from './workspace.ts';

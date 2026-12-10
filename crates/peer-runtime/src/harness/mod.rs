@@ -31,8 +31,16 @@ mod driver;
 mod instance;
 pub use instance::{
     AdmittedCodexLaunch, admit_acp_instance, admit_claude_instance, admit_codex_instance,
-    admit_direct_instance, admit_worker_instance, discovered_instances, probe_instance,
+    admit_direct_instance, admit_direct_instance_with_probe, admit_worker_instance,
+    cached_image_input_support, discovered_instances, probe_instance, record_image_input_support,
     validate_binary_override,
+};
+mod media;
+pub use media::{
+    EXTERNAL_MAX_IMAGE_BYTES_CLAUDE, EXTERNAL_MAX_IMAGE_BYTES_DEFAULT, EXTERNAL_MAX_IMAGE_COUNT,
+    EXTERNAL_MAX_TOTAL_IMAGE_BYTES, ExternalImageAttachment, MULTIMODAL_FRAME_LIMIT,
+    MULTIMODAL_WRITE_TIMEOUT, image_ext_for_external_mime, is_supported_external_image_mime,
+    matches_image_magic, max_external_image_bytes,
 };
 mod permissions;
 pub use permissions::{
@@ -220,6 +228,7 @@ impl PeerBuiltinHarness {
                 supports_cancel: true,
                 supports_pre_dispatch_round_limit: true,
                 supports_process_tree_containment: true,
+                supports_image_input: Some(true),
                 quota_source: QuotaSource::Combined,
                 models: Vec::new(),
                 efforts: Vec::new(),

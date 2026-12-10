@@ -5,12 +5,14 @@ use peer_protocol::{
     ConversationDispatchPhase,
     runtime_harness::{
         ContextHandoffPack, ConversationHandoffOrigin, LockedConversationRuntime, RuntimeBinding,
-        RuntimeFrozenIdentity, RuntimeKind,
+        RuntimeFrozenIdentity, RuntimeKind, resolve_image_input_support,
     },
 };
 use peer_runtime::{
     context_handoff::{admits_handoff_text, build_context_handoff},
-    harness::admit_direct_instance,
+    harness::{
+        admit_direct_instance, admit_direct_instance_with_probe, cached_image_input_support,
+    },
     model_catalog::{RoutedRoleTarget, resolve_role_target},
 };
 use peer_store::HistorySnapshot;
@@ -420,12 +422,22 @@ impl NativeProjectHost {
                     RuntimeState::Empty => {
                         let candidate: Option<RuntimeBinding> =
                             serde_json::from_value(meta["runtimeCandidate"].clone()).ok();
-                        let selection = self.new_direct_runtime(
+                        let explicit = requested.or(candidate.as_ref());
+                        let mut selection = self.new_direct_runtime(
                             &profile,
-                            requested.or(candidate.as_ref()),
-                            row.attachments.as_ref().is_none_or(Vec::is_empty)
-                                && row.attachment_refs.is_empty(),
+                            explicit,
+                            self.row_allows_default_external(&profile, row),
                         )?;
+                        if explicit.is_none()
+                            && profile.runtime_binding.is_none()
+                            && selection.instance.kind() != RuntimeKind::Peer
+                            && row.attachments.as_ref().is_some_and(|items| {
+                                items.iter().any(|item| item["kind"] == "image")
+                            })
+                            && cached_image_input_support(&selection.instance) == Some(false)
+                        {
+                            selection = self.new_direct_runtime(&profile, None, false)?;
+                        }
                         self.check_direct_input(&profile, &selection, row, probe_external)?;
                         let selection = selection.persist_discovered(&self.data_home)?;
                         let next_lock =
@@ -475,6 +487,20 @@ impl NativeProjectHost {
             .map_err(|error| ProjectError::code(error.code))
     }
 
+    fn row_allows_default_external(&self, profile: &BotProfile, row: &ProjectInput) -> bool {
+        if row.attachments.as_ref().is_none_or(Vec::is_empty) && row.attachment_refs.is_empty() {
+            return true;
+        }
+        crate::attachments::validate_external_input_attachments(
+            RuntimeKind::Acp,
+            &self.data_home,
+            &profile.workspace_id,
+            row.attachments.as_deref(),
+            &row.attachment_refs,
+        )
+        .is_ok()
+    }
+
     fn check_direct_input(
         &self,
         profile: &BotProfile,
@@ -483,22 +509,35 @@ impl NativeProjectHost {
         probe_external: bool,
     ) -> Result<(), ProjectError> {
         self.check_direct_target(profile, selection)?;
-        if selection.instance.kind() == RuntimeKind::Peer {
+        let kind = selection.instance.kind();
+        if kind == RuntimeKind::Peer {
             return Ok(());
         }
-        if row
-            .attachments
-            .as_ref()
-            .is_some_and(|items| !items.is_empty())
-            || !row.attachment_refs.is_empty()
-        {
-            return Err(ProjectError::code("runtime_attachment_unsupported"));
-        }
+        let prepared = crate::attachments::validate_external_input_attachments(
+            kind,
+            &self.data_home,
+            &profile.workspace_id,
+            row.attachments.as_deref(),
+            &row.attachment_refs,
+        )?;
+        let has_images = !prepared.images.is_empty();
         if probe_external {
-            self.admit_external_target(profile, selection)
+            let probe = self
+                .admit_external_target_with_probe(profile, selection)
                 .map_err(|error| {
                     ProjectError::new("CONVERSATION_RUNTIME_REJECTED", error.detail)
                 })?;
+            if has_images
+                && resolve_image_input_support(
+                    kind,
+                    probe.observed.capabilities.as_ref(),
+                    &probe.routing_models,
+                ) == Some(false)
+            {
+                return Err(ProjectError::code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"));
+            }
+        } else if has_images && cached_image_input_support(&selection.instance) == Some(false) {
+            return Err(ProjectError::code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"));
         }
         Ok(())
     }
@@ -636,6 +675,28 @@ impl NativeProjectHost {
         }
         Ok(())
     }
+
+    fn admit_external_target_with_probe(
+        &self,
+        profile: &BotProfile,
+        runtime: &DirectRuntimeSelection,
+    ) -> Result<peer_protocol::runtime_manifest::RuntimeInstanceProbeResult, ProjectError> {
+        let executor = tokio::runtime::Handle::try_current()
+            .map_err(|_| ProjectError::code("runtime_admission_unavailable"))?;
+        let probe = executor
+            .block_on(admit_direct_instance_with_probe(
+                &runtime.instance,
+                &runtime.binding,
+            ))
+            .map_err(|denied| ProjectError::new("HANDOFF_TARGET_UNAVAILABLE", denied.code))?;
+        if runtime.instance.kind() != RuntimeKind::Peer {
+            let access = crate::verifier::delegated_access(&self.data_home, &profile.workspace_id)?;
+            access
+                .snapshot()
+                .map_err(|error| ProjectError::code(error.0))?;
+        }
+        Ok(probe)
+    }
 }
 
 pub(crate) fn thread_target(profile: &BotProfile, id: &str) -> ConversationThreadTarget {
@@ -676,26 +737,41 @@ impl HandoffFacts {
                 _ => {}
             }
         }
-        let Some(text) = row["content"]
-            .as_str()
-            .filter(|text| admits_handoff_text(text))
-        else {
-            return;
-        };
-        // Only authored public message bodies enter the handoff. Never copy
-        // attachments, raw tool results, session IDs or approval metadata.
-        if is_user_conversation_input(row) && row["kind"] == "user_input" {
-            self.goal = text
+        let raw_text = row["content"].as_str().unwrap_or("");
+        // Only authored public message bodies and sanitized attachment metadata enter
+        // the handoff. Never copy base64 data URLs, blob digests, filesystem paths,
+        // raw tool results, session IDs or approval metadata.
+        let owned_text: String;
+        let text: &str = if is_user_conversation_input(row) && row["kind"] == "user_input" {
+            let attachment_summary = row["attachments"]
+                .as_array()
+                .and_then(|atts| crate::attachments::summarize_attachments_for_handoff(atts));
+            let combined = match (raw_text.trim().is_empty(), attachment_summary) {
+                (false, Some(summary)) => format!("{raw_text} {summary}"),
+                (true, Some(summary)) => summary,
+                (false, None) => raw_text.to_owned(),
+                (true, None) => return,
+            };
+            if !admits_handoff_text(&combined) {
+                return;
+            }
+            owned_text = combined;
+            self.goal = owned_text
                 .lines()
                 .find(|line| !line.trim().is_empty())
-                .unwrap_or(text)
+                .unwrap_or(&owned_text)
                 .to_owned();
-            self.push_recent("User", text);
+            self.push_recent("User", &owned_text);
+            &owned_text
         } else if row["role"] == "assistant" && row["kind"] == "agent_reply" {
-            self.push_recent("Assistant", text);
+            if !admits_handoff_text(raw_text) {
+                return;
+            }
+            self.push_recent("Assistant", raw_text);
+            raw_text
         } else {
             return;
-        }
+        };
         for line in text.lines().map(str::trim) {
             if let Some(decision) = ["Decision: ", "决定：", "约定："]
                 .iter()
@@ -2857,5 +2933,177 @@ mod tests {
                 .prompt
                 .ends_with("Fix the edge case Antigravity found.")
         );
+    }
+
+    #[test]
+    fn item329_external_image_admission_no_orphan_blobs_empty_thread_and_handoff_placeholders() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let (dir, _ws_dir, host, profile) = bind();
+        let workspace = profile.workspace_id.clone();
+        let codex_binding = install(dir.path(), None);
+        let store = RuntimeInstanceStore::new(dir.path());
+        for (manifest_id, instance_id) in [
+            ("antigravity_acp", "antigravity-acp-default"),
+            ("claude_code", "claude-code-default"),
+        ] {
+            let mut settings = preset(ManifestCatalog::get(manifest_id).unwrap()).settings;
+            settings.instance_id = instance_id.into();
+            store
+                .upsert(RuntimeInstanceUpsertInput {
+                    expected_revision: Some(store.list().unwrap().revision),
+                    instance: settings,
+                })
+                .unwrap();
+        }
+        let acp_binding = RuntimeBinding {
+            kind: RuntimeKind::Acp,
+            instance_id: Some("antigravity-acp-default".into()),
+            acp_product_id: Some("antigravity_acp".into()),
+            ..RuntimeBinding::default()
+        };
+        let claude_binding = RuntimeBinding {
+            kind: RuntimeKind::ClaudeCode,
+            instance_id: Some("claude-code-default".into()),
+            ..RuntimeBinding::default()
+        };
+
+        let mut large_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        large_png.resize(
+            crate::attachments::INLINE_IMAGE_THRESHOLD_BYTES + 2048,
+            0x7A,
+        );
+        let large_png_url = format!("data:image/png;base64,{}", STANDARD.encode(&large_png));
+        let valid_large_image = json!({
+            "id": "img-large",
+            "name": "screenshot.png",
+            "mimeType": "image/png",
+            "size": large_png.len(),
+            "kind": "image",
+            "dataUrl": large_png_url,
+        });
+        let fake_large_png = json!({
+            "id": "img-bad",
+            "name": "tampered.png",
+            "mimeType": "image/png",
+            "size": 40_000,
+            "kind": "image",
+            "dataUrl": format!("data:image/png;base64,{}", STANDARD.encode(vec![0x41u8; 40_000])),
+        });
+
+        let blob_dir = dir
+            .path()
+            .join("project-runtime")
+            .join(&workspace)
+            .join("attachment-blobs");
+
+        // 1. Rejected external input (tampered PNG magic) MUST leave zero orphan blobs on disk.
+        let mut bad_req = input(&workspace, "bad-img-1", "?");
+        bad_req.attachments = vec![fake_large_png];
+        let err = host
+            .submit_user_input_with_runtime(&bad_req, Some(&acp_binding))
+            .unwrap_err();
+        assert_eq!(err.code, "CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED");
+        assert!(
+            !blob_dir.exists() || std::fs::read_dir(&blob_dir).unwrap().next().is_none(),
+            "rejected submission must not leave orphan blobs"
+        );
+
+        // 2. Cached Some(false) ACP engine rejects images with CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED and leaves no orphan blob.
+        let acp_selection =
+            DirectRuntimeSelection::resolve_or_discovered(dir.path(), &acp_binding).unwrap();
+        peer_runtime::harness::record_image_input_support(&acp_selection.instance, Some(false));
+        let mut denied_req = input(&workspace, "denied-img-1", "?");
+        denied_req.attachments = vec![valid_large_image.clone()];
+        let err = host
+            .submit_user_input_with_runtime(&denied_req, Some(&acp_binding))
+            .unwrap_err();
+        assert_eq!(err.code, "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
+        assert!(
+            !blob_dir.exists() || std::fs::read_dir(&blob_dir).unwrap().next().is_none(),
+            "image-unsupported rejection must not leave orphan blobs"
+        );
+
+        // 3. Image-capable ACP, Codex, and ClaudeCode engines all accept valid images.
+        peer_runtime::harness::record_image_input_support(&acp_selection.instance, Some(true));
+        let mut ok_acp = input(&workspace, "ok-img-acp", "?");
+        ok_acp.attachments = vec![valid_large_image.clone()];
+        let accepted_acp = host
+            .submit_user_input_with_runtime(&ok_acp, Some(&acp_binding))
+            .unwrap();
+        assert_eq!(
+            accepted_acp.locked_runtime.as_ref().unwrap().kind,
+            RuntimeKind::Acp
+        );
+        assert!(blob_dir.exists() && std::fs::read_dir(&blob_dir).unwrap().next().is_some());
+
+        let mut ok_codex = input(&workspace, "ok-img-codex", "look");
+        ok_codex.attachments = vec![valid_large_image.clone()];
+        let accepted_codex = host
+            .submit_user_input_with_runtime(&ok_codex, Some(&codex_binding))
+            .unwrap();
+        assert_eq!(
+            accepted_codex.locked_runtime.as_ref().unwrap().kind,
+            RuntimeKind::Codex
+        );
+
+        let mut ok_claude = input(&workspace, "ok-img-claude", "");
+        ok_claude.attachments = vec![valid_large_image.clone()];
+        let accepted_claude = host
+            .submit_user_input_with_runtime(&ok_claude, Some(&claude_binding))
+            .unwrap();
+        assert_eq!(
+            accepted_claude.locked_runtime.as_ref().unwrap().kind,
+            RuntimeKind::ClaudeCode
+        );
+
+        // 4. RuntimeState::Empty with default external runtime MUST NOT silently downgrade to Peer.
+        let (dir2, _ws_dir2, host2, profile2) = bind();
+        let _codex2 = install(dir2.path(), None);
+        let store2 = RuntimeInstanceStore::new(dir2.path());
+        let snapshot2 = store2.list().unwrap();
+        store2
+            .set_default("codex-default", snapshot2.revision)
+            .unwrap();
+        let mut first_img_turn = input(
+            &profile2.workspace_id,
+            "empty-default-codex",
+            "first turn with screenshot",
+        );
+        first_img_turn.attachments = vec![valid_large_image.clone()];
+        let routed = host2
+            .submit_user_input_with_runtime(&first_img_turn, None)
+            .unwrap();
+        assert_eq!(
+            routed.locked_runtime.as_ref().unwrap().kind,
+            RuntimeKind::Codex,
+            "default external engine supporting images must not downgrade to peer-builtin"
+        );
+
+        // 5. HandoffFacts::observe preserves [attached image: ...] for image+text and image-only turns without leaking base64.
+        let mut facts = HandoffFacts::default();
+        facts.observe(&json!({
+            "role": "user",
+            "kind": "user_input",
+            "content": "Why is this grey?",
+            "attachments": [valid_large_image],
+        }));
+        facts.observe(&json!({
+            "role": "user",
+            "kind": "user_input",
+            "content": "",
+            "attachments": [{
+                "kind": "image",
+                "name": "only-shot.png",
+                "mimeType": "image/png",
+                "dataUrl": large_png_url,
+            }],
+        }));
+        let joined = facts.recent.iter().cloned().collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("Why is this grey? [attached image: screenshot.png, image/png]"));
+        assert!(joined.contains("[attached image: only-shot.png, image/png]"));
+        assert!(!joined.contains("base64"));
+        assert!(!joined.contains("iVBOR"));
+        assert_eq!(facts.goal, "[attached image: only-shot.png, image/png]");
     }
 }

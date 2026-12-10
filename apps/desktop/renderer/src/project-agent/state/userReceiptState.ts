@@ -21,6 +21,12 @@ export function rejectionLabelKey(code?: string): TranslationKey {
     return 'projectAgent.chat.inputRejectedResourceFeedback';
   }
   if (code === 'NOT_FOUND' || code === 'WORKSPACE_NOT_FOUND') return 'projectAgent.chat.inputRejectedTargetUnavailable';
+  if (code === 'CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED') return 'projectAgent.chat.inputRejectedImageUnsupported';
+  if (code === 'CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED') return 'projectAgent.chat.inputRejectedAttachmentMimeUnsupported';
+  if (code === 'CONVERSATION_ATTACHMENT_TOO_LARGE') return 'projectAgent.chat.inputRejectedAttachmentTooLarge';
+  if (code === 'CONVERSATION_ATTACHMENT_UNSUPPORTED' || code === 'RUNTIME_ATTACHMENT_UNSUPPORTED') {
+    return 'projectAgent.chat.inputRejectedAttachmentUnsupported';
+  }
   return 'projectAgent.chat.inputRejected';
 }
 

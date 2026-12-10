@@ -392,11 +392,30 @@ impl ManagedCli {
     }
 
     pub(super) async fn send(&mut self, value: &serde_json::Value) -> io::Result<()> {
+        self.send_bounded(value, 1024 * 1024).await
+    }
+
+    pub(super) async fn send_with_limit(
+        &mut self,
+        value: &serde_json::Value,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        tokio::time::timeout(timeout, self.send_bounded(value, max_bytes))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "runtime request timed out"))?
+    }
+
+    async fn send_bounded(
+        &mut self,
+        value: &serde_json::Value,
+        max_bytes: usize,
+    ) -> io::Result<()> {
         if value["method"] == "model/list" {
             self.probing_catalog = PROBE_CATALOG_TIMEOUT.try_with(|_| ()).is_ok();
         }
         let mut bytes = serde_json::to_vec(value)?;
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() > max_bytes {
             return Err(io::Error::other("oversize runtime request"));
         }
         bytes.push(b'\n');

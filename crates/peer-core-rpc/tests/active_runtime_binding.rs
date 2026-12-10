@@ -213,3 +213,152 @@ async fn project_bot_list_and_get_return_the_live_thread_engine() {
     drop(client);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn submit_input_passes_through_specific_attachment_rejection_codes_without_collapsing() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws_path = dir.path().join("ws-att-rpc");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws_path).unwrap();
+
+    let rt_store = peer_runtime::manifest::RuntimeInstanceStore::new(&home);
+    let mut codex_settings = peer_runtime::manifest::preset(
+        peer_runtime::manifest::ManifestCatalog::get("codex").unwrap(),
+    )
+    .settings;
+    codex_settings.instance_id = "codex-default".into();
+    let upserted = rt_store
+        .upsert(
+            peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput {
+                expected_revision: Some(rt_store.list().unwrap().revision),
+                instance: codex_settings,
+            },
+        )
+        .unwrap();
+
+    let (mut client, server) = spawn(&home).await;
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({
+                "workspacePath": ws_path.to_string_lossy(),
+                "displayName": "Attachment RPC Bot",
+                "startFamiliarize": false,
+            }),
+        )
+        .await["result"]
+        .clone();
+    assert_eq!(created["ok"], true, "{created}");
+    let workspace_id = created["profile"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conv_id = created["profile"]["agentConversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let at = "2026-12-10T00:00:00Z";
+    patch(&home, &conv_id, |row| {
+        row["lockedRuntime"] = json!({
+            "kind": "codex",
+            "instanceId": "codex-default",
+            "manifestId": "codex",
+            "accountScopeFingerprint": "abc",
+            "lockedAt": at
+        });
+    });
+
+    // 1. Tampered PNG magic bytes -> CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED (not INVALID_INPUT)
+    let bad_mime = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": workspace_id,
+                "conversationId": conv_id,
+                "inputId": "rpc-bad-mime",
+                "surface": "desktop",
+                "text": "?",
+                "attachments": [{
+                    "id": "a1",
+                    "name": "fake.png",
+                    "mimeType": "image/png",
+                    "size": 10,
+                    "kind": "image",
+                    "dataUrl": "data:image/png;base64,bm90IGEgcG5nIQ==",
+                }],
+            }),
+        )
+        .await["result"]
+        .clone();
+    assert_eq!(bad_mime["ok"], false, "{bad_mime}");
+    assert_eq!(
+        bad_mime["code"], "CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED",
+        "{bad_mime}"
+    );
+
+    // 2. Unsupported binary attachment -> CONVERSATION_ATTACHMENT_UNSUPPORTED (not INVALID_INPUT)
+    let bad_bin = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": workspace_id,
+                "conversationId": conv_id,
+                "inputId": "rpc-bad-bin",
+                "surface": "desktop",
+                "text": "?",
+                "attachments": [{
+                    "id": "a2",
+                    "name": "archive.zip",
+                    "mimeType": "application/zip",
+                    "size": 128,
+                    "kind": "unsupported",
+                }],
+            }),
+        )
+        .await["result"]
+        .clone();
+    assert_eq!(bad_bin["ok"], false, "{bad_bin}");
+    assert_eq!(
+        bad_bin["code"], "CONVERSATION_ATTACHMENT_UNSUPPORTED",
+        "{bad_bin}"
+    );
+
+    // 3. Engine with cached supportsImageInput=false -> CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED
+    let frozen = peer_runtime::manifest::FrozenRuntimeInstance {
+        revision: upserted.revision,
+        instance: upserted.instance,
+    };
+    peer_runtime::harness::record_image_input_support(&frozen, Some(false));
+    let no_img = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": workspace_id,
+                "conversationId": conv_id,
+                "inputId": "rpc-no-img",
+                "surface": "desktop",
+                "text": "?",
+                "attachments": [{
+                    "id": "a3",
+                    "name": "ok.png",
+                    "mimeType": "image/png",
+                    "size": 16,
+                    "kind": "image",
+                    "dataUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                }],
+            }),
+        )
+        .await["result"]
+        .clone();
+    peer_runtime::harness::record_image_input_support(&frozen, Some(true));
+    assert_eq!(no_img["ok"], false, "{no_img}");
+    assert_eq!(
+        no_img["code"], "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED",
+        "{no_img}"
+    );
+
+    let _ = client.call("core.shutdown", json!({})).await;
+    drop(client);
+    server.await.unwrap().unwrap();
+}

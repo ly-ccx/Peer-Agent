@@ -142,9 +142,33 @@ export interface RuntimeCapabilities {
   readonly supportsCancel: boolean;
   readonly supportsPreDispatchRoundLimit: boolean;
   readonly supportsProcessTreeContainment: boolean;
+  readonly supportsImageInput?: boolean;
   readonly quotaSource: 'subscription' | 'api_ledger' | 'log' | 'combined';
   readonly models: readonly string[];
   readonly efforts: readonly string[];
+}
+
+/**
+ * Three-state resolution of whether a runtime supports native image attachments.
+ * Mirrors `peer_protocol::runtime_harness::resolve_image_input_support`:
+ * - `true` / `false`: observed capability or safe kind default.
+ * - `undefined`: unrefreshed legacy ACP cache without vision-marked models.
+ */
+export function resolveRuntimeImageInputSupport(
+  kind: RuntimeKind,
+  capabilities?: Pick<RuntimeCapabilities, 'supportsImageInput'> | null,
+  routingModels?: readonly { readonly supportsVision?: boolean }[] | null,
+): boolean | undefined {
+  if (typeof capabilities?.supportsImageInput === 'boolean') {
+    return capabilities.supportsImageInput;
+  }
+  if (kind === 'peer' || kind === 'codex' || kind === 'claude_code') {
+    return true;
+  }
+  if (routingModels?.some((model) => model.supportsVision === true)) {
+    return true;
+  }
+  return undefined;
 }
 
 export interface RuntimeProbeResult {

@@ -31,6 +31,7 @@ export function BotComposer({
   stopping = false,
   onStop,
   modelControls,
+  imageUnsupportedHint = null,
   permissionControls,
   branchPill,
   modelUpdating = false,
@@ -63,6 +64,7 @@ export function BotComposer({
   readonly stopping?: boolean;
   readonly onStop?: () => void;
   readonly modelControls?: ReactNode;
+  readonly imageUnsupportedHint?: string | null;
   readonly branchPill?: ReactNode;
   readonly permissionControls?: (onSavingChange: (saving: boolean) => void) => ReactNode;
   readonly modelUpdating?: boolean;
@@ -187,6 +189,9 @@ export function BotComposer({
         textareaRef.current?.focus();
       }} />
       {uploads.attachments.length ? <BotAttachments attachments={uploads.attachments} i18n={i18n} onRemove={uploads.remove} /> : null}
+      {imageUnsupportedHint && uploads.attachments.some((item) => item.kind === 'image') ? (
+        <p className="bot-attachment-warning" role="status">{imageUnsupportedHint}</p>
+      ) : null}
       {dragging ? <span className="bot-file-drop-hint" aria-hidden="true">{i18n.t('projectAgent.chat.dropAttachments')}</span> : null}
       <div className="composer-input-field">
         <textarea

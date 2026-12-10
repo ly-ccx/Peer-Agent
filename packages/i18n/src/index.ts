@@ -850,6 +850,11 @@ export type TranslationKey =
   | 'projectAgent.chat.inputRejectedQuestionClosed'
   | 'projectAgent.chat.inputRejectedResourceFeedback'
   | 'projectAgent.chat.inputRejectedTargetUnavailable'
+  | 'projectAgent.chat.inputRejectedImageUnsupported'
+  | 'projectAgent.chat.inputRejectedAttachmentMimeUnsupported'
+  | 'projectAgent.chat.inputRejectedAttachmentTooLarge'
+  | 'projectAgent.chat.inputRejectedAttachmentUnsupported'
+  | 'projectAgent.chat.composerImageUnsupportedHint'
   | 'projectAgent.chat.inputDeliveryIssue'
   | 'projectAgent.chat.planDecisionRecord'
   | 'projectAgent.chat.decisionUpdating'
@@ -3145,6 +3150,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.inputRejectedQuestionClosed': '原问题已关闭，未发送。',
     'projectAgent.chat.inputRejectedResourceFeedback': '引用的资源已失效，未发送。',
     'projectAgent.chat.inputRejectedTargetUnavailable': '目标会话不可用，未发送。',
+    'projectAgent.chat.inputRejectedImageUnsupported': '当前引擎不支持图片附件，可切换至支持图片的引擎或移除图片后重发。',
+    'projectAgent.chat.inputRejectedAttachmentMimeUnsupported': '当前引擎仅支持 PNG / JPG / WebP / GIF 图片，请转换格式或切换至 Peer Core 后重发。',
+    'projectAgent.chat.inputRejectedAttachmentTooLarge': '图片体积或数量超出当前引擎限制，请压缩图片或减少张数后重发。',
+    'projectAgent.chat.inputRejectedAttachmentUnsupported': '当前引擎暂不支持此类附件，请移除后重发或切换至 Peer Core。',
+    'projectAgent.chat.composerImageUnsupportedHint': '当前引擎不支持图片附件，可在底部切换至支持图片的引擎，或移除图片后再发送。',
     'projectAgent.chat.inputDeliveryIssue': '输入已收到，后续交接未完成。请回原任务处理。',
     'projectAgent.chat.planDecisionRecord': '计划决定记录',
     'projectAgent.chat.decisionUpdating': '决定已提交，正在读取当前状态…',
@@ -5133,6 +5143,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.inputRejectedQuestionClosed': 'The original question is closed; message was not sent.',
     'projectAgent.chat.inputRejectedResourceFeedback': 'Referenced resources are no longer valid; message was not sent.',
     'projectAgent.chat.inputRejectedTargetUnavailable': 'Target conversation is unavailable; message was not sent.',
+    'projectAgent.chat.inputRejectedImageUnsupported': 'This engine does not support image attachments. Switch to an engine that supports images or remove the image and resend.',
+    'projectAgent.chat.inputRejectedAttachmentMimeUnsupported': 'This engine only supports PNG, JPG, WebP, or GIF images. Convert the image or switch to Peer Core and resend.',
+    'projectAgent.chat.inputRejectedAttachmentTooLarge': 'The image size or count exceeds this engine\'s limit. Compress the image or send fewer images.',
+    'projectAgent.chat.inputRejectedAttachmentUnsupported': 'This engine does not support this attachment type. Remove it or switch to Peer Core and resend.',
+    'projectAgent.chat.composerImageUnsupportedHint': 'This engine does not support image attachments. Switch to an engine that supports images below, or remove the image to send.',
     'projectAgent.chat.inputDeliveryIssue': 'Input received; the subsequent handoff needs attention in the original task.',
     'projectAgent.chat.planDecisionRecord': 'Plan decision record',
     'projectAgent.chat.decisionUpdating': 'Decision submitted. Reading the current state…',

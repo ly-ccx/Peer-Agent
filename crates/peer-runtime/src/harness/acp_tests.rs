@@ -99,7 +99,7 @@ async fn duplex_approval_and_isolated_denial() {
         assert_eq!(driver.agent_version().as_deref(), Some("2.4.5"));
         driver.open(None, None, None).await.unwrap();
         driver
-            .start(identity("first"), transcript(), input)
+            .start(identity("first"), transcript(), input, &[])
             .await
             .unwrap();
         assert!(
@@ -155,7 +155,7 @@ async fn stop_and_timeout_contain_tree_and_cold_load_ignores_replay() {
         let mut driver = connect(&root).await;
         driver.open(session.as_deref(), None, None).await.unwrap();
         driver
-            .start(identity(mode), transcript(), mode)
+            .start(identity(mode), transcript(), mode, &[])
             .await
             .unwrap();
         if mode == "disconnect" {
@@ -427,4 +427,187 @@ async fn catalog_close_does_not_wait_out_a_silent_agent() {
     assert!(catalog.models.is_empty());
     assert!(started.elapsed() < Duration::from_secs(3));
     driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_multimodal_prompt_sends_image_blocks_supports_image_only_large_frames_and_rejects_unsupported()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let capture = root.join("captured-prompts.jsonl");
+    let script = root.join("acp-image-mock");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+image_cap = sys.argv[1] == "image-ok"
+capture_path = {capture:?}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "mock-acp", "version": "1.0.0"}},
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "promptCapabilities": {{"image": image_cap, "audio": False, "embeddedContext": False}},
+                }},
+            }},
+        }}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "sess-img"}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        with open(capture_path, "a") as f:
+            f.write(json.dumps(msg["params"]) + "\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "sess-img",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ok"}}}},
+            }},
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"stopReason": "end_turn"}},
+        }}) + "\n")
+        sys.stdout.flush()
+"#,
+            capture = capture.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let manifest = crate::manifest::ManifestCatalog::get("opencode").unwrap();
+    let cid = conversation(&root);
+    let transcript = || HarnessTranscript::new(&root, &cid, "bot", None, HarnessRole::Direct);
+
+    // 1. Engine with image=true: >1 MiB image+text AND image-only turn.
+    let mut driver = GenericAcpClientDriver::connect(
+        manifest,
+        &fixture_launch(&script),
+        &["image-ok"],
+        &root,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        driver.capabilities(manifest, true).supports_image_input,
+        Some(true)
+    );
+    driver.open(None, None, None).await.unwrap();
+
+    let mut large_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    large_png.resize(1_200_000, 0x5Au8); // >1 MiB raw (>1.6 MiB base64 JSON frame)
+    let large_img = crate::harness::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: large_png,
+        name: Some("big.png".into()),
+    };
+    driver
+        .start(
+            identity("img-text"),
+            transcript(),
+            "inspect this",
+            std::slice::from_ref(&large_img),
+        )
+        .await
+        .unwrap();
+    while !matches!(driver.next().await.unwrap(), AcpEvent::Completed { .. }) {}
+
+    let small_img = crate::harness::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+        name: Some("only.png".into()),
+    };
+    driver
+        .start(
+            identity("img-only"),
+            transcript(),
+            "   ",
+            std::slice::from_ref(&small_img),
+        )
+        .await
+        .unwrap();
+    while !matches!(driver.next().await.unwrap(), AcpEvent::Completed { .. }) {}
+
+    // 2. Oversize frame (>24 MiB encoded) is rejected cleanly.
+    let mut huge_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    huge_png.resize(19 * 1024 * 1024, 0x11u8); // ~25.3 MiB base64 > 24 MiB frame cap
+    let huge_img = crate::harness::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: huge_png,
+        name: Some("huge.png".into()),
+    };
+    let err = driver
+        .start(identity("img-huge"), transcript(), "too big", &[huge_img])
+        .await
+        .unwrap_err();
+    assert_eq!(err, "CONVERSATION_ATTACHMENT_TOO_LARGE");
+    driver.stop().await.unwrap();
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    // Turn 1: image + text
+    let p1 = lines[0]["prompt"].as_array().unwrap();
+    assert_eq!(p1.len(), 2);
+    assert_eq!(p1[0]["type"], "image");
+    assert_eq!(p1[0]["mimeType"], "image/png");
+    assert_eq!(p1[0]["data"], large_img.base64());
+    assert!(!p1[0]["data"].as_str().unwrap().starts_with("data:"));
+    assert_eq!(
+        p1[1],
+        serde_json::json!({"type": "text", "text": "inspect this"})
+    );
+    // Turn 2: image-only (no empty text block)
+    let p2 = lines[1]["prompt"].as_array().unwrap();
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0]["type"], "image");
+    assert_eq!(p2[0]["data"], small_img.base64());
+
+    // 3. Engine declaring promptCapabilities.image=false rejects images cleanly.
+    let mut no_img_driver = GenericAcpClientDriver::connect(
+        manifest,
+        &fixture_launch(&script),
+        &["image-no"],
+        &root,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        no_img_driver
+            .capabilities(manifest, true)
+            .supports_image_input,
+        Some(false)
+    );
+    no_img_driver.open(None, None, None).await.unwrap();
+    let err = no_img_driver
+        .start(identity("img-denied"), transcript(), "?", &[small_img])
+        .await
+        .unwrap_err();
+    assert_eq!(err, "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
+    no_img_driver.stop().await.unwrap();
 }

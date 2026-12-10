@@ -1,6 +1,6 @@
 //! Ordinary project chat through the selected, frozen Claude account.
 use super::{
-    codex::{MAX_REPLY_BYTES, TurnContent, append_external_summary, is_external_text_input},
+    codex::{MAX_REPLY_BYTES, TurnContent, append_external_summary},
     *,
 };
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
@@ -170,9 +170,13 @@ impl ProjectAgentRunner {
                 }
                 return Err(ProjectError::code("runtime_attempt_effect_unknown"));
             }
-            if !is_external_text_input(input) {
-                return Err(ProjectError::code("runtime_attachment_unsupported"));
-            }
+            let prepared_attachments = crate::attachments::validate_external_input_attachments(
+                RuntimeKind::ClaudeCode,
+                &self.data_home,
+                opts.workspace_id,
+                input.attachments.as_deref(),
+                &input.attachment_refs,
+            )?;
             if !same_instance(&frozen) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
@@ -185,7 +189,10 @@ impl ProjectAgentRunner {
                 same_instance,
                 crate::runtime_binding::ExternalResumeMode::CompletedUuidSession,
             )?;
-            let prompt = external_launch::with_context_note(context_note, prepared.prompt);
+            let prompt = crate::attachments::append_external_text_attachments(
+                external_launch::with_context_note(context_note, prepared.prompt),
+                &prepared_attachments.text_blocks,
+            );
             let resume = prepared
                 .resume_session_id
                 .as_deref()
@@ -254,7 +261,12 @@ impl ProjectAgentRunner {
                     external_launch::admit_external_direct_turn(executor, global_bot, remote_turn);
                 }
                 driver
-                    .start(frozen.clone(), transcript(), &prompt)
+                    .start(
+                        frozen.clone(),
+                        transcript(),
+                        &prompt,
+                        &prepared_attachments.images,
+                    )
                     .await
                     .map_err(ProjectError::code)?;
                 loop {

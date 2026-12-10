@@ -1,6 +1,6 @@
 //! Project direct-chat projection of the ACP wire. The conversation owns
 //! durable session and dispatch receipts independently of process leases.
-use super::codex::{AcpToolRecord, TurnContent, append_external_summary, is_external_text_input};
+use super::codex::{AcpToolRecord, TurnContent, append_external_summary};
 use super::*;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
@@ -156,9 +156,13 @@ impl ProjectAgentRunner {
                 }
                 return Err(ProjectError::code("runtime_attempt_effect_unknown"));
             }
-            if !is_external_text_input(input) {
-                return Err(ProjectError::code("runtime_attachment_unsupported"));
-            }
+            let prepared_attachments = crate::attachments::validate_external_input_attachments(
+                RuntimeKind::Acp,
+                &self.data_home,
+                opts.workspace_id,
+                input.attachments.as_deref(),
+                &input.attachment_refs,
+            )?;
             if previous.as_ref().is_some_and(|identity| !same_instance(identity)) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
@@ -171,7 +175,10 @@ impl ProjectAgentRunner {
                 same_instance,
                 crate::runtime_binding::ExternalResumeMode::DispatchSession,
             )?;
-            let prompt = external_launch::with_context_note(context_note, prepared.prompt);
+            let prompt = crate::attachments::append_external_text_attachments(
+                external_launch::with_context_note(context_note, prepared.prompt),
+                &prepared_attachments.text_blocks,
+            );
             let resume = prepared.resume_session_id;
             let mut lease = tokio::select! {
                 biased;
@@ -179,6 +186,14 @@ impl ProjectAgentRunner {
                 result = AcpLease::acquire(&self.data_home, &workspace, &selection.instance, &selection.binding) => result,
             }.map_err(ProjectError::code)?;
             let driver = lease.driver();
+            let supports_images = driver.supports_image_prompt();
+            peer_runtime::harness::record_image_input_support(
+                &selection.instance,
+                Some(supports_images),
+            );
+            if !prepared_attachments.images.is_empty() && !supports_images {
+                return Err(ProjectError::code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"));
+            }
             let bridge = AcpApprovalBridge::default();
             let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
             let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
@@ -227,7 +242,7 @@ impl ProjectAgentRunner {
                     biased;
                     _ = cancel.cancelled() => return Err("CANCELLED"),
                     _ = &mut revoked => return Err("runtime_authority_changed"),
-                    dispatch = driver.start(frozen.clone(), transcript, &prompt) => dispatch?,
+                    dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
                 }
                 dispatched = true;
                 loop {

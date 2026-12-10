@@ -171,6 +171,7 @@ impl WorkerTransport<'_> {
                     identity: Box::new(episode.identity),
                     transcript: Box::new(episode.transcript),
                     input: episode.prompt.to_owned(),
+                    images: Vec::new(),
                 })
                 .await?;
             loop {
@@ -285,7 +286,7 @@ impl WorkerTransport<'_> {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
-                .start(episode.identity, episode.transcript, episode.prompt)
+                .start(episode.identity, episode.transcript, episode.prompt, &[])
                 .await?;
             loop {
                 match drive_managed_engine(episode.tools, driver.next(episode.cancel)).await? {
@@ -359,7 +360,7 @@ impl WorkerTransport<'_> {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
-                .start(episode.identity, episode.transcript, episode.prompt)
+                .start(episode.identity, episode.transcript, episode.prompt, &[])
                 .await?;
             loop {
                 let event = tokio::select! {
