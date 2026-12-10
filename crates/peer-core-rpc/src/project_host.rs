@@ -1270,7 +1270,11 @@ impl ProjectHostRuntime {
                 .any(|s| s.status == "queued");
             let now_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
             let wake_trial_due = self.host.any_failure_trial_due(workspace_id, now_ms);
-            return !has_new_unread && !has_queued_sessions && !wake_trial_due;
+            let has_pending_wakes = self.host.has_pending_wake_work(workspace_id);
+            return !has_new_unread
+                && !has_queued_sessions
+                && !wake_trial_due
+                && !has_pending_wakes;
         }
         false
     }
@@ -1306,6 +1310,22 @@ impl ProjectHostRuntime {
             paused.remove(workspace_id);
         }
         self.wake_workspace(workspace_id);
+    }
+
+    /// Clear runtime-scoped holds, failure pauses, and model delivery blockers after
+    /// the user switches the conversation's runtime or model.
+    pub fn on_conversation_runtime_changed(self: &Arc<Self>, workspace_id: &str) {
+        self.host.clear_workspace_failure_holds(workspace_id);
+        self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Model]);
+        if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
+            paused.remove(workspace_id);
+        }
+        if self.is_enabled()
+            && (self.host.has_pending_work(workspace_id)
+                || self.host.has_pending_wake_work(workspace_id))
+        {
+            self.wake_workspace(workspace_id);
+        }
     }
 
     pub fn wake_workspace(self: &Arc<Self>, workspace_id: &str) {
@@ -2079,7 +2099,9 @@ impl ProjectHostRuntime {
             };
             return Ok(Some(model));
         }
-        if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref()) {
+        if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref())
+            && delivery.has_pending_execution()
+        {
             match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
                 Ok(Some(selected))
                     if matches!(
@@ -2115,6 +2137,16 @@ impl ProjectHostRuntime {
                     ));
                 }
                 _ => {}
+            }
+        } else if let Some(selected) = self
+            .host
+            .resolve_pending_wake_runtime(workspace, conversation)
+        {
+            if matches!(
+                selected.binding.kind,
+                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+            ) {
+                return Ok(None);
             }
         } else if profile
             .as_ref()

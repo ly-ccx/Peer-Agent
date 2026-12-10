@@ -741,8 +741,8 @@ impl ProjectAgentRunner {
         if err.halts_foreground_tick() {
             ctx.halt_foreground.store(true, Ordering::Relaxed);
         }
-        if !err.counts_toward_provider_circuit() {
-            ctx.skip_circuit.store(true, Ordering::Relaxed);
+        if err.counts_toward_provider_circuit() {
+            ctx.count_circuit.store(true, Ordering::Relaxed);
         }
         if let Ok(mut code) = ctx.provider_code.lock() {
             *code = err.provider_code.map(str::to_owned);
@@ -780,7 +780,7 @@ impl ProjectAgentRunner {
             };
         }
         let reason_for_breaker = display_reason.unwrap_or(code);
-        let count_circuit = !ctx.skip_circuit.swap(false, Ordering::Relaxed);
+        let count_circuit = ctx.count_circuit.swap(false, Ordering::Relaxed);
         let provider_code = ctx
             .provider_code
             .lock()
@@ -908,7 +908,7 @@ struct TurnFailureCtx<'a> {
     failure_card_in_thread: AtomicBool,
     failure_card_write_failed: AtomicBool,
     halt_foreground: AtomicBool,
-    skip_circuit: AtomicBool,
+    count_circuit: AtomicBool,
     provider_code: Mutex<Option<String>>,
     provider_param: Mutex<Option<String>>,
 }
@@ -2914,6 +2914,57 @@ impl ProjectAgentRunner {
             .await
     }
 
+    pub(crate) async fn run_foreground_wake_turn(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        model: Option<&NativeModel>,
+        verifier: Option<&NativeModel>,
+        admission: TurnAdmission<'_>,
+        selection: &crate::host::DirectRuntimeSelection,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        use peer_protocol::runtime_harness::RuntimeKind;
+        if matches!(
+            selection.binding.kind,
+            RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+        ) {
+            let timeout = self
+                .wake_timeout
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(peer_runtime::background_deadline::UNATTENDED_TIMEOUT);
+            let deadline = Arc::new(peer_runtime::background_deadline::BackgroundDeadline::new(
+                cancel, timeout,
+            ));
+            let token = deadline.token().clone();
+            return deadline
+                .run(WAKE_DEADLINE.scope(
+                    Arc::clone(&deadline),
+                    TURN_CONVERSATION.scope(opts.conversation_id.to_owned(), async {
+                        match selection.binding.kind {
+                            RuntimeKind::Codex => {
+                                self.run_codex_turn(opts, selection, admission.retry_turn, &token)
+                                    .await
+                            }
+                            RuntimeKind::ClaudeCode => {
+                                self.run_claude_turn(opts, selection, admission.retry_turn, &token)
+                                    .await
+                            }
+                            RuntimeKind::Acp => {
+                                self.run_acp_turn(opts, selection, admission.retry_turn, &token)
+                                    .await
+                            }
+                            RuntimeKind::Peer => unreachable!(),
+                        }
+                    }),
+                ))
+                .await;
+        }
+        let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
+        self.run_turn_with_verifier(opts, model, verifier, admission, cancel)
+            .await
+    }
+
     async fn run_thread_turn(
         &self,
         opts: &RunTurnOptions<'_>,
@@ -4485,7 +4536,7 @@ impl ProjectAgentRunner {
             failure_card_in_thread: AtomicBool::new(false),
             failure_card_write_failed: AtomicBool::new(false),
             halt_foreground: AtomicBool::new(false),
-            skip_circuit: AtomicBool::new(false),
+            count_circuit: AtomicBool::new(false),
             provider_code: Mutex::new(None),
             provider_param: Mutex::new(None),
         };
@@ -7676,6 +7727,126 @@ mod browser_send_tests {
         assert_eq!(
             server.requests.lock().unwrap().len(),
             if retry { 2 } else { 1 }
+        );
+    }
+}
+
+#[cfg(test)]
+mod circuit_whitelist_tests {
+    use super::*;
+
+    #[test]
+    fn non_provider_errors_never_open_provider_circuit_breaker() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("Breaker Bot")).unwrap();
+        let workspace_id = entry.workspace_id;
+        let conversation_id = profile.agent_conversation_id.unwrap();
+        let conv_store = ConversationStore::new(home.path());
+        let runner = host.runner();
+        let cancel = CancellationToken::new();
+        let anchors = vec!["input-1".to_owned()];
+        let provider_scope = "provider:openai";
+        let now_ms = 1_760_000_000_000_i64;
+
+        let make_ctx = |turn_id: &'static str| TurnFailureCtx {
+            runtime: None,
+            model_provider: "openai",
+            matter_id: None,
+            interruption: Mutex::new(None),
+            conv_store: &conv_store,
+            workspace_id: &workspace_id,
+            conversation_id: &conversation_id,
+            turn_id,
+            turn_kind: "user",
+            input_anchors: &anchors,
+            provider_scope,
+            now_ms,
+            preempted: None,
+            failure_hold: Mutex::new(None),
+            failure_card_in_thread: AtomicBool::new(false),
+            failure_card_write_failed: AtomicBool::new(false),
+            halt_foreground: AtomicBool::new(false),
+            count_circuit: AtomicBool::new(false),
+            provider_code: Mutex::new(None),
+            provider_param: Mutex::new(None),
+        };
+
+        // Repeat non-provider failures well past the breaker threshold
+        for (idx, code) in [
+            "empty_model_response",
+            "empty_model_response",
+            "empty_model_response",
+            "empty_model_response",
+            "empty_model_response",
+            "permission_denied",
+            "permission_denied",
+            "permission_denied",
+            "permission_denied",
+            "permission_denied",
+            "unsupported_tool_response",
+            "work_budget_limited",
+            "yield_checkpoint_unavailable",
+            "execution_outcome_unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let turn_id: &'static str =
+                Box::leak(format!("turn-non-provider-{idx}").into_boxed_str());
+            let ctx = make_ctx(turn_id);
+            let end = runner.record_turn_failure(&ctx, code, &cancel);
+            assert!(
+                matches!(end, TurnEndKind::Failed { .. }),
+                "expected Failed for {code}, got {end:?}"
+            );
+        }
+
+        // Provider circuit must still be open for admission (not tripped!)
+        let admitted = runner
+            .breaker_store
+            .admit(&workspace_id, false, Some(provider_scope), now_ms)
+            .unwrap();
+        assert!(
+            matches!(admitted, CircuitAdmit::Admitted { .. }),
+            "non-provider failures must never trip the provider circuit breaker: {admitted:?}"
+        );
+
+        // Contrast: genuine provider transport/5xx errors via record_model_turn_failure DO trip it
+        let provider_err = ModelError {
+            code: "model_http_error",
+            observation: None,
+            context_overflow_status: None,
+            http_status: Some(503),
+            sse_event_kind: None,
+            provider_code: Some("service_unavailable"),
+            failure_phase: Some(peer_runtime::model::ModelFailurePhase::Headers),
+            retry_after_ms: None,
+            attempts_used: 1,
+            http_detail: None,
+            provider_param: None,
+        };
+        assert!(provider_err.counts_toward_provider_circuit());
+        let mut tripped = false;
+        for idx in 0..8 {
+            let turn_id: &'static str = Box::leak(format!("turn-provider-{idx}").into_boxed_str());
+            let ctx = make_ctx(turn_id);
+            let _ = runner.record_model_turn_failure(&ctx, &provider_err, &cancel);
+            if matches!(
+                runner
+                    .breaker_store
+                    .admit(&workspace_id, false, Some(provider_scope), now_ms)
+                    .unwrap(),
+                CircuitAdmit::Blocked { .. }
+            ) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "real provider 503 failures should trip the circuit breaker"
         );
     }
 }

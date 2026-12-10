@@ -87,7 +87,19 @@ async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receip
         };
         let turn = report.unwrap().last_turn.unwrap();
         assert!(receipts(&host).is_empty(), "{kind}: {:?}", turn.end);
-        assert_eq!(service.wake_events(scope).unwrap(), events);
+        if interrupted {
+            assert_eq!(service.wake_events(scope).unwrap(), events);
+        } else {
+            // Failed matter wakes enter 15s backoff instead of spinning immediately,
+            // while remaining pending (no false receipt) until due again.
+            assert!(service.wake_events(scope).unwrap().is_empty());
+            let now_ms = crate::parse_iso_ms(&crate::now_iso()).unwrap_or(0);
+            let due_later = service.wake_events_at(scope, now_ms + 20_000).unwrap();
+            assert_eq!(due_later.len(), 1);
+            assert_eq!(due_later[0]["eventId"], *event_id);
+            assert_eq!(due_later[0]["payload"]["wakeRetry"]["attempts"], 1);
+            assert_eq!(due_later[0]["payload"]["wakeRetry"]["status"], "backoff");
+        }
         assert!(turn.has_pending_matter_wake());
         assert_eq!(
             turn.end,
@@ -101,6 +113,26 @@ async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receip
         );
         host.release_all_leases();
         drop(host);
+
+        if !interrupted {
+            // Fast-forward past the 15s backoff window so the restarted host can replay immediately.
+            let db_path = home.path().join(peer_store::matter::MATTER_DATABASE);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE kind='wake_matter_thread' AND state='pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut payload: Value = serde_json::from_str(&raw).unwrap();
+            payload["wakeRetry"]["nextAttemptMs"] = json!(1);
+            conn.execute(
+                "UPDATE matter_outbox SET payload_json=?1 WHERE kind='wake_matter_thread' AND state='pending'",
+                rusqlite::params![payload.to_string()],
+            )
+            .unwrap();
+        }
 
         let restarted = NativeProjectHost::new(home.path(), "after-restart", Some(1)).unwrap();
         let server = start_mock_server(vec![Box::new(move |request| {

@@ -1949,12 +1949,123 @@ impl NativeProjectHost {
         })
     }
 
+    pub fn has_pending_wake_work(&self, workspace_id: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.inbox.has_pending(workspace_id)
+            || self.has_due_delivery(workspace_id, now_ms)
+            || MatterService::new(&self.data_home).has_work(workspace_id)
+    }
+
+    /// Resolve the active runtime selection for an existing conversation (used by wake turns
+    /// and model preparation when no fresh `ProjectInput` carries a per-input override).
+    pub fn resolve_conversation_runtime_selection(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<DirectRuntimeSelection, ProjectError> {
+        let profile = self
+            .profiles
+            .read_strict(workspace_id)?
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let ws_path = self
+            .registry
+            .get(workspace_id)?
+            .map(|entry| PathBuf::from(entry.real_path))
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let main_conv = profile.agent_conversation_id.as_deref();
+        let meta = self.conversations.read_metadata(conversation_id)?.metadata;
+        let candidate: Option<peer_protocol::runtime_harness::RuntimeBinding> = meta
+            .as_ref()
+            .and_then(|m| m.get("runtimeCandidate"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let locked: Option<peer_protocol::runtime_harness::LockedConversationRuntime> = meta
+            .as_ref()
+            .and_then(|m| m.get("lockedRuntime"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        if let Some(lock) = locked {
+            return conversation_runtime::adopt_locked_selection(
+                &self.conversations,
+                &self.data_home,
+                &ws_path,
+                conversation_id,
+                &lock,
+                candidate.as_ref(),
+            );
+        }
+        if let Some(binding) = candidate.as_ref() {
+            return DirectRuntimeSelection::resolve(
+                &self.data_home,
+                Some(binding),
+                None,
+                main_conv == Some(conversation_id),
+            )
+            .map_err(|error| ProjectError::code(error.code));
+        }
+        DirectRuntimeSelection::resolve(
+            &self.data_home,
+            profile.runtime_binding.as_ref(),
+            None,
+            main_conv == Some(conversation_id),
+        )
+        .map_err(|error| ProjectError::code(error.code))
+    }
+
+    /// Resolve the runtime selection for the next runnable wake conversation of a workspace,
+    /// so model preparation does not require a Peer Core model when the wake targets an
+    /// external engine (Codex / Claude Code / ACP).
+    pub fn resolve_pending_wake_runtime(
+        &self,
+        workspace_id: &str,
+        main_conversation: Option<&str>,
+    ) -> Option<DirectRuntimeSelection> {
+        let main_id = main_conversation.map(str::to_owned).or_else(|| {
+            self.profiles
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+                .and_then(|p| p.agent_conversation_id)
+        })?;
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let matter_service = MatterService::new(&self.data_home);
+        let mut pending = self
+            .supervisor
+            .coordination_wakes(workspace_id, None, now_ms)
+            .unwrap_or_default();
+        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
+        let main_held = self.conversation_busy(&main_id) || self.is_wake_held(workspace_id, now_ms);
+        let main_work = pending
+            .iter()
+            .any(|event| event["targetConversationId"] == main_id)
+            || self.inbox.has_pending(workspace_id)
+            || self.has_due_delivery(workspace_id, now_ms);
+        let target = if (!main_work || main_held)
+            && let Some(thread) = pending
+                .iter()
+                .filter_map(|event| event["targetConversationId"].as_str())
+                .find(|target| {
+                    *target != main_id
+                        && !self.conversation_busy(target)
+                        && !self.is_wake_held(
+                            &Self::thread_hold_key(workspace_id, &main_id, target),
+                            now_ms,
+                        )
+                }) {
+            thread.to_owned()
+        } else {
+            main_id
+        };
+        self.resolve_conversation_runtime_selection(workspace_id, &target)
+            .ok()
+    }
+
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
         ws_path: &Path,
         conv_id: &str,
-        models: (&NativeModel, Option<&NativeModel>),
+        models: (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
@@ -2265,7 +2376,23 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let outcome = Box::pin(self.runner.run_turn_with_verifier(
+        let wake_selection = match self
+            .resolve_conversation_runtime_selection(workspace_id, conv_id)
+        {
+            Ok(selection) => selection,
+            Err(err) => {
+                self.supervisor.settle_coordination_wakes(
+                    workspace_id,
+                    conv_id,
+                    &events,
+                    false,
+                    false,
+                )?;
+                let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
+                return Err(err);
+            }
+        };
+        let outcome = Box::pin(self.runner.run_foreground_wake_turn(
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -2284,6 +2411,7 @@ impl NativeProjectHost {
                 preempted: Some(&preempted),
                 ..Default::default()
             },
+            &wake_selection,
             &wake_cancel,
         ))
         .await;
@@ -2297,6 +2425,12 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
+                let _ = matter_service.record_wake_failure(
+                    workspace_id,
+                    &events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    error.code,
+                );
                 return Err(error);
             }
         };
@@ -2344,6 +2478,20 @@ impl NativeProjectHost {
                 matter_service
                     .settle_wakes(workspace_id, &rendered)
                     .map_err(|error| error.project_error())?;
+            } else if !wake_cancel.is_cancelled()
+                && !matches!(outcome.end, TurnEndKind::UserStopped)
+            {
+                let reason = match &outcome.end {
+                    TurnEndKind::Failed { code } => code.as_str(),
+                    TurnEndKind::CircuitOpen => "circuit_open",
+                    _ => "wake_not_observed",
+                };
+                let _ = matter_service.record_wake_failure(
+                    workspace_id,
+                    &events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    reason,
+                );
             }
             self.pump_matter(workspace_id, parent_id);
             return Ok(Some(outcome));
@@ -2463,17 +2611,16 @@ impl NativeProjectHost {
         let promoted = self.supervisor.promote_queued(workspace_id, true)?;
         report.promoted_session_ids = promoted.start;
 
-        if let Some(model) = model
-            && let Some(outcome) = self
-                .maybe_run_wake_turn(
-                    workspace_id,
-                    &ws_path,
-                    &conv_id,
-                    (model, verifier_model),
-                    worker_model_selection,
-                    cancel,
-                )
-                .await?
+        if let Some(outcome) = self
+            .maybe_run_wake_turn(
+                workspace_id,
+                &ws_path,
+                &conv_id,
+                (model, verifier_model),
+                worker_model_selection,
+                cancel,
+            )
+            .await?
         {
             report.wake_turns_run += 1;
             report.last_turn = Some(outcome);
@@ -2706,7 +2853,7 @@ impl NativeProjectHost {
                 workspace_id,
                 &ws_path,
                 &conv_id,
-                (model, None),
+                (Some(model), None),
                 worker_model_selection,
                 cancel,
             )
@@ -5574,6 +5721,169 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0]["sessionId"], "sess-2");
         assert_eq!(filtered[1]["kind"], "result_ready");
+    }
+
+    #[tokio::test]
+    async fn matter_thread_wake_failures_back_off_15s_60s_exhausted_via_maybe_run_wake_turn() {
+        use crate::matter::{Brief, MatterService};
+        use peer_store::matter::{MATTER_DATABASE, MatterStore, MatterStoreResult};
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("MatterWakeBackoff"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main_conv = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let brief: Brief = serde_json::from_value(json!({
+            "title": "Matter wake backoff",
+            "goal": "Ensure failed matter wakes back off via maybe_run_wake_turn",
+            "constraints": [],
+            "doneMeans": "15s -> 60s -> exhausted"
+        }))
+        .unwrap();
+        let opened = service
+            .create_user(scope, "create-matter-wake-backoff", brief)
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let at = "2026-12-10T02:00:00.000Z";
+        MatterStore::new(home.path())
+            .write(scope, |tx| -> MatterStoreResult<()> {
+                tx.activity(
+                    &matter_id,
+                    &mut peer_store::matter::Activity {
+                        activity_id: "act-host-wake-backoff".into(),
+                        seq: 0,
+                        kind: "status_changed".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: "op-host-wake-backoff".into(),
+                        created_at: at.into(),
+                    },
+                )?;
+                tx.enqueue(
+                    &matter_id,
+                    "act-host-wake-backoff",
+                    "wake_matter_thread",
+                    &json!({"sessionId": "sess-1", "wakeKind": "session_ended"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let db_path = home.path().join(MATTER_DATABASE);
+        let read_retry = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE activity_id='act-host-wake-backoff'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["wakeRetry"].clone()
+        };
+        let rewind_backoff_due = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE activity_id='act-host-wake-backoff'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut payload: Value = serde_json::from_str(&raw).unwrap();
+            payload["wakeRetry"]["nextAttemptMs"] = json!(1);
+            conn.execute(
+                "UPDATE matter_outbox SET payload_json=?1 WHERE activity_id='act-host-wake-backoff'",
+                rusqlite::params![payload.to_string()],
+            )
+            .unwrap();
+        };
+
+        // Attempt 1: Peer Core without model -> Err(MODEL_UNAVAILABLE) -> 15s backoff
+        let err1 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, "MODEL_UNAVAILABLE");
+        let r1 = read_retry();
+        assert_eq!(r1["attempts"], 1);
+        assert_eq!(r1["status"], "backoff");
+        assert_eq!(
+            r1["nextAttemptMs"].as_i64().unwrap() - r1["lastAttemptMs"].as_i64().unwrap(),
+            15_000
+        );
+        // Immediately re-calling must NOT spin-loop!
+        assert!(
+            host.maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "backed-off matter wake must not re-fire before 15s"
+        );
+
+        // Attempt 2 (after 15s backoff expires): Err(MODEL_UNAVAILABLE) -> 60s backoff
+        rewind_backoff_due();
+        let err2 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, "MODEL_UNAVAILABLE");
+        let r2 = read_retry();
+        assert_eq!(r2["attempts"], 2);
+        assert_eq!(r2["status"], "backoff");
+        assert_eq!(
+            r2["nextAttemptMs"].as_i64().unwrap() - r2["lastAttemptMs"].as_i64().unwrap(),
+            60_000
+        );
+
+        // Attempt 3 (after 60s backoff expires): Err(MODEL_UNAVAILABLE) -> exhausted
+        rewind_backoff_due();
+        let err3 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err3.code, "MODEL_UNAVAILABLE");
+        let r3 = read_retry();
+        assert_eq!(r3["attempts"], 3);
+        assert_eq!(r3["exhausted"], true);
+        assert_eq!(r3["status"], "exhausted");
+        assert!(!service.has_work(scope));
     }
 }
 

@@ -336,9 +336,9 @@ pub fn handle_set_conversation_runtime(
         .unwrap_or_else(conversation_runtime_error);
     if result["ok"] == true {
         let host = ctx.project_host.host();
-        host.clear_workspace_failure_holds(workspace_id);
         host.runner().reset_circuit_breaker_for(workspace_id);
-        ctx.project_host.resume_workspace(workspace_id);
+        ctx.project_host
+            .on_conversation_runtime_changed(workspace_id);
         ctx.project_host
             .emit_conversation_changed(workspace_id, None);
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);

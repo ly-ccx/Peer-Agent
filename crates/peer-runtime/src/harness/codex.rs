@@ -592,14 +592,22 @@ impl CodexAppServerHarness {
                 self.frames.push_back(frame);
             } else if frame["id"] == id && frame.get("method").is_none() {
                 if let Some(error) = frame.get("error") {
+                    let message = error["message"].as_str().unwrap_or("");
+                    let lower = message.to_ascii_lowercase();
+                    if lower.contains("unauthorized")
+                        || lower.contains("authentication")
+                        || lower.contains("invalid api key")
+                        || lower.contains("invalid_api_key")
+                        || lower.contains("401")
+                    {
+                        return Err("codex_unauthorized");
+                    }
                     return Err(
                         if method == "thread/resume"
                             && error["code"].as_i64() == Some(-32600)
                             && params["threadId"].as_str().is_some_and(|thread| {
-                                error["message"].as_str().is_some_and(|message| {
-                                    message.strip_prefix("no rollout found for thread id ")
-                                        == Some(thread)
-                                })
+                                message.strip_prefix("no rollout found for thread id ")
+                                    == Some(thread)
                             })
                         {
                             "runtime_thread_missing"
@@ -693,7 +701,7 @@ impl CodexAppServerHarness {
             params["excludeTurns"] = json!(true);
             match self.request("thread/resume", params).await {
                 Ok(reply) => (reply, Some(thread), None),
-                Err("runtime_thread_missing") => (
+                Err("runtime_thread_missing" | "runtime_request_rejected") => (
                     self.request("thread/start", start).await?,
                     None,
                     Some(thread),

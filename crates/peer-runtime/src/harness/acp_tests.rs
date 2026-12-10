@@ -611,3 +611,71 @@ for line in sys.stdin:
     assert_eq!(err, "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
     no_img_driver.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn acp_session_load_request_failed_falls_back_to_new_session_while_auth_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("acp-resume-fallback");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True}
+            }
+        }) + "\n")
+    elif method == "session/load":
+        sid = msg["params"]["sessionId"]
+        if sid == "auth-fail":
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32000, "message": "Authentication required"}
+            }) + "\n")
+        else:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32603, "message": "Session expired on backend"}
+            }) + "\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"sessionId": "fresh-session-1"}
+        }) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let manifest = crate::manifest::ManifestCatalog::get("antigravity_acp").unwrap();
+    let mut driver =
+        GenericAcpClientDriver::connect(manifest, &fixture_launch(&script), &[], &root, true)
+            .await
+            .unwrap();
+    let opened = driver
+        .open(Some("expired-session"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(opened.resume_diagnostic, Some("runtime_acp_request_failed"));
+    assert_eq!(driver.session.as_deref(), Some("fresh-session-1"));
+    driver.stop().await.unwrap();
+
+    let mut auth_driver =
+        GenericAcpClientDriver::connect(manifest, &fixture_launch(&script), &[], &root, true)
+            .await
+            .unwrap();
+    let err = auth_driver
+        .open(Some("auth-fail"), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "runtime_acp_auth_required");
+    auth_driver.stop().await.unwrap();
+}

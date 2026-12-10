@@ -174,6 +174,9 @@ struct CursorState {
     abandoned_input_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     explicit_retries: BTreeMap<String, String>,
+    /// Single-row permanent delivery rejections quarantined so they cannot block later inputs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quarantined_inputs: BTreeMap<String, String>,
 }
 
 fn cursor_skips(cursor: &CursorState, id: &str) -> bool {
@@ -639,13 +642,7 @@ impl InputQueue {
         &self,
         workspace_id: &str,
     ) -> Result<(Vec<ProjectInput>, CursorState, usize, usize), ProjectError> {
-        let cursor = self.read_checked_cursor(workspace_id)?;
-        let (inputs, damaged_suffix) =
-            self.scan_inputs(workspace_id, cursor.input_id.as_deref())?;
-        let (delivered, executed) = Self::cursor_offsets(&inputs, &cursor)?;
-        if damaged_suffix {
-            return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
-        }
+        let (inputs, cursor, delivered, executed) = self.consume_snapshot(workspace_id)?;
         if inputs[delivered..]
             .iter()
             .any(|item| item.validate_for_delivery().is_err())
@@ -653,6 +650,31 @@ impl InputQueue {
             return Err(ProjectError::code("INVALID_QUEUED_INPUT"));
         }
         Ok((inputs, cursor, delivered, executed))
+    }
+
+    /// Snapshot used by `consume_with_route`: preserves strict cursor/file integrity
+    /// while validating unread rows individually so a single malformed row can be
+    /// quarantined without head-of-line blocking later valid messages.
+    fn consume_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(Vec<ProjectInput>, CursorState, usize, usize), ProjectError> {
+        let cursor = self.read_checked_cursor(workspace_id)?;
+        let (inputs, damaged_suffix) =
+            self.scan_inputs(workspace_id, cursor.input_id.as_deref())?;
+        let (delivered, executed) = Self::cursor_offsets(&inputs, &cursor)?;
+        if damaged_suffix {
+            return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
+        }
+        Ok((inputs, cursor, delivered, executed))
+    }
+
+    pub fn quarantined_reason(&self, workspace_id: &str, input_id: &str) -> Option<String> {
+        self.read_checked_cursor(workspace_id)
+            .ok()?
+            .quarantined_inputs
+            .get(input_id)
+            .cloned()
     }
 
     fn cursor_offsets(
@@ -908,7 +930,7 @@ impl InputQueue {
             });
         }
         self.with_lock(ws, |lock| {
-            let (inputs, mut cursor, start, _) = self.delivery_snapshot(ws)?;
+            let (inputs, mut cursor, start, _) = self.consume_snapshot(ws)?;
             let mut consumed = Vec::new();
             for item in &inputs[start..] {
                 if cursor
@@ -930,8 +952,63 @@ impl InputQueue {
                     self.write_cursor_state(ws, &cursor)?;
                     continue;
                 }
-                let conversation = route(item)?;
-                let mut msg = item.conversation_message()?;
+                let quarantine = |cursor: &mut CursorState, reason: &str| -> Result<(), ProjectError> {
+                    peer_runtime::diagnostics::stderr_line(format_args!(
+                        "quarantining undeliverable queued input workspace={ws} input_id={} reason={reason}",
+                        item.input_id
+                    ));
+                    cursor.input_id = Some(item.input_id.clone());
+                    cursor.consumed_at = Some(now_iso());
+                    cursor.abandoned_input_ids.retain(|id| id != &item.input_id);
+                    if !cursor
+                        .completed_input_ids
+                        .iter()
+                        .any(|id| id == &item.input_id)
+                    {
+                        cursor.completed_input_ids.push(item.input_id.clone());
+                    }
+                    if cursor.quarantined_inputs.len() >= 200
+                        && let Some(oldest) = cursor.quarantined_inputs.keys().next().cloned()
+                    {
+                        cursor.quarantined_inputs.remove(&oldest);
+                    }
+                    cursor
+                        .quarantined_inputs
+                        .insert(item.input_id.clone(), reason.to_owned());
+                    lock.check_owned()?;
+                    self.write_cursor_state(ws, cursor)
+                };
+                if let Err(err) = item.validate_for_delivery() {
+                    quarantine(&mut cursor, err.code)?;
+                    continue;
+                }
+                let conversation = match route(item) {
+                    Ok(conv) => conv,
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            "NOT_FOUND"
+                                | "MATTER_NOT_FOUND"
+                                | "MATTER_CLOSED"
+                                | "MATTER_ARCHIVED"
+                                | "CONVERSATION_REQUIRED"
+                                | "INPUT_THREAD_REQUIRED"
+                                | "INVALID_INPUT"
+                                | "INVALID_QUEUED_INPUT"
+                        ) =>
+                    {
+                        quarantine(&mut cursor, err.code)?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut msg = match item.conversation_message() {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        quarantine(&mut cursor, err.code)?;
+                        continue;
+                    }
+                };
                 if let Some(rows) = item
                     .resource_feedback
                     .as_deref()
@@ -946,7 +1023,8 @@ impl InputQueue {
                         )
                         .is_none()
                     {
-                        return Err(ProjectError::code("history_resource_feedback_unsupported"));
+                        quarantine(&mut cursor, "history_resource_feedback_unsupported")?;
+                        continue;
                     }
                     msg["resourceFeedback"] = json!(rows);
                     msg["feedbackOwner"] = json!(ws);
@@ -1869,5 +1947,102 @@ mod tests {
         assert_eq!(unconsumed2.len(), 1);
         assert_eq!(unconsumed2[0].input_id, "in-2");
         assert_eq!(unconsumed2[0].answer_to, None);
+    }
+
+    #[test]
+    fn consume_with_route_quarantines_poison_rows_without_blocking_later_inputs() {
+        let dir = tempdir().unwrap();
+        let queue = InputQueue::new(dir.path());
+        let convs = ConversationStore::new(dir.path());
+        let ws = "ws-poison-quarantine";
+        let conv_id = "conv-poison-quarantine";
+        convs
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(conv_id),
+                    title: "Quarantine",
+                    workspace_id: ws,
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "chat",
+                    created_at: "2026-12-10T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let submit = |id: &str, text: &str| {
+            queue
+                .submit_input(&SubmitInputRequest {
+                    workspace_id: ws,
+                    input_id: id,
+                    surface: "desktop",
+                    text,
+                    anchor_refs: vec![],
+                    quote_refs: vec![],
+                    task_refs: vec![],
+                    attachment_refs: vec![],
+                    attachments: vec![],
+                    answer_to: None,
+                    history_ref: None,
+                    history_snapshot_id: None,
+                    history_confirmed: None,
+                })
+                .unwrap()
+        };
+        let first = submit("good-1", "before poison");
+        // Append a malformed row directly to inputs.jsonl to simulate legacy/corrupt single-row poison.
+        let mut bad = first.clone();
+        bad.input_id = "poison-malformed".into();
+        bad.text = "\u{feff}".into();
+        bad.task_refs = vec![" ".into()];
+        let file = queue.queue_file(ws).unwrap();
+        writeln!(
+            OpenOptions::new().append(true).open(&file).unwrap(),
+            "{}",
+            json!(bad)
+        )
+        .unwrap();
+        // Append an unroutable row (simulating a deleted Matter target).
+        let unroutable = submit("poison-missing-matter", "to deleted matter");
+        let after = submit("good-2", "after poison");
+
+        let outcome = queue
+            .consume_with_route(ws, &convs, true, |item| {
+                if item.input_id == unroutable.input_id {
+                    Err(ProjectError::code("MATTER_NOT_FOUND"))
+                } else {
+                    Ok(conv_id.to_owned())
+                }
+            })
+            .unwrap();
+        let consumed_ids: Vec<&str> = outcome
+            .consumed
+            .iter()
+            .map(|i| i.input_id.as_str())
+            .collect();
+        assert_eq!(
+            consumed_ids,
+            vec![first.input_id.as_str(), after.input_id.as_str()]
+        );
+        assert_eq!(
+            queue.quarantined_reason(ws, "poison-malformed").as_deref(),
+            Some("EMPTY_INPUT")
+        );
+        assert_eq!(
+            queue
+                .quarantined_reason(ws, "poison-missing-matter")
+                .as_deref(),
+            Some("MATTER_NOT_FOUND")
+        );
+        // Queue is no longer blocked after quarantine.
+        assert!(matches!(
+            queue.pending_probe(ws),
+            PendingProbe::Pending {
+                count: 2,
+                unread: 0
+            }
+        ));
     }
 }
