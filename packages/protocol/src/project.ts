@@ -439,8 +439,12 @@ export interface ReplyTraceTool {
 }
 
 export interface ReplyTraceModelSpan {
+  readonly id?: number;
+  readonly timingSource?: 'measured' | 'engine_events';
   readonly startedAtMs: number;
-  readonly endedAtMs: number;
+  /** Omitted for the single provisional model span in live Activity. */
+  readonly endedAtMs?: number;
+  readonly inProgress?: boolean;
   readonly durationMs: number;
   readonly failed?: boolean;
   /** Public assistant commentary following host admission and redaction. */

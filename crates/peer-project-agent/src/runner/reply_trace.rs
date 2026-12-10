@@ -349,8 +349,11 @@ impl ModelTrace {
         if self.spans.len() < 100 {
             self.spans
                 .push(peer_protocol::reply_trace::ReplyTraceModelSpan {
+                    id: None,
+                    timing_source: None,
                     started_at_ms: started,
-                    ended_at_ms: started.saturating_add(duration as i64),
+                    ended_at_ms: Some(started.saturating_add(duration as i64)),
+                    in_progress: false,
                     duration_ms: duration,
                     failed,
                     text: None,

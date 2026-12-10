@@ -1,5 +1,8 @@
 //! Project conversation adapter for the admitted Codex App Server.
-use super::*;
+use super::{
+    external_model_trace::{ExternalModelTrace, OutputVisibility, wall_time_iso},
+    *,
+};
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
     CodexApprovalBridge, CodexLease, CodexObservation, CodexOperation, CodexTurnFailure,
@@ -19,11 +22,7 @@ pub(super) struct TurnContent {
     pub(super) context_usage: Option<Value>,
     pub(super) engine_progress: bool,
     pub(super) permission_denied: bool,
-    pub(super) started_at: Option<String>,
-    pub(super) started_ms: Option<i64>,
-    pub(super) thought: String,
-    pub(super) model_spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan>,
-    pub(super) tool_intervals: Vec<(i64, i64)>,
+    pub(super) model_trace: ExternalModelTrace,
     pub(super) tools: HashMap<String, AcpToolRecord>,
 }
 
@@ -83,22 +82,6 @@ pub(super) struct ExternalTurnInput {
     pub(super) wake_event_ids: Vec<String>,
     pub(super) matter_wake_event_ids: Vec<String>,
     pub(super) is_wake: bool,
-}
-
-pub(super) fn note_external_progress(content: &mut TurnContent) {
-    if content.started_at.is_none() {
-        let now = now_iso();
-        content.started_ms = parse_iso_ms(&now);
-        content.started_at = Some(now);
-    }
-    content.engine_progress = true;
-}
-
-pub(super) fn record_external_thought(content: &mut TurnContent, delta: &str) {
-    let room = 8000_usize.saturating_sub(content.thought.len());
-    if room > 0 {
-        content.thought.push_str(clip_utf8_bytes(delta, room));
-    }
 }
 
 fn sanitize_external_value(value: &Value, max_bytes: usize) -> Value {
@@ -359,6 +342,77 @@ impl ProjectAgentRunner {
         })
     }
 
+    pub(super) fn begin_external_trace(&self, workspace: &str, content: &mut TurnContent) {
+        let started = wall_time_iso(content.model_trace.dispatch());
+        self.update_activity(workspace, |activity| {
+            activity.phase = "thinking".into();
+            activity.started_at = started;
+            activity.finished_at = None;
+            activity.model_spans = content.model_trace.live_spans();
+        });
+    }
+
+    pub(super) fn freeze_external_trace(&self, workspace: &str, content: &mut TurnContent) {
+        content.model_trace.settle(content.model_trace.now_ms());
+        if let Some((_, ended)) = content.model_trace.bounds() {
+            self.update_activity(workspace, |activity| {
+                activity.finished_at = Some(wall_time_iso(ended));
+                activity.model_spans = content.model_trace.live_spans();
+            });
+        }
+    }
+
+    pub(super) fn project_external_approval(
+        &self,
+        workspace: &str,
+        content: &mut TurnContent,
+        waiting: bool,
+    ) {
+        let at = content.model_trace.now_ms();
+        if waiting {
+            content.model_trace.approval_started(at);
+        } else {
+            content.model_trace.approval_finished(at);
+        }
+        self.update_activity(workspace, |activity| {
+            activity.model_spans = content.model_trace.live_spans();
+        });
+    }
+
+    pub(super) fn project_external_text(
+        &self,
+        workspace: &str,
+        content: &mut TurnContent,
+        delta: &str,
+    ) {
+        content.engine_progress = true;
+        content
+            .model_trace
+            .observe_output(OutputVisibility::Public, delta);
+        let available = MAX_REPLY_BYTES.saturating_sub(content.streamed.len());
+        content.streamed.push_str(clip_utf8_bytes(delta, available));
+        self.update_activity(workspace, |activity| {
+            activity.phase = "responding".into();
+            activity.reply_text = clip_utf8_bytes(&content.streamed, MAX_STREAM_TEXT_BYTES).into();
+            activity.model_spans = content.model_trace.live_spans();
+        });
+    }
+
+    pub(super) fn project_external_thought(
+        &self,
+        workspace: &str,
+        content: &mut TurnContent,
+        delta: &str,
+    ) {
+        content.engine_progress = true;
+        content
+            .model_trace
+            .observe_output(OutputVisibility::Private, delta);
+        self.update_activity(workspace, |activity| {
+            activity.model_spans = content.model_trace.live_spans();
+        });
+    }
+
     pub(super) fn record_external_tool_start(
         &self,
         workspace: &str,
@@ -367,10 +421,15 @@ impl ProjectAgentRunner {
         name: &str,
         input: Value,
     ) {
-        note_external_progress(content);
+        if content.tools.contains_key(id)
+            || content.steps.iter().any(|step| step["toolCallId"] == id)
+        {
+            return;
+        }
+        content.engine_progress = true;
+        let started_ms = content.model_trace.now_ms();
+        content.model_trace.tool_started(id, started_ms);
         content.visible_count += 1;
-        let now = now_iso();
-        let started_ms = parse_iso_ms(&now).unwrap_or(0);
         content.tools.insert(
             id.to_owned(),
             AcpToolRecord {
@@ -386,7 +445,16 @@ impl ProjectAgentRunner {
             "truncated": input_text.len() > 1024,
             "redacted": input_text.contains("[redacted]"),
         });
-        self.record_activity_tool_start(workspace, id, name, None, &now, preview, None);
+        self.record_activity_tool_start(
+            workspace,
+            id,
+            name,
+            None,
+            &wall_time_iso(started_ms),
+            preview,
+            None,
+            Some(content.model_trace.live_spans()),
+        );
     }
 
     pub(super) fn record_external_tool_finish(
@@ -398,9 +466,12 @@ impl ProjectAgentRunner {
         succeeded: bool,
         result: Value,
     ) {
-        note_external_progress(content);
-        let now = now_iso();
-        let ended_ms = parse_iso_ms(&now).unwrap_or(0);
+        if content.steps.iter().any(|step| step["toolCallId"] == id) {
+            return;
+        }
+        content.engine_progress = true;
+        let ended_ms = content.model_trace.now_ms();
+        content.model_trace.tool_finished(id, ended_ms);
         let record = content.tools.remove(id);
         let name = record
             .as_ref()
@@ -416,15 +487,15 @@ impl ProjectAgentRunner {
             .unwrap_or(ended_ms)
             .min(ended_ms);
         let duration_ms = ended_ms.saturating_sub(started_ms).max(0) as u64;
-        content.tool_intervals.push((started_ms, ended_ms));
         self.record_activity_tool_finish(
             workspace,
             id,
             succeeded,
-            &now,
+            &wall_time_iso(ended_ms),
             result.clone(),
             None,
             Some((started_ms, ended_ms, duration_ms)),
+            Some(content.model_trace.live_spans()),
         );
         if content.steps.len() < 100 {
             content.steps.push(json!({
@@ -682,15 +753,16 @@ impl ProjectAgentRunner {
                 if let Some(executor) = direct.as_mut() {
                     external_launch::admit_external_direct_turn(executor, global_bot, remote_turn);
                 }
+                let mut on_dispatched = || self.begin_external_trace(opts.workspace_id, &mut content);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                    result = harness.drive(CodexOperation::Start {
+                    result = harness.drive_with_dispatch(CodexOperation::Start {
                         identity: Box::new(frozen.clone()),
                         transcript: Box::new(transcript),
                         input: prompt,
                         images: prepared_attachments.images,
-                    }) => result.map_err(ProjectError::code)?,
+                    }, Some(&mut on_dispatched)) => result.map_err(ProjectError::code)?,
                 };
                 let mut guard = tokio::time::interval(std::time::Duration::from_millis(100));
                 let revoked = async {
@@ -714,18 +786,22 @@ impl ProjectAgentRunner {
                             _ => return Err(codex_failure(failure)),
                         },
                         CodexObservation::Approval { ticket, item, .. } => {
+                            self.project_external_approval(opts.workspace_id, &mut content, true);
                             if let Some(host) = direct.as_mut()
-                                && let Some(observed) = bridge.review(
+                                && let Some(observed) = bridge.review_observed(
                                     harness, host, ticket, item, &approval_cancel,
+                                    &mut |observed| self.project_codex_observation(opts.workspace_id, &mut content, observed),
                                 ).await.map_err(ProjectError::code)?
                             {
                                 self.project_codex_observation(opts.workspace_id, &mut content, observed);
                             }
+                            self.project_external_approval(opts.workspace_id, &mut content, false);
                         }
                         observed => self.project_codex_observation(opts.workspace_id, &mut content, observed),
                     }
                 }
             }.await;
+            self.freeze_external_trace(opts.workspace_id, &mut content);
             peer_runtime::harness::revoke_managed_launch();
             let cancelled =
                 cancel.is_cancelled() || run.as_ref().is_err_and(|e| e.code == "CANCELLED");
@@ -771,27 +847,29 @@ impl ProjectAgentRunner {
     ) {
         match event {
             CodexObservation::Delta(delta) => {
-                note_external_progress(content);
-                let available = MAX_REPLY_BYTES.saturating_sub(content.streamed.len());
-                content
-                    .streamed
-                    .push_str(clip_utf8_bytes(&delta, available));
-                self.set_activity_phase(workspace, "responding", Some(&content.streamed), false);
+                self.project_external_text(workspace, content, &delta);
             }
             CodexObservation::ReasoningSummaryDelta {
                 item_id,
                 summary_index,
                 delta,
             } => {
-                note_external_progress(content);
-                record_external_thought(content, &delta);
+                content.engine_progress = true;
+                content
+                    .model_trace
+                    .observe_output(OutputVisibility::Public, &delta);
                 let id = format!("codex-summary-{item_id}-{summary_index}");
                 self.update_activity(workspace, |activity| {
-                    append_external_summary(&mut activity.segments, &id, &delta);
+                    append_external_summary(
+                        &mut activity.segments,
+                        &id,
+                        &crate::redact_shell_output(&delta),
+                    );
+                    activity.model_spans = content.model_trace.live_spans();
                 });
             }
             CodexObservation::WorkOutputDelta { item_id, delta, .. } => {
-                note_external_progress(content);
+                content.engine_progress = true;
                 self.update_activity(workspace, |activity| {
                     if let Some(step) = activity.segments.iter_mut().find(|s| s["id"] == item_id) {
                         let previous = step["receivedChars"].as_u64().unwrap_or_default();
@@ -801,16 +879,19 @@ impl ProjectAgentRunner {
                 });
             }
             CodexObservation::Usage(usage) => {
-                note_external_progress(content);
+                content.engine_progress = true;
                 if let Some(parsed) = codex_context_usage(&usage) {
                     content.context_usage = Some(parsed);
                 }
             }
             CodexObservation::Item { completed, item } => {
-                note_external_progress(content);
+                content.engine_progress = true;
                 if item["type"] == "agentMessage" && completed {
                     if let Some(text) = item["text"].as_str() {
                         content.reply = clip_utf8_bytes(text, MAX_REPLY_BYTES).into();
+                        content
+                            .model_trace
+                            .observe_output(OutputVisibility::Public, text);
                     }
                     content.streamed.clear();
                     return;
@@ -965,25 +1046,14 @@ impl ProjectAgentRunner {
                 (phase, end, hold)
             }
         };
-        let finished_ms = parse_iso_ms(&at).unwrap_or(0);
-        let started_ms = content.started_ms.unwrap_or(finished_ms);
-        if content.engine_progress {
-            content.model_spans = acp_model_spans(
-                started_ms,
-                finished_ms,
-                &content.tool_intervals,
-                &content.thought,
-            );
-        }
         let mut diagnostic_timing = json!({"outcome":phase});
-        if content.engine_progress {
-            if let Some(started_at) = &content.started_at {
-                diagnostic_timing["startedAt"] = json!(started_at);
-            }
-            diagnostic_timing["finishedAt"] = json!(at);
-            diagnostic_timing["durationMs"] = json!(finished_ms.saturating_sub(started_ms).max(0));
-            if !content.model_spans.is_empty() {
-                diagnostic_timing["modelSpans"] = json!(content.model_spans);
+        if let Some((started_ms, ended_ms)) = content.model_trace.bounds() {
+            diagnostic_timing["startedAt"] = json!(wall_time_iso(started_ms));
+            diagnostic_timing["finishedAt"] = json!(wall_time_iso(ended_ms));
+            diagnostic_timing["durationMs"] = json!(ended_ms.saturating_sub(started_ms));
+            let spans = content.model_trace.settled_spans();
+            if !spans.is_empty() {
+                diagnostic_timing["modelSpans"] = json!(spans);
             }
         }
         let mut turn_meta = json!({
@@ -1004,7 +1074,12 @@ impl ProjectAgentRunner {
             "meta":turn_meta,
             "rounds":[{"toolCalls":content.steps}],
         }), &at, None)?;
-        self.set_activity_phase(opts.workspace_id, phase, Some(reply), true);
+        self.update_activity(opts.workspace_id, |activity| {
+            activity.phase = phase.into();
+            activity.reply_text = clip_utf8_bytes(reply, MAX_STREAM_TEXT_BYTES).into();
+            activity.finished_at.get_or_insert(at);
+            activity.model_spans = content.model_trace.settled_spans().to_vec();
+        });
         let failure_card_in_thread = matches!(end, TurnEndKind::Failed { .. });
         let halt_foreground = hold.is_some() || matches!(end, TurnEndKind::CircuitOpen);
         Ok(AgentTurnOutcome {
@@ -1086,56 +1161,6 @@ fn acp_engine_down(code: &str) -> bool {
             | "runtime_invalid_identity"
             | "runtime_scope_mismatch"
     )
-}
-
-pub(super) fn acp_model_spans(
-    start_ms: i64,
-    end_ms: i64,
-    tools: &[(i64, i64)],
-    thought: &str,
-) -> Vec<peer_protocol::reply_trace::ReplyTraceModelSpan> {
-    if end_ms < start_ms {
-        return Vec::new();
-    }
-    let mut spans = Vec::new();
-    let mut cursor = start_ms;
-    let mut thought_used = false;
-    let text = thought.trim();
-    for (tool_start, tool_end) in tools {
-        let tool_start = (*tool_start).max(cursor);
-        if tool_start > cursor {
-            spans.push(model_span(cursor, tool_start, text, &mut thought_used));
-        }
-        cursor = cursor.max(*tool_end);
-    }
-    if end_ms > cursor {
-        spans.push(model_span(cursor, end_ms, text, &mut thought_used));
-    }
-    if spans.is_empty() {
-        spans.push(model_span(start_ms, start_ms, text, &mut thought_used));
-    }
-    spans
-}
-
-fn model_span(
-    start: i64,
-    end: i64,
-    thought: &str,
-    thought_used: &mut bool,
-) -> peer_protocol::reply_trace::ReplyTraceModelSpan {
-    let text = if !*thought_used && !thought.is_empty() {
-        *thought_used = true;
-        Some(super::clip_utf8_bytes(thought, 800).to_owned())
-    } else {
-        None
-    };
-    peer_protocol::reply_trace::ReplyTraceModelSpan {
-        started_at_ms: start,
-        ended_at_ms: end,
-        duration_ms: end.saturating_sub(start).max(0) as u64,
-        failed: false,
-        text,
-    }
 }
 
 pub(super) fn append_external_summary(segments: &mut Vec<Value>, id: &str, delta: &str) {
@@ -1250,6 +1275,7 @@ mod tests {
         let runner = host.runner();
 
         let mut content = TurnContent::default();
+        runner.begin_external_trace(&workspace_id, &mut content);
         runner.project_codex_observation(
             &workspace_id,
             &mut content,
@@ -1329,10 +1355,9 @@ mod tests {
             &mut content,
             CodexObservation::Delta("All checks look clean.".into()),
         );
-        // Ensure non-zero elapsed window for diagnosticTiming
-        if let Some(ms) = content.started_ms {
-            content.started_ms = Some(ms.saturating_sub(25));
-        }
+        content
+            .model_trace
+            .settle(content.model_trace.now_ms() + 50);
 
         let input = ProjectInput {
             input_id: "in-1".into(),
@@ -1411,10 +1436,8 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(!spans.is_empty());
-        assert_eq!(
-            spans[0]["text"].as_str(),
-            Some("Inspect workspace and check MCP tools.")
-        );
+        assert!(spans.iter().all(|span| span.get("text").is_none()));
+        assert_eq!(spans[0]["timingSource"], "engine_events");
         assert_eq!(turn_row["meta"]["runtimeContextUsage"]["inputTokens"], 420);
         let tools = turn_row["rounds"][0]["toolCalls"].as_array().unwrap();
         assert_eq!(tools.len(), 3);

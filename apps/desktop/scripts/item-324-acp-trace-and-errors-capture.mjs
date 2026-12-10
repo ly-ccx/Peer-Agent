@@ -1,4 +1,5 @@
-// Hidden, unfocused capture of ACP reply details: real tool rows and a legacy list with no offsets.
+// Hidden, unfocused ACP reply details capture. Pass --live to exercise the live timing contract.
+import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,9 @@ import { electronTestWindowPath, launchElectronTest } from './electron-test-laun
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
-const outputDir = process.env.PEER_CAPTURE_OUT || path.join(tmpdir(), 'item-324-acp-trace-and-errors');
+const captureLive = process.argv.includes('--live');
+const outputDir = process.env.PEER_CAPTURE_OUT || path.join(tmpdir(),
+  captureLive ? 'item-354-acp-live-trace' : 'item-324-acp-trace-and-errors');
 
 const fixture = `
 import { Component, useState } from 'react';
@@ -64,13 +67,38 @@ class Boundary extends Component {
   static getDerivedStateFromError(error) { return { error: String(error && error.stack || error) }; }
   render() { return this.state.error ? <pre id="boot-error">{this.state.error}</pre> : this.props.children; }
 }
+function liveRow() {
+  const start = Date.now() - 53_500;
+  const activity = {
+    workspaceId: 'bot', conversationId: 'acp', turnId: 'live-acp', revision: 9,
+    startedAt: new Date(start).toISOString(), phase: 'thinking', replyTo: [], replyText: '',
+    modelSpans: [[0, 10_000], [11_413, 21_000], [21_487, 42_000], [43_190]].map(([from, to], id) => ({
+      id, timingSource: 'engine_events', startedAtMs: start + from,
+      ...(to === undefined ? { inProgress: true, durationMs: 0 }
+        : { endedAtMs: start + to, durationMs: to - from }),
+    })),
+    segments: [
+      { id: 'read-live', name: 'read_file', from: 10_000, to: 11_413, status: 'done', target: 'Cargo.toml' },
+      { id: 'shell-live', name: 'run_command', from: 21_000, to: 21_487, status: 'done', target: 'git status --short' },
+      { id: 'mem-1', name: 'peer_control/memory_read', from: 42_000, to: 43_190, status: 'error',
+        target: '', error: '用户拒绝了权限请求' },
+    ].map(tool => ({
+      kind: 'tool', id: tool.id, name: tool.name, status: tool.status,
+      startedAtMs: start + tool.from, endedAtMs: start + tool.to, durationMs: tool.to - tool.from,
+      trace: { verb: tool.name === 'run_command' ? 'bash' : tool.name,
+        status: tool.error ? 'failed' : 'done', targetSummary: tool.target, errorSummary: tool.error },
+    })),
+  };
+  return { type: 'activity', activity };
+}
+
 function Drawer() {
   const params = new URLSearchParams(location.search);
   const legacy = params.get('scene') === 'legacy';
   const [open, setOpen] = useState({ 'tool:mem-1': true });
   document.documentElement.dataset.theme = params.get('theme') === 'dark' ? 'dark' : 'light';
   document.documentElement.dataset.palette = 'frost';
-  const row = legacy
+  const row = params.get('scene') === 'live' ? liveRow() : legacy
     ? { type: 'message', message: complete(legacyMessage), processRounds: legacyRounds }
     : { type: 'message', message: complete(toolsMessage), processRounds: [{ text: '', toolCalls: [...reads, memory] }] };
   return <div className="bot-shell" style={{ height: '100vh', display: 'flex', background: 'var(--chrome-canvas)' }}>
@@ -130,8 +158,15 @@ function measureScene() {
       errorVsLineGapPx: errorBox && lineBox ? round(lineBox.right - errorBox.right) : null,
     };
   });
+  const models = root.querySelectorAll('.bot-trace-segment[data-lane="model"]');
+  const liveModel = root.querySelector('.bot-trace-segment[data-lane="model"][data-in-progress="true"]');
   return {
     text: root.innerText,
+    modelCount: models.length,
+    openModelCount: root.querySelectorAll('.bot-trace-segment[data-lane="model"][data-in-progress="true"]').length,
+    openModelWidth: parseFloat(liveModel?.style.width ?? '0'),
+    modelTime: root.querySelector('.bot-trace-lane .bot-trace-lane-label span')?.textContent?.trim(),
+    insight: root.querySelector('.bot-trace-insight')?.textContent?.trim(),
     hasOffsets: stream?.getAttribute('data-has-offsets') ?? '',
     offsetCount: root.querySelectorAll('.bot-trace-offset').length,
     iconInsetPx: rowBox && iconBox ? Math.round((iconBox.left - rowBox.left) * 10) / 10 : null,
@@ -217,49 +252,95 @@ try {
       const failed = page.locator('.bot-trace-step[data-failed="true"]');
       if (await failed.count()) await failed.scrollIntoViewIfNeeded();
     };
-    await open('light', 'tools');
-    const paper = await page.evaluate(measureScene);
-    await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, '01-acp-trace-real-tools-paper.png'), animations: 'disabled' });
-    await open('dark', 'tools');
-    const obsidian = await page.evaluate(measureScene);
-    await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, '02-acp-trace-real-tools-obsidian.png'), animations: 'disabled' });
-    await open('light', 'legacy');
-    const legacy = await page.evaluate(measureScene);
-    await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, '03-acp-trace-legacy-no-offset-paper.png'), animations: 'disabled' });
-    const windowState = await app.evaluate(({ BrowserWindow }) => {
-      const win = BrowserWindow.getAllWindows()[0];
-      return { windowVisible: win.isVisible(), windowFocused: win.isFocused() };
-    });
-    const report = { paper, obsidian, legacy, ...windowState, pageErrors, consoleErrors };
-    await writeFile(path.join(outputDir, 'report.json'), JSON.stringify(report, null, 2));
-    const problems = [];
-    for (const [label, sample] of [['paper', paper], ['obsidian', obsidian]]) {
-      if (!sample.text.includes('read_file') || !sample.text.includes('peer_control/memory_read')) problems.push(label + ' missing tool names');
-      if (sample.text.includes('acp.tool')) problems.push(label + ' bare acp.tool');
-      if (!sample.text.includes('1 处失败') || sample.text.includes('5 处失败')) problems.push(label + ' failure count ' + sample.text);
-      if (sample.text.includes('无记录') || sample.text.includes('这次回复没有模型分段计时')) problems.push(label + ' missing timing');
-      if (!sample.failedOpen || sample.hasOffsets !== 'true' || sample.offsetCount < 1) problems.push(label + ' tools layout ' + JSON.stringify(sample));
-      if (sample.panelOpacity !== '1' || (sample.detailsOpacity !== '1' && sample.detailsOpacity !== '')) problems.push(label + ' opacity ' + sample.panelOpacity + '/' + sample.detailsOpacity);
-      const errorRows = sample.rowGeometry.filter(entry => entry.hasError && entry.hasDuration);
-      if (!errorRows.length) problems.push(label + ' missing measured error row');
-      for (const entry of sample.rowGeometry) {
-        if (entry.lineRight !== null && entry.durationLeft !== null && entry.lineRight > entry.durationLeft + 0.5) {
-          problems.push(`${label} row[${entry.index}] line overlaps duration (${entry.lineRight} > ${entry.durationLeft})`);
-        }
-        if (entry.errorRight !== null && entry.durationLeft !== null && entry.errorRight > entry.durationLeft + 0.5) {
-          problems.push(`${label} row[${entry.index}] error overlaps duration (${entry.errorRight} > ${entry.durationLeft})`);
-        }
-        if (entry.errorRight !== null && entry.lineRight !== null && entry.errorRight > entry.lineRight + 0.5) {
-          problems.push(`${label} row[${entry.index}] error overflows line (${entry.errorRight} > ${entry.lineRight})`);
+    if (captureLive) {
+      const windowState = () => app.evaluate(({ BrowserWindow }) => {
+        const windows = BrowserWindow.getAllWindows();
+        return {
+          windowVisible: windows.some(win => win.isVisible()),
+          windowFocused: windows.some(win => win.isFocused()),
+        };
+      });
+      const assertWindow = async () => {
+        assert.deepEqual(await windowState(), { windowVisible: false, windowFocused: false });
+      };
+      await assertWindow();
+      const themes = {};
+      for (const [theme, name] of [['light', 'paper'], ['dark', 'obsidian']]) {
+        await open(theme, 'live');
+        await assertWindow();
+        const before = await page.evaluate(measureScene);
+        await page.waitForFunction(previous => {
+          const model = document.querySelector('.bot-trace-segment[data-lane="model"][data-in-progress="true"]');
+          const total = document.querySelector('.bot-trace-lane .bot-trace-lane-label span');
+          return parseFloat(model?.style.width ?? '0') > previous.width && total?.textContent !== previous.time;
+        }, { width: before.openModelWidth, time: before.modelTime });
+        const after = await page.evaluate(measureScene);
+        assert.ok(after.modelCount >= 2);
+        assert.equal(after.openModelCount, 1);
+        assert.notEqual(after.modelTime, '无记录');
+        assert.match(after.modelTime ?? '', /[0-9]/);
+        assert.equal(after.insight, '模型分段按引擎事件与工具间隙推导 · 1 处失败');
+        assert.doesNotMatch(after.text, /这次回复没有模型分段计时/);
+        assert.match(after.text, /正在整理思路/);
+        assert.ok(after.failedOpen);
+        const screenshot = `item-354-acp-live-trace-${name}.png`;
+        await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, screenshot), animations: 'disabled' });
+        await assertWindow();
+        themes[name] = { before, after, screenshot };
+      }
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+      await writeFile(path.join(outputDir, 'item-354-acp-live-trace-report.json'),
+        JSON.stringify({
+          scenario: 'ACP activity fixture rendered by the desktop reply-details component',
+          revision: process.env.PEER_CAPTURE_REVISION,
+          ...await windowState(), pageErrors, consoleErrors, themes,
+        }, null, 2));
+    } else {
+      await open('light', 'tools');
+      const paper = await page.evaluate(measureScene);
+      await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, '01-acp-trace-real-tools-paper.png'), animations: 'disabled' });
+      await open('dark', 'tools');
+      const obsidian = await page.evaluate(measureScene);
+      await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, '02-acp-trace-real-tools-obsidian.png'), animations: 'disabled' });
+      await open('light', 'legacy');
+      const legacy = await page.evaluate(measureScene);
+      await page.locator('.bot-drawer-dock').screenshot({ path: path.join(outputDir, '03-acp-trace-legacy-no-offset-paper.png'), animations: 'disabled' });
+      const windowState = await app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        return { windowVisible: win.isVisible(), windowFocused: win.isFocused() };
+      });
+      const report = { paper, obsidian, legacy, ...windowState, pageErrors, consoleErrors };
+      await writeFile(path.join(outputDir, 'report.json'), JSON.stringify(report, null, 2));
+      const problems = [];
+      for (const [label, sample] of [['paper', paper], ['obsidian', obsidian]]) {
+        if (!sample.text.includes('read_file') || !sample.text.includes('peer_control/memory_read')) problems.push(label + ' missing tool names');
+        if (sample.text.includes('acp.tool')) problems.push(label + ' bare acp.tool');
+        if (!sample.text.includes('1 处失败') || sample.text.includes('5 处失败')) problems.push(label + ' failure count ' + sample.text);
+        if (sample.text.includes('无记录') || sample.text.includes('这次回复没有模型分段计时')) problems.push(label + ' missing timing');
+        if (!sample.failedOpen || sample.hasOffsets !== 'true' || sample.offsetCount < 1) problems.push(label + ' tools layout ' + JSON.stringify(sample));
+        if (sample.panelOpacity !== '1' || (sample.detailsOpacity !== '1' && sample.detailsOpacity !== '')) problems.push(label + ' opacity ' + sample.panelOpacity + '/' + sample.detailsOpacity);
+        const errorRows = sample.rowGeometry.filter(entry => entry.hasError && entry.hasDuration);
+        if (!errorRows.length) problems.push(label + ' missing measured error row');
+        for (const entry of sample.rowGeometry) {
+          if (entry.lineRight !== null && entry.durationLeft !== null && entry.lineRight > entry.durationLeft + 0.5) {
+            problems.push(`${label} row[${entry.index}] line overlaps duration (${entry.lineRight} > ${entry.durationLeft})`);
+          }
+          if (entry.errorRight !== null && entry.durationLeft !== null && entry.errorRight > entry.durationLeft + 0.5) {
+            problems.push(`${label} row[${entry.index}] error overlaps duration (${entry.errorRight} > ${entry.durationLeft})`);
+          }
+          if (entry.errorRight !== null && entry.lineRight !== null && entry.errorRight > entry.lineRight + 0.5) {
+            problems.push(`${label} row[${entry.index}] error overflows line (${entry.errorRight} > ${entry.lineRight})`);
+          }
         }
       }
+      if (legacy.offsetCount !== 0 || legacy.hasOffsets !== 'false') problems.push('legacy offsets ' + JSON.stringify(legacy));
+      if (legacy.iconInsetPx === null || legacy.iconInsetPx > 12) problems.push('legacy inset ' + legacy.iconInsetPx);
+      if (windowState.windowVisible !== false || windowState.windowFocused !== false) problems.push('window visible or focused');
+      if (pageErrors.length || consoleErrors.length) problems.push('errors ' + JSON.stringify({ pageErrors, consoleErrors }));
+      if (problems.length) throw new Error(problems.join('; '));
+      console.log(JSON.stringify(report, null, 2));
     }
-    if (legacy.offsetCount !== 0 || legacy.hasOffsets !== 'false') problems.push('legacy offsets ' + JSON.stringify(legacy));
-    if (legacy.iconInsetPx === null || legacy.iconInsetPx > 12) problems.push('legacy inset ' + legacy.iconInsetPx);
-    if (windowState.windowVisible !== false || windowState.windowFocused !== false) problems.push('window visible or focused');
-    if (pageErrors.length || consoleErrors.length) problems.push('errors ' + JSON.stringify({ pageErrors, consoleErrors }));
-    if (problems.length) throw new Error(problems.join('; '));
-    console.log(JSON.stringify(report, null, 2));
   } finally {
     await app.close();
   }

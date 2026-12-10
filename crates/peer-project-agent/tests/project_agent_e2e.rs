@@ -1866,7 +1866,10 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     assert!(done.finished_at.is_some());
     assert_eq!(done.model_spans.len(), 2);
     for span in &done.model_spans {
-        assert!(span.ended_at_ms >= span.started_at_ms);
+        assert!(
+            span.ended_at_ms
+                .is_some_and(|end| end >= span.started_at_ms)
+        );
         assert!(span.text.is_none());
     }
     let detail = host.directory().read_conversation(

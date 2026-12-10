@@ -106,6 +106,7 @@ export function stitchReplyTraces(rows: readonly TraceRow[], now: number, worksp
       steps, started: origin, total: Math.max(spanned, summed), phase, failures, toolCount,
       ...(hasToolTime ? { toolTime } : {}),
       ...(hasModelTime ? { modelTime } : {}),
+      ...(parts.some(part => part.trace.hasEngineEventTiming) ? { hasEngineEventTiming: true } : {}),
       ...(contextUsage ? { contextUsage } : {}),
     },
     marks,

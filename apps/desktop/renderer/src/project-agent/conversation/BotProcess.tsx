@@ -247,15 +247,20 @@ function TraceWaterfall({ trace, i18n, selected, onSelect }: { readonly trace: R
           ?? step.details?.targetSummary ?? step.text, step.duration === undefined ? '' : traceDuration(step.duration, true)].filter(Boolean).join(' · ');
         return <button key={step.id} type="button" title={caption} aria-label={caption} aria-pressed={selected === step.id}
           data-lane={lane.kind} data-alternate={index % 2 === 1} data-failed={Boolean(step.failed)}
-          className="bot-trace-segment" style={{ left: `min(${left}%, calc(100% - 4px))`, width: `${Math.max(0, right - left)}%` }}
+          data-in-progress={step.inProgress} data-timing-source={step.timingSource}
+          className="bot-trace-segment" style={{
+            left: step.timingSource === 'engine_events' ? `${left}%` : `min(${left}%, calc(100% - 4px))`,
+            width: `${Math.max(0, right - left)}%`,
+          }}
           onClick={() => onSelect(step.id)} />;
       }) : null}</div>
     </div>)}
-    <p className="bot-trace-insight">{total && trace.modelTime !== undefined && trace.modelTime <= total
+    <p className="bot-trace-insight">{trace.hasEngineEventTiming ? i18n.t('projectAgent.trace.engineEventTiming')
+      : total && trace.modelTime !== undefined && trace.modelTime <= total
       ? i18n.t('projectAgent.trace.insight', { percent: Math.round(trace.modelTime / total * 100),
         model: traceDuration(trace.modelTime, trace.modelTime < 1_000) })
       : i18n.t(canPosition ? 'projectAgent.trace.modelUnknown' : 'projectAgent.trace.partialTiming')}
-      {trace.failures ? <> <span>{i18n.t('projectAgent.trace.failed', { count: trace.failures })}</span></> : null}
+      {trace.failures ? <> {trace.hasEngineEventTiming ? '· ' : ''}<span>{i18n.t('projectAgent.trace.failed', { count: trace.failures })}</span></> : null}
     </p>
   </div>;
 }

@@ -93,6 +93,20 @@ impl CodexApprovalBridge {
         item: Value,
         cancel: &CancellationToken,
     ) -> Result<Option<CodexObservation>, &'static str> {
+        self.review_observed(harness, host, ticket, item, cancel, &mut |_| {})
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn review_observed(
+        &self,
+        harness: &mut CodexAppServerHarness,
+        host: &mut DirectTurnToolExecutor<'_>,
+        ticket: uuid::Uuid,
+        item: Value,
+        cancel: &CancellationToken,
+        observe: &mut (dyn FnMut(CodexObservation) + Send),
+    ) -> Result<Option<CodexObservation>, &'static str> {
         let alias = if item["type"] == "fileChange" {
             FILE_ALIAS
         } else {
@@ -164,7 +178,7 @@ impl CodexApprovalBridge {
                     CodexObservation::Approval { ticket, .. } => {
                         harness.resolve_direct_ticket(*ticket, false).await?;
                     }
-                    _ => {}
+                    _ => observe(observation),
                 }
             };
             let CodexObservation::Item { item, .. } = &settled else { unreachable!() };

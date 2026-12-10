@@ -596,6 +596,7 @@ export type TranslationKey =
   | 'projectAgent.trace.unmeasured'
   | 'projectAgent.trace.insight'
   | 'projectAgent.trace.modelUnknown'
+  | 'projectAgent.trace.engineEventTiming'
   | 'projectAgent.trace.partialTiming'
   | 'projectAgent.trace.error'
   | 'projectAgent.trace.matches'
@@ -2898,6 +2899,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.unmeasured': '无记录',
     'projectAgent.trace.insight': '{percent}% 耗时在模型请求（{model}）',
     'projectAgent.trace.modelUnknown': '这次回复没有模型分段计时。',
+    'projectAgent.trace.engineEventTiming': '模型分段按引擎事件与工具间隙推导',
     'projectAgent.trace.partialTiming': '仅显示已有耗时记录。',
     'projectAgent.trace.error': '报错',
     'projectAgent.trace.matches': '{count} 处命中',
@@ -4911,6 +4913,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.unmeasured': 'No data',
     'projectAgent.trace.insight': 'Model requests took {percent}% ({model}).',
     'projectAgent.trace.modelUnknown': 'Model timing was unrecorded for this reply.',
+    'projectAgent.trace.engineEventTiming': 'Model spans derived from engine events and tool gaps',
     'projectAgent.trace.partialTiming': 'Only recorded timings are shown.',
     'projectAgent.trace.error': 'Error',
     'projectAgent.trace.matches': '{count} matches',

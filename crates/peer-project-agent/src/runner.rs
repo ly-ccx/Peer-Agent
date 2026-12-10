@@ -15,6 +15,7 @@ mod direct_projection;
 mod direct_recovery;
 mod external_control;
 pub(crate) mod external_launch;
+mod external_model_trace;
 mod global_tools;
 mod history;
 mod provider_checkpoint;
@@ -628,9 +629,13 @@ impl ProjectAgentRunner {
         started_at: &str,
         input: Value,
         trace: Option<&ReplyTraceTool>,
+        model_spans: Option<Vec<ReplyTraceModelSpan>>,
     ) {
         const MAX_ACTIVITY_SEGMENTS: usize = 100;
         self.update_activity(workspace_id, |act| {
+            if let Some(spans) = model_spans {
+                act.model_spans = spans;
+            }
             act.phase = "tool".to_owned();
             if act.segments.len() < MAX_ACTIVITY_SEGMENTS {
                 let mut seg = json!({
@@ -665,9 +670,13 @@ impl ProjectAgentRunner {
         result: Value,
         trace: Option<&ReplyTraceTool>,
         timing: Option<(i64, i64, u64)>,
+        model_spans: Option<Vec<ReplyTraceModelSpan>>,
     ) {
         let status = if ok { "done" } else { "error" };
         self.update_activity(workspace_id, |act| {
+            if let Some(spans) = model_spans {
+                act.model_spans = spans;
+            }
             if let Some(seg) = act
                 .segments
                 .iter_mut()
@@ -4986,6 +4995,7 @@ impl ProjectAgentRunner {
                     &started_at,
                     activity_preview_budget.project(&input_preview, INPUT_LIMIT),
                     Some(&trace),
+                    None,
                 );
 
                 let call_name = call.name.clone();
@@ -5138,6 +5148,7 @@ impl ProjectAgentRunner {
                                 .project(&ToolPreview::new(&failure), RESULT_LIMIT),
                             Some(&trace),
                             Some((ended_ms, ended_ms, 0)),
+                            None,
                         );
                         remember_turn_action(
                             turn_state.as_ref(),
@@ -5339,6 +5350,7 @@ impl ProjectAgentRunner {
                     activity_preview_budget.project(&result_preview, RESULT_LIMIT),
                     Some(&trace),
                     Some((dispatch_start, ended_ms, dispatch_duration)),
+                    None,
                 );
                 // The trace is a display record; model history below still gets the
                 // original tool output. Preserve objects for legacy round readers.
@@ -6513,6 +6525,7 @@ mod tests {
             "2026-11-22T00:00:01.000Z",
             PreviewBudget::default().project(&ToolPreview::new(&Value::Null), INPUT_LIMIT),
             None,
+            None,
         );
         assert_eq!(
             runner.activity_for("ws-a").unwrap().segments,
@@ -6533,6 +6546,7 @@ mod tests {
             "2026-11-22T00:00:02.000Z",
             PreviewBudget::default()
                 .project(&ToolPreview::new(&json!("fixture content")), RESULT_LIMIT),
+            None,
             None,
             None,
         );

@@ -540,3 +540,12 @@ test('a durable waiting input is restored after reload and keeps its canonical r
   const committed = normalizeBotMessage({ id: 'input-received', inputId: 'received', role: 'user', kind: 'user_input', content: '?', createdAt })!;
   assert.deepEqual(applyOptimistic([committed], main), [committed]);
 });
+
+test('historical model timings preserve engine provenance and exclude unfinished spans', () => {
+  const old = { startedAtMs: 800, endedAtMs: 1_000, durationMs: 200 };
+  const engine = { id: 2, timingSource: 'engine_events', startedAtMs: 1_500, endedAtMs: 2_000, durationMs: 500 };
+  const provisional = { id: 4, timingSource: 'engine_events', startedAtMs: 2_500, inProgress: true, durationMs: 0 };
+  const turn = normalizeBotMessage({ id: 'trace', kind: 'agent_turn',
+    meta: { diagnosticTiming: { modelSpans: [old, engine, provisional] } } })!;
+  assert.deepEqual(turn.traceModelSpans, [{ ...old, failed: false }, { ...engine, failed: false }]);
+});
