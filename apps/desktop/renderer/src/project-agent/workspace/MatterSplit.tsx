@@ -1,5 +1,6 @@
 import { TaskCancellationProvider } from '../state/TaskCancellation';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { Overlay } from '../../app/components/Overlay';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from '../drawer/EvidenceView';
 import { readDrawerSession } from '../state/drawerState';
@@ -69,34 +70,10 @@ export function MatterSplit({
   const zh = i18n.locale.startsWith('zh');
   const [menu, setMenu] = useState(false);
   const [handoff, setHandoff] = useState(false);
+  const menuId = useId();
   const menuButton = useRef<HTMLButtonElement>(null);
-  const menuPanel = useRef<HTMLDivElement>(null);
+  const menuEdge = useRef<HTMLSpanElement>(null);
   const paneAsk = useRef<(() => void) | null>(null);
-  const closeMenu = () => {
-    setMenu(false);
-    menuButton.current?.focus({ preventScroll: true });
-  };
-  useEffect(() => {
-    if (!menu) return undefined;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (menuButton.current?.contains(target) || menuPanel.current?.contains(target)) return;
-      closeMenu();
-    };
-    const onEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu();
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onEscape);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onEscape);
-    };
-  }, [menu]);
   const review = matter ? matterPresentation({ ...matter, runs: read.value?.runs ?? [] }).display === 'review' : false;
   const handoffFrom = read.value?.runs[0]?.runtimeIdentity?.runtimeInstanceId ?? '';
   async function exportMarkdown() {
@@ -157,18 +134,32 @@ export function MatterSplit({
         <span>{zh ? '任务书' : 'Matter'}{matter && ` #${matter.number}`}</span>
       </nav>
       <div className="matter-ledger-tools">
-        <button type="button" ref={menuButton} aria-expanded={menu} aria-label={zh ? '更多操作' : 'More actions'} onClick={() => setMenu(open => !open)}>
+        <span ref={menuEdge} className="matter-ledger-menu-edge" aria-hidden="true" />
+        <button type="button" ref={menuButton} aria-expanded={menu} aria-haspopup="menu" aria-controls={menu ? menuId : undefined} aria-label={zh ? '更多操作' : 'More actions'} onClick={() => setMenu(open => !open)}>
           <PeerIcon name="ellipsis" size={15} />
         </button>
-        {menu && matter ? <div className="matter-ledger-menu" role="menu" ref={menuPanel}>
-          <button type="button" role="menuitem" onClick={() => void exportMarkdown()}><PeerIcon name="fileText" size={14} />{zh ? '导出 Markdown' : 'Export Markdown'}</button>
-          <button type="button" role="menuitem" disabled={!handoffFrom} onClick={() => { setMenu(false); setHandoff(true); }}><PeerIcon name="refresh" size={14} />{zh ? '交接执行引擎' : 'Hand off engine'}</button>
-          {review ? <button type="button" role="menuitem" onClick={() => void closeNow()}><PeerIcon name="check" size={14} />{zh ? '提前标记完成' : 'Mark done early'}</button> : null}
-          <span className="matter-ledger-menu-sep" />
-          <button type="button" role="menuitem" className="is-danger" onClick={() => { setMenu(false); paneAsk.current?.(); }}>
-            <PeerIcon name="trash" size={14} />{zh ? '取消任务书' : 'Cancel matter'}
-          </button>
-        </div> : null}
+        {menu && matter && (menuEdge.current ?? menuButton.current) ? (
+          <Overlay
+            id={menuId}
+            anchor={(menuEdge.current ?? menuButton.current)!}
+            restoreFocusRef={menuButton}
+            ariaLabel={zh ? '更多操作' : 'More actions'}
+            panelClassName="matter-ledger-menu"
+            onClose={() => setMenu(false)}
+          >
+            {({ requestClose }) => (
+              <div className="matter-ledger-menu-list" role="menu">
+                <button type="button" role="menuitem" onClick={() => { requestClose(); void exportMarkdown(); }}><PeerIcon name="fileText" size={14} />{zh ? '导出 Markdown' : 'Export Markdown'}</button>
+                <button type="button" role="menuitem" disabled={!handoffFrom} onClick={() => { setMenu(false); setHandoff(true); }}><PeerIcon name="refresh" size={14} />{zh ? '交接执行引擎' : 'Hand off engine'}</button>
+                {review ? <button type="button" role="menuitem" onClick={() => { requestClose(); void closeNow(); }}><PeerIcon name="check" size={14} />{zh ? '提前标记完成' : 'Mark done early'}</button> : null}
+                <span className="matter-ledger-menu-sep" />
+                <button type="button" role="menuitem" className="is-danger" onClick={() => { setMenu(false); paneAsk.current?.(); }}>
+                  <PeerIcon name="trash" size={14} />{zh ? '取消任务书' : 'Cancel matter'}
+                </button>
+              </div>
+            )}
+          </Overlay>
+        ) : null}
         <button type="button" onClick={onFull} aria-label={full ? (zh ? '分栏' : 'Split view') : (zh ? '全宽展开' : 'Expand')}>
           <PeerIcon name="maximize" size={14} />
         </button>

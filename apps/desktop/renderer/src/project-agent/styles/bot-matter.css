@@ -624,9 +624,13 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-revision-fix .matter-text-button { flex: none; white-space: nowrap; }
 .matter-delivery :is(button, textarea, input):focus-visible,
 .matter-dossier :is(button, textarea, input):focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 1px; }
-.matter-ledger-tools { position: relative; display: flex; align-items: center; gap: 2px; }
+.matter-ledger-tools { position: relative; display: flex; align-items: center; align-self: stretch; gap: 2px; }
 .matter-ledger-tools > button { display: inline-flex; align-items: center; justify-content: center; width: 28px; padding: 0; }
-.matter-ledger-menu { position: absolute; top: 32px; inset-inline-end: 0; z-index: 6; display: flex; flex-direction: column; min-width: 188px; padding: 4px; border: 1px solid color-mix(in srgb, var(--ui-border-subtle) 82%, transparent); border-radius: var(--ui-radius-control); background: var(--paper-base); box-shadow: var(--shadow-popover); }
+.matter-ledger-menu-edge { position: absolute; inset-block: 0; inset-inline-end: 0; width: 196px; pointer-events: none; }
+.pa-overlay--anchored > .matter-ledger-menu { display: flex; flex-direction: column; width: auto; min-width: 188px; padding: 4px; border: 1px solid color-mix(in srgb, var(--ui-border-subtle) 82%, transparent); border-radius: var(--ui-radius-control); background: var(--paper-base); box-shadow: var(--shadow-popover); }
+.pa-overlay--anchored > .matter-ledger-menu::before { content: none; }
+.matter-ledger-menu:focus:not(:focus-visible) { outline: none; }
+.matter-ledger-menu-list { display: flex; flex-direction: column; }
 .matter-ledger-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 0 8px; border: 0; border-radius: var(--ui-radius-control-compact); background: transparent; color: var(--graphite-base); font: inherit; font-size: 12.5px; text-align: start; cursor: pointer; }
 .matter-ledger-menu button:hover { background: var(--paper-hover); }
 .matter-ledger-menu button.is-danger { color: var(--state-danger); }
