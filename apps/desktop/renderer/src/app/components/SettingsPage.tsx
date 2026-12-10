@@ -10,7 +10,6 @@ import { Overlay } from './Overlay';
 import { deferPanel } from './deferPanel';
 import { PeerIcon } from '../../ui/icons';
 const AppearancePanel = deferPanel(() => import('../../appearance/AppearancePanel').then(module => ({ default: module.AppearancePanel })));
-const ArchivesAndHistoryPanel = deferPanel(() => import('./settings/ArchivesAndHistoryPanel').then(module => ({ default: module.ArchivesAndHistoryPanel })));
 const GeneralPanel = deferPanel(() => import('./GeneralPanel').then(module => ({ default: module.GeneralPanel })));
 const LlmSettingsPanel = deferPanel(() => import('./LlmSettingsPanel').then(module => ({ default: module.LlmSettingsPanel })));
 const SystemInstructionsPanel = deferPanel(() => import('./SystemInstructionsPanel').then(module => ({ default: module.SystemInstructionsPanel })));
@@ -33,12 +32,10 @@ function SettingsPageContent({
   ruleId,
   modelCount,
   onBack,
-  onOpenBot,
   onLocaleChanged,
   onReplyLanguageChanged,
   onSystemInstructionsChanged,
   onGitBranchPrefixChanged,
-  onArchivedConversationsChanged,
 }: {
   readonly availableLocales: readonly LocaleCode[];
   readonly i18n: I18nRuntime;
@@ -46,13 +43,11 @@ function SettingsPageContent({
   readonly initialSection?: SettingsSection | null;
   readonly ruleId?: string;
   readonly modelCount: number;
-  readonly onOpenBot: (workspaceId: string) => void;
   readonly onBack: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
   readonly onSystemInstructionsChanged?: (value: string) => void;
   readonly onGitBranchPrefixChanged?: (value: string) => void;
-  readonly onArchivedConversationsChanged?: () => Promise<void> | void;
 }) {
   const navigate = useGuardedNavigation();
   const [section, setSection] = useState(() => resolveSettingsSection(initialSection));
@@ -160,12 +155,6 @@ function SettingsPageContent({
           <ShortcutsPanel i18n={i18n} />
         ) : section === 'updates' ? (
           <UpdatesPanel i18n={i18n} />
-        ) : section === 'archived' ? (
-          <ArchivesAndHistoryPanel
-            i18n={i18n}
-            onConversationsChanged={onArchivedConversationsChanged}
-            onContinued={id => navigate(() => onOpenBot(id))}
-          />
         ) : section === 'routing' ? (
           <ModelRoutingPanel i18n={i18n} />
         ) : section === 'usage' ? (

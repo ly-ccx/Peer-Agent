@@ -258,7 +258,6 @@ function MainApp() {
               </section>
               {activePage === 'settings' ? (
                 <SettingsPage
-                  onOpenBot={workspaceId => { settingsTrigger.current = null; setActivePage('chat'); setBotNotificationFocus({ workspaceId, messageId: null, requestId: ++botNotificationRequestRef.current }); }}
                   key={JSON.stringify(settingsRoute)}
                   availableLocales={availableLocales}
                   i18n={i18n}
@@ -272,7 +271,6 @@ function MainApp() {
                     void refreshProviders();
                   }}
                   onLocaleChanged={refreshBootstrap}
-                  onArchivedConversationsChanged={noopRefreshConversations}
                 />
               ) : null}
 

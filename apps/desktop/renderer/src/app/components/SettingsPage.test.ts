@@ -45,6 +45,12 @@ test('approval deep links keep the original rule identity and revocation returns
   assert.match(source, /<WorkspaceVault[\s\S]*ruleId=\{ruleId\}/);
   assert.match(approvals, /includeRevoked: revoked/);
   assert.match(approvals, /document\.getElementById\('vault-rule-' \+ ruleId\)/);
-  assert.match(approvals, /'vault.rules.revoke'[\s\S]*ruleId: rule.id,[\s\S]*expectedRevision: rule.revision/);
-  assert.match(approvals, /historyFilter.current\?\.querySelector\('button'\)\?\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(approvals, /'vault\.rules\.revoke'[\s\S]*ruleId: rule\.id,[\s\S]*expectedRevision: rule\.revision/);
+  assert.match(approvals, /historyFilter\.current\?\.querySelector\('button'\)\?\.focus\(\{ preventScroll: true \}\)/);
+});
+
+test('settings page no longer imports or renders the retired archived panel', () => {
+  assert.doesNotMatch(source, /\bArchivesAndHistoryPanel\b|\bArchivedConversationsPanel\b/);
+  assert.doesNotMatch(source, /section === 'archived'|onArchivedConversationsChanged/);
+  assert.doesNotMatch(css, /\.archived-conversations?-|settings-archives/);
 });
