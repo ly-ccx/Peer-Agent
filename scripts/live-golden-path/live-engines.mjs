@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareCodexHome } from '../release/pre-release-realworld-live.mjs';
@@ -17,27 +16,7 @@ const engines = [
   { cli: 'cursor-agent', manifestId: 'cursor_agent', kind: 'acp' },
 ];
 
-const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const realTurnBudget = 100_000;
-
-async function guardedCli(box, spec, executable) {
-  if (process.platform !== 'darwin') return executable;
-  const directory = join(box.home, '.local', 'bin');
-  await mkdir(directory, { recursive: true });
-  const policy = join(box.path, 'protect-personal-data.sb');
-  const home = homedir();
-  const persistent = ['.peer-agent', '.codex', '.claude', '.gemini', '.cursor']
-    .map(name => '(subpath ' + JSON.stringify(join(home, name)) + ')');
-  await writeFile(policy, [
-    '(version 1)', '(allow default)',
-    '(deny file-write* ' + persistent.join(' ') + ')',
-    '(deny file-read* ' + persistent[0] + ')',
-  ].join('\n'));
-  const path = join(directory, spec.cli);
-  await writeFile(path, '#!/bin/sh\nexec ' + ['/usr/bin/sandbox-exec', '-f', policy, executable].map(quote).join(' ') + ' "$@"\n',
-    { mode: 0o700 });
-  return path;
-}
 
 function candidates(probe) {
   return probe.routingModels.filter(model => model.reasoningEffortLevels.length > 0 && model.supportsVision);
@@ -130,11 +109,10 @@ export async function runLive(run, report) {
     try {
       await run(`live-${spec.cli}`, { peer: true }, async context => {
         const { box, project } = context;
-        const binaryPath = await guardedCli(box, spec, path);
         const configDir = spec.cli === 'codex' ? await prepareCodexHome(undefined, join(box.home, '.codex')) : null;
         if (configDir) await writeFile(join(configDir, 'config.toml'), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
         const probe = await registerRuntime(project.core, {
-          instanceId: 'live-' + spec.cli, manifestId: spec.manifestId, binaryPath, ...(configDir ? { configDir } : {}),
+          instanceId: 'live-' + spec.cli, manifestId: spec.manifestId, binaryPath: path, ...(configDir ? { configDir } : {}),
         });
         const { admitted, version, routingModels, admissionCode, diagnosticCode, diagnostic, stage } = probe;
         engine.probe = { admitted, version, routingModels, admissionCode, diagnosticCode, diagnostic, stage };

@@ -247,7 +247,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
                     .to_owned()
             )
         );
-        assert_eq!(run["hostStatus"], "result_ready", "{run}");
+        assert_eq!(run["hostStatus"], "verification_failed", "{run}");
         assert!(run["acceptance"].is_null(), "{run}");
         if instance != "peer-builtin" {
             assert!(

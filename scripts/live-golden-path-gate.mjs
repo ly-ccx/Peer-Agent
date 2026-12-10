@@ -5,7 +5,7 @@ import { createReadStream } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Core, createProject } from './live-golden-path/core.mjs';
 import { installFixtures } from './live-golden-path/fixtures.mjs';
-import { clean, isolatedRun, nativeBinary, sandbox, snapshot, stopOrphans, writeReport } from './live-golden-path/isolation.mjs';
+import { clean, isolatedRun, isolationChanges, nativeBinary, sandbox, snapshot, stopOrphans, writeReport } from './live-golden-path/isolation.mjs';
 import { runLive } from './live-golden-path/live-engines.mjs';
 import { startProvider } from './live-golden-path/provider.mjs';
 import { matterDelivery } from './live-golden-path/scenarios-matters.mjs';
@@ -150,11 +150,14 @@ async function main() {
       } finally {
         await clean(root);
       }
-      const after = await snapshot();
-      report.isolation.changed = Object.keys(before).filter(key => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
-      assert.equal(report.isolation.changed.length, 0, 'Protected user paths changed during the gate: '
-        + report.isolation.changed.join(', '));
-      return { watched: Object.keys(before), temporaryDirectoryRemoved: true };
+      const { changed, externalHostActivity, strictWatched } = isolationChanges(before, await snapshot());
+      Object.assign(report.isolation, { changed, externalHostActivity });
+      const evidence = {
+        kernelWriteGuard: process.platform === 'darwin', strictWatched, externalHostActivity, temporaryDirectoryRemoved: true,
+      };
+      report.isolation.evidence = evidence;
+      assert.equal(changed.length, 0, 'Protected user paths changed during the gate: ' + changed.join(', '));
+      return evidence;
     });
     process.removeListener('SIGINT', interrupt);
     process.removeListener('SIGTERM', interrupt);

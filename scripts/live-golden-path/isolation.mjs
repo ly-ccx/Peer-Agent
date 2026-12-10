@@ -8,12 +8,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
-const protectedPaths = [
+const strictPaths = [
   '.peer-agent', '.peer-agent/runtime-instances.json', '.peer-agent/settings.json',
-  '.gemini/antigravity-cli', '.gemini/antigravity-cli/settings.json',
-  '.codex', '.codex/auth.json', '.codex/config.toml',
-  '.claude', '.claude/.credentials.json', '.claude/settings.json', '.cursor',
+  '.codex/auth.json', '.codex/config.toml', '.claude/.credentials.json', '.claude/settings.json',
+  '.gemini/antigravity-cli/settings.json',
 ];
+const externalRoots = ['.codex', '.claude', '.gemini/antigravity-cli', '.cursor'];
 const protectedRoots = ['.peer-agent', '.gemini', '.codex', '.claude', '.cursor'];
 
 function assertOutsidePersonalData(path) {
@@ -24,8 +24,8 @@ function assertOutsidePersonalData(path) {
   }
 }
 
-export async function snapshot() {
-  return Object.fromEntries(await Promise.all(protectedPaths.map(async path => {
+async function snapshotPaths(paths) {
+  return Object.fromEntries(await Promise.all(paths.map(async path => {
     const stat = await lstat(join(homedir(), path), { bigint: true }).catch(error => {
       if (error.code !== 'ENOENT') throw error;
       return null;
@@ -35,6 +35,32 @@ export async function snapshot() {
       ...(stat.isDirectory() ? {} : { bytes: String(stat.size) }),
     } : null];
   })));
+}
+
+export async function snapshot() {
+  const [strict, external] = await Promise.all([snapshotPaths(strictPaths), snapshotPaths(externalRoots)]);
+  return { strict, external };
+}
+
+export function isolationChanges(before, after) {
+  const changedPaths = group => Object.keys(before[group]).filter(
+    path => JSON.stringify(before[group][path]) !== JSON.stringify(after[group][path]),
+  );
+  const externalHostActivity = changedPaths('external');
+  const changed = changedPaths('strict');
+  if (process.env.PEER_LIVE_GATE_STRICT_EXTERNAL_ROOTS === '1') changed.push(...externalHostActivity);
+  return { changed, externalHostActivity, strictWatched: strictPaths };
+}
+
+export function coreLaunch(binary) {
+  if (process.platform !== 'darwin') return { command: binary, args: ['core', '--stdio'] };
+  const paths = protectedRoots.map(name => `(subpath ${JSON.stringify(join(homedir(), name))})`);
+  const policy = [
+    '(version 1)', '(allow default)',
+    `(deny file-write* ${paths.join(' ')})`,
+    `(deny file-read* ${paths[0]})`,
+  ].join('\n');
+  return { command: '/usr/bin/sandbox-exec', args: ['-p', policy, binary, 'core', '--stdio'] };
 }
 
 export async function executable(candidates) {

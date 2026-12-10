@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { coreLaunch } from './isolation.mjs';
 
 export async function until(description, read, timeout = 15_000) {
   const deadline = performance.now() + timeout;
@@ -24,7 +25,8 @@ export class Core {
   #events = [];
 
   constructor(binary, cwd, env) {
-    this.#child = spawn(binary, ['core', '--stdio'], {
+    const { command, args } = coreLaunch(binary);
+    this.#child = spawn(command, args, {
       cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
     });
     const fail = error => {
