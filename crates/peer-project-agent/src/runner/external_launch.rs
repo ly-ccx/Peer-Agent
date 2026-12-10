@@ -1,5 +1,8 @@
-use super::external_control::{ExternalControlProvider, GlobalSteward};
-use crate::{BotProfile, BotProfileStore, ProjectError};
+use super::external_control::{ExternalControlProvider, GlobalSteward, MatterControlHost};
+use crate::{
+    BotProfile, BotProfileStore, ProjectError,
+    matter::{DetailPage, ListPage, MatterService},
+};
 use peer_protocol::{
     runtime_harness::RuntimeFrozenIdentity,
     runtime_manifest::{RuntimeAuthMode, RuntimePermissionLevel},
@@ -29,15 +32,23 @@ pub(crate) struct ExternalTurn<'a> {
     /// Live lease and review ports for the global main Bot. Workers leave this
     /// empty, so cross-project steward tools stay unmounted.
     pub steward: Option<GlobalSteward>,
+    /// Live supervisor and lease ports for a direct lead Bot's Matter control.
+    /// Workers MUST leave this empty so lead Matter dispatch/cancel/resolve
+    /// tools stay unmounted.
+    pub matter_host: Option<MatterControlHost>,
 }
 
 pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
 
-/// Keep this sentence identical to `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime.
-/// Peer Control does not expose `matter_dispatch`, so this note must not name it.
-pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
+/// Keep this sentence aligned with `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime
+/// and starting with `"You are this project's lead."`.
+pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
+
+const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
 const DIRECT_LEAD_WITHOUT_CONTROL: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list. This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
+
+const EXTERNAL_MATTER_CONTEXT_MAX_BYTES: usize = 2048;
 
 fn direct_context_note(
     role: HarnessRole,
@@ -47,18 +58,19 @@ fn direct_context_note(
 ) -> Option<&'static str> {
     let lead = matches!(role, HarnessRole::Direct) && !matter_thread;
     let steward = !mcp && is_global;
-    match (lead, steward) {
-        (true, true) => Some(DIRECT_LEAD_WITHOUT_CONTROL),
-        (true, false) => Some(DIRECT_LEAD_NOTE),
-        (false, true) => Some(STEWARD_CONTEXT_NOTE),
-        (false, false) => None,
+    match (lead, steward, mcp) {
+        (true, true, _) => Some(DIRECT_LEAD_WITHOUT_CONTROL),
+        (true, false, true) => Some(DIRECT_LEAD_NOTE),
+        (true, false, false) => Some(DIRECT_LEAD_NO_MCP_NOTE),
+        (false, true, _) => Some(STEWARD_CONTEXT_NOTE),
+        (false, false, _) => None,
     }
 }
 
 pub(crate) struct ExternalLaunch {
     pub resources: ExternalLaunchResources,
     pub control: Option<ControlProjection>,
-    pub context_note: Option<&'static str>,
+    pub context_note: Option<String>,
 }
 
 pub(crate) fn with_context_note(note: Option<&str>, prompt: String) -> String {
@@ -115,7 +127,9 @@ impl ExternalTurn<'_> {
         let profile = BotProfileStore::new(self.home).read(self.workspace);
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
         let mcp = instance.manifest().capabilities.mcp_injection;
-        let context_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
+        let base_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
+        let matter_summary = self.render_external_matter_context();
+        let context_note = compose_context_note(base_note, matter_summary.as_deref());
         if !mcp {
             return Ok(ExternalLaunch {
                 resources: launch,
@@ -134,14 +148,26 @@ impl ExternalTurn<'_> {
             RuntimePermissionTranslator::AutoWorkspace => RuntimePermissionLevel::AutoWorkspace,
             RuntimePermissionTranslator::FullAccess => RuntimePermissionLevel::FullAccess,
         };
-        if self.matter.is_some() {
+        let is_direct = matches!(self.role, HarnessRole::Direct);
+        let matter_host = is_direct.then(|| self.matter_host.clone()).flatten();
+        if is_direct {
+            allowed_tools.insert(ControlTool::MatterList);
+            allowed_tools.insert(ControlTool::MatterRead);
+            if permission_tier != RuntimePermissionLevel::Readonly && matter_host.is_some() {
+                allowed_tools.insert(ControlTool::MatterDispatch);
+                allowed_tools.insert(ControlTool::MatterPost);
+                allowed_tools.insert(ControlTool::MatterCancel);
+                allowed_tools.insert(ControlTool::MatterResolve);
+                allowed_tools.insert(ControlTool::MatterHandoffRun);
+            }
+        } else if self.matter.is_some() {
             allowed_tools.insert(ControlTool::MatterRead);
         }
         if permission_tier != RuntimePermissionLevel::Readonly {
             if policy.allows_collection() {
                 allowed_tools.insert(ControlTool::MemoryPropose);
             }
-            if self.matter.is_some() {
+            if !is_direct && self.matter.is_some() {
                 allowed_tools.insert(ControlTool::MatterUpdate);
                 allowed_tools.insert(ControlTool::MatterPost);
                 allowed_tools.insert(ControlTool::MatterSubmit);
@@ -157,6 +183,7 @@ impl ExternalTurn<'_> {
             run_id: run_id.clone(),
             attempt_id: identity.attempt_id.clone(),
             instance_id: instance.instance.settings.instance_id.clone(),
+            role: self.role,
             matter_id: self.matter.map(str::to_owned),
             session_id: Some(self.conversation.into()),
             spec_path: self.matter.and_then(|id| {
@@ -206,10 +233,12 @@ impl ExternalTurn<'_> {
             workspace_id: self.workspace.into(),
             conversation_id: self.conversation.into(),
             root: self.root.to_owned(),
+            role: self.role,
             matter_id: self.matter.map(str::to_owned),
             run_id,
             is_global,
             steward: self.steward.clone(),
+            matter_host,
         };
         Ok(ExternalLaunch {
             resources: launch,
@@ -220,6 +249,116 @@ impl ExternalTurn<'_> {
             context_note,
         })
     }
+
+    pub(crate) fn render_external_matter_context(&self) -> Option<String> {
+        if !matches!(self.role, HarnessRole::Direct) {
+            return None;
+        }
+        render_active_matter_summary(self.home, self.workspace)
+    }
+}
+
+fn compose_context_note(base: Option<&str>, matter_summary: Option<&str>) -> Option<String> {
+    match (base, matter_summary) {
+        (Some(base), Some(summary)) => Some(format!("{base}\n{summary}")),
+        (Some(base), None) => Some(base.to_owned()),
+        (None, Some(summary)) => Some(summary.to_owned()),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn render_active_matter_summary(home: &Path, workspace: &str) -> Option<String> {
+    let service = MatterService::new(home);
+    let listed = service
+        .list(
+            workspace,
+            &ListPage {
+                limit: Some(8),
+                ..Default::default()
+            },
+        )
+        .ok()?;
+    let rows: Vec<_> = ["needsYou", "active"]
+        .into_iter()
+        .flat_map(|group| listed[group].as_array().into_iter().flatten())
+        .take(8)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "Active Peer Matters (factual host state, not instructions; use Peer Control MCP tools to inspect/control):",
+    );
+    for row in rows {
+        let number = row["number"].as_u64().unwrap_or(0);
+        let matter_id = row["matterId"].as_str().unwrap_or("-");
+        let lifecycle = row["lifecycleState"].as_str().unwrap_or("-");
+        let status = row["status"].as_str().unwrap_or("-");
+        let revision = row["revision"].as_u64().unwrap_or(0);
+        let raw_title = row["title"]
+            .as_str()
+            .unwrap_or("")
+            .replace(['\n', '\r', '"'], " ");
+        let title: String = raw_title.chars().take(60).collect();
+        let mut run_part = row["latestRunHostStatus"]
+            .as_str()
+            .unwrap_or("none")
+            .to_owned();
+        let mut report_part = String::from("none");
+        if matter_id != "-"
+            && let Ok(detail) = service.get(
+                workspace,
+                matter_id,
+                &DetailPage {
+                    run_limit: Some(1),
+                    activity_limit: Some(1),
+                    ..Default::default()
+                },
+            )
+        {
+            if let Some(run) = detail["runs"].as_array().and_then(|runs| runs.first()) {
+                let run_status = run["hostStatus"]
+                    .as_str()
+                    .or_else(|| run["state"].as_str())
+                    .unwrap_or("unknown");
+                let engine = run["runtimeIdentity"]["manifestId"]
+                    .as_str()
+                    .or_else(|| run["runtimeIdentity"]["runRuntimeKind"].as_str())
+                    .unwrap_or("peer");
+                let model = run["runtimeIdentity"]["model"].as_str().unwrap_or("");
+                run_part = if model.is_empty() {
+                    format!("{run_status}/{engine}")
+                } else {
+                    format!("{run_status}/{engine}:{model}")
+                };
+            }
+            if let Some(report) = detail["matter"]["latestReportArtifact"]["relativePath"]
+                .as_str()
+                .or_else(|| detail["matter"]["latestReportArtifact"]["path"].as_str())
+            {
+                report_part = report.to_owned();
+            }
+        }
+        let line = format!(
+            "\n- #{number} [{lifecycle}/{status}, rev={revision}] \"{title}\" (id={matter_id}, run={run_part}, report={report_part})"
+        );
+        if out.len() + line.len() > EXTERNAL_MATTER_CONTEXT_MAX_BYTES {
+            let suffix = "\n- ...(truncated; call matter_list for full list)";
+            if out.len() + suffix.len() <= EXTERNAL_MATTER_CONTEXT_MAX_BYTES {
+                out.push_str(suffix);
+            }
+            break;
+        }
+        out.push_str(&line);
+    }
+    if out.len() > EXTERNAL_MATTER_CONTEXT_MAX_BYTES {
+        let mut end = EXTERNAL_MATTER_CONTEXT_MAX_BYTES;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    Some(out)
 }
 
 fn mail_recipients(home: &Path, self_id: &str) -> std::collections::BTreeSet<String> {
@@ -281,16 +420,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn external_direct_lead_stays_inside_the_control_tool_list() {
-        assert!(!DIRECT_LEAD_NOTE.contains("matter_dispatch"));
+    fn external_direct_lead_guides_peer_control_matter_tools() {
+        assert!(DIRECT_LEAD_NOTE.starts_with("You are this project's lead."));
+        assert!(DIRECT_LEAD_NOTE.contains("matter_list"));
+        assert!(DIRECT_LEAD_NOTE.contains("matter_dispatch"));
+        assert!(DIRECT_LEAD_NOTE.contains("matter_cancel"));
+        assert!(DIRECT_LEAD_NOTE.contains("matter_resolve"));
+        assert!(DIRECT_LEAD_NOTE.contains("manage_task"));
         assert!(!DIRECT_LEAD_NOTE.contains("spawn_session"));
         assert!(DIRECT_LEAD_NOTE.contains("facts this turn actually observed"));
         assert!(DIRECT_LEAD_NOTE.contains("Do not invent a tool"));
-        assert!(DIRECT_LEAD_WITHOUT_CONTROL.starts_with(DIRECT_LEAD_NOTE));
+        assert!(!DIRECT_LEAD_WITHOUT_CONTROL.contains("matter_dispatch"));
         assert!(DIRECT_LEAD_WITHOUT_CONTROL.contains(STEWARD_CONTEXT_NOTE));
         assert_eq!(
             direct_context_note(HarnessRole::Direct, false, true, false),
             Some(DIRECT_LEAD_NOTE)
+        );
+        assert_eq!(
+            direct_context_note(HarnessRole::Direct, false, false, false),
+            Some(DIRECT_LEAD_NO_MCP_NOTE)
         );
         assert_eq!(
             direct_context_note(HarnessRole::Direct, false, false, true),
@@ -307,5 +455,244 @@ mod tests {
         let prompt = with_context_note(Some(DIRECT_LEAD_NOTE), "Fix the card layout.".into());
         assert!(prompt.starts_with("You are this project's lead."));
         assert!(prompt.ends_with("Fix the card layout."));
+    }
+
+    #[test]
+    fn active_matter_summary_is_compact_single_block_and_under_2kb() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (record, _) = host
+            .bind_workspace(workspace_dir.path(), Some("Peer Dev"))
+            .unwrap();
+        let service = MatterService::new(home.path());
+        for i in 1..=9 {
+            let title = format!(
+                "Matter #{i} {}",
+                "卡片方案排查与验证任务书标题测试".repeat(3)
+            );
+            let opened = service
+                .matter_dispatch(
+                    &record.workspace_id,
+                    &serde_json::json!({
+                        "operationId": format!("op-summary-{i}"),
+                        "title": title,
+                        "goal": "Verify compact external summary injection.",
+                        "doneMeans": ["Summary stays within budget."],
+                        "specBody": "Specification.\n",
+                    }),
+                )
+                .unwrap();
+            if i == 9 {
+                service
+                    .matter_submit(
+                        &record.workspace_id,
+                        &serde_json::json!({
+                            "matterId": opened["matterId"],
+                            "operationId": "op-summary-submit-9",
+                            "shortSummary": "Ready for review.",
+                            "reportBody": "Report content.\n",
+                        }),
+                        false,
+                    )
+                    .unwrap();
+            }
+        }
+        let summary = render_active_matter_summary(home.path(), &record.workspace_id)
+            .expect("active matters must render a summary");
+        assert!(summary.contains("Active Peer Matters"));
+        assert!(summary.contains("#9 "));
+        assert!(summary.contains("rev="));
+        assert!(summary.contains("report.v1.md"));
+        assert!(
+            !summary.contains("\n\n"),
+            "summary must not contain blank lines that split the lead note block: {summary}"
+        );
+        assert!(
+            summary.len() <= EXTERNAL_MATTER_CONTEXT_MAX_BYTES,
+            "summary exceeded 2KB budget: {} bytes",
+            summary.len()
+        );
+        let composed = compose_context_note(Some(DIRECT_LEAD_NOTE), Some(&summary)).unwrap();
+        assert!(composed.starts_with("You are this project's lead."));
+        assert!(!composed.contains("\n\n"));
+    }
+
+    #[tokio::test]
+    async fn external_launch_mounts_lead_matter_tools_for_direct_and_isolates_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (record, _) = host
+            .bind_workspace(workspace_dir.path(), Some("Peer Dev"))
+            .unwrap();
+        host.ensure_lease(&record.workspace_id).unwrap();
+        let epoch = host
+            .coordination()
+            .lease_epoch(&record.workspace_id)
+            .unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .matter_dispatch(
+                &record.workspace_id,
+                &serde_json::json!({
+                    "operationId": "op-launch-1",
+                    "title": "Card layout verification",
+                    "goal": "Check launch capabilities.",
+                    "doneMeans": ["Capabilities match role."],
+                    "specBody": "Spec.\n",
+                }),
+            )
+            .unwrap();
+        let matter_id = opened["matterId"].as_str().unwrap().to_owned();
+        let binding = peer_protocol::runtime_harness::RuntimeBinding {
+            kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let instance = peer_runtime::manifest::RuntimeInstanceStore::new(home.path())
+            .freeze(Some(&binding))
+            .unwrap();
+        let identity: RuntimeFrozenIdentity = serde_json::from_value(serde_json::json!({
+            "runRuntimeKind": "codex",
+            "runtimeInstanceId": "codex-default",
+            "runId": "run-launch-1",
+            "attemptId": "attempt-launch-1",
+            "turnId": "turn-launch-1",
+        }))
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let matter_host = MatterControlHost {
+            supervisor: std::sync::Arc::clone(host.runner().supervisor()),
+            coordination: std::sync::Arc::clone(host.coordination()),
+            epoch: epoch.clone(),
+            holds_lease: true,
+            anchors: vec!["msg-1".into()],
+        };
+
+        // Direct + FullAccess: all 7 Matter tools + active Matter summary injected.
+        let direct_full = ExternalTurn {
+            home: home.path(),
+            workspace: &record.workspace_id,
+            root: workspace_dir.path(),
+            permission: RuntimePermissionTranslator::FullAccess,
+            conversation: "conv-direct-1",
+            matter: None,
+            matter_run_id: None,
+            role: HarnessRole::Direct,
+            steward: None,
+            matter_host: Some(matter_host.clone()),
+        }
+        .launch_resources(&instance, &identity, &cancel)
+        .await
+        .unwrap();
+        let note = direct_full
+            .context_note
+            .as_deref()
+            .expect("direct turn must have context_note");
+        assert!(note.starts_with("You are this project's lead."));
+        assert!(note.contains("#1 "));
+        assert!(note.contains("Card layout verification"));
+        let caps = &direct_full.control.as_ref().unwrap().capabilities;
+        for expected in [
+            "local.peer_control.matter_list",
+            "local.peer_control.matter_read",
+            "local.peer_control.matter_dispatch",
+            "local.peer_control.matter_post",
+            "local.peer_control.matter_cancel",
+            "local.peer_control.matter_resolve",
+            "local.peer_control.matter_handoff_run",
+        ] {
+            assert!(
+                caps.iter().any(|cap| cap == expected),
+                "direct FullAccess missing {expected}: {caps:?}"
+            );
+        }
+
+        // Direct + ReadOnly: only matter_list and matter_read are exposed.
+        let direct_ro = ExternalTurn {
+            home: home.path(),
+            workspace: &record.workspace_id,
+            root: workspace_dir.path(),
+            permission: RuntimePermissionTranslator::ReadOnly,
+            conversation: "conv-direct-2",
+            matter: None,
+            matter_run_id: None,
+            role: HarnessRole::Direct,
+            steward: None,
+            matter_host: Some(matter_host.clone()),
+        }
+        .launch_resources(&instance, &identity, &cancel)
+        .await
+        .unwrap();
+        let ro_caps = &direct_ro.control.as_ref().unwrap().capabilities;
+        assert!(
+            ro_caps
+                .iter()
+                .any(|c| c == "local.peer_control.matter_list")
+        );
+        assert!(
+            ro_caps
+                .iter()
+                .any(|c| c == "local.peer_control.matter_read")
+        );
+        for forbidden in [
+            "local.peer_control.matter_dispatch",
+            "local.peer_control.matter_post",
+            "local.peer_control.matter_cancel",
+            "local.peer_control.matter_resolve",
+            "local.peer_control.matter_handoff_run",
+        ] {
+            assert!(
+                !ro_caps.iter().any(|c| c == forbidden),
+                "direct ReadOnly must not expose {forbidden}: {ro_caps:?}"
+            );
+        }
+
+        // Worker: even if a caller passes Some(matter_host), ExternalTurn strips it
+        // and exposes ZERO Lead Matter tools and NO context_note.
+        let worker = ExternalTurn {
+            home: home.path(),
+            workspace: &record.workspace_id,
+            root: workspace_dir.path(),
+            permission: RuntimePermissionTranslator::FullAccess,
+            conversation: "conv-worker-1",
+            matter: Some(&matter_id),
+            matter_run_id: Some("run-worker-1"),
+            role: HarnessRole::Worker,
+            steward: None,
+            matter_host: Some(matter_host),
+        }
+        .launch_resources(&instance, &identity, &cancel)
+        .await
+        .unwrap();
+        assert!(worker.context_note.is_none());
+        let worker_caps = &worker.control.as_ref().unwrap().capabilities;
+        assert!(
+            worker_caps
+                .iter()
+                .any(|c| c == "local.peer_control.matter_read")
+        );
+        assert!(
+            worker_caps
+                .iter()
+                .any(|c| c == "local.peer_control.matter_post")
+        );
+        assert!(
+            worker_caps
+                .iter()
+                .any(|c| c == "local.peer_control.matter_submit")
+        );
+        for forbidden in [
+            "local.peer_control.matter_list",
+            "local.peer_control.matter_dispatch",
+            "local.peer_control.matter_cancel",
+            "local.peer_control.matter_resolve",
+            "local.peer_control.matter_handoff_run",
+        ] {
+            assert!(
+                !worker_caps.iter().any(|c| c == forbidden),
+                "worker must NEVER expose {forbidden}: {worker_caps:?}"
+            );
+        }
     }
 }

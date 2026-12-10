@@ -11,6 +11,7 @@ pub use transport::ControlHttpMount;
 use crate::{
     CancellationToken,
     gateway_bridge::loopback::{Bearer, Bucket},
+    harness::HarnessRole,
 };
 use peer_protocol::{
     bot_bus,
@@ -39,6 +40,7 @@ pub struct McpScopeSpec {
     pub run_id: String,
     pub attempt_id: String,
     pub instance_id: String,
+    pub role: HarnessRole,
     pub matter_id: Option<String>,
     pub session_id: Option<String>,
     pub spec_path: Option<String>,
@@ -222,23 +224,27 @@ impl PeerControlMcpServer {
 
     fn visible(&self, tool: ControlTool) -> bool {
         let scope = &self.scope.spec;
-        scope.allowed_tools.contains(&tool)
-            && (matches!(
-                tool,
-                ControlTool::MemoryRead
-                    | ControlTool::WorkspaceRead
-                    | ControlTool::MatterRead
-                    | ControlTool::GlobalBotsList
-                    | ControlTool::GlobalBotInspect
-            ) || scope.permission_tier != RuntimePermissionLevel::Readonly)
-            && (!matches!(
-                tool,
-                ControlTool::MatterUpdate
-                    | ControlTool::MatterRead
-                    | ControlTool::MatterPost
-                    | ControlTool::MatterSubmit
-            ) || scope.matter_id.is_some())
-            && (tool != ControlTool::InterBotMail || scope.mail.is_some())
+        if !scope.allowed_tools.contains(&tool) {
+            return false;
+        }
+        if !tool.is_read_only() && scope.permission_tier == RuntimePermissionLevel::Readonly {
+            return false;
+        }
+        if tool.is_lead_only() && !matches!(scope.role, HarnessRole::Direct) {
+            return false;
+        }
+        if matches!(tool, ControlTool::MatterUpdate | ControlTool::MatterSubmit)
+            && scope.matter_id.is_none()
+        {
+            return false;
+        }
+        if matches!(tool, ControlTool::MatterRead | ControlTool::MatterPost)
+            && matches!(scope.role, HarnessRole::Worker)
+            && scope.matter_id.is_none()
+        {
+            return false;
+        }
+        tool != ControlTool::InterBotMail || scope.mail.is_some()
     }
 
     pub(crate) fn visible_tools(&self) -> impl Iterator<Item = ControlTool> + '_ {
@@ -286,7 +292,7 @@ impl PeerControlMcpServer {
         let answer = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ControlError::ScopeRevoked),
-            result = tokio::time::timeout(Duration::from_secs(90), self.host.dispatch(scope, call, &cancel)) => {
+            result = tokio::time::timeout(Duration::from_secs(300), self.host.dispatch(scope, call, &cancel)) => {
                 match result {
                     Ok(result) => result?,
                     Err(_) => {
@@ -321,5 +327,132 @@ impl PeerControlMcpServer {
         Ok(
             json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result}),
         )
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::manifest::ManifestCatalog;
+
+    struct NoopHost;
+
+    #[async_trait::async_trait]
+    impl PeerControlHost for NoopHost {
+        async fn dispatch(
+            &self,
+            _scope: &McpScopeSpec,
+            _call: ControlCall,
+            _cancel: &CancellationToken,
+        ) -> Result<ControlResult, ControlError> {
+            Ok(ControlResult::HostResult(json!({"ok": true})))
+        }
+        fn audit(&self, _event: ControlAuditEvent<'_>) {}
+    }
+
+    fn make_server(
+        role: HarnessRole,
+        matter_id: Option<&str>,
+        tier: RuntimePermissionLevel,
+        tools: &[ControlTool],
+    ) -> PeerControlMcpServer {
+        PeerControlMcpServer::mount(
+            ManifestCatalog::get("codex").expect("codex manifest"),
+            McpScopeSpec {
+                bot_id: "bot".into(),
+                workspace_id: "workspace".into(),
+                run_id: "run-1".into(),
+                attempt_id: "try-1".into(),
+                instance_id: "codex-default".into(),
+                role,
+                matter_id: matter_id.map(str::to_owned),
+                session_id: Some("conv-1".into()),
+                spec_path: None,
+                report_target_path: None,
+                allowed_tools: tools.iter().copied().collect(),
+                permission_tier: tier,
+                allow_global_memory: false,
+                mail: None,
+            },
+            Arc::new(NoopHost),
+        )
+        .expect("mount")
+    }
+
+    #[tokio::test]
+    async fn worker_cannot_see_or_call_lead_matter_tools() {
+        let all_matter = [
+            ControlTool::MatterList,
+            ControlTool::MatterRead,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterPost,
+            ControlTool::MatterSubmit,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ];
+        let worker = make_server(
+            HarnessRole::Worker,
+            Some("matter-1"),
+            RuntimePermissionLevel::FullAccess,
+            &all_matter,
+        );
+        let visible: BTreeSet<_> = worker.visible_tools().collect();
+        assert!(visible.contains(&ControlTool::MatterRead));
+        assert!(visible.contains(&ControlTool::MatterPost));
+        assert!(visible.contains(&ControlTool::MatterSubmit));
+        for forbidden in [
+            ControlTool::MatterList,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ] {
+            assert!(!visible.contains(&forbidden), "worker saw {forbidden:?}");
+            assert_eq!(
+                worker.execute(forbidden, json!({})).await,
+                Err(ControlError::ToolNotAllowed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_role_gates_matter_tools_by_permission_tier() {
+        let lead_tools = [
+            ControlTool::MatterList,
+            ControlTool::MatterRead,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterPost,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ];
+        let readonly = make_server(
+            HarnessRole::Direct,
+            None,
+            RuntimePermissionLevel::Readonly,
+            &lead_tools,
+        );
+        let visible_ro: BTreeSet<_> = readonly.visible_tools().collect();
+        assert_eq!(
+            visible_ro,
+            BTreeSet::from([ControlTool::MatterList, ControlTool::MatterRead])
+        );
+        assert_eq!(
+            readonly
+                .execute(ControlTool::MatterDispatch, json!({}))
+                .await,
+            Err(ControlError::ToolNotAllowed)
+        );
+
+        for tier in [
+            RuntimePermissionLevel::Ask,
+            RuntimePermissionLevel::AutoWorkspace,
+            RuntimePermissionLevel::FullAccess,
+        ] {
+            let server = make_server(HarnessRole::Direct, None, tier, &lead_tools);
+            let visible: BTreeSet<_> = server.visible_tools().collect();
+            assert_eq!(visible.len(), lead_tools.len(), "tier={tier:?}");
+        }
     }
 }

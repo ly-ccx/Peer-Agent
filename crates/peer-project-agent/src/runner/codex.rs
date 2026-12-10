@@ -182,6 +182,13 @@ impl ProjectAgentRunner {
             steward: profile
                 .is_global()
                 .then(|| self.global_steward(opts.workspace_id, &epoch)),
+            matter_host: Some(external_control::MatterControlHost {
+                supervisor: Arc::clone(&self.supervisor),
+                coordination: Arc::clone(&self.coordination),
+                epoch: epoch.clone(),
+                holds_lease: opts.holds_lease,
+                anchors: vec![anchor.clone()],
+            }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await?;
@@ -223,7 +230,7 @@ impl ProjectAgentRunner {
                 crate::runtime_binding::ExternalResumeMode::DispatchSession,
             )?;
             let prompt = crate::attachments::append_external_text_attachments(
-                external_launch::with_context_note(context_note, prepared.prompt),
+                external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
                 &prepared_attachments.text_blocks,
             );
             let resume = prepared.resume_session_id;

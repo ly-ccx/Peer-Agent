@@ -129,6 +129,7 @@ impl SessionSupervisor {
             matter_run_id: None,
             role: HarnessRole::Worker,
             steward: None,
+            matter_host: None,
         }
         .launch_resources(&instance, &identity, &local_cancel)
         .await?;
@@ -183,7 +184,7 @@ impl SessionSupervisor {
             external_session: std::sync::Mutex::new(None),
         };
         let prompt = crate::runner::external_launch::with_context_note(
-            context_note,
+            context_note.as_deref(),
             build_verifier_prompt(plan, worker_refs, focus),
         );
         let mut frozen = None;

@@ -170,6 +170,7 @@ impl SessionSupervisor {
             matter_run_id: origin["matterId"].as_str().map(|_| session),
             role: HarnessRole::Worker,
             steward: None,
+            matter_host: None,
         }
         .launch_resources(&instance, &frozen, &local_cancel)
         .await?;
@@ -222,7 +223,7 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let mut prompt = String::new();
-        if let Some(note) = context_note {
+        if let Some(note) = context_note.as_deref() {
             prompt.push_str(note);
             prompt.push_str("\n\n");
         }

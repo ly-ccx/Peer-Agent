@@ -188,6 +188,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
                 run_id: frozen.run_id,
                 attempt_id: frozen.attempt_id,
                 instance_id: "codex-default".into(),
+                role: crate::harness::HarnessRole::Worker,
                 matter_id: Some("matter-1".into()),
                 session_id: None,
                 spec_path: None,
@@ -318,4 +319,97 @@ fn managed_rates_keep_configured_currency_and_select_the_observed_input_tier() {
     assert_eq!(quote.currency, "CNY");
     assert_eq!(quote.amount, DecimalAmount::parse("0.000036").unwrap());
     assert_eq!(quote.source, "manual");
+}
+
+#[tokio::test]
+async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_names_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let binding = RuntimeBinding {
+        kind: RuntimeKind::ClaudeCode,
+        ..Default::default()
+    };
+    let instance = RuntimeInstanceStore::new(dir.path())
+        .freeze(Some(&binding))
+        .expect("claude manifest");
+    let mut resources = ExternalLaunchResources {
+        lifetime: CancellationToken::new(),
+        gateway: None,
+        control: None,
+        open_code: true,
+    };
+    resources
+        .mount_control(
+            &instance,
+            McpScopeSpec {
+                bot_id: "bot-1".into(),
+                workspace_id: "workspace-1".into(),
+                run_id: "run-1".into(),
+                attempt_id: "attempt-1".into(),
+                instance_id: "claude-default".into(),
+                role: crate::harness::HarnessRole::Direct,
+                matter_id: None,
+                session_id: Some("conv-1".into()),
+                spec_path: None,
+                report_target_path: None,
+                allowed_tools: [
+                    ControlTool::WorkspaceRead,
+                    ControlTool::MatterList,
+                    ControlTool::MatterRead,
+                    ControlTool::MatterDispatch,
+                    ControlTool::MatterPost,
+                    ControlTool::MatterCancel,
+                    ControlTool::MatterResolve,
+                    ControlTool::MatterHandoffRun,
+                ]
+                .into(),
+                permission_tier: RuntimePermissionLevel::Ask,
+                allow_global_memory: false,
+                mail: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mount_id = &resources.control.as_ref().unwrap().id;
+    assert_eq!(mount_id.len(), 12);
+    assert!(mount_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    for tool in ControlTool::ALL {
+        let opencode_name = format!("peer_control_{mount_id}_{}", tool.wire_name());
+        assert!(
+            opencode_name.len() <= 64,
+            "opencode tool name too long: {opencode_name}"
+        );
+    }
+
+    resources
+        .run(async {
+            for allowed in [
+                "mcp__peer_control__workspace_read",
+                "mcp__peer_control__matter_list",
+                "mcp__peer_control__matter_read",
+                "mcp__peer_control__matter_dispatch",
+                "mcp__peer_control__matter_post",
+                "mcp__peer_control__matter_cancel",
+                "mcp__peer_control__matter_resolve",
+                "mcp__peer_control__matter_handoff_run",
+            ] {
+                assert!(
+                    allows_control_tool(allowed),
+                    "expected mounted tool allowed: {allowed}"
+                );
+            }
+            for denied in [
+                "mcp__peer_control__memory_propose",
+                "mcp__peer_control__matter_submit",
+                "mcp__peer_control__unknown_tool",
+                "mcp__other_server__matter_list",
+                "Bash",
+            ] {
+                assert!(
+                    !allows_control_tool(denied),
+                    "expected unmounted tool denied: {denied}"
+                );
+            }
+        })
+        .await;
 }

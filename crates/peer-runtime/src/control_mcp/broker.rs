@@ -42,25 +42,115 @@ pub(crate) fn control_model_call(
             "peer_control_matter_progress",
             json!({"matterId": matter_id, "summary": summary, "candidateLinks": candidate_links}),
         ),
+        ControlCall::MatterList {
+            include_closed,
+            limit,
+        } => (
+            "peer_control_matter_list",
+            json!({"includeClosed": include_closed, "limit": limit}),
+        ),
         ControlCall::MatterRead {
             matter_id,
             run_id,
             after_seq,
             limit,
-        } => (
-            "peer_control_matter_read",
-            json!({"matterId": matter_id, "runId": run_id, "afterSeq": after_seq, "limit": limit}),
-        ),
+        } => {
+            let mut arguments = json!({
+                "matterId": matter_id,
+                "afterSeq": after_seq,
+                "limit": limit,
+            });
+            if let Some(run_id) = run_id {
+                arguments["runId"] = json!(run_id);
+            }
+            ("peer_control_matter_read", arguments)
+        }
+        ControlCall::MatterDispatch {
+            operation_id,
+            title,
+            goal,
+            done_means,
+            spec_body,
+            constraints,
+            instruction,
+            workspace_mode,
+            isolation,
+            target_repo,
+            base_ref,
+            base_sha,
+            runtime_spec,
+        } => {
+            let mut arguments = json!({
+                "operationId": operation_id,
+                "title": title,
+                "goal": goal,
+                "doneMeans": done_means,
+                "specBody": spec_body,
+            });
+            if !constraints.is_empty() {
+                arguments["constraints"] = json!(constraints);
+            }
+            if let Some(instruction) = instruction {
+                arguments["instruction"] = json!(instruction);
+            }
+            if let Some(workspace_mode) = workspace_mode {
+                arguments["workspaceMode"] = json!(workspace_mode);
+            }
+            if let Some(isolation) = isolation {
+                arguments["isolation"] = json!(isolation);
+            }
+            if let Some(target_repo) = target_repo {
+                arguments["targetRepo"] = json!(target_repo);
+            }
+            if let Some(base_ref) = base_ref {
+                arguments["baseRef"] = json!(base_ref);
+            }
+            if let Some(base_sha) = base_sha {
+                arguments["baseSha"] = json!(base_sha);
+            }
+            if let Some(runtime_spec) = runtime_spec {
+                arguments["runtimeSpec"] = json!(runtime_spec);
+            }
+            ("peer_control_matter_dispatch", arguments)
+        }
         ControlCall::MatterPost {
             matter_id,
             run_id,
             kind,
             body,
             operation_id,
-        } => (
-            "peer_control_matter_post",
-            json!({"matterId": matter_id, "runId": run_id, "kind": kind, "body": body, "operationId": operation_id}),
-        ),
+            expected_revision,
+            detail_markdown,
+            blocking,
+            reply_to,
+            must_fix,
+        } => {
+            let mut arguments = json!({
+                "matterId": matter_id,
+                "kind": kind,
+                "body": body,
+                "operationId": operation_id,
+            });
+            if let Some(run_id) = run_id {
+                arguments["runId"] = json!(run_id);
+            }
+            if let Some(expected_revision) = expected_revision {
+                arguments["expectedRevision"] = json!(expected_revision);
+            }
+            if let Some(detail_markdown) = detail_markdown {
+                arguments["detailMarkdown"] = json!(detail_markdown);
+            }
+            if let Some(blocking) = blocking {
+                arguments["blocking"] = json!(blocking);
+            }
+            if let Some(reply_to) = reply_to {
+                arguments["replyTo"] = json!(reply_to);
+            }
+            if !must_fix.is_empty() {
+                arguments["mustFix"] = json!(must_fix);
+            }
+            ("peer_control_matter_post", arguments)
+        }
         ControlCall::MatterSubmit {
             matter_id,
             run_id,
@@ -71,6 +161,60 @@ pub(crate) fn control_model_call(
             "peer_control_matter_submit",
             json!({"matterId": matter_id, "runId": run_id, "shortSummary": short_summary, "reportBody": report_body, "operationId": operation_id}),
         ),
+        ControlCall::MatterCancel {
+            matter_id,
+            operation_id,
+            reason,
+            scope,
+            expected_revision,
+            cleanup_worktree,
+        } => {
+            let mut arguments = json!({
+                "matterId": matter_id,
+                "operationId": operation_id,
+                "reason": reason,
+                "scope": scope,
+                "cleanupWorktree": cleanup_worktree,
+            });
+            if let Some(expected_revision) = expected_revision {
+                arguments["expectedRevision"] = json!(expected_revision);
+            }
+            ("peer_control_matter_cancel", arguments)
+        }
+        ControlCall::MatterResolve {
+            matter_id,
+            operation_id,
+            expected_revision,
+            outcome,
+            summary,
+            cleanup_worktree,
+        } => (
+            "peer_control_matter_resolve",
+            json!({
+                "matterId": matter_id,
+                "operationId": operation_id,
+                "expectedRevision": expected_revision,
+                "outcome": outcome,
+                "summary": summary,
+                "cleanupWorktree": cleanup_worktree,
+            }),
+        ),
+        ControlCall::MatterHandoffRun {
+            matter_id,
+            operation_id,
+            brief,
+            target_runtime,
+        } => {
+            let mut arguments = json!({
+                "matterId": matter_id,
+                "operationId": operation_id,
+                "brief": brief,
+            });
+            if let Some(target_runtime) = target_runtime {
+                arguments["targetRuntime"] = json!(target_runtime);
+            }
+            ("peer_control_matter_handoff_run", arguments)
+        }
         ControlCall::GlobalBotsList { limit, cursor } => (
             "peer_control_global_bots_list",
             match cursor {
@@ -135,9 +279,14 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
             ControlTool::MemoryRead => Some("local.peer_control.memory_read"),
             ControlTool::MemoryPropose => Some("local.peer_control.memory_propose"),
             ControlTool::MatterUpdate => Some("local.peer_control.matter_progress"),
+            ControlTool::MatterList => Some("local.peer_control.matter_list"),
             ControlTool::MatterRead => Some("local.peer_control.matter_read"),
+            ControlTool::MatterDispatch => Some("local.peer_control.matter_dispatch"),
             ControlTool::MatterPost => Some("local.peer_control.matter_post"),
             ControlTool::MatterSubmit => Some("local.peer_control.matter_submit"),
+            ControlTool::MatterCancel => Some("local.peer_control.matter_cancel"),
+            ControlTool::MatterResolve => Some("local.peer_control.matter_resolve"),
+            ControlTool::MatterHandoffRun => Some("local.peer_control.matter_handoff_run"),
             ControlTool::GlobalBotsList => Some("local.peer_control.global_bots_list"),
             ControlTool::GlobalBotInspect => Some("local.peer_control.global_bot_inspect"),
             ControlTool::GlobalBotCreate => Some("local.peer_control.global_bot_create"),
@@ -193,7 +342,7 @@ impl PeerControlHost for ControlBroker {
 }
 
 impl ControlBroker {
-    pub(crate) async fn drive<T>(
+    pub async fn drive<T>(
         &self,
         tools: &mut DirectTurnToolExecutor<'_>,
         engine: impl Future<Output = T>,
@@ -236,6 +385,27 @@ impl Request {
         match result.result["status"].as_str() {
             Some("success") => {}
             Some("denied") => return Err(ControlError::HostDenied),
+            Some("failed")
+                if matches!(
+                    self.call,
+                    ControlCall::MatterList { .. }
+                        | ControlCall::MatterRead { .. }
+                        | ControlCall::MatterDispatch { .. }
+                        | ControlCall::MatterPost { .. }
+                        | ControlCall::MatterCancel { .. }
+                        | ControlCall::MatterResolve { .. }
+                        | ControlCall::MatterHandoffRun { .. }
+                ) =>
+            {
+                if let Some(code) = result.result["error"]["code"].as_str() {
+                    return Ok(ControlResult::HostResult(json!({
+                        "ok": false,
+                        "error": code,
+                        "evidenceRef": result.evidence_ref,
+                    })));
+                }
+                return Err(ControlError::HostUnavailable);
+            }
             _ => return Err(ControlError::HostUnavailable),
         }
         let output = &result.result["output"];
@@ -288,6 +458,7 @@ mod mapping {
             run_id: "run".into(),
             attempt_id: "try".into(),
             instance_id: "engine".into(),
+            role: crate::harness::HarnessRole::Direct,
             matter_id: None,
             session_id: None,
             spec_path: None,
