@@ -82,8 +82,8 @@ const PEER_AVATAR: BotAvatarRuntimeProps = { executorKind: 'peer', runtimeManife
 
 /**
  * The cat wears the execution engine that is actually in front of the user.
- * A locked thread wins, then a draft selection, then the live thread, then the
- * bot's default. Peer Core stays unmarked.
+ * An in-place draft switch wins, then the conversation's active runtime, then
+ * the live thread, then the bot's default. Peer Core stays unmarked.
  */
 export function botAvatarRuntimeProps(
   profile: BotChannelProfile | null | undefined,
@@ -91,8 +91,8 @@ export function botAvatarRuntimeProps(
 ): BotAvatarRuntimeProps {
   const entries = source?.entries;
   const candidates = [
-    bindingFromLocked(source?.lockedRuntime, entries),
     source?.draftBinding,
+    bindingFromLocked(source?.lockedRuntime, entries),
     source?.activeRuntimeBinding,
     profile?.runtimeBinding,
   ];

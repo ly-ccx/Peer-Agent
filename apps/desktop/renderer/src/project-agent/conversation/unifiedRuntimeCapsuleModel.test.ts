@@ -74,10 +74,10 @@ test('the directory omits the All engines heading when the only engine is recent
   assert.match(capsule, /\{directory\.rest\.length\s*\?\s*<div[^>]+>\{zh \? '全部执行引擎' : 'All engines'\}<\/div>\s*:\s*null\}/);
 });
 
-test('a locked thread confirms another engine in place and an unlocked thread selects it', () => {
-  assert.deepEqual(resolveEnginePick(true, 'engine-1', 'engine-1'), { type: 'same' });
-  assert.deepEqual(resolveEnginePick(true, 'engine-1', 'engine-2'), { type: 'confirm' });
-  assert.deepEqual(resolveEnginePick(false, 'engine-1', 'engine-2'), { type: 'select' });
+test('engine picks always switch directly in place and remember recent engines', () => {
+  assert.deepEqual(resolveEnginePick('engine-1', 'engine-1'), { type: 'same' });
+  assert.deepEqual(resolveEnginePick('engine-1', 'engine-2'), { type: 'select' });
+  assert.deepEqual(resolveEnginePick(undefined, 'engine-2'), { type: 'select' });
   assert.deepEqual(rememberEngine(['a', 'b', 'c'], 'b'), ['b', 'a', 'c']);
   assert.deepEqual(rememberEngine(['a', 'b', 'c'], 'd'), ['d', 'a', 'b']);
 });
@@ -89,7 +89,7 @@ test('segment thumb uses the measured button box', () => {
   });
 });
 
-test('the capsule surface uses svg icons and the six damped motions', () => {
+test('the capsule surface uses svg icons, zero lock or handoff chrome, and damped motions', () => {
   const capsule = readFileSync(new URL('./UnifiedRuntimeModelCapsule.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../styles/unified-runtime-capsule.css', import.meta.url), 'utf8');
   const motion = readFileSync(new URL('../../styles/motion.css', import.meta.url), 'utf8');
@@ -99,7 +99,8 @@ test('the capsule surface uses svg icons and the six damped motions', () => {
   assert.match(capsule, /<ExecutorIcon/);
   assert.match(capsule, /<PeerIcon name="chevronDown"/);
   assert.match(capsule, /<PeerIcon name="check"/);
-  assert.match(capsule, /<PeerIcon name="lock"/);
+  assert.doesNotMatch(capsule, /name="lock"/);
+  assert.doesNotMatch(capsule, /本对话已绑定|Locked to this chat|交接上下文|新开空白对话|需要新开对话|unified-runtime-card/);
   assert.match(css, /height:\s*30px/);
   assert.match(css, /--ui-radius-pill/);
   assert.match(css, /338px/);
@@ -108,33 +109,23 @@ test('the capsule surface uses svg icons and the six damped motions', () => {
   assert.match(css, /150ms cubic-bezier\(0\.4, 0, 1, 1\)/);
   assert.match(css, /translateX\(-28px\)/);
   assert.match(css, /translateX\(30px\)/);
-  assert.match(css, /grid-template-rows:\s*0fr/);
-  assert.match(css, /grid-template-rows:\s*1fr/);
   assert.doesNotMatch(css, /@keyframes/);
   assert.match(motion, /@keyframes motion-label-swap/);
   assert.match(motion, /@keyframes motion-check-pop/);
   assert.match(capsule, /className="reasoning-effort-slider"/);
   assert.match(capsule, /aria-label=\{zh \? '思考强度'/);
-  assert.match(capsule, /className="is-primary"/);
   assert.match(css, /flex:\s*0 1 auto/);
   assert.match(css, /margin-left:\s*0/);
-  assert.match(css, /--chrome-keycap-bg/);
   assert.match(readFileSync(new URL('./ComposerRuntimeCapsule.tsx', import.meta.url), 'utf8'), /manifestId: entry\.manifest\.id/);
 });
 
-test('locked actions use compact type, centered hints, svg marks, and a borderless manage link', () => {
+test('the capsule keeps a pinned search head, scrollable model list, and borderless manage link', () => {
   const capsule = readFileSync(new URL('./UnifiedRuntimeModelCapsule.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../styles/unified-runtime-capsule.css', import.meta.url), 'utf8');
-  assert.match(capsule, /<PeerIcon name="refresh" size=\{14\} \/>/);
-  assert.match(capsule, /<PeerIcon name="plus" size=\{14\} \/>/);
-  assert.match(capsule, /<PeerIcon name="chevronRight" size=\{14\} \/>/);
+  assert.match(capsule, /<PeerIcon name="chevronRight" size=\{12\} \/>/);
   assert.match(capsule, /className="unified-runtime-sep"/);
   assert.doesNotMatch(capsule, /管理执行引擎与模型\s*>/);
-  assert.match(css, /\.unified-runtime-actions\s*\{[^}]*border-top:\s*1px solid var\(--chrome-hairline\)/);
-  assert.match(css, /\.unified-runtime-action\s*\{[^}]*font-size:\s*12\.5px/);
-  assert.match(css, /\.unified-runtime-action \.pa-dropdown-item-label\s*\{[^}]*font-size:\s*12\.5px/);
-  assert.match(css, /\.unified-runtime-action \.pa-dropdown-item-hint\s*\{[^}]*align-self:\s*center/);
-  assert.match(css, /\.unified-runtime-action \.pa-dropdown-item-hint\s*\{[^}]*margin:\s*0 0 0 auto/);
+  assert.match(css, /\.unified-runtime-head,\s*\.unified-runtime-foot\s*\{[^}]*flex:\s*0 0 auto/);
   assert.match(css, /\.unified-runtime-sep\s*\{[^}]*background:\s*var\(--chrome-hairline\)/);
   assert.match(css, /\.unified-runtime-link\s*\{[^}]*border:\s*0/);
   assert.match(css, /\.unified-runtime-link\s*\{[^}]*box-shadow:\s*none/);

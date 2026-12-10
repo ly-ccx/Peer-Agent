@@ -110,7 +110,9 @@ pub enum AcpEvent {
 pub struct AcpPermission {
     rpc_id: Value,
     allowed_once: Option<String>,
+    allow_always: Option<String>,
     denied: Option<String>,
+    reject_always: Option<String>,
     pub tool: Value,
 }
 
@@ -119,7 +121,9 @@ impl AcpPermission {
         let mut request = Self {
             rpc_id: frame["id"].clone(),
             allowed_once: None,
+            allow_always: None,
             denied: None,
+            reject_always: None,
             tool: frame["params"]["toolCall"].clone(),
         };
         let Some(options) = frame["params"]["options"]
@@ -133,18 +137,223 @@ impl AcpPermission {
             let Some(id) = safe_id(&option["optionId"]).filter(|id| unique.insert(id.clone()))
             else {
                 request.allowed_once = None;
+                request.allow_always = None;
                 request.denied = None;
+                request.reject_always = None;
                 break;
             };
             match option["kind"].as_str() {
                 Some("allow_once") if request.allowed_once.is_none() => {
                     request.allowed_once = Some(id)
                 }
+                Some("allow_always") if request.allow_always.is_none() => {
+                    request.allow_always = Some(id)
+                }
                 Some("reject_once") if request.denied.is_none() => request.denied = Some(id),
+                Some("reject_always") if request.reject_always.is_none() => {
+                    request.reject_always = Some(id)
+                }
                 _ => {}
             }
         }
         request
+    }
+
+    /// A single approval prefers `allow_once` and falls back to `allow_always`.
+    /// A durable approval prefers `allow_always`. Rejection prefers `reject_once`,
+    /// then `reject_always`, and otherwise cancels instead of inventing a deny.
+    pub(super) fn outcome_body(&self, allow: bool, cancelled: bool, permanent: bool) -> Value {
+        let option = if cancelled {
+            None
+        } else if allow && permanent {
+            self.allow_always
+                .as_deref()
+                .or(self.allowed_once.as_deref())
+        } else if allow {
+            self.allowed_once
+                .as_deref()
+                .or(self.allow_always.as_deref())
+        } else {
+            self.denied.as_deref().or(self.reject_always.as_deref())
+        };
+        option.map_or_else(
+            || json!({"outcome":"cancelled"}),
+            |id| json!({"outcome":"selected","optionId":id}),
+        )
+    }
+}
+
+fn acp_text(value: &Value) -> &str {
+    value.as_str().unwrap_or("").trim()
+}
+
+fn acp_clip(value: &str, max: usize) -> String {
+    let value = value.trim();
+    if crate::manifest::contains_secret(value) {
+        return "[redacted]".into();
+    }
+    let mut end = value.len().min(max);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+/// Real tool title, falling back to `acp.<kind>` only when the title and name are empty.
+pub fn acp_tool_name(update: &Value) -> String {
+    let nested = &update["toolCall"];
+    let raw = if update["rawInput"].is_object() {
+        &update["rawInput"]
+    } else {
+        &nested["rawInput"]
+    };
+    let server = acp_text(&raw["serverName"]);
+    let tool = acp_text(&raw["toolName"]);
+    if !server.is_empty() && !tool.is_empty() {
+        return acp_clip(&format!("{server}/{tool}"), 160);
+    }
+    for candidate in [
+        acp_text(&update["title"]),
+        acp_text(&nested["title"]),
+        tool,
+        acp_text(&raw["name"]),
+        acp_text(&update["name"]),
+        acp_text(&nested["name"]),
+    ] {
+        if !candidate.is_empty() {
+            return acp_clip(candidate, 160);
+        }
+    }
+    let kind = acp_text(&update["kind"]);
+    let kind = if kind.is_empty() {
+        acp_text(&nested["kind"])
+    } else {
+        kind
+    };
+    if !kind.is_empty() {
+        return format!("acp.{kind}");
+    }
+    "acp.tool".into()
+}
+
+/// Bounded command, path, or MCP identity. Secrets are replaced before display.
+pub fn acp_tool_input(update: &Value) -> Value {
+    let nested = &update["toolCall"];
+    let raw = if update["rawInput"].is_object() {
+        &update["rawInput"]
+    } else {
+        &nested["rawInput"]
+    };
+    let mut summary = serde_json::Map::new();
+    for key in [
+        "command",
+        "cmd",
+        "path",
+        "file",
+        "file_path",
+        "filePath",
+        "url",
+        "query",
+        "pattern",
+        "toolName",
+        "serverName",
+        "name",
+    ] {
+        let text = acp_text(&raw[key]);
+        if !text.is_empty() {
+            summary.insert(key.into(), json!(acp_clip(text, 500)));
+        }
+    }
+    if summary.is_empty() {
+        let path = acp_text(&update["locations"][0]["path"]);
+        let path = if path.is_empty() {
+            acp_text(&nested["locations"][0]["path"])
+        } else {
+            path
+        };
+        if !path.is_empty() {
+            summary.insert("path".into(), json!(acp_clip(path, 500)));
+        }
+    }
+    Value::Object(summary)
+}
+
+fn acp_message(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.trim().to_owned();
+    }
+    acp_text(&value["message"]).to_owned()
+}
+
+pub fn acp_tool_error(update: &Value) -> Option<String> {
+    let nested = &update["toolCall"];
+    let failed_update = update["status"]
+        .as_str()
+        .or_else(|| nested["status"].as_str())
+        .and_then(acp_tool_terminal)
+        == Some(false)
+        || update["isError"].as_bool() == Some(true)
+        || nested["isError"].as_bool() == Some(true);
+    let mut parts = Vec::new();
+    for value in [
+        &update["rawOutput"]["error"],
+        &update["error"],
+        &nested["rawOutput"]["error"],
+        &nested["error"],
+    ] {
+        let text = acp_message(value);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    if failed_update {
+        for value in [
+            &update["rawOutput"]["message"],
+            &nested["rawOutput"]["message"],
+        ] {
+            let text = acp_message(value);
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+        for content in update["content"]
+            .as_array()
+            .into_iter()
+            .chain(nested["content"].as_array())
+            .flatten()
+        {
+            let text = acp_text(&content["text"]);
+            let text = if text.is_empty() {
+                acp_text(&content["content"]["text"])
+            } else {
+                text
+            };
+            if !text.is_empty() {
+                parts.push(text.to_owned());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(acp_clip(&parts.join("\n"), 500))
+    }
+}
+
+pub fn acp_permission_denied_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("denied permission")
+        || lower.contains("permission denied")
+        || lower.contains("user denied")
+        || text.contains("未获权限")
+}
+
+/// `Some(true)` is a successful terminal status. `Some(false)` is a failed one.
+pub fn acp_tool_terminal(status: &str) -> Option<bool> {
+    match status {
+        "completed" | "success" | "ok" => Some(true),
+        "failed" | "error" | "denied" | "cancelled" | "canceled" => Some(false),
+        _ => None,
     }
 }
 
@@ -799,17 +1008,7 @@ impl GenericAcpClientDriver {
         allow: bool,
         cancelled: bool,
     ) -> Result<(), &'static str> {
-        let option = if cancelled {
-            None
-        } else if allow {
-            permission.allowed_once.as_ref()
-        } else {
-            permission.denied.as_ref()
-        };
-        let outcome = option.map_or_else(
-            || json!({"outcome":"cancelled"}),
-            |id| json!({"outcome":"selected","optionId":id}),
-        );
+        let outcome = permission.outcome_body(allow, cancelled, false);
         self.send(json!({"jsonrpc":"2.0","id":permission.rpc_id,"result":{"outcome":outcome}}))
             .await
     }

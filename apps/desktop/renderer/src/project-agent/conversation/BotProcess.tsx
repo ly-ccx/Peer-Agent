@@ -11,7 +11,7 @@ import type { ConversationDisplayRow } from '../state/botConversationState';
 import { isActivityRunning } from '../state/botActivityState';
 import { replyActivityLabel } from '../state/replyActivityLabel';
 import { stitchReplyTraces, type ReplyTraceMark } from '../state/continuousReplyTrace';
-import { traceDuration, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
+import { traceDuration, traceHasOffsets, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
 import '../styles/bot-process.css';
 import '../styles/bot-reply-trace.css';
 
@@ -161,6 +161,7 @@ function TracePanel(props: TraceControls) {
     i18n.t('projectAgent.trace.thoughts', { count: counts[3] }),
   ];
   const showWaterfall = trace.total !== undefined || trace.modelTime !== undefined || trace.toolTime !== undefined;
+  const hasOffsets = traceHasOffsets(rows.flatMap(row => row.kind === 'burst' ? [...row.steps] : [row]), trace.started);
   const facts = counts[0] ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
     {FILTERS.map((item, index) => index === 0 || counts[index] > 0 ? <button type="button" key={item}
       data-filter={item} aria-pressed={item === filter} onClick={() => { select(null); setFilter(item); }}>{labels[index]}</button> : null)}
@@ -188,7 +189,7 @@ function TracePanel(props: TraceControls) {
             { value: 'full', label: i18n.t('projectAgent.trace.full') },
           ]} />
       </div> : null}
-      {rows.length ? <div className="bot-trace-stream">{(() => {
+      {rows.length ? <div className="bot-trace-stream" data-has-offsets={String(hasOffsets)}>{(() => {
         const shown = new Set<number>();
         const nodes = rows.flatMap(row => {
           const mark = tracePartMark(row, marks, shown, i18n);
@@ -196,15 +197,15 @@ function TracePanel(props: TraceControls) {
             ? <details key={row.id} className="bot-trace-burst" open={disclosure.open[row.id] ?? false}
               onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(row.id, event.currentTarget.open); }}>
               <summary className="bot-trace-row">
-                <span className="bot-trace-offset">{traceOffset(trace.started, row.steps[0].started)}</span>
+                {hasOffsets ? <span className="bot-trace-offset">{traceOffset(trace.started, row.steps[0].started)}</span> : null}
                 <PeerIcon name="chevronDown" size={13} />
                 <span className="bot-trace-burst-label">{i18n.t('projectAgent.trace.burst', { count: row.steps.length })}</span>
                 <span className="bot-trace-duration">{row.steps.every(step => step.duration !== undefined)
                   ? traceDuration(row.steps.reduce((sum, step) => sum + (step.duration ?? 0), 0), true) : null}</span>
               </summary>
-              {row.steps.map(step => <TraceRow key={step.id} step={step} trace={trace} disclosure={disclosure} i18n={i18n} />)}
+              {row.steps.map(step => <TraceRow key={step.id} step={step} trace={trace} disclosure={disclosure} i18n={i18n} hasOffsets={hasOffsets} />)}
             </details>
-            : <TraceRow key={row.id} step={row} trace={trace} disclosure={disclosure} i18n={i18n} picked={row.id === selected?.id} />;
+            : <TraceRow key={row.id} step={row} trace={trace} disclosure={disclosure} i18n={i18n} picked={row.id === selected?.id} hasOffsets={hasOffsets} />;
           return mark ? [mark, body] : [body];
         });
         const rest = marks.filter(mark => !shown.has(mark.segment)).map(mark => <TracePartRule key={`part:${mark.segment}`} mark={mark} i18n={i18n} />);
@@ -253,8 +254,8 @@ function TraceWaterfall({ trace, i18n, selected, onSelect }: { readonly trace: R
   </div>;
 }
 
-function TraceRow({ step, trace, disclosure, i18n, picked }: { readonly step: TraceStep; readonly trace: ReplyTrace;
-  readonly disclosure: ProcessDisclosure; readonly i18n: I18nRuntime; readonly picked?: boolean }) {
+function TraceRow({ step, trace, disclosure, i18n, picked, hasOffsets }: { readonly step: TraceStep; readonly trace: ReplyTrace;
+  readonly disclosure: ProcessDisclosure; readonly i18n: I18nRuntime; readonly picked?: boolean; readonly hasOffsets: boolean }) {
   const tool = step.kind === 'tool';
   const display = step.details;
   const text = display?.commandPreview || display?.targetSummary || step.text;
@@ -270,7 +271,7 @@ function TraceRow({ step, trace, disclosure, i18n, picked }: { readonly step: Tr
     data-highlighted={Boolean(picked)} data-failed={Boolean(step.failed)} open={disclosure.open[step.id] ?? false}
     onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(step.id, event.currentTarget.open); }}>
     <summary className="bot-trace-row" title={title}>
-      <span className="bot-trace-offset">{traceOffset(trace.started, step.started)}</span>
+      {hasOffsets ? <span className="bot-trace-offset">{traceOffset(trace.started, step.started)}</span> : null}
       <span className="bot-trace-icon"><PeerIcon name={icon} size={13} /></span>
       <span className="bot-trace-line">
         {tool ? <>

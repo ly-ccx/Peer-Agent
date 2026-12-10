@@ -157,6 +157,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.export_markdown" => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),
+        "project.conversation.setRuntime" => {
+            (Write, project_bot_live::handle_set_conversation_runtime)
+        }
         "project.conversation.handoff.preview" => (
             Interactive,
             project_bot_live::handle_conversation_handoff_preview,

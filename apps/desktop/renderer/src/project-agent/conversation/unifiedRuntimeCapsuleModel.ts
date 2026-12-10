@@ -37,13 +37,11 @@ export interface CapsuleEngineChoice {
 /** Engine row the capsule renders. `manifestId` is the catalog id for the official icon. */
 export type UnifiedCapsuleEngine = CapsuleEngineChoice;
 
-export type EnginePick = { readonly type: 'same' } | { readonly type: 'select' } | { readonly type: 'confirm' };
+export type EnginePick = { readonly type: 'same' } | { readonly type: 'select' };
 
 export type CapsuleCommit =
   | { readonly type: 'model'; readonly modelId: string }
-  | { readonly type: 'engine'; readonly engineId: string; readonly modelId?: string }
-  | { readonly type: 'dialog'; readonly action: 'handoff' | 'blank'; readonly engineId?: string }
-  | { readonly type: 'open'; readonly conversationId: string };
+  | { readonly type: 'engine'; readonly engineId: string; readonly modelId?: string };
 
 export interface CapsuleSearchHit {
   readonly engineId: string;
@@ -55,10 +53,9 @@ export interface CapsuleSearchHit {
 
 export const RECENT_ENGINES_KEY = 'peer.unified-runtime.recent-engines';
 
-/** Same engine slides back. A locked thread confirms. An unlocked thread selects. */
-export function resolveEnginePick(locked: boolean, currentId: string | undefined, targetId: string): EnginePick {
+/** Same engine slides back; any other selectable engine switches directly in place. */
+export function resolveEnginePick(currentId: string | undefined, targetId: string): EnginePick {
   if (currentId === targetId) return { type: 'same' };
-  if (locked) return { type: 'confirm' };
   return { type: 'select' };
 }
 

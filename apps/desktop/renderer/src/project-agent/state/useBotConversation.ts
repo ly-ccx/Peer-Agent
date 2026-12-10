@@ -421,6 +421,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         setThreadRuntime(previous => ({
           ...previous, conversationId: previous?.conversationId ?? conversationId,
           runtimeState: 'locked', lockedRuntime: locked,
+          ...(input.runtimeOverride ? { runtimeCandidate: input.runtimeOverride } : {}),
         }));
       }
       setAwaitingInputs(current => [...current.filter(item => item.inputId !== input.inputId), {
@@ -429,6 +430,23 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     }
     return result;
   }, [conversationId, workspaceId]);
+  const setConversationRuntime = useCallback(async (runtimeBinding: import('@peer-agent/protocol').RuntimeBinding) => {
+    const ticket = generationRef.current;
+    try {
+      const result = await clientApi.projectAgentSetConversationRuntime({
+        workspaceId,
+        ...(conversationId ? { conversationId } : {}),
+        runtimeBinding,
+      });
+      if (generationRef.current === ticket && result?.ok && result.threadRuntime) {
+        const next = result.threadRuntime;
+        slot?.begin('threadRuntime').commit(next);
+        setThreadRuntime(previous => conversationValuesEqual(previous, next) ? previous : next);
+      }
+    } catch {
+      // Draft persistence via InputDraftStore still preserves the selection locally.
+    }
+  }, [workspaceId, conversationId, slot]);
   const clearRestoredNotice = useCallback(() => setRestoredNotice(null), []);
   const send = useCallback(async (_text?: string, quoteRefs: readonly string[] = []) => {
     const ticket = generationRef.current;
@@ -500,6 +518,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
   return {
     status,
     threadRuntime,
+    setConversationRuntime,
     actionsReady: cardsVerified && verified,
     deliveryVerified: verified,
     readingIdentity, historyRevision,

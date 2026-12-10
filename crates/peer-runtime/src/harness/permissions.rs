@@ -164,6 +164,10 @@ impl ClaudePermissions {
 }
 
 impl AcpPermissions {
+    pub fn translator(self) -> RuntimePermissionTranslator {
+        self.0
+    }
+
     pub fn decide(
         self,
         access: RuntimeToolAccess,

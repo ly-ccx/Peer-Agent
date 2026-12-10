@@ -1799,14 +1799,9 @@ impl<'a> BotShellState<'a> {
                 for session in &report.promoted_session_ids {
                     self.spawn_background_worker(workspace.clone(), session.clone());
                 }
-                if !report.delivery_commit_failed
-                    && report.last_turn.as_ref().is_some_and(|turn| {
-                        matches!(
-                            turn.end,
-                            TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
-                        ) && !turn.has_thread_failure_hold()
-                    })
-                {
+                if peer_project_agent::input_delivery::should_stack_execution_failure_banner(
+                    &report,
+                ) {
                     self.delivery_notices.insert(
                         workspace.clone(),
                         InputDeliveryBlocker::new(

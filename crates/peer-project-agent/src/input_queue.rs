@@ -445,10 +445,11 @@ impl InputQueue {
                 }
                 if let Some(requested) = runtime_override {
                     if let Some(locked) = &found.locked_runtime {
-                        crate::runtime_binding::check_conversation_override(locked, requested)?;
-                        if found.runtime_override.as_ref().is_some_and(|stored| {
-                            stored.model != requested.model || stored.effort != requested.effort
-                        }) {
+                        if !crate::runtime_binding::same_runtime_target(locked, requested)
+                            || found.runtime_override.as_ref().is_some_and(|stored| {
+                                stored.model != requested.model || stored.effort != requested.effort
+                            })
+                        {
                             return Err(ProjectError::code("input_runtime_conflict"));
                         }
                     } else if found.runtime_override.as_ref() != Some(requested) {

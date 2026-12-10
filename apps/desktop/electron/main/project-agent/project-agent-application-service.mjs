@@ -925,6 +925,7 @@ export function createProjectAgentApplicationService({
       if (!rustBotHostActive()) return unavailable();
       return globalBotRpc('projectBotNewConversation', payload);
     },
+    setConversationRuntime: payload => open() ? globalBotRpc('projectConversationSetRuntime', payload) : disabled(),
     conversationHandoffPreview: payload => open() ? globalBotRpc('projectConversationHandoffPreview', payload) : disabled(),
     conversationHandoffCommit: payload => open() ? globalBotRpc('projectConversationHandoffCommit', payload) : disabled(),
     ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),

@@ -282,6 +282,11 @@ export function traceDuration(ms: number, compact = false): string {
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
 }
 
+/** A list with no measured start keeps the icon against the row padding. */
+export function traceHasOffsets(steps: readonly { readonly started?: number }[], started?: number): boolean {
+  return steps.some(step => traceOffset(started, step.started) !== undefined);
+}
+
 export function traceOffset(start?: number, timestamp?: number): string | undefined {
   if (start === undefined || timestamp === undefined || timestamp < start) return undefined;
   const delta = Math.floor((timestamp - start) / 1_000);

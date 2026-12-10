@@ -2,7 +2,10 @@
 //! describes the transport independently of authorization to run a turn.
 mod acp;
 mod pool;
-pub use acp::{AcpApprovalBridge, AcpEvent, AcpLease, AcpOpened, GenericAcpClientDriver};
+pub use acp::{
+    AcpApprovalBridge, AcpEvent, AcpLease, AcpOpened, GenericAcpClientDriver,
+    acp_permission_denied_text, acp_tool_error, acp_tool_input, acp_tool_name, acp_tool_terminal,
+};
 pub use pool::{CodexLease, RuntimePool};
 mod approval;
 pub use approval::HarnessApproval;

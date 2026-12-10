@@ -12,8 +12,6 @@ import {
   triggerLabel, triggerTitle, writeRecentEngines,
   type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelGroup, type CapsuleSearchHit,
 } from './unifiedRuntimeCapsuleModel';
-import { blankConversationLabel, handoffActionLabel } from './globalPeerEngines';
-import { unavailableRuntimeNote } from './conversationRuntimeCopy';
 import {
   useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type KeyboardEvent, type ReactNode, type RefObject,
@@ -157,7 +155,7 @@ function CapsuleEffort({
 export function UnifiedRuntimeModelCapsule({
   engines, currentEngineId, modelGroups, selectedModelId, modelLabel, externalDefault, engineName, kind,
   effort, effortLevels, onEffortChange, fastMode = false, fastAvailable = false, onFastModeChange,
-  locked, history, allowHandoff, destinationId, selectionEnabled, unavailableDiagnostic = null, disabled = false, busy = false,
+  selectionEnabled, disabled = false, busy = false,
   zh, feedback, modelNotice, onCommit, onManage, onOpened,
 }: {
   readonly engines: readonly CapsuleEngineChoice[];
@@ -174,12 +172,7 @@ export function UnifiedRuntimeModelCapsule({
   readonly fastMode?: boolean;
   readonly fastAvailable?: boolean;
   readonly onFastModeChange?: (enabled: boolean) => void;
-  readonly locked: boolean;
-  readonly history: boolean;
-  readonly allowHandoff: boolean;
-  readonly destinationId?: string;
   readonly selectionEnabled: boolean;
-  readonly unavailableDiagnostic?: string | null;
   readonly disabled?: boolean;
   readonly busy?: boolean;
   readonly zh: boolean;
@@ -208,9 +201,6 @@ export function UnifiedRuntimeModelCapsule({
   const [displayedEffort, setDisplayedEffort] = useState(effort);
   const [swap, setSwap] = useState(false);
   const [recent, setRecent] = useState<string[]>(() => readRecentEngines(browserStorage()));
-  const [pending, setPending] = useState<{ engineId: string; modelId?: string } | null>(null);
-  const [cardOpen, setCardOpen] = useState(false);
-  const cardTimer = useRef<number | null>(null);
   const labelRef = useRef(modelLabel);
   const viewRef = useRef(view);
   const queryRef = useRef(mainQuery);
@@ -220,7 +210,6 @@ export function UnifiedRuntimeModelCapsule({
   const defaultIsAuto = kind !== 'peer' || effortLevels.includes('medium');
   const visibleLabel = triggerLabel(engineName, modelLabel, externalDefault);
   const title = triggerTitle(engineName, externalDefault ? (zh ? '引擎默认模型' : 'Engine default model') : modelLabel, showEffort ? effortShortLabel(displayedEffort, zh, defaultIsAuto) : undefined);
-  const lockedLabel = `${engineName} · ${zh ? '已锁定' : 'Locked'}`;
   const search = useMemo(() => searchEngines(engines, mainQuery), [engines, mainQuery]);
   const hits = useMemo(() => [...search.pairs, ...search.engines], [search]);
   const directory = useMemo(() => filterDirectory(engines, dirQuery, filter === 'ready', recent), [engines, dirQuery, filter, recent]);
@@ -241,18 +230,7 @@ export function UnifiedRuntimeModelCapsule({
   }, [modelLabel]);
   useEffect(() => { setActiveHit(0); }, [mainQuery]);
   useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
-  useEffect(() => () => { if (cardTimer.current) window.clearTimeout(cardTimer.current); }, []);
 
-  const concealCard = useCallback(() => {
-    setCardOpen(false);
-    if (cardTimer.current) window.clearTimeout(cardTimer.current);
-    cardTimer.current = window.setTimeout(() => setPending(null), 240);
-  }, []);
-  const revealCard = useCallback((next: { engineId: string; modelId?: string }) => {
-    if (cardTimer.current) window.clearTimeout(cardTimer.current);
-    setPending(next);
-    setCardOpen(true);
-  }, []);
   const remember = useCallback((id: string) => {
     const next = rememberEngine(readRecentEngines(browserStorage()), id);
     writeRecentEngines(browserStorage(), next);
@@ -312,7 +290,7 @@ export function UnifiedRuntimeModelCapsule({
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [open, view, cardOpen, mainQuery, dirQuery, filter, engines, modelGroups, effortLevels, error, pending, place]);
+  }, [open, view, mainQuery, dirQuery, filter, engines, modelGroups, effortLevels, error, place]);
 
   useInteractionLayer(open, {
     roots: [popRef],
@@ -324,7 +302,6 @@ export function UnifiedRuntimeModelCapsule({
     onEscape: () => {
       if (viewRef.current === 'engines') {
         setView('main');
-        concealCard();
         return true;
       }
       if (queryRef.current) {
@@ -349,19 +326,13 @@ export function UnifiedRuntimeModelCapsule({
   function pickEngine(engineId: string, modelId?: string) {
     const engine = engines.find(item => item.id === engineId);
     if (engine && !engine.selectable) return;
-    const decision = resolveEnginePick(locked || history, currentEngineId, engineId);
+    const decision = resolveEnginePick(currentEngineId, engineId);
     if (decision.type === 'same') {
-      concealCard();
       setView('main');
       setMainQuery('');
       if (modelId && modelId !== selectedModelId && selectionEnabled) void commit({ type: 'model', modelId }, false);
       return;
     }
-    if (decision.type === 'confirm') {
-      revealCard({ engineId, modelId });
-      return;
-    }
-    concealCard();
     setView('main');
     setMainQuery('');
     void commit({ type: 'engine', engineId, modelId }, false);
@@ -382,10 +353,6 @@ export function UnifiedRuntimeModelCapsule({
       if (hit) pickEngine(hit.engineId, hit.modelId);
     }
   }
-
-  const target = pending ? engines.find(engine => engine.id === pending.engineId) : undefined;
-  const targetModel = target?.models.find(model => model.id === pending?.modelId) ?? target?.models[0];
-  const blankLabel = blankConversationLabel(zh);
 
   const modelList = <div className="unified-runtime-scroll unified-runtime-models" role="listbox" aria-label={zh ? '模型' : 'Models'}>
     {modelGroups.map(group => <div key={group.id}>
@@ -486,18 +453,9 @@ export function UnifiedRuntimeModelCapsule({
             />
             {mainQuery ? <button type="button" className="unified-runtime-icon-button" aria-label={zh ? '清除搜索' : 'Clear search'} onClick={() => setMainQuery('')}><PeerIcon name="close" size={12} /></button> : null}
           </div>
-          {unavailableDiagnostic != null && !mainQuery ? <div className="unified-runtime-catalog-note" role="status">
-            <p>{unavailableRuntimeNote(unavailableDiagnostic, zh)}</p>
-            {allowHandoff ? <div className="unified-runtime-catalog-actions">
-              <button type="button" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'handoff' }, true)}>
-                <PeerIcon name="refresh" size={14} />
-                <span className="pa-dropdown-item-label">{zh ? '交接上下文到新对话…' : 'Hand off context to a new chat…'}</span>
-              </button>
-            </div> : null}
-          </div> : null}
         </div>
         <div hidden={view !== 'engines'}>
-          <button type="button" className="unified-runtime-back" onClick={() => { concealCard(); setView('main'); }}>
+          <button type="button" className="unified-runtime-back" onClick={() => setView('main')}>
             <PeerIcon name="chevronLeft" size={14} />
             <span>{zh ? '选择执行引擎' : 'Choose an engine'}</span>
           </button>
@@ -528,14 +486,11 @@ export function UnifiedRuntimeModelCapsule({
             {renderHits(search.engines, search.pairs.length)}
             {!hits.length ? <p className="unified-runtime-empty">{zh ? `未找到「${mainQuery}」` : `No results for “${mainQuery}”`}</p> : null}
           </div> : <>
-            <button type="button" className="unified-runtime-engine" onClick={() => { concealCard(); setView('engines'); }}>
+            <button type="button" className="unified-runtime-engine" onClick={() => setView('engines')}>
               <ExecutorIcon kind={kind} manifestId={currentEngine?.manifestId} size={16} />
               <span className="unified-runtime-engine-copy">
-                <span className="unified-runtime-engine-name">
-                  {engineName}
-                  {locked ? <PeerIcon name="lock" size={11} className="unified-runtime-lock" /> : null}
-                </span>
-                <small className="pa-dropdown-item-hint">{currentEngine?.subtitle}{locked ? (zh ? ' · 本对话已绑定' : ' · Locked to this chat') : ''}</small>
+                <span className="unified-runtime-engine-name">{engineName}</span>
+                <small className="pa-dropdown-item-hint">{currentEngine?.subtitle}</small>
               </span>
               <span className="unified-runtime-engine-go">{zh ? `切换（${engines.length}）` : `Switch (${engines.length})`}<PeerIcon name="chevronRight" size={13} /></span>
             </button>
@@ -557,22 +512,6 @@ export function UnifiedRuntimeModelCapsule({
         <div hidden={view !== 'main'}>
           {showEffort ? <CapsuleEffort effort={effort} levels={effortLevels} zh={zh} defaultIsAuto={defaultIsAuto} disabled={!selectionEnabled || busy} onChange={level => onEffortChange?.(level)} onDisplay={showDisplay} /> : null}
           {fastAvailable && onFastModeChange ? <RequestChannelToggle fastMode={fastMode} isZh={zh} disabled={!selectionEnabled || busy} onChange={onFastModeChange} /> : null}
-          {locked ? <div className="unified-runtime-actions">
-            {allowHandoff ? <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'handoff' }, true)}>
-              <PeerIcon name="refresh" size={14} />
-              <span className="pa-dropdown-item-label">{handoffActionLabel(zh)}</span>
-              <small className="pa-dropdown-item-hint">{zh ? '新开对话' : 'New chat'}</small>
-            </button> : null}
-            <button type="button" role="option" className="unified-runtime-action" onClick={() => void commit({ type: 'dialog', action: 'blank' }, true)}>
-              <PeerIcon name="plus" size={14} />
-              <span className="pa-dropdown-item-label">{blankLabel}</span>
-              <small className="pa-dropdown-item-hint">{zh ? '不带历史' : 'Empty chat'}</small>
-            </button>
-            {destinationId ? <button type="button" className="unified-runtime-action" onClick={() => void commit({ type: 'open', conversationId: destinationId }, true)}>
-              <PeerIcon name="chevronRight" size={14} />
-              <span className="pa-dropdown-item-label">{zh ? '打开承接对话' : 'Open the handoff chat'}</span>
-            </button> : null}
-          </div> : null}
           <div className="unified-runtime-sep" aria-hidden="true" />
           <button type="button" className="unified-runtime-link" onClick={() => { setOpen(false); onManage?.(triggerRef.current ?? undefined); }}>
             <span>{zh ? '管理执行引擎与模型' : 'Manage engines and models'}</span>
@@ -587,29 +526,17 @@ export function UnifiedRuntimeModelCapsule({
             <span className="unified-runtime-link-go"><PeerIcon name="chevronRight" size={12} /></span>
           </button>
         </div>
-        <div className={`unified-runtime-collapse${cardOpen ? ' is-open' : ''}`}>
-          <div className="unified-runtime-collapse-inner">
-            {pending && target ? <div className="unified-runtime-card">
-              <p>{zh ? '此对话已绑定当前引擎。换到 ' : 'This chat is bound to its engine. Switch to '}<strong>{target.name}</strong>{targetModel ? <> · <strong>{targetModel.label}</strong></> : null}{zh ? ' 需要新开对话。' : ' starts a new chat.'}</p>
-              <div className="unified-runtime-card-actions">
-                {allowHandoff ? <button type="button" className="is-primary" onClick={() => void commit({ type: 'dialog', action: 'handoff', engineId: target.id }, true)}>{zh ? '带上下文交接' : 'Hand off with context'}</button> : null}
-                <button type="button" onClick={() => void commit({ type: 'dialog', action: 'blank', engineId: target.id }, true)}>{zh ? '新开空白对话' : 'New blank chat'}</button>
-                <button type="button" className="is-cancel" onClick={concealCard}>{zh ? '取消' : 'Cancel'}</button>
-              </div>
-            </div> : null}
-          </div>
-        </div>
         {error ? <p className="unified-runtime-error bot-model-error" role="alert">{error}</p> : null}
       </div>
     </div>
   </div>;
 
-  return <div className={`unified-runtime-anchor${locked ? ' bot-locked-runtime' : ''}`}>
+  return <div className="unified-runtime-anchor">
     <button
       ref={triggerRef}
       type="button"
       className="model-selection-trigger unified-runtime-trigger"
-      aria-label={locked ? lockedLabel : (zh ? '对话引擎' : 'Conversation engine')}
+      aria-label={zh ? '对话引擎' : 'Conversation engine'}
       title={title}
       aria-haspopup="dialog"
       aria-expanded={open}

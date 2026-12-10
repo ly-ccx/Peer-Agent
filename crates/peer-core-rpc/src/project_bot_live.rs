@@ -302,6 +302,46 @@ fn conversation_runtime_error(error: peer_project_agent::ProjectError) -> Value 
     response
 }
 
+pub fn handle_set_conversation_runtime(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let workspace_id = params
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_valid_workspace_id(workspace_id) {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
+    let conversation_id = match params.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim()),
+        _ => return Ok(ok_fail("INVALID_INPUT")),
+    };
+    let Some(raw_binding) = params.get("runtimeBinding") else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    let Ok(binding) = serde_json::from_value::<peer_protocol::runtime_harness::RuntimeBinding>(
+        raw_binding.clone(),
+    ) else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    if binding.validate().is_err() {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
+    let result = ctx
+        .project_host
+        .host()
+        .set_direct_thread_runtime(workspace_id, conversation_id, &binding)
+        .unwrap_or_else(conversation_runtime_error);
+    if result["ok"] == true {
+        ctx.project_host
+            .emit_conversation_changed(workspace_id, None);
+        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+    }
+    Ok(result)
+}
+
 pub fn handle_conversation_handoff_preview(
     ctx: &ServerContext,
     params: Value,

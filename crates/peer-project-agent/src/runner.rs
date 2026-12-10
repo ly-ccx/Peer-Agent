@@ -139,6 +139,7 @@ pub struct AgentTurnOutcome {
     pub evidenced_results: Vec<String>,
     pub question: Option<Value>,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
+    pub(crate) failure_card_in_thread: bool,
     pub(crate) delivery_commit_failed: bool,
     /// A deterministic rejection must not start another model call in this tick.
     pub(crate) halt_foreground: bool,
@@ -147,6 +148,10 @@ pub struct AgentTurnOutcome {
 impl AgentTurnOutcome {
     pub fn has_thread_failure_hold(&self) -> bool {
         self.failure_hold.is_some()
+    }
+
+    pub fn has_in_thread_failure_card(&self) -> bool {
+        self.failure_card_in_thread
     }
 
     pub fn has_pending_matter_wake(&self) -> bool {
@@ -874,7 +879,9 @@ impl ProjectAgentRunner {
             &at,
             None,
         );
-        if card.is_err() {
+        if card.is_ok() {
+            ctx.failure_card_in_thread.store(true, Ordering::SeqCst);
+        } else {
             ctx.failure_card_write_failed.store(true, Ordering::SeqCst);
         }
         TurnEndKind::Failed {
@@ -898,6 +905,7 @@ struct TurnFailureCtx<'a> {
     now_ms: i64,
     preempted: Option<&'a AtomicBool>,
     failure_hold: Mutex<Option<FailureHoldSignal>>,
+    failure_card_in_thread: AtomicBool,
     failure_card_write_failed: AtomicBool,
     halt_foreground: AtomicBool,
     skip_circuit: AtomicBool,
@@ -3053,6 +3061,7 @@ impl ProjectAgentRunner {
                     evidenced_results: Vec::new(),
                     question: None,
                     failure_hold: None,
+                    failure_card_in_thread: false,
                     delivery_commit_failed: false,
                     halt_foreground: false,
                 });
@@ -3197,7 +3206,9 @@ impl ProjectAgentRunner {
                 now_ms,
             ) {
                 Ok(CircuitAdmit::Blocked { open_until }) => {
-                    let delivery_commit_failed = if opts.kind == "user" && manual_trial {
+                    let (delivery_commit_failed, failure_card_in_thread) = if opts.kind == "user"
+                        && manual_trial
+                    {
                         let conv_store = ConversationStore::new(&self.data_home);
                         let anchors: Vec<String> = opts
                             .user_inputs
@@ -3242,9 +3253,9 @@ impl ProjectAgentRunner {
                             None,
                         );
                         self.set_error_status(opts.workspace_id);
-                        card.is_err()
+                        (card.is_err(), card.is_ok())
                     } else {
-                        false
+                        (false, false)
                     };
                     return Ok(AgentTurnOutcome {
                         turn_id,
@@ -3257,6 +3268,7 @@ impl ProjectAgentRunner {
                         tool_calls: 0,
                         evidenced_results: Vec::new(),
                         question: None,
+                        failure_card_in_thread,
                         delivery_commit_failed,
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
@@ -4470,6 +4482,7 @@ impl ProjectAgentRunner {
             now_ms,
             preempted,
             failure_hold: Mutex::new(None),
+            failure_card_in_thread: AtomicBool::new(false),
             failure_card_write_failed: AtomicBool::new(false),
             halt_foreground: AtomicBool::new(false),
             skip_circuit: AtomicBool::new(false),
@@ -6218,6 +6231,7 @@ impl ProjectAgentRunner {
             && matches!(final_end, TurnEndKind::Failed { .. })
             && (!recorded || failure_ctx.failure_card_write_failed.load(Ordering::SeqCst));
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();
+        let failure_card_in_thread = failure_ctx.failure_card_in_thread.load(Ordering::SeqCst);
         let halt_foreground = failure_ctx.halt_foreground.load(Ordering::Relaxed);
         Ok(AgentTurnOutcome {
             turn_id,
@@ -6230,6 +6244,7 @@ impl ProjectAgentRunner {
             tool_calls: total_tool_calls,
             evidenced_results,
             question,
+            failure_card_in_thread,
             delivery_commit_failed,
             failure_hold,
             halt_foreground,
