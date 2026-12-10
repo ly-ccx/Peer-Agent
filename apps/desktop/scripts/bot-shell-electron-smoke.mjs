@@ -999,6 +999,7 @@ const fullSuites = [
       await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
     }
     assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).count(), 0);
+    assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
     await page.locator('.bot-shell').waitFor();

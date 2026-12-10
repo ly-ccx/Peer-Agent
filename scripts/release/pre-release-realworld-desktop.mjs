@@ -255,7 +255,7 @@ async function settingsTabs(page, record) {
     ['general', 'appearance', 'instructions', 'shortcuts'],
     ['runtimes', 'providers', 'routing', 'usage'],
     ['rules', 'remote'],
-    ['updates', 'archived'],
+    ['updates'],
   ]);
   record.tabs = [];
   for (const section of sections.flat()) {

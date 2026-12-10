@@ -19,7 +19,6 @@ const SETTINGS_GROUPS = [
   ] },
   { label: 'settings.group.app', items: [
     { id: 'updates', label: 'settings.updates', keywords: '当前版本 渠道 检查更新 反馈 发布说明 预览版 诊断 导出 updates release notes version channel diagnostics export' },
-    { id: 'archived', label: 'settings.archive', keywords: '历史对话 已归档会话 恢复 删除 archived conversations restore history' },
   ] },
 ] as const;
 

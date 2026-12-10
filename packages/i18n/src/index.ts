@@ -1352,10 +1352,6 @@ export type TranslationKey =
   | 'settings.providers'
   | 'settings.permissions'
   | 'settings.updates'
-  | 'settings.archive'
-  | 'settings.archive.saved'
-  | 'settings.archive.unscoped'
-  | 'settings.archive.description'
   | 'settings.permissions.description'
   | 'settings.permissions.guidance'
   | 'settings.permissions.personalize'
@@ -1388,20 +1384,6 @@ export type TranslationKey =
   | 'settings.diagnostics.cancelled'
   | 'settings.diagnostics.failed'
   | 'settings.general'
-  | 'settings.archived'
-  | 'settings.archived.description'
-  | 'settings.archived.loading'
-  | 'settings.archived.empty'
-  | 'settings.archived.emptyDescription'
-  | 'settings.archived.loadFailed'
-  | 'settings.archived.actionFailed'
-  | 'settings.archived.messageCount'
-  | 'settings.archived.date'
-  | 'settings.archived.restore'
-  | 'settings.archived.delete'
-  | 'settings.archived.deleteTitle'
-  | 'settings.archived.confirmDelete'
-  | 'settings.archived.working'
   | 'settings.backToChat'
   | 'settings.appearance.description'
   | 'settings.language.description'
@@ -2214,10 +2196,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.providers': '模型提供商',
     'settings.permissions': '授权与权限',
     'settings.updates': '更新与关于',
-    'settings.archive': '已归档与历史',
-    'settings.archive.saved': '已归档会话',
-    'settings.archive.unscoped': '历史对话（未归属）',
-    'settings.archive.description': '恢复已归档的会话，或查看未归属的历史对话并交给机器人继续。',
     'settings.permissions.description': '查看和撤销你此前授予机器人的长期授权。',
     'settings.permissions.guidance': '单个机器人的权限档位和浏览器管理位于对应机器人的「机器人设置 → 权限与授权」。全局偏好与用户记忆位于「个人 → 个性化」。',
     'settings.permissions.personalize': '前往个性化',
@@ -2250,20 +2228,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.diagnostics.cancelled': '已取消导出',
     'settings.diagnostics.failed': '导出失败，请重试。',
     'settings.general': '通用',
-    'settings.archived': '已归档会话',
-    'settings.archived.description': '查看和管理当前工作区中已归档的会话。',
-    'settings.archived.loading': '正在加载已归档会话…',
-    'settings.archived.empty': '暂无已归档会话',
-    'settings.archived.emptyDescription': '归档后的会话会显示在这里。',
-    'settings.archived.loadFailed': '已归档会话加载失败，请重试。',
-    'settings.archived.actionFailed': '操作失败，请重试。',
-    'settings.archived.messageCount': '{count} 条消息',
-    'settings.archived.date': '归档于 {date}',
-    'settings.archived.restore': '恢复',
-    'settings.archived.delete': '删除',
-    'settings.archived.deleteTitle': '删除已归档会话',
-    'settings.archived.confirmDelete': '确定要永久删除“{title}”吗？此操作无法撤销。',
-    'settings.archived.working': '处理中…',
     'settings.backToChat': '返回对话',
     'settings.appearance.description': '选择界面的浅色、深色模式或跟随系统偏好。',
     'settings.language.description': '菜单、按钮和设置使用的语言。',
@@ -4245,10 +4209,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.providers': 'Model Providers',
     'settings.permissions': 'Permissions & Approvals',
     'settings.updates': 'Updates & About',
-    'settings.archive': 'Archives & History',
-    'settings.archive.saved': 'Archived chats',
-    'settings.archive.unscoped': 'Unassigned history',
-    'settings.archive.description': 'Restore archived chats or review unassigned conversations and hand them to a bot.',
     'settings.permissions.description': 'Review and revoke standing approvals you granted to bots.',
     'settings.permissions.guidance': 'Manage access levels and browser sessions in Bot Settings → Permissions & Approvals. Find global preferences and user memory under Personal → Personalization.',
     'settings.permissions.personalize': 'Open Personalization',
@@ -4281,20 +4241,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'settings.diagnostics.cancelled': 'Export cancelled',
     'settings.diagnostics.failed': 'Export failed. Try again.',
     'settings.general': 'General',
-    'settings.archived': 'Archived chats',
-    'settings.archived.description': 'View and manage archived chats in the current workspace.',
-    'settings.archived.loading': 'Loading archived chats…',
-    'settings.archived.empty': 'No archived chats',
-    'settings.archived.emptyDescription': 'Chats will appear here after you archive them.',
-    'settings.archived.loadFailed': 'Failed to load archived chats. Please try again.',
-    'settings.archived.actionFailed': 'The action failed. Please try again.',
-    'settings.archived.messageCount': '{count} messages',
-    'settings.archived.date': 'Archived {date}',
-    'settings.archived.restore': 'Restore',
-    'settings.archived.delete': 'Delete',
-    'settings.archived.deleteTitle': 'Delete archived chat',
-    'settings.archived.confirmDelete': 'Permanently delete “{title}”? This action cannot be undone.',
-    'settings.archived.working': 'Working…',
     'settings.backToChat': 'Back to chat',
     'settings.appearance.description': 'Choose light, dark, or follow system preference.',
     'settings.language.description': 'The language used in menus, buttons and settings.',

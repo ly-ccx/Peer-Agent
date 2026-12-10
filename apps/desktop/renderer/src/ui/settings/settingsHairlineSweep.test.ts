@@ -36,10 +36,8 @@ test('settings groups are paper cards with unified padding and zero inner row ha
   refusesRowStroke(frost, '.settings-content :is(.security-row, .shortcut-row, .archived-conversation-row) + :is(.security-row, .shortcut-row, .archived-conversation-row) {');
   assert.doesNotMatch(page, /\.general-quiet-setting[^{]*\{[^}]*border-top:\s*1px/);
   assert.doesNotMatch(page, /\.shortcut-row[^{]*\{[^}]*border-top:\s*1px/);
-  assert.doesNotMatch(page, /\.archived-conversations-list \{[^}]*border-top:\s*1px/);
   assert.match(rule(frost, '.settings-content .general-setting-row:hover {'), /background:\s*transparent/);
   assert.match(rule(page, '.shortcut-row:hover,'), /background:\s*transparent/);
-  assert.match(rule(page, '.archived-conversation-row:hover {'), /background:\s*transparent/);
 });
 
 test('settings search, time fields and dropdowns use a borderless well', () => {
@@ -77,9 +75,8 @@ test('section titles use the paper ink and flat pages no longer gap over card ma
   assert.match(rule(frost, '.settings-content > .llm-runtime-engines.settings-flat-page {'), /gap:\s*24px/);
 });
 
-test('updates and archived pages preserve paper card gaps, right alignment, segmented track, and neutral actions', () => {
+test('updates page preserves paper card gaps, right alignment, segmented track, and neutral actions', () => {
   const updates = read('../../app/components/UpdatesPanel.tsx');
-  const archives = read('../../app/components/settings/ArchivesAndHistoryPanel.tsx');
   const usage = read('../../settings/usage-settings.css');
   const routing = read('../../app/components/settings/model-routing.css');
 
@@ -88,21 +85,10 @@ test('updates and archived pages preserve paper card gaps, right alignment, segm
   assert.match(frost, /\.settings-content \.general-card:not\(\.frost-settings-group\)/);
   assert.match(rule(frost, '.settings-content .updates-action-control {'), /justify-content:\s*flex-end/);
 
-  assert.match(archives, /<ChoiceStrip[^>]*className="settings-segmented"/);
   const seg = rule(frost, '.settings-content .ui-choice-strip.settings-segmented {');
   assert.match(seg, /background:\s*var\(--segment-track\)/);
   assert.match(seg, /margin:\s*0 0 16px/);
   assert.match(rule(frost, '.settings-content .ui-choice-strip.settings-segmented > button:is([aria-selected=\'true\'], [aria-checked=\'true\']) {'), /background:\s*var\(--segment-active-bg\)/);
-
-  const restore = rule(page, '.archived-conversation-actions .archived-conversation-restore {');
-  assert.doesNotMatch(restore, /azure-seal/);
-  assert.match(restore, /color:\s*var\(--graphite-base\)/);
-  const archivedBtns = rule(page, '.archived-conversation-actions button {');
-  assert.match(archivedBtns, /height:\s*30px/);
-  const archivedMeta = rule(page, '.archived-conversation-meta {');
-  assert.match(archivedMeta, /font-size:\s*12px/);
-  assert.match(archivedMeta, /color:\s*var\(--graphite-soft\)/);
-  assert.match(archivedMeta, /margin-top:\s*4px/);
 
   assert.doesNotMatch(rule(page, '.shortcut-reset {'), /azure-seal/);
   assert.match(rule(routing, '.settings-page .settings-content > .model-routing-panel {'), /gap:\s*0/);
