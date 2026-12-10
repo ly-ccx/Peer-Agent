@@ -184,19 +184,21 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
       }}><span className={loading ? 'motion-spin' : undefined}><PeerIcon name="refresh" size={12} /></span>{t('projectAgent.usageQuota.refresh')}</button>;
       return <>
         <aside className="usage-quota-nav">
-          <h2 tabIndex={-1} data-overlay-autofocus>{t('projectAgent.usageQuota.title')}</h2>
-          <div className="usage-quota-period">
-            <select aria-label={t('projectAgent.usageQuota.period')} value={period} onChange={event => {
-              const next = periods.find(value => value === event.currentTarget.value);
-              if (next) setPeriod(next);
-            }}>{periods.map(value => <option key={value} value={value}>{t(periodKeys[value])}</option>)}</select>
-            <PeerIcon name="chevronDown" size={12} />
-          </div>
-          <nav className="usage-quota-nav-list" aria-label={t('projectAgent.usageQuota.channelSection')}>
+          <div className="usage-quota-nav-head">
+            <h2 tabIndex={-1} data-overlay-autofocus>{t('projectAgent.usageQuota.title')}</h2>
+            <div className="usage-quota-period">
+              <select aria-label={t('projectAgent.usageQuota.period')} value={period} onChange={event => {
+                const next = periods.find(value => value === event.currentTarget.value);
+                if (next) setPeriod(next);
+              }}>{periods.map(value => <option key={value} value={value}>{t(periodKeys[value])}</option>)}</select>
+              <PeerIcon name="chevronDown" size={12} />
+            </div>
             <button className="usage-quota-nav-row" type="button" aria-pressed={selection === 'overview'} onClick={() => setSelection('overview')}>
               <span className="usage-quota-nav-icon" data-series="overview"><PeerIcon name={sourceIcons.overview} size={16} /></span>
               <span className="usage-quota-nav-meta"><strong>{names.overview}</strong></span>
             </button>
+          </div>
+          <nav className="usage-quota-nav-list" aria-label={t('projectAgent.usageQuota.channelSection')}>
             <p>{t('projectAgent.usageQuota.channelSection')}</p>
             {activeCards.map(card => {
               const view = presentQuotaChannel(card, t, locale, now, false);
@@ -235,10 +237,10 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
             </button>)}
           </nav>
           <div className="usage-quota-total">
-            <span>{t('projectAgent.usageQuota.total', { period: rangeLabel })}</span>
-            <strong>{primaryCost ?? '—'}</strong>
-            {secondaryCost && <span>{secondaryCost}</span>}
-            {snapshot?.daily && <span>{t('projectAgent.usageQuota.totalsNote', {
+            <span className="usage-quota-total-label">{t('projectAgent.usageQuota.total', { period: rangeLabel })}</span>
+            <strong className="usage-quota-total-primary">{primaryCost ?? '—'}</strong>
+            {secondaryCost && <span className="usage-quota-total-sub">{secondaryCost}</span>}
+            {snapshot?.daily && <span className="usage-quota-total-meta">{t('projectAgent.usageQuota.totalsNote', {
               tokens: formatTokens(all.tokens, 'en-US'), sessions: all.sessions.toLocaleString(locale),
             })}</span>}
             <button className="usage-quota-settings" type="button" onClick={openSettings}>
