@@ -489,6 +489,10 @@ export type TranslationKey =
   | 'projectAgent.chat.recoveryAttemptFailed'
   | 'projectAgent.chat.recoveryEmptyResponse'
   | 'projectAgent.chat.acpPermissionInterrupted'
+  | 'projectAgent.chat.acpManagedWorktreeDenied'
+  | 'projectAgent.chat.acpManagedWorktreeDetail'
+  | 'projectAgent.chat.acpReadOnlyDetail'
+  | 'projectAgent.chat.acpProtectedTargetDetail'
   | 'projectAgent.chat.acpEmptyReply'
   | 'projectAgent.chat.acpTurnIncomplete'
   | 'projectAgent.chat.codexTurnFailed'
@@ -2793,6 +2797,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryAttemptFailed': '本次继续未完成，具体原因见最新进展。',
     'projectAgent.chat.recoveryEmptyResponse': '模型未返回可用内容，已有进展已保留。你可以继续尝试。',
     'projectAgent.chat.acpPermissionInterrupted': '工具未获权限，这一轮被中断。已完成的步骤已保留，可以继续尝试。',
+    'projectAgent.chat.acpManagedWorktreeDenied': '受管工作树的直接写入已被阻止。',
+    'projectAgent.chat.acpManagedWorktreeDetail': '本轮已中断，已完成的步骤已保留。请通过任务书与其执行者继续协作。',
+    'projectAgent.chat.acpReadOnlyDetail': '当前权限只允许读取。请改用只读操作，或核对该机器人的权限设置后再继续。',
+    'projectAgent.chat.acpProtectedTargetDetail': '安全策略拦截了涉及受保护路径、数据或命令的工具调用。请调整操作范围后再继续。',
     'projectAgent.chat.acpEmptyReply': '模型本轮未返回正文。已有进展已保留，可以继续尝试。',
     'projectAgent.chat.acpTurnIncomplete': '外部引擎未能完整结束本轮回复，已有进展已保留，你可以继续尝试。',
     'projectAgent.chat.codexTurnFailed': '外部引擎本轮执行未能完成，已有进展已保留，请检查本机引擎状态或继续重试。',
@@ -4807,6 +4815,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryAttemptFailed': 'This attempt did not finish. Check the latest progress for the reason.',
     'projectAgent.chat.recoveryEmptyResponse': 'The model returned no usable content. Progress was saved. You can try again.',
     'projectAgent.chat.acpPermissionInterrupted': 'A tool was not permitted, so this turn stopped. Completed steps were kept. You can continue.',
+    'projectAgent.chat.acpManagedWorktreeDenied': 'A direct write to the managed worktree was blocked.',
+    'projectAgent.chat.acpManagedWorktreeDetail': 'The turn ended and completed steps were kept. Continue through the task brief and its worker.',
+    'projectAgent.chat.acpReadOnlyDetail': 'This bot has read-only access. Use a read-only action or review its access settings before continuing.',
+    'projectAgent.chat.acpProtectedTargetDetail': 'The tool call touched a protected path, data, or command. Adjust its scope before continuing.',
     'projectAgent.chat.acpEmptyReply': 'The model returned no reply text this turn. Progress so far was kept. You can continue.',
     'projectAgent.chat.acpTurnIncomplete': 'The external engine did not finish this turn. Existing progress was kept; you can try again.',
     'projectAgent.chat.codexTurnFailed': 'The external engine could not complete this turn. Existing progress was kept; check the local engine or retry.',

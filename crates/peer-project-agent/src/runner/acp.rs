@@ -83,6 +83,11 @@ impl ProjectAgentRunner {
             .map(serde_json::from_value::<RuntimeFrozenIdentity>)
             .transpose()
             .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        if previous.is_some()
+            && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
+        {
+            return Ok(outcome);
+        }
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: settings.instance_id.clone(),
@@ -278,7 +283,7 @@ impl ProjectAgentRunner {
                     match event {
                         AcpEvent::Completed { reason } => return match reason.as_str() {
                             "end_turn" => Ok(()),
-                            "cancelled" => Err("CANCELLED"),
+                            "cancelled" if !content.permission_denied => Err("CANCELLED"),
                             "max_tokens" | "max_turn_requests" => Err("runtime_acp_turn_limit"),
                             _ => Err("runtime_acp_turn_failed"),
                         },
@@ -300,6 +305,7 @@ impl ProjectAgentRunner {
                 }
             }.await;
             self.freeze_external_trace(opts.workspace_id, &mut content);
+            content.acp_rpc_error_code = driver.prompt_rpc_error_code();
             peer_runtime::harness::revoke_managed_launch();
             let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
             let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
@@ -343,6 +349,27 @@ impl ProjectAgentRunner {
                 content.context_usage = Some(json!({"used":used,"size":size}));
             }
             AcpEvent::Thought(text) => self.project_external_thought(workspace, content, &text),
+            AcpEvent::PermissionDenied { id, denial } => {
+                content.engine_progress = true;
+                content.permission_denied = true;
+                content.acp_denial = Some(denial);
+                if let Some(id) = id {
+                    if let Some(slot) = content.tools.get_mut(&id) {
+                        slot.name = denial.denied_tool.into();
+                        slot.input = json!({});
+                        slot.error = None;
+                    }
+                    self.project_acp_event(
+                        workspace,
+                        content,
+                        seen,
+                        AcpEvent::Tool {
+                            id,
+                            update: json!({"title":denial.denied_tool,"status":"denied"}),
+                        },
+                    );
+                }
+            }
             AcpEvent::Tool { id, update } => {
                 content.engine_progress = true;
                 let now_ms = content.model_trace.now_ms();
@@ -501,6 +528,24 @@ fn fold_acp_tool(
         "denied"
     } else {
         "failed"
+    };
+    let (name, input, error) = if denied {
+        let identifier = name.strip_prefix("peer_control/").unwrap_or(&name);
+        let name = if identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            name
+        } else {
+            "external_tool".to_owned()
+        };
+        (
+            name,
+            json!({}),
+            Some("The tool was denied permission.".to_owned()),
+        )
+    } else {
+        (name, input, error)
     };
     let trace = json!({
         "verb": acp_trace_verb(&name),
@@ -811,12 +856,11 @@ mod tests {
         assert_eq!(content.steps.len(), 2);
         let failed = &content.steps[1];
         assert_eq!(failed["effectStatus"], "denied");
-        assert!(
-            failed["trace"]["errorSummary"]
-                .as_str()
-                .unwrap()
-                .contains("user denied permission")
+        assert_eq!(
+            failed["trace"]["errorSummary"],
+            "The tool was denied permission."
         );
+        assert_eq!(failed["input"], json!({}));
         assert!(content.permission_denied);
     }
 }

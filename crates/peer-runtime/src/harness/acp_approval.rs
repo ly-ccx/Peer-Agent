@@ -1,7 +1,7 @@
 //! ACP votes use the same staged provider/Grant/settlement mechanism as Codex.
 //! Full local access may allow a legal tool directly. Confirm stages a real
 //! approval. Read-only never reaches the host for a write or a command.
-use super::{AcpEvent, AcpPermission, GenericAcpClientDriver};
+use super::{AcpEvent, AcpPermission, AcpPermissionDenial, GenericAcpClientDriver};
 use crate::{
     CancellationToken,
     control_mcp::ControlTool,
@@ -70,8 +70,10 @@ impl AcpApprovalBridge {
         observe: &mut (dyn FnMut(AcpEvent) + Send),
     ) -> Result<(), &'static str> {
         let (id, item, alias) = match admit_acp_tool(&driver.cwd, &request, permissions) {
-            AcpAdmission::Deny => {
+            AcpAdmission::Deny(denial) => {
                 driver.resolve_permission(false, false).await?;
+                let id = super::safe_id(&request.tool["toolCallId"]);
+                observe(AcpEvent::PermissionDenied { id, denial });
                 return Ok(());
             }
             AcpAdmission::Allow => {
@@ -114,7 +116,7 @@ impl AcpApprovalBridge {
                         || projection.check().is_err()
                         || matches!(
                             admit_acp_tool(&driver.cwd, &request, permissions),
-                            AcpAdmission::Deny
+                            AcpAdmission::Deny(_)
                         )
                     {
                         driver.resolve_permission(false, false).await?;
@@ -214,7 +216,7 @@ enum AcpClass {
 #[derive(Debug)]
 enum AcpAdmission {
     Allow,
-    Deny,
+    Deny(AcpPermissionDenial),
     Ask {
         id: String,
         item: Value,
@@ -235,22 +237,49 @@ fn admit_acp_tool(
     permissions: AcpPermissions,
 ) -> AcpAdmission {
     let tool = &request.tool;
+    let (class, mcp_read) = classify(tool);
+    let denied_tool = match class {
+        AcpClass::Edit => "file_edit",
+        AcpClass::Delete => "file_delete",
+        AcpClass::Move => "file_move",
+        AcpClass::Read => "file_read",
+        AcpClass::Search => "search",
+        AcpClass::Execute => "command",
+        AcpClass::Mcp => "mcp",
+        AcpClass::Fetch => "fetch",
+        _ => "external_tool",
+    };
+    let deny = |denial_reason_code| {
+        AcpAdmission::Deny(AcpPermissionDenial {
+            denial_reason_code,
+            denied_tool,
+        })
+    };
+    let deny_by_mode = || {
+        deny(
+            if permissions.translator() == RuntimePermissionTranslator::ReadOnly {
+                "read_only_tool_denied"
+            } else {
+                "runtime_policy_denied"
+            },
+        )
+    };
     if payload_secret(tool) {
-        return AcpAdmission::Deny;
+        return deny("protected_payload_denied");
     }
     if let Some(command) = tool["rawInput"]["command"]
         .as_str()
         .or(tool["rawInput"]["cmd"].as_str())
         && command_blocked(command)
     {
-        return AcpAdmission::Deny;
+        return deny("protected_command_denied");
     }
     if let Some(control_tool) = classify_peer_control_tool(tool) {
         if control_tool.is_read_only() {
             return AcpAdmission::Allow;
         }
         return match permissions.translator() {
-            RuntimePermissionTranslator::ReadOnly => AcpAdmission::Deny,
+            RuntimePermissionTranslator::ReadOnly => deny_by_mode(),
             // Peer Control write/dispatch tools are enforced and approved once
             // inside Peer Core's DirectTurnToolExecutor (avoiding double prompts
             // while keeping Ask / AutoWorkspace / FullAccess identical across
@@ -260,9 +289,20 @@ fn admit_acp_tool(
             | RuntimePermissionTranslator::FullAccess => AcpAdmission::Allow,
         };
     }
-    let (class, mcp_read) = classify(tool);
     let in_workspace = match inspect_locations(workspace, tool, &class) {
-        LocationScope::Blocked => return AcpAdmission::Deny,
+        LocationScope::Blocked => {
+            let managed_write = matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move)
+                && tool["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|location| location["path"].as_str().is_some_and(managed_worktree_path));
+            return deny(if managed_write {
+                "managed_worktree_write_denied"
+            } else {
+                "protected_tool_target_denied"
+            });
+        }
         LocationScope::InWorkspace => true,
         LocationScope::OutsideWorkspace => false,
     };
@@ -272,7 +312,7 @@ fn admit_acp_tool(
         && let Some((proposal_id, item)) = proposal(workspace, request, permissions)
     {
         return match vote(permissions.translator(), &class, mcp_read, in_workspace) {
-            Vote::Deny => AcpAdmission::Deny,
+            Vote::Deny => deny_by_mode(),
             Vote::Allow => AcpAdmission::Allow,
             Vote::Ask => AcpAdmission::Ask {
                 id: proposal_id,
@@ -282,7 +322,7 @@ fn admit_acp_tool(
         };
     }
     match vote(permissions.translator(), &class, mcp_read, in_workspace) {
-        Vote::Deny => AcpAdmission::Deny,
+        Vote::Deny => deny_by_mode(),
         Vote::Allow => AcpAdmission::Allow,
         Vote::Ask => AcpAdmission::Ask {
             id: id.clone(),
@@ -290,6 +330,31 @@ fn admit_acp_tool(
             alias: ACP_ACCESS_ALIAS,
         },
     }
+}
+
+fn managed_worktree_path(path: &str) -> bool {
+    let mut components = Path::new(path).components().peekable();
+    while let Some(component) = components.next() {
+        if component
+            .as_os_str()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(".peer-agent"))
+            && components
+                .next_if(|part| {
+                    part.as_os_str()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new("goal-plans"))
+                })
+                .is_some()
+            && components
+                .next_if(|part| {
+                    part.as_os_str()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new("worktrees"))
+                })
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn class_is_edit(class: &AcpClass) -> bool {
@@ -822,6 +887,38 @@ mod tests {
     use crate::harness::RuntimePermissionTranslator;
 
     #[test]
+    fn managed_worktree_denial_exposes_only_policy_reason_and_tool_kind() {
+        let (_dir, workspace) = workspace();
+        let protected = workspace
+            .parent()
+            .unwrap()
+            .join(".peer-agent/goal-plans/worktrees/fixture/marker");
+        let request = permission(
+            json!({
+                "toolCallId": "edit-1", "kind": "edit",
+                "title": format!("File {}", protected.display()),
+                "locations": [{"path": protected}],
+                "rawInput": {"text": "private fixture text"}
+            }),
+            &["allow_once", "reject_once"],
+        );
+        let AcpAdmission::Deny(denial) = admit_acp_tool(
+            &workspace,
+            &request,
+            RuntimePermissionTranslator::FullAccess.generic_acp(),
+        ) else {
+            panic!("managed worktree writes must be denied");
+        };
+        assert_eq!(
+            serde_json::to_value(denial).unwrap(),
+            json!({
+                "denialReasonCode": "managed_worktree_write_denied",
+                "deniedTool": "file_edit"
+            })
+        );
+    }
+
+    #[test]
     fn proposals_use_shared_runtime_policy_and_workspace_scope() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap().join("workspace");
@@ -960,11 +1057,11 @@ mod tests {
         );
         assert!(matches!(
             admit_acp_tool(&workspace, &execute, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         assert!(matches!(
             admit_acp_tool(&workspace, &edit, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         assert_eq!(
             execute.outcome_body(false, false, false)["outcome"],
@@ -994,7 +1091,7 @@ mod tests {
         );
         assert!(matches!(
             admit_acp_tool(&workspace, &outside_read, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
     }
 
@@ -1046,7 +1143,7 @@ mod tests {
                 &secret,
                 RuntimePermissionTranslator::FullAccess.generic_acp()
             ),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
     }
 
@@ -1143,7 +1240,7 @@ mod tests {
         );
         assert!(matches!(
             admit_acp_tool(&workspace, &edit_root, full),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
 
         // Protected paths outside workspace and symlink escapes remain denied in full_local.
@@ -1162,7 +1259,7 @@ mod tests {
         );
         assert!(matches!(
             admit_acp_tool(&workspace, &outside_secret, full),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         #[cfg(unix)]
         {
@@ -1179,7 +1276,7 @@ mod tests {
             );
             assert!(matches!(
                 admit_acp_tool(&workspace, &symlink_escape, full),
-                AcpAdmission::Deny
+                AcpAdmission::Deny(_)
             ));
         }
     }
@@ -1254,7 +1351,7 @@ mod tests {
         );
         assert!(matches!(
             admit_acp_tool(&workspace, &env_edit, auto_ws),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
     }
 
@@ -1297,7 +1394,10 @@ mod tests {
                 &["allow_once"],
             );
             assert!(
-                matches!(admit_acp_tool(&workspace, &req, full), AcpAdmission::Deny),
+                matches!(
+                    admit_acp_tool(&workspace, &req, full),
+                    AcpAdmission::Deny(_)
+                ),
                 "expected secret env command to be denied: {denied_cmd}"
             );
         }
@@ -1397,7 +1497,7 @@ mod tests {
             assert!(
                 matches!(
                     admit_acp_tool(&workspace, &req, readonly),
-                    AcpAdmission::Deny
+                    AcpAdmission::Deny(_)
                 ),
                 "expected write peer_control tool denied in ReadOnly: {tool}"
             );
@@ -1418,7 +1518,7 @@ mod tests {
         );
         assert!(matches!(
             admit_acp_tool(&workspace, &third_party, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         assert!(matches!(
             admit_acp_tool(&workspace, &third_party, ask),
@@ -1448,7 +1548,7 @@ mod tests {
         let req = permission(spoofed_read_exec, &["allow_once", "reject_once"]);
         assert!(matches!(
             admit_acp_tool(&workspace, &req, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         assert!(matches!(
             admit_acp_tool(&workspace, &req, ask),
@@ -1470,7 +1570,7 @@ mod tests {
         let req = permission(spoofed_write_exec, &["allow_once", "reject_once"]);
         assert!(matches!(
             admit_acp_tool(&workspace, &req, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         assert!(matches!(
             admit_acp_tool(&workspace, &req, ask),
@@ -1492,7 +1592,7 @@ mod tests {
         let edit_req = permission(spoofed_edit, &["allow_once", "reject_once"]);
         assert!(matches!(
             admit_acp_tool(&workspace, &edit_req, readonly),
-            AcpAdmission::Deny
+            AcpAdmission::Deny(_)
         ));
         assert!(matches!(
             admit_acp_tool(&workspace, &edit_req, ask),

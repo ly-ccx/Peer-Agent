@@ -33,7 +33,7 @@ const modules: Record<string, unknown> = {
   '../state/useInputRecovery': {}, '../../clientApi': {},
   '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: 'markdown' },
   '../../ui/icons': { PeerIcon: 'icon' },
-  '../state/botConversationState': {}, '../state/replyRecoveryState': {}, '../state/cardActionError': {},
+  '../state/botConversationState': {}, '../state/replyRecoveryState': { budgetFailureDetail: () => null }, '../state/cardActionError': {},
   './CompletionReview': { CompletionReview: 'review' }, './BotInputContext': { BotInputContext: {} },
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
@@ -172,4 +172,17 @@ test('worker approval uses the legacy decision route with only the host-supporte
 test('full access discloses the worktree and OS isolation boundary in both locales', () => {
   assert.match(accessLevelTitle('full_local', true), /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
   assert.match(accessLevelTitle('full_local', false), /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
+});
+
+test('the managed-worktree card renders one reason and one next action without spilling host prose', () => {
+  const tree = render({
+    cardId: 'card:agent_unavailable:acp', kind: 'agent_unavailable', content: 'permission denied: /private/fixture',
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic: { denialReasonCode: 'managed_worktree_write_denied' } },
+    actions: [{ id: 'retry' }],
+  });
+  const visible = JSON.stringify(tree);
+  assert.equal(visible.match(/受管工作树的直接写入已被阻止/g)?.length, 1);
+  assert.match(visible, /请通过任务书与其执行者继续协作/);
+  assert.match(visible, /继续尝试/);
+  assert.doesNotMatch(visible, /\/private\/fixture|主机器人本次回复未完成|代理暂时无法处理这条消息/);
 });

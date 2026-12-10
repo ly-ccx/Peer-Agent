@@ -48,6 +48,7 @@ const EXTERNAL_FAILURE_MESSAGE_KEYS: Readonly<Record<string, TranslationKey>> = 
 const RAW_DIAGNOSTIC_PREFIX = /^(?:代理暂时不可用：|Assistant temporarily unavailable:)\s*/;
 const GENERIC_FALLBACK_COPY = new Set([
   '主机器人本次回复未完成',
+  '代理暂时无法处理这条消息，请重试',
   '主机器人暂时无法完成这次回复',
   '暂时无法完成这次回复',
   'this main bot reply could not be completed',
@@ -62,7 +63,8 @@ function normalizeCompare(text: string): string {
  * Returns a concise, sanitized human-readable detail line for an agent failure card,
  * or null when the content is empty, duplicates the title, or contains raw error codes / diagnostics.
  */
-export function agentFailureDetail(card: Pick<BotChatCard, 'content'>, title: string): string | null {
+export function agentFailureDetail(card: Pick<BotChatCard, 'content' | 'meta'>, title: string): string | null {
+  if (card.meta?.errorCode === 'acp_permission_interrupted') return null;
   const raw = card.content.trim().replace(RAW_DIAGNOSTIC_PREFIX, '').trim();
   if (!raw) return null;
   const line = raw.split(/\r?\n/).find(part => part.trim())?.trim() ?? '';
@@ -80,7 +82,9 @@ export function agentFailureDetail(card: Pick<BotChatCard, 'content'>, title: st
 }
 
 /** Current host projection, never a local retry scheduler or a promise inferred from prose. */
-export function agentFailurePresentation(card: BotChatCard): { messageKey: TranslationKey; recovering: boolean; retryAllowed: boolean } {
+export function agentFailurePresentation(card: BotChatCard): {
+  messageKey: TranslationKey; detailKey?: TranslationKey; recovering: boolean; retryAllowed: boolean;
+} {
   const failure = classifyProjectAgentFailure(
     card.content,
     card.recovery ? { kind: card.recovery.failureKind, retryable: card.recovery.retryable } : undefined,
@@ -110,8 +114,15 @@ export function agentFailurePresentation(card: BotChatCard): { messageKey: Trans
   const errorCode = card.meta?.errorCode ?? card.refs?.errorCode;
   const externalKey = errorCode ? EXTERNAL_FAILURE_MESSAGE_KEYS[errorCode] : undefined;
   if (externalKey) {
+    const denial = errorCode === 'acp_permission_interrupted' ? card.meta?.diagnostic?.denialReasonCode : undefined;
+    const managedWorktree = denial === 'managed_worktree_write_denied';
+    const detailKey = managedWorktree ? 'projectAgent.chat.acpManagedWorktreeDetail'
+      : denial === 'read_only_tool_denied' ? 'projectAgent.chat.acpReadOnlyDetail'
+        : denial === 'protected_tool_target_denied' || denial === 'protected_payload_denied' || denial === 'protected_command_denied'
+          ? 'projectAgent.chat.acpProtectedTargetDetail' : undefined;
     return {
-      messageKey: externalKey,
+      messageKey: managedWorktree ? 'projectAgent.chat.acpManagedWorktreeDenied' : externalKey,
+      detailKey,
       recovering: false,
       retryAllowed: card.recoveryAction?.canContinue !== false
         && (failure.kind !== 'budget_exhausted' || card.recoveryAction?.canContinue === true)

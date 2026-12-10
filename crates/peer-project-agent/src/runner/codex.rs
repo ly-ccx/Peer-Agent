@@ -22,6 +22,8 @@ pub(super) struct TurnContent {
     pub(super) context_usage: Option<Value>,
     pub(super) engine_progress: bool,
     pub(super) permission_denied: bool,
+    pub(super) acp_denial: Option<peer_runtime::harness::AcpPermissionDenial>,
+    pub(super) acp_rpc_error_code: Option<i64>,
     pub(super) model_trace: ExternalModelTrace,
     pub(super) tools: HashMap<String, AcpToolRecord>,
 }
@@ -324,10 +326,7 @@ impl ProjectAgentRunner {
             .first()
             .ok_or_else(|| ProjectError::code("invalid_runtime_input"))?
             .clone();
-        let turn_id = format!(
-            "turn-{}",
-            crate::sha256_json(&json!([opts.conversation_id, input.input_id, retry]))
-        );
+        let turn_id = super::user_attempt_turn_id(opts.conversation_id, &input.input_id, retry);
         let anchor = format!("input-{}", input.input_id);
         let intake_digest =
             crate::sha256_json(&json!({"kind": "user", "anchors": [&anchor], "events": []}));
@@ -573,6 +572,11 @@ impl ProjectAgentRunner {
             .map(serde_json::from_value::<RuntimeFrozenIdentity>)
             .transpose()
             .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        if previous.is_some()
+            && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
+        {
+            return Ok(outcome);
+        }
         let reply_id = format!("{turn_id}-reply");
         let mut content = TurnContent::default();
         self.init_activity(ProjectAgentActivity {
@@ -925,6 +929,49 @@ impl ProjectAgentRunner {
         }
     }
 
+    /// A terminal card is a committed outcome even when the engine produced no reply.
+    pub(super) fn persisted_external_failure(
+        store: &ConversationStore,
+        opts: &RunTurnOptions<'_>,
+        prepared: &ExternalTurnInput,
+    ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
+        let turn_id = &prepared.turn_id;
+        let saved =
+            store.read_committed_message(opts.conversation_id, &format!("{turn_id}-card"))?;
+        let Some(card) = saved.history.messages.first().filter(|row| {
+            row["kind"] == "system_card"
+                && row["card"] == "agent_unavailable"
+                && row["turnId"] == turn_id.as_str()
+                && row["meta"]["runtimeIdentity"]["turnId"] == turn_id.as_str()
+                && row["replyTo"] == json!(prepared.reply_to)
+        }) else {
+            return Ok(None);
+        };
+        let Some(code) = card["meta"]["errorCode"].as_str() else {
+            return Ok(None);
+        };
+        let failure_hold = external_failure_hold(code, card["content"].as_str().unwrap_or(code));
+        let halt_foreground = failure_hold.is_some();
+        Ok(Some(AgentTurnOutcome {
+            turn_id: turn_id.clone(),
+            end: TurnEndKind::Failed {
+                code: code.to_owned(),
+            },
+            spawned_session_ids: vec![],
+            messaged_session_ids: vec![],
+            coordination_event_ids: prepared.wake_event_ids.clone(),
+            matter_wake_pending: false,
+            matter_changes: vec![],
+            tool_calls: 0,
+            evidenced_results: vec![],
+            question: None,
+            failure_hold,
+            failure_card_in_thread: true,
+            delivery_commit_failed: false,
+            halt_foreground,
+        }))
+    }
+
     pub(super) fn settle_external_turn(
         &self,
         opts: &RunTurnOptions<'_>,
@@ -961,6 +1008,17 @@ impl ProjectAgentRunner {
             ),
             other => other,
         };
+        let diagnostic = (result.is_err() && frozen.run_runtime_kind == RuntimeKind::Acp)
+            .then(|| {
+                let mut facts = content
+                    .acp_denial
+                    .map_or_else(|| json!({}), |denial| json!(denial));
+                if let Some(code) = content.acp_rpc_error_code {
+                    facts["upstreamRpcCode"] = json!(code);
+                }
+                facts
+            })
+            .filter(|facts| facts.as_object().is_some_and(|fields| !fields.is_empty()));
         let (phase, end, hold) = match result {
             Ok(()) => {
                 let mut meta = json!({
@@ -1024,25 +1082,21 @@ impl ProjectAgentRunner {
                 } else {
                     error.detail.clone()
                 };
+                let mut meta = json!({"errorCode":error.code,"runtimeIdentity":frozen});
+                let hold = external_failure_hold(error.code, &message);
+                if hold.is_some() {
+                    meta["inputAutoRetryHeld"] = json!(true);
+                }
+                if let Some(facts) = &diagnostic {
+                    meta["diagnostic"] = facts.clone();
+                }
                 store.append_message_idempotent(opts.conversation_id, &json!({
                     "id":format!("{turn}-card"),"role":"assistant","kind":"system_card","card":card,
                     "turnId":turn,"turnKind":turn_kind,"replyTo":prepared.reply_to,"content":message,"createdAt":at,
-                    "meta":{"errorCode":error.code,"runtimeIdentity":frozen},
+                    "meta":meta,
                     "actions":["retry"],"cards":[{"cardId":format!("card:{card}:{turn}"),"kind":card,"content":message,
                         "actions":[{"id":"retry","channel":"project-agent:retry","payload":{"workspaceId":opts.workspace_id,"turnId":turn}}]}],
                 }), &at, None)?;
-                let hold = match error.code {
-                    "codex_unauthorized" | "claude_unauthorized" | "runtime_acp_auth_required" => {
-                        Some(FailureHoldSignal::AuthRejected)
-                    }
-                    "codex_usage_limit" | "claude_usage_limit" => {
-                        Some(FailureHoldSignal::UsageLimit {
-                            retry_after_seconds: None,
-                            last_error: message,
-                        })
-                    }
-                    _ => None,
-                };
                 (phase, end, hold)
             }
         };
@@ -1062,6 +1116,9 @@ impl ProjectAgentRunner {
             "runtimeResumeDiagnostic": content.resume_diagnostic,
             "runtimeContextUsage": content.context_usage,
         });
+        if let Some(facts) = diagnostic {
+            turn_meta["diagnostic"] = facts;
+        }
         if !prepared.wake_event_ids.is_empty() {
             turn_meta["wakeEventIds"] = json!(prepared.wake_event_ids);
         }
@@ -1098,6 +1155,19 @@ impl ProjectAgentRunner {
             delivery_commit_failed: false,
             halt_foreground,
         })
+    }
+}
+
+fn external_failure_hold(code: &str, message: &str) -> Option<FailureHoldSignal> {
+    match code {
+        "codex_unauthorized" | "claude_unauthorized" | "runtime_acp_auth_required" => {
+            Some(FailureHoldSignal::AuthRejected)
+        }
+        "codex_usage_limit" | "claude_usage_limit" => Some(FailureHoldSignal::UsageLimit {
+            retry_after_seconds: None,
+            last_error: message.to_owned(),
+        }),
+        _ => None,
     }
 }
 

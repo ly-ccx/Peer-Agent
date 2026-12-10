@@ -14,6 +14,8 @@ mod codex;
 mod direct_projection;
 mod direct_recovery;
 mod external_control;
+#[cfg(test)]
+mod external_failure_tests;
 pub(crate) mod external_launch;
 mod external_model_trace;
 mod global_tools;
@@ -183,6 +185,14 @@ pub struct RunTurnOptions<'a> {
     pub holds_lease: bool,
     /// True only when explicitly triggered by a freshly delivered user message (never heartbeat re-polls).
     pub manual_trial: bool,
+}
+
+/// Stable for one admitted attempt, including recovery after a host restart.
+pub(crate) fn user_attempt_turn_id(conversation: &str, input: &str, retry: Option<&str>) -> String {
+    format!(
+        "turn-{}",
+        crate::sha256_json(&json!([conversation, input, retry]))
+    )
 }
 
 #[derive(Default)]
@@ -855,6 +865,9 @@ impl ProjectAgentRunner {
             && let Some(receipt) = interruption.take()
         {
             meta["usageInterruption"] = receipt;
+        }
+        if ctx.failure_hold.lock().is_ok_and(|hold| hold.is_some()) {
+            meta["inputAutoRetryHeld"] = json!(true);
         }
         let at = now_iso();
         let card = ctx.conv_store.append_message_idempotent(
@@ -2988,6 +3001,11 @@ impl ProjectAgentRunner {
             preempted,
             isolated,
         } = admission;
+        let retry_attempt = explicit_retry_turn
+            .and_then(|token| token.rsplit_once('~').map(|(source, _)| (source, token)));
+        let explicit_retry_turn = retry_attempt
+            .map(|(source, _)| source)
+            .or(explicit_retry_turn);
         let group_context = isolated.is_some_and(|context| context.group_origin.is_some());
         if !opts.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -3126,7 +3144,12 @@ impl ProjectAgentRunner {
                     halt_foreground: false,
                 });
             }
-            None => format!("turn-{}", uuid::Uuid::new_v4()),
+            None => match (opts.kind, opts.user_inputs, retry_attempt) {
+                ("user", [input], Some((_, token))) => {
+                    user_attempt_turn_id(opts.conversation_id, &input.input_id, Some(token))
+                }
+                _ => format!("turn-{}", uuid::Uuid::new_v4()),
+            },
         };
         let attached_turn = peer_runtime::providers::browser::control::bind_turn(
             &self.data_home,

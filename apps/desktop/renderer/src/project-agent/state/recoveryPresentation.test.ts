@@ -165,3 +165,25 @@ test('agentFailureDetail suppresses raw error codes and duplicates while keeping
     '请先在终端运行登录命令，再回到这里重试。',
   );
 });
+
+test('managed worktree denials are localized from host facts with an actionable detail', () => {
+  const card = {
+    cardId: 'managed-worktree-denial', kind: 'agent_unavailable', content: 'permission denied: /private/fixture',
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic: {
+      denialReasonCode: 'managed_worktree_write_denied', deniedTool: 'file_edit', upstreamRpcCode: -32042,
+    } },
+  } as const;
+  const result = agentFailurePresentation(card);
+  assert.equal(result.messageKey, 'projectAgent.chat.acpManagedWorktreeDenied');
+  assert.equal(result.detailKey, 'projectAgent.chat.acpManagedWorktreeDetail');
+  assert.equal(agentFailureDetail(card, createI18n('zh-CN').t(result.messageKey)), null);
+  for (const [locale, title, guidance] of [
+    ['zh-CN', /受管工作树/, /通过任务书与其执行者继续协作/],
+    ['en-US', /managed worktree/, /through the task brief and its worker/],
+  ] as const) {
+    const i18n = createI18n(locale);
+    assert.match(i18n.t(result.messageKey), title);
+    assert.match(i18n.t(result.detailKey), guidance);
+  }
+  assert.equal(agentFailureDetail({ content: '代理暂时无法处理这条消息，请重试。' }, '主机器人本次回复未完成。'), null);
+});

@@ -778,14 +778,6 @@ impl InputQueue {
         self.pending_probe(workspace_id) != PendingProbe::Empty
     }
 
-    pub(crate) fn unread_inputs(
-        &self,
-        workspace_id: &str,
-    ) -> Result<(Vec<ProjectInput>, usize), ProjectError> {
-        let (inputs, _, delivered, _) = self.delivery_snapshot(workspace_id)?;
-        Ok((inputs, delivered))
-    }
-
     pub(crate) fn has_runnable(
         &self,
         workspace_id: &str,
@@ -1191,6 +1183,9 @@ impl InputQueue {
             let inputs = self.read_inputs_unlocked(ws)?;
             let mut cursor = self.read_checked_cursor(ws)?;
             Self::cursor_offsets(&inputs, &cursor)?;
+            if turn_id.is_some() && cursor.explicit_retries.contains_key(target_id) {
+                return Ok(false);
+            }
             let Some(delivered_idx) = cursor
                 .input_id
                 .as_deref()
@@ -1224,9 +1219,10 @@ impl InputQueue {
             }
             acked.remove(target_id);
             if let Some(turn_id) = turn_id {
-                cursor
-                    .explicit_retries
-                    .insert(target_id.to_owned(), turn_id.to_owned());
+                cursor.explicit_retries.insert(
+                    target_id.to_owned(),
+                    format!("{turn_id}~{}", uuid::Uuid::new_v4()),
+                );
             } else {
                 cursor.explicit_retries.remove(target_id);
             }

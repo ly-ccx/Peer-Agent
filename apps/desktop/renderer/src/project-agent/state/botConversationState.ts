@@ -895,13 +895,27 @@ function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined 
   const providerParam = safeFailureParam(record.providerParam);
   const httpStatus = typeof record.httpStatus === 'number' && Number.isInteger(record.httpStatus)
     && record.httpStatus >= 100 && record.httpStatus <= 599 ? record.httpStatus : undefined;
-  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined) return undefined;
+  const diagnostic = record.diagnostic as { denialReasonCode?: unknown; deniedTool?: unknown; upstreamRpcCode?: unknown } | undefined;
+  const denialReasons = ['managed_worktree_write_denied', 'protected_tool_target_denied', 'protected_payload_denied',
+    'protected_command_denied', 'read_only_tool_denied', 'runtime_policy_denied'] as const;
+  const deniedTools = ['file_edit', 'file_delete', 'file_move', 'file_read', 'search', 'command', 'mcp', 'fetch', 'external_tool'] as const;
+  const denialReasonCode = denialReasons.find(code => code === diagnostic?.denialReasonCode);
+  const deniedTool = deniedTools.find(tool => tool === diagnostic?.deniedTool);
+  const upstreamRpcCode = typeof diagnostic?.upstreamRpcCode === 'number' && Number.isSafeInteger(diagnostic.upstreamRpcCode)
+    ? diagnostic.upstreamRpcCode : undefined;
+  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined
+    && !denialReasonCode && !deniedTool && upstreamRpcCode === undefined) return undefined;
   return {
     ...(errorCode ? { errorCode } : {}),
     ...(providerCode ? { providerCode } : {}),
     ...(httpDetail ? { httpDetail } : {}),
     ...(providerParam ? { providerParam } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(denialReasonCode || deniedTool || upstreamRpcCode !== undefined ? { diagnostic: {
+      ...(denialReasonCode ? { denialReasonCode } : {}),
+      ...(deniedTool ? { deniedTool } : {}),
+      ...(upstreamRpcCode !== undefined ? { upstreamRpcCode } : {}),
+    } } : {}),
   };
 }
 

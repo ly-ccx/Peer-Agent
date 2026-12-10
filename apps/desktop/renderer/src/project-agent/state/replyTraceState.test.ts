@@ -226,3 +226,12 @@ test('engine timing copy describes inference in both supported languages', () =>
   assert.equal(createI18n('zh-CN').t('projectAgent.trace.engineEventTiming'), '模型分段按引擎事件与工具间隙推导');
   assert.equal(createI18n('en-US').t('projectAgent.trace.engineEventTiming'), 'Model spans derived from engine events and tool gaps');
 });
+
+test('a terminal failure with zero recorded steps has no inline trace', () => {
+  const failed = normalizeBotMessage({
+    id: 'host-error', kind: 'system_card', role: 'assistant',
+    cards: [{ kind: 'agent_unavailable', cardId: 'host-error-card' }],
+    meta: { traceSummary: { steps: 0, failures: 1, totalDurationMs: 0 } },
+  })!;
+  assert.equal(traceFooter(reply(failed)), undefined);
+});

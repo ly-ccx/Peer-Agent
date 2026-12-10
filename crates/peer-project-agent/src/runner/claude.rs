@@ -144,6 +144,11 @@ impl ProjectAgentRunner {
             .map(serde_json::from_value::<RuntimeFrozenIdentity>)
             .transpose()
             .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        if previous.is_some()
+            && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
+        {
+            return Ok(outcome);
+        }
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: runtime_id.into(),
