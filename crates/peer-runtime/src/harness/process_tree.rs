@@ -116,53 +116,115 @@ async fn snapshot(marker: &str, deadline: Instant) -> io::Result<Snapshot> {
 
 #[cfg(target_os = "macos")]
 async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
-    async fn ps(args: &[&str]) -> io::Result<Vec<u8>> {
-        let output = tokio::process::Command::new("/bin/ps")
-            .env_clear()
-            .env("LC_ALL", "C")
-            .kill_on_drop(true)
-            .args(args)
-            .output()
-            .await?;
-        if !output.status.success() {
-            return Err(io::Error::other("runtime process observation failed"));
-        }
-        Ok(output.stdout)
-    }
+    use libproc::{
+        bsd_info::BSDInfo,
+        proc_pid::pidinfo,
+        processes::{ProcFilter, pids_by_type},
+    };
+    use sysinfo::{Pid as SystemPid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-    let uid = getuid().as_raw();
-    let user = uid.to_string();
-    // Collect ancestry and environment markers in the same process snapshot.
-    // The previous two ps launches also raced PID exit/reuse while containing a turn.
-    let output = ps(&[
-        "-wwE",
-        "-U",
-        &user,
-        "-o",
-        "pid=,ppid=,pgid=,uid=,stat=,lstart=,command=",
-    ])
-    .await?;
-    let mut marked = HashSet::new();
-    let processes = String::from_utf8_lossy(&output)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let process = Process {
-                pid: fields.next()?.parse().ok()?,
-                parent: fields.next()?.parse().ok()?,
-                group: fields.next()?.parse().ok()?,
-                uid: fields.next()?.parse().ok()?,
-                live: !fields.next()?.starts_with('Z'),
-                // lstart under LC_ALL=C is weekday, month, day, time, year.
-                start: fields.by_ref().take(5).collect::<Vec<_>>().join(" "),
+    // Seatbelt prevents executing the setuid /bin/ps. Query the same ancestry,
+    // process groups, start identity and containment markers without privilege.
+    let marker = marker.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let uid = getuid().as_raw();
+        let owned = pids_by_type(ProcFilter::ByUID { uid })?;
+        let ids: Vec<_> = owned.iter().copied().map(SystemPid::from_u32).collect();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&ids),
+            false,
+            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        );
+
+        let mut processes = Vec::new();
+        let mut marked = HashSet::new();
+        for pid in owned {
+            let Ok(info) = pidinfo::<BSDInfo>(pid as i32, 1) else {
+                continue;
             };
-            if process.uid == uid && fields.any(|field| field == marker) {
-                marked.insert(process.pid);
+            if info.pbi_uid != uid || info.pbi_pid != pid {
+                continue;
             }
-            Some(process)
-        })
-        .collect();
-    Ok(Snapshot { processes, marked })
+            let live = info.pbi_status != libc::SZOMB;
+            if live
+                && system
+                    .process(SystemPid::from_u32(pid))
+                    .is_some_and(|process| {
+                        process.start_time() == info.pbi_start_tvsec
+                            && process
+                                .environ()
+                                .iter()
+                                .any(|entry| entry == marker.as_str())
+                    })
+            {
+                marked.insert(pid as i32);
+            }
+            processes.push(Process {
+                pid: pid as i32,
+                parent: info.pbi_ppid as i32,
+                group: info.pbi_pgid as i32,
+                uid,
+                live,
+                start: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+            });
+        }
+        Ok(Snapshot { processes, marked })
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn seatbelt_snapshot_observes_process_groups_and_containment_markers() {
+        const SANDBOXED: &str = "PEER_TEST_SANDBOXED_PROCESS_TREE";
+        if std::env::var_os(SANDBOXED).is_none() {
+            let result = tokio::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", "(version 1) (allow default)"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "harness::process::tree::tests::seatbelt_snapshot_observes_process_groups_and_containment_markers"])
+                .env(SANDBOXED, "1")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        let marker = uuid::Uuid::new_v4().to_string();
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("10")
+            .env(CONTAINMENT_ID, &marker)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let snapshot = super::snapshot(
+            &format!("{CONTAINMENT_ID}={marker}"),
+            Instant::now() + Duration::from_millis(750),
+        )
+        .await
+        .unwrap();
+        assert!(
+            snapshot
+                .processes
+                .iter()
+                .any(|row| row.pid == pid && row.group == pid && row.live)
+        );
+        assert!(snapshot.marked.contains(&pid));
+        child.kill().await.unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]
