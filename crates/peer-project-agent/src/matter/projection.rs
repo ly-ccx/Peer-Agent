@@ -86,6 +86,21 @@ fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
 }
 
 fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
+    if (run["state"] == "blocked" || run["hostStatus"] == "blocked")
+        && run["blockReason"]
+            .as_str()
+            .is_none_or(|reason| reason.trim().is_empty())
+    {
+        let plan = run_plan_snapshot(home, scope, run);
+        let reason = plan.as_ref().and_then(execution::run_block_reason);
+        run["blockReason"] = json!(
+            reason
+                .or_else(|| run["failureCode"]
+                    .as_str()
+                    .filter(|code| !code.trim().is_empty()))
+                .unwrap_or(execution::UNKNOWN_BLOCK_REASON)
+        );
+    }
     if run["hostStatus"].as_str() != Some("result_ready") {
         return;
     }
@@ -143,7 +158,8 @@ pub(crate) fn summarize_run(run: &Value) -> Value {
         "startedAt": run["startedAt"].as_str(),
         "endedAt": run["endedAt"].as_str(),
         "updatedAt": run["updatedAt"].as_str(),
-        "failureCode": run["failureCode"].as_str(),
+        "failureCode": run["failureCode"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
+        "blockReason": run["blockReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
         "stopReason": run["stopReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
         "verificationStatus": run["verificationStatus"].as_str(),
     });

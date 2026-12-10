@@ -2718,7 +2718,9 @@ impl SessionSupervisor {
                     req.target_repo.as_deref(),
                     Baseline::Frozen(commit),
                 )
-            } else if external || (req.runtime_spec.is_some() && req.isolation == "worktree") {
+            } else if external
+                || (req.isolation == "worktree" && (req.runtime_spec.is_some() || matter.is_some()))
+            {
                 self.worktrees.bind(
                     &plan_id,
                     &req.workspace_path,

@@ -156,7 +156,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_dispatch",
             "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Read spec.md by path; do not paste it back.",
-            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":text,"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree"]}}),
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."}}),
             &["operationId", "title", "goal", "doneMeans", "specBody"],
         ),
         (

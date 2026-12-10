@@ -454,7 +454,22 @@ impl PreparedEffect for ControlEffect {
                     materialization: None,
                     not_dispatched: false,
                 },
-                Err(error) => EffectOutcome::failed(error.code),
+                Err(error) => {
+                    if matches!(self.kind, Effect::MatterDispatch)
+                        && matches!(
+                            error.code,
+                            "TARGET_REPO_REQUIRED"
+                                | "WORKTREE_REQUIRES_GIT_REPO"
+                                | "INVALID_TARGET_REPO"
+                                | "WORKTREE_ADMISSION_REJECTED"
+                        )
+                    {
+                        let mut outcome = EffectOutcome::not_dispatched(error.code);
+                        outcome.output = serde_json::from_str(&error.detail).unwrap_or_default();
+                        return outcome;
+                    }
+                    EffectOutcome::failed(error.code)
+                }
             }
         }))
     }
@@ -668,7 +683,10 @@ impl ControlEffect {
                 };
                 MatterService::new(&self.home)
                     .dispatch_supervised(&host.supervisor, &turn, &self.args)
-                    .map_err(|error| ProjectError::code(error_code(&error)))
+                    .map_err(|error| match error {
+                        crate::matter::MatterError::RuntimeRejected(error) => error,
+                        _ => ProjectError::code(error_code(&error)),
+                    })
             }
             Effect::MatterPost => {
                 if matches!(self.host.role, HarnessRole::Direct) {
@@ -872,6 +890,7 @@ fn trim_matter_read(mut output: Value, after_seq: i64) -> Value {
                 "revision",
                 "briefRevision",
                 "lifecycleState",
+                "waitingOn",
                 "status",
                 "activeRunId",
                 "activeRun",
@@ -1076,11 +1095,17 @@ mod tests {
 
     fn git_change() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
+        let base = seed_dispatch_repo(dir.path());
+        (dir, base)
+    }
+
+    fn seed_dispatch_repo(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
         let run = |args: &[&str]| {
             assert!(
                 Command::new("git")
                     .arg("-C")
-                    .arg(dir.path())
+                    .arg(dir)
                     .args(args)
                     .status()
                     .unwrap()
@@ -1090,23 +1115,23 @@ mod tests {
         run(&["init"]);
         run(&["config", "user.email", "dev@example.com"]);
         run(&["config", "user.name", "Dev"]);
-        std::fs::write(dir.path().join("note.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("note.txt"), "one\n").unwrap();
         run(&["add", "note.txt"]);
         run(&["commit", "-m", "base"]);
         let base = String::from_utf8(
             Command::new("git")
                 .arg("-C")
-                .arg(dir.path())
+                .arg(dir)
                 .args(["rev-parse", "HEAD"])
                 .output()
                 .unwrap()
                 .stdout,
         )
         .unwrap();
-        std::fs::write(dir.path().join("note.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("note.txt"), "one\ntwo\n").unwrap();
         run(&["add", "note.txt"]);
         run(&["commit", "-m", "edit"]);
-        (dir, base.trim().to_owned())
+        base.trim().to_owned()
     }
 
     #[test]
@@ -1781,6 +1806,403 @@ mod tests {
         }
     }
 
+    async fn http_post_json(addr: std::net::SocketAddr, token: &str, body: Value) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let payload = body.to_string();
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8(response).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    #[test]
+    fn native_matter_dispatch_admits_git_before_writing_and_records_preparation_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, profile) = host.bind_workspace(&root, None).unwrap();
+        let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
+        let turn = LiveDispatch {
+            scope,
+            workspace: &root,
+            conversation_id: profile.agent_conversation_id.as_deref().unwrap(),
+            anchors: &[],
+            holds_lease: true,
+        };
+        let service = MatterService::new(home.path());
+        let dispatch = |operation, isolation, target| {
+            service.dispatch_supervised(
+                host.supervisor(),
+                &turn,
+                &json!({"operationId":operation,"title":"Dispatch admission","goal":"Test admission.",
+                    "doneMeans":["Run is observable."],"specBody":"Admission test.",
+                    "isolation":isolation,"targetRepo":target}),
+            )
+        };
+        let reject = |result: crate::matter::Result<Value>, code| {
+            let error = result.unwrap_err().project_error();
+            assert_eq!(error.code, code, "{error}");
+            serde_json::from_str::<Value>(&error.detail).unwrap()
+        };
+        let empty = service.list(scope, &ListPage::default()).unwrap();
+        reject(
+            dispatch("pure", "worktree", None::<&str>),
+            "WORKTREE_REQUIRES_GIT_REPO",
+        );
+        assert_eq!(service.list(scope, &ListPage::default()).unwrap(), empty);
+        for isolation in ["shared_workspace", "read_only"] {
+            assert_eq!(dispatch(isolation, isolation, None).unwrap()["ok"], true);
+        }
+
+        let before = service.list(scope, &ListPage::default()).unwrap();
+        let repo = root.join("Peer-Agent");
+        seed_dispatch_repo(&repo);
+        seed_dispatch_repo(&root.join("Peer-Knowledge"));
+        std::fs::create_dir(root.join("not-a-repo")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(root.join("unborn"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let outside = tempfile::tempdir().unwrap();
+        seed_dispatch_repo(outside.path());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), root.join("linked-outside")).unwrap();
+
+        let error = reject(dispatch("choose", "worktree", None), "TARGET_REPO_REQUIRED");
+        assert_eq!(
+            error["candidateRepos"],
+            json!(["Peer-Agent", "Peer-Knowledge"])
+        );
+        reject(dispatch("auto", "auto", None), "TARGET_REPO_REQUIRED");
+        for target in ["not-a-repo", "../outside", "unborn", "linked-outside"] {
+            reject(
+                dispatch("invalid-target", "worktree", Some(target)),
+                "INVALID_TARGET_REPO",
+            );
+        }
+        assert_eq!(service.list(scope, &ListPage::default()).unwrap(), before);
+
+        // Force a real preparation failure after repository and baseline admission.
+        let worktrees = home.path().join("goal-plans/worktrees");
+        std::fs::create_dir_all(worktrees.parent().unwrap()).unwrap();
+        std::fs::write(&worktrees, "cannot create a managed checkout here").unwrap();
+        let blocked = dispatch("blocked", "worktree", Some("Peer-Agent")).unwrap();
+        assert_eq!(blocked["ok"], false, "{blocked}");
+        assert!(blocked["worktree"].is_null(), "{blocked}");
+        let read = || {
+            service
+                .matter_read(scope, &json!({"matterId":blocked["matterId"]}))
+                .unwrap()
+        };
+        let detail = read();
+        assert_eq!(detail["lifecycleState"], "waiting_input", "{detail}");
+        assert_eq!(detail["waitingOn"], "parent_bot", "{detail}");
+        let run = &detail["latestRun"];
+        assert_eq!(run["state"], "blocked", "{detail}");
+        let plan = host
+            .supervisor()
+            .find_plan_by_session(scope, blocked["runId"].as_str().unwrap())
+            .unwrap();
+        let reason = &plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"];
+        assert!(reason.as_str().is_some_and(|value| !value.is_empty()));
+        assert_eq!(&run["blockReason"], reason, "{detail}");
+        assert_eq!(&run["failureCode"], reason, "{detail}");
+        let events = detail["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{detail}");
+        assert_eq!(events[1]["kind"], "progress", "{detail}");
+        assert_eq!(events[1]["payload"]["state"], "blocked", "{detail}");
+        assert_eq!(events[1]["payload"]["code"], run["failureCode"], "{detail}");
+        std::fs::remove_file(&worktrees).unwrap();
+
+        let opened = dispatch("choose", "worktree", Some("Peer-Agent")).unwrap();
+        let path = Path::new(opened["worktree"].as_str().unwrap());
+        assert_eq!(opened["ok"], true, "{opened}");
+        let expected = crate::worktree::repository_root(&repo).unwrap();
+        assert_ne!(path, Path::new(&expected));
+        assert!(path.starts_with(worktrees.canonicalize().unwrap()) && path.is_dir());
+        assert_eq!(opened["baseSha"].as_str().unwrap().len(), 40);
+        let cancelled = service
+            .cancel_supervised(
+                host.supervisor(),
+                scope,
+                true,
+                &json!({
+                    "matterId":opened["matterId"],"operationId":"cancel","reason":"Close fixture.",
+                    "cleanupWorktree":true,"force":true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(cancelled["worktreeCleanup"]["cleaned"], true, "{cancelled}");
+        assert!(!path.exists());
+        let replay = dispatch("choose", "worktree", Some("Peer-Agent")).unwrap();
+        assert_eq!(replay["ok"], true, "{replay}");
+        assert_eq!(replay["deduped"], true, "{replay}");
+        assert_eq!(replay["runId"], opened["runId"]);
+    }
+    #[tokio::test]
+    async fn external_control_mcp_rejects_unbound_worktree_dispatch_without_leaving_matters() {
+        use peer_protocol::{LocalAccessLevel, runtime_manifest::RuntimePermissionLevel};
+        use peer_runtime::control_mcp::{
+            ControlBroker, ControlTool, McpScopeSpec, PeerControlMcpServer,
+            project_control_capabilities,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, profile) = host.bind_workspace(&root, None).unwrap();
+        let scope = &entry.workspace_id;
+        let conversation = profile.agent_conversation_id.as_deref().unwrap();
+        host.ensure_lease(scope).unwrap();
+        let epoch = host.coordination().lease_epoch(scope).unwrap();
+        let access = crate::verifier::delegated_access(home.path(), scope).unwrap();
+        let policy = peer_store::PolicyStore::new(home.path());
+        let current = policy.read_existing(scope).unwrap();
+        policy
+            .update_existing(
+                scope,
+                current.revision,
+                LocalAccessLevel::FullLocal,
+                &crate::now_iso(),
+            )
+            .unwrap();
+        let spec = McpScopeSpec {
+            bot_id: scope.clone(),
+            workspace_id: scope.clone(),
+            run_id: "run-dispatch-admission".into(),
+            attempt_id: "attempt-admission".into(),
+            instance_id: "acp-antigravity".into(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            session_id: Some(conversation.into()),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools: [
+                ControlTool::MatterList,
+                ControlTool::MatterDispatch,
+                ControlTool::MatterCancel,
+                ControlTool::MatterRead,
+            ]
+            .into(),
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: false,
+            mail: None,
+        };
+        let allowlist = project_control_capabilities(&spec);
+        let manifest = peer_runtime::manifest::RuntimeInstanceStore::new(home.path())
+            .freeze(Some(&peer_protocol::runtime_harness::RuntimeBinding {
+                kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
+                ..Default::default()
+            }))
+            .unwrap();
+        let broker = Arc::new(ControlBroker::new(project_control_output));
+        let server =
+            PeerControlMcpServer::mount(manifest.manifest(), spec, broker.clone()).unwrap();
+        let mount = server.bind_http().await.unwrap();
+        let (status, body) = http_post_json(
+            mount.local_addr(),
+            mount.bearer_token(),
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2025-06-18","capabilities":{},
+                    "clientInfo":{"name":"dispatch-admission-test","version":"1.0"}},
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            serde_json::from_str::<Value>(&body).unwrap()["result"].is_object(),
+            "{body}"
+        );
+        let (status, body) = http_post_json(
+            mount.local_addr(),
+            mount.bearer_token(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+        assert!((200..300).contains(&status), "{body}");
+        let talk = |name, arguments| {
+            let token = mount.bearer_token().to_owned();
+            let address = mount.local_addr();
+            async move {
+                let (status, body) = http_post_json(
+                    address,
+                    &token,
+                    json!({
+                        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                            "name":name,"arguments":arguments,
+                        },
+                    }),
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                let envelope: Value = serde_json::from_str(&body).unwrap();
+                assert!(
+                    envelope["result"]["structuredContent"].is_object(),
+                    "{envelope}"
+                );
+                envelope["result"].clone()
+            }
+        };
+        let provider = ExternalControlProvider {
+            workspace_id: scope.clone(),
+            conversation_id: conversation.into(),
+            root: root.clone(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            run_id: "run-dispatch-admission".into(),
+            is_global: false,
+            steward: None,
+            matter_host: Some(MatterControlHost {
+                supervisor: Arc::clone(host.runner().supervisor()),
+                coordination: Arc::clone(host.coordination()),
+                epoch: epoch.clone(),
+                holds_lease: true,
+                anchors: vec![],
+            }),
+        };
+        let runtime = NativeConversationRuntime::new(home.path(), access);
+        let mut review = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: Arc::new(Mutex::new(Vec::new())),
+        };
+        let lease = || host.holds_lease(scope);
+        let cancel = CancellationToken::new();
+        let mut executor = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: scope,
+                    workspace: &root,
+                    conversation_id: conversation,
+                    turn_id: "turn-dispatch-admission",
+                    host_epoch: &epoch,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut review,
+                None,
+                &cancel,
+                vec![Box::new(provider)],
+            )
+            .await
+            .unwrap();
+
+        broker
+            .drive(&mut executor, async {
+                let dispatch = |operation_id, isolation, target_repo| {
+                    let mut args = json!({"operation_id":operation_id,"title":"MCP admission",
+                    "goal":"Check Git admission.","done_means":["Run is observable."],
+                    "spec_body":"MCP admission test.","isolation":isolation});
+                    if let Some(target) = target_repo {
+                        args["target_repo"] = json!(target);
+                    }
+                    talk("matter_dispatch", args)
+                };
+                let list = || talk("matter_list", json!({}));
+                let assert_error = |value: &Value, code| {
+                    assert_eq!(value["isError"], true, "{value}");
+                    let output = &value["structuredContent"];
+                    assert_eq!(output["ok"], false, "{output}");
+                    assert_eq!(output["error"], code, "{output}");
+                    assert!(output["message"].is_string(), "{output}");
+                    assert!(output["matterId"].is_null());
+                };
+                let baseline = list().await["structuredContent"]["output"].clone();
+                let pure = dispatch("pure", "worktree", None).await;
+                assert_error(&pure, "WORKTREE_REQUIRES_GIT_REPO");
+                assert_eq!(list().await["structuredContent"]["output"], baseline);
+                for mode in ["shared_workspace", "read_only"] {
+                    let accepted = dispatch(mode, mode, None).await;
+                    assert_eq!(
+                        accepted["structuredContent"]["output"]["ok"], true,
+                        "{accepted}"
+                    );
+                }
+                let before = list().await["structuredContent"]["output"].clone();
+                seed_dispatch_repo(&root.join("Peer-Agent"));
+                seed_dispatch_repo(&root.join("Peer-Knowledge"));
+                std::fs::create_dir(root.join("not-a-repo")).unwrap();
+                let missing = dispatch("choose", "worktree", None).await;
+                assert_error(&missing, "TARGET_REPO_REQUIRED");
+                assert_eq!(
+                    missing["structuredContent"]["candidateRepos"],
+                    json!(["Peer-Agent", "Peer-Knowledge"])
+                );
+                for target in ["not-a-repo", "../outside"] {
+                    assert_error(
+                        &dispatch("invalid-target", "worktree", Some(target)).await,
+                        "INVALID_TARGET_REPO",
+                    );
+                }
+                assert_eq!(list().await["structuredContent"]["output"], before);
+                let worktrees = home.path().join("goal-plans/worktrees");
+                std::fs::create_dir_all(worktrees.parent().unwrap()).unwrap();
+                std::fs::write(&worktrees, "cannot create a managed checkout here").unwrap();
+                let blocked = dispatch("blocked", "worktree", Some("Peer-Agent")).await;
+                assert_eq!(blocked["isError"], true, "{blocked}");
+                let receipt = &blocked["structuredContent"]["output"];
+                assert!(receipt["worktree"].is_null(), "{receipt}");
+                let read = talk("matter_read", json!({"matter_id":receipt["matterId"]})).await;
+                let read = &read["structuredContent"]["output"];
+                assert_eq!(read["waitingOn"], "parent_bot", "{read}");
+                assert_eq!(read["latestRun"]["state"], "blocked", "{read}");
+                assert!(read["latestRun"]["failureCode"].is_string(), "{read}");
+                assert_eq!(
+                    read["events"][1]["payload"]["code"],
+                    read["latestRun"]["failureCode"]
+                );
+                std::fs::remove_file(&worktrees).unwrap();
+                let opened = dispatch("choose", "worktree", Some("Peer-Agent")).await;
+                let run = &opened["structuredContent"]["output"];
+                assert_eq!(run["ok"], true, "{opened}");
+                assert_eq!(run["baseSha"].as_str().unwrap().len(), 40);
+                let worktree = Path::new(run["worktree"].as_str().unwrap());
+                assert!(
+                    worktree.starts_with(
+                        home.path()
+                            .join("goal-plans/worktrees")
+                            .canonicalize()
+                            .unwrap()
+                    )
+                );
+                assert!(worktree.is_dir());
+                let cancelled = talk("matter_cancel", json!({
+                "matter_id":run["matterId"],"operation_id":"cleanup","reason":"Close fixture.",
+                "cleanup_worktree":true,"force":true,
+            })).await;
+                assert_eq!(
+                    cancelled["structuredContent"]["output"]["worktreeCleanup"]["cleaned"], true,
+                    "{cancelled}"
+                );
+                assert!(!worktree.exists());
+            })
+            .await;
+        executor.finish().await.unwrap();
+    }
+
     #[tokio::test]
     async fn external_control_mcp_http_loopback_end_to_end_matter_lifecycle() {
         use peer_protocol::{LocalAccessLevel, runtime_manifest::RuntimePermissionLevel};
@@ -2023,34 +2445,6 @@ mod tests {
             .await
             .unwrap();
 
-        async fn http_post_json(
-            addr: std::net::SocketAddr,
-            token: &str,
-            body: Value,
-        ) -> (u16, String) {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let payload = body.to_string();
-            let raw = format!(
-                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            stream.write_all(raw.as_bytes()).await.unwrap();
-            let mut response = Vec::new();
-            stream.read_to_end(&mut response).await.unwrap();
-            let text = String::from_utf8(response).unwrap();
-            let (head, body) = text.split_once("\r\n\r\n").unwrap();
-            let status: u16 = head
-                .lines()
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse()
-                .unwrap();
-            (status, body.to_owned())
-        }
         let mcp_rpc = |method: &'static str, params: Value| {
             let token = token.clone();
             async move {

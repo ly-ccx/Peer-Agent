@@ -709,6 +709,7 @@ impl MatterService {
             let session = run["sessionId"].as_str().ok_or_else(invalid)?;
             let epoch = run["followUpEpoch"].as_u64().ok_or_else(invalid)?;
             tx.link_run(id, session, epoch, run)?;
+            record_run_blocker(tx, id, run, None)?;
             if !tx.set_intent_state(intent, "dispatched", "settled")?
                 && !tx.set_intent_state(intent, "unknown", "settled")?
             {
@@ -908,6 +909,56 @@ pub(super) fn plan_verification_failed(plan: &Value) -> bool {
             || plan["verificationReport"]["passed"].as_bool() == Some(false))
 }
 
+pub(super) const UNKNOWN_BLOCK_REASON: &str = "RUN_BLOCKED_REASON_UNAVAILABLE";
+
+pub(super) fn run_block_reason(plan: &Value) -> Option<&str> {
+    [
+        &plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+        &plan["runner"]["blockedReason"],
+        &plan["failure"]["code"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|reason| !reason.trim().is_empty())
+}
+
+pub(super) fn record_run_blocker(
+    tx: &peer_store::matter::MatterWrite<'_>,
+    matter_id: &str,
+    run: &Value,
+    previous: Option<&Value>,
+) -> Result<()> {
+    let Some(reason) = run["blockReason"].as_str() else {
+        return Ok(());
+    };
+    if previous.is_some_and(|old| old["blockReason"] == reason) {
+        return Ok(());
+    }
+    let run_id = run["sessionId"].as_str().ok_or_else(invalid)?;
+    tx.append_matter_event(
+        matter_id,
+        peer_store::matter::MatterEventDraft {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            kind: "progress".into(),
+            author_role: "host".into(),
+            author_id: "host".into(),
+            run_id: Some(run_id.into()),
+            reply_to_event_id: None,
+            blocking: false,
+            body: format!("Run blocked: {reason}"),
+            payload_json: json!({
+                "state":run["state"], "reason":reason, "code":run["failureCode"],
+                "followUpEpoch":run["followUpEpoch"],
+            })
+            .to_string(),
+            artifact_path: None,
+            artifact_sha256: None,
+            created_at: now(),
+        },
+    )?;
+    Ok(())
+}
+
 pub(super) fn run_fact(
     plan: &Value,
     summary: &crate::WorkSessionSummary,
@@ -991,8 +1042,22 @@ pub(super) fn run_fact(
         run["evidenceRefs"] = json!(human_timeline_evidence_refs(review::result_evidence(plan)));
         run["acceptance"] = plan["resultAcceptance"].clone();
     }
-    if state == "blocked" {
-        run["nextAction"] = json!("retry-isolation");
+    let isolation_blocked = plan["deliveryBinding"]["isolationDiagnostic"].is_object();
+    if state == "blocked" || (state == "waiting" && isolation_blocked) {
+        let reason = crate::runner::clip_utf8_bytes(
+            run_block_reason(plan).unwrap_or(UNKNOWN_BLOCK_REASON),
+            160,
+        );
+        run["blockReason"] = json!(reason);
+        if run["failureCode"]
+            .as_str()
+            .is_none_or(|code| code.trim().is_empty())
+        {
+            run["failureCode"] = run["blockReason"].clone();
+        }
+        if state == "blocked" && isolation_blocked {
+            run["nextAction"] = json!("retry-isolation");
+        }
     }
     run
 }

@@ -241,7 +241,7 @@ fn git_path(path: &Path, flag: &str) -> Option<PathBuf> {
     path.join(value).canonicalize().ok()
 }
 
-fn valid_oid(value: &str) -> bool {
+pub(crate) fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -410,6 +410,98 @@ fn baseline(root: &Path, input: Option<&str>) -> Result<String, &'static str> {
         (None, _) => Err("base_ref_unresolved"),
         _ => Err("base_ref_ambiguous"),
     }
+}
+
+/// Admission for a new Matter, before it can allocate an identity or publish a spec.
+/// The supervisor still binds and verifies the actual checkout during preparation.
+pub(crate) fn admit_matter_dispatch(
+    home: &Path,
+    (workspace_id, workspace): (&str, &Path),
+    isolation: &str,
+    target: Option<&str>,
+    base: Option<&str>,
+) -> Result<Option<String>, ProjectError> {
+    let reject = |code, message, reason, candidates: &[&str]| {
+        ProjectError::new(
+            code,
+            json!({"message":message,"reasonCode":reason,"candidateRepos":candidates}).to_string(),
+        )
+    };
+    let discovery_error = |reason| {
+        reject(
+            "WORKTREE_ADMISSION_REJECTED",
+            "Git repository discovery could not verify the workspace. Check the workspace registration and target_repo.",
+            reason,
+            &[],
+        )
+    };
+    let root = workspace
+        .canonicalize()
+        .map_err(|_| discovery_error("workspace_unavailable"))?;
+    let repos = discover(&root).map_err(discovery_error)?;
+    let candidates: Vec<_> = repos
+        .iter()
+        .filter(|repo| baseline(&repo.root, None).is_ok())
+        .map(|repo| repo.repo_key.as_str())
+        .collect();
+    let repo = match (target, repos.as_slice()) {
+        (Some(key), _) => repos.iter().find(|repo| repo.repo_key == key),
+        (None, [repo])
+            if !candidates.is_empty() && (isolation != "worktree" || repo.repo_key == ".") =>
+        {
+            Some(repo)
+        }
+        (None, [])
+            if isolation != "worktree"
+                && crate::git_baselines::resolve_dispatch_base(home, workspace_id, None, base)
+                    .is_none() =>
+        {
+            return Ok(None);
+        }
+        (None, _) if !candidates.is_empty() => {
+            return Err(reject(
+                "TARGET_REPO_REQUIRED",
+                "Specify target_repo as an eligible repository relative to the workspace for worktree isolation, or use read_only isolation.",
+                "needs-target",
+                &candidates,
+            ));
+        }
+        (None, _) => {
+            return Err(reject(
+                "WORKTREE_REQUIRES_GIT_REPO",
+                "Worktree isolation requires a Git repository with a committed HEAD. Use shared_workspace or read_only isolation for a non-Git workspace.",
+                if repos.is_empty() {
+                    "git_not_repository"
+                } else {
+                    "head_unresolved"
+                },
+                &[],
+            ));
+        }
+    };
+    let Some(repo) = repo.filter(|repo| candidates.contains(&repo.repo_key.as_str())) else {
+        return Err(reject(
+            "INVALID_TARGET_REPO",
+            "The requested target_repo must name an authorized Git repository within the workspace with a committed HEAD.",
+            if repo.is_some() {
+                "head_unresolved"
+            } else {
+                "target_not_authorized"
+            },
+            &candidates,
+        ));
+    };
+    let base =
+        crate::git_baselines::resolve_dispatch_base(home, workspace_id, Some(&repo.repo_key), base);
+    baseline(&repo.root, base.as_deref()).map_err(|reason| {
+        reject(
+            "WORKTREE_ADMISSION_REJECTED",
+            "The Git base_ref could not be resolved to a commit in the target repository.",
+            reason,
+            &candidates,
+        )
+    })?;
+    Ok((isolation != "none").then(|| repo.repo_key.clone()))
 }
 
 fn registered_worktree(target: &Path, worktree: &Path, branch: &str) -> bool {
