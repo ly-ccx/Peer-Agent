@@ -87,9 +87,11 @@ export async function rejectInput(project, code, params) {
 }
 
 export function png() {
-  // Single blue pixel, encoded as a complete standalone PNG.
-  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC';
-  return { id: randomUUID(), kind: 'image', mimeType: 'image/png', name: 'pixel.png',
+  // A 96 × 96 blue swatch remains visible after the external engine preprocesses it.
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAAj0lEQVR42u3QMQ0AAAgDsKnAGv49IAAHnFxNqqCpHg5R'
+    + 'IEiQIEGCBAkShCBBggQJEiRIEIIECRIkSJAgQQgSJEiQIEGCBAlCkCBBggQJEiQIQYIECRIkSJAgBAkSJEiQIEGCBCFI'
+    + 'kCBBggQJEoQgQYIECRIkSBCCBAkSJEiQIEGCECRIkCBBggQJQpAgQX8WmEum4IwueXQAAAAASUVORK5CYII=';
+  return { id: randomUUID(), kind: 'image', mimeType: 'image/png', name: 'swatch.png',
     size: Buffer.from(data, 'base64').length, dataUrl: 'data:image/png;base64,' + data };
 }
 

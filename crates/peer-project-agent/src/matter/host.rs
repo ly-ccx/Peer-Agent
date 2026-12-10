@@ -494,6 +494,12 @@ impl MatterService {
             })?;
             let Some(old) = old else { continue };
             let mut run = execution::run_fact(&plan, &summary, mode, revision);
+            if old["hostStatus"] == "interrupted" && run["hostStatus"] == "awaiting_outcome" {
+                // The lease sweep proved the worker ended. Its effects can remain
+                // unknown in the supervisor without reopening the Matter run.
+                run["hostStatus"] = old["hostStatus"].clone();
+                run["endedAt"] = old["endedAt"].clone();
+            }
             if matches!(
                 run["runtimeIdentity"]["runRuntimeKind"].as_str(),
                 Some("codex" | "claude_code" | "acp")
@@ -1519,11 +1525,13 @@ mod fair_delivery_tests {
             "expected worker_lease_expired wake, got {wakes:?}"
         );
 
-        // Subsequent pump must not revert the run back to running.
+        // Reconciliation preserves the recorded interruption and timer even
+        // though the effects of the interrupted plan are still unknown.
         service.pump(host.supervisor(), scope, main).unwrap();
         let after_pump = service.get(scope, matter, &DetailPage::default()).unwrap();
         assert_eq!(after_pump["runs"][0]["state"], "unknown");
-        assert!(after_pump["runs"][0]["endedAt"].is_string());
+        assert_eq!(after_pump["runs"][0]["hostStatus"], "interrupted");
+        assert_eq!(after_pump["runs"][0]["endedAt"], ended_at);
     }
 
     #[test]
