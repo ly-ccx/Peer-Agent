@@ -52,14 +52,14 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   return (
     <div className="general-panel settings-flat-page">
       <header className="frost-page-heading"><h1>{i18n.t('settings.updates')}</h1></header>
-      <SettingsGroup title={i18n.t('updater.settings.title')} description={i18n.t('updater.settings.description')} className="general-card">
+      <SettingsGroup title={i18n.t('updater.settings.title')} description={i18n.t('updater.settings.description')} className="general-section">
 
         <div className="general-setting-row">
           <div className="general-setting-copy">
             <h3>{i18n.t('updater.settings.currentVersion')}</h3>
             <p>{status?.currentVersion ? `v${status.currentVersion}` : (i18n.locale.startsWith('zh') ? '正在读取版本…' : 'Reading version…')}</p>
           </div>
-          <div className="general-language-select">
+          <div className="updates-action-control">
             {isReady ? (
               <button
                 type="button"
@@ -127,7 +127,7 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
         ) : null}
       </SettingsGroup>
 
-      <SettingsGroup title={i18n.t('updater.settings.help.title')} description={i18n.t('updater.settings.help.description')} className="general-card">
+      <SettingsGroup title={i18n.t('updater.settings.help.title')} description={i18n.t('updater.settings.help.description')} className="general-section">
         <div className="settings-help-links">
           <button
             type="button"
@@ -180,7 +180,7 @@ function DiagnosticsExportRow({ i18n }: { i18n: I18nRuntime }) {
     <div className="general-setting-copy">
       <h3>{i18n.t('settings.diagnostics.title')}</h3>
       <p>{i18n.t('settings.diagnostics.description')}</p>
-      <p role={state === 'failed' ? 'alert' : 'status'}>{state && i18n.t(`settings.diagnostics.${state}`)}</p>
+      {state ? <p role={state === 'failed' ? 'alert' : 'status'}>{i18n.t(`settings.diagnostics.${state}`)}</p> : null}
     </div>
     <button type="button" className="ui-button" aria-disabled={state === 'busy'} onClick={() => { void exportReport(); }}>
       {i18n.t('settings.diagnostics.export')}

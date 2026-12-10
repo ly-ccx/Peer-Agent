@@ -130,9 +130,12 @@ export function ArchivedConversationsPanel({
                   <div className="archived-conversation-meta">
                     <span>{i18n.t('settings.archived.messageCount', { count: conversation.messageCount })}</span>
                     {archivedDate ? (
-                      <span>
-                        {i18n.t('settings.archived.date', { date: archivedDate })}
-                      </span>
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {i18n.t('settings.archived.date', { date: archivedDate })}
+                        </span>
+                      </>
                     ) : null}
                   </div>
                 </div>

@@ -120,7 +120,7 @@
   justify-content: space-between;
   gap: var(--space-2);
   padding: 5px 2px;
-  border-top: 1px solid var(--chrome-hairline);
+  border-top: 0;
 }
 
 .usage-source-row small,
@@ -152,8 +152,8 @@
 
 .usage-filter-bar {
   justify-content: space-between;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--chrome-hairline);
+  padding-bottom: 0;
+  border-bottom: 0;
   overflow-x: auto;
 }
 
@@ -180,8 +180,9 @@
 }
 
 .usage-filter-selects .usage-filter-selected .pa-dropdown-trigger {
-  background: color-mix(in srgb, var(--azure-seal) 12%, transparent);
-  color: var(--azure-seal);
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
+  font-weight: 550;
 }
 
 .usage-segment {
@@ -206,11 +207,35 @@
   font-weight: 600;
 }
 
+.usage-tabs {
+  display: inline-flex;
+  align-self: flex-start;
+  justify-self: start;
+  max-width: 100%;
+  gap: 2px;
+  padding: 3px;
+  border: none;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
+  overflow-x: auto;
+}
+
+.usage-tabs button {
+  padding: 5px 11px;
+  border: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
+}
+
+.usage-tabs button:hover:not(:disabled):not([aria-selected='true']) {
+  background: transparent;
+  color: var(--graphite-base);
+}
+
 .usage-tabs button[aria-selected='true'] {
   border: none;
-  box-shadow: none;
-  background: var(--control-fill-active);
-  color: var(--graphite-base);
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
   font-weight: 600;
 }
 
@@ -417,8 +442,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.usage-attribution { display: grid; min-width: 0; gap: 10px; }
-.usage-tabs { display: flex; gap: var(--space-1); overflow-x: auto; }
+.usage-attribution { display: grid; min-width: 0; gap: 12px; }
 
 .usage-stats-table-wrap { overflow-x: auto; }
 
@@ -433,7 +457,7 @@
 
 .usage-attribution-table :is(th, td) {
   padding: 10px 8px;
-  border-bottom: 1px solid var(--chrome-hairline);
+  border-bottom: 0;
   text-align: right;
   vertical-align: top;
   overflow-wrap: anywhere;
@@ -528,8 +552,8 @@
 
 .usage-diagnostics {
   margin-top: auto;
-  padding-top: 10px;
-  border-top: 1px solid var(--chrome-hairline);
+  padding-top: 6px;
+  border-top: 0;
 }
 
 .usage-diagnostics-line { justify-content: space-between; }

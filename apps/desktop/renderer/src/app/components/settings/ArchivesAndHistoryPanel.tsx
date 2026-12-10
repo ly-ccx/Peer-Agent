@@ -21,7 +21,7 @@ export function ArchivesAndHistoryPanel({ i18n, onConversationsChanged, onContin
         <h1>{i18n.t('settings.archive')}</h1>
         <p>{i18n.t('settings.archive.description')}</p>
       </header>
-      <ChoiceStrip label={i18n.t('settings.archive')} idPrefix={id} panelId={id} value={tab} onChange={setTab}
+      <ChoiceStrip className="settings-segmented" label={i18n.t('settings.archive')} idPrefix={id} panelId={id} value={tab} onChange={setTab}
         options={[
           { value: 'archived', label: i18n.t('settings.archive.saved') },
           { value: 'history', label: i18n.t('settings.archive.unscoped') },
