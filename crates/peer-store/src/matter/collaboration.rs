@@ -632,6 +632,26 @@ impl MatterRead<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Legacy cancellations recorded the Run in the resolution event before
+    /// the Matter document gained a durable cleanup target.
+    pub fn last_cancelled_run(&self, matter_id: &str) -> MatterStoreResult<Option<String>> {
+        if self.version < 3 {
+            return Ok(None);
+        }
+        require_matter(self, matter_id)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT run_id FROM matter_events WHERE matter_id=?1 AND kind='resolution'
+             AND json_extract(payload_json,'$.outcome')='cancelled'
+             ORDER BY seq DESC LIMIT 1",
+                params![matter_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn open_collaboration_events(&self, matter_id: &str) -> MatterStoreResult<Vec<Value>> {
         if self.version < 3 || require_matter(self, matter_id).is_err() {
             return Ok(Vec::new());

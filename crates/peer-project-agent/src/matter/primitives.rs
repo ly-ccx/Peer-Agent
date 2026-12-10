@@ -680,9 +680,7 @@ impl MatterService {
                 } else {
                     doc["status"] = json!("cancelled");
                     doc["cancelReason"] = json!(summary);
-                    if let Some(run_id) = &run_id {
-                        doc["cancelledRunId"] = json!(run_id);
-                    }
+                    doc["cancelledRunId"] = json!(run_id);
                     doc.as_object_mut()
                         .ok_or_else(invalid)?
                         .remove("activeRunId");
@@ -715,19 +713,21 @@ impl MatterService {
         }
         let cleanup_receipt = if cleanup {
             let target = if already_cancelled {
-                if let Some(run) = doc["cancelledRunId"].as_str() {
-                    Some(run.to_owned())
+                if let Some(run) = doc.get("cancelledRunId") {
+                    run.as_str().map(str::to_owned)
                 } else {
-                    // Older cancellations cleared activeRunId before issuing their receipt.
                     self.store.read(scope, |read| {
-                        let runs = read
-                            .ok_or(MatterStoreError::NotFound)?
-                            .runs(id, 0, 1, false)?;
-                        Ok::<_, MatterStoreError>(
-                            runs.first()
-                                .and_then(|run| run["sessionId"].as_str())
-                                .map(str::to_owned),
-                        )
+                        let read = read.ok_or(MatterStoreError::NotFound)?;
+                        if let Some(run) = read.last_cancelled_run(id)? {
+                            return Ok::<_, MatterStoreError>(Some(run));
+                        }
+                        // Older UI cancellations can lack a collaboration event.
+                        // A single linked Run is the only unambiguous fallback.
+                        let runs = read.runs(id, 0, 2, false)?;
+                        Ok(match runs.as_slice() {
+                            [run] => run["sessionId"].as_str().map(str::to_owned),
+                            _ => None,
+                        })
                     })?
                 }
             } else {
@@ -3022,6 +3022,21 @@ mod tests {
                     .cancel_supervised(supervisor, scope, true, &cancel)
                     .unwrap();
                 assert_eq!(kept_again["worktreeCleanup"]["reason"], "dirty_worktree");
+                // Simulate a cancellation written by the previous release.
+                // A more recent settled run must not replace its cleanup target.
+                service
+                    .with_doc(scope, matter, |tx, doc| {
+                        doc.as_object_mut().unwrap().remove("cancelledRunId");
+                        let review = "later-review";
+                        tx.link_run(
+                            matter,
+                            review,
+                            0,
+                            &run_document("read_only_review", "settled", "result_ready", review),
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
                 cancel["operationId"] = json!("retry-with-force");
             } else if scenario == "orphan" {
                 let gitdir = std::fs::read_to_string(tree.join(".git")).unwrap();
