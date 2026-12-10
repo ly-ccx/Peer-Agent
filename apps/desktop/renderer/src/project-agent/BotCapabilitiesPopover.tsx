@@ -1,5 +1,6 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useEffect, useId, useRef, useState } from 'react';
+import { Overlay } from '../app/components/Overlay';
 import { PeerIcon } from '../ui/icons';
 import type { BotCapabilitiesState, BotMountedMcpItem, BotMountedSkillItem } from './state/useBotCapabilities';
 import './styles/bot-capabilities.css';
@@ -50,12 +51,17 @@ function previewItems(capabilities: BotCapabilitiesState): CapabilityPreviewItem
   ];
 }
 
-export function BotCapabilitiesPopoverView({
+function dialogTitle(mode: 'bot' | 'inherited', botName: string, i18n: I18nRuntime): string {
+  return mode === 'inherited'
+    ? i18n.t('projectAgent.capabilities.inheritedTitle', { bot: botName })
+    : i18n.t('projectAgent.capabilities.title');
+}
+
+function BotCapabilitiesPopoverContent({
   mode,
   botName,
   capabilities,
   i18n,
-  popoverId,
   onManage,
   onRetry,
 }: {
@@ -63,7 +69,6 @@ export function BotCapabilitiesPopoverView({
   readonly botName: string;
   readonly capabilities: BotCapabilitiesState;
   readonly i18n: I18nRuntime;
-  readonly popoverId: string;
   readonly onManage?: () => void;
   readonly onRetry: () => void;
 }) {
@@ -78,14 +83,7 @@ export function BotCapabilitiesPopoverView({
   const warnings = attentionMcps(capabilities.mcps);
 
   return (
-    <div
-      id={popoverId}
-      className="bot-cap-popover"
-      role="dialog"
-      aria-label={isInherited
-        ? i18n.t('projectAgent.capabilities.inheritedTitle', { bot: botName })
-        : i18n.t('projectAgent.capabilities.title')}
-    >
+    <>
       <header className="bot-cap-popover-head">
         <strong>{zh ? '当前会话可用能力' : 'Available in this conversation'}</strong>
         {isInherited ? (
@@ -161,6 +159,42 @@ export function BotCapabilitiesPopoverView({
           </button>
         </footer>
       ) : null}
+    </>
+  );
+}
+
+export function BotCapabilitiesPopoverView({
+  mode,
+  botName,
+  capabilities,
+  i18n,
+  popoverId,
+  onManage,
+  onRetry,
+}: {
+  readonly mode: 'bot' | 'inherited';
+  readonly botName: string;
+  readonly capabilities: BotCapabilitiesState;
+  readonly i18n: I18nRuntime;
+  readonly popoverId: string;
+  readonly onManage?: () => void;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <div
+      id={popoverId}
+      className="bot-cap-popover"
+      role="dialog"
+      aria-label={dialogTitle(mode, botName, i18n)}
+    >
+      <BotCapabilitiesPopoverContent
+        mode={mode}
+        botName={botName}
+        capabilities={capabilities}
+        i18n={i18n}
+        onManage={onManage}
+        onRetry={onRetry}
+      />
     </div>
   );
 }
@@ -175,31 +209,15 @@ export function BotCapabilitiesButton({
 }: BotCapabilitiesButtonProps) {
   const [open, setOpen] = useState(false);
   const manage = onOpenDrawerCapabilities ?? onAdjustOnBot;
-  const anchorRef = useRef<HTMLDivElement>(null);
+  const edgeRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const pendingManage = useRef(false);
   const popoverId = useId();
   const isInherited = mode === 'inherited';
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) return;
     void capabilities.refresh();
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (target && anchorRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      setOpen(false);
-      triggerRef.current?.focus();
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
   }, [open, capabilities.refresh]);
 
   const count = capabilities.mountedTotalCount;
@@ -210,8 +228,11 @@ export function BotCapabilitiesButton({
       ? i18n.t('projectAgent.capabilities.triggerCount', { count })
       : i18n.t('projectAgent.capabilities.trigger');
 
+  const overlayAnchor = edgeRef.current ?? triggerRef.current;
+
   return (
-    <div className="bot-cap-anchor" ref={anchorRef}>
+    <div className="bot-cap-anchor">
+      <span ref={edgeRef} className="bot-cap-popover-edge" aria-hidden="true" />
       <button
         ref={triggerRef}
         type="button"
@@ -221,7 +242,10 @@ export function BotCapabilitiesButton({
         aria-controls={open ? popoverId : undefined}
         aria-haspopup="dialog"
         title={triggerTitle}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          pendingManage.current = false;
+          setOpen((current) => !current);
+        }}
       >
         <PeerIcon name="agentFacet" size={16} />
         {count > 0 ? <span className="bot-cap-trigger-count">{count}</span> : null}
@@ -230,16 +254,35 @@ export function BotCapabilitiesButton({
         ) : null}
       </button>
 
-      {open ? (
-        <BotCapabilitiesPopoverView
-          mode={mode}
-          botName={botName}
-          capabilities={capabilities}
-          i18n={i18n}
-          popoverId={popoverId}
-          onManage={manage ? () => { setOpen(false); manage(); } : undefined}
-          onRetry={() => { void capabilities.refresh(); }}
-        />
+      {open && overlayAnchor ? (
+        <Overlay
+          id={popoverId}
+          anchor={overlayAnchor}
+          restoreFocusRef={triggerRef}
+          ariaLabel={dialogTitle(mode, botName, i18n)}
+          panelClassName="bot-cap-popover"
+          onClose={() => {
+            setOpen(false);
+            if (pendingManage.current) {
+              pendingManage.current = false;
+              manage?.();
+            }
+          }}
+        >
+          {({ requestClose }) => (
+            <BotCapabilitiesPopoverContent
+              mode={mode}
+              botName={botName}
+              capabilities={capabilities}
+              i18n={i18n}
+              onManage={manage ? () => {
+                pendingManage.current = true;
+                requestClose();
+              } : undefined}
+              onRetry={() => { void capabilities.refresh(); }}
+            />
+          )}
+        </Overlay>
       ) : null}
     </div>
   );
