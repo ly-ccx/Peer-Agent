@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { isAbsolute, relative } from 'node:path';
+import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, relative } from 'node:path';
 import { until } from './core.mjs';
 import { binding, probeFixture } from './fixtures.mjs';
 import { accessLevel, exactReply, persistedTurn, transcript } from './turns.mjs';
@@ -39,6 +39,43 @@ async function dispatch(project, fixtures, mode = 'matter-dispatch') {
   assert.ok(row, 'Engine did not receive a Matter dispatch receipt');
   assert.ok(row.dispatch.matterId);
   return row.dispatch.matterId;
+}
+
+export async function seedLiveReport(box, project, fixtures, canary) {
+  await writeFile(join(box.path, 'live-report.md'), '# Gate worker report\n\n' + canary + '\n', { mode: 0o600 });
+  await externalLead(project, fixtures);
+  await createMatter(project, 'Gate cancellation target');
+  const matterId = await dispatch(project, fixtures);
+  const detail = await until('live gate active Matter report', async () => {
+    const detail = await matter(project, 'get', { matterId });
+    return detail.matter.latestReportArtifact && detail;
+  }, 30_000);
+  assert.notEqual(detail.matter.status, 'delivered');
+  const report = await matter(project, 'read_artifact', { matterId, relativePath: 'report' });
+  assert.ok(report.text.includes(canary));
+  return { matterId, number: detail.matter.number, title: detail.matter.title };
+}
+
+async function assertMountRetired(box) {
+  const path = join(box.path, 'retired-mcp-mount.json');
+  const { url, authorization } = JSON.parse(await readFile(path, 'utf8'));
+  await unlink(path);
+  return until('revoked Peer Control mount', async () => {
+    try {
+      const response = await fetch(url, {
+        method: 'POST', headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name: 'matter_list', arguments: {}, _meta: { progressToken: 'after-turn' },
+        } }),
+        signal: AbortSignal.timeout(1000),
+      });
+      const body = await response.json();
+      return body.error?.message === 'SCOPE_REVOKED' && 'scope-revoked';
+    } catch (error) {
+      if (error.cause?.code === 'ECONNREFUSED') return 'listener-closed';
+      throw error;
+    }
+  });
 }
 
 function allMatterRows(list) {
@@ -83,6 +120,8 @@ export async function matterDelivery({ box, project, fixtures }) {
     exactReply(await project.run('[gate:matter-admission]'), 'Peer Control Matter read');
   }
   await project.select(binding(acp));
+  await createMatter(project, 'Matter number padding one');
+  await createMatter(project, 'Matter number padding two');
   const dispatchRow = await dispatch(project, fixtures);
   const report = await until('external worker report produced in its own worktree', async () =>
     (await fixtures.observations()).find(row => row.report));
@@ -121,6 +160,7 @@ export async function matterDelivery({ box, project, fixtures }) {
   });
   const closed = await project.run(`[gate:matter-close] resolve=${dispatchRow} cancel=${cancelId}`);
   exactReply(closed, 'Matters settled');
+  const retiredMount = await assertMountRetired(box);
   const cancelled = await projections(project, cancelId, { noThreadText: note });
   assert.equal(cancelled.detail.matter.status, 'cancelled');
   assert.ok(cancelled.detail.matter.activeRunId == null);
@@ -132,5 +172,5 @@ export async function matterDelivery({ box, project, fixtures }) {
   assert.ok(!(await transcript(box, project)).some(row => row.meta?.errorCode === 'MODEL_UNAVAILABLE'));
   const tools = (await fixtures.observations()).filter(row => row.tool);
   assert.equal(tools.filter(row => row.tool === 'matter_cancel' && row.ok && row.evidence).length, 2);
-  return { delivered: dispatchRow, cancelled: cancelId, wakeTurnId: wake.turnId, tools: tools.map(row => row.tool) };
+  return { delivered: dispatchRow, cancelled: cancelId, wakeTurnId: wake.turnId, retiredMount, tools: tools.map(row => row.tool) };
 }

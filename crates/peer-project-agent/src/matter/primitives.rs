@@ -16,6 +16,7 @@ use std::{
 };
 
 const HANDOFF_PACK_LIMIT: usize = 8192;
+const MATTER_PREVIEW_BYTES: u64 = 16 * 1024;
 
 struct CollaborationEvent<'a> {
     kind: &'a str,
@@ -190,7 +191,7 @@ impl MatterService {
         let detail = self.get(scope, id, &DetailPage::default())?;
         let events = self.collaboration_events(scope, id, after, limit)?;
         let matter = &detail["matter"];
-        Ok(json!({
+        let mut result = json!({
             "ok": true,
             "matterId": id,
             "lifecycleState": matter["lifecycleState"],
@@ -205,8 +206,49 @@ impl MatterService {
             "latestReportArtifact": matter.get("latestReportArtifact").cloned().unwrap_or(Value::Null),
             "latestDiffArtifact": matter.get("latestDiffArtifact").cloned().unwrap_or(Value::Null),
             "diffSummary": matter.get("diffSummary").cloned().unwrap_or(Value::Null),
-            "readHint": "Use read_file on the artifact path. This reply does not inline spec.md or report.md.",
-        }))
+            "readHint": "Artifact paths are relative to the Matter. Request report or spec text with include_report or include_spec in Peer Control MCP, or includeReport or includeSpec in the native matter_read tool.",
+        });
+        let files = MatterFiles::new(&self.home);
+        for (flag, pointer, content, bytes, truncated) in [
+            (
+                "includeReport",
+                "latestReportArtifact",
+                "reportContent",
+                "reportBytes",
+                "reportTruncated",
+            ),
+            (
+                "includeSpec",
+                "specArtifact",
+                "specContent",
+                "specBytes",
+                "specTruncated",
+            ),
+        ] {
+            if args[flag] == true
+                && let Some(path) = matter[pointer]["relativePath"].as_str()
+            {
+                if !artifact_path_allowed(path) {
+                    return Err(invalid());
+                }
+                let slice = files
+                    .read_artifact_slice(id, path, 0, MATTER_PREVIEW_BYTES)
+                    .map_err(file_error)?;
+                let is_truncated = slice.bytes.len() as u64 != slice.total_bytes;
+                let preview = match std::str::from_utf8(&slice.bytes) {
+                    Ok(text) => text,
+                    Err(error) if is_truncated && error.error_len().is_none() => {
+                        std::str::from_utf8(&slice.bytes[..error.valid_up_to()])
+                            .expect("validated UTF-8 prefix")
+                    }
+                    Err(_) => return Err(MatterError::Rejected("MATTER_ARTIFACT_INVALID_UTF8")),
+                };
+                result[content] = json!(preview);
+                result[bytes] = json!(slice.total_bytes);
+                result[truncated] = json!(is_truncated);
+            }
+        }
+        Ok(result)
     }
 
     pub fn matter_post(&self, scope: &str, args: &Value, default_role: &str) -> Result<Value> {
@@ -2848,6 +2890,54 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn report_and_spec_previews_are_opt_in_and_cut_on_utf8_boundaries() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = dispatch(&service, "op-preview", "Specification.\n");
+        let matter = opened["matterId"].as_str().unwrap();
+        let prefix = "a".repeat(MATTER_PREVIEW_BYTES as usize - 1);
+        let report = format!("{prefix}测\n");
+        service
+            .matter_submit(
+                SCOPE,
+                &json!({"matterId":matter,"operationId":"op-submit-preview","shortSummary":"Ready.","reportBody":report}),
+                false,
+            )
+            .unwrap();
+        let without = service
+            .matter_read(SCOPE, &json!({"matterId":matter}))
+            .unwrap();
+        assert!(without.get("reportContent").is_none() && without.get("specContent").is_none());
+        let with = service
+            .matter_read(
+                SCOPE,
+                &json!({"matterId":matter,"includeReport":true,"includeSpec":true}),
+            )
+            .unwrap();
+        assert_eq!(with["reportContent"], prefix);
+        assert_eq!(with["reportBytes"], report.len());
+        assert_eq!(with["reportTruncated"], true);
+        assert!(
+            with["specContent"]
+                .as_str()
+                .unwrap()
+                .ends_with("Specification.\n")
+        );
+        assert_eq!(with["specTruncated"], false);
+        let mut completed = json!({
+            "workspaceId": SCOPE,
+            "sessionId": opened["runId"],
+            "delegationOrigin": {"matterId": matter},
+        });
+        super::super::record_worker_delivery(home.path(), &mut completed, "Worker finished.");
+        assert_eq!(completed["delegationOrigin"]["reportBytes"], report.len());
+        let after_completion = service
+            .matter_read(SCOPE, &json!({"matterId":matter,"includeReport":true}))
+            .unwrap();
+        assert_eq!(after_completion["reportContent"], prefix);
     }
 
     #[test]

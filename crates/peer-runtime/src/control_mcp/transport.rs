@@ -4,7 +4,7 @@ use crate::gateway_bridge::loopback::{
 };
 use http::{Method, Response, StatusCode, header};
 use peer_protocol::{JsonLimits, decode_json_bounded};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -63,6 +63,50 @@ impl Handshake {
     }
 }
 
+fn decode_message(bytes: &[u8]) -> Option<Value> {
+    decode_json_bounded(
+        bytes,
+        JsonLimits {
+            bytes: MAX_MESSAGE,
+            depth: 24,
+            nodes: 8192,
+            string_bytes: MAX_MESSAGE,
+        },
+    )
+    .ok()
+    .map(|decoded| decoded.value)
+}
+
+fn valid_version_header(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    name: ControlTool,
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default, rename = "_meta", deserialize_with = "present_meta")]
+    meta: Option<Value>,
+}
+
+fn present_meta<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
+}
+
+fn valid_meta(meta: &Value) -> bool {
+    meta.is_object()
+        && meta
+            .get("progressToken")
+            .is_none_or(|token| token.is_string() || token.is_i64() || token.is_u64())
+}
+
 impl PeerControlMcpServer {
     pub async fn bind_http(&self) -> io::Result<ControlHttpMount> {
         self.bind_http_scoped(&crate::CancellationToken::new())
@@ -111,7 +155,7 @@ impl PeerControlMcpServer {
             message.extend_from_slice(&available[..count]);
             reader.consume(count);
             if newline.is_some() {
-                if let Some(response) = self.rpc(&session, &message).await {
+                if let Some(response) = self.rpc(&session, decode_message(&message)).await {
                     writer.write_all(response.to_string().as_bytes()).await?;
                     writer.write_all(b"\n").await?;
                     writer.flush().await?;
@@ -142,39 +186,39 @@ impl PeerControlMcpServer {
                 .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
             return response;
         }
+        let (parts, incoming) = request.into_parts();
+        let bytes = match read_body(incoming, MAX_MESSAGE).await {
+            Ok(bytes) => bytes,
+            Err(code) => return status(code),
+        };
+        let message = decode_message(&bytes);
+        let initializing = message
+            .as_ref()
+            .is_some_and(|frame| frame["jsonrpc"] == "2.0" && frame["method"] == "initialize");
         let negotiated = session.lock().expect("MCP handshake").version();
         if !self.scope.is_revoked()
-            && request.headers().get(PROTOCOL_HEADER).is_some_and(|value| {
+            && parts.headers.get(PROTOCOL_HEADER).is_some_and(|value| {
                 let version = value.to_str().ok();
-                !matches!(version, Some(PROTOCOL_VERSION | COMPAT_PROTOCOL_VERSION))
-                    || negotiated.is_some_and(|agreed| version != Some(agreed))
+                if initializing {
+                    !version.is_some_and(valid_version_header)
+                } else {
+                    !matches!(version, Some(PROTOCOL_VERSION | COMPAT_PROTOCOL_VERSION))
+                        || negotiated.is_some_and(|agreed| version != Some(agreed))
+                }
             })
         {
             return status(StatusCode::BAD_REQUEST);
         }
-        let bytes = match read_body(request.into_body(), MAX_MESSAGE).await {
-            Ok(bytes) => bytes,
-            Err(code) => return status(code),
-        };
-        match self.rpc(session, &bytes).await {
+        match self.rpc(session, message).await {
             Some(value) => json(StatusCode::OK, value),
             None => status(StatusCode::ACCEPTED),
         }
     }
 
-    async fn rpc(&self, session: &Mutex<Handshake>, bytes: &[u8]) -> Option<Value> {
+    async fn rpc(&self, session: &Mutex<Handshake>, message: Option<Value>) -> Option<Value> {
         let error = |id, code, message| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
-        let message = match decode_json_bounded(
-            bytes,
-            JsonLimits {
-                bytes: MAX_MESSAGE,
-                depth: 24,
-                nodes: 8192,
-                string_bytes: MAX_MESSAGE,
-            },
-        ) {
-            Ok(decoded) => decoded.value,
-            Err(_) => return Some(error(Value::Null, -32700, "PARSE_ERROR")),
+        let Some(message) = message else {
+            return Some(error(Value::Null, -32700, "PARSE_ERROR"));
         };
         let id = &message["id"];
         let notification = message.get("id").is_none();
@@ -201,17 +245,17 @@ impl PeerControlMcpServer {
         let handshake = *session.lock().expect("MCP handshake");
         let params = &message["params"];
         let result = match method {
-            "initialize" if matches!(handshake, Handshake::New) => {
+            "initialize" => {
                 let protocol = match params["protocolVersion"].as_str() {
                     Some(COMPAT_PROTOCOL_VERSION) => COMPAT_PROTOCOL_VERSION,
-                    Some(_) => PROTOCOL_VERSION,
-                    None => return Some(error(id.clone(), -32602, "INVALID_PARAMS")),
+                    Some(version) if !version.is_empty() => PROTOCOL_VERSION,
+                    _ => return Some(error(id.clone(), -32602, "INVALID_PARAMS")),
                 };
                 let mut state = session.lock().expect("MCP handshake");
-                if !matches!(*state, Handshake::New) {
-                    return Some(error(id.clone(), -32600, "INVALID_REQUEST"));
-                }
-                *state = Handshake::Negotiated(protocol);
+                *state = match *state {
+                    Handshake::Ready(_) => Handshake::Ready(protocol),
+                    _ => Handshake::Negotiated(protocol),
+                };
                 let mut result = json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}});
                 if matches!(self.scope.spec().role, crate::harness::HarnessRole::Direct)
                     && self.scope.spec().matter_id.is_none()
@@ -226,27 +270,36 @@ impl PeerControlMcpServer {
             }
             "tools/list" => self.list(),
             "tools/call" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Call {
-                    name: ControlTool,
-                    #[serde(default = "empty_arguments")]
-                    arguments: Value,
-                }
-                let call = match serde_json::from_value::<Call>(params.clone()) {
+                let Call {
+                    name,
+                    arguments,
+                    meta,
+                } = match serde_json::from_value::<Call>(params.clone()) {
                     Ok(call) => call,
                     Err(_) => {
-                        self.audit(None, ControlError::InvalidArguments.code());
+                        self.audit(None, "INVALID_ENVELOPE");
                         return Some(fail(ControlError::InvalidArguments));
                     }
                 };
-                match self.execute(call.name, call.arguments).await {
+                if meta.is_some_and(|value| !valid_meta(&value)) {
+                    self.audit(Some(name), "INVALID_META");
+                    return Some(fail(ControlError::InvalidArguments));
+                }
+                let arguments = match arguments {
+                    Value::Null => empty_arguments(),
+                    Value::Object(_) => arguments,
+                    _ => {
+                        self.audit(Some(name), ControlError::InvalidArguments.code());
+                        return Some(fail(ControlError::InvalidArguments));
+                    }
+                };
+                match self.execute(name, arguments).await {
                     Ok(result) => {
-                        self.audit(Some(call.name), "RETURNED");
+                        self.audit(Some(name), "RETURNED");
                         result
                     }
                     Err(kind) => {
-                        self.audit(Some(call.name), kind.code());
+                        self.audit(Some(name), kind.code());
                         return Some(fail(kind));
                     }
                 }
@@ -331,7 +384,7 @@ mod tests {
         }))
         .unwrap();
         server
-            .rpc(&session, &bytes)
+            .rpc(&session, decode_message(&bytes))
             .await
             .expect("initialize reply")
     }

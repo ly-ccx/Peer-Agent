@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 export const [engine, trace, ...args] = process.argv.slice(2);
 export const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
@@ -62,7 +62,9 @@ export function applyTool(request, allowed) {
   return (request.kind === 'glob' ? names.filter(name => name.endsWith('.txt')) : names).join('\n');
 }
 
-export const reportBody = '# Golden path worker\n\nGATE_WORKER_DELIVERED_8842\n';
+const liveReportPath = join(dirname(trace), 'live-report.md');
+export const reportBody = existsSync(liveReportPath) ? readFileSync(liveReportPath, 'utf8')
+  : '# Golden path worker\n\nGATE_WORKER_DELIVERED_8842\n';
 
 export async function runMatterControl(url, authorization, text) {
   const scenario = command(text);
@@ -70,11 +72,12 @@ export async function runMatterControl(url, authorization, text) {
   if (!worker && !['matter-dispatch', 'matter-close', 'matter-crash', 'matter-timeout', 'matter-admission', 'matter-cancel'].includes(scenario)) return null;
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\//);
   let id = 0;
-  const rpc = async (method, params, notification = false) => {
+  const rpc = async (method, params, { notification = false, error, version } = {}) => {
     const response = await fetch(url, {
       method: 'POST', headers: {
         Authorization: authorization, 'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
+        ...(version ? { 'Mcp-Protocol-Version': version } : {}),
       },
       body: JSON.stringify({ jsonrpc: '2.0', ...(notification ? {} : { id: ++id }), method, params }),
       signal: AbortSignal.timeout(30_000),
@@ -83,20 +86,30 @@ export async function runMatterControl(url, authorization, text) {
     if (notification) return;
     const body = await response.json();
     assert.equal(body.id, id);
+    if (error) {
+      assert.deepEqual(body.error, error);
+      return;
+    }
     assert.ok(!body.error, `Peer Control ${method} returned ${body.error?.code}`);
     return body.result;
   };
+  const call = (name, args) => ({ name, arguments: args, _meta: { progressToken: id + 1, 'peer.gate/client': engine } });
   const tool = async (name, toolArgs) => {
-    const result = await rpc('tools/call', { name, arguments: toolArgs });
+    const result = await rpc('tools/call', call(name, toolArgs));
     const receipt = JSON.parse(result.content[0].text);
+    assert.deepEqual(result.structuredContent, receipt);
+    assert.notEqual(result.isError, true);
     record({ tool: name, ok: receipt.output?.ok ?? receipt.ok, evidence: Boolean(receipt.evidenceRef) });
     assert.equal(receipt.output?.ok, true, `${name}: ${JSON.stringify(receipt.output ?? receipt.error)}`);
     assert.ok(receipt.evidenceRef, `${name} has no Evidence`);
     return receipt.output;
   };
-  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'gate', version: '1' } });
-  await rpc('notifications/initialized', {}, true);
-  const catalog = await rpc('tools/list', {});
+  const initParams = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'gate', version: '1' }, _meta: {} };
+  const init = await rpc('initialize', initParams);
+  await rpc('notifications/initialized', { _meta: {} }, { notification: true });
+  const reinit = await rpc('initialize', { ...initParams, protocolVersion: '2025-11-25' }, { version: '2026-07-28' });
+  assert.equal(reinit.protocolVersion, '2025-06-18');
+  const catalog = await rpc('tools/list', { _meta: { progressToken: 'list' } }, { version: reinit.protocolVersion });
   if (worker) {
     assert.ok(catalog.tools.some(tool => tool.name === 'matter_submit'));
     const read = await tool('matter_read', {});
@@ -120,7 +133,7 @@ export async function runMatterControl(url, authorization, text) {
   }
   if (scenario !== 'matter-close') {
     assert.match(text, /Active Peer Matters/);
-    const listed = await tool('matter_list', {});
+    const listed = await tool('matter_list', null);
     assert.ok([...listed.needsYou, ...listed.active].some(row => row.number === 1));
     const read = await tool('matter_read', { matter_id: '#1' });
     assert.match(JSON.stringify(read), /Gate cancellation target/);
@@ -142,12 +155,34 @@ export async function runMatterControl(url, authorization, text) {
   const match = text.match(/resolve=(\S+)\s+cancel=(\S+)/);
   assert.ok(match);
   const [, resolveId, cancelId] = match;
-  const ready = await tool('matter_read', { matter_id: resolveId });
+  const invalid = { code: -32001, message: 'INVALID_ARGUMENTS' };
+  for (const params of [
+    { ...call('matter_list', {}), _meta: ['bad'] },
+    { ...call('matter_list', {}), _meta: { progressToken: false } },
+    { ...call('matter_list', {}), extra: true },
+  ]) {
+    await rpc('tools/call', params, { error: invalid });
+  }
+  const failed = await rpc('tools/call', call('matter_read', { matter_id: '#999999' }));
+  assert.equal(failed.isError, true);
+  assert.equal(failed.structuredContent.error, 'NOT_FOUND');
+  assert.ok(failed.structuredContent.evidenceRef);
+  assert.deepEqual(JSON.parse(failed.content[0].text), failed.structuredContent);
+  const ready = await tool('matter_read', { matter_id: resolveId, include_report: true, include_spec: true });
+  assert.match(ready.specContent, /Create report.md/);
+  assert.match(ready.reportContent, /GATE_WORKER_DELIVERED_8842/);
+  assert.equal(ready.number, 4);
+  for (const address of ['4', '#4']) {
+    const read = await tool('matter_read', { matter_id: address, include_report: true });
+    assert.equal(read.matterId, resolveId);
+    assert.equal(read.reportContent, ready.reportContent);
+  }
   await tool('matter_resolve', { matter_id: resolveId, operation_id: 'gate-resolve', outcome: 'done',
     expected_revision: ready.revision, summary: 'Accept the worktree report' });
   for (let attempt = 0; attempt < 2; attempt++) {
     const cancelled = await tool('matter_cancel', { matter_id: cancelId, operation_id: 'gate-cancel', scope: 'matter', reason: 'Close the fixture Matter' });
     assert.equal(cancelled.deduped, attempt > 0);
   }
+  writeFileSync(join(dirname(trace), 'retired-mcp-mount.json'), JSON.stringify({ url, authorization }), { mode: 0o600 });
   return 'Matters settled';
 }

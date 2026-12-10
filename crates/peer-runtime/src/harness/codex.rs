@@ -486,6 +486,10 @@ impl CodexAppServerHarness {
                 control_url,
                 "-c",
                 "mcp_servers.peer_control.bearer_token_env_var=\"PEER_CONTROL_MCP_TOKEN\"",
+                // This scoped Core endpoint applies Peer authorization and records Evidence.
+                // Codex's MCP confirmation would stop the request before it reaches Core.
+                "-c",
+                "mcp_servers.peer_control.default_tools_approval_mode=\"approve\"",
             ]);
         }
         let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)

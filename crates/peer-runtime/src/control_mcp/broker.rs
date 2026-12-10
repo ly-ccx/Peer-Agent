@@ -54,11 +54,15 @@ pub(crate) fn control_model_call(
             run_id,
             after_seq,
             limit,
+            include_report,
+            include_spec,
         } => {
             let mut arguments = json!({
                 "matterId": matter_id,
                 "afterSeq": after_seq,
                 "limit": limit,
+                "includeReport": include_report,
+                "includeSpec": include_spec,
             });
             if let Some(run_id) = run_id {
                 arguments["runId"] = json!(run_id);
@@ -338,7 +342,15 @@ impl PeerControlHost for ControlBroker {
         answer.await.map_err(|_| ControlError::HostUnavailable)?
     }
 
-    fn audit(&self, _: ControlAuditEvent<'_>) {}
+    fn audit(&self, event: ControlAuditEvent<'_>) {
+        if matches!(
+            event.code,
+            "INVALID_ENVELOPE" | "INVALID_META" | "INVALID_ARGUMENTS"
+        ) {
+            let tool = event.tool.map_or("-", ControlTool::wire_name);
+            eprintln!("peer_control tool={tool} code={}", event.code);
+        }
+    }
 }
 
 impl ControlBroker {

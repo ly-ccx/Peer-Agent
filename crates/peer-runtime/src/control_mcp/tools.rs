@@ -129,7 +129,7 @@ impl ControlTool {
                 "List this Bot's active, needs-attention, and optionally closed Matters with their latest Run status."
             }
             Self::MatterRead => {
-                "Read Matter lifecycle, waiting owner, events, latest Run state, and artifact pointers (spec.md, report.md, diff.json)."
+                "Read Matter lifecycle, waiting owner, events and latest Run state. Request bounded report or spec text with include_report or include_spec."
             }
             Self::MatterDispatch => {
                 "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports selecting Peer, Codex, Claude Code, or ACP engine via runtime_spec)."
@@ -251,7 +251,9 @@ impl ControlTool {
                     json!({
                         "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
                         "after_seq":{"type":"integer","minimum":0},
-                        "limit":{"type":"integer","minimum":1,"maximum":200}
+                        "limit":{"type":"integer","minimum":1,"maximum":200},
+                        "include_report":{"type":"boolean","description":"Include a bounded preview of the latest Matter report."},
+                        "include_spec":{"type":"boolean","description":"Include a bounded preview of the current Matter specification."}
                     }),
                     required,
                 )
@@ -418,6 +420,8 @@ pub enum ControlCall {
         run_id: Option<String>,
         after_seq: i64,
         limit: u32,
+        include_report: bool,
+        include_spec: bool,
     },
     MatterDispatch {
         operation_id: String,
@@ -867,7 +871,21 @@ pub(super) fn call(
             }
         }
         ControlTool::MatterRead => {
-            check_allowed_keys(&input, &["matter_id", "after_seq", "limit"])?;
+            check_allowed_keys(
+                &input,
+                &[
+                    "matter_id",
+                    "after_seq",
+                    "limit",
+                    "include_report",
+                    "include_spec",
+                ],
+            )?;
+            let include = |key| match input.get(key) {
+                None => Ok(false),
+                Some(Value::Bool(flag)) => Ok(*flag),
+                Some(_) => Err(ControlError::InvalidArguments),
+            };
             let (matter_id, run_id) = if matches!(scope.role, HarnessRole::Direct) {
                 (direct_matter_id(scope, &input)?, None)
             } else {
@@ -893,6 +911,8 @@ pub(super) fn call(
                 run_id,
                 after_seq,
                 limit,
+                include_report: include("include_report")?,
+                include_spec: include("include_spec")?,
             }
         }
         ControlTool::MatterDispatch => {
