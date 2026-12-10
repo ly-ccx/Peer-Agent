@@ -43,16 +43,17 @@ export function RoutingTargetLabel({ value, runtimes, zh, resolvedLabel, showEff
       <span className="routing-picker-engine-name">{runtime?.displayName ?? id}</span>
       {label ? <span className="routing-picker-model-name">{label}</span> : null}
     </span>
-    {showEffort && effort && model?.reasoningEffortLevels?.includes(effort) ?
-      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh, false, !model.reasoningEffortLevels.includes('medium'))}</span> : null}
+    {showEffort && effort && (model ? model.reasoningEffortLevels?.includes(effort) : Boolean(value.reasoningEffort)) ?
+      <span className="routing-picker-effort-tag">{routingEffortLabel(effort, zh, false, model ? !model.reasoningEffortLevels?.includes('medium') : false)}</span> : null}
     {showEffort && value.fastMode && model?.supportsFastMode ?
       <span className="routing-picker-effort-tag">{zh ? '快速' : 'Fast'}</span> : null}
   </>;
 }
 
-export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = false, vision = false, disabled, variant = 'primary', children, onSelect }: {
+export function RoutingTargetPicker({ value, runtimes, probingIds, zh, label, peerOnly = false, vision = false, disabled, variant = 'primary', children, onSelect }: {
   value?: RoutingTargetBinding;
   runtimes: readonly RoutingRuntimeOption[];
+  probingIds?: ReadonlySet<string>;
   zh: boolean;
   label: string;
   peerOnly?: boolean;
@@ -77,6 +78,11 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
   const effortChoices = routingPickerEfforts(selected);
   const requestedEffort = draft?.reasoningEffort ?? null;
   const displayedEffort = effortChoices.includes(requestedEffort) ? requestedEffort : null;
+  const activeProbing = Boolean(active && !active.ready && probingIds?.has(active.instanceId));
+  const savedUnprobedModelId = activeProbing && draft && routingRuntimeId(draft) === active?.instanceId
+    && draft.modelId && draft.modelId !== 'default'
+    ? draft.modelId
+    : undefined;
   const modelGroups = new Map<string, NonNullable<typeof active>['models']>();
   for (const model of active?.models ?? []) {
     const name = model.providerName || '';
@@ -143,16 +149,19 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
         <div className="routing-pop-body">
           <div className="routing-pop-engines" aria-label={zh ? '执行引擎' : 'Execution engines'}>
             <div className="routing-pop-col-title">{zh ? '执行引擎' : 'Execution engines'}</div>
-            {directory.map((runtime) => <button type="button" key={runtime.instanceId}
-              className={`routing-pop-engine-item${runtime.instanceId === active?.instanceId ? ' is-selected' : ''}`}
-              aria-pressed={runtime.instanceId === active?.instanceId}
-              aria-disabled={!runtime.ready} title={runtime.subtitle} onClick={() => setEngine(runtime.instanceId)}>
-              <span className="routing-pop-engine-left">
-                <ExecutorIcon kind={runtime.kind} manifestId={runtime.manifestId} size={15} />
-                <span className="name">{runtime.displayName}</span>
-              </span>
-              <PeerIcon name="statusDot" size={6} className={`routing-pop-status-dot ${runtime.ready ? 'ready' : 'off'}`} />
-            </button>)}
+            {directory.map((runtime) => {
+              const runtimeProbing = !runtime.ready && Boolean(probingIds?.has(runtime.instanceId));
+              return <button type="button" key={runtime.instanceId}
+                className={`routing-pop-engine-item${runtime.instanceId === active?.instanceId ? ' is-selected' : ''}`}
+                aria-pressed={runtime.instanceId === active?.instanceId}
+                aria-disabled={!runtime.ready && !runtimeProbing} title={runtime.subtitle} onClick={() => setEngine(runtime.instanceId)}>
+                <span className="routing-pop-engine-left">
+                  <ExecutorIcon kind={runtime.kind} manifestId={runtime.manifestId} size={15} />
+                  <span className="name">{runtime.displayName}</span>
+                </span>
+                <PeerIcon name="statusDot" size={6} className={`routing-pop-status-dot ${runtime.ready ? 'ready' : 'off'}`} />
+              </button>;
+            })}
           </div>
           <div className="routing-pop-models" aria-label={zh ? '可用模型' : 'Available models'}>
             <div className="routing-pop-col-title">{zh ? '可用模型' : 'Available models'}</div>
@@ -171,9 +180,20 @@ export function RoutingTargetPicker({ value, runtimes, zh, label, peerOnly = fal
                   {selected?.id === model.id ? <PeerIcon name="check" size={13} /> : null}
                 </button>)}
               </div>) : null}
-            {!active?.ready || !active.models.length ? <span className="routing-pop-model-group">
+            {activeProbing && savedUnprobedModelId ? (
+              <div className="routing-pop-model-grouping">
+                <button type="button" aria-pressed="true" className="routing-pop-model-item is-current"
+                  onClick={() => { if (draft) finish(draft); }}>
+                  <span>{savedUnprobedModelId}</span>
+                  <PeerIcon name="check" size={13} />
+                </button>
+              </div>
+            ) : null}
+            {activeProbing ? <span className="routing-pop-model-group">
+              {zh ? '正在检测可用模型…' : 'Checking available models…'}
+            </span> : (!active?.ready || !active.models.length ? <span className="routing-pop-model-group">
               {zh ? '没有可用模型' : 'No available models'}
-            </span> : null}
+            </span> : null)}
           </div>
         </div>
         {draft && selected && (effortChoices.length || selected.supportsFastMode) ?

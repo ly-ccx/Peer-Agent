@@ -3,18 +3,34 @@ import type { EditableSnapshot } from '../../../ui/forms/editableResource';
 
 type RoutingFeedbackState = Pick<EditableSnapshot<unknown>, 'loading' | 'saving' | 'readError' | 'saveError' | 'stale' | 'dirty' | 'committed'>;
 
-export function ModelRoutingFeedback({ i18n, form, saveDetail, selectionError, previewError, onReload, onRetry, onDiscard, onRetryPreview }: {
+export function ModelRoutingFeedback({
+  i18n,
+  form,
+  saveDetail,
+  selectionError,
+  previewError,
+  hideInitialLoading = false,
+  hideInitialReadError = false,
+  onReload,
+  onRetry,
+  onDiscard,
+  onRetryPreview,
+}: {
   i18n: I18nRuntime;
   form: RoutingFeedbackState;
   saveDetail?: string;
   selectionError?: string;
   previewError?: boolean;
+  hideInitialLoading?: boolean;
+  hideInitialReadError?: boolean;
   onReload: () => unknown;
   onRetry: () => unknown;
   onDiscard: () => void;
   onRetryPreview?: () => void;
 }) {
   const { saving, loading, saveError, readError, stale, dirty, committed } = form;
+  if (hideInitialLoading && loading && !saving) return null;
+  if (hideInitialReadError && readError && !saving && !saveError && !dirty) return null;
   const busy = saving || loading;
   const key = saving ? 'forms.saving' : loading ? 'forms.loading' : saveError ? 'forms.saveFailed'
     : readError ? 'forms.loadFailed' : selectionError ? null : stale ? 'forms.stale' : dirty ? 'forms.pendingSelection'
