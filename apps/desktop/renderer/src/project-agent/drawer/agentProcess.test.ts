@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { roundsForReply } from '../state/botConversationState.ts';
-import { agentProcessEntries, toolPreviewText, toolStepStatus } from './agentProcess.ts';
+import { agentProcessEntries, toolPreviewText, toolResultStatus, toolStepStatus } from './agentProcess.ts';
 import { normalizeBotMessage } from '../state/botConversationState.ts';
 
 test('structured image cancellation remains cancelled in live and saved details', () => {
@@ -91,4 +91,23 @@ test('取消时缺失的 read_file 结果不是字面量 null，真实失败仍�
   assert.equal(toolPreviewText(missing!.resultPreview, { empty: '没有返回内容。', limit: '内容超出预览上限' }), '没有返回内容。');
   assert.equal(toolPreviewText({ text: '', truncated: true }, { empty: '没有返回内容。', limit: '内容超出预览上限' }), '内容超出预览上限');
   assert.equal(toolPreviewText(undefined, { empty: '没有返回内容。', limit: '内容超出预览上限' }), null);
+});
+
+test('ACP success and completed statuses stay done when a later turn fails', () => {
+  assert.equal(toolResultStatus({ status: 'success' }), 'done');
+  assert.equal(toolResultStatus({ status: 'completed' }), 'done');
+  assert.equal(toolResultStatus({ status: 'ok' }), 'done');
+  assert.equal(toolResultStatus({ status: 'failed', error: 'user denied permission' }), 'failed');
+  const success = { text: JSON.stringify({ status: 'success' }) };
+  const completed = { text: JSON.stringify({ status: 'completed' }) };
+  assert.equal(toolStepStatus('done', success, 'error'), 'done');
+  assert.equal(toolStepStatus('done', completed, 'error'), 'done');
+  assert.equal(toolStepStatus('unknown', success, 'error'), 'failed');
+  const entries = agentProcessEntries([{ text: '', toolCalls: [
+    { name: 'read_file', input: { path: 'a.txt' }, result: { status: 'success' } },
+    { name: 'read_file', input: { path: 'b.txt' }, result: { status: 'completed' } },
+    { name: 'peer_control/memory_read', input: {}, result: { status: 'failed', error: 'user denied permission' } },
+  ] }]);
+  assert.deepEqual(entries.map(entry => entry.status), ['done', 'done', 'failed']);
+  assert.equal(entries.filter(entry => entry.status === 'failed').length, 1);
 });

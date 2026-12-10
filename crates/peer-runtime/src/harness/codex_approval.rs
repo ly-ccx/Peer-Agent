@@ -25,6 +25,7 @@ const FILE: &str = "local.file.edit";
 const COMMAND_ALIAS: &str = "codex_review_command";
 const FILE_ALIAS: &str = "codex_review_file_change";
 pub(super) const ACP_FILE_ALIAS: &str = "acp_review_file_change";
+pub(super) const ACP_ACCESS_ALIAS: &str = "acp_review_access";
 
 #[derive(Clone, Default)]
 pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>, bool, bool);
@@ -196,7 +197,10 @@ impl CodexApprovalBridge {
 impl CapabilityProvider for CodexApprovalBridge {
     fn manifests(&self) -> Vec<(String, Value)> {
         let entries: &[_] = if self.1 {
-            &[(ACP_FILE_ALIAS, FILE, "Review ACP file change")]
+            &[
+                (ACP_FILE_ALIAS, FILE, "Review ACP file change"),
+                (ACP_ACCESS_ALIAS, FILE, "Review ACP tool access"),
+            ]
         } else {
             &[
                 (COMMAND_ALIAS, COMMAND, "Review Codex command"),
@@ -234,16 +238,38 @@ impl CapabilityProvider for CodexApprovalBridge {
                 (ProviderPermission::Shell, Vec::new())
             }
             FILE => {
-                let managed = self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
-                let scopes = file_scopes(workspace, &args)
-                    .filter(|scopes| {
-                        !scopes.iter().any(|scope| {
-                            matches!(scope, ExecutionResourceScope::File { path }
-                            if Path::new(path).starts_with(&home) && !managed)
+                if args["type"] == "acpCommand" {
+                    command_cwd(workspace, &args)
+                        .filter(|cwd| !cwd.starts_with(&home))
+                        .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                    if args["command"]
+                        .as_str()
+                        .is_some_and(crate::manifest::contains_secret)
+                    {
+                        return Err(CapabilityError("runtime_scope_mismatch"));
+                    }
+                    (ProviderPermission::Shell, Vec::new())
+                } else if args["type"] == "acpAccess" {
+                    let permission = match args["permission"].as_str() {
+                        Some("read") => ProviderPermission::Read,
+                        Some("mcp") => ProviderPermission::Mcp,
+                        Some("fetch") | Some("external") => ProviderPermission::External,
+                        _ => return Err(CapabilityError("tool_not_projected")),
+                    };
+                    (permission, Vec::new())
+                } else {
+                    let managed =
+                        self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
+                    let scopes = file_scopes(workspace, &args)
+                        .filter(|scopes| {
+                            !scopes.iter().any(|scope| {
+                                matches!(scope, ExecutionResourceScope::File { path }
+                                if Path::new(path).starts_with(&home) && !managed)
+                            })
                         })
-                    })
-                    .ok_or(CapabilityError("runtime_scope_mismatch"))?;
-                (ProviderPermission::FileWrite, scopes)
+                        .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                    (ProviderPermission::FileWrite, scopes)
+                }
             }
             _ => return Err(CapabilityError("tool_not_projected")),
         };

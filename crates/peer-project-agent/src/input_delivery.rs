@@ -91,6 +91,17 @@ impl InputDeliveryBlocker {
     }
 }
 
+/// The chat-top execution banner is only for an input that never reached the
+/// engine and has no in-thread failure card to carry the retry. A turn that
+/// already ran, or that already persisted a failure card, owns the failure.
+pub fn stack_execution_failure_banner(
+    ended_in_failure: bool,
+    engine_reached: bool,
+    failure_card_in_thread: bool,
+) -> bool {
+    ended_in_failure && !engine_reached && !failure_card_in_thread
+}
+
 /// Stable public categories for failure before the provider receives an input.
 pub fn account_admission_code(code: &str) -> Option<&'static str> {
     match code {
@@ -171,5 +182,19 @@ impl AccountAdmissionHold {
             _ => peer_store::usage_accounts::UsageAccounts::source_revision(home)
                 .is_ok_and(|revision| self.source_revision.as_ref() != Some(&revision)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stack_execution_failure_banner;
+
+    #[test]
+    fn failure_card_does_not_stack_the_execution_banner() {
+        assert!(!stack_execution_failure_banner(true, true, true));
+        assert!(!stack_execution_failure_banner(true, true, false));
+        assert!(!stack_execution_failure_banner(true, false, true));
+        assert!(stack_execution_failure_banner(true, false, false));
+        assert!(!stack_execution_failure_banner(false, false, false));
     }
 }

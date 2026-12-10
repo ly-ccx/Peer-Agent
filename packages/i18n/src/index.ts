@@ -476,6 +476,8 @@ export type TranslationKey =
   | 'projectAgent.chat.childWorkContinues'
   | 'projectAgent.chat.recoveryAttemptFailed'
   | 'projectAgent.chat.recoveryEmptyResponse'
+  | 'projectAgent.chat.acpPermissionInterrupted'
+  | 'projectAgent.chat.acpEmptyReply'
   | 'projectAgent.chat.recoveryModelChanged'
   | 'projectAgent.chat.recoveryEnded'
   | 'projectAgent.chat.recoveryStale'
@@ -2770,6 +2772,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryHistory': '先前的中断',
     'projectAgent.chat.recoveryAttemptFailed': '本次继续未完成，具体原因见最新进展。',
     'projectAgent.chat.recoveryEmptyResponse': '模型未返回可用内容，已有进展已保留。你可以继续尝试。',
+    'projectAgent.chat.acpPermissionInterrupted': '工具未获权限，这一轮被中断。已完成的步骤已保留，可以继续尝试。',
+    'projectAgent.chat.acpEmptyReply': '模型本轮未返回正文。已有进展已保留，可以继续尝试。',
     'projectAgent.chat.recoveryModelChanged': '当前模型或连接配置已变化，无法直接续接这次回复。已有进展已保留。',
     'projectAgent.chat.recoveryStale': '这条回复的状态已更新，请查看最新进展。',
     'projectAgent.chat.recoveryMissingCheckpoint': '已有进展缺少完整的恢复记录，需要先核对，无法直接重复执行。',
@@ -4756,6 +4760,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryHistory': 'Earlier interruption',
     'projectAgent.chat.recoveryAttemptFailed': 'This attempt did not finish. Check the latest progress for the reason.',
     'projectAgent.chat.recoveryEmptyResponse': 'The model returned no usable content. Progress was saved. You can try again.',
+    'projectAgent.chat.acpPermissionInterrupted': 'A tool was not permitted, so this turn stopped. Completed steps were kept. You can continue.',
+    'projectAgent.chat.acpEmptyReply': 'The model returned no reply text this turn. Progress so far was kept. You can continue.',
     'projectAgent.chat.recoveryModelChanged': 'The model or connection configuration has changed, so this reply cannot resume directly. Progress was saved.',
     'projectAgent.chat.recoveryStale': 'The state of this reply has changed. Please check the latest progress.',
     'projectAgent.chat.recoveryMissingCheckpoint': 'The saved progress has no complete recovery record. It needs to be checked before executing again.',

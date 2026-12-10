@@ -109,6 +109,10 @@
   display: grid; align-items: center; grid-template-columns: 48px 18px minmax(0, 1fr) minmax(26px, auto);
   gap: 6px; border: 0; border-radius: var(--ui-radius-chip); list-style: none; cursor: pointer;
 }
+.bot-trace-stream[data-has-offsets="false"] .bot-trace-row {
+  grid-template-columns: 18px minmax(0, 1fr) minmax(26px, auto);
+}
+.bot-trace-stream[data-has-offsets="false"] .bot-trace-step-detail { margin-left: 8px; }
 .bot-trace-stream .bot-trace-step::details-content { overflow: clip; }
 .bot-trace-stream .bot-trace-row::-webkit-details-marker { display: none; }
 .bot-trace-stream .bot-trace-row:hover { background: var(--control-fill); }

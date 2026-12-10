@@ -50,6 +50,8 @@ export function agentFailurePresentation(card: BotChatCard): { messageKey: Trans
     return { messageKey: 'projectAgent.chat.recoveryReasoning', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
   }
   if (failure.kind === 'fatal' && /\bcontinuity_model_changed\b/.test(card.content)) return { messageKey: 'projectAgent.chat.recoveryModelChanged', recovering: false, retryAllowed: false };
+  if (card.meta?.errorCode === 'acp_permission_interrupted') return { messageKey: 'projectAgent.chat.acpPermissionInterrupted', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
+  if (card.meta?.errorCode === 'acp_empty_reply') return { messageKey: 'projectAgent.chat.acpEmptyReply', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
   if (failure.kind === 'fatal' && /\b(?:empty_model_response|model_empty_response)\b/.test(card.content)) return { messageKey: 'projectAgent.chat.recoveryEmptyResponse', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
   if (failure.kind === 'fatal' && /^代理暂时不可用：\s*agent_no_progress$/.test(card.content)) {
     return { messageKey: 'projectAgent.chat.noProgress', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };

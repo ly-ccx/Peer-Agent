@@ -1799,13 +1799,18 @@ impl<'a> BotShellState<'a> {
                 for session in &report.promoted_session_ids {
                     self.spawn_background_worker(workspace.clone(), session.clone());
                 }
+                let failed_without_card = report.last_turn.as_ref().is_some_and(|turn| {
+                    matches!(
+                        turn.end,
+                        TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
+                    ) && !turn.has_thread_failure_hold()
+                });
                 if !report.delivery_commit_failed
-                    && report.last_turn.as_ref().is_some_and(|turn| {
-                        matches!(
-                            turn.end,
-                            TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
-                        ) && !turn.has_thread_failure_hold()
-                    })
+                    && peer_project_agent::input_delivery::stack_execution_failure_banner(
+                        failed_without_card,
+                        report.bot_turns_run > 0,
+                        failed_without_card,
+                    )
                 {
                     self.delivery_notices.insert(
                         workspace.clone(),
