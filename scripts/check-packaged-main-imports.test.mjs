@@ -32,6 +32,8 @@ test('builder file patterns exclude runtime-node source and keep the re-included
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/state.mjs'), true);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/state.test.mjs'), false);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/index.d.ts'), false);
+  assert.equal(isPackaged('node_modules/@peer-agent/protocol/contracts/native-cli/work-coordination.json'), false);
+  assert.equal(isPackaged('node_modules/@peer-agent/protocol/test-fixtures/sample.json'), false);
   assert.equal(isPackaged('build/icon.icns'), false);
 });
 

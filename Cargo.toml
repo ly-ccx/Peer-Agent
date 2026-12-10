@@ -43,3 +43,10 @@ opt-level = 2
 
 [profile.test.package.peer-store]
 opt-level = 1
+
+# Shipped desktop/CLI/mobile release binaries: optimize for compact binary size
+# and strip non-exported symbols while preserving parallel thin LTO build speed.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

@@ -29,18 +29,12 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
-      '@openuidev/react-lang':
-        specifier: 1.0.0
-        version: 1.0.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(zod@4.4.3)
       '@peer-agent/conversation-store':
         specifier: workspace:*
         version: link:../../packages/conversation-store
       '@peer-agent/credential-helper':
         specifier: workspace:*
         version: link:../../packages/credential-helper
-      '@peer-agent/i18n':
-        specifier: workspace:*
-        version: link:../../packages/i18n
       '@peer-agent/interactive-content':
         specifier: workspace:*
         version: link:../../packages/interactive-content
@@ -56,12 +50,6 @@ importers:
       '@peer-agent/system-context':
         specifier: workspace:*
         version: link:../../packages/system-context
-      '@peer-agent/ui':
-        specifier: workspace:*
-        version: link:../../packages/ui
-      '@vitejs/plugin-react':
-        specifier: ^5.1.0
-        version: 5.2.0(vite@7.3.5(@types/node@24.13.1)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
       adm-zip:
         specifier: ^0.5.17
         version: 0.5.17
@@ -71,27 +59,6 @@ importers:
       electron-updater:
         specifier: ^6.8.9
         version: 6.8.9
-      highlight.js:
-        specifier: ^11.11.1
-        version: 11.11.1
-      katex:
-        specifier: ^0.19.1
-        version: 0.19.1
-      mermaid:
-        specifier: ^12.4.1
-        version: 12.4.1
-      react:
-        specifier: ^19.2.0
-        version: 19.2.7
-      react-dom:
-        specifier: ^19.2.0
-        version: 19.2.7(react@19.2.7)
-      thinking-orbs:
-        specifier: ^0.3.1
-        version: 0.3.1(react@19.2.7)
-      vite:
-        specifier: ^7.2.4
-        version: 7.3.5(@types/node@24.13.1)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)
       ws:
         specifier: ^8.21.0
         version: 8.21.0
@@ -102,6 +69,15 @@ importers:
       '@electron/asar':
         specifier: 3.4.1
         version: 3.4.1
+      '@openuidev/react-lang':
+        specifier: 1.0.0
+        version: 1.0.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(zod@4.4.3)
+      '@peer-agent/i18n':
+        specifier: workspace:*
+        version: link:../../packages/i18n
+      '@peer-agent/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
       '@tailwindcss/vite':
         specifier: ^4.3.0
         version: 4.3.0(vite@7.3.5(@types/node@24.13.1)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
@@ -111,6 +87,9 @@ importers:
       '@types/react-dom':
         specifier: ^19.2.3
         version: 19.2.3(@types/react@19.2.17)
+      '@vitejs/plugin-react':
+        specifier: ^5.1.0
+        version: 5.2.0(vite@7.3.5(@types/node@24.13.1)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
       concurrently:
         specifier: ^9.2.1
         version: 9.2.1
@@ -126,15 +105,36 @@ importers:
       fast-check:
         specifier: 4.3.0
         version: 4.3.0
+      highlight.js:
+        specifier: ^11.11.1
+        version: 11.11.1
+      katex:
+        specifier: ^0.19.1
+        version: 0.19.1
+      mermaid:
+        specifier: ^12.4.1
+        version: 12.4.1
       playwright-core:
         specifier: ^1.55.0
         version: 1.62.1
+      react:
+        specifier: ^19.2.0
+        version: 19.2.7
+      react-dom:
+        specifier: ^19.2.0
+        version: 19.2.7(react@19.2.7)
       tailwindcss:
         specifier: ^4.3.0
         version: 4.3.0
+      thinking-orbs:
+        specifier: ^0.3.1
+        version: 0.3.1(react@19.2.7)
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
+      vite:
+        specifier: ^7.2.4
+        version: 7.3.5(@types/node@24.13.1)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)
       wait-on:
         specifier: ^9.0.3
         version: 9.0.10
