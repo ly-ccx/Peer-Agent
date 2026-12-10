@@ -335,6 +335,16 @@ impl MatterService {
     }
 
     pub fn get(&self, scope: &str, id: &str, page: &DetailPage) -> Result<Value> {
+        self.get_detail(scope, id, page, false)
+    }
+
+    pub(super) fn get_detail(
+        &self,
+        scope: &str,
+        id: &str,
+        page: &DetailPage,
+        include_active_run: bool,
+    ) -> Result<Value> {
         if !is_valid_workspace_id(scope) {
             return Err(invalid());
         }
@@ -408,12 +418,65 @@ impl MatterService {
             let open_events = read.open_collaboration_events(&id)?;
             self.project_document(&mut doc, &runs, &open_events)?;
             attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
-            Ok(json!({
+            let active_run = if include_active_run {
+                if matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
+                    doc["activeRunId"] = Value::Null;
+                }
+                if let Some(active_id) = doc["activeRunId"].as_str() {
+                    self.active_run_for_tool(read, scope, &id, active_id, &mut runs)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut detail = json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
                 "activityPage":activity_page,
-            }))
+            });
+            if include_active_run {
+                detail["activeRun"] = json!(active_run);
+            }
+            Ok(detail)
         })
+    }
+
+    fn active_run_for_tool(
+        &self,
+        read: &MatterRead<'_>,
+        scope: &str,
+        id: &str,
+        active_id: &str,
+        runs: &mut [Value],
+    ) -> Result<Option<Value>> {
+        if let Some(run) = runs.iter().find(|run| {
+            run["sessionId"].as_str() == Some(active_id) || run["runId"].as_str() == Some(active_id)
+        }) {
+            return Ok(Some(summarize_run(run)));
+        }
+        // Legacy file-backed runs stored the session identity in SQLite and the
+        // shared Run identity in the managed metadata.
+        let meta = self.meta(id, active_id);
+        let legacy_session = (meta["runId"].as_str() == Some(active_id))
+            .then(|| meta["sessionId"].as_str())
+            .flatten();
+        let Some(mut run) = read.run_by_identity(id, active_id, legacy_session)? else {
+            return Ok(None);
+        };
+        if run["runId"].is_null()
+            && legacy_session.is_some_and(|session| run["sessionId"].as_str() == Some(session))
+        {
+            run["runId"] = json!(active_id);
+            if let Some(latest) = runs
+                .iter_mut()
+                .find(|row| row["sessionId"] == run["sessionId"] && row["runId"].is_null())
+            {
+                latest["runId"] = json!(active_id);
+            }
+        }
+        project_run_host_status(&self.home, scope, &mut run);
+        Ok(Some(summarize_run(&run)))
     }
 
     fn read_activity_page(

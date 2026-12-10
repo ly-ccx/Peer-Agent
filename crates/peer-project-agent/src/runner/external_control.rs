@@ -108,7 +108,7 @@ impl CapabilityProvider for ExternalControlProvider {
     fn prepare(
         &mut self,
         capability: &str,
-        args: Value,
+        mut args: Value,
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
@@ -135,13 +135,13 @@ impl CapabilityProvider for ExternalControlProvider {
             let mut providers = ProviderRegistry::for_project_agent();
             let allow = ["local.file.read".to_owned()];
             let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
-            return providers.prepare(
-                &projection,
-                "read_file",
-                json!({"path":relative}),
-                workspace,
-                home,
-            );
+            let mut read_args = json!({"path": relative});
+            for (key, alias) in [("start_line", "startLine"), ("end_line", "endLine")] {
+                if let Some(line) = args.get(key).or_else(|| args.get(alias)) {
+                    read_args[key] = line.clone();
+                }
+            }
+            return providers.prepare(&projection, "read_file", read_args, workspace, home);
         }
         if matches!(
             capability,
@@ -174,6 +174,7 @@ impl CapabilityProvider for ExternalControlProvider {
                 Effect::MatterList
             }
             MATTER_READ => {
+                crate::matter::normalize_matter_read_offsets(&mut args);
                 if matches!(self.role, HarnessRole::Direct) {
                     if args["matterId"]
                         .as_str()
@@ -641,12 +642,9 @@ impl ControlEffect {
                         .map_err(|error| ProjectError::code(error_code(&error)))?;
                     let mut args = self.args.clone();
                     args["matterId"] = json!(matter_id);
-                    let mut value = service
+                    service
                         .matter_read(workspace, &args)
-                        .map_err(|error| ProjectError::code(error_code(&error)))?;
-                    // Keep the existing MCP latestRun key without fetching the full detail again.
-                    value["latestRun"] = list_run_summary(value["activeRun"].clone());
-                    Ok(value)
+                        .map_err(|error| ProjectError::code(error_code(&error)))
                 } else {
                     let matter = self.bound()?;
                     service
@@ -771,16 +769,7 @@ pub(super) fn project_control_output(call: &ControlCall, mut output: Value) -> V
     }
     match call {
         ControlCall::MatterRead { after_seq, .. } => trim_matter_read(output, *after_seq),
-        ControlCall::WorkspaceRead { .. } => {
-            let content = std::mem::take(&mut output["content"]);
-            output["contentTruncated"] = json!(true);
-            let budget = CONTROL_OUTPUT_BYTES.saturating_sub(output.to_string().len());
-            output["content"] = json!(bounded_json_text(
-                content.as_str().unwrap_or_default(),
-                budget
-            ));
-            output
-        }
+        ControlCall::WorkspaceRead { .. } => trim_workspace_read(output),
         ControlCall::MatterList { .. } => {
             let groups = ["needsYou", "active", "closed"].map(|key| {
                 let rows = output.get_mut(key).and_then(|rows| rows.as_array_mut());
@@ -822,6 +811,50 @@ pub(super) fn project_control_output(call: &ControlCall, mut output: Value) -> V
     }
 }
 
+fn trim_workspace_read(mut output: Value) -> Value {
+    let content = std::mem::take(&mut output["content"]);
+    let text = content.as_str().unwrap_or_default();
+    let start = output["start_line"].as_u64().unwrap_or(1);
+    output["contentTruncated"] = json!(true);
+    output["readHint"] = json!(
+        "A line exceeds the response budget. Its remaining bytes cannot be read by line range. Use start_line and end_line to read later lines."
+    );
+    // Reserve room for the continuation and either hint before picking the prefix.
+    output["nextStartLine"] = json!(start + text.len() as u64);
+    let budget = CONTROL_OUTPUT_BYTES.saturating_sub(output.to_string().len());
+    let prefix = bounded_json_text(text, budget);
+    // Include a delimiter immediately after the prefix when the complete line fits.
+    let scan = &text.as_bytes()[..text.len().min(prefix.len() + 1)];
+    let (page, lines, more_lines) =
+        if let Some(newline) = scan.iter().rposition(|&byte| byte == b'\n') {
+            output["readHint"] =
+                json!("Pass nextStartLine as start_line and use end_line to bound the next page.");
+            let end = newline + 1;
+            let lines = scan[..end].iter().filter(|&&byte| byte == b'\n').count() as u64;
+            (&prefix[..prefix.len().min(end)], lines, end < text.len())
+        } else {
+            (prefix, 1, text.split_terminator('\n').nth(1).is_some())
+        };
+    let next = start + lines;
+    if let Some(last) = output.get_mut("end_line") {
+        *last = json!(next - 1);
+    }
+    if more_lines
+        || output["total_lines"]
+            .as_u64()
+            .is_some_and(|total| next <= total)
+    {
+        output["nextStartLine"] = json!(next);
+    } else {
+        output
+            .as_object_mut()
+            .expect("workspace read object")
+            .remove("nextStartLine");
+    }
+    output["content"] = json!(page);
+    output
+}
+
 fn trim_matter_read(mut output: Value, after_seq: i64) -> Value {
     let mut events = output["events"]
         .as_array_mut()
@@ -841,6 +874,8 @@ fn trim_matter_read(mut output: Value, after_seq: i64) -> Value {
                 "lifecycleState",
                 "status",
                 "activeRunId",
+                "activeRun",
+                "latestRun",
                 "runId",
                 "latestSeq",
                 "reportContent",
@@ -1072,6 +1107,33 @@ mod tests {
         run(&["add", "note.txt"]);
         run(&["commit", "-m", "edit"]);
         (dir, base.trim().to_owned())
+    }
+
+    #[test]
+    fn workspace_read_reports_an_oversized_line_and_advances_to_the_next_line() {
+        let oversized = "中文".repeat(CONTROL_OUTPUT_BYTES);
+        let output = trim_workspace_read(json!({
+            "content": format!("{oversized}\nLater line."),
+            "start_line": 10,
+            "end_line": 11,
+            "total_lines": 11,
+        }));
+        assert_eq!(output["contentTruncated"], true);
+        assert_eq!(output["end_line"], 10);
+        assert_eq!(output["nextStartLine"], 11);
+        assert!(
+            output["readHint"]
+                .as_str()
+                .unwrap()
+                .contains("remaining bytes")
+        );
+        let prefix = output["content"].as_str().unwrap();
+        assert!(!prefix.is_empty() && oversized.starts_with(prefix));
+        assert!(output.to_string().len() <= CONTROL_OUTPUT_BYTES);
+
+        let only_line = trim_workspace_read(json!({"content": format!("{oversized}\n")}));
+        assert_eq!(only_line["contentTruncated"], true);
+        assert!(only_line.get("nextStartLine").is_none());
     }
 
     #[test]
@@ -1794,11 +1856,12 @@ mod tests {
             )
             .unwrap();
         let long_report = format!(
-            "{}🦀中文{}\n",
+            "{}🦀中文{}🦀",
             "r".repeat(16 * 1024 - 2),
             "后续".repeat(960)
         );
-        let long_spec = "Specification line.\n".repeat(900);
+        let long_spec = format!("{}🦀", "Specification line.\n".repeat(900));
+        let spec_bytes = format!("# Paged delivery\n\nRead both artifacts.\n\n{long_spec}").len();
         let long = service
             .matter_dispatch(
                 &ws_a.workspace_id,
@@ -1843,7 +1906,21 @@ mod tests {
                 "outcome":"cancelled","summary":"Close for the list."}),
         ).unwrap();
         let workspace_file = "Workspace text line.\n".repeat(500);
-        std::fs::write(repo_a.path().join("large-read.txt"), &workspace_file).unwrap();
+        std::fs::write(repo_a.path().join("whole-read.txt"), &workspace_file).unwrap();
+        let mut large_file: String = (1..1200)
+            .map(|line| format!("row {line:04} {}\n", "Quoted \"中文\" text. ".repeat(2)))
+            .collect();
+        let canary = "row 1200 MCP_WORKSPACE_READ_EOF_CANARY";
+        large_file.push_str(canary);
+        assert!(large_file.len() > 60 * 1024);
+        std::fs::write(repo_a.path().join("large-read.txt"), &large_file).unwrap();
+        std::fs::write(repo_a.path().join(".env"), "SENSITIVE_FILE_CANARY").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            repo_a.path().join("whole-read.txt"),
+            repo_a.path().join("linked-read.txt"),
+        )
+        .unwrap();
 
         let allowed_tools: BTreeSet<ControlTool> = [
             ControlTool::WorkspaceRead,
@@ -1995,7 +2072,9 @@ mod tests {
         let parse_tool_payload = |response: &Value| -> Value {
             let text = response["result"]["content"][0]["text"]
                 .as_str()
-                .expect("MCP tool response must contain text content");
+                .unwrap_or_else(|| {
+                    panic!("MCP tool response must contain text content: {response}")
+                });
             assert!(text.len() <= MAX_CONTROL_RESULT_BYTES);
             assert!(!text.contains("local_tool_result_ref"));
             assert!(!text.contains("read_tool_result"));
@@ -2141,8 +2220,58 @@ mod tests {
                         assert_eq!(archived_output(&read_env)["reportContent"], ready_report);
                     }
                 }
-                let file = mcp_rpc("tools/call", json!({"name":"workspace_read","arguments":{"path":"large-read.txt"}})).await;
+                let workspace_read = |arguments| mcp_rpc("tools/call", json!({"name":"workspace_read","arguments":arguments}));
+                let file = workspace_read(json!({"path":"whole-read.txt"})).await;
                 assert_eq!(parse_tool_payload(&file)["output"]["content"], workspace_file);
+                let file = workspace_read(json!({"path":"whole-read.txt","end_line":2})).await;
+                let head = &parse_tool_payload(&file)["output"];
+                assert_eq!(head["start_line"], 1);
+                assert_eq!(head["end_line"], 2);
+                assert_eq!(head["content"], "1\tWorkspace text line.\n2\tWorkspace text line.");
+
+                let file = workspace_read(json!({"path":"large-read.txt"})).await;
+                let file = parse_tool_payload(&file);
+                let first_file = &file["output"];
+                assert!(file["evidenceRef"].is_string());
+                assert_eq!(first_file["contentTruncated"], true);
+                let hint = first_file["readHint"].as_str().unwrap();
+                assert!(hint.contains("start_line") && hint.contains("end_line"));
+                let first_content = first_file["content"].as_str().unwrap();
+                assert!(first_content.ends_with('\n'));
+                assert!(large_file.starts_with(first_content));
+                let next_line = first_file["nextStartLine"].as_u64().unwrap();
+                assert_eq!(next_line, first_content.lines().count() as u64 + 1);
+                assert!(next_line < 1200);
+
+                let tail = workspace_read(json!({"path":"large-read.txt","start_line":next_line,"end_line":1200})).await;
+                let tail = &parse_tool_payload(&tail)["output"];
+                assert!(tail["contentTruncated"].is_null());
+                assert_eq!(tail["start_line"], next_line);
+                assert_eq!(tail["end_line"], 1200);
+                assert_eq!(tail["total_lines"], 1200);
+                let tail_content = tail["content"].as_str().unwrap();
+                assert!(tail_content.starts_with(&format!("{next_line:>4}\trow {next_line:04} ")));
+                assert!(tail_content.ends_with(&format!("1200\t{canary}")));
+                let raw_tail = tail_content.lines().map(|row| row.split_once('\t').unwrap().1).collect::<Vec<_>>().join("\n");
+                assert_eq!(format!("{first_content}{raw_tail}"), large_file);
+
+                let ranged = workspace_read(json!({"path":"large-read.txt","start_line":100})).await;
+                let ranged = &parse_tool_payload(&ranged)["output"];
+                assert_eq!(ranged["contentTruncated"], true);
+                let next_line = 100 + ranged["content"].as_str().unwrap().lines().count() as u64;
+                assert_eq!(ranged["nextStartLine"], next_line);
+                assert_eq!(ranged["end_line"], next_line - 1);
+
+                let outside = workspace_read(json!({"path":"../secret","start_line":1,"end_line":1})).await;
+                assert_eq!(outside["error"]["message"], "RESOURCE_DENIED");
+                let protected = workspace_read(json!({"path":".env","start_line":1,"end_line":1})).await;
+                assert_eq!(protected["error"]["message"], "RESOURCE_DENIED");
+                assert!(!protected.to_string().contains("SENSITIVE_FILE_CANARY"));
+                #[cfg(unix)]
+                {
+                    let linked = workspace_read(json!({"path":"linked-read.txt","start_line":1,"end_line":1})).await;
+                    assert_eq!(linked["error"]["message"], "HOST_DENIED", "{linked}");
+                }
 
                 let page = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
                     "matter_id":long_id,"include_report":true,"report_offset":0,"include_spec":true,"limit":200}})).await;
@@ -2176,6 +2305,25 @@ mod tests {
                 let join = |key: &str| [first[key].as_str().unwrap(), second[key].as_str().unwrap()].concat();
                 assert_eq!(join("reportContent").as_bytes(), long_report.as_bytes());
                 assert_eq!(join("specContent"), format!("# Paged delivery\n\nRead both artifacts.\n\n{long_spec}"));
+
+                let offset_read = |report_offset, spec_offset| mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
+                    "matter_id":long_id,"include_report":true,"include_spec":true,"limit":1,"report_offset":report_offset,"spec_offset":spec_offset}}));
+                let aligned = offset_read(16 * 1024 - 1, spec_bytes as u64 - 3).await;
+                let aligned = &parse_tool_payload(&aligned)["output"];
+                assert_eq!(aligned["reportOffset"], 16 * 1024 + 2);
+                assert!(aligned["reportContent"].as_str().unwrap().starts_with("中文"));
+                assert_eq!(aligned["specOffset"], spec_bytes);
+                assert_eq!(aligned["specContent"], "");
+                assert_eq!(aligned["specTruncated"], false);
+                assert_eq!(aligned["specNextOffset"], Value::Null);
+                let eof = offset_read(999999, u64::MAX).await;
+                let eof = &parse_tool_payload(&eof)["output"];
+                for (kind, bytes) in [("report", long_report.len()), ("spec", spec_bytes)] {
+                    assert_eq!(eof[format!("{kind}Offset")], bytes);
+                    assert_eq!(eof[format!("{kind}Content")], "");
+                    assert_eq!(eof[format!("{kind}Truncated")], false);
+                    assert_eq!(eof[format!("{kind}NextOffset")], Value::Null);
+                }
 
                 for offset in [json!(-1), json!(1.5), json!("0"), Value::Null] {
                     let invalid = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
@@ -2246,17 +2394,21 @@ mod tests {
                 let detail = service.get(&ws_a.workspace_id, &new_matter_id, &DetailPage::default()).unwrap();
                 let run = &detail["runs"][0];
                 let projected = &compact["activeRun"];
+                assert_eq!(compact["activeRunId"], new_run_id);
+                assert_eq!(projected, &compact["latestRun"]);
                 assert_eq!(projected["runId"], new_run_id);
                 assert_eq!(projected["sessionId"], new_run_id);
                 assert_eq!(projected["state"], run["state"]);
                 assert_eq!(projected["engine"], run["runtimeIdentity"]["manifestId"]);
                 assert_eq!(projected["model"], run["runtimeIdentity"]["model"]);
                 assert_eq!(projected["effort"], run["runtimeIdentity"]["effort"]);
+                assert_eq!(projected["worktreePath"], run["deliveryBinding"]["worktreePath"]);
+                assert_eq!(projected["branch"], run["deliveryBinding"]["branch"]);
                 assert!(run["runtimeIdentity"].is_object(), "{run}");
                 for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
                     assert!(projected.get(field).is_none(), "{projected}");
                 }
-                assert!(compact.to_string().len() < 2048, "{compact}");
+                assert!(compact.to_string().len() < 2560, "{compact}");
 
                 // 6. matter_post (revision_request) to the dispatched Matter by shorthand "2" (prompt #2).
                 let post_resp = mcp_rpc(
@@ -2487,8 +2639,9 @@ mod tests {
                 )
                 .await;
                 let read_cancelled_env = parse_tool_payload(&read_cancelled);
-                assert!(
-                    read_cancelled_env["output"]["activeRunId"].is_null(),
+                assert_eq!(read_cancelled_env["output"].get("activeRun"), Some(&Value::Null));
+                assert_eq!(
+                    read_cancelled_env["output"].get("activeRunId"), Some(&Value::Null),
                     "matter_cancel(scope=matter) must clear activeRunId: {read_cancelled_env:?}"
                 );
                 assert_eq!(

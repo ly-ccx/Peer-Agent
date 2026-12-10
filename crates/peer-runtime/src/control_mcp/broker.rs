@@ -19,8 +19,19 @@ pub(crate) fn control_model_call(
         }
     };
     Ok(match call {
-        ControlCall::WorkspaceRead { path } => {
-            ("peer_control_workspace_read", json!({"path": path}))
+        ControlCall::WorkspaceRead {
+            path,
+            start_line,
+            end_line,
+        } => {
+            let mut arguments = json!({"path": path});
+            if let Some(start_line) = start_line {
+                arguments["start_line"] = json!(start_line);
+            }
+            if let Some(end_line) = end_line {
+                arguments["end_line"] = json!(end_line);
+            }
+            ("peer_control_workspace_read", arguments)
         }
         ControlCall::MemoryRead { query, scope } => (
             "peer_control_memory_read",
