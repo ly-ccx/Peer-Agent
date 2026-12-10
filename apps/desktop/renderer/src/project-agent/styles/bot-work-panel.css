@@ -50,8 +50,8 @@
 @container bot-work-layout (width >= 740px) {
   .bot-work-primary {
     margin-right: 0;
-    transition: margin-right var(--work-panel-duration) var(--work-panel-ease),
-      opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    /* Snap margin-right in one layout frame; the floating panel slides on GPU transform/opacity. */
+    transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .bot-work-layout[data-work-panel-wide="true"][data-work-panel-open="true"] > .bot-work-primary {
     margin-right: calc(var(--work-panel-width) + 2 * var(--work-panel-gap));

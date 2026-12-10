@@ -2027,6 +2027,12 @@ const interactiveResultsApplication = createDesktopInteractiveApplication({ getR
   getNativeBinding: sender => resourceWindowController.interactiveBinding(sender), openWindow: (sender, reference) => resourceWindowController.open(sender, { resource: { kind: 'interactive', reference } }),
   prepareFeedback: resourceFeedbackPreparation.prepare, readDraft: request => projectAgentDirectory.readInputDraft?.(request),
 });
+const resourceEditProfiles = createBotProfileStore({ rootDir: dataHome });
+const resourceEditOwner = workspaceId => {
+  const profile = resourceEditProfiles.read(workspaceId);
+  return profile && (profile.status === 'active' || profile.status == null) && profile.agentConversationId ? { conversationId: profile.agentConversationId } : null;
+};
+
 const resourceWindowController = createResourceWindowController({
   BrowserWindow, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
   preloadPath: path.join(__dirname, '../preload/resource-window.cjs'),
@@ -2038,18 +2044,9 @@ const resourceWindowController = createResourceWindowController({
   nativeTheme,
   readHistory: () => settingsStore.getAll().resourceWindowReadingHistory,
   writeHistory: value => settingsStore.merge({ resourceWindowReadingHistory: value }),
-  getOwner: workspaceId => {
-    const item = projectAgentDirectory.listItems?.().find(value => value.workspaceId === workspaceId);
-    return item?.profile?.status === 'active' && item.profile.agentConversationId
-      ? { conversationId: item.profile.agentConversationId } : null;
-  },
+  // O(1) single-profile read instead of scanning every bot's messages/sessions/approvals via listItems().
+  getOwner: resourceEditOwner,
 });
-
-const resourceEditProfiles = createBotProfileStore({ rootDir: dataHome });
-const resourceEditOwner = workspaceId => {
-  const profile = resourceEditProfiles.read(workspaceId);
-  return profile && (profile.status === 'active' || profile.status == null) && profile.agentConversationId ? { conversationId: profile.agentConversationId } : null;
-};
 const resourceEditStorage = createResourceEditStorage({ rootDir: path.join(dataHome, 'project-runtime') });
 const resourceEditSources = createResourceEditSources({ fileAccess: fileAccessApplicationService, resourceWindows: resourceWindowController,
   getRole: sender => trustedWindowRegistry.getRole(sender), getOwner: resourceEditOwner });
@@ -4167,9 +4164,7 @@ async function startDesktopAffordances() {
     console.warn('[appshot] failed to clear persisted appshot shortcut:', err?.message ?? err);
   }
 
-  // Appshots T3.1: absorb the one-time window-list binary compile + first-exec
-  // security scan at startup (still useful for settings-test capture latency).
-  void appshotService.warmup();
+  // Appshot shortcut was retired (user decision 2026-07-30); skip eager swiftc warmup at startup.
 
   // 自动更新：通道按「设置项优先，回退版本号语义」解析（beta / stable）。
   // 渲染层负责表达（版本徽标红点 / 摘要弹窗 / 进度条），事件经 updater:event 广播。

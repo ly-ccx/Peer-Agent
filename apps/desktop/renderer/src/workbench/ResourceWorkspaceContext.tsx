@@ -455,7 +455,11 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
   }, [ready, active, workbench.open, stableActions]);
-  return <ResourceFeedbackProvider recipient={ready && owner?.conversationId ? { workspaceId: owner.workspaceId, conversationId: owner.conversationId } : null}><FlagStoreContext.Provider value={flagStore}><ActionsContext.Provider value={stableActions}><Context.Provider value={adapter}>
+  const feedbackRecipient = useMemo(
+    () => (ready && owner?.workspaceId && owner?.conversationId ? { workspaceId: owner.workspaceId, conversationId: owner.conversationId } : null),
+    [ready, owner?.workspaceId, owner?.conversationId],
+  );
+  return <ResourceFeedbackProvider recipient={feedbackRecipient}><FlagStoreContext.Provider value={flagStore}><ActionsContext.Provider value={stableActions}><Context.Provider value={adapter}>
     <div ref={bindLayout} className="bot-resource-layout" data-resource-motion={motionAllowed ? 'true' : 'false'} onFocusCapture={event => {
       // React portals bubble through their source tree. Determine the visible
       // reading area from the physical DOM, including embedded Bot details.

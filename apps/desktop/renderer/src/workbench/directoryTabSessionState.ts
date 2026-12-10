@@ -71,7 +71,8 @@ export function normalizeDirectoryTabState(raw: unknown): DirectoryTabState {
   const ids = new Set<string>();
   const keys = new Set<string>();
   const tabs: DirectoryTabSession[] = [];
-  for (const item of (Array.isArray(value.tabs) ? value.tabs : []).slice(0, MAX_TABS)) {
+  for (const item of Array.isArray(value.tabs) ? value.tabs : []) {
+    if (tabs.length >= MAX_TABS) break;
     const tab = normalizeDirectoryTab(item);
     if (!tab || ids.has(tab.id)) continue;
     const key = directoryTabKey(tab);
@@ -97,8 +98,11 @@ export function openDirectoryTabState(session: DirectoryTabState, tab: Directory
   const key = directoryTabKey(tab);
   const index = session.tabs.findIndex(candidate => directoryTabKey(candidate) === key);
   if (index < 0) {
-    const tabs = [...session.tabs, tab].slice(-MAX_TABS);
-    return { tabs, activeTabId: tab.id };
+    // Prevent duplicate tab.id if caller reused an existing ID for a different reference.
+    const usedIds = new Set(session.tabs.map(candidate => candidate.id));
+    const uniqueTab = usedIds.has(tab.id) ? { ...tab, id: createDirectoryTabId() } : tab;
+    const tabs = [...session.tabs, uniqueTab].slice(-MAX_TABS);
+    return { tabs, activeTabId: uniqueTab.id };
   }
   const current = session.tabs[index]!;
   const tabs = current.reference === tab.reference || JSON.stringify(current.reference) === JSON.stringify(tab.reference)
@@ -121,15 +125,19 @@ export function closeDirectoryTabState(session: DirectoryTabState, tabId: string
   return { tabs, activeTabId: tabs[Math.min(index, tabs.length - 1)]!.id };
 }
 
-/** Tab-internal navigation (breadcrumbs, source switch) rewrites only the active tab's reference. */
+/** Tab-internal navigation (breadcrumbs, source switch) rewrites only the active tab's reference.
+ * If another tab already owns the destination key, deduplicate by activating it so persisted state
+ * stays idempotent under normalizeDirectoryTabState. */
 export function updateDirectoryTabReference(session: DirectoryTabState, tabId: string, reference: BotDirectoryReference): DirectoryTabState {
-  let changed = false;
-  const tabs = session.tabs.map(tab => {
-    if (tab.id !== tabId) return tab;
-    const next = { ...tab, reference };
-    if (JSON.stringify(next.reference) === JSON.stringify(tab.reference)) return tab;
-    changed = true;
-    return next;
-  });
-  return changed ? { ...session, tabs } : session;
+  const target = session.tabs.find(tab => tab.id === tabId);
+  if (!target) return session;
+  const nextKey = directoryTabKey({ reference });
+  const existing = session.tabs.find(tab => tab.id !== tabId && directoryTabKey(tab) === nextKey);
+  if (existing) {
+    const tabs = session.tabs.filter(tab => tab.id !== tabId);
+    return { tabs, activeTabId: session.activeTabId === tabId ? existing.id : session.activeTabId };
+  }
+  if (JSON.stringify(target.reference) === JSON.stringify(reference)) return session;
+  const tabs = session.tabs.map(tab => (tab.id === tabId ? { ...tab, reference } : tab));
+  return { ...session, tabs };
 }

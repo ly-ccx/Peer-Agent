@@ -1061,23 +1061,39 @@ fn query_rows(
 }
 
 fn linked_turns(db: &Connection, messages: &[Value]) -> Result<HashMap<String, Value>, StoreError> {
-    let mut turns = HashMap::new();
-    let mut stmt = db
-        .prepare("SELECT payload FROM turns WHERE id=?1")
-        .map_err(invalid)?;
+    let mut unique_ids: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for id in messages
         .iter()
         .filter_map(|message| message["turnId"].as_str())
     {
-        if turns.contains_key(id) {
-            continue;
+        if seen.insert(id) {
+            unique_ids.push(id);
         }
-        let row = stmt
-            .query_row([id], |r| r.get::<_, String>(0))
-            .optional()
+    }
+    let mut turns = HashMap::with_capacity(unique_ids.len());
+    if unique_ids.is_empty() {
+        return Ok(turns);
+    }
+    // Batch SELECT IN chunks (well below SQLite's 999-param limit) to replace N+1 queries with 1 query.
+    for chunk in unique_ids.chunks(500) {
+        let mut sql = String::from("SELECT id, payload FROM turns WHERE id IN (");
+        for i in 0..chunk.len() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+        let mut stmt = db.prepare(&sql).map_err(invalid)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(invalid)?;
-        if let Some(raw) = row {
-            turns.insert(id.to_owned(), decode(&raw)?);
+        for row in rows {
+            let (id, raw) = row.map_err(invalid)?;
+            turns.insert(id, decode(&raw)?);
         }
     }
     Ok(turns)
@@ -1983,5 +1999,42 @@ mod tests {
                 .iter()
                 .any(|message| message["id"] == "input-1")
         );
+    }
+
+    #[test]
+    fn linked_turns_batches_across_chunk_boundary() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        db.execute_batch("CREATE TABLE turns (id TEXT PRIMARY KEY, payload TEXT NOT NULL);")
+            .expect("schema");
+        let total = 650usize;
+        {
+            let mut stmt = db
+                .prepare("INSERT INTO turns (id, payload) VALUES (?1, ?2)")
+                .expect("prepare");
+            for i in 0..total {
+                let id = format!("turn-{i}");
+                let payload = serde_json::json!({ "id": id, "seq": i }).to_string();
+                stmt.execute(rusqlite::params![id, payload])
+                    .expect("insert");
+            }
+        }
+        // Empty input returns empty map without querying.
+        assert!(linked_turns(&db, &[]).expect("empty").is_empty());
+
+        // Include duplicates, missing IDs, and >500 unique IDs to exercise multi-chunk IN (...) batching.
+        let mut messages: Vec<Value> = (0..total)
+            .map(|i| serde_json::json!({ "id": format!("msg-{i}"), "turnId": format!("turn-{i}") }))
+            .collect();
+        messages.push(serde_json::json!({ "id": "dup", "turnId": "turn-0" }));
+        messages.push(serde_json::json!({ "id": "missing", "turnId": "turn-missing" }));
+        messages.push(serde_json::json!({ "id": "no-turn" }));
+
+        let resolved = linked_turns(&db, &messages).expect("batched linked_turns");
+        assert_eq!(resolved.len(), total);
+        for i in [0usize, 1, 499, 500, 501, total - 1] {
+            let key = format!("turn-{i}");
+            assert_eq!(resolved[&key]["seq"], i);
+        }
+        assert!(!resolved.contains_key("turn-missing"));
     }
 }

@@ -7,11 +7,11 @@ import { BotDocumentPreview } from '../conversation/BotDocumentPreview';
 import { useMotionSettled } from '../../app/hooks/useMotionSettled';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotProfile, RuntimeBinding } from '@peer-agent/protocol';
-import { useCallback, useEffect, useState, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useState, useRef, type RefObject } from 'react';
 import { collectFocusable, focusWithoutScroll } from '../../app/hooks/focusScope';
 import { useBotDrawerFocus } from './useBotDrawerFocus';
 import { Drawer } from '../../app/components/Drawer';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceActions } from '../../workbench/ResourceWorkspaceContext';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { watchVisualMotion } from '../../app/state/visualMotion';
 import { botSwitchViewCache } from '../state/botSwitchViewCache';
@@ -101,7 +101,8 @@ export function BotProfileDrawer({
 }) {
   const detailTitle = inspect ? i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess') : profile.displayName;
   const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect);
-  const resources = useResourceWorkspace();
+  // Subscribe only to stable actions so opening/closing the right resource pane never re-renders the drawer.
+  const resources = useResourceWorkspaceActions();
   const independent = !!resources && !inspect;
   const embedded = !!workspace;
   const visible = memory.open && (!embedded || workspace.detailsVisible);
@@ -297,7 +298,17 @@ export function BotProfileDrawer({
     }
   };
 
-  if (!embedded && !independent && (layout === 'cover' ? !memory.open : dockPhase === 'off')) return null;
+  const onRevealFolder = useCallback(() => {
+    if (path) void clientApi.openPath(path, path, { mode: 'reveal', target: 'self' });
+  }, [path]);
+  const folderProp = useMemo(
+    () => ({ path, pathExists, rebinding, feedback: rebindFeedback, onRebind: handleRebindFolder, onReveal: onRevealFolder }),
+    // handleRebindFolder captures current state; re-create only when folder state changes
+    [path, pathExists, rebinding, rebindFeedback, onRevealFolder],
+  );
+
+  // When the profile drawer is fully closed (off), never render heavy settings/objectives/policy tabs.
+  if (!embedded && (layout === 'cover' ? !memory.open : dockPhase === 'off')) return null;
 
   const utilityTitle = memory.tab === 'watch' ? i18n.t('projectAgent.drawer.watchDetail')
     : memory.tab === 'timeline' ? i18n.t('projectAgent.drawer.leaseTimeline') : null;
@@ -390,8 +401,7 @@ export function BotProfileDrawer({
         <BotSettingsTab workspaceId={workspaceId} profile={profile} activeRuntimeBinding={activeRuntimeBinding} i18n={i18n}
           onProfile={onProfile} onDeleted={onDeleted} onOpenSettings={onOpenSettings}
           responsibility={responsibility.value || undefined}
-          folder={{ path, pathExists, rebinding, feedback: rebindFeedback, onRebind: handleRebindFolder,
-            onReveal: () => { if (path) void clientApi.openPath(path, path, { mode: 'reveal', target: 'self' }); } }} />
+          folder={folderProp} />
       ) : null}
       </div> : null}
       </div>

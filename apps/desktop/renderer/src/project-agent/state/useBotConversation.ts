@@ -366,13 +366,15 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
       isImmediate: (event) => immediateActivity.has(event.phase),
       commit: (event) => {
         if (!active()) return;
+        // Commit into the retained switch-view cache once per animation frame
+        // instead of synchronously JSON.stringify + TextEncoder on every raw token.
+        slot?.begin('activity').commit(event);
         setActivity(current => mergeBotActivity(current, event, workspaceId));
       },
     });
     const offActivity = clientApi.onProjectAgentActivity(event => {
       if (!active() || event.workspaceId !== workspaceId || (slot?.conversationId && event.conversationId !== slot.conversationId)) return;
       activityEventRef.current += 1;
-      slot?.begin('activity').commit(event);
       activityBatch.push(event);
       if (['awaiting_permission', 'done', 'error', 'stopped', 'disposed'].includes(event.phase)) onChange({ workspaceIds: [workspaceId] });
     });

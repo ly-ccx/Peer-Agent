@@ -184,26 +184,17 @@ fn sync_read_model_index(
     let published = models_dir.join(&filename);
 
     {
+        // Private unpublished temp DB: build without journaling/per-statement fsync,
+        // create tables first, bulk-insert rows, then build all 12 indexes in one pass,
+        // and sync_all() once before atomic rename.
         let mut conn = Connection::open(&tmp_path).map_err(map_sql)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout=3000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;\
+            "PRAGMA busy_timeout=3000; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA locking_mode=EXCLUSIVE;\
             CREATE TABLE IF NOT EXISTS objects (bucket TEXT, id TEXT, value TEXT NOT NULL, PRIMARY KEY(bucket,id));\
             CREATE TABLE IF NOT EXISTS meta (id TEXT PRIMARY KEY, value TEXT NOT NULL);\
             CREATE TABLE IF NOT EXISTS observations (workId TEXT, id TEXT, PRIMARY KEY(workId,id));\
             CREATE TABLE IF NOT EXISTS dispatches (workId TEXT, attemptId TEXT, callId TEXT, value TEXT, PRIMARY KEY(workId,attemptId,callId));\
-            CREATE TABLE IF NOT EXISTS supervision_index (bucket TEXT NOT NULL,id TEXT NOT NULL,recipientConversationId TEXT,sessionId TEXT,workId TEXT,conversationId TEXT,parentConversationId TEXT,sequence INTEGER NOT NULL,pending INTEGER NOT NULL,PRIMARY KEY(bucket,id));\
-            CREATE INDEX IF NOT EXISTS supervision_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_workId ON supervision_index(bucket,workId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_workId ON supervision_index(bucket,workId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC);\
-            CREATE INDEX IF NOT EXISTS supervision_pending_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC) WHERE pending=1;\
-            CREATE INDEX IF NOT EXISTS supervision_work_conversation ON supervision_index(bucket,workId,conversationId,sequence DESC,id DESC);\
-            CREATE UNIQUE INDEX IF NOT EXISTS supervision_open_request ON supervision_index(sessionId) WHERE bucket='agentRequests' AND pending=1;",
+            CREATE TABLE IF NOT EXISTS supervision_index (bucket TEXT NOT NULL,id TEXT NOT NULL,recipientConversationId TEXT,sessionId TEXT,workId TEXT,conversationId TEXT,parentConversationId TEXT,sequence INTEGER NOT NULL,pending INTEGER NOT NULL,PRIMARY KEY(bucket,id));",
         )
         .map_err(map_sql)?;
 
@@ -338,6 +329,25 @@ fn sync_read_model_index(
             }
         }
         tx.commit().map_err(map_sql)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS supervision_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_recipientConversationId ON supervision_index(bucket,recipientConversationId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_sessionId ON supervision_index(bucket,sessionId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_workId ON supervision_index(bucket,workId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_workId ON supervision_index(bucket,workId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_conversationId ON supervision_index(bucket,conversationId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC);\
+            CREATE INDEX IF NOT EXISTS supervision_pending_parentConversationId ON supervision_index(bucket,parentConversationId,sequence DESC,id DESC) WHERE pending=1;\
+            CREATE INDEX IF NOT EXISTS supervision_work_conversation ON supervision_index(bucket,workId,conversationId,sequence DESC,id DESC);\
+            CREATE UNIQUE INDEX IF NOT EXISTS supervision_open_request ON supervision_index(sessionId) WHERE bucket='agentRequests' AND pending=1;",
+        )
+        .map_err(map_sql)?;
+    }
+
+    if let Ok(file) = fs::File::open(&tmp_path) {
+        file.sync_all().map_err(map_io)?;
     }
 
     if let Err(err) = fs::rename(&tmp_path, &published) {

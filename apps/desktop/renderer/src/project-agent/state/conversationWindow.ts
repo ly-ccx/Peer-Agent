@@ -83,13 +83,30 @@ function contentWeight(text: string): { chars: number; heavyCodeBlocks: number; 
   return { chars: text.length, heavyCodeBlocks, largeTables };
 }
 
+interface RowContentWeight {
+  readonly chars: number;
+  readonly heavyCodeBlocks: number;
+  readonly largeTables: number;
+}
+
+const rowWeightCache = new WeakMap<object, { readonly text: string; readonly weight: RowContentWeight }>();
+
+function cachedRowWeight(row: ConversationDisplayRow | BotReplyRow): RowContentWeight {
+  const text = conversationRowText(row);
+  const cached = rowWeightCache.get(row);
+  if (cached && cached.text === text) return cached.weight;
+  const weight = contentWeight(text);
+  rowWeightCache.set(row, { text, weight });
+  return weight;
+}
+
 /** Light threads stay fully mounted. Heavy text, code, or tables open the window early. */
 export function measureConversationContentWeight(rows: readonly (ConversationDisplayRow | BotReplyRow)[]) {
   let chars = 0;
   let heavyCodeBlocks = 0;
   let largeTables = 0;
   for (const row of rows) {
-    const weight = contentWeight(conversationRowText(row));
+    const weight = cachedRowWeight(row);
     chars += weight.chars;
     heavyCodeBlocks += weight.heavyCodeBlocks;
     largeTables += weight.largeTables;
@@ -98,8 +115,16 @@ export function measureConversationContentWeight(rows: readonly (ConversationDis
 }
 
 export function conversationVirtualizeAfter(rows: readonly (ConversationDisplayRow | BotReplyRow)[]): number {
-  const weight = measureConversationContentWeight(rows);
-  if (weight.chars > CONVERSATION_HEAVY_CHAR_LIMIT || weight.heavyCodeBlocks >= 2 || weight.largeTables >= 2) return 0;
+  let chars = 0;
+  let heavyCodeBlocks = 0;
+  let largeTables = 0;
+  for (const row of rows) {
+    const weight = cachedRowWeight(row);
+    chars += weight.chars;
+    heavyCodeBlocks += weight.heavyCodeBlocks;
+    largeTables += weight.largeTables;
+    if (chars > CONVERSATION_HEAVY_CHAR_LIMIT || heavyCodeBlocks >= 2 || largeTables >= 2) return 0;
+  }
   return CONVERSATION_LIGHT_ROW_LIMIT;
 }
 
@@ -115,8 +140,10 @@ export function conversationViewport(offsets: readonly number[], top: number, he
   if (count <= virtualizeAfter) return { start: 0, end: count, before: 0, after: 0 };
   const first = conversationRowAt(offsets, Math.max(0, top));
   const last = conversationRowAt(offsets, Math.max(0, top) + height);
-  const start = Math.max(0, first - overscan);
+  let start = Math.max(0, first - overscan);
   const end = Math.min(count, Math.max(start + minRows, last + overscan + 1));
+  // Preserve the minRows floor even when scrolled all the way to the bottom of the thread.
+  if (end - start < minRows && start > 0) start = Math.max(0, end - minRows);
   return { start, end, before: offsets[start]!, after: offsets[count]! - offsets[end]! };
 }
 

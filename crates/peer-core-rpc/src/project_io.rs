@@ -78,7 +78,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             project_bot_read::handle_bot_list_obligation_grants,
         ),
         "project.bot.readConversation" => {
-            let latest = params["view"] == "interactions"
+            let interactive_view =
+                matches!(params["view"].as_str(), Some("interactions" | "cards"));
+            let latest = interactive_view
                 && [
                     "before",
                     "processFor",
@@ -254,9 +256,9 @@ pub(crate) struct ProjectIo {
 impl Default for ProjectIo {
     fn default() -> Self {
         Self {
-            interactive: Arc::new(Semaphore::new(3)),
-            background: Arc::new(Semaphore::new(2)),
-            writes: Arc::new(Semaphore::new(2)),
+            interactive: Arc::new(Semaphore::new(8)),
+            background: Arc::new(Semaphore::new(6)),
+            writes: Arc::new(Semaphore::new(4)),
             queued: [32, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
             write_keys: Mutex::default(),
             reads: Mutex::default(),

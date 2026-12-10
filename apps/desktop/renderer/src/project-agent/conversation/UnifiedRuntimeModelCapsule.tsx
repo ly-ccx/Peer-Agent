@@ -635,6 +635,6 @@ export function UnifiedRuntimeModelCapsule({
       </span> : null}
       <PeerIcon name="chevronDown" size={12} className="unified-runtime-chevron" />
     </button>
-    {createPortal(popover, document.body)}
+    {open ? createPortal(popover, document.body) : null}
   </div>;
 }

@@ -4,7 +4,9 @@
  */
 export const STREAMING_LINK_PREFIX = 'peer-stream-pending:';
 
-const FENCE_LINE = /^(```+|~~~+)([A-Za-z0-9_-]*)?\s*$/;
+// CommonMark info strings after ``` may contain spaces or symbols (e.g. `html canvas`, `c++`),
+// as long as a backtick fence info string does not contain backticks.
+const FENCE_LINE = /^(?:(```+)([^`]*)|(~~~+)(.*))$/;
 const RULE_LINE = /^(-{3,}|\*{3,}|_{3,})$/;
 
 function fenceMarker(token: string): string {
@@ -17,10 +19,13 @@ function hasUnclosedFence(text: string): boolean {
     const trimmed = line.trim();
     const match = trimmed.match(FENCE_LINE);
     if (!fence) {
-      if (match) fence = fenceMarker(match[1]);
+      if (match) fence = fenceMarker((match[1] ?? match[3])!);
       continue;
     }
-    if (trimmed.startsWith(fence)) fence = null;
+    const ch = fence[0]!;
+    if (trimmed.startsWith(fence) && trimmed.slice(fence.length).replace(new RegExp(`^${ch}*`), '').trim() === '') {
+      fence = null;
+    }
   }
   return fence !== null;
 }
@@ -44,7 +49,8 @@ function closeInlineCode(text: string): string {
   let codeLength = 0;
   let index = 0;
   while (index < text.length) {
-    if (text[index] === '\\') {
+    // In CommonMark, backslashes are literal inside inline code spans (e.g. `\` is closed!).
+    if (codeLength === 0 && text[index] === '\\') {
       index += 2;
       continue;
     }
@@ -73,7 +79,7 @@ function rewriteTrailingLink(text: string): string {
   let index = 0;
   while (index < text.length) {
     const char = text[index];
-    if (char === '\\') {
+    if (codeLength === 0 && char === '\\') {
       index += 2;
       continue;
     }
@@ -161,7 +167,7 @@ function closeEmphasis(text: string): string {
   let index = 0;
   while (index < text.length) {
     const char = text[index];
-    if (char === '\\') {
+    if (codeLength === 0 && char === '\\') {
       index += 2;
       continue;
     }

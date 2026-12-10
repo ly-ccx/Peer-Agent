@@ -272,8 +272,7 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
             .unwrap_or_else(conversation_runtime_error);
         if result["ok"] == true {
             ctx.project_host.emit_conversation_changed(workspace, None);
-            ctx.project_host
-                .emit_changed(vec![workspace.to_owned()]);
+            ctx.project_host.emit_changed(vec![workspace.to_owned()]);
         }
         return Ok(result);
     }

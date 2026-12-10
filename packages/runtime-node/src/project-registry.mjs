@@ -14,6 +14,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   writeFileSync,
   unlinkSync,
 } from 'node:fs';
@@ -143,18 +144,42 @@ export function createProjectRegistry({
     return dest;
   }
 
-  function readDoc() {
+  let cachedReadDoc = null;
+
+  function fileStatKey() {
+    if (!filePath) return null;
+    try {
+      const s = statSync(filePath);
+      return `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function readDoc({ allowCache = false } = {}) {
     if (!filePath) {
       if (!memory) memory = emptyDocument();
       return { doc: memory, dirty: false };
     }
-    if (!existsSync(filePath)) return { doc: emptyDocument(), dirty: false };
+    if (allowCache) {
+      const key = fileStatKey();
+      if (key && cachedReadDoc?.key === key) {
+        return { doc: { schemaVersion: 1, projects: cachedReadDoc.projects.map(copyEntry) }, dirty: false };
+      }
+    }
+    if (!existsSync(filePath)) {
+      cachedReadDoc = null;
+      return { doc: emptyDocument(), dirty: false };
+    }
     try {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
       const doc = validateDocument(parsed);
       if (!doc) throw new Error('invalid registry');
+      const key = fileStatKey();
+      if (key) cachedReadDoc = { key, projects: doc.projects.map(copyEntry) };
       return { doc, dirty: false };
     } catch (error) {
+      cachedReadDoc = null;
       if (error && error.code === 'ENOENT') return { doc: emptyDocument(), dirty: false };
       const projects = path.dirname(filePath);
       if (path.basename(projects) === 'projects') {
@@ -169,6 +194,7 @@ export function createProjectRegistry({
   }
 
   function writeDoc(doc, checkOwnership) {
+    cachedReadDoc = null;
     const payload = {
       schemaVersion: 1,
       projects: doc.projects.map((entry) => copyEntry(entry)),
@@ -179,6 +205,8 @@ export function createProjectRegistry({
       writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
       checkOwnership();
       renameSync(temporary, filePath);
+      const key = fileStatKey();
+      if (key) cachedReadDoc = { key, projects: payload.projects.map(copyEntry) };
     } finally {
       if (existsSync(temporary)) unlinkSync(temporary);
     }
@@ -311,12 +339,25 @@ export function createProjectRegistry({
 
   function diagnosticSnapshot() {
     if (!filePath) return (memory ?? emptyDocument()).projects.map(copyEntry);
+    const key = fileStatKey();
+    if (key && cachedReadDoc?.key === key) {
+      return cachedReadDoc.projects.map(copyEntry);
+    }
     let raw;
     try { raw = readFileSync(filePath, 'utf8'); }
-    catch (error) { if (error?.code === 'ENOENT') return []; throw new Error('REGISTRY_UNAVAILABLE'); }
+    catch (error) {
+      cachedReadDoc = null;
+      if (error?.code === 'ENOENT') return [];
+      throw new Error('REGISTRY_UNAVAILABLE');
+    }
     let doc;
     try { doc = validateDocument(JSON.parse(raw)); } catch { /* Fixed code, no path disclosure. */ }
-    if (!doc) throw new Error('CORRUPT_REGISTRY');
+    if (!doc) {
+      cachedReadDoc = null;
+      throw new Error('CORRUPT_REGISTRY');
+    }
+    const postKey = fileStatKey();
+    if (postKey) cachedReadDoc = { key: postKey, projects: doc.projects.map(copyEntry) };
     return doc.projects.map(copyEntry);
   }
 

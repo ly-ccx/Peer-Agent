@@ -20,7 +20,7 @@ export function createLeadingFrameBatch<T>(options: {
   readonly frameMs?: number;
   readonly isImmediate?: (value: T) => boolean;
 }) {
-  const now = options.now ?? (() => 0);
+  const now = options.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
   const frameMs = options.frameMs ?? DEFAULT_FRAME_MS;
   let frameId: number | null = null;
   let pending: T | undefined;

@@ -94,6 +94,7 @@ function withoutRetiredShortcutSettings(settings) {
 
 export function createSettingsStore({ settingsFile = pathOf('settings'), onChange = null } = {}) {
   let runtimePolicy;
+  let cachedAll;
   // The native policy writer uses the same mkdir lock for settings.json CAS.
   function withSettingsLock(run) {
     const lock = `${settingsFile}.lock`;
@@ -117,20 +118,41 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
       writeFileSync(stage, JSON.stringify(obj, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       renameSync(stage, settingsFile);
       runtimePolicy = undefined;
+      cachedAll = undefined;
     } finally {
       if (existsSync(stage)) unlinkSync(stage);
     }
   }
 
+  const registryFile = path.join(path.dirname(settingsFile), 'projects', 'registry.json');
+  function settingsCacheKey() {
+    const settingsRev = readFileRevision(settingsFile);
+    if (settingsRev === undefined) return undefined;
+    const registryRev = readFileRevision(registryFile) ?? 'missing';
+    return `${settingsRev}|${registryRev}`;
+  }
+
   function getAll() {
-    if (!existsSync(settingsFile)) return {};
+    const cacheKey = settingsCacheKey();
+    if (cacheKey === undefined) {
+      cachedAll = undefined;
+      return {};
+    }
+    if (cachedAll?.revision === cacheKey) {
+      return structuredClone(cachedAll.value);
+    }
     return withSettingsLock(() => {
       let stored;
       try { stored = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { return {}; }
       if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
       // Preserve invalid settings for Core diagnostics and explicit repair.
       if (!hasValidMemoryFields(stored)) return withoutRetiredShortcutSettings(stored);
-      return withoutRetiredShortcutSettings(loadMigratedSettings(settingsFile));
+      const migrated = withoutRetiredShortcutSettings(loadMigratedSettings(settingsFile));
+      const postKey = settingsCacheKey();
+      if (postKey !== undefined) {
+        cachedAll = { revision: postKey, value: structuredClone(migrated) };
+      }
+      return migrated;
     });
   }
 

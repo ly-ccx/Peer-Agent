@@ -144,12 +144,13 @@ export {
   parseAutomationCron,
   validateAutomationSchedule,
 } from './automation-schedule.mjs';
+export { encodeGeminiGenerateContentRequest } from './provider-encoders/gemini-encoder.mjs';
 export {
-  automationIdempotencyKey,
-  completeOnceAutomationIfNeeded,
-  createAutomationScheduler,
-  reconcileAutomationSchedules,
-} from './automation-scheduler.mjs';
+  OPENAI_COMPLETION_TOKEN_PROBE,
+  usesMaxCompletionTokens,
+  adaptOpenAIChatParamRejection,
+} from './provider-encoders/openai-completion-tokens.mjs';
+export { createProviderStreamTrace } from './provider-diagnostics/provider-trace-recorder.mjs';
 export { createMcpRegistry, slugifyMcpId } from './mcp-registry.mjs';
 export {
   __mcpClientInternals,

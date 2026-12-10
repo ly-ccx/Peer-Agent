@@ -286,6 +286,9 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     reconcilePosition(node, offsets, wasHidden);
   }, [keys, offsets, height, options.historyRevision, options.preserveMessageId, rows]);
 
+  const rowObserverRef = useRef<ResizeObserver | null>(null);
+  const observedTargetsRef = useRef<Set<Element>>(new Set());
+
   useLayoutEffect(() => {
     const node = scrollerRef.current;
     if (!node) return;
@@ -367,18 +370,48 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       });
     };
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => scheduleMeasure(entries));
-    observer?.observe(node); if (tailRef.current) observer?.observe(tailRef.current, { box: 'border-box' });
-    const olderControl = originRef.current?.previousElementSibling;
-    if (olderControl) observer?.observe(olderControl);
-    for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) observer?.observe(row, { box: 'border-box' });
+    rowObserverRef.current = observer;
+    observedTargetsRef.current = new Set();
+    observer?.observe(node);
     const scheduleFullMeasure = () => scheduleMeasure();
     node.addEventListener('load', scheduleFullMeasure, true); window.addEventListener('resize', scheduleFullMeasure);
     return () => {
       observer?.disconnect();
+      rowObserverRef.current = null;
+      observedTargetsRef.current.clear();
       if (measureFrame !== null) window.cancelAnimationFrame(measureFrame);
       node.removeEventListener('load', scheduleFullMeasure, true);
       window.removeEventListener('resize', scheduleFullMeasure);
     };
+  }, []);
+
+  // Incrementally sync observed rows when the visible window shifts instead of tearing down
+  // the ResizeObserver and calling getBoundingClientRect() on every row.
+  useLayoutEffect(() => {
+    const node = scrollerRef.current;
+    const observer = rowObserverRef.current;
+    if (!node || !observer) return;
+    const nextTargets = new Set<Element>();
+    const tailNode = tailRef.current;
+    if (tailNode) nextTargets.add(tailNode);
+    const olderControl = originRef.current?.previousElementSibling;
+    if (olderControl) nextTargets.add(olderControl);
+    const rowNodes = node.querySelectorAll<HTMLElement>('[data-conversation-row]');
+    for (let i = 0; i < rowNodes.length; i += 1) nextTargets.add(rowNodes[i]!);
+    const currentTargets = observedTargetsRef.current;
+    currentTargets.forEach((target) => {
+      if (!nextTargets.has(target)) {
+        observer.unobserve?.(target);
+        currentTargets.delete(target);
+      }
+    });
+    nextTargets.forEach((target) => {
+      if (!currentTargets.has(target)) {
+        const isBorderBox = target === tailNode || Boolean((target as HTMLElement).dataset?.conversationRow);
+        observer.observe(target, isBorderBox ? { box: 'border-box' } : undefined);
+        currentTargets.add(target);
+      }
+    });
   }, [keys, view.start, view.end, options.hasOlder]);
 
   const restoreReading = async () => {

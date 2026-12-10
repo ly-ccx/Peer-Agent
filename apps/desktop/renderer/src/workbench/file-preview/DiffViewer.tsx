@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { memo, useMemo, type ReactNode } from 'react';
 import { PeerIcon } from '../../ui/icons';
 import { countDiffLineStats, groupDiffByFile } from './diffLines';
 import { DiffFileIndex } from './DiffFileIndex';
@@ -19,7 +19,7 @@ interface DiffViewerProps {
   readonly emptyState?: ReactNode;
 }
 
-export function DiffViewer({
+export const DiffViewer = memo(function DiffViewer({
   diffText,
   showFileHeaders = true,
   showFileIndex = false,
@@ -65,4 +65,4 @@ export function DiffViewer({
       ))}
     </div>
   );
-}
+});

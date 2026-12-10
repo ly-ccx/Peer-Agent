@@ -324,28 +324,11 @@ export {
   validateMemoryInput,
 } from './project-agent/tool-specs.mjs';
 export { createMemoryStore, isMemoryWorkspaceId, isEffectiveMemory } from './memory/memory-store.mjs';
-export { createMemoryMaintenance } from './memory/maintenance.mjs';
 export { createMemoryFileAnchors } from './memory/file-anchors.mjs';
 export { createMemoryIndex } from './memory/memory-index.mjs';
 export { memorySecretReason } from './memory/memory-redaction.mjs';
 export { createSnapshot, readSnapshots } from './memory/memory-snapshot.mjs';
 export { createMemoryProvider } from './memory/memory-provider.mjs';
-export {
-  CURATOR_INTERVAL_MS,
-  USER_INPUTS_PER_RUN,
-  createEpisodeLog,
-  isTaskEndEvent,
-} from './memory/episodes.mjs';
-export {
-  decideMemoryAdmission,
-  parseCuratorOutput,
-  validateCuratorCandidate,
-} from './memory/admission-policy.mjs';
-export {
-  CURATOR_EXCLUDED_CAPABILITY_PREFIXES,
-  createMemoryCurator,
-  curatorTurnRequest,
-} from './memory/curator.mjs';
 export {
   aggregateProgress,
   applyGoalTimingTransition,
@@ -385,12 +368,13 @@ export {
   parseAutomationCron,
   validateAutomationSchedule,
 } from './automation-schedule.mjs';
+export { encodeGeminiGenerateContentRequest } from './provider-encoders/gemini-encoder.mjs';
 export {
-  automationIdempotencyKey,
-  completeOnceAutomationIfNeeded,
-  createAutomationScheduler,
-  reconcileAutomationSchedules,
-} from './automation-scheduler.mjs';
+  OPENAI_COMPLETION_TOKEN_PROBE,
+  usesMaxCompletionTokens,
+  adaptOpenAIChatParamRejection,
+} from './provider-encoders/openai-completion-tokens.mjs';
+export { createProviderStreamTrace } from './provider-diagnostics/provider-trace-recorder.mjs';
 export {
   computePlanScopeSnapshot,
   computeReanchorInterval,
@@ -551,7 +535,6 @@ export { runObjectiveProbeTurn } from './project-agent/objective-probe-turn.mjs'
 
 export { createDesktopObjectiveWatchHost } from './project-agent/objective-watch-host.mjs';
 
-export { curatorModelProviderId, runMemoryCuratorTurn } from './project-agent/memory-curator-turn.mjs';
 export { createProjectAgentHost } from './project-agent/runtime-host.mjs';
 export { createCollectingSink, createCallbackSink } from './project-agent/turn-sinks.mjs';
 export { emitToolArgProgress } from './provider-adapters/tool-arg-progress.mjs';
@@ -601,7 +584,6 @@ export { shouldPauseForHostHandoff, isHostHandoffPause } from './project-agent/s
 export { createWorkBudgetGuard, registerWorkBudget, DEFAULT_WORK_BUDGET } from './project-agent/work-budget.mjs';
 export { createUnknownOutcomeReconciler } from './project-agent/unknown-outcome-reconciliation.mjs';
 export { createUnknownOutcomeResolver } from './project-agent/unknown-outcome-resolution.mjs';
-export { unknownOutcomeDiagnostics, diagnosticsDigest } from './project-agent/unknown-outcome-diagnostics.mjs';
 export { createLegacyCriterionRecovery } from './project-agent/criterion-recovery.mjs';
 
 export { agentMessagesForContext, createAgentCommunication } from './project-agent/agent-communication.mjs';
@@ -656,7 +638,6 @@ export { CONTINUITY_TOOL_SPECS, CONTINUITY_CAPABILITY_IDS, WORKING_CONTEXT_DESCR
 export { stopExecutionHandles, trackExecutionHandle } from './project-agent/execution-handles.mjs';
 export { providerExecutionScopes, providerFileScopes, declaredDispatchScopes } from './project-agent/execution-scopes.mjs';
 export { localRecorderIdentity } from './project-agent/execution-recorder.mjs';
-export { ordinaryToolGrant, commitOrdinaryToolOutcome } from './ordinary-tool-outcome.mjs';
 export { admitInteractiveToolSet } from './interactive-results/role-policy.mjs';
 
 export { isDirectTurnApproval, workerApprovalAllows, workerApprovalNeedsReview } from './project-agent/approval-store.mjs';

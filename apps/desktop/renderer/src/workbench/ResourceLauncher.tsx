@@ -1,5 +1,5 @@
 import { ResourceDraftLibrary } from './editing/ResourceDraftLibrary';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
 import { isImeKey } from '../chat/state/compositionGuard';
@@ -75,7 +75,7 @@ function RecentResource({ descriptor, record, owner, actions, isZh }: {
   </button>;
 }
 
-export function ResourceLauncher({ isZh, active, recent, onChanges, onBrowseFiles }: {
+export const ResourceLauncher = memo(function ResourceLauncher({ isZh, active, recent, onChanges, onBrowseFiles }: {
   readonly isZh: boolean; readonly active: boolean; readonly recent: readonly string[]; readonly onChanges: () => void;
   readonly onBrowseFiles: () => void;
 }) {
@@ -165,4 +165,4 @@ export function ResourceLauncher({ isZh, active, recent, onChanges, onBrowseFile
     {workspace && owner ? <ResourceDraftLibrary key={`drafts:${owner.workspaceId}:${owner.conversationId}`} scope={{ workspaceId: owner.workspaceId }} isZh={isZh} active={fetchActive} onOpen={workspace.openDraft} /> : null}
     {workspace && owner ? <ResourceWindowHistory key={owner.workspaceId} workspaceId={owner.workspaceId} isZh={isZh} active={fetchActive} /> : null}
   </section>;
-}
+});

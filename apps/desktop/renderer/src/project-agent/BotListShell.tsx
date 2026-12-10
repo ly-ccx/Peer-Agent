@@ -719,11 +719,26 @@ export function BotListShell({
 
   const onResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     const handle = event.currentTarget;
+    const shell = handle.closest<HTMLElement>('.bot-shell');
     const startX = event.clientX;
     const startWidth = list.width;
+    let liveWidth = startWidth;
     if (resizeGesture.start(event, {
-      onMove: x => list.setWidth(clampBotListWidth(startWidth + x - startX)),
-      onEnd: committed => { if (!committed) list.setWidth(startWidth); handle.removeAttribute('data-active'); },
+      onMove: x => {
+        liveWidth = clampBotListWidth(startWidth + x - startX);
+        // Update CSS custom property directly on the shell DOM node during drag
+        // to avoid re-rendering BotListShell + BotConversation and writing localStorage every frame.
+        if (shell) shell.style.setProperty('--peer-bot-list-width', `${liveWidth}px`);
+        else list.setWidth(liveWidth);
+      },
+      onEnd: committed => {
+        handle.removeAttribute('data-active');
+        if (committed) list.setWidth(liveWidth);
+        else {
+          if (shell) shell.style.setProperty('--peer-bot-list-width', `${startWidth}px`);
+          list.setWidth(startWidth);
+        }
+      },
     })) handle.setAttribute('data-active', 'true');
   };
 

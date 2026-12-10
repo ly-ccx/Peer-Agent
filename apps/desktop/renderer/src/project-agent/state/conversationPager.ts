@@ -66,8 +66,12 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
   let initialized = Boolean(seed);
   const boundaries = new Map<string, { before?: string; next: string | null; first: boolean; sourceVersion?: string }>();
   const rememberBoundary = (items: readonly BotChatMessage[], next: string | null, before?: string, sourceVersion?: string) => {
-    items.forEach((message, index) => {
-      if (message.kind !== 'agent_turn') boundaries.set(message.id, { before, next, first: index === 0, sourceVersion });
+    let seenPublic = false;
+    items.forEach((message) => {
+      if (message.kind !== 'agent_turn') {
+        boundaries.set(message.id, { before, next, first: !seenPublic, sourceVersion });
+        seenPublic = true;
+      }
     });
   };
   if (seed) {

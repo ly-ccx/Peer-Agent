@@ -231,6 +231,30 @@ export function registerDesktopProjectAgent({
   const modelFile = path.join(dataHome, 'llm-providers.json');
   const settingsFile = path.join(dataHome, 'settings.json');
   let observedModelRevision = readFileRevision(modelFile);
+  // Only project-agent-relevant settings keys should trigger model/team invalidation
+  // and renderer-wide project-agent:changed reloads. UI-only workbench/sidebar writes
+  // (openByConversation, width, activeTab, documentSessions, etc.) must NOT cause a storm.
+  const readRelevantSettingsFingerprint = () => {
+    try {
+      const s = getSettings?.();
+      if (!s || typeof s !== 'object') return null;
+      return JSON.stringify({
+        memory: s.memory ?? null,
+        modelRouting: s.modelRouting ?? null,
+        projectAgent: s.projectAgent ?? null,
+        workspaces: s.workspaces ?? null,
+        activeWorkspace: s.activeWorkspace ?? null,
+        llm: s.llm ?? null,
+        providers: s.providers ?? null,
+        runtimes: s.runtimes ?? null,
+        globalBot: s.globalBot ?? null,
+        botTeams: s.botTeams ?? null,
+      });
+    } catch {
+      return null;
+    }
+  };
+  let observedSettingsFingerprint = readRelevantSettingsFingerprint();
   const modelDirectory = createBotModelDirectory({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
@@ -254,6 +278,13 @@ export function registerDesktopProjectAgent({
           const revision = readFileRevision(modelFile);
           if (revision !== undefined && revision === observedModelRevision) return;
           observedModelRevision = revision;
+        }
+        if (directory === dataHome && filename === 'settings.json') {
+          const nextFingerprint = readRelevantSettingsFingerprint();
+          if (nextFingerprint !== null && observedSettingsFingerprint !== null && nextFingerprint === observedSettingsFingerprint) {
+            return;
+          }
+          observedSettingsFingerprint = nextFingerprint;
         }
         if (directory === dataHome) modelDirectory.invalidate();
         if (directory === dataHome && filename === 'settings.json') {

@@ -91,12 +91,12 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n, on
       if (timer !== undefined) return;
       timer = setTimeout(reloadWhenStale, 120);
     });
-    window.addEventListener('focus', reload);
+    window.addEventListener('focus', reloadWhenStale);
     window.addEventListener(BOT_GIT_REFRESH, gitChanged);
     return () => {
       clearTimeout(timer);
       unsubscribe();
-      window.removeEventListener('focus', reload);
+      window.removeEventListener('focus', reloadWhenStale);
       window.removeEventListener(BOT_GIT_REFRESH, gitChanged);
     };
   }, [workspaceId]);

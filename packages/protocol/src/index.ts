@@ -1231,7 +1231,6 @@ export * from './project.ts';
 export * from './objectives.ts';
 export * from './remote-access-settings.ts';
 
-export type { BotModelSelectionUpdateRequest, BotModelSelectionUpdateResult } from './bot-model-selection.ts';
 export * from './local-image.ts';
 export * from './local-read.ts';
 export * from './native-process.ts';

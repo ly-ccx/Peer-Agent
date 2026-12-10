@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import { useBackgroundRuns } from './useBackgroundRuns';
 import { useBackgroundRunStops } from './useBackgroundRunStops';
 
@@ -23,7 +23,9 @@ export function useBackgroundRunsContext() {
 export function BackgroundRunsProvider({ children, isZh, sources = null, onSource }: BackgroundRunsProps & { children: ReactNode }) {
   const reader = useBackgroundRuns();
   const stops = useBackgroundRunStops(reader.snapshot, reader.reload, isZh);
-  return <BackgroundRunsContext.Provider value={{
-    ...reader, stops, isZh, sources, onSource,
-  }}>{children}</BackgroundRunsContext.Provider>;
+  const value = useMemo(
+    () => ({ ...reader, stops, isZh, sources, onSource }),
+    [reader, stops, isZh, sources, onSource],
+  );
+  return <BackgroundRunsContext.Provider value={value}>{children}</BackgroundRunsContext.Provider>;
 }

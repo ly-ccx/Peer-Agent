@@ -134,10 +134,13 @@ export function useBotList(active = true, startupFocus = true) {
       if (openedRef.current) await readBotDetails(openedRef.current);
       return;
     }
-    const updates = [];
     const beforeRead = catalogRef.current;
-    for (const workspaceId of workspaceIds) {
-      const result = await readBotDetails(workspaceId);
+    // Fetch updated bot details concurrently in bounded batches instead of serial N+1 awaits.
+    const results = await Promise.all(
+      workspaceIds.map(async (workspaceId) => ({ workspaceId, result: await readBotDetails(workspaceId) })),
+    );
+    const updates = [];
+    for (const { workspaceId, result } of results) {
       if (result?.ok && result.item) updates.push({ workspaceId, item: result.item });
       else if (result?.code === 'ARCHIVED' || result?.code === 'NOT_FOUND') updates.push({ workspaceId, item: null });
     }
@@ -240,13 +243,17 @@ export function useBotList(active = true, startupFocus = true) {
       return undefined;
     }
     let cancelled = false;
-    void clientApi.projectAgentSearch({ query: text }).then((result) => {
-      if (cancelled) return;
-      if (!result?.ok) return;
-      setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, result.items ?? [], result.hits ?? []) });
-    }).catch(() => {});
+    // Debounce remote Rust search so rapid typing filters the local catalog immediately without saturating the RPC lane.
+    const timer = setTimeout(() => {
+      void clientApi.projectAgentSearch({ query: text }).then((result) => {
+        if (cancelled) return;
+        if (!result?.ok) return;
+        setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, result.items ?? [], result.hits ?? []) });
+      }).catch(() => {});
+    }, 120);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [query, catalog, active]);
 

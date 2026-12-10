@@ -84,28 +84,11 @@ export {
   validateMemoryInput,
 } from './project-agent/tool-specs.mjs';
 export { createMemoryStore, isMemoryWorkspaceId, isEffectiveMemory } from './memory/memory-store.mjs';
-export { createMemoryMaintenance } from './memory/maintenance.mjs';
 export { createMemoryFileAnchors } from './memory/file-anchors.mjs';
 export { createMemoryIndex } from './memory/memory-index.mjs';
 export { memorySecretReason } from './memory/memory-redaction.mjs';
 export { createSnapshot, readSnapshots } from './memory/memory-snapshot.mjs';
 export { createMemoryProvider } from './memory/memory-provider.mjs';
-export {
-  CURATOR_INTERVAL_MS,
-  USER_INPUTS_PER_RUN,
-  createEpisodeLog,
-  isTaskEndEvent,
-} from './memory/episodes.mjs';
-export {
-  decideMemoryAdmission,
-  parseCuratorOutput,
-  validateCuratorCandidate,
-} from './memory/admission-policy.mjs';
-export {
-  CURATOR_EXCLUDED_CAPABILITY_PREFIXES,
-  createMemoryCurator,
-  curatorTurnRequest,
-} from './memory/curator.mjs';
 export {
   looksLikeExplicitNewRequest,
   pickRecentCompletedPlan,
@@ -169,7 +152,6 @@ export { createDesktopProjectFacts } from './project-agent/project-facts.mjs';
 export { createProjectLifecycleEffects } from './project-agent/project-lifecycle-effects.mjs';
 export { runObjectiveProbeTurn } from './project-agent/objective-probe-turn.mjs';
 export { createDesktopObjectiveWatchHost } from './project-agent/objective-watch-host.mjs';
-export { curatorModelProviderId, runMemoryCuratorTurn } from './project-agent/memory-curator-turn.mjs';
 export { createProjectAgentHost } from './project-agent/runtime-host.mjs';
 export { createCollectingSink, createCallbackSink } from './project-agent/turn-sinks.mjs';
 export { conversationPrefersWorktree, preparePlanExecutionWorkspace } from './project-agent/goal-preferred-worktree.mjs';

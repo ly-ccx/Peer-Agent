@@ -109,7 +109,17 @@ function MainApp() {
         includeMessageCount: false,
       });
       if (seq === refreshSeqRef.current) {
-        setConversations(normalizeConversationListPage(page).items);
+        const nextItems = normalizeConversationListPage(page).items;
+        setConversations((prev) => {
+          if (prev.length === nextItems.length && prev.every((item, idx) =>
+            item.id === nextItems[idx]?.id
+            && item.title === nextItems[idx]?.title
+            && (item.workspacePath ?? null) === (nextItems[idx]?.workspacePath ?? null)
+          )) {
+            return prev;
+          }
+          return nextItems;
+        });
       }
     } catch {
       // Keep the last successful projection on transient failures.

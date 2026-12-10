@@ -225,15 +225,15 @@ export function parseMarkdownBlocks(markdown: string, options?: { readonly holdT
       const ordered = listLine.ordered;
       const start = listLine.start;
       index += 1;
+      // 空行不结束列表：模型常用「空行 + 编号」写步骤，逐条拆开会在每条之间撑出空行。
+      // 空行之后必须仍是同类条目，才并入同一个列表；后续紧邻同类条目也继续留在同一列表中。
       while (index < lines.length) {
         const nextListLine = parseListLine(lines[index]);
-        if (!nextListLine || nextListLine.ordered !== ordered) break;
-        items.push(nextListLine.content);
-        index += 1;
-      }
-      // 空行不结束列表：模型常用「空行 + 编号」写步骤，逐条拆开会在每条之间撑出空行。
-      // 空行之后必须仍是同类条目，才并入同一个列表；段落、代码块、标题等照常结束列表。
-      while (index < lines.length) {
+        if (nextListLine && nextListLine.ordered === ordered) {
+          items.push(nextListLine.content);
+          index += 1;
+          continue;
+        }
         let probe = index;
         while (probe < lines.length && !lines[probe].trim()) probe += 1;
         if (probe === index || probe >= lines.length) break;

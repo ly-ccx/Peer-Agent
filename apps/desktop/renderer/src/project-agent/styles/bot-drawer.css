@@ -15,7 +15,6 @@
   min-width: 0;
   min-height: 0;
   padding-inline-start: 0;
-  transition: padding-inline-start var(--za-motion-slow) var(--za-ease-decelerate);
 }
 
 .bot-drawer-dock {
@@ -30,10 +29,10 @@
   border-left: 1px solid transparent;
   background: var(--paper-sheet);
   opacity: 0;
+  /* Snap layout width in one frame so opening the profile drawer never reflows chat 20 times. */
   transition:
-    width var(--za-motion-slow) var(--za-ease-decelerate),
-    opacity var(--za-motion-medium) var(--za-ease-out),
-    border-color var(--za-motion-medium) var(--za-ease-standard);
+    opacity var(--za-motion-fast) var(--za-ease-out),
+    border-color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 /* 拖拽进行中：关掉 width 过渡，否则每帧都在 ease，面板跟不上指针。 */

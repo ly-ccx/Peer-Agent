@@ -20,11 +20,9 @@
   background: transparent;
   border-right: 0;
   -webkit-app-region: drag;
-  transition:
-    flex-basis var(--za-motion-medium, 180ms) var(--za-ease-standard, ease),
-    width var(--za-motion-medium, 180ms) var(--za-ease-standard, ease),
-    padding var(--za-motion-medium, 180ms) var(--za-ease-standard, ease),
-    opacity var(--za-motion-fast, 120ms) ease;
+  /* Snap flex-basis/width/padding in one layout frame so toggling or resizing
+     never forces 20+ consecutive chat reflow frames. Only opacity transitions. */
+  transition: opacity var(--za-motion-fast, 120ms) ease;
 }
 
 .bot-column.is-collapsed {

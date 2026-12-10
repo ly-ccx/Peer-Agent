@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { boundedPresentation, presentationLimitLabel } from './presentationBudget';
 import { useHighlightLanguages } from '../../chat/components/markdown/useHighlightLanguages';
 
@@ -13,7 +13,7 @@ interface SourceViewerProps {
   readonly className?: string;
 }
 
-export function SourceViewer({ content, emptyLabel, language, className, isZh = false }: SourceViewerProps) {
+export const SourceViewer = memo(function SourceViewer({ content, emptyLabel, language, className, isZh = false }: SourceViewerProps) {
   const bounded = useMemo(() => boundedPresentation(content), [content]);
   const languageRevision = useHighlightLanguages();
   const highlighted = useMemo(
@@ -53,4 +53,4 @@ export function SourceViewer({ content, emptyLabel, language, className, isZh = 
       </div>
     </>
   );
-}
+});

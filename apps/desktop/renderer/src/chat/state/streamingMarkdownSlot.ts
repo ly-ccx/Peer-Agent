@@ -13,6 +13,7 @@ import { parsePeerCanvasDirective } from '../components/markdown/richMediaPolicy
 export interface MarkdownOpenSlot {
   readonly sourceLength: number;
   readonly closedSourceLength: number;
+  readonly closedPrefix?: string;
   readonly closed: readonly MarkdownBlock[];
   readonly openText: string;
   readonly openKind: 'empty' | 'prose' | 'fence';
@@ -83,13 +84,13 @@ function isBlockStart(line: string): boolean {
 export function locateStreamingTail(source: string): StreamingTail {
   if (!source) return { start: 0, kind: 'empty' };
   const { lines, starts } = lineIndex(source);
-  let openStart = source.length;
+  let openStart = 0;
   let openKind: StreamingTail['kind'] = 'empty';
   let fenceLanguage: string | undefined;
   let index = 0;
 
-  const markClosed = () => {
-    openStart = source.length;
+  const markClosed = (nextIndex: number) => {
+    openStart = starts[nextIndex] ?? source.length;
     openKind = 'empty';
     fenceLanguage = undefined;
   };
@@ -103,10 +104,10 @@ export function locateStreamingTail(source: string): StreamingTail {
     const line = lines[index] ?? '';
     const trimmed = line.trim();
     if (!trimmed) {
-      // "hello\n" 经 split 会多出最后一行空串，那只是行尾换行，段落仍可续写。
-      // 真正的空行（hello\n\n）才会把前面的块收口。
-      const trailingTerminator = index === lines.length - 1 && source.endsWith('\n');
-      if (!trailingTerminator) markClosed();
+      // Only a newline-terminated blank line (index < lines.length - 1) closes the preceding block.
+      // Advance openStart only to starts[index + 1] so an unterminated leading-whitespace line
+      // at EOF (e.g. "foo\n\n ") remains in openText instead of having its spaces swallowed.
+      if (index < lines.length - 1) markClosed(index + 1);
       index += 1;
       continue;
     }
@@ -118,7 +119,7 @@ export function locateStreamingTail(source: string): StreamingTail {
         if (!terminated) return { start, kind: 'prose' };
       } else {
         index += 1;
-        markClosed();
+        markClosed(index);
         continue;
       }
     }
@@ -128,7 +129,7 @@ export function locateStreamingTail(source: string): StreamingTail {
       const closeAt = mathCloseLine(lines, index);
       if (closeAt < 0 || !lineTerminated(source, closeAt, lines.length)) return { start, kind: 'prose' };
       index = closeAt + 1;
-      markClosed();
+      markClosed(index);
       continue;
     }
 
@@ -144,7 +145,7 @@ export function locateStreamingTail(source: string): StreamingTail {
         return { start: fenceStart, kind: 'fence', fenceLanguage: fence.language };
       }
       index += 1;
-      markClosed();
+      markClosed(index);
       continue;
     }
 
@@ -153,7 +154,7 @@ export function locateStreamingTail(source: string): StreamingTail {
       const terminated = lineTerminated(source, index, lines.length);
       index += 1;
       if (!terminated) return { start, kind: 'prose' };
-      markClosed();
+      markClosed(index);
       continue;
     }
 
@@ -162,7 +163,7 @@ export function locateStreamingTail(source: string): StreamingTail {
       const terminated = lineTerminated(source, index, lines.length);
       index += 1;
       if (!terminated) return { start, kind: 'prose' };
-      markClosed();
+      markClosed(index);
       continue;
     }
 
@@ -180,13 +181,26 @@ export function locateStreamingTail(source: string): StreamingTail {
       index += 1;
       while (index < lines.length) {
         const next = parseListLine(lines[index] ?? '');
-        if (!next || next.ordered !== ordered) break;
-        index += 1;
-      }
-      while (index < lines.length) {
+        if (next && next.ordered === ordered) {
+          index += 1;
+          continue;
+        }
         let probe = index;
         while (probe < lines.length && !(lines[probe] ?? '').trim()) probe += 1;
-        if (probe === index || probe >= lines.length) break;
+        if (probe >= lines.length) {
+          // Trailing blank lines after a list can still be followed by another item of the same loose list.
+          return { start, kind: 'prose' };
+        }
+        // An unterminated final line that is a valid prefix of a same-ordered list marker
+        // (e.g. "-", "- ", "1", "1.", "1. ") may become a list continuation on the next chunk.
+        if (probe === lines.length - 1 && !source.endsWith('\n')) {
+          const tail = lines[probe] ?? '';
+          const mayContinue = ordered
+            ? /^\s*\d+(?:[.)](?:\s.*)?)?$/.test(tail)
+            : /^\s*[-*+](?:\s.*)?$/.test(tail);
+          if (mayContinue) return { start, kind: 'prose' };
+        }
+        if (probe === index) break;
         const continuation = parseListLine(lines[probe] ?? '');
         if (!continuation || continuation.ordered !== ordered) break;
         index = probe + 1;
@@ -200,6 +214,11 @@ export function locateStreamingTail(source: string): StreamingTail {
     while (index < lines.length && (lines[index] ?? '').trim() && !isBlockStart(lines[index] ?? '')) {
       index += 1;
     }
+    // If the paragraph stopped at an unterminated final line (e.g. "___" before "." arrives
+    // to form "___."), keep the paragraph open until that line is newline-terminated.
+    if (index === lines.length - 1 && !source.endsWith('\n') && (lines[index] ?? '').trim()) {
+      return { start, kind: 'prose' };
+    }
     markProse(start);
   }
 
@@ -210,15 +229,21 @@ export function advanceMarkdownOpenSlot(
   previous: MarkdownOpenSlot | null | undefined,
   source: string,
 ): MarkdownOpenSlot {
+  // Verify BOTH the closed prefix (when present) and the open tail match the exact
+  // prior source; an empty openText must never allow splicing unrelated replacement text.
   const canExtend = Boolean(
     previous
     && source.length >= previous.sourceLength
+    && (previous.closedSourceLength === 0
+      || (previous.closedPrefix !== undefined && source.startsWith(previous.closedPrefix)))
     && source.slice(previous.closedSourceLength, previous.sourceLength) === previous.openText,
   );
 
   if (canExtend && previous) {
     const delta = source.slice(previous.sourceLength);
-    if (previous.openKind === 'fence' && !delta.includes('```')) {
+    // Check for ANY backtick/tilde in delta so a closing fence split across chunks
+    // (e.g. "`" then "``\nprose") never traps the fast path permanently in fence mode.
+    if (previous.openKind === 'fence' && !delta.includes('`') && !delta.includes('~')) {
       return {
         ...previous,
         sourceLength: source.length,
@@ -251,6 +276,7 @@ export function advanceMarkdownOpenSlot(
     return {
       sourceLength: source.length,
       closedSourceLength,
+      closedPrefix: source.slice(0, closedSourceLength),
       closed: previous.closed.length === 0 ? newlyClosed : [...previous.closed, ...newlyClosed],
       openText,
       openKind: boundary.kind,
@@ -263,6 +289,7 @@ export function advanceMarkdownOpenSlot(
   return {
     sourceLength: source.length,
     closedSourceLength: boundary.start,
+    closedPrefix: closedSource,
     closed: closedSource ? parseMarkdownBlocks(closedSource) : EMPTY_CLOSED,
     openText: source.slice(boundary.start),
     openKind: boundary.kind,

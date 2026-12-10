@@ -9,7 +9,7 @@
 
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
-    BotDirectory, BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
+    BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
     get_session_projected, is_valid_workspace_id, list_persisted_obligation_grants_enriched,
     list_sessions_with_matter_owners,
 };
@@ -59,7 +59,12 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
     let data_home = &ctx.config.data_home;
     let sessions = SessionSupervisor::new(data_home, None).list_bot_sessions(workspace_id);
     let sessions_by_ws = std::collections::HashMap::from([(workspace_id.to_owned(), sessions)]);
-    match BotDirectory::new(data_home).get_bot(workspace_id, &sessions_by_ws) {
+    match ctx
+        .project_host
+        .host()
+        .directory()
+        .get_bot(workspace_id, &sessions_by_ws)
+    {
         Ok(detail) => {
             let path_exists =
                 !detail.path.is_empty() && std::path::Path::new(&detail.path).is_dir();
@@ -151,7 +156,9 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         let thread_target =
             peer_project_agent::matter::ConversationThreadTarget::Matter(id.to_owned());
         let pending = before.is_none().then(|| {
-            BotDirectory::new(&ctx.config.data_home)
+            ctx.project_host
+                .host()
+                .directory()
                 .pending_input_projection(workspace_id, &thread_target)
         });
         let mut page = service
@@ -186,14 +193,18 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             return Ok(json!({"ok": false, "code":"INVALID_INPUT"}));
         }
         return Ok(
-            match BotDirectory::new(&ctx.config.data_home).read_scoped_interaction_fragment(
-                workspace_id,
-                conversation_id,
-                message.unwrap(),
-                params["fragmentAttachmentId"].as_str(),
-                params["fragmentField"].as_str(),
-                offset.unwrap(),
-            ) {
+            match ctx
+                .project_host
+                .host()
+                .directory()
+                .read_scoped_interaction_fragment(
+                    workspace_id,
+                    conversation_id,
+                    message.unwrap(),
+                    params["fragmentAttachmentId"].as_str(),
+                    params["fragmentField"].as_str(),
+                    offset.unwrap(),
+                ) {
                 Ok(fragment) => json!({"ok":true, "fragment":fragment}),
                 Err(error) => json!({"ok":false, "code":error.code}),
             },
@@ -258,7 +269,11 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
-    let mut page = BotDirectory::new(&ctx.config.data_home).read_conversation(workspace_id, &opts);
+    let mut page = ctx
+        .project_host
+        .host()
+        .directory()
+        .read_conversation(workspace_id, &opts);
     if opts.view.as_deref() == Some("interactions")
         && opts.before.is_none()
         && page["code"] != "NOT_FOUND"

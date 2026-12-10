@@ -5,7 +5,7 @@ import { BrowserEvidenceContext } from './BrowserEvidenceLink';
 import { GlobalBotModelConnection } from './GlobalBotModelConnection';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue, type RuntimeBinding } from '@peer-agent/protocol';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons/PeerIcon';
@@ -277,8 +277,19 @@ function BotConversationContent({
       [detailsKey]: { main: true, ...current[detailsKey], [key]: value },
     });
   } };
-  const openEvidence = (evidenceRef: string, sourceTurn?: string) => onInspect?.({ replyId: replyDetailsId ?? undefined, fromReplyId: replyDetailsId ?? undefined,
-    evidence: { ok: false, evidenceRef, turnId: sourceTurn || detailsKey || undefined, kind: 'observation', summary: '', truncated: false, code: '' }, rounds: null });
+  const onInspectRef = useRef(onInspect);
+  onInspectRef.current = onInspect;
+  const replyDetailsIdRef = useRef(replyDetailsId);
+  replyDetailsIdRef.current = replyDetailsId;
+  const detailsKeyRef = useRef(detailsKey);
+  detailsKeyRef.current = detailsKey;
+  const hasInspect = Boolean(onInspect);
+  const openEvidence = useCallback((evidenceRef: string, sourceTurn?: string) => onInspectRef.current?.({
+    replyId: replyDetailsIdRef.current ?? undefined,
+    fromReplyId: replyDetailsIdRef.current ?? undefined,
+    evidence: { ok: false, evidenceRef, turnId: sourceTurn || detailsKeyRef.current || undefined, kind: 'observation', summary: '', truncated: false, code: '' },
+    rounds: null,
+  }), []);
 
   const obligations = useObligationGrants(workspaceId, profile.agentConversationId, onRefreshWork);
   const thread = useRef<HTMLDivElement>(null);
@@ -326,17 +337,24 @@ function BotConversationContent({
     else thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus({ preventScroll: true });
     return true;
   }, viewing && !taskWorkspace && !matterPane);
-  const creationCards = directCards.filter(card => isProjectCreationCapability(card.refs?.capabilityId));
+  const creationCards = useMemo(
+    () => directCards.filter(card => isProjectCreationCapability(card.refs?.capabilityId)),
+    [directCards],
+  );
   const visibleTurns = new Set(conversation.viewRows.flatMap(row => row.type === 'reply'
     ? [row.activity?.turnId, ...row.messages.map(message => message.turnId)] : []));
   const lastCreationTurn = creationCards.at(-1)?.refs?.turnId;
   const tailCards = global ? directCards.filter(card => !isProjectCreationCapability(card.refs?.capabilityId)
     || !visibleTurns.has(card.refs?.turnId) && (card.resolvedState !== 'resolved' || card.refs?.turnId === lastCreationTurn)) : undefined;
+  const globalConciergeValue = useMemo(
+    () => (global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null),
+    [global, creationCards, onOpenProjectBot, openEvidence],
+  );
   return (
     <CanvasWorkspaceContext.Provider value={workspaceId}>
-    <BrowserEvidenceContext.Provider value={onInspect ? openEvidence : null}>
+    <BrowserEvidenceContext.Provider value={hasInspect ? openEvidence : null}>
     <BotInputContext.Provider value={conversation.answer}>
-    <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
+    <GlobalConciergeContext.Provider value={globalConciergeValue}>
     {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
       rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
     <BotWorkPanel suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}

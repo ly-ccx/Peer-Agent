@@ -195,7 +195,10 @@ async fn project_bot_list_and_get_return_the_live_thread_engine() {
         .call("project.bot.get", json!({ "workspaceId": "ws-wire-codex" }))
         .await["result"]
         .clone();
-    assert_eq!(got_codex["item"]["activeRuntimeBinding"], codex["activeRuntimeBinding"]);
+    assert_eq!(
+        got_codex["item"]["activeRuntimeBinding"],
+        codex["activeRuntimeBinding"]
+    );
 
     let peer = item("ws-wire-peer");
     assert_eq!(peer["profile"]["runtimeBinding"]["kind"], "codex");

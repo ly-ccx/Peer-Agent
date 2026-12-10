@@ -929,17 +929,69 @@ impl ProjectHostRuntime {
         let peer_act = self.peer.clone();
         let cancel_act = cancel.clone();
         self.spawner.spawn_send(async move {
+            // Leading+trailing 32ms coalescing per (workspace_id, turn_id):
+            // lifecycle/phase/segment transitions flush immediately; rapid streaming text
+            // deltas within 32ms coalesce so we avoid serializing 32KB+ snapshots on every token.
+            const COALESCE_WINDOW: Duration = Duration::from_millis(32);
+            let mut pending: std::collections::HashMap<(String, String), (ProjectAgentActivity, String)> =
+                std::collections::HashMap::new();
+            let mut last_sent: std::collections::HashMap<(String, String), (tokio::time::Instant, String, usize)> =
+                std::collections::HashMap::new();
+            let mut flush_tick = tokio::time::interval(COALESCE_WINDOW);
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let is_immediate_phase = |phase: &str| {
+                matches!(
+                    phase,
+                    "awaiting_permission" | "settling" | "done" | "error" | "stopped" | "disposed"
+                )
+            };
+
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_act.cancelled() => break,
                     msg = act_rx.recv() => {
                         let Some((act, status)) = msg else { break; };
-                        let _ = peer_act.notify("project.bot.activity", json!({
-                            "workspaceId": act.workspace_id,
-                            "activity": act,
-                            "status": status,
-                        })).await;
+                        let key = (act.workspace_id.clone(), act.turn_id.clone());
+                        let now = tokio::time::Instant::now();
+                        let seg_len = act.segments.len();
+                        let should_flush_now = is_immediate_phase(act.phase.as_str())
+                            || last_sent.get(&key).is_none_or(|(ts, prev_phase, prev_segs)| {
+                                prev_phase != act.phase.as_str()
+                                    || *prev_segs != seg_len
+                                    || now.duration_since(*ts) >= COALESCE_WINDOW
+                            });
+                        if should_flush_now {
+                            pending.remove(&key);
+                            if is_immediate_phase(act.phase.as_str()) {
+                                last_sent.remove(&key);
+                            } else {
+                                last_sent.insert(key, (now, act.phase.clone(), seg_len));
+                            }
+                            let _ = peer_act.notify("project.bot.activity", json!({
+                                "workspaceId": act.workspace_id,
+                                "activity": act,
+                                "status": status,
+                            })).await;
+                        } else {
+                            pending.insert(key, (act, status));
+                        }
+                    }
+                    _ = flush_tick.tick(), if !pending.is_empty() => {
+                        let now = tokio::time::Instant::now();
+                        let drained: Vec<_> = pending.drain().collect();
+                        for (key, (act, status)) in drained {
+                            last_sent.insert(key, (now, act.phase.clone(), act.segments.len()));
+                            let _ = peer_act.notify("project.bot.activity", json!({
+                                "workspaceId": act.workspace_id,
+                                "activity": act,
+                                "status": status,
+                            })).await;
+                        }
+                        if last_sent.len() > 64 {
+                            last_sent.retain(|_, (ts, _, _)| now.duration_since(*ts) < Duration::from_secs(60));
+                        }
                     }
                 }
             }

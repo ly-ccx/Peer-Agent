@@ -94,6 +94,12 @@ export function navigateTo(state: NavigationState, next: ShellView): NavigationS
   const current = currentNavigationView(state);
   const expandedBots = { ...state.expandedBots, [next.workspaceId]: true };
   if (viewsEqual(current, next)) {
+    // Preserve updated Matter sub-view fields (dossier, diffPath, focusDecision)
+    // in place without pushing a duplicate stack entry.
+    if (current && current.kind === 'matter' && next.kind === 'matter' && current.matter !== next.matter) {
+      const stack = state.stack.map((entry, idx) => (idx === state.index ? next : entry));
+      return { ...state, stack, expandedBots };
+    }
     return { ...state, expandedBots };
   }
   const head = state.index >= 0 ? state.stack.slice(0, state.index + 1) : [];
@@ -159,6 +165,11 @@ export function pruneDeletedWorkspace(state: NavigationState, deletedWorkspaceId
   let nextIndex = state.index;
   state.stack.forEach((entry, idx) => {
     if (entry.workspaceId === deletedWorkspaceId) {
+      if (idx <= state.index) nextIndex -= 1;
+      return;
+    }
+    // Collapse consecutive duplicates created by pruning an intervening workspace (e.g. [A, B, A] -> [A]).
+    if (remaining.length > 0 && viewsEqual(remaining[remaining.length - 1]!, entry)) {
       if (idx <= state.index) nextIndex -= 1;
       return;
     }

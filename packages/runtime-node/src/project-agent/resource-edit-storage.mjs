@@ -1,6 +1,6 @@
 import { createResourceEditExecutionTables, createResourceEditExecutionStorage, validateResourceEditExecutions, ensureResourceEditExecutionBudget } from './resource-edit-execution-storage.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from '../sqlite/connection.mjs';
 import { pathOf } from '../data-store.mjs';
@@ -8,6 +8,20 @@ import { normalizeResourceTextDraft, normalizeResourceTextSnapshot, normalizeRes
 import { emptyResourceEditState, recoverResourceEditState, reduceResourceEdit } from '@peer-agent/runtime-core';
 
 const activeEpochs = new Set();
+const verifiedQuickCheck = new Map();
+function sqliteFileStamp(file) {
+  try {
+    const main = statSync(file);
+    let wal = '0:0';
+    try {
+      const w = statSync(`${file}-wal`);
+      wal = `${w.size}:${w.mtimeMs}`;
+    } catch { /* no wal */ }
+    return `${main.ino}:${main.size}:${main.mtimeMs}|${wal}`;
+  } catch {
+    return null;
+  }
+}
 const MANIFEST_BYTES = 2 * 1024 * 1024, BLOB_BYTES = 64 * 1024 * 1024, RECEIPT_RESERVE = 32 * 1024;
 const digest = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 const fail = code => ({ ok: false, code });
@@ -69,7 +83,13 @@ export function createResourceEditStorage({ rootDir = null, hostEpoch = randomUU
     try {
       db.exec('PRAGMA busy_timeout=0;');
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
-      if (![0, 1, 2].includes(version) || db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') throw problem('RESOURCE_EDIT_STORAGE_UNAVAILABLE');
+      const stamp = sqliteFileStamp(file);
+      const alreadyVerified = stamp !== null && verifiedQuickCheck.get(file) === stamp;
+      if (![0, 1, 2].includes(version) || (!alreadyVerified && db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok')) {
+        verifiedQuickCheck.delete(file);
+        throw problem('RESOURCE_EDIT_STORAGE_UNAVAILABLE');
+      }
+      if (!alreadyVerified && stamp !== null) verifiedQuickCheck.set(file, stamp);
       if (version === 0 && db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().length) throw problem('RESOURCE_EDIT_STORAGE_UNAVAILABLE');
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=8388608; PRAGMA wal_autocheckpoint=256;');
       if (version === 0) {

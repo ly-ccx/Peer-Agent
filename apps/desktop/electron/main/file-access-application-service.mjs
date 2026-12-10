@@ -636,10 +636,38 @@ export function createFileAccessApplicationService(options = {}) {
     for (const dirPath of desired.keys()) {
       if (current.has(dirPath)) continue;
       try {
-        const watcher = watchDirectory(dirPath, { persistent: false, recursive: false }, () => {
+        // Leading-edge + 100ms trailing-edge throttle: first event fires immediately,
+        // rapid bursts (git checkout, builds) coalesce to avoid flooding renderer IPC.
+        let throttleTimer = null;
+        let pendingBurst = false;
+        const emit = () => {
           if (sender.isDestroyed()) return;
           sender.send('fs:dir-changed', { dirPath });
+        };
+        const watcher = watchDirectory(dirPath, { persistent: false, recursive: false }, () => {
+          if (sender.isDestroyed()) return;
+          if (throttleTimer === null) {
+            emit();
+            throttleTimer = setTimeout(() => {
+              throttleTimer = null;
+              if (pendingBurst) {
+                pendingBurst = false;
+                emit();
+              }
+            }, 100);
+            throttleTimer.unref?.();
+          } else {
+            pendingBurst = true;
+          }
         });
+        const origClose = typeof watcher?.close === 'function' ? watcher.close.bind(watcher) : null;
+        if (watcher && origClose) {
+          watcher.close = () => {
+            if (throttleTimer !== null) { clearTimeout(throttleTimer); throttleTimer = null; }
+            pendingBurst = false;
+            return origClose();
+          };
+        }
         if (typeof watcher?.on === 'function') {
           watcher.on('error', () => {
             closeWatcher(watcher);

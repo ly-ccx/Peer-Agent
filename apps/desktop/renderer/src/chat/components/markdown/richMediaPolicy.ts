@@ -179,8 +179,22 @@ export function stripHostileCanvasHeaders(html: string): string {
 export function buildInlineCanvasSrcdoc(html: string, token: string, themeCss: string): string {
   const cleaned = stripHostileCanvasHeaders(html);
   const head = `<meta http-equiv="Content-Security-Policy" content="${INLINE_CANVAS_CSP}"><style data-peer-theme>${escapeStyleText(themeCss)}</style><style>html,body{margin:0;background:var(--paper,var(--background));color:var(--ink,var(--foreground))}</style><script>${canvasBootSource(token)}</script>`;
-  if (/<head\b[^>]*>/i.test(cleaned)) return cleaned.replace(/<head\b[^>]*>/i, (open) => `${open}${head}`);
-  if (/<html\b[^>]*>/i.test(cleaned)) return cleaned.replace(/<html\b[^>]*>/i, (open) => `${open}<head>${head}</head>`);
+  // Skip leading whitespace and HTML comments before/between <!doctype>, <html>, and <head>
+  // so comments like `<!-- <head> -->` can never trap the injected CSP meta tag or boot script.
+  const leadingComments = /^(?:\s|<!--[\s\S]*?-->)*/;
+  const prefixMatch = cleaned.match(leadingComments);
+  const prefixLen = prefixMatch ? prefixMatch[0].length : 0;
+  const bodyAfterComments = cleaned.slice(prefixLen);
+  const headMatch = /^(?:<!doctype\b[^>]*>(?:\s|<!--[\s\S]*?-->)*)?(?:<html\b[^>]*>(?:\s|<!--[\s\S]*?-->)*)?<head\b[^>]*>/i.exec(bodyAfterComments);
+  if (headMatch) {
+    const insertAt = prefixLen + headMatch[0].length;
+    return `${cleaned.slice(0, insertAt)}${head}${cleaned.slice(insertAt)}`;
+  }
+  const htmlMatch = /^(?:<!doctype\b[^>]*>(?:\s|<!--[\s\S]*?-->)*)?<html\b[^>]*>/i.exec(bodyAfterComments);
+  if (htmlMatch) {
+    const insertAt = prefixLen + htmlMatch[0].length;
+    return `${cleaned.slice(0, insertAt)}<head>${head}</head>${cleaned.slice(insertAt)}`;
+  }
   return `<!doctype html><html><head>${head}</head><body>${cleaned}</body></html>`;
 }
 
@@ -226,16 +240,22 @@ export function readHostThemeCss(doc: Document = document): string {
 }
 
 export function sanitizeMermaidSvg(svg: string): string {
-  if (!svg.includes('<svg')) return '';
-  const cleaned = svg
+  if (!/<svg[\s/>]/i.test(svg)) return '';
+  let cleaned = svg
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
-    .replace(/<embed\b[^>]*>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\s(?:href|xlink:href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*'|javascript:[^\s>]+)/gi, '')
-    .replace(/\s(?:href|xlink:href|src)\s*=\s*(?:"\s*https?:[^"]*"|'\s*https?:[^']*')/gi, '');
-  return cleaned.includes('<svg') ? cleaned : '';
+    .replace(/<embed\b[^>]*>/gi, '');
+  // Match attributes preceded by whitespace OR `/` (HTML5 parses `<svg/onload=...>` as attribute separator).
+  let prev = '';
+  while (prev !== cleaned) {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(/([\s/])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, '$1')
+      .replace(/([\s/])(?:href|xlink:href|src)\s*=\s*(?:"\s*(?:javascript:|vbscript:|data:|https?:|\/\/)[^"]*"|'\s*(?:javascript:|vbscript:|data:|https?:|\/\/)[^']*'|(?:\s*(?:javascript:|vbscript:|data:|https?:|\/\/)[^\s/>]+))/gi, '$1')
+      .replace(/url\(\s*(?:"\s*(?:https?:|\/\/|javascript:|data:)[^"]*"|'\s*(?:https?:|\/\/|javascript:|data:)[^']*'|(?:https?:|\/\/|javascript:|data:)[^)]*)\)/gi, 'none');
+  }
+  return /<svg[\s/>]/i.test(cleaned) ? cleaned : '';
 }
 
 export interface MermaidPaint {
@@ -329,15 +349,23 @@ export class InlineCanvasPool {
   }
 
   observe(id: string, inView: boolean, now: number, priority = false) {
-    const current = this.entries.get(id) ?? { inView: false, lastSeen: 0, height: null, mounted: false, priority: false };
-    this.entries.set(id, {
+    const previous = this.entries.get(id);
+    const current = previous ?? { inView: false, lastSeen: 0, height: null, mounted: false, priority: false };
+    const beforeMounted = new Map<string, boolean>();
+    for (const [k, v] of this.entries) beforeMounted.set(k, v.mounted);
+    const nextEntry: PoolEntry = {
       ...current,
       inView,
       priority,
       lastSeen: inView ? now : current.lastSeen,
-    });
+    };
+    this.entries.set(id, nextEntry);
     this.rebalance();
-    this.emit();
+    const stateChanged = !previous
+      || previous.inView !== nextEntry.inView
+      || previous.priority !== nextEntry.priority
+      || [...this.entries].some(([k, v]) => beforeMounted.get(k) !== v.mounted);
+    if (stateChanged) this.emit();
   }
 
   rememberHeight(id: string, height: number) {
@@ -350,7 +378,8 @@ export class InlineCanvasPool {
   release(id: string) {
     const current = this.entries.get(id);
     if (!current) return;
-    this.entries.set(id, { ...current, inView: false, mounted: false, priority: false });
+    // Remove released entries so the shared pool cannot leak unboundedly over app lifetime.
+    this.entries.delete(id);
     this.rebalance();
     this.emit();
   }

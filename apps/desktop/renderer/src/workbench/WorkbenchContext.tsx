@@ -626,30 +626,31 @@ export function WorkbenchProvider({
 
   // 同步 CSS 变量：右栏宽度
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.style.setProperty('--za-workbench-width', `${width}px`);
-  }, [width, layoutHost]);
+  }, [width, layoutHost, resourceMode]);
 
   // 同步 CSS 变量：左栏当前宽度（拖拽态由 Resizer 直接覆盖此变量，松手后回落到 state）
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.style.setProperty('--za-sidebar-current-width', `${sidebarWidth}px`);
-  }, [sidebarWidth, layoutHost]);
+  }, [sidebarWidth, layoutHost, resourceMode]);
 
   // 根布局只投影当前可见的 Workbench；离开 Chat 时保留 open 状态但释放第三列。
+  // resourceMode 下布局全部由 BotResourceLayout 局部属性驱动，不污染 <html> 根节点避免整页样式重算。
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     const visible = workbenchIsLayoutVisible(open, isPageActive);
     document.documentElement.dataset.workbenchOpen = visible ? 'true' : 'false';
     document.documentElement.dataset.workbenchMaximized = visible && maximized ? 'true' : 'false';
     return () => {
       delete document.documentElement.dataset.workbenchMaximized;
     };
-  }, [open, maximized, isPageActive, layoutHost]);
+  }, [open, maximized, isPageActive, layoutHost, resourceMode]);
   useEffect(() => {
-    if (layoutHost !== 'root') return;
+    if (layoutHost !== 'root' || resourceMode) return;
     document.documentElement.dataset.sidebarCollapsed = sidebarCollapsed ? 'true' : 'false';
-  }, [sidebarCollapsed, layoutHost]);
+  }, [sidebarCollapsed, layoutHost, resourceMode]);
 
   // 窗口缩放时重新夹紧
   useEffect(() => {

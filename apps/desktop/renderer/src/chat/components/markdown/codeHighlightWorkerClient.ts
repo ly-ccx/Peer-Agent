@@ -15,6 +15,7 @@ export interface HighlightWorkerMessage {
 export interface HighlightTransport {
   post(message: { readonly id: number; readonly code: string; readonly language: string }): void;
   subscribe(listener: (message: HighlightWorkerMessage) => void): () => void;
+  onError?: (listener: () => void) => () => void;
 }
 
 const EMPTY: HighlightedCode = { html: null, language: null };
@@ -39,6 +40,7 @@ function browserTransport(): HighlightTransport | null {
   const worker = createHighlightWorker();
   if (!worker) return null;
   const listeners = new Set<(message: HighlightWorkerMessage) => void>();
+  const failureListeners = new Set<() => void>();
   let failed = false;
   worker.onmessage = (event: MessageEvent<unknown>) => {
     if (!isWorkerMessage(event.data)) return;
@@ -47,6 +49,9 @@ function browserTransport(): HighlightTransport | null {
   worker.onerror = () => {
     failed = true;
     worker.terminate();
+    for (const onFail of [...failureListeners]) onFail();
+    failureListeners.clear();
+    listeners.clear();
   };
   return {
     post(message) {
@@ -56,6 +61,11 @@ function browserTransport(): HighlightTransport | null {
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    onError(listener: () => void) {
+      if (failed) { listener(); return () => {}; }
+      failureListeners.add(listener);
+      return () => failureListeners.delete(listener);
     },
   };
 }
@@ -127,19 +137,34 @@ export function createCodeHighlightClient(options?: {
           void loadHighlightLanguage(plan.language).then(finish).catch(() => deliver(EMPTY));
         });
       };
+      let unsubscribe: (() => void) | null = null;
+      let unsubscribeError: (() => void) | null = null;
       try {
         const active = resolveTransport();
         if (!active) {
           locally();
         } else {
-          const unsubscribe = active.subscribe((message) => {
+          const cleanup = () => {
+            unsubscribe?.();
+            unsubscribe = null;
+            unsubscribeError?.();
+            unsubscribeError = null;
+          };
+          unsubscribe = active.subscribe((message) => {
             if (message.id !== id) return;
-            unsubscribe();
+            cleanup();
             deliver({ html: message.html, language: message.language });
           });
+          unsubscribeError = active.onError?.(() => {
+            cleanup();
+            transport = null;
+            locally();
+          }) ?? null;
           active.post({ id, code, language: plan.language });
         }
       } catch {
+        unsubscribe?.();
+        unsubscribeError?.();
         transport = null;
         locally();
       }

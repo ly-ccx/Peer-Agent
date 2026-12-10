@@ -316,7 +316,15 @@ function appendConclusion(group: MutableReply, turnId: string, text: string) {
   // earlier match, or on a similar/narrower restatement, would leave a streamed
   // paragraph in place of the delivered reply.
   if (last && last.text.trim().replace(/\s+/g, ' ') === text.trim().replace(/\s+/g, ' ')) return;
-  group.paragraphs.push({ id: `${turnId}:conclusion`, text });
+  const baseId = `${turnId}:conclusion`;
+  let id = baseId;
+  let suffix = 2;
+  while (group.paragraphIndex.has(id)) {
+    id = `${baseId}:${suffix}`;
+    suffix += 1;
+  }
+  group.paragraphIndex.set(id, group.paragraphs.length);
+  group.paragraphs.push({ id, text });
 }
 
 export function replyRowContains(row: BotConversationViewRow, id: string | null | undefined): boolean {

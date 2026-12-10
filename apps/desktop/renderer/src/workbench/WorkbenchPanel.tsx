@@ -5,7 +5,7 @@ import { PeerIcon } from '../ui/icons';
 import { usePointerResize } from '../app/hooks/usePointerResize';
 import { isImeKey } from '../chat/state/compositionGuard';
 import { selectionNavigation } from '../app/components/selectionNavigation';
-import { useEffect, useId, useRef, useState, type ReactElement } from 'react';
+import { memo, useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useWorkbench, type WorkbenchTabId } from './WorkbenchContext';
 import { BrowserView } from './views/BrowserView';
 import { FilesView } from './views/FilesView';
@@ -35,6 +35,14 @@ interface TabDef {
   readonly labelEn: string;
   readonly icon: ReactElement;
 }
+
+/** Preserves mounted view DOM/state while skipping React reconciliation when hidden or closed. */
+const FreezeWhenHidden = memo(
+  function FreezeWhenHidden({ children }: { readonly active: boolean; readonly children: ReactNode }) {
+    return <>{children}</>;
+  },
+  (prev, next) => !prev.active && !next.active,
+);
 
 function MaximizeIcon() {
   return (
@@ -302,15 +310,17 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
         {resourceMode && workspace?.detail ? <div ref={workspace.bindDetailTarget} className="workbench-view resource-details-slot"
           data-active={showingDetails} inert={!showingDetails} aria-hidden={!showingDetails}
           role="region" aria-label={workspace.detail.title} /> : null}
-        {resourceMode ? <ResourceConversationViews isZh={isZh} visible={activeTab === 'conversations'} active={interactiveOpen} /> : null}
-        {resourceMode ? <ResourceInteractiveViews isZh={isZh} visible={activeTab === 'interactive'} active={interactiveOpen} /> : null}
+        {resourceMode ? <FreezeWhenHidden active={interactiveOpen && activeTab === 'conversations'}><ResourceConversationViews isZh={isZh} visible={activeTab === 'conversations'} active={interactiveOpen} /></FreezeWhenHidden> : null}
+        {resourceMode ? <FreezeWhenHidden active={interactiveOpen && activeTab === 'interactive'}><ResourceInteractiveViews isZh={isZh} visible={activeTab === 'interactive'} active={interactiveOpen} /></FreezeWhenHidden> : null}
         {resourceMode ? <div className="workbench-view" data-active={activeTab === 'launcher'} inert={activeTab !== 'launcher'} aria-hidden={activeTab !== 'launcher'}>
+          <FreezeWhenHidden active={interactiveOpen && activeTab === 'launcher'}>
           <ResourceLauncher key={botWorkspaceId} isZh={isZh} active={interactiveOpen && activeTab === 'launcher'} recent={presentation.recent}
             onChanges={() => setActiveTab('changes')}
             onBrowseFiles={() => {
               if (botWorkspaceId && workspace) workspace.openReference({ kind: 'directory', workspaceId: botWorkspaceId, path: '.' });
               else navigation.toggle('files');
             }} />
+          </FreezeWhenHidden>
         </div> : null}
         <div
           className="workbench-view workbench-view--goal"
@@ -345,15 +355,18 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
           data-active={filesVisible}
           role={resourceMode ? 'region' : 'tabpanel'} aria-label={resourceMode ? (isZh ? '文件导航' : 'File navigation') : undefined} id={`${tabsId}-panel-files`} aria-labelledby={resourceMode ? undefined : `${tabsId}-tab-files`} tabIndex={0} inert={!filesVisible} aria-hidden={!filesVisible}
         >
+          <FreezeWhenHidden active={!resourceMode || (interactiveOpen && filesVisible)}>
           {navigation.mode === 'files' ? <AuxiliaryHeading isZh={isZh} onClose={navigation.close} /> : null}
           {resourceMode ? <ScopedResourceNavigator key={botWorkspaceId} isZh={isZh} active={interactiveOpen && filesVisible} />
             : <FilesView isZh={isZh} workspacePath={workspacePath} />}
+          </FreezeWhenHidden>
         </div>
         <div
           className="workbench-view workbench-view--documents"
           data-active={activeTab === 'documents'}
           role="tabpanel" id={`${tabsId}-panel-documents`} aria-labelledby={`${tabsId}-tab-documents`} tabIndex={0} inert={activeTab !== 'documents'} aria-hidden={activeTab !== 'documents'}
         >
+          <FreezeWhenHidden active={!resourceMode || (interactiveOpen && activeTab === 'documents')}>
           {(!resourceMode || !!botWorkspaceId && !!conversationId) ? <DocumentView
             isZh={isZh}
             session={documentSession}
@@ -365,17 +378,24 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
             hideTabStrip={resourceMode} botWorkspaceId={resourceMode ? botWorkspaceId : undefined}
             visible={!resourceMode || interactiveOpen && activeTab === 'documents'}
           /> : null}
+          </FreezeWhenHidden>
         </div>
         {resourceMode ? <div className="workbench-view" data-active={activeTab === 'changes'} inert={activeTab !== 'changes'} aria-hidden={activeTab !== 'changes'}>
+          <FreezeWhenHidden active={interactiveOpen && activeTab === 'changes'}>
           <ScopedResourceNavigator key={botWorkspaceId} isZh={isZh} changes active={interactiveOpen && activeTab === 'changes'} />
+          </FreezeWhenHidden>
         </div> : null}
         {resourceMode ? <div className="workbench-view" data-active={activeTab === 'directories'} inert={activeTab !== 'directories'} aria-hidden={activeTab !== 'directories'}>
+          <FreezeWhenHidden active={interactiveOpen && activeTab === 'directories'}>
           <ScopedResourceNavigator key={botWorkspaceId} isZh={isZh} tabbed active={interactiveOpen && activeTab === 'directories'} />
+          </FreezeWhenHidden>
         </div> : null}
 
         {resourceMode ? <aside className="resource-aux-pane resource-comparison-sidebar" data-active={navigation.mode === 'changes'}
           hidden={navigation.mode !== 'changes'} inert={navigation.mode !== 'changes'} aria-label={isZh ? '变更导航' : 'Changes navigation'}>
+          <FreezeWhenHidden active={interactiveOpen && navigation.mode === 'changes'}>
           <AuxiliaryHeading isZh={isZh} onClose={navigation.close} /><ComparisonNavigator isZh={isZh} />
+          </FreezeWhenHidden>
         </aside> : null}
       </div>
     </aside></ComparisonNavigationProvider>
