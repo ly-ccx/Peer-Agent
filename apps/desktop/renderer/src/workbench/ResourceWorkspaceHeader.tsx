@@ -1,6 +1,6 @@
 import { useResourceWorkspace } from './ResourceWorkspaceContext';
 import { PeerIcon, type PeerIconName } from '../ui/icons';
-import { ResourceTabStrip } from './ResourceTabStrip';
+import { ResourceTabStrip, resourceTabIds } from './ResourceTabStrip';
 import { useWorkbench } from './WorkbenchContext';
 import { resourceDetailReturnLabel } from './resourceDetailState';
 import { LAUNCHER_TAB } from './resourceWorkspaceState';
@@ -40,13 +40,14 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
     controls: `${idPrefix}-content`,
     icon: <PeerIcon name={tabIconForKind(item.kind)} size={13} />,
   }));
-  if (workspace?.effectiveTab === 'launcher' || items.length === 0) {
+  const isSingleLauncher = !workspace?.detailActive && items.length === 0;
+  if (!isSingleLauncher && workspace?.effectiveTab === 'launcher') {
     items.push({
       id: LAUNCHER_TAB,
       label: isZh ? '新标签页' : 'New tab',
       title: isZh ? '新标签页' : 'New tab',
       controls: `${idPrefix}-content`,
-      icon: <PeerIcon name="plus" size={13} />,
+      icon: <PeerIcon name="search" size={13} />,
     });
   }
   return <header className="resource-workspace-header">
@@ -54,6 +55,9 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       {parent ? <button className="ui-button" type="button" onClick={workspace.back}
         aria-label={backLabel} title={backLabel}><PeerIcon name="arrowLeft" size={16} /></button> : null}
       <span tabIndex={-1}>{workspace.detail.title}</span>
+    </div> : isSingleLauncher ? <div className="resource-header-title" id={resourceTabIds(idPrefix, LAUNCHER_TAB).tab}>
+      <PeerIcon name="blocks" size={14} />
+      <span>{isZh ? '资源工作台' : 'Resources'}</span>
     </div> : <ResourceTabStrip ensureActiveVisible idPrefix={idPrefix} ariaLabel={isZh ? '资源标签' : 'Resource tabs'} items={items}
       activeId={presentation.active} closeLabel={isZh ? '关闭标签' : 'Close tab'}
       onActivate={presentation.activate} onClose={key => {
@@ -64,7 +68,6 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       onClick={workspace?.back} title={returnTitle}>
       <PeerIcon name="arrowLeft" size={12} /><span>{returnLabel}</span>
     </button> : null}
-    <span className="resource-workspace-divider" aria-hidden="true" />
     <div className="resource-workspace-controls">
       <button type="button" className="ui-button" onClick={() => workbench.setMaximized(!workbench.maximized)} aria-pressed={workbench.maximized}
         title={workbench.maximized ? (isZh ? '恢复工作区' : 'Restore workspace') : (isZh ? '展开工作区' : 'Expand workspace')}

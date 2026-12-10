@@ -46,6 +46,14 @@ function useDeferredActive(active: boolean) {
   return active && armed;
 }
 
+export function formatRecentDirectoryLabel(rawPath: string, isZh: boolean): string {
+  const normalized = rawPath.trim().replace(/[/\\]+$/, '');
+  const segments = normalized.split(/[/\\]/).filter(segment => segment && segment !== '.');
+  const last = segments.at(-1);
+  if (!last || last === '.') return isZh ? '当前项目' : 'Project';
+  return last;
+}
+
 function RecentResource({ descriptor, record, owner, actions, isZh }: {
   readonly descriptor: RecentDescriptor; readonly record: RecentMetadataRecord | null;
   readonly owner: BotResourceOwner; readonly actions: ResourceWorkspaceActions; readonly isZh: boolean;
@@ -53,14 +61,14 @@ function RecentResource({ descriptor, record, owner, actions, isZh }: {
   if (descriptor.kind === 'interactive') {
     if (descriptor.reference.owner.workspaceId !== owner.workspaceId || descriptor.reference.owner.conversationId !== owner.conversationId) return null;
     return <button className="resource-recent" type="button" onClick={() => actions.openInteractive(descriptor.reference, descriptor.title)}>
-      <PeerIcon name="blocks" size={18} /><span>{descriptor.title || (isZh ? '交互结果' : 'Interactive result')}</span></button>;
+      <PeerIcon name="blocks" size={16} /><span>{descriptor.title || (isZh ? '交互结果' : 'Interactive result')}</span></button>;
   }
   // 目录最近项是事实描述符：标签身份就是引用本身，来源核对由标签内容完成（ADR 125）。
   if (descriptor.kind === 'directory') {
-    const label = descriptor.path.replace(/[/\\]+$/, '').split(/[/\\]/).filter(Boolean).at(-1) || (isZh ? '当前项目' : 'Project');
+    const label = formatRecentDirectoryLabel(descriptor.path, isZh);
     return <button className="resource-recent" type="button" title={descriptor.path} onClick={() => actions.openReference({ kind: 'directory', workspaceId: owner.workspaceId, path: descriptor.path,
       ...(descriptor.task ? { task: descriptor.task } : {}), ...(descriptor.relativeTo ? { relativeTo: descriptor.relativeTo } : {}) })}>
-      <PeerIcon name="folder" size={18} /><span>{label}</span>
+      <PeerIcon name="folder" size={16} /><span>{label}</span><span className="resource-recent-meta">{isZh ? '目录' : 'Folder'}</span>
     </button>;
   }
   const probe = recentProbe(owner, descriptor);
@@ -70,7 +78,7 @@ function RecentResource({ descriptor, record, owner, actions, isZh }: {
     ? actions.openUrl(descriptor.url!) : descriptor.kind === 'comparison' && descriptor.comparison && probe
       ? actions.openComparison({ ...probe, path: path!, kind: 'directory' }, descriptor.comparison)
       : actions.openReference({ ...probe!, path: path!, kind: 'file' })}>
-    <PeerIcon name={descriptor.kind === 'browser' ? 'globe' : 'fileText'} size={18} />
+    <PeerIcon name={descriptor.kind === 'browser' ? 'globe' : 'fileText'} size={16} />
     <span title={descriptor.kind === 'document' ? descriptor.revision?.commit : undefined}>{descriptor.kind === 'browser' ? new URL(descriptor.url).hostname : descriptor.kind === 'comparison' ? documentComparisonLabel(descriptor.comparison, isZh) : documentFileLabel(path ?? descriptor.path, descriptor.kind === 'document' ? descriptor.revision : undefined, isZh)}</span>
   </button>;
 }
@@ -123,13 +131,25 @@ export const ResourceLauncher = memo(function ResourceLauncher({ isZh, active, r
   }, [fetchActive, recentKey, owner?.workspaceId, owner?.conversationId]);
   const recentRows = useMemo(() => {
     if (!owner) return [];
-    return recent.flatMap(raw => {
+    const rows: { raw: string; descriptor: RecentDescriptor; record: RecentMetadataRecord | null }[] = [];
+    for (const raw of recent) {
       const descriptor = parseRecent(raw);
-      if (!descriptor) return [];
-      const record = descriptor.kind === 'document' || descriptor.kind === 'comparison'
-        ? readRecentMetadata(owner.workspaceId, raw) : null;
-      return [{ raw, descriptor, record }];
-    });
+      if (!descriptor) continue;
+      if (descriptor.kind === 'interactive') {
+        if (descriptor.reference.owner.workspaceId !== owner.workspaceId || descriptor.reference.owner.conversationId !== owner.conversationId) continue;
+        rows.push({ raw, descriptor, record: null });
+        continue;
+      }
+      if (descriptor.kind === 'directory' || descriptor.kind === 'browser') {
+        rows.push({ raw, descriptor, record: null });
+        continue;
+      }
+      const probe = recentProbe(owner, descriptor);
+      const record = readRecentMetadata(owner.workspaceId, raw);
+      if (!record?.ok || !record.resolvedPath || !probe) continue;
+      rows.push({ raw, descriptor, record });
+    }
+    return rows;
   }, [owner, recent, metadataRevision]);
   const submit = () => {
     if (!input.trim() || !workspace?.ready || !workspace.owner) return;
@@ -144,24 +164,34 @@ export const ResourceLauncher = memo(function ResourceLauncher({ isZh, active, r
     }
   };
   return <section className="resource-launcher" aria-label={isZh ? '新标签页' : 'New tab'}>
-    <form onSubmit={event => { event.preventDefault(); submit(); }}>
-      <label className="resource-address"><PeerIcon name="search" size={18} />
+    <form className="resource-launcher-search" onSubmit={event => { event.preventDefault(); submit(); }}>
+      <label className="resource-address"><PeerIcon name="search" size={16} />
         <input value={input} onChange={event => { setInput(event.target.value); setNotice(''); }} placeholder={isZh ? '输入网址、路径或查找文件' : 'Enter a URL, path or filename'}
           aria-label={isZh ? '网址或文件路径' : 'URL or file path'} onKeyDown={event => { if (event.key === 'Enter' && isImeKey(event.nativeEvent)) event.preventDefault(); }} />
-        <button type="submit" className="resource-search-submit" aria-label={isZh ? '打开或查找' : 'Open or search'} title={isZh ? '打开或查找' : 'Open or search'}><PeerIcon name="arrowRight" size={16} /></button>
+        <button type="submit" className="resource-search-submit" aria-label={isZh ? '打开或查找' : 'Open or search'} title={isZh ? '打开或查找' : 'Open or search'}><PeerIcon name="arrowRight" size={15} /></button>
       </label>
     </form>
-    {search ? <ResourceSearchResults key={workspace?.owner?.conversationId} query={search.query} candidates={search.candidates} requestId={search.id} active={active} isZh={isZh} /> : null}
-    <h2>{isZh ? '工具' : 'Tools'}</h2>
-    <div className="resource-launcher-tools">
-      <button type="button" className="resource-tool" onClick={() => { workbench.setActiveTab('browser'); setNotice(''); }}><PeerIcon name="globe" size={18} /><span>{isZh ? '网页' : 'Browser'}</span><PeerIcon name="chevronRight" size={14} /></button>
-      <button type="button" className="resource-tool" onClick={() => { setNotice(''); onBrowseFiles(); }}><PeerIcon name="folder" size={18} /><span>{isZh ? '文件与目录' : 'Files and folders'}</span><PeerIcon name="chevronRight" size={14} /></button>
-      <button type="button" className="resource-tool" onClick={() => { setNotice(''); onChanges(); }}><PeerIcon name="fileText" size={18} /><span>{isZh ? '查看更改' : 'View changes'}</span><PeerIcon name="chevronRight" size={14} /></button>
-    </div>
     {notice ? <p className="resource-launcher-notice" role="status">{notice}</p> : null}
-    {workspace && owner && recentRows.length ? <><h2>{isZh ? '最近' : 'Recent'}</h2><div className="resource-recent-list">
-      {recentRows.map(row => <RecentResource key={row.raw} descriptor={row.descriptor} record={row.record} owner={owner} actions={workspace} isZh={isZh} />)}
-    </div></> : null}
+    {search ? <ResourceSearchResults key={workspace?.owner?.conversationId} query={search.query} candidates={search.candidates} requestId={search.id} active={active} isZh={isZh} /> : null}
+    <section className="resource-launcher-card" aria-label={isZh ? '工具' : 'Tools'}>
+      <header className="resource-launcher-card-head">
+        <h2>{isZh ? '工具' : 'Tools'}</h2>
+      </header>
+      <div className="resource-launcher-tools">
+        <button type="button" className="resource-tool" onClick={() => { workbench.setActiveTab('browser'); setNotice(''); }}><PeerIcon name="globe" size={16} /><span>{isZh ? '网页' : 'Browser'}</span><PeerIcon name="chevronRight" size={14} /></button>
+        <button type="button" className="resource-tool" onClick={() => { setNotice(''); onBrowseFiles(); }}><PeerIcon name="folder" size={16} /><span>{isZh ? '文件与目录' : 'Files and folders'}</span><PeerIcon name="chevronRight" size={14} /></button>
+        <button type="button" className="resource-tool" onClick={() => { setNotice(''); onChanges(); }}><PeerIcon name="fileText" size={16} /><span>{isZh ? '查看更改' : 'View changes'}</span><PeerIcon name="chevronRight" size={14} /></button>
+      </div>
+    </section>
+    {workspace && owner && recentRows.length ? <section className="resource-launcher-card" aria-label={isZh ? '最近' : 'Recent'}>
+      <header className="resource-launcher-card-head">
+        <h2>{isZh ? '最近' : 'Recent'}</h2>
+        <span className="resource-launcher-card-count">{isZh ? `${recentRows.length} 项` : `${recentRows.length}`}</span>
+      </header>
+      <div className="resource-recent-list">
+        {recentRows.map(row => <RecentResource key={row.raw} descriptor={row.descriptor} record={row.record} owner={owner} actions={workspace} isZh={isZh} />)}
+      </div>
+    </section> : null}
     {workspace && owner ? <ResourceDraftLibrary key={`drafts:${owner.workspaceId}:${owner.conversationId}`} scope={{ workspaceId: owner.workspaceId }} isZh={isZh} active={fetchActive} onOpen={workspace.openDraft} /> : null}
     {workspace && owner ? <ResourceWindowHistory key={owner.workspaceId} workspaceId={owner.workspaceId} isZh={isZh} active={fetchActive} /> : null}
   </section>;

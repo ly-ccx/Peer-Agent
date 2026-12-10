@@ -901,22 +901,28 @@
     position: relative;
     min-width: 88px;
     max-width: 190px;
-    height: 30px;
-    border: 1px solid transparent;
-    border-radius: var(--ui-radius-row);
-    color: var(--graphite-mute);
+    height: 28px;
+    border: 0;
+    border-radius: var(--ui-radius-control-compact);
+    background: transparent;
+    color: var(--graphite-soft);
     user-select: none;
     -webkit-app-region: no-drag;
-    transition: background var(--za-motion-fast), color var(--za-motion-fast), border-color var(--za-motion-fast);
+    transition: background var(--za-motion-fast), color var(--za-motion-fast);
   }
   .resource-tab:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
+    background: var(--control-fill-hover);
     color: var(--graphite-base);
   }
   .resource-tab--active {
-    border-color: var(--ui-border-subtle, var(--chrome-hairline));
-    background: var(--control-fill);
+    border: 0;
+    background: var(--segment-active-bg, var(--paper-raised));
+    box-shadow: var(--segment-active-shadow, var(--shadow-row));
     color: var(--graphite-base);
+  }
+  [data-theme='dark'] .resource-tab--active {
+    background: var(--control-fill);
+    box-shadow: none;
   }
   .resource-tab-select {
     display: flex;
