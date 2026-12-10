@@ -531,7 +531,11 @@ mod tests {
         // including nine browser tools. Routines stay resident (ADR 152 first-turn calls).
         let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
         assert_eq!(CORE_CAPABILITIES.len(), 28);
-        assert_eq!(allow.len(), 33, "{allow:?}");
+        assert_eq!(
+            allow.len(),
+            CORE_CAPABILITIES.len() + DIRECT_LOCAL_EXTRAS.len(),
+            "{allow:?}"
+        );
         for gone in [
             "local.delegation.spawn_session",
             "local.delegation.list_sessions",
@@ -553,6 +557,7 @@ mod tests {
             "local.shell.stop",
             "local.web.fetch",
             "local.web.search",
+            crate::matter::tools::CANCEL_CAPABILITY,
             "local.matter.matter_dispatch",
             "local.routine.create",
         ] {
