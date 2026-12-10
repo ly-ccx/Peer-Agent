@@ -811,11 +811,9 @@ fn summarize_matter_row(service: &MatterService, workspace: &str, row: &Value) -
         if let Some(run) = detail["runs"].as_array().and_then(|runs| runs.first()) {
             item["latestRun"] = summarize_run(run);
         }
-        if let Some(report) = detail["matter"]["latestReportArtifact"]["relativePath"]
-            .as_str()
-            .or_else(|| detail["matter"]["latestReportArtifact"]["path"].as_str())
-        {
-            item["reportPath"] = json!(report);
+        if detail["matter"]["latestReportArtifact"].is_object() {
+            item["reportReady"] = json!(true);
+            item["reportHint"] = json!("Use matter_read with include_report=true.");
         }
     }
     item
@@ -1655,25 +1653,32 @@ mod tests {
                 );
 
                 // 4. matter_read by shorthand "#1" and cross-workspace isolation check (still 0 prompts).
-                let read_num = mcp_rpc(
-                    "tools/call",
-                    json!({"name": "matter_read", "arguments": {"matter_id": "#1"}}),
-                )
-                .await;
-                let read_env = parse_tool_payload(&read_num);
-                let read_out = &read_env["output"];
-                assert_eq!(read_out["ok"], true, "{read_env:?}");
-                assert_eq!(read_out["matterId"], ready_id);
+                for address in ["1", "#1", ready_id.as_str()] {
+                    let read = mcp_rpc(
+                        "tools/call",
+                        json!({"name":"matter_read","arguments":{"matter_id":address,"include_report":true,"include_spec":true}}),
+                    )
+                    .await;
+                    let read_env = parse_tool_payload(&read);
+                    let read_out = &read_env["output"];
+                    assert_eq!(read_out["ok"], true, "{read_env:?}");
+                    assert_eq!(read_out["matterId"], ready_id);
+                    assert_eq!(read_out["reportContent"], "Verified report body.\n");
+                    assert!(read_out["specContent"].as_str().unwrap().ends_with("Ready spec.\n"));
+                    assert_eq!(read_out["reportTruncated"], false);
+                }
                 assert_eq!(prompts.lock().unwrap().len(), 0);
 
                 let read_foreign = mcp_rpc(
                     "tools/call",
-                    json!({"name": "matter_read", "arguments": {"matter_id": foreign_id}}),
+                    json!({"name": "matter_read", "arguments": {"matter_id": foreign_id,"include_spec":true}}),
                 )
                 .await;
                 let foreign_env = parse_tool_payload(&read_foreign);
                 assert_eq!(foreign_env["ok"], false, "{foreign_env:?}");
                 assert_eq!(foreign_env["error"], "NOT_FOUND", "{foreign_env:?}");
+                assert_eq!(read_foreign["result"]["isError"], true);
+                assert!(!foreign_env.to_string().contains("Foreign spec."));
                 assert_eq!(prompts.lock().unwrap().len(), 0);
 
                 // 5. matter_dispatch with explicit runtime_spec (1 approval prompt under AskBeforeLocal).

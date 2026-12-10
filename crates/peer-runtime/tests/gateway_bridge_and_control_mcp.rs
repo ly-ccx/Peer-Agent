@@ -866,6 +866,9 @@ impl PeerControlHost for ControlHost {
             ControlCall::BrowserUse { .. } | ControlCall::RoutineManage { .. } => {
                 Err(ControlError::ApprovalRequired)
             }
+            ControlCall::MatterRead { .. } => Ok(ControlResult::HostResult(
+                json!({"output":{"ok":false,"code":"NOT_FOUND"},"evidenceRef":"tool-result://mcp-fixture"}),
+            )),
             _ => Ok(ControlResult::HostResult(json!({"receipt":"host-owned"}))),
         };
         self.calls.lock().unwrap().push(call);
@@ -951,6 +954,147 @@ async fn call(client: &Client, http: &ControlHttpMount, name: &str, args: Value)
         json!({"name":name,"arguments":args}),
     )
     .await
+}
+
+#[tokio::test]
+async fn control_mcp_accepts_client_metadata_and_reinitialization() {
+    let host = Arc::new(ControlHost::default());
+    let server = mcp_host(
+        scope(&[ControlTool::MatterList, ControlTool::MatterRead]),
+        host.clone(),
+    );
+    let http = server.bind_http().await.unwrap();
+    let client = client();
+    let negotiated = |version| {
+        let request = http_rpc(
+            &client,
+            &http,
+            rpc(
+                "initialize",
+                json!({"protocolVersion":version,"_meta":{"client":"fixture"}}),
+            ),
+        )
+        .header("MCP-Protocol-Version", "2026-07-28");
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let discover = http_rpc(&client, &http, rpc("server/discover", json!({})))
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(discover.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        negotiated("2025-11-25").await["result"]["protocolVersion"],
+        "2025-06-18"
+    );
+    assert_eq!(
+        negotiated("2025-03-26").await["result"]["protocolVersion"],
+        "2025-03-26"
+    );
+    assert_eq!(
+        exchange(
+            &client,
+            &http,
+            "tools/list",
+            json!({"_meta":{"progressToken":0}})
+        )
+        .await["error"]["code"],
+        -32002
+    );
+    initialize(&client, &http).await;
+    assert_eq!(
+        negotiated("2025-11-25").await["result"]["protocolVersion"],
+        "2025-06-18"
+    );
+    assert_eq!(negotiated("").await["error"]["code"], -32602);
+    assert!(
+        exchange(
+            &client,
+            &http,
+            "tools/list",
+            json!({"_meta":{"progressToken":0}})
+        )
+        .await["result"]["tools"]
+            .is_array()
+    );
+    let stale = http_rpc(&client, &http, rpc("tools/list", json!({})))
+        .header("MCP-Protocol-Version", "2025-03-26")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+
+    for params in [
+        json!({"name":"matter_list","arguments":null,"_meta":{"threadId":"codex","progressToken":1}}),
+        json!({"name":"matter_list","arguments":{},"_meta":{"antigravity.google/artifacts_dir":"untrusted","progressToken":"agy:2"}}),
+        json!({"name":"matter_list"}),
+    ] {
+        let reply = exchange(&client, &http, "tools/call", params).await;
+        assert_eq!(
+            reply["result"]["structuredContent"]["receipt"],
+            "host-owned"
+        );
+    }
+    for (params, diagnostic) in [
+        (json!({"name":"matter_list","_meta":null}), "INVALID_META"),
+        (json!({"name":"matter_list","_meta":[]}), "INVALID_META"),
+        (
+            json!({"name":"matter_list","_meta":{"progressToken":1.5}}),
+            "INVALID_META",
+        ),
+        (
+            json!({"name":"matter_list","_meta":{"progressToken":null}}),
+            "INVALID_META",
+        ),
+        (
+            json!({"name":"matter_list","extra":true}),
+            "INVALID_ENVELOPE",
+        ),
+        (
+            json!({"name":"matter_list","arguments":false}),
+            "INVALID_ARGUMENTS",
+        ),
+        (
+            json!({"name":"matter_list","arguments":{"_meta":{}}}),
+            "INVALID_ARGUMENTS",
+        ),
+    ] {
+        assert_eq!(
+            exchange(&client, &http, "tools/call", params).await["error"]["message"],
+            "INVALID_ARGUMENTS"
+        );
+        assert_eq!(
+            host.audit.lock().unwrap().last().unwrap()["code"],
+            diagnostic
+        );
+    }
+    assert_eq!(host.calls.lock().unwrap().len(), 3);
+    let failed = call(&client, &http, "matter_read", json!({"matter_id":"#4"})).await;
+    let result = &failed["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["structuredContent"]["evidenceRef"],
+        "tool-result://mcp-fixture"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        result["structuredContent"]
+    );
+    assert!(server.revoke_scope("run", "try"));
+    assert_eq!(
+        call(&client, &http, "matter_list", json!({})).await["error"]["message"],
+        "SCOPE_REVOKED"
+    );
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ const strictPaths = [
   '.peer-agent', '.peer-agent/runtime-instances.json', '.peer-agent/settings.json',
   '.codex/auth.json', '.codex/config.toml', '.claude/.credentials.json', '.claude/settings.json',
   '.gemini/antigravity-cli/settings.json',
+  '.gemini/antigravity-cli/cache/acp-auth-state.json', '.cursor/agent-cli-state.json', '.cursor/cli-config.json',
 ];
 const externalRoots = ['.codex', '.claude', '.gemini/antigravity-cli', '.cursor'];
 const protectedRoots = ['.peer-agent', '.gemini', '.codex', '.claude', '.cursor'];
@@ -59,6 +60,7 @@ export function coreLaunch(binary) {
     '(version 1)', '(allow default)',
     `(deny file-write* ${paths.join(' ')})`,
     `(deny file-read* ${paths[0]})`,
+    '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))',
   ].join('\n');
   return { command: '/usr/bin/sandbox-exec', args: ['-p', policy, binary, 'core', '--stdio'] };
 }

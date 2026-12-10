@@ -332,11 +332,8 @@ pub(crate) fn render_active_matter_summary(home: &Path, workspace: &str) -> Opti
                     format!("{run_status}/{engine}:{model}")
                 };
             }
-            if let Some(report) = detail["matter"]["latestReportArtifact"]["relativePath"]
-                .as_str()
-                .or_else(|| detail["matter"]["latestReportArtifact"]["path"].as_str())
-            {
-                report_part = report.to_owned();
+            if detail["matter"]["latestReportArtifact"].is_object() {
+                report_part = "ready (use matter_read with include_report=true)".into();
             }
         }
         let line = format!(
@@ -503,7 +500,8 @@ mod tests {
         assert!(summary.contains("Active Peer Matters"));
         assert!(summary.contains("#9 "));
         assert!(summary.contains("rev="));
-        assert!(summary.contains("report.v1.md"));
+        assert!(summary.contains("report=ready (use matter_read with include_report=true)"));
+        assert!(!summary.contains("/report."));
         assert!(
             !summary.contains("\n\n"),
             "summary must not contain blank lines that split the lead note block: {summary}"

@@ -324,9 +324,12 @@ impl PeerControlMcpServer {
             (_, ControlResult::HostResult(result)) => result,
             _ => return Err(ControlError::HostUnavailable),
         };
-        Ok(
-            json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result}),
-        )
+        let is_error = result["ok"] == false || result["output"]["ok"] == false;
+        let mut response = json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result});
+        if is_error {
+            response["isError"] = json!(true);
+        }
+        Ok(response)
     }
 }
 

@@ -238,11 +238,38 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     let files = MatterFiles::new(home);
+    let store = MatterStore::new(home);
+    let submitted = scope
+        .as_deref()
+        .map(|scope| store.has_matter_submission(scope, &matter_id, &run_id));
     let version = plan["delegationOrigin"]["reportVersion"]
         .as_u64()
         .unwrap_or(0)
         .saturating_add(1);
-    if !output.trim().is_empty() {
+    if let (Some(Ok(true)), Some(scope)) = (&submitted, scope.as_deref()) {
+        // The explicit submission already owns the report. The final reply may
+        // only be an acknowledgment, even when it is nonempty.
+        let registered = store
+            .max_artifact_version(scope, &matter_id, "report", &run_id)
+            .ok()
+            .filter(|version| *version > 0)
+            .and_then(|version| {
+                let relative = format!("runs/{run_id}/report.v{version}.md");
+                let slice = files
+                    .read_artifact_slice(&matter_id, &relative, 0, 1)
+                    .ok()?;
+                Some((relative, version, slice.total_bytes))
+            });
+        if let Some((relative, version, bytes)) = registered {
+            plan["delegationOrigin"]["reportPath"] = json!(relative);
+            plan["delegationOrigin"]["reportBytes"] = json!(bytes);
+            plan["delegationOrigin"]["reportVersion"] = json!(version);
+        } else {
+            plan["delegationOrigin"]["reportError"] = json!("MATTER_SUBMITTED_REPORT_UNAVAILABLE");
+        }
+    } else if let Some(Err(_)) = submitted {
+        plan["delegationOrigin"]["reportRegisterError"] = json!("MATTER_SUBMISSION_LOOKUP_FAILED");
+    } else if !output.trim().is_empty() {
         match files.write_run_report(&matter_id, &run_id, version, output) {
             Ok(written) => {
                 plan["delegationOrigin"]["reportPath"] = json!(written.relative_path);

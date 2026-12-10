@@ -88,12 +88,14 @@ async function projectCase({ root, binary, provider, cores, abort }, name, optio
   try {
     await start();
     project = await createProject(core, box.workspace);
-    const evidence = await verify({ box, project, provider, fixtures, restart });
-    if (fixtures) {
-      const failure = (await fixtures.observations()).find(row => row.fixtureError);
-      assert.ok(!failure, failure?.fixtureError);
+    try {
+      return await verify({ box, project, provider, fixtures, restart });
+    } finally {
+      if (fixtures) {
+        const failure = (await fixtures.observations()).find(row => row.fixtureError);
+        assert.ok(!failure, failure?.fixtureError);
+      }
     }
-    return evidence;
   } finally {
     try {
       await core?.shutdown();
@@ -114,7 +116,7 @@ async function main() {
     tree: git('rev-parse', 'HEAD^{tree}'), dirty: Boolean(git('status', '--porcelain')),
     binarySha256: await digest(binary),
     trackA: checks.map(([name], index) => ({ id: `A${index + 1}`, name, status: 'PENDING' })),
-    trackB: { id: 'B', name: 'Authenticated third-party CLI', status: live ? 'PENDING' : 'NOT_REQUESTED', engines: [] },
+    trackB: { id: 'B', name: 'Authenticated third-party CLIs and Peer Control Evidence', status: live ? 'PENDING' : 'NOT_REQUESTED', engines: [] },
     isolation: { id: 'I', name: 'Personal data and temporary process cleanup', status: 'PENDING' },
   };
   const before = await snapshot();

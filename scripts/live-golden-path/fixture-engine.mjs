@@ -281,7 +281,8 @@ async function claude() {
   let result;
   if (request) {
     const name = { read: 'Read', edit: 'Write', shell: 'Bash', glob: 'Glob', grep: 'Grep', ls: 'LS' }[request.kind];
-    const tool = { type: 'tool_use', name, id: request.toolId, input: request.input };
+    const input = request.kind === 'read' ? { file_path: request.path } : request.input;
+    const tool = { type: 'tool_use', name, id: request.toolId, input };
     event('assistant', { message: { id: 'tool-message', content: [tool] } });
     const settings = JSON.parse(readFileSync(flag('--settings'), 'utf8'));
     const hook = settings.hooks.PreToolUse[0].hooks[0];
@@ -296,7 +297,7 @@ async function claude() {
     await delay(25);
     event('user', { message: { content: [{ type: 'tool_result', tool_use_id: tool.id, is_error: !allowed, content: result }] } });
     if (verifying) {
-      const passed = allowed && result.includes('GATE_WORKER_DELIVERED_8842');
+      const passed = allowed && result === reportBody.trim();
       const refs = JSON.parse(text.match(/Known Worker Evidence Refs: (\[[^\n]*\])/)[1]);
       result = JSON.stringify({ passed, failedCriteria: [], missingEvidence: [],
         risks: [], evidenceRefs: passed ? (refs.length ? refs.slice(0, 1) : ['tool-result://' + tool.id]) : [],

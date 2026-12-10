@@ -67,3 +67,69 @@ export async function startProvider() {
     }),
   };
 }
+
+// This fixture supplies model decisions only. The real agy client sends each MCP
+// request through ACP, HTTP, and the Core broker and consumes the result itself.
+export async function startAgyProvider() {
+  const model = 'gemini-2.5-pro';
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.method === 'GET' && request.url === '/v1/models') {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ data: [{ id: model, object: 'model', created: 1, owned_by: 'fixture' }] }));
+        return;
+      }
+      assert.equal(request.url, '/v1/chat/completions');
+      assert.equal(request.headers.authorization, 'Bearer peer-gate-fixture');
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { messages, tools } = JSON.parse(Buffer.concat(chunks).toString());
+      const dialogue = messages.slice(messages.findLastIndex(message => message.role === 'user'));
+      const prompt = JSON.stringify(dialogue[0]?.content ?? '').replaceAll('\\"', '"');
+      const results = dialogue.filter(message => message.role === 'tool');
+      const mcp = tools?.find(tool => tool.function.name.toLowerCase() === 'call_mcp_tool');
+      let delta = { role: 'assistant', content: 'Gate' };
+      let finish = 'stop';
+      if (mcp) {
+        const id = prompt.match(/"matter_id":"(#[0-9]+)"/)?.[1];
+        const path = prompt.match(/"path":"(src\/live-[0-9a-f-]+\.txt)"/)?.[1];
+        assert.ok(id && path, 'Fixture did not receive the live MCP request');
+        const calls = [
+          ['matter_list', {}],
+          ['matter_read', { matter_id: id, include_report: true }],
+          ['workspace_read', { path }],
+        ];
+        if (results.length < calls.length) {
+          const [ToolName, Arguments] = calls[results.length];
+          delta = { role: 'assistant', tool_calls: [{
+            index: 0, id: 'gate-mcp-' + results.length, type: 'function',
+            function: { name: mcp.function.name, arguments: JSON.stringify({ ServerName: 'peer_control', ToolName, Arguments }) },
+          }] };
+          finish = 'tool_calls';
+        } else {
+          const markers = JSON.stringify(results).match(/GATE_(?:REPORT|FILE)_[0-9a-f-]+/g) ?? [];
+          delta.content = [...new Set(markers)].join(' ') || 'Missing MCP results';
+        }
+      }
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      for (const [chunk, reason] of [[delta, null], [{}, finish]]) {
+        response.write('data: ' + JSON.stringify({
+          id: 'gate-agy', object: 'chat.completion.chunk', created: 1, model,
+          choices: [{ index: 0, delta: chunk, finish_reason: reason }],
+        }) + '\n\n');
+      }
+      response.end('data: [DONE]\n\n');
+    } catch {
+      response.destroy();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    model, url: `http://127.0.0.1:${server.address().port}/v1`,
+    close: () => new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    }),
+  };
+}
