@@ -15,6 +15,8 @@ export interface TraceStep {
   readonly ended?: number;
   readonly duration?: number;
   readonly failed?: boolean;
+  readonly inProgress?: boolean;
+  readonly timingSource?: 'measured' | 'engine_events';
   readonly status?: ReturnType<typeof toolStepStatus>;
   readonly details?: ReplyTraceTool;
   readonly input?: ProjectAgentToolPreview;
@@ -28,6 +30,7 @@ export interface ReplyTrace {
   readonly started?: number;
   readonly total?: number;
   readonly modelTime?: number;
+  readonly hasEngineEventTiming?: boolean;
   readonly toolTime?: number;
   readonly failures: number;
   readonly toolCount: number;
@@ -219,11 +222,18 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
       started, ended, duration: traceNumber(segment.durationMs) ?? durationBetween(started, ended),
       status, failed, details, input: segment.input, output: segment.result });
   }
-  const spans = readTraceModelSpans(activity?.modelSpans ?? turn?.traceModelSpans ?? message?.traceModelSpans) ?? [];
-  const models: TraceStep[] = spans.map((span, index) => ({
-    id: `model:${index}`, kind: span.text ? 'thought' : 'model', name: 'model', text: span.text ?? '',
-    started: span.startedAtMs, ended: span.endedAtMs, duration: span.durationMs, failed: span.failed,
-  }));
+  const spans = readTraceModelSpans(
+    activity?.modelSpans ?? turn?.traceModelSpans ?? message?.traceModelSpans,
+    Boolean(activity && !activity.finishedAt && !['done', 'error', 'stopped', 'disposed'].includes(activity.phase)),
+  ) ?? [];
+  const models: TraceStep[] = spans.map((span, index) => {
+    const ended = span.inProgress ? Math.max(span.startedAtMs, now) : span.endedAtMs;
+    return {
+      id: `model:${span.id ?? index}`, kind: span.text ? 'thought' : 'model', name: 'model', text: span.text ?? '',
+      started: span.startedAtMs, ended, duration: span.inProgress ? durationBetween(span.startedAtMs, ended) : span.durationMs,
+      failed: span.failed, timingSource: span.timingSource, inProgress: span.inProgress,
+    };
+  });
   const explicitText = activity ? activity.segments.filter(segment => segment.kind === 'text' || segment.kind === 'reasoning_summary')
     : row.type === 'message' ? row.processUpdates ?? [] : [];
   const seenText = new Set([message?.content.trim(), ...models.map(model => model.text)]);
@@ -240,7 +250,8 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
     steps: [...tools, ...models].sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity)),
     started, total, phase, failures: tools.filter(step => step.failed).length, toolCount: tools.length,
     toolTime: toolTimings.length ? toolTimings.reduce((sum, step) => sum + (step.duration ?? 0), 0) : undefined,
-    modelTime: spans.length ? spans.reduce((sum, span) => sum + span.durationMs, 0) : undefined,
+    modelTime: spans.length ? models.reduce((sum, step) => sum + (step.duration ?? 0), 0) : undefined,
+    ...(spans.some(span => span.timingSource === 'engine_events') ? { hasEngineEventTiming: true } : {}),
     ...(contextUsage ? { contextUsage } : {}),
   };
 }

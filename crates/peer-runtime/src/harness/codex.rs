@@ -582,6 +582,15 @@ impl CodexAppServerHarness {
         serde_json::from_slice(&bytes).map_err(|_| "runtime_invalid_frame")
     }
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
+        self.request_observed(method, params, None).await
+    }
+
+    async fn request_observed(
+        &mut self,
+        method: &str,
+        params: Value,
+        on_dispatched: Option<&mut (dyn FnMut() + Send)>,
+    ) -> Result<Value, &'static str> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -591,6 +600,9 @@ impl CodexAppServerHarness {
             .send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await
             .map_err(|_| "runtime_disconnected")?;
+        if let Some(dispatched) = on_dispatched {
+            dispatched();
+        }
         for _ in 0..32 {
             let frame = self.frame().await?;
             if frame.get("method").is_some() && self.frames.len() < 32 {
@@ -739,16 +751,19 @@ impl CodexAppServerHarness {
     pub async fn cancel_turn(&mut self) -> Result<(), &'static str> {
         if self.turn.is_some() && !self.poisoned {
             let _ = tokio::time::timeout(Duration::from_millis(190), async {
-                self.operate(CodexOperation::Interrupt).await?;
+                self.operate(CodexOperation::Interrupt, None).await?;
                 loop {
                     match self.next().await? {
                         CodexObservation::Completed { .. } => return Ok::<(), &'static str>(()),
                         CodexObservation::Approval { ticket, .. } => {
-                            self.operate(CodexOperation::Decide {
-                                ticket,
-                                approval: None,
-                                checkout: None,
-                            })
+                            self.operate(
+                                CodexOperation::Decide {
+                                    ticket,
+                                    approval: None,
+                                    checkout: None,
+                                },
+                                None,
+                            )
                             .await?;
                         }
                         _ => {}
@@ -1071,7 +1086,11 @@ impl CodexAppServerHarness {
         Err("runtime_message_limit")
     }
 
-    async fn operate(&mut self, op: CodexOperation<'_>) -> Result<CodexObservation, &'static str> {
+    async fn operate(
+        &mut self,
+        op: CodexOperation<'_>,
+        on_dispatched: Option<&mut (dyn FnMut() + Send)>,
+    ) -> Result<CodexObservation, &'static str> {
         match op {
             CodexOperation::Open { model, resume } if self.thread.is_none() => {
                 self.open(model, resume).await
@@ -1125,7 +1144,9 @@ impl CodexAppServerHarness {
                 self.transcript = Some(transcript);
                 self.attempt = Some(*identity);
                 self.turn_images_dir = staged_dir;
-                let result = self.request("turn/start", params).await?;
+                let result = self
+                    .request_observed("turn/start", params, on_dispatched)
+                    .await?;
                 let id = wire_id(&result["turn"]["id"])?;
                 self.turn = Some(id.clone());
                 Ok(CodexObservation::Turn(id))
@@ -1198,11 +1219,22 @@ impl CodexAppServerHarness {
 impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
     type Output = Result<CodexObservation, &'static str>;
     async fn drive(&mut self, op: CodexOperation<'a>) -> Self::Output {
+        self.drive_with_dispatch(op, None).await
+    }
+}
+
+impl CodexAppServerHarness {
+    /// The callback observes a successfully written turn/start before its RPC reply.
+    pub async fn drive_with_dispatch(
+        &mut self,
+        op: CodexOperation<'_>,
+        on_dispatched: Option<&mut (dyn FnMut() + Send)>,
+    ) -> Result<CodexObservation, &'static str> {
         if matches!(op, CodexOperation::Close) {
             if !self.poisoned && self.turn.is_some() {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(75),
-                    self.operate(CodexOperation::Interrupt),
+                    self.operate(CodexOperation::Interrupt, None),
                 )
                 .await;
             }
@@ -1218,7 +1250,7 @@ impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
         if self.poisoned {
             return Err("runtime_session_closed");
         }
-        let result = tokio::time::timeout(Duration::from_secs(30), self.operate(op))
+        let result = tokio::time::timeout(Duration::from_secs(30), self.operate(op, on_dispatched))
             .await
             .unwrap_or(Err("runtime_protocol_timeout"));
         if result.is_err() {

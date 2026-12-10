@@ -74,6 +74,8 @@
 }
 .bot-trace-track .bot-trace-segment[data-lane="model"] { background: var(--state-success); }
 .bot-trace-track .bot-trace-segment[data-lane="model"][data-alternate="true"] { background: var(--state-thinking); }
+.bot-trace-track .bot-trace-segment[data-timing-source="engine_events"] { min-width: 0; }
+.bot-trace-track .bot-trace-segment[data-in-progress="true"] { opacity: .72; }
 .bot-trace-track .bot-trace-segment[data-failed="true"] { background: var(--state-danger); }
 .bot-trace-track .bot-trace-segment:is(:hover, [aria-pressed="true"], :focus-visible) { z-index: 1; outline: 1px solid var(--graphite-base); outline-offset: 1px; }
 .bot-trace-insight { color: var(--graphite-soft); margin: 1px 0 0; padding-inline-start: 80px; font-size: 11px; }

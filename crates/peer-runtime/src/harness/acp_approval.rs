@@ -51,14 +51,32 @@ impl AcpApprovalBridge {
         permissions: AcpPermissions,
         cancel: &CancellationToken,
     ) -> Result<Vec<AcpEvent>, &'static str> {
+        let mut events = Vec::new();
+        self.review_observed(driver, host, request, permissions, cancel, &mut |event| {
+            events.push(event)
+        })
+        .await?;
+        Ok(events)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn review_observed(
+        &self,
+        driver: &mut GenericAcpClientDriver,
+        host: &mut DirectTurnToolExecutor<'_>,
+        request: AcpPermission,
+        permissions: AcpPermissions,
+        cancel: &CancellationToken,
+        observe: &mut (dyn FnMut(AcpEvent) + Send),
+    ) -> Result<(), &'static str> {
         let (id, item, alias) = match admit_acp_tool(&driver.cwd, &request, permissions) {
             AcpAdmission::Deny => {
                 driver.resolve_permission(false, false).await?;
-                return Ok(vec![]);
+                return Ok(());
             }
             AcpAdmission::Allow => {
                 driver.resolve_permission(true, false).await?;
-                return Ok(vec![]);
+                return Ok(());
             }
             AcpAdmission::Ask { id, item, alias } => (id, item, alias),
         };
@@ -88,7 +106,7 @@ impl AcpApprovalBridge {
                 result = &mut effect => {
                     finished = true;
                     driver.resolve_permission(false, false).await?;
-                    return result.map(|_| vec![]).map_err(|err| err.0);
+                    return result.map(|_| ()).map_err(|err| err.0);
                 }
                 admitted = &mut admission => {
                     if admitted.is_err()
@@ -101,13 +119,13 @@ impl AcpApprovalBridge {
                     {
                         driver.resolve_permission(false, false).await?;
                         let _ = outcome.send(EffectOutcome::not_dispatched("runtime_authority_changed"));
-                        return Ok(vec![]);
+                        return Ok(());
                     }
                 }
             }
             allowed = true;
             driver.resolve_permission(true, false).await?;
-            let mut intervening = Vec::new();
+            let mut intervening = 0;
             loop {
                 let event = tokio::select! {
                     biased;
@@ -141,13 +159,16 @@ impl AcpApprovalBridge {
                             EffectOutcome::failed("runtime_acp_tool_failed")
                         };
                         let _ = outcome.send(result);
-                        intervening.push(event);
-                        return Ok(intervening);
+                        observe(event);
+                        return Ok(());
                     }
                     AcpEvent::Completed { .. } => return Err("runtime_attempt_effect_unknown"),
                     AcpEvent::Permission(_) => driver.resolve_permission(false, false).await?,
-                    _ if intervening.len() >= 32 => return Err("runtime_approval_interleaved"),
-                    _ => intervening.push(event),
+                    _ if intervening >= 32 => return Err("runtime_approval_interleaved"),
+                    _ => {
+                        intervening += 1;
+                        observe(event);
+                    }
                 }
             }
         };

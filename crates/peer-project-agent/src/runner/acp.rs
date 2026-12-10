@@ -1,6 +1,6 @@
 //! Project direct-chat projection of the ACP wire. The conversation owns
 //! durable session and dispatch receipts independently of process leases.
-use super::codex::{AcpToolRecord, ExternalActivityGuard, TurnContent, append_external_summary};
+use super::codex::{AcpToolRecord, ExternalActivityGuard, TurnContent};
 use super::*;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
@@ -267,6 +267,7 @@ impl ProjectAgentRunner {
                     dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
                 }
                 dispatched = true;
+                self.begin_external_trace(opts.workspace_id, &mut content);
                 loop {
                     let event = tokio::select! {
                         biased;
@@ -282,22 +283,23 @@ impl ProjectAgentRunner {
                             _ => Err("runtime_acp_turn_failed"),
                         },
                         AcpEvent::Permission(request) => {
-                            let events = tokio::select! {
+                            self.project_external_approval(opts.workspace_id, &mut content, true);
+                            let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
+                            tokio::select! {
                                 biased;
                                 _ = &mut revoked => {
                                     approval_cancel.cancel();
                                     return Err("runtime_authority_changed");
                                 }
-                                events = bridge.review(driver, host, request, permissions, &approval_cancel) => events?,
-                            };
-                            for event in events {
-                                self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
+                                review = bridge.review_observed(driver, host, request, permissions, &approval_cancel, &mut observe) => review?,
                             }
+                            self.project_external_approval(opts.workspace_id, &mut content, false);
                         }
                         event => self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event),
                     }
                 }
             }.await;
+            self.freeze_external_trace(opts.workspace_id, &mut content);
             peer_runtime::harness::revoke_managed_launch();
             let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
             let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
@@ -335,42 +337,55 @@ impl ProjectAgentRunner {
         event: AcpEvent,
     ) {
         match event {
-            AcpEvent::Text(text) => {
-                note_acp_progress(content);
-                content.streamed.push_str(clip_utf8_bytes(
-                    &text,
-                    (256_usize * 1024).saturating_sub(content.streamed.len()),
-                ));
-                self.set_activity_phase(workspace, "responding", Some(&content.streamed), false);
-            }
+            AcpEvent::Text(text) => self.project_external_text(workspace, content, &text),
             AcpEvent::Usage { used, size } => {
-                note_acp_progress(content);
+                content.engine_progress = true;
                 content.context_usage = Some(json!({"used":used,"size":size}));
             }
-            AcpEvent::Thought(text) => {
-                note_acp_progress(content);
-                let room = 8000_usize.saturating_sub(content.thought.len());
-                content.thought.push_str(clip_utf8_bytes(&text, room));
-                self.update_activity(workspace, |activity| {
-                    append_external_summary(&mut activity.segments, "acp-thought", &text)
-                });
-            }
+            AcpEvent::Thought(text) => self.project_external_thought(workspace, content, &text),
             AcpEvent::Tool { id, update } => {
-                note_acp_progress(content);
-                let now = now_iso();
-                let now_ms = parse_iso_ms(&now).unwrap_or(0);
+                content.engine_progress = true;
+                let now_ms = content.model_trace.now_ms();
+                if seen.len() >= MAX_ACP_TOOL_STEPS && !seen.contains(&id) {
+                    // The detail view is bounded, but unlisted tools still block model timing.
+                    if update["status"]
+                        .as_str()
+                        .and_then(acp_tool_terminal)
+                        .is_some()
+                    {
+                        content.model_trace.tool_finished(&id, now_ms);
+                    } else {
+                        content.model_trace.tool_started(&id, now_ms);
+                    }
+                    self.update_activity(workspace, |activity| {
+                        activity.model_spans = content.model_trace.live_spans();
+                    });
+                    return;
+                }
+                let now = super::external_model_trace::wall_time_iso(now_ms);
                 for activity in fold_acp_tool(content, seen, &id, &update, now_ms) {
                     match activity {
-                        AcpActivity::Start { name, input } => self.record_activity_tool_start(
-                            workspace,
-                            &id,
-                            &name,
-                            None,
-                            &now,
-                            json!({"text": input.to_string(), "truncated": false, "redacted": input.to_string().contains("[redacted]")}),
-                            None,
-                        ),
-                        AcpActivity::Finish { success, result, start, end, duration } => {
+                        AcpActivity::Start { name, input } => {
+                            content.model_trace.tool_started(&id, now_ms);
+                            self.record_activity_tool_start(
+                                workspace,
+                                &id,
+                                &name,
+                                None,
+                                &now,
+                                json!({"text": input.to_string(), "truncated": false, "redacted": input.to_string().contains("[redacted]")}),
+                                None,
+                                Some(content.model_trace.live_spans()),
+                            );
+                        }
+                        AcpActivity::Finish {
+                            success,
+                            result,
+                            start,
+                            end,
+                            duration,
+                        } => {
+                            content.model_trace.tool_finished(&id, end);
                             self.record_activity_tool_finish(
                                 workspace,
                                 &id,
@@ -379,6 +394,7 @@ impl ProjectAgentRunner {
                                 result,
                                 None,
                                 Some((start, end, duration)),
+                                Some(content.model_trace.live_spans()),
                             );
                         }
                     }
@@ -387,15 +403,6 @@ impl ProjectAgentRunner {
             _ => {}
         }
     }
-}
-
-fn note_acp_progress(content: &mut TurnContent) {
-    if content.started_at.is_none() {
-        let now = now_iso();
-        content.started_ms = parse_iso_ms(&now);
-        content.started_at = Some(now);
-    }
-    content.engine_progress = true;
 }
 
 fn acp_name_fallback(name: &str) -> bool {
@@ -426,6 +433,8 @@ enum AcpActivity {
     },
 }
 
+const MAX_ACP_TOOL_STEPS: usize = 100;
+
 fn fold_acp_tool(
     content: &mut TurnContent,
     seen: &mut std::collections::HashSet<String>,
@@ -433,7 +442,7 @@ fn fold_acp_tool(
     update: &Value,
     now_ms: i64,
 ) -> Vec<AcpActivity> {
-    if !seen.contains(id) && seen.len() >= 100 {
+    if !seen.contains(id) && seen.len() >= MAX_ACP_TOOL_STEPS {
         return Vec::new();
     }
     let first = seen.insert(id.to_owned());
@@ -505,7 +514,6 @@ fn fold_acp_tool(
     } else {
         json!({"ok": false, "status": if denied { "denied" } else { "failed" }, "error": error})
     };
-    content.tool_intervals.push((started_ms, ended_ms));
     content.steps.push(json!({
         "toolCallId": id,
         "name": name,
@@ -529,7 +537,7 @@ fn fold_acp_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::super::codex::{acp_model_spans, classify_acp_interruption};
+    use super::super::codex::classify_acp_interruption;
     use super::*;
 
     fn tool_update(
@@ -551,12 +559,100 @@ mod tests {
     }
 
     #[test]
+    fn acp_activity_projects_spans_without_private_thought() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("ACP Bot")).unwrap();
+        let workspace = &entry.workspace_id;
+        let runner = host.runner();
+        runner.init_activity(ProjectAgentActivity {
+            workspace_id: workspace.clone(),
+            conversation_id: profile.agent_conversation_id.unwrap(),
+            turn_id: "acp-trace".into(),
+            work_id: None,
+            revision: 1,
+            started_at: now_iso(),
+            prior_work_trace: None,
+            finished_at: None,
+            reply_to: Vec::new(),
+            phase: "thinking".into(),
+            reply_text: String::new(),
+            segments: Vec::new(),
+            model_spans: Vec::new(),
+        });
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        runner.begin_external_trace(workspace, &mut content);
+        let dispatched = runner.activity_for(workspace).unwrap();
+        assert!(dispatched.model_spans[0].in_progress);
+
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Thought("PRIVATE_ACP_THOUGHT".into()),
+        );
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Text("Public progress".into()),
+        );
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Tool {
+                id: "read".into(),
+                update: json!({"title":"read_file","kind":"read","status":"in_progress"}),
+            },
+        );
+        let running_tool = runner.activity_for(workspace).unwrap();
+        let closed = &running_tool.model_spans[0];
+        assert_eq!(closed.id, dispatched.model_spans[0].id);
+        assert_eq!(
+            closed.ended_at_ms,
+            running_tool.segments[0]["startedAtMs"].as_i64()
+        );
+        assert!(
+            !json!(running_tool)
+                .to_string()
+                .contains("PRIVATE_ACP_THOUGHT")
+        );
+
+        runner.project_external_approval(workspace, &mut content, true);
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Tool {
+                id: "read".into(),
+                update: json!({"status":"completed"}),
+            },
+        );
+        assert_eq!(runner.activity_for(workspace).unwrap().model_spans.len(), 1);
+        runner.project_external_approval(workspace, &mut content, false);
+        let resumed = runner.activity_for(workspace).unwrap();
+        assert!(resumed.model_spans[1].in_progress);
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Text("Finished".into()),
+        );
+        runner.freeze_external_trace(workspace, &mut content);
+        let finished = runner.activity_for(workspace).unwrap();
+        assert_eq!(finished.model_spans, content.model_trace.settled_spans());
+        assert_eq!(finished.model_spans[1].id, resumed.model_spans[1].id);
+        assert!(!finished.model_spans[1].in_progress);
+    }
+
+    #[test]
     fn acp_tool_updates_keep_identity_input_error_and_timing() {
         let mut content = TurnContent::default();
         let mut seen = std::collections::HashSet::new();
-        note_acp_progress(&mut content);
-        content.started_ms = Some(1_000);
-        content.thought = "先读仓库".into();
+        content.engine_progress = true;
         for (index, id) in ["read-1", "read-2", "read-3", "read-4"]
             .into_iter()
             .enumerate()
@@ -635,15 +731,6 @@ mod tests {
         );
         assert!(content.permission_denied);
         assert!(content.steps.iter().all(|step| step["name"] != "acp.tool"));
-        let spans = acp_model_spans(
-            content.started_ms.unwrap(),
-            1_800,
-            &content.tool_intervals,
-            &content.thought,
-        );
-        assert!(!spans.is_empty());
-        assert!(spans.iter().any(|span| span.duration_ms > 0));
-        assert_eq!(spans[0].text.as_deref(), Some("先读仓库"));
         let failure =
             classify_acp_interruption(ProjectError::code("empty_model_response"), &content, true);
         assert_eq!(failure.code, "acp_permission_interrupted");

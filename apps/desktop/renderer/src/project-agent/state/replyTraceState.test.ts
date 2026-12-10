@@ -190,3 +190,39 @@ test('replyTrace extracts and formats runtimeContextUsage and preserves it acros
   assert.ok(zeroRow && zeroRow.type === 'message');
   assert.equal(replyTrace(zeroRow, start).contextUsage, undefined);
 });
+
+test('external spans extend on the display clock and keep their coordinates when saved', () => {
+  const closed = { id: 3, timingSource: 'engine_events', startedAtMs: start, endedAtMs: start + 1_500, durationMs: 1_500 } as const;
+  const open = { id: 8, timingSource: 'engine_events', startedAtMs: start + 2_100, durationMs: 0, inProgress: true } as const;
+  const live = { type: 'activity', id: active.turnId, activity: { ...active, modelSpans: [closed, open] } } as const;
+  const early = replyTrace(live, start + 3_000);
+  const late = replyTrace(live, start + 4_000);
+  assert.equal(early.modelTime, 2_400);
+  assert.equal(late.modelTime, 3_400);
+  assert.equal(late.hasEngineEventTiming, true);
+  assert.equal(late.steps[1].id, 'model:8');
+  assert.equal(late.steps[1].ended, start + 4_000);
+  assert.equal(late.steps[1].inProgress, true);
+
+  const settled = {
+    ...open, inProgress: false, endedAtMs: start + 4_000, durationMs: 1_900,
+  };
+  const row = replyDetailsFromPage('answer', { ok: true, messages: [
+    { id: 'turn', kind: 'agent_turn', meta: { diagnosticTiming: { startedAt: active.startedAt,
+      durationMs: 4_000, modelSpans: [closed, settled] } } },
+    { id: 'answer', kind: 'agent_reply', turnId: 'turn', role: 'assistant', content: 'Ready.' },
+  ] });
+  assert.ok(row && row.type === 'message');
+  const history = replyTrace(row, start + 10_000);
+  assert.equal(history.hasEngineEventTiming, true);
+  assert.equal(history.modelTime, late.modelTime);
+  assert.equal(history.total, late.total);
+  assert.deepEqual(history.steps.map(step => [step.id, step.started, step.ended]),
+    late.steps.map(step => [step.id, step.started, step.ended]));
+  assert.equal(history.steps[1].inProgress, undefined);
+});
+
+test('engine timing copy describes inference in both supported languages', () => {
+  assert.equal(createI18n('zh-CN').t('projectAgent.trace.engineEventTiming'), '模型分段按引擎事件与工具间隙推导');
+  assert.equal(createI18n('en-US').t('projectAgent.trace.engineEventTiming'), 'Model spans derived from engine events and tool gaps');
+});

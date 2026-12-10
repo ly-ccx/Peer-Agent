@@ -1,9 +1,7 @@
 //! Ordinary project chat through the selected, frozen Claude account.
 use super::{
-    codex::{
-        ExternalActivityGuard, MAX_REPLY_BYTES, TurnContent, append_external_summary,
-        note_external_progress, record_external_thought,
-    },
+    codex::{ExternalActivityGuard, MAX_REPLY_BYTES, TurnContent},
+    external_model_trace::OutputVisibility,
     *,
 };
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
@@ -378,6 +376,7 @@ impl ProjectAgentRunner {
                             &prepared_attachments.images,
                         ) => res.map_err(ProjectError::code)?,
                     }
+                    self.begin_external_trace(opts.workspace_id, &mut content);
                     loop {
                         let observation = peer_runtime::harness::drive_managed_engine(
                             host.as_mut().expect("direct host opened"),
@@ -403,7 +402,8 @@ impl ProjectAgentRunner {
                                 result,
                             } => {
                                 if let Some(text) = result {
-                                    note_external_progress(&mut content);
+                                    content.engine_progress = true;
+                                    content.model_trace.observe_output(OutputVisibility::Public, &text);
                                     content.reply = clip_utf8_bytes(&text, MAX_REPLY_BYTES).into();
                                 }
                                 return Ok(());
@@ -412,6 +412,7 @@ impl ProjectAgentRunner {
                                 return Err(classify_claude_failure(driver.last_error_detail()));
                             }
                             ClaudeObservation::Approval(request) => {
+                                self.project_external_approval(opts.workspace_id, &mut content, true);
                                 let mut observe = |event| {
                                     self.project_claude_observation(
                                         opts.workspace_id,
@@ -431,6 +432,7 @@ impl ProjectAgentRunner {
                                     )
                                     .await
                                     .map_err(ProjectError::code)?;
+                                self.project_external_approval(opts.workspace_id, &mut content, false);
                             }
                             ClaudeObservation::ToolProposed { id, name } => {
                                 let tool_input = driver.take_tool_input(&id);
@@ -485,6 +487,7 @@ impl ProjectAgentRunner {
                     },
                     monitor
                 );
+                self.freeze_external_trace(opts.workspace_id, &mut content);
                 peer_runtime::harness::revoke_managed_launch();
                 let cancelled = cancel.is_cancelled()
                     || interrupted == Some("CANCELLED")
@@ -556,20 +559,10 @@ impl ProjectAgentRunner {
     ) {
         match event {
             ClaudeObservation::Text(delta) => {
-                note_external_progress(content);
-                let available = MAX_REPLY_BYTES.saturating_sub(content.streamed.len());
-                content
-                    .streamed
-                    .push_str(clip_utf8_bytes(&delta, available));
-                self.set_activity_phase(workspace, "responding", Some(&content.streamed), false);
+                self.project_external_text(workspace, content, &delta)
             }
-            ClaudeObservation::Thinking { index, text } => {
-                note_external_progress(content);
-                record_external_thought(content, &text);
-                let id = format!("claude-thinking-{index}");
-                self.update_activity(workspace, |activity| {
-                    append_external_summary(&mut activity.segments, &id, &text)
-                });
+            ClaudeObservation::Thinking { text, .. } => {
+                self.project_external_thought(workspace, content, &text)
             }
             ClaudeObservation::ToolProposed { id, name } => {
                 self.record_external_tool_start(
@@ -685,9 +678,6 @@ mod tests {
         );
 
         assert!(content.engine_progress);
-        assert!(content.started_at.is_some());
-        assert!(content.started_ms.is_some());
-        assert_eq!(content.thought, "Checking repository files.");
         assert_eq!(content.streamed, "Done reading README.");
         assert_eq!(content.steps.len(), 1);
         assert_eq!(content.steps[0]["name"], "claude.Read");
@@ -695,7 +685,6 @@ mod tests {
         assert!(content.steps[0]["startedAtMs"].as_i64().is_some());
         assert!(content.steps[0]["endedAtMs"].as_i64().is_some());
         assert!(content.steps[0]["durationMs"].as_u64().is_some());
-        assert_eq!(content.tool_intervals.len(), 1);
     }
 
     #[cfg(unix)]

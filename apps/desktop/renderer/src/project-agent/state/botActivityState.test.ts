@@ -209,3 +209,13 @@ test('incomplete activity snapshots omitting segments, replyTo, or replyText sta
   const mockI18n = { locale: 'zh-CN', t: (key: string) => key } as unknown as Parameters<typeof replyActivityLabel>[1];
   assert.equal(replyActivityLabel(partial, mockI18n), 'projectAgent.chat.activity.thinking');
 });
+
+test('an earlier in-progress span cannot replace the final timing at the same turn ID', () => {
+  const span = { id: 4, timingSource: 'engine_events', startedAtMs: Date.parse(activity.startedAt) } as const;
+  const live: ProjectAgentActivity = { ...activity,
+    modelSpans: [{ ...span, inProgress: true, durationMs: 0 }] };
+  const settled: ProjectAgentActivity = { ...live, revision: live.revision + 1, phase: 'done',
+    modelSpans: [{ ...span, endedAtMs: span.startedAtMs + 1_000, durationMs: 1_000 }] };
+  assert.equal(mergeBotActivity(live, settled, 'w'), settled);
+  assert.equal(mergeBotActivity(settled, live, 'w'), settled);
+});
