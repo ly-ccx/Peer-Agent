@@ -579,3 +579,271 @@ async fn published_interaction_model_notifies_once_after_a_long_rebuild() {
     );
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_clears_holds() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let failing_loader: ModelLoader = Arc::new(|_, _, _, _, _| {
+        Box::pin(async { Err(RpcError::internal_error("MODEL_UNAVAILABLE")) })
+    });
+    let engine = start_engine(home.path(), Some(failing_loader));
+    let runtime = &engine.project_host;
+    let (entry, _) = runtime
+        .host
+        .bind_workspace(project.path(), Some("Wake Passthrough Bot"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+
+    // Drive a real failed user input through the workspace pump so
+    // heartbeat_paused_inputs and Model delivery blocker are populated naturally.
+    submit(runtime, &workspace, "failed-user-input");
+    runtime.wake_workspace_for_user_input(&workspace);
+    wait_for_pump_exit(runtime, &workspace).await;
+    assert!(
+        runtime.is_paused_after_failure(&workspace),
+        "idle workspace with paused user input should pause heartbeat"
+    );
+
+    // Enqueue a background worker wake event in inbox -> heartbeat must NOT be paused!
+    runtime
+        .host
+        .inbox()
+        .append(
+            &workspace,
+            &[json!({
+                "eventId": "ev-bg-wake-1",
+                "kind": "session_ended",
+                "workspaceId": workspace,
+                "sessionId": "sess-bg-1",
+                "at": "2026-12-10T00:00:00.000Z",
+                "payload": {"status": "completed", "summary": "Worker finished"}
+            })],
+        )
+        .unwrap();
+    assert!(
+        !runtime.is_paused_after_failure(&workspace),
+        "pending background inbox wake must bypass heartbeat_paused_inputs"
+    );
+
+    // Switching runtime clears holds, heartbeat pause, and model delivery blocker
+    runtime.on_conversation_runtime_changed(&workspace);
+    assert!(
+        !runtime
+            .heartbeat_paused_inputs
+            .lock()
+            .unwrap()
+            .contains_key(&workspace)
+    );
+    assert!(runtime.host.failure_hold(&workspace).is_none());
+    assert!(
+        runtime
+            .input_delivery_blocker_for(
+                &workspace,
+                &peer_project_agent::matter::ConversationThreadTarget::MainChat,
+            )
+            .is_none()
+    );
+    engine.shutdown_and_drain().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_engine_wake_delivers_without_peer_core_model_and_preserves_resume_session() {
+    use peer_protocol::{
+        runtime_harness::{RuntimeBinding, RuntimeKind},
+        runtime_manifest::RuntimeInstanceUpsertInput,
+    };
+    use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let log_path = home.path().join("fake-claude-wake.log");
+    let bin_path = home.path().join("fake-claude-wake");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("2.1.300 (Claude Code)", flush=True)
+    sys.exit(0)
+
+with open({log_path:?}, "a", encoding="utf-8") as log:
+    log.write("ARGS:" + json.dumps(args) + "\n")
+
+sid = None
+for flag in ("--resume", "--session-id"):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            sid = args[idx + 1]
+            break
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        print(json.dumps({{
+            "type": "control_response",
+            "response": {{
+                "subtype": "success",
+                "request_id": msg.get("request_id"),
+                "response": {{
+                    "models": [{{"value": "claude-sonnet-4-5", "supportedEffortLevels": ["medium"]}}]
+                }}
+            }}
+        }}), flush=True)
+        continue
+    if msg.get("type") == "user":
+        content = msg.get("message", {{}}).get("content", "")
+        with open({log_path:?}, "a", encoding="utf-8") as log:
+            log.write("USER:" + json.dumps(content) + "\n")
+        reply = (
+            "Background worker result delivered by Claude Code."
+            if isinstance(content, str) and "worker-sess-99" in content
+            else "Initial Claude reply establishing native session."
+        )
+        print(json.dumps({{
+            "type": "system",
+            "subtype": "init",
+            "session_id": sid,
+            "model": "claude-sonnet-4-5"
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "assistant",
+            "session_id": sid,
+            "message": {{
+                "id": "msg_1",
+                "content": [{{"type": "text", "text": reply}}]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "result",
+            "session_id": sid,
+            "subtype": "success",
+            "is_error": False,
+            "result": reply
+        }}), flush=True)
+        sys.exit(0)
+"#,
+    );
+    std::fs::write(&bin_path, script).unwrap();
+    let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin_path, perms).unwrap();
+
+    let store = RuntimeInstanceStore::new(home.path());
+    let mut settings = preset(ManifestCatalog::get("claude_code").unwrap()).settings;
+    settings.binary_path = Some(bin_path.to_string_lossy().into_owned());
+    store
+        .upsert(RuntimeInstanceUpsertInput {
+            expected_revision: Some(store.list().unwrap().revision),
+            instance: settings,
+        })
+        .unwrap();
+
+    // Intentionally configure a model_loader that ALWAYS fails with MODEL_UNAVAILABLE:
+    // both Claude direct chat and Claude background wake must NOT require Peer Core model!
+    let failing_loader: ModelLoader = Arc::new(|_, _, _, _, _| {
+        Box::pin(async { Err(RpcError::internal_error("MODEL_UNAVAILABLE")) })
+    });
+    let engine = start_engine(home.path(), Some(failing_loader));
+    let runtime = &engine.project_host;
+    let (entry, profile) = runtime
+        .host
+        .bind_workspace(project.path(), Some("External Wake Bot"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+
+    runtime
+        .host
+        .profiles()
+        .set_runtime_binding(
+            &workspace,
+            Some(RuntimeBinding {
+                kind: RuntimeKind::ClaudeCode,
+                instance_id: Some("claude-code-default".into()),
+                model: Some("claude-sonnet-4-5".into()),
+                effort: None,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+    // Turn 1: direct user input establishes real native session "claude-live-sess-42"
+    submit(runtime, &workspace, "seed-session-1");
+    runtime.wake_workspace_for_user_input(&workspace);
+    wait_for_pump_exit(runtime, &workspace).await;
+
+    // Turn 2: enqueue a background worker wake event and drive a real heartbeat tick
+    let at = "2026-12-10T00:00:00.000Z";
+    runtime
+        .host
+        .inbox()
+        .append(
+            &workspace,
+            &[json!({
+                "eventId": "ev-ext-wake-99",
+                "kind": "session_ended",
+                "workspaceId": workspace,
+                "sessionId": "worker-sess-99",
+                "at": at,
+                "payload": {"status": "completed", "summary": "Build succeeded cleanly."}
+            })],
+        )
+        .unwrap();
+
+    runtime.heartbeat_and_check_takeovers().await;
+    wait_for_pump_exit(runtime, &workspace).await;
+
+    let history = runtime
+        .host
+        .conversations()
+        .read_committed(&conversation, None, 1024 * 1024)
+        .unwrap()
+        .history
+        .messages;
+    assert!(
+        !history
+            .iter()
+            .any(|row| row["meta"]["errorCode"] == "MODEL_UNAVAILABLE"),
+        "external wake must not fail with MODEL_UNAVAILABLE: {history:?}"
+    );
+    let wake_reply = history
+        .iter()
+        .find(|row| row["kind"] == "agent_reply" && row["turnKind"] == "wake")
+        .expect("external engine should commit a wake reply");
+    assert_eq!(
+        wake_reply["content"],
+        "Background worker result delivered by Claude Code."
+    );
+    assert_eq!(wake_reply["proactive"], true);
+    assert_eq!(
+        wake_reply["runtimeIdentity"]["runRuntimeKind"],
+        "claude_code"
+    );
+    assert!(
+        wake_reply["meta"]["wakeEventIds"]
+            .as_array()
+            .is_some_and(|ids| ids.contains(&json!("ev-ext-wake-99"))),
+        "wake reply must record wakeEventIds: {wake_reply:?}"
+    );
+
+    // Verify native Claude resume session continuity was preserved
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let first_session = history
+        .iter()
+        .find_map(|row| row["runtimeProtocol"]["sessionId"].as_str())
+        .expect("first turn should commit a Claude native sessionId");
+    assert!(
+        log.contains(&format!("\"--resume\", \"{first_session}\"")),
+        "external wake must resume the existing Claude native session {first_session}: {log}"
+    );
+    assert!(log.contains("worker-sess-99"), "{log}");
+    engine.shutdown_and_drain().await;
+}

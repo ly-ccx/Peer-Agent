@@ -1949,12 +1949,123 @@ impl NativeProjectHost {
         })
     }
 
+    pub fn has_pending_wake_work(&self, workspace_id: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.inbox.has_pending(workspace_id)
+            || self.has_due_delivery(workspace_id, now_ms)
+            || MatterService::new(&self.data_home).has_work(workspace_id)
+    }
+
+    /// Resolve the active runtime selection for an existing conversation (used by wake turns
+    /// and model preparation when no fresh `ProjectInput` carries a per-input override).
+    pub fn resolve_conversation_runtime_selection(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<DirectRuntimeSelection, ProjectError> {
+        let profile = self
+            .profiles
+            .read_strict(workspace_id)?
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let ws_path = self
+            .registry
+            .get(workspace_id)?
+            .map(|entry| PathBuf::from(entry.real_path))
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let main_conv = profile.agent_conversation_id.as_deref();
+        let meta = self.conversations.read_metadata(conversation_id)?.metadata;
+        let candidate: Option<peer_protocol::runtime_harness::RuntimeBinding> = meta
+            .as_ref()
+            .and_then(|m| m.get("runtimeCandidate"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let locked: Option<peer_protocol::runtime_harness::LockedConversationRuntime> = meta
+            .as_ref()
+            .and_then(|m| m.get("lockedRuntime"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        if let Some(lock) = locked {
+            return conversation_runtime::adopt_locked_selection(
+                &self.conversations,
+                &self.data_home,
+                &ws_path,
+                conversation_id,
+                &lock,
+                candidate.as_ref(),
+            );
+        }
+        if let Some(binding) = candidate.as_ref() {
+            return DirectRuntimeSelection::resolve(
+                &self.data_home,
+                Some(binding),
+                None,
+                main_conv == Some(conversation_id),
+            )
+            .map_err(|error| ProjectError::code(error.code));
+        }
+        DirectRuntimeSelection::resolve(
+            &self.data_home,
+            profile.runtime_binding.as_ref(),
+            None,
+            main_conv == Some(conversation_id),
+        )
+        .map_err(|error| ProjectError::code(error.code))
+    }
+
+    /// Resolve the runtime selection for the next runnable wake conversation of a workspace,
+    /// so model preparation does not require a Peer Core model when the wake targets an
+    /// external engine (Codex / Claude Code / ACP).
+    pub fn resolve_pending_wake_runtime(
+        &self,
+        workspace_id: &str,
+        main_conversation: Option<&str>,
+    ) -> Option<DirectRuntimeSelection> {
+        let main_id = main_conversation.map(str::to_owned).or_else(|| {
+            self.profiles
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+                .and_then(|p| p.agent_conversation_id)
+        })?;
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let matter_service = MatterService::new(&self.data_home);
+        let mut pending = self
+            .supervisor
+            .coordination_wakes(workspace_id, None, now_ms)
+            .unwrap_or_default();
+        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
+        let main_held = self.conversation_busy(&main_id) || self.is_wake_held(workspace_id, now_ms);
+        let main_work = pending
+            .iter()
+            .any(|event| event["targetConversationId"] == main_id)
+            || self.inbox.has_pending(workspace_id)
+            || self.has_due_delivery(workspace_id, now_ms);
+        let target = if (!main_work || main_held)
+            && let Some(thread) = pending
+                .iter()
+                .filter_map(|event| event["targetConversationId"].as_str())
+                .find(|target| {
+                    *target != main_id
+                        && !self.conversation_busy(target)
+                        && !self.is_wake_held(
+                            &Self::thread_hold_key(workspace_id, &main_id, target),
+                            now_ms,
+                        )
+                }) {
+            thread.to_owned()
+        } else {
+            main_id
+        };
+        self.resolve_conversation_runtime_selection(workspace_id, &target)
+            .ok()
+    }
+
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
         ws_path: &Path,
         conv_id: &str,
-        models: (&NativeModel, Option<&NativeModel>),
+        models: (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
@@ -2265,7 +2376,21 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let outcome = Box::pin(self.runner.run_turn_with_verifier(
+        let wake_selection =
+            match self.resolve_conversation_runtime_selection(workspace_id, conv_id) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.supervisor.settle_coordination_wakes(
+                        workspace_id,
+                        conv_id,
+                        &events,
+                        false,
+                        false,
+                    )?;
+                    return Err(err);
+                }
+            };
+        let outcome = Box::pin(self.runner.run_foreground_wake_turn(
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -2284,6 +2409,7 @@ impl NativeProjectHost {
                 preempted: Some(&preempted),
                 ..Default::default()
             },
+            &wake_selection,
             &wake_cancel,
         ))
         .await;
@@ -2463,17 +2589,16 @@ impl NativeProjectHost {
         let promoted = self.supervisor.promote_queued(workspace_id, true)?;
         report.promoted_session_ids = promoted.start;
 
-        if let Some(model) = model
-            && let Some(outcome) = self
-                .maybe_run_wake_turn(
-                    workspace_id,
-                    &ws_path,
-                    &conv_id,
-                    (model, verifier_model),
-                    worker_model_selection,
-                    cancel,
-                )
-                .await?
+        if let Some(outcome) = self
+            .maybe_run_wake_turn(
+                workspace_id,
+                &ws_path,
+                &conv_id,
+                (model, verifier_model),
+                worker_model_selection,
+                cancel,
+            )
+            .await?
         {
             report.wake_turns_run += 1;
             report.last_turn = Some(outcome);
@@ -2706,7 +2831,7 @@ impl NativeProjectHost {
                 workspace_id,
                 &ws_path,
                 &conv_id,
-                (model, None),
+                (Some(model), None),
                 worker_model_selection,
                 cancel,
             )

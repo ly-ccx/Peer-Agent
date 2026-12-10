@@ -224,6 +224,9 @@ pub struct ClaudeStreamJsonDriver {
     frames: VecDeque<ClaudeObservation>,
     initialized: bool,
     model: Option<String>,
+    observed_usage: Option<UsageAmounts>,
+    last_error_detail: Option<String>,
+    tool_inputs: BTreeMap<String, Value>,
     closed: bool,
 }
 
@@ -237,7 +240,24 @@ impl ClaudeStreamJsonDriver {
         resume: Option<Uuid>,
     ) -> Result<Self, &'static str> {
         Self::connect_scoped(
-            launch, instance, workspace, data_home, permission, resume, false,
+            launch, instance, workspace, data_home, permission, resume, None, None, false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_configured(
+        launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        permission: RuntimePermissionTranslator,
+        resume: Option<Uuid>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        Self::connect_scoped(
+            launch, instance, workspace, data_home, permission, resume, model, effort, false,
         )
         .await
     }
@@ -251,7 +271,7 @@ impl ClaudeStreamJsonDriver {
         resume: Option<Uuid>,
     ) -> Result<Self, &'static str> {
         Self::connect_scoped(
-            launch, instance, workspace, data_home, permission, resume, true,
+            launch, instance, workspace, data_home, permission, resume, None, None, true,
         )
         .await
     }
@@ -260,6 +280,23 @@ impl ClaudeStreamJsonDriver {
         &self.session
     }
 
+    pub fn observed_model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn observed_usage(&self) -> Option<UsageAmounts> {
+        self.observed_usage.clone()
+    }
+
+    pub fn last_error_detail(&self) -> Option<&str> {
+        self.last_error_detail.as_deref()
+    }
+
+    pub fn take_tool_input(&mut self, id: &str) -> Option<Value> {
+        self.tool_inputs.remove(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn connect_scoped(
         launch: AdmittedClaudeLaunch,
         instance: &FrozenRuntimeInstance,
@@ -267,6 +304,8 @@ impl ClaudeStreamJsonDriver {
         data_home: &Path,
         permission: RuntimePermissionTranslator,
         resume: Option<Uuid>,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
         worker: bool,
     ) -> Result<Self, &'static str> {
         let mut launch = launch.0;
@@ -314,7 +353,15 @@ impl ClaudeStreamJsonDriver {
         // Default discovery never reads or mutates the user's ordinary Claude account.
         launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), config.clone()));
         Self::spawn(
-            launch, workspace, data_home, config, permission, resume, worker,
+            launch,
+            workspace,
+            data_home,
+            config,
+            permission,
+            resume,
+            requested_model,
+            requested_effort,
+            worker,
         )
         .await
     }
@@ -327,6 +374,8 @@ impl ClaudeStreamJsonDriver {
         config: PathBuf,
         permission: RuntimePermissionTranslator,
         resume: Option<Uuid>,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
         worker: bool,
     ) -> Result<Self, &'static str> {
         let scope = workspace
@@ -386,9 +435,20 @@ impl ClaudeStreamJsonDriver {
         if let Some(config) = control.as_deref() {
             args.extend(["--mcp-config", config]);
         }
-        let model = super::launch_resources::gateway_model();
+        let model = super::launch_resources::gateway_model().or_else(|| {
+            requested_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        });
         if let Some(model) = model.as_deref() {
             args.extend(["--model", model]);
+        }
+        let effort = requested_effort
+            .map(str::trim)
+            .filter(|level| !level.is_empty() && *level != "default");
+        if let Some(effort) = effort {
+            args.extend(["--effort", effort]);
         }
         let mut protected = vec![
             config,
@@ -450,6 +510,9 @@ impl ClaudeStreamJsonDriver {
             frames: VecDeque::new(),
             initialized: false,
             model: None,
+            observed_usage: None,
+            last_error_detail: None,
+            tool_inputs: BTreeMap::new(),
             closed: false,
         };
         if let Err(error) = initialize(&mut driver.cli).await {
@@ -785,7 +848,11 @@ impl ClaudeStreamJsonDriver {
         if event["type"] == "control_response" {
             return Ok(());
         }
-        if event["session_id"] != self.session {
+        let pre_init_error_result = !self.initialized
+            && event["type"] == "result"
+            && event["is_error"] == true
+            && event["session_id"].is_null();
+        if !pre_init_error_result && event["session_id"] != self.session {
             return Err("runtime_scope_mismatch");
         }
         if event["type"] == "system" && event["subtype"] == "init" {
@@ -889,6 +956,10 @@ impl ClaudeStreamJsonDriver {
                     let digest =
                         super::approval::digest(&block["input"]).ok_or("runtime_invalid_frame")?;
                     self.proposals.insert(id.into(), (name.into(), digest));
+                    if self.tool_inputs.len() < 128 {
+                        self.tool_inputs
+                            .insert(id.into(), sanitize_claude_tool_input(&block["input"]));
+                    }
                     Some(ClaudeObservation::ToolProposed {
                         id: id.into(),
                         name,
@@ -951,6 +1022,7 @@ impl ClaudeStreamJsonDriver {
         let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
         if let Some(usage) = event.get("usage").filter(|value| !value.is_null()) {
             let amounts = claude_usage(usage)?;
+            self.observed_usage = Some(amounts.clone());
             let event_id = wire_id(&event["uuid"]).unwrap_or(&identity.attempt_id);
             let reference = event["total_cost_usd"]
                 .as_f64()
@@ -964,6 +1036,9 @@ impl ClaudeStreamJsonDriver {
                 reference,
                 self.model.as_deref(),
             )?;
+        }
+        if !success {
+            self.last_error_detail = extract_claude_error_detail(event);
         }
         transcript.finish(
             identity,
@@ -1052,4 +1127,71 @@ fn claude_usage(usage: &Value) -> Result<UsageAmounts, &'static str> {
         cache_write_tokens,
         total_tokens,
     })
+}
+
+fn clip_str(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn sanitize_claude_tool_input(input: &Value) -> Value {
+    let Some(map) = input.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in map.iter().take(16) {
+        match value {
+            Value::String(s) => {
+                if crate::manifest::contains_secret(s) {
+                    out.insert(key.clone(), json!("[redacted]"));
+                } else {
+                    out.insert(key.clone(), json!(clip_str(s, 512)));
+                }
+            }
+            Value::Number(_) | Value::Bool(_) | Value::Null => {
+                out.insert(key.clone(), value.clone());
+            }
+            other => {
+                let text = other.to_string();
+                if crate::manifest::contains_secret(&text) {
+                    out.insert(key.clone(), json!("[redacted]"));
+                } else {
+                    out.insert(key.clone(), json!(clip_str(&text, 512)));
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn extract_claude_error_detail(event: &Value) -> Option<String> {
+    let raw = event["result"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            event["errors"].as_array().and_then(|arr| {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .or_else(|| v["message"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect();
+                (!joined.is_empty()).then(|| joined.join("; "))
+            })
+        })?;
+    if crate::manifest::contains_secret(&raw) {
+        return Some("[redacted]".to_owned());
+    }
+    Some(clip_str(&raw, 1024).to_owned())
 }

@@ -1,6 +1,6 @@
 //! Project direct-chat projection of the ACP wire. The conversation owns
 //! durable session and dispatch receipts independently of process leases.
-use super::codex::{AcpToolRecord, TurnContent, append_external_summary};
+use super::codex::{AcpToolRecord, ExternalActivityGuard, TurnContent, append_external_summary};
 use super::*;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
@@ -16,10 +16,8 @@ impl ProjectAgentRunner {
         retry: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
-        let input = opts
-            .user_inputs
-            .first()
-            .ok_or_else(|| ProjectError::code("invalid_runtime_input"))?;
+        let prepared_input = self.prepare_external_turn_input(opts, retry)?;
+        let input = &prepared_input.input;
         let epoch = self
             .coordination
             .lease_epoch(opts.workspace_id)
@@ -53,11 +51,7 @@ impl ProjectAgentRunner {
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
-        let turn_id = format!(
-            "turn-{}",
-            crate::sha256_json(&json!([opts.conversation_id, input.input_id, retry]))
-        );
-        let anchor = format!("input-{}", input.input_id);
+        let turn_id = prepared_input.turn_id.clone();
         let reply_id = format!("{turn_id}-reply");
         let transcript = HarnessTranscript::new(
             &self.data_home,
@@ -111,13 +105,14 @@ impl ProjectAgentRunner {
             revision: 1,
             started_at: now_iso(),
             finished_at: None,
-            reply_to: vec![anchor.clone()],
+            reply_to: prepared_input.reply_to.clone(),
             phase: "thinking".into(),
             reply_text: String::new(),
             segments: Vec::new(),
             model_spans: Vec::new(),
             prior_work_trace: None,
         });
+        let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
 
         let global_bot = profile.is_global();
         let remote_turn = opts
@@ -141,7 +136,7 @@ impl ProjectAgentRunner {
                 coordination: Arc::clone(&self.coordination),
                 epoch: epoch.clone(),
                 holds_lease: opts.holds_lease,
-                anchors: vec![anchor.clone()],
+                anchors: prepared_input.reply_to.clone(),
             }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
@@ -182,10 +177,16 @@ impl ProjectAgentRunner {
                 same_instance,
                 crate::runtime_binding::ExternalResumeMode::DispatchSession,
             )?;
-            let prompt = crate::attachments::append_external_text_attachments(
+            let mut prompt = crate::attachments::append_external_text_attachments(
                 external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
                 &prepared_attachments.text_blocks,
             );
+            let fallback_prompt = prepared.fallback_bridge_prompt.map(|bridged| {
+                crate::attachments::append_external_text_attachments(
+                    external_launch::with_context_note(context_note.as_deref(), bridged),
+                    &prepared_attachments.text_blocks,
+                )
+            });
             let resume = prepared.resume_session_id;
             let mut lease = tokio::select! {
                 biased;
@@ -219,13 +220,24 @@ impl ProjectAgentRunner {
                     opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
                 }?;
                 content.resume_diagnostic = opened.resume_diagnostic;
+                if opened.resume_diagnostic.is_some()
+                    && let Some(bridged) = fallback_prompt
+                {
+                    prompt = bridged;
+                }
                 frozen.model = opened.model;
                 if opened.effort.is_some() {
                     frozen.effort = opened.effort;
                 }
-                let digest = crate::sha256_json(&json!({"kind":"user", "anchors":[anchor], "events":[]}));
-                direct_recovery::record_intake(&store, opts, &turn_id, &digest, None, &frozen)
-                    .map_err(|error| error.code)?;
+                direct_recovery::record_intake(
+                    &store,
+                    opts,
+                    &turn_id,
+                    &prepared_input.intake_digest,
+                    None,
+                    &frozen,
+                )
+                .map_err(|error| error.code)?;
                 if !still_admitted() || cancel.is_cancelled() {
                     return Err("CANCELLED");
                 }
@@ -284,6 +296,7 @@ impl ProjectAgentRunner {
                 }
             }.await;
             peer_runtime::harness::revoke_managed_launch();
+            let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
             let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
             let stopped = if explicitly_stopped || matches!(turn, Err("runtime_approval_cancelled" | "runtime_approval_expired")) {
                 driver.cancel().await
@@ -292,14 +305,21 @@ impl ProjectAgentRunner {
             };
             let closed = lease.finish(turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok()).await;
             if let Some(host) = direct {
-                host.finish().await.map_err(|error| ProjectError::code(error.0))?;
+                let host_res = host.finish().await;
+                if !cancelled {
+                    host_res.map_err(|error| ProjectError::code(error.0))?;
+                }
+            }
+            if cancelled {
+                return Err(ProjectError::code("CANCELLED"));
             }
             stopped.and(closed).and(turn).map_err(ProjectError::code)
         }).await;
 
-        let end = self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, run);
-        if end.is_err() {
-            self.set_activity_phase(opts.workspace_id, "error", None, true);
+        let end =
+            self.settle_external_turn(opts, &frozen, &prepared_input, &reply_id, &mut content, run);
+        if end.is_ok() {
+            activity_guard.disarm();
         }
         end
     }

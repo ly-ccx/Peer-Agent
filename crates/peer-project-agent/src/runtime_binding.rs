@@ -731,6 +731,7 @@ pub(crate) enum ExternalResumeMode {
 pub(crate) struct ExternalDirectTurnContext {
     pub resume_session_id: Option<String>,
     pub prompt: String,
+    pub fallback_bridge_prompt: Option<String>,
 }
 
 fn sanitize_bridge_field(text: &str) -> String {
@@ -933,19 +934,37 @@ pub(crate) fn prepare_external_direct_turn(
         return Ok(ExternalDirectTurnContext {
             resume_session_id: state.resume_session_id,
             prompt: format!("{context}\n\n{}", input.text),
+            fallback_bridge_prompt: None,
         });
     }
+
+    let bridged_prompt =
+        build_silent_bridge_prompt(workspace_path, state.facts, state.last_source, &input.text);
 
     if state.resume_session_id.is_some() {
         return Ok(ExternalDirectTurnContext {
             resume_session_id: state.resume_session_id,
             prompt: input.text.clone(),
+            fallback_bridge_prompt: bridged_prompt,
         });
     }
 
-    let goal = if !state.facts.goal.trim().is_empty() {
-        state.facts.goal
-    } else if let Some(last) = state.facts.recent.back() {
+    Ok(ExternalDirectTurnContext {
+        resume_session_id: None,
+        prompt: bridged_prompt.unwrap_or_else(|| input.text.clone()),
+        fallback_bridge_prompt: None,
+    })
+}
+
+fn build_silent_bridge_prompt(
+    workspace_path: &Path,
+    facts: crate::host::conversation_runtime::HandoffFacts,
+    last_source: Option<(String, Option<RuntimeKind>)>,
+    user_text: &str,
+) -> Option<String> {
+    let goal = if !facts.goal.trim().is_empty() {
+        facts.goal
+    } else if let Some(last) = facts.recent.back() {
         last.lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or(last)
@@ -954,19 +973,13 @@ pub(crate) fn prepare_external_direct_turn(
         String::new()
     };
     if goal.is_empty() {
-        return Ok(ExternalDirectTurnContext {
-            resume_session_id: None,
-            prompt: input.text.clone(),
-        });
+        return None;
     }
 
-    let (source_instance_id, source_kind) = state
-        .last_source
-        .unwrap_or_else(|| ("peer-builtin".into(), Some(RuntimeKind::Peer)));
-    let file_revisions = crate::host::conversation_runtime::handoff_file_revisions(
-        workspace_path,
-        &state.facts.files,
-    );
+    let (source_instance_id, source_kind) =
+        last_source.unwrap_or_else(|| ("peer-builtin".into(), Some(RuntimeKind::Peer)));
+    let file_revisions =
+        crate::host::conversation_runtime::handoff_file_revisions(workspace_path, &facts.files);
     let draft_pack = peer_protocol::runtime_harness::ContextHandoffPack {
         pack_version: peer_runtime::context_handoff::PACK_VERSION,
         source_runtime_instance_id: source_instance_id,
@@ -974,24 +987,167 @@ pub(crate) fn prepare_external_direct_turn(
         source_attempt_id: None,
         matter_id: None,
         current_goal: goal,
-        decisions: state.facts.decisions,
+        decisions: facts.decisions,
         touched_files: file_revisions.keys().cloned().collect(),
         file_revisions,
-        recent_turns_summary: state
-            .facts
-            .recent
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join("\n"),
-        open_questions: state.facts.questions,
+        recent_turns_summary: facts.recent.into_iter().collect::<Vec<_>>().join("\n"),
+        open_questions: facts.questions,
         source_links: Vec::new(),
     };
-    let prompt = match peer_runtime::context_handoff::build_context_handoff(draft_pack) {
-        Ok(pack) => format!("{}\n\n{}", format_silent_context_bridge(&pack), input.text),
-        Err(_) => input.text.clone(),
-    };
-    Ok(ExternalDirectTurnContext {
-        resume_session_id: None,
-        prompt,
-    })
+    peer_runtime::context_handoff::build_context_handoff(draft_pack)
+        .ok()
+        .map(|pack| format!("{}\n\n{}", format_silent_context_bridge(&pack), user_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProjectInput;
+
+    #[test]
+    fn prepare_external_direct_turn_builds_sanitized_fallback_bridge_even_when_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = peer_store::ConversationStore::new(dir.path());
+        let conv = "conv-resume-fallback";
+        let at = "2026-12-10T00:00:00.000Z";
+        store
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(conv),
+                    title: "Resume Fallback",
+                    workspace_id: "ws-resume-fallback",
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "chat",
+                    created_at: at,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let identity = RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::ClaudeCode,
+            runtime_instance_id: "local:claude".into(),
+            manifest_id: Some("claude_code".into()),
+            instance_config_fingerprint: Some("fp-1".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            effort: None,
+            profile_revision: None,
+            model_provider_id: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: "turn-prev".into(),
+            turn_id: "turn-prev".into(),
+            attempt_id: "turn-prev".into(),
+        };
+        store
+            .append_message_idempotent(
+                conv,
+                &json!({
+                    "id": "input-prev",
+                    "role": "user",
+                    "kind": "user_input",
+                    "inputId": "prev",
+                    "content": "Check auth config with token sk-proj-secret1234567890abcdef1234567890",
+                    "createdAt": at,
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+        store
+            .append_message_idempotent(
+                conv,
+                &json!({
+                    "id": "reply-prev",
+                    "role": "assistant",
+                    "kind": "agent_reply",
+                    "content": "Decision: keep workspace config local and never commit secrets.",
+                    "runtimeIdentity": identity,
+                    "createdAt": at,
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+        store
+            .append_message_idempotent(
+                conv,
+                &json!({
+                    "id": "dispatch-prev",
+                    "role": "assistant",
+                    "kind": "direct_tool_step",
+                    "content": "",
+                    "turnId": "turn-prev",
+                    "runtimeIdentity": identity,
+                    "runtimeProtocol": {
+                        "phase": "dispatch",
+                        "status": "dispatched",
+                        "sessionId": "claude-sess-prev",
+                    },
+                    "createdAt": at,
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+
+        let input = ProjectInput {
+            input_id: "next-1".into(),
+            runtime_override: None,
+            locked_runtime: None,
+            workspace_id: "ws-resume-fallback".into(),
+            thread_target: crate::matter::ConversationThreadTarget::MainChat,
+            memory_proposal_epoch: None,
+            memory_source_origin: Default::default(),
+            surface: "test".into(),
+            text: "Continue from where we left off.".into(),
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: None,
+            resource_feedback: None,
+            created_at: at.into(),
+            memory_source_admission: None,
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let prepared = prepare_external_direct_turn(
+            &store,
+            ws.path(),
+            conv,
+            &input,
+            "claude_code",
+            |id| id.runtime_instance_id == "local:claude",
+            ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+
+        assert_eq!(
+            prepared.resume_session_id.as_deref(),
+            Some("claude-sess-prev")
+        );
+        assert_eq!(prepared.prompt, input.text);
+        let fallback = prepared
+            .fallback_bridge_prompt
+            .as_deref()
+            .expect("fallback silent context bridge should be built when resuming");
+        assert!(fallback.contains("[Previous conversation context"));
+        assert!(fallback.contains("[/Previous conversation context]"));
+        assert!(fallback.contains(&input.text));
+        assert!(
+            !fallback.contains("sk-proj-secret1234567890abcdef1234567890"),
+            "fallback bridge must not leak API secrets: {fallback}"
+        );
+        assert!(
+            fallback.len()
+                <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES + input.text.len() + 64
+        );
+    }
 }

@@ -745,7 +745,9 @@ impl GenericAcpClientDriver {
                         (Some(response), None)
                     }
                     Err(
-                        reason @ ("runtime_acp_method_unsupported" | "runtime_acp_session_missing"),
+                        reason @ ("runtime_acp_method_unsupported"
+                        | "runtime_acp_session_missing"
+                        | "runtime_acp_request_failed"),
                     ) => (Some(self.new_session(base).await?), Some(reason)),
                     Err(error) => return Err(error),
                 }
