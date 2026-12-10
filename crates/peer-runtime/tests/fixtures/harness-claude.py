@@ -14,12 +14,13 @@ def receive():
 
 
 def scenario_text(content):
-    # Direct turns prepend DIRECT_LEAD_NOTE and a blank line. Match the
-    # caller's scenario, not that note.
+    # Direct turns may include the lead note and a silent context bridge.
     if isinstance(content, str) and content.startswith("You are this project's lead."):
-        _note, separator, prompt = content.partition("\n\n")
-        if separator:
-            return prompt
+        _note, separator, content = content.partition("\n\n")
+        assert separator, "missing direct prompt"
+    if isinstance(content, str) and content.startswith("[Previous conversation context"):
+        _bridge, separator, content = content.partition("\n[/Previous conversation context]\n\n")
+        assert separator, "malformed context bridge"
     return content
 
 
@@ -55,6 +56,9 @@ import uuid
 message = json.loads(line)
 assert message["type"] == "user" and message["session_id"] == session
 scenario = scenario_text(message["message"]["content"])
+if scenario == "after-stop":
+    assert mode == "new"
+    assert "\n[/Previous conversation context]\n\n" in message["message"]["content"]
 worker = "worktrees" in Path.cwd().parts and "goal-plans" in Path.cwd().parts
 if worker:
     scenario = "worker"

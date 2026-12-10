@@ -93,7 +93,8 @@ export async function permissions({ box, project, fixtures, provider }) {
       });
       assert.equal(approvals.length, 1);
       const card = approvals[0];
-      cardId = card.id;
+      cardId = card.cardId;
+      assert.ok(cardId, 'missing projected card identity');
       assert.equal(card.resolvedState, 'open');
       assert.ok(card.refs.approvalId, 'missing approval identity');
       await project.core.ok('project.bot.decideApproval', {
