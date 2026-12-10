@@ -44,8 +44,8 @@ pub(super) async fn handshake(
     dir: &Path,
 ) -> Result<CodexModels, &'static str> {
     let mut driver = CodexAppServerHarness::connect(launch, dir, dir).await?;
-    // Authenticated app-servers can fetch their model catalog on the first request.
-    let models = tokio::time::timeout(Duration::from_secs(4), driver.models())
+    // A cold authenticated app-server may fetch its catalog upstream before responding.
+    let models = tokio::time::timeout(Duration::from_secs(12), driver.models())
         .await
         .ok()
         .and_then(Result::ok)

@@ -19,7 +19,7 @@ impl Client {
     }
 
     async fn receive(&mut self) -> Value {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let mut line = String::new();
                 assert_ne!(self.0.read_line(&mut line).await.unwrap(), 0);
@@ -90,7 +90,7 @@ async fn authenticated_catalog_can_arrive_after_the_old_probe_deadline() {
     let bin = data.path().join("cold-catalog");
     let script = include_str!("fixtures/codex-direct.py").replace(
         "    elif method == \"model/list\":\n",
-        "    elif method == \"model/list\":\n        __import__('time').sleep(0.4)\n",
+        "    elif method == \"model/list\":\n        __import__('time').sleep(5)\n",
     );
     write_executable(&bin, &script);
     save_instance(&mut client, &bin).await;
@@ -100,7 +100,10 @@ async fn authenticated_catalog_can_arrive_after_the_old_probe_deadline() {
     let probe = &reply["probes"][0];
     assert_eq!(probe["admitted"], true, "{probe}");
     assert_eq!(probe["routingModels"][0]["id"], "gpt-5.5", "{probe}");
-    assert!(probe["routingModels"][0]["reasoningEffortLevels"].is_array());
+    assert_eq!(
+        probe["routingModels"][0]["reasoningEffortLevels"],
+        json!(["high"])
+    );
     cancel.cancel();
     handle.await.unwrap().unwrap();
 }
@@ -182,7 +185,7 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
     let bin = data.path().join("forge-private-path");
     let catalog = include_str!("fixtures/codex-direct.py").replace(
         "    elif method == \"model/list\":\n",
-        "    elif method == \"model/list\":\n        __import__('time').sleep(5)\n",
+        "    elif method == \"model/list\":\n        __import__('time').sleep(60)\n",
     );
     for (script, stage, code, top_code) in [
         (
