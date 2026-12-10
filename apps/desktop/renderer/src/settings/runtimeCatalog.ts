@@ -76,6 +76,12 @@ export function engineDetails(entry: RuntimeDirectoryEntry, zh: boolean) {
 const reasons: Record<string, [string, string]> = {
   RUNTIME_INSTANCE_REVISION_CONFLICT: ['配置已在别处更新。请重新载入最新配置后再保存。', 'The configuration changed elsewhere. Reload it before saving again.'],
   RUNTIME_INSTANCE_NOT_ADMITTED: ['Core 尚未准入此实例。请检查诊断并重新检测。', 'Core has not admitted this instance. Check diagnostics and probe again.'],
+  RUNTIME_BINDING_REJECTED: ['当前会话无法切换到所选引擎或模型，请检查引擎状态后重试。', 'This conversation could not switch to the selected engine or model. Check the engine status and try again.'],
+  RUNTIME_ADMISSION_BLOCKED: ['所选引擎尚未通过本机准入检测，请检查登录与配置后重新检测。', 'The selected engine has not passed local admission checks. Check sign-in and settings, then probe again.'],
+  CONVERSATION_RUNTIME_REJECTED: ['当前会话拒绝切换到所选引擎，请检查会话状态后重试。', 'This conversation rejected the engine switch. Check the conversation state and try again.'],
+  CONVERSATION_LEGACY_READONLY: ['当前历史会话为只读状态，无法切换引擎。', 'This archived conversation is read-only and cannot switch engines.'],
+  CONVERSATION_HANDED_OFF_READONLY: ['当前会话已交接为只读，请在新会话中切换引擎。', 'This conversation was handed off and is read-only. Switch engines in the new conversation.'],
+  runtime_scope_mismatch: ['所选引擎与当前作用域不匹配，请选择其他引擎。', 'The selected engine does not match this scope. Choose another engine.'],
   runtime_account_generation_changed: ['实例账号代次已变更。', 'The runtime account has changed.'],
   CONVERSATION_RUNTIME_UNAVAILABLE: ['冻结的实例不可用。', 'The locked instance is unavailable.'],
   CONVERSATION_RUNTIME_LOCKED: ['本对话已锁定引擎，可通过交接上下文开启新对话。', 'This chat has a locked engine. Hand off its context to start another chat.'],

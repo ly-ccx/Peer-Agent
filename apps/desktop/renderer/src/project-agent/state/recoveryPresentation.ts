@@ -22,6 +22,63 @@ export function accountAdmissionMessage(code: string | undefined): TranslationKe
   }
 }
 
+const EXTERNAL_FAILURE_MESSAGE_KEYS: Readonly<Record<string, TranslationKey>> = {
+  codex_unauthorized: 'projectAgent.chat.runtimeAuthRequired',
+  claude_unauthorized: 'projectAgent.chat.runtimeAuthRequired',
+  runtime_acp_auth_required: 'projectAgent.chat.runtimeAuthRequired',
+  codex_usage_limit: 'projectAgent.chat.runtimeUsageLimit',
+  claude_usage_limit: 'projectAgent.chat.runtimeUsageLimit',
+  codex_rate_limit: 'projectAgent.chat.runtimeRateLimited',
+  claude_rate_limit: 'projectAgent.chat.runtimeRateLimited',
+  runtime_turn_timeout: 'projectAgent.chat.runtimeTurnTimeout',
+  runtime_protocol_timeout: 'projectAgent.chat.runtimeTurnTimeout',
+  runtime_acp_transport_unavailable: 'projectAgent.chat.runtimeTransportUnavailable',
+  runtime_disconnected: 'projectAgent.chat.runtimeTransportUnavailable',
+  runtime_model_unavailable: 'projectAgent.chat.runtimeModelUnavailable',
+  frozen_runtime_unavailable: 'projectAgent.chat.runtimeModelUnavailable',
+  acp_permission_interrupted: 'projectAgent.chat.acpPermissionInterrupted',
+  acp_empty_reply: 'projectAgent.chat.acpEmptyReply',
+  acp_turn_incomplete: 'projectAgent.chat.acpTurnIncomplete',
+  codex_turn_failed: 'projectAgent.chat.codexTurnFailed',
+  claude_turn_failed: 'projectAgent.chat.claudeTurnFailed',
+  runtime_acp_session_missing: 'projectAgent.chat.runtimeSessionMissing',
+  runtime_authority_changed: 'projectAgent.chat.runtimeAuthorityChanged',
+};
+
+const RAW_DIAGNOSTIC_PREFIX = /^(?:代理暂时不可用：|Assistant temporarily unavailable:)\s*/;
+const GENERIC_FALLBACK_COPY = new Set([
+  '主机器人本次回复未完成',
+  '主机器人暂时无法完成这次回复',
+  '暂时无法完成这次回复',
+  'this main bot reply could not be completed',
+  'assistant temporarily unavailable',
+]);
+
+function normalizeCompare(text: string): string {
+  return text.trim().replace(/[。．.！!？?]+$/g, '').toLocaleLowerCase();
+}
+
+/**
+ * Returns a concise, sanitized human-readable detail line for an agent failure card,
+ * or null when the content is empty, duplicates the title, or contains raw error codes / diagnostics.
+ */
+export function agentFailureDetail(card: Pick<BotChatCard, 'content'>, title: string): string | null {
+  const raw = card.content.trim().replace(RAW_DIAGNOSTIC_PREFIX, '').trim();
+  if (!raw) return null;
+  const line = raw.split(/\r?\n/).find(part => part.trim())?.trim() ?? '';
+  if (!line) return null;
+  if (normalizeCompare(line) === normalizeCompare(title)) return null;
+  if (GENERIC_FALLBACK_COPY.has(normalizeCompare(line))) return null;
+  // Never leak raw snake_case/UPPER_SNAKE error codes, bracketed host diagnostics, HTTP traces, or JSON blobs.
+  if (/^[a-z0-9_.:-]+$/i.test(line)) return null;
+  if (/\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/.test(line)) return null;
+  if (/\b(?:codex|claude|acp|runtime|model|provider|agent|http|err|frozen|continuity|work|checkpoint|permission)_[a-z0-9_]+\b/i.test(line)) return null;
+  if (/\[failure_phase=|HTTP\s+\d{3}\b|\{.*".*":/.test(line)) return null;
+  if (/https?:\/\/\S*[?&](?:key|token|secret)=/i.test(line)) return null;
+  if (/Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{8,}/.test(line)) return null;
+  return line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
+}
+
 /** Current host projection, never a local retry scheduler or a promise inferred from prose. */
 export function agentFailurePresentation(card: BotChatCard): { messageKey: TranslationKey; recovering: boolean; retryAllowed: boolean } {
   const failure = classifyProjectAgentFailure(
@@ -50,8 +107,18 @@ export function agentFailurePresentation(card: BotChatCard): { messageKey: Trans
     return { messageKey: 'projectAgent.chat.recoveryReasoning', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
   }
   if (failure.kind === 'fatal' && /\bcontinuity_model_changed\b/.test(card.content)) return { messageKey: 'projectAgent.chat.recoveryModelChanged', recovering: false, retryAllowed: false };
-  if (card.meta?.errorCode === 'acp_permission_interrupted') return { messageKey: 'projectAgent.chat.acpPermissionInterrupted', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
-  if (card.meta?.errorCode === 'acp_empty_reply') return { messageKey: 'projectAgent.chat.acpEmptyReply', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
+  const errorCode = card.meta?.errorCode ?? card.refs?.errorCode;
+  const externalKey = errorCode ? EXTERNAL_FAILURE_MESSAGE_KEYS[errorCode] : undefined;
+  if (externalKey) {
+    return {
+      messageKey: externalKey,
+      recovering: false,
+      retryAllowed: card.recoveryAction?.canContinue !== false
+        && (failure.kind !== 'budget_exhausted' || card.recoveryAction?.canContinue === true)
+        && failure.kind !== 'execution_outcome_unknown'
+        && failure.kind !== 'cancelled',
+    };
+  }
   if (failure.kind === 'fatal' && /\b(?:empty_model_response|model_empty_response)\b/.test(card.content)) return { messageKey: 'projectAgent.chat.recoveryEmptyResponse', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };
   if (failure.kind === 'fatal' && /^代理暂时不可用：\s*agent_no_progress$/.test(card.content)) {
     return { messageKey: 'projectAgent.chat.noProgress', recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false };

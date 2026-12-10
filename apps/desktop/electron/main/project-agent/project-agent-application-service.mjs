@@ -489,7 +489,7 @@ export function createProjectAgentApplicationService({
         }
         rpcAttachments = [...(rpcAttachments ?? []), ...added];
       }
-      return classicCoreBridge.projectBotSubmitInput({
+      return await classicCoreBridge.projectBotSubmitInput({
         ...override,
         workspaceId: payload.workspaceId,
         ...(payload.inputId ? { inputId: payload.inputId } : {}),
@@ -505,11 +505,45 @@ export function createProjectAgentApplicationService({
         ...(answerTo ? { answerTo } : {}),
       });
     } catch (error) {
+      const rawCode = typeof error?.code === 'string' ? error.code : '';
+      const controlled = rawCode === 'runtime_attachment_unsupported'
+        ? 'RUNTIME_ATTACHMENT_UNSUPPORTED'
+        : (
+          [
+            'EMPTY_INPUT',
+            'INPUT_TOO_LARGE',
+            'INVALID_INPUT_ID',
+            'INVALID_INPUT',
+            'INPUT_THREAD_CONFLICT',
+            'input_runtime_conflict',
+            'runtime_scope_mismatch',
+            'RUNTIME_BINDING_REJECTED',
+            'RUNTIME_ADMISSION_BLOCKED',
+            'invalid_runtime_binding',
+            'INPUT_RUNTIME_UNAVAILABLE',
+            'INPUT_QUEUE_UNAVAILABLE',
+            'INPUT_SUBMISSION_FAILED',
+            'QUESTION_CLOSED',
+            'NOT_FOUND',
+            'WORKSPACE_NOT_FOUND',
+            'ATTACHMENT_LIMIT',
+            'INVALID_ATTACHMENT',
+            'RUNTIME_ATTACHMENT_UNSUPPORTED',
+            'INVALID_RESOURCE_FEEDBACK',
+            'INTERACTIVE_FEEDBACK_UNAVAILABLE',
+            'DAEMON_NOT_EXECUTION_HOST',
+            'peer_core_not_ready',
+          ].includes(rawCode)
+          || rawCode.startsWith('CONVERSATION_')
+          || rawCode.startsWith('HANDOFF_')
+          || rawCode.startsWith('RESOURCE_FEEDBACK_')
+          || rawCode.startsWith('MATTER_')
+          || rawCode.startsWith('BROWSER_')
+        ) ? rawCode : 'INPUT_SUBMISSION_FAILED';
       return {
         ok: false,
-        code: ['RESOURCE_FEEDBACK_RECIPIENT_CHANGED', 'INVALID_RESOURCE_FEEDBACK', 'INPUT_RUNTIME_UNAVAILABLE'].includes(error?.code)
-          ? error.code : 'INVALID_INPUT',
-        message: error?.message || 'invalid input',
+        code: controlled,
+        message: error?.message || 'input submission failed',
       };
     }
   }
@@ -530,7 +564,16 @@ export function createProjectAgentApplicationService({
     if (!coreAvailable()) return unavailable();
     if (payload.matterId !== undefined) {
       if (typeof payload.matterId !== 'string' || !payload.matterId.trim()) return { ok: false, code: 'INVALID_INPUT' };
-      return classicCoreBridge.projectBotReadConversation(payload);
+      return Promise.resolve(classicCoreBridge.projectBotReadConversation(payload)).then(page => {
+        if (!page?.ok) return page;
+        try {
+          const targetConversationId = payload.matterId;
+          const activity = page.activity !== undefined ? page.activity : readActivity(payload.workspaceId);
+          return { ...page, activity: targetConversationId && activity?.conversationId === targetConversationId ? activity : null };
+        } catch {
+          return { ...page, activity: null };
+        }
+      });
     }
     return classicCoreBridge.projectBotReadConversation(payload).then(page => {
       const recoveryAttention = classicCoreBridge.needsProjectBotRecoveryAttention?.(payload.workspaceId) === true;
@@ -556,9 +599,9 @@ export function createProjectAgentApplicationService({
         : !page?.ok && page?.code?.startsWith('coordination_') ? projectBotRecoveryStatus(page.code) : null;
       if (!page?.ok) return { ...page, recovery };
       try {
-        const activity = readActivity(payload.workspaceId);
-        const conversationId = page.threadRuntime?.conversationId ?? payload.conversationId;
-        return { ...page, recovery, activity: !conversationId || activity?.conversationId === conversationId ? activity : null };
+        const targetConversationId = payload.matterId ?? page.threadRuntime?.conversationId ?? payload.conversationId ?? resolveConversationId?.(payload.workspaceId);
+        const activity = page.activity !== undefined ? page.activity : readActivity(payload.workspaceId);
+        return { ...page, recovery, activity: targetConversationId && activity?.conversationId === targetConversationId ? activity : null };
       } catch {
         return { ...page, recovery, activity: null };
       }

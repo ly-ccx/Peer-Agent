@@ -174,12 +174,18 @@ export function BotConversationComposer({
   const threadRuntime = conversation.threadRuntime;
   const lockedRuntime = threadRuntime?.lockedRuntime;
   const storedCandidate = threadRuntime?.runtimeCandidate;
+  const sameCandidateInstance = Boolean(
+    lockedRuntime
+    && storedCandidate
+    && storedCandidate.kind === lockedRuntime.kind
+    && (!storedCandidate.instanceId || !lockedRuntime.instanceId || storedCandidate.instanceId === lockedRuntime.instanceId),
+  );
   const storedBinding: RuntimeBinding | undefined = lockedRuntime ? {
     kind: lockedRuntime.kind,
     instanceId: lockedRuntime.instanceId,
     ...(lockedRuntime.kind === 'acp' ? { acpProductId: lockedRuntime.manifestId } : {}),
-    model: storedCandidate?.instanceId === lockedRuntime.instanceId ? storedCandidate.model : undefined,
-    effort: storedCandidate?.instanceId === lockedRuntime.instanceId ? storedCandidate.effort : undefined,
+    model: sameCandidateInstance ? storedCandidate?.model : undefined,
+    effort: sameCandidateInstance ? storedCandidate?.effort : undefined,
   } : undefined;
   const requestedRuntime = activeRuntime ?? storedBinding ?? storedCandidate ?? profile.runtimeBinding;
   const global = isGlobalBotProfile(profile);

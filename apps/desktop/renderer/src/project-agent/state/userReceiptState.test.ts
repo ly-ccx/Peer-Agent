@@ -89,3 +89,46 @@ test('waiting receipt has localized copy without implying queued execution', () 
   assert.equal(userReceipt(base, false, 'deliveryIssue').labelKey, 'projectAgent.chat.reply.deliveryIssue');
   assert.equal(userReceipt({ ...base, pending: 'unknown' }, false, 'waiting').retryInputId, 'u');
 });
+
+test('all domain rejection codes map to clear bilingual copy without generic fallback', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  const cases = [
+    ['RUNTIME_BINDING_REJECTED', 'projectAgent.chat.inputRejectedRuntimeUnavailable'],
+    ['RUNTIME_ADMISSION_BLOCKED', 'projectAgent.chat.inputRejectedRuntimeUnavailable'],
+    ['CONVERSATION_RUNTIME_UNAVAILABLE', 'projectAgent.chat.inputRejectedRuntimeUnavailable'],
+    ['CONVERSATION_RUNTIME_REJECTED', 'projectAgent.chat.inputRejectedRuntimeUnavailable'],
+    ['invalid_runtime_binding', 'projectAgent.chat.inputRejectedRuntimeUnavailable'],
+    ['CONVERSATION_LEGACY_READONLY', 'projectAgent.chat.inputRejectedReadonly'],
+    ['CONVERSATION_HANDED_OFF_READONLY', 'projectAgent.chat.inputRejectedReadonly'],
+    ['CONVERSATION_RUNTIME_LOCKED', 'projectAgent.chat.inputRejectedConflict'],
+    ['INPUT_THREAD_CONFLICT', 'projectAgent.chat.inputRejectedConflict'],
+    ['input_runtime_conflict', 'projectAgent.chat.inputRejectedConflict'],
+    ['runtime_scope_mismatch', 'projectAgent.chat.inputRejectedConflict'],
+    ['INVALID_INPUT_ID', 'projectAgent.chat.inputRejectedConflict'],
+    ['EMPTY_INPUT', 'projectAgent.chat.inputRejectedEmpty'],
+    ['INPUT_TOO_LARGE', 'projectAgent.chat.inputRejectedTooLarge'],
+    ['ATTACHMENT_LIMIT', 'projectAgent.chat.inputRejectedAttachmentInvalid'],
+    ['INVALID_ATTACHMENT', 'projectAgent.chat.inputRejectedAttachmentInvalid'],
+    ['MATTER_RUN_UNAVAILABLE', 'projectAgent.chat.inputRejectedMatterUnavailable'],
+    ['MATTER_UNAVAILABLE', 'projectAgent.chat.inputRejectedMatterUnavailable'],
+    ['MATTER_ERASURE_PENDING', 'projectAgent.chat.inputRejectedMatterUnavailable'],
+    ['MATTER_SCHEMA_UNSUPPORTED', 'projectAgent.chat.inputRejectedMatterUnavailable'],
+    ['MATTER_CLOSING_BLOCKED', 'projectAgent.chat.inputRejectedMatterUnavailable'],
+    ['RESOURCE_FEEDBACK_SOURCE_CHANGED', 'projectAgent.chat.inputRejectedResourceFeedback'],
+    ['BROWSER_SELECTION_REQUIRED', 'projectAgent.chat.inputRejectedBrowserSelection'],
+    ['BROWSER_ATTACH_SCOPE_CHANGED', 'projectAgent.chat.inputRejectedBrowserSelection'],
+    ['BROWSER_ATTACH_SELECTION_EXPIRED', 'projectAgent.chat.inputRejectedBrowserSelection'],
+  ] as const;
+  for (const [code, expectedKey] of cases) {
+    const receipt = userReceipt({ inputId: `id-${code}`, pending: 'rejected', rejectionCode: code, dispositions: [] }, false);
+    assert.equal(receipt.labelKey, expectedKey, code);
+    assert.equal(receipt.restoreInputId, `id-${code}`, code);
+    assert.notEqual(zh.t(receipt.labelKey!), zh.t('projectAgent.chat.inputRejected'), code);
+    assert.notEqual(en.t(receipt.labelKey!), en.t('projectAgent.chat.inputRejected'), code);
+    assert.doesNotMatch(zh.t(receipt.labelKey!), new RegExp(code), code);
+  }
+  const wsMissing = userReceipt({ inputId: 'w1', pending: 'rejected', rejectionCode: 'WORKSPACE_NOT_FOUND', dispositions: [] }, false);
+  assert.equal(wsMissing.labelKey, 'projectAgent.chat.inputRejectedTargetUnavailable');
+  assert.equal(wsMissing.restoreInputId, undefined);
+});

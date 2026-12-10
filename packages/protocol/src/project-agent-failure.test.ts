@@ -87,3 +87,34 @@ test('classifies a bare 400 and a circuit-wrapped 400 as invalid_request', () =>
     httpStatus: 429, providerCode: 'insufficient_quota',
   }), { kind: 'rate_limited', retryable: true });
 });
+
+test('classifies structured external engine error codes accurately from facts and diagnostics', () => {
+  const cases = [
+    ['codex_unauthorized', 'authentication', false],
+    ['claude_unauthorized', 'authentication', false],
+    ['runtime_acp_auth_required', 'authentication', false],
+    ['codex_usage_limit', 'budget_exhausted', false],
+    ['claude_usage_limit', 'budget_exhausted', false],
+    ['codex_rate_limit', 'rate_limited', true],
+    ['claude_rate_limit', 'rate_limited', true],
+    ['runtime_turn_timeout', 'response_headers_timeout', true],
+    ['runtime_protocol_timeout', 'response_headers_timeout', true],
+    ['runtime_acp_transport_unavailable', 'network', true],
+    ['runtime_disconnected', 'network', true],
+    ['runtime_model_unavailable', 'configuration', false],
+    ['frozen_runtime_unavailable', 'configuration', false],
+    ['runtime_attempt_effect_unknown', 'execution_outcome_unknown', false],
+  ] as const;
+  for (const [errorCode, kind, retryable] of cases) {
+    assert.deepEqual(
+      classifyProjectAgentFailure('主机器人本次回复未完成', undefined, { errorCode }),
+      { kind, retryable },
+      `facts:${errorCode}`,
+    );
+    assert.deepEqual(
+      classifyProjectAgentFailure(`代理暂时不可用：${errorCode}`),
+      { kind, retryable },
+      `reason:${errorCode}`,
+    );
+  }
+});

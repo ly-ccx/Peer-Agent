@@ -6,7 +6,8 @@ import { normalizeBotMessage } from './botConversationState.ts';
 import { relatedReplyDetailIds, type BotReplyRow } from './botReplyContinuity.ts';
 import { replyDetailsFromPage } from './botActivityState.ts';
 import { activityToolProgress, replyActivityLabel } from './replyActivityLabel.ts';
-import { type TraceStep, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceHasOffsets, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { type TraceStep, formatContextUsage, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceHasOffsets, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { stitchReplyTraces } from './continuousReplyTrace.ts';
 
 const start = Date.parse('2026-12-04T00:00:00Z');
 const active: ProjectAgentActivity = {
@@ -154,4 +155,38 @@ test('three work slices preserve progress across reconnect and expose a stopped 
   assert.ok(details?.type === 'message');
   assert.equal(details.processTurn?.meta.workTrace?.previousTurnId, first.turnId);
   assert.equal(replyTrace(details, start + 2500).steps[0]?.id, 'tool:repeat');
+});
+
+test('replyTrace extracts and formats runtimeContextUsage and preserves it across stitched segments', () => {
+  const history = [
+    {
+      id: 'turn-ctx', kind: 'agent_turn', turnId: 'turn-ctx', createdAt: new Date(start + 4_000).toISOString(),
+      meta: {
+        diagnosticTiming: { startedAt: new Date(start).toISOString(), durationMs: 4_000 },
+        runtimeContextUsage: { used: 18_400, size: 128_000 },
+      },
+      rounds: [],
+    },
+    { id: 'reply-ctx', kind: 'agent_reply', turnId: 'turn-ctx', role: 'assistant', content: 'done' },
+  ];
+  const row = replyDetailsFromPage('reply-ctx', { ok: true, messages: history });
+  assert.ok(row && row.type === 'message');
+  const trace = replyTrace(row, start + 4_000);
+  assert.deepEqual(trace.contextUsage, { used: 18_400, size: 128_000 });
+  assert.equal(formatContextUsage(trace.contextUsage!), '18.4k / 128k');
+  assert.equal(formatContextUsage({ used: 850 }), '850');
+  assert.equal(formatContextUsage({ used: 1_200_000, size: 2_000_000 }), '1.2M / 2M');
+
+  const stitched = stitchReplyTraces([
+    { type: 'message', message: plain },
+    row,
+  ], start + 4_000);
+  assert.deepEqual(stitched.trace.contextUsage, { used: 18_400, size: 128_000 });
+
+  const zeroRow = replyDetailsFromPage('reply-zero', {
+    ok: true,
+    messages: [{ id: 'reply-zero', kind: 'agent_reply', role: 'assistant', content: 'ok', meta: { runtimeContextUsage: { used: 0, size: 0 } } }],
+  });
+  assert.ok(zeroRow && zeroRow.type === 'message');
+  assert.equal(replyTrace(zeroRow, start).contextUsage, undefined);
 });

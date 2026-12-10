@@ -193,7 +193,7 @@ function BotConversationContent({
   readonly onOpenThread: (id: string, focus?: boolean) => void;
 }) {
   const global = isGlobalBotProfile(profile);
-  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId);
+  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, profile.agentConversationId);
   const entries = useBotRuntimeEntries();
   const session = conversation.recovery.session;
   const runtimeOverride = useSyncExternalStore(
@@ -202,7 +202,7 @@ function BotConversationContent({
   );
   const lockedRuntime = conversation.threadRuntime?.lockedRuntime ?? null;
   const draftBinding = runtimeOverride
-    ?? (conversation.threadRuntime?.runtimeState === 'empty' ? conversation.threadRuntime.runtimeCandidate ?? null : null);
+    ?? (lockedRuntime ? null : conversation.threadRuntime?.runtimeCandidate ?? null);
   const channel = botAvatarRuntimeProps(profile, { activeRuntimeBinding, lockedRuntime, draftBinding, entries });
   const { executorKind, runtimeManifestId } = channel;
   useEffect(() => {

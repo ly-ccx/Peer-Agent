@@ -1,7 +1,7 @@
 import { toolActivityPreview, type ProjectAgentActivity, type ProjectAgentToolPreview, type ReplyTraceSummary, type ReplyTraceTool } from '@peer-agent/protocol';
 import { toolResultRecords, toolResultStatus, toolStepStatus } from '../drawer/agentProcess.ts';
 import type { BotReplyRow } from './botReplyContinuity';
-import type { BotToolRound, ConversationDisplayRow } from './botConversationState';
+import type { BotToolRound, ConversationDisplayRow, RuntimeContextUsage } from './botConversationState';
 import { readTraceModelSpans, readTraceTool, traceClock, traceNumber } from './replyTraceFacts.ts';
 
 export type TraceFilter = 'all' | 'failure' | 'command' | 'thought';
@@ -32,6 +32,31 @@ export interface ReplyTrace {
   readonly failures: number;
   readonly toolCount: number;
   readonly phase?: ProjectAgentActivity['phase'];
+  readonly contextUsage?: RuntimeContextUsage;
+}
+
+export function readContextUsage(value: unknown): RuntimeContextUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const used = typeof record.used === 'number' && Number.isFinite(record.used) && record.used > 0 ? record.used : undefined;
+  const size = typeof record.size === 'number' && Number.isFinite(record.size) && record.size > 0 ? record.size : undefined;
+  if (used === undefined) return undefined;
+  return size !== undefined ? { used, size } : { used };
+}
+
+export function formatContextTokens(count: number): string {
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (count >= 1_000) {
+    return `${(count / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return `${Math.round(count)}`;
+}
+
+export function formatContextUsage(usage: RuntimeContextUsage): string {
+  const used = formatContextTokens(usage.used);
+  return usage.size && usage.size > 0 ? `${used} / ${formatContextTokens(usage.size)}` : used;
 }
 
 const VERBS: Readonly<Record<string, string>> = {
@@ -210,11 +235,13 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
   const total = activity ? durationBetween(started, activity.finishedAt ? traceClock(activity.finishedAt) : now)
     : summary?.totalDurationMs ?? timing?.durationMs;
   const toolTimings = tools.filter(step => step.duration !== undefined);
+  const contextUsage = readContextUsage(turn?.meta.runtimeContextUsage ?? message?.meta.runtimeContextUsage);
   return {
     steps: [...tools, ...models].sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity)),
     started, total, phase, failures: tools.filter(step => step.failed).length, toolCount: tools.length,
     toolTime: toolTimings.length ? toolTimings.reduce((sum, step) => sum + (step.duration ?? 0), 0) : undefined,
     modelTime: spans.length ? spans.reduce((sum, span) => sum + span.durationMs, 0) : undefined,
+    ...(contextUsage ? { contextUsage } : {}),
   };
 }
 

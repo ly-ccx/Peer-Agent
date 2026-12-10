@@ -9,6 +9,7 @@ import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { MatterObjects } from './MatterObjects';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
+import { suppressExecutionFailureBanner } from '../state/deliveryBanner';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterTime } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
@@ -277,7 +278,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             <MatterStateDetails workspaceId={workspaceId} matter={matter} runs={detail.runs} i18n={i18n} error={error}
               onEvidence={onEvidence} onRecovery={() => { setMode('message'); textarea.current?.focus({ preventScroll: true }); }} />
             {!hidden && <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
-            <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId} blocker={read.deliveryBlocker ?? null}
+            <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId}
+              blocker={suppressExecutionFailureBanner(read.deliveryBlocker, read.messages) ? null : read.deliveryBlocker ?? null}
               i18n={i18n} reload={() => void read.reload()} />
             {read.pendingInputsErrorCode && <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p>}
           </section>

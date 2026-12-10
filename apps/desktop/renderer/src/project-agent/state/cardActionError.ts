@@ -12,5 +12,11 @@ export function cardActionErrorKey(code?: string): TranslationKey {
   if (code === 'STALE_TURN' || code === 'WORK_NOT_RECOVERABLE' || code === 'RECOVERY_RESERVATION_CHANGED') return 'projectAgent.chat.recoveryStale';
   if (code === 'NO_CONTINUATION_CHECKPOINT' || code === 'RECOVERY_CHECKPOINT_UNAVAILABLE' || code === 'PROVIDER_CHECKPOINT_MISMATCH') return 'projectAgent.chat.recoveryMissingCheckpoint';
   if (code === 'WORK_BUDGET_LIMITED' || code === 'WORK_BUDGET_EXHAUSTED') return 'projectAgent.chat.budgetExhausted';
+  if (code === 'REVISION_CONFLICT') return 'projectAgent.chat.cardActionRevisionConflict';
+  if (code === 'APPROVAL_STALE_REVISION') return 'projectAgent.chat.cardActionApprovalStale';
+  if (code === 'APPROVAL_NOT_LIVE') return 'projectAgent.chat.cardActionApprovalNotLive';
+  if (code === 'PERSISTENT_RULE_NOT_ALLOWED') return 'projectAgent.chat.cardActionPersistentRuleNotAllowed';
+  if (code === 'RETRY_IN_FLIGHT') return 'projectAgent.chat.cardActionRetryInFlight';
+  if (code === 'BROWSER_UPLOAD_SELECTION_REQUIRED') return 'projectAgent.chat.cardActionBrowserUploadRequired';
   return 'projectAgent.chat.actionFailed';
 }

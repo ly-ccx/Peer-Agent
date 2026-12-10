@@ -22,6 +22,9 @@ export function workerStatus(
     return { text: i18n.t('projectAgent.chat.work.awaitingReport'), tone: 'waiting' };
   }
   if (status === 'failed') return { text: isZh ? '执行失败' : 'Execution failed', tone: 'danger' };
+  if (status === 'interrupted' || status === 'awaiting_outcome') {
+    return { text: isZh ? '已中断' : 'Interrupted', tone: 'waiting' };
+  }
   if (followUp?.owner === 'user' || status === 'waiting_user' || status === 'needs_user') {
     return { text: isZh ? '待你确认' : 'Needs decision', tone: 'warn' };
   }

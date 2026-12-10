@@ -324,10 +324,10 @@ pub fn handle_set_conversation_runtime(
     let Ok(binding) = serde_json::from_value::<peer_protocol::runtime_harness::RuntimeBinding>(
         raw_binding.clone(),
     ) else {
-        return Ok(ok_fail("INVALID_INPUT"));
+        return Ok(ok_fail("invalid_runtime_binding"));
     };
-    if binding.validate().is_err() {
-        return Ok(ok_fail("INVALID_INPUT"));
+    if let Err(code) = binding.validate() {
+        return Ok(ok_fail(code));
     }
     let result = ctx
         .project_host
@@ -335,6 +335,10 @@ pub fn handle_set_conversation_runtime(
         .set_direct_thread_runtime(workspace_id, conversation_id, &binding)
         .unwrap_or_else(conversation_runtime_error);
     if result["ok"] == true {
+        let host = ctx.project_host.host();
+        host.clear_workspace_failure_holds(workspace_id);
+        host.runner().reset_circuit_breaker_for(workspace_id);
+        ctx.project_host.resume_workspace(workspace_id);
         ctx.project_host
             .emit_conversation_changed(workspace_id, None);
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
@@ -745,6 +749,40 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
 // 5. project.bot.submitInput
 // ---------------------------------------------------------------------------
 
+fn submit_input_error_code(code: &'static str) -> &'static str {
+    match code {
+        "RUNTIME_ATTACHMENT_UNSUPPORTED" | "runtime_attachment_unsupported" => {
+            "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        }
+        "EMPTY_INPUT"
+        | "INPUT_TOO_LARGE"
+        | "INVALID_INPUT_ID"
+        | "INVALID_INPUT"
+        | "INPUT_THREAD_CONFLICT"
+        | "input_runtime_conflict"
+        | "runtime_scope_mismatch"
+        | "RUNTIME_BINDING_REJECTED"
+        | "RUNTIME_ADMISSION_BLOCKED"
+        | "invalid_runtime_binding"
+        | "NOT_FOUND"
+        | "WORKSPACE_NOT_FOUND"
+        | "ATTACHMENT_LIMIT"
+        | "INVALID_ATTACHMENT"
+        | "INVALID_RESOURCE_FEEDBACK"
+        | "INTERACTIVE_FEEDBACK_UNAVAILABLE" => code,
+        other
+            if other.starts_with("CONVERSATION_")
+                || other.starts_with("HANDOFF_")
+                || other.starts_with("RESOURCE_FEEDBACK_")
+                || other.starts_with("MATTER_")
+                || other.starts_with("BROWSER_") =>
+        {
+            other
+        }
+        _ => "INPUT_SUBMISSION_FAILED",
+    }
+}
+
 pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
@@ -759,8 +797,13 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             match serde_json::from_value::<peer_protocol::runtime_harness::RuntimeBinding>(
                 value.clone(),
             ) {
-                Ok(binding) if binding.validate().is_ok() => Some(binding),
-                _ => return Ok(ok_fail("INVALID_INPUT")),
+                Ok(binding) => {
+                    if let Err(code) = binding.validate() {
+                        return Ok(ok_fail(code));
+                    }
+                    Some(binding)
+                }
+                Err(_) => return Ok(ok_fail("invalid_runtime_binding")),
             }
         }
     };
@@ -833,7 +876,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                     {
                         return Ok(json!({
                             "ok": false,
-                            "code": "INVALID_INPUT",
+                            "code": "INVALID_ATTACHMENT",
                             "message": "INVALID_ATTACHMENT",
                         }));
                     }
@@ -842,7 +885,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 Err(err) => {
                     return Ok(json!({
                         "ok": false,
-                        "code": "INVALID_INPUT",
+                        "code": submit_input_error_code(err.code),
                         "message": err.detail,
                     }));
                 }
@@ -985,24 +1028,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             if err.code.starts_with("CONVERSATION_") || err.code.starts_with("HANDOFF_") {
                 return Ok(conversation_runtime_error(err));
             }
-            if matches!(
-                err.code,
-                "RUNTIME_ATTACHMENT_UNSUPPORTED" | "runtime_attachment_unsupported"
-            ) {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "RUNTIME_ATTACHMENT_UNSUPPORTED",
-                    "message": err.detail,
-                }));
-            }
-            let code = if matches!(
-                err.code,
-                "RESOURCE_FEEDBACK_RECIPIENT_CHANGED" | "INVALID_RESOURCE_FEEDBACK"
-            ) {
-                err.code
-            } else {
-                "INVALID_INPUT"
-            };
+            let code = submit_input_error_code(err.code);
             return Ok(json!({
                 "ok": false,
                 "code": code,
@@ -2406,5 +2432,115 @@ pub fn handle_submit_coordination_decision(
             Ok(json!({"ok":true,"receipt":receipt}))
         }
         Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CoreEngine, CoreServerConfig};
+    use peer_runtime::CancellationToken;
+    use std::sync::Arc;
+
+    #[test]
+    fn submit_input_error_code_preserves_controlled_domain_codes_without_swallowing() {
+        for code in [
+            "EMPTY_INPUT",
+            "INPUT_TOO_LARGE",
+            "INVALID_INPUT_ID",
+            "INPUT_THREAD_CONFLICT",
+            "input_runtime_conflict",
+            "runtime_scope_mismatch",
+            "RUNTIME_BINDING_REJECTED",
+            "RUNTIME_ADMISSION_BLOCKED",
+            "invalid_runtime_binding",
+            "NOT_FOUND",
+            "WORKSPACE_NOT_FOUND",
+            "ATTACHMENT_LIMIT",
+            "INVALID_ATTACHMENT",
+            "RESOURCE_FEEDBACK_RECIPIENT_CHANGED",
+            "RESOURCE_FEEDBACK_ATTACHMENT_LIMIT",
+            "RESOURCE_FEEDBACK_SOURCE_CHANGED",
+            "INVALID_RESOURCE_FEEDBACK",
+            "INTERACTIVE_FEEDBACK_UNAVAILABLE",
+            "MATTER_UNAVAILABLE",
+            "MATTER_RUN_UNAVAILABLE",
+            "MATTER_ERASURE_PENDING",
+            "MATTER_SCHEMA_UNSUPPORTED",
+            "MATTER_CLOSING_BLOCKED",
+            "BROWSER_SELECTION_REQUIRED",
+            "BROWSER_ATTACH_SCOPE_CHANGED",
+            "BROWSER_ATTACH_SELECTION_EXPIRED",
+            "CONVERSATION_RUNTIME_LOCKED",
+            "HANDOFF_FAILED",
+        ] {
+            assert_eq!(submit_input_error_code(code), code, "code={code}");
+        }
+        assert_eq!(
+            submit_input_error_code("runtime_attachment_unsupported"),
+            "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        );
+        assert_eq!(
+            submit_input_error_code("unclassified_internal_panic"),
+            "INPUT_SUBMISSION_FAILED"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_handlers_return_exact_validation_and_domain_codes() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let cancel = CancellationToken::new();
+        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
+        let ctx = engine.context_for_client(1);
+
+        let created = handle_create(
+            &ctx,
+            json!({ "path": workspace.path().to_string_lossy(), "displayName": "Item331" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        let ws = created["workspaceId"].as_str().unwrap();
+
+        // Invalid runtimeBinding in setConversationRuntime returns invalid_runtime_binding (not INVALID_INPUT)
+        let bad_binding = handle_set_conversation_runtime(
+            &ctx,
+            json!({
+                "workspaceId": ws,
+                "runtimeBinding": { "kind": "acp", "model": "bad;shell" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_binding["ok"], false);
+        assert_eq!(bad_binding["code"], "invalid_runtime_binding");
+
+        // Invalid runtimeOverride in submitInput returns invalid_runtime_binding (not INVALID_INPUT)
+        let bad_override = handle_submit_input(
+            &ctx,
+            json!({
+                "workspaceId": ws,
+                "text": "hello",
+                "runtimeOverride": { "kind": "codex", "model": "a/../b" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_override["ok"], false);
+        assert_eq!(bad_override["code"], "invalid_runtime_binding");
+
+        // Empty text in submitInput preserves EMPTY_INPUT (not swallowed into INVALID_INPUT)
+        let empty = handle_submit_input(
+            &ctx,
+            json!({
+                "workspaceId": ws,
+                "text": "   ",
+            }),
+        )
+        .unwrap();
+        assert_eq!(empty["ok"], false);
+        assert_eq!(empty["code"], "EMPTY_INPUT");
+
+        cancel.cancel();
     }
 }

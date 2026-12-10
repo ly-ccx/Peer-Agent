@@ -238,3 +238,109 @@ test('UnifiedRuntimeModelCapsule renders without lock/handoff chrome and switche
   assert.equal(commits.length, 1);
   assert.deepEqual({ ...(commits[0] as Record<string, unknown>) }, { type: 'engine', engineId: 'codex-default', modelId: undefined });
 });
+
+test('runtimeReason maps RUNTIME_BINDING_REJECTED, RUNTIME_ADMISSION_BLOCKED, and unknown codes without leaking raw error codes', () => {
+  const { runtimeReason } = runtimeCatalog;
+  for (const code of [
+    'RUNTIME_BINDING_REJECTED',
+    'RUNTIME_ADMISSION_BLOCKED',
+    'CONVERSATION_RUNTIME_REJECTED',
+    'CONVERSATION_LEGACY_READONLY',
+    'CONVERSATION_HANDED_OFF_READONLY',
+    'runtime_scope_mismatch',
+  ]) {
+    for (const zh of [true, false]) {
+      const message = runtimeReason(code, zh);
+      assert.notEqual(message, code, `${code} zh=${zh}`);
+      assert.doesNotMatch(message, /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/, `${code} zh=${zh}`);
+      assert.doesNotMatch(message, /\b[a-z]+_[a-z_]+\b/, `${code} zh=${zh}`);
+    }
+  }
+  const zhFallback = '暂时无法切换执行引擎，请检查引擎状态后重试。';
+  const enFallback = 'Could not switch runtime right now. Check the engine status and try again.';
+  assert.equal(runtimeReason('SOME_FUTURE_RAW_CODE', true, zhFallback), zhFallback);
+  assert.equal(runtimeReason('SOME_FUTURE_RAW_CODE', false, enFallback), enFallback);
+});
+
+test('ComposerRuntimeCapsule rolls back draft override and returns human-readable copy on persist failure', async () => {
+  type CommitFn = (action: { type: 'engine'; engineId: string }) => Promise<string | undefined>;
+  const exports: { ComposerRuntimeCapsule?: (props: Record<string, unknown>) => { props?: { onCommit?: CommitFn } } } = {};
+  const compiled = ts.transpileModule(readFileSync(new URL('./ComposerRuntimeCapsule.tsx', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  runInNewContext(compiled, {
+    exports,
+    require(id: string) {
+      if (id === 'react') return { useMemo: (fn: () => unknown) => fn(), useState: (init: unknown) => [init, () => {}] };
+      if (id === 'react/jsx-runtime') return jsxRuntime;
+      if (id.includes('runtimeCatalog')) return runtimeCatalog;
+      if (id.includes('runtimeDirectoryState')) return runtimeDirectoryState;
+      if (id.includes('UnifiedRuntimeModelCapsule')) {
+        return { UnifiedRuntimeModelCapsule: () => null };
+      }
+      if (id.includes('preferences')) return { isEffortLevel: () => false };
+      if (id.includes('modelSelection')) return { findSelectionModel: () => undefined, modelEffortLevels: () => [], supportsComposerFastMode: () => false };
+      if (id.includes('BotModelControls')) return { botPanelGroups: () => [] };
+      if (id.includes('botModelControls')) return { botFixedModelPolicy: () => ({}), botInheritModelPolicy: () => ({}), botConfiguredModelSelection: () => undefined };
+      if (id.includes('botModelState')) return { botModelPolicyKey: () => '' };
+      if (id.includes('ExecutorIcon')) return { executorKindFromRuntime: () => 'codex' };
+      if (id.includes('globalPeerEngines')) return { capsuleEngineListed: () => true, engineMcpHint: () => '' };
+      if (id.includes('unifiedRuntimeCapsuleModel')) return { externalEffortLevels: () => [] };
+      return new Proxy({}, { get: () => () => null });
+    },
+  });
+
+  const manifest = loadManifestCatalog().find(item => item.id === 'codex')!;
+  const codexEntry: RuntimeDirectoryEntry = {
+    manifest,
+    instance: { ...newRuntimeInstance(manifest), instanceId: 'codex-default' },
+    source: 'configured',
+    probe: {
+      kind: 'codex', instanceId: 'codex-default', manifestId: 'codex', transport: manifest.transport,
+      version: '0.1.0', protocol: manifest.transport, installationPath: null, admitted: true, admissionBlockers: [],
+      capabilities: capabilities(['gpt-5.4']), admissionCode: null, diagnostic: null, elapsedMs: 5,
+    },
+  };
+  let draftOverride: unknown = { kind: 'peer', instanceId: 'peer-builtin' };
+  const edits: unknown[] = [];
+  const session = {
+    getSnapshot: () => ({ draft: { runtimeOverride: draftOverride } }),
+    edit: (patch: { runtimeOverride?: unknown }) => {
+      edits.push(patch.runtimeOverride);
+      draftOverride = patch.runtimeOverride;
+    },
+  };
+
+  for (const [code, zh] of [
+    ['RUNTIME_BINDING_REJECTED', true],
+    ['RUNTIME_ADMISSION_BLOCKED', true],
+    ['RUNTIME_ADMISSION_BLOCKED', false],
+    ['UNEXPECTED_BACKEND_CODE', true],
+    ['UNEXPECTED_BACKEND_CODE', false],
+  ] as const) {
+    const rendered = exports.ComposerRuntimeCapsule!({
+      session,
+      directory: { entries: [codexEntry], snapshot: { defaultInstanceId: 'peer-builtin' } },
+      threadRuntime: { conversationId: 'conv-1', runtimeState: 'locked' },
+      row: codexEntry,
+      binding: { kind: 'peer', instanceId: 'peer-builtin' },
+      runtimeReady: true,
+      global: false,
+      generating: false,
+      policy: null,
+      modelControls: { views: {}, models: [], loaded: true, busy: false, readError: '', pending: null, save: async () => {} },
+      i18n: { locale: zh ? 'zh-CN' : 'en-US', t: (k: string) => k },
+      zh,
+      onPending() {},
+      onPersistRuntime: async () => ({ ok: false, code }),
+    });
+    const onCommit = rendered?.props?.onCommit;
+    assert.equal(typeof onCommit, 'function', 'expected onCommit handler');
+    const previous = draftOverride;
+    const errorMessage = await onCommit!({ type: 'engine', engineId: 'codex-default' });
+    assert.ok(errorMessage, `expected readable error for ${code}`);
+    assert.doesNotMatch(errorMessage!, /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/, `must not leak raw code ${code}`);
+    assert.deepEqual(draftOverride, previous, `must roll back draft override on ${code}`);
+  }
+  assert.ok(edits.length >= 10);
+});
