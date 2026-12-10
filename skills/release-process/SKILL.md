@@ -254,6 +254,8 @@ release: prepare v<version>
 
 RC 的发版准备 PR 先合入当前列车。终审人确认唯一汇总 PR 上，最终精确候选已同时满足：子 PR 已合齐、版本戳与中英 release notes 就绪、三端全量 L2 全绿、ADR 154 五道真包门禁 10/10。这些条件只允许进入主人实机验收。它们不允许合并汇总 PR、删除列车或推送附注 tag。正式版与紧急热修在推送附注 tag 前，同样必须先通过五道真包门禁，再完成主人实机验收。
 
+在本地真包预验前，先用最终候选编译 `cargo build -p peer-cli --bin peer-native`，并在工作区依赖构建后执行 `pnpm test:live-golden-path`。发版前执行 `PEER_LIVE_GATE_OUT=<报告路径> pnpm test:live-golden-path --live-engines` 实弹复验。八步、至少一个已登录第三方引擎的四项实弹检查、个人数据零污染均须通过。保存与候选 SHA 绑定的 JSON 回执。
+
 最终候选合流前必须通过 ADR 154 D6 的 [五道零泄漏真包门禁](../../AGENTS.md#pre-tag-real-world-release-gate)。在版本已对齐的最终候选上执行：
 
 ```bash
@@ -334,6 +336,7 @@ curl -sL https://ly-ccx.github.io/Peer-Agent/changelog-data/manifest.json | node
 - [ ] `stamp-version` + `check-version` 通过
 - [ ] 最终精确候选的三端全量 L2 已全绿，回执含受测 SHA 与运行链接，且受测文件树与待发布文件树一致
 - [ ] ADR 154 五道零泄漏真包门禁在同一精确树上 10/10 通过，回执、截图与 SHA-256 已保存
+- [ ] 同一精确树的 Core 八步和 `--live-engines` 实弹复验通过，JSON 回执已保存
 - [ ] 已基于该精确树 SHA 本地构建最新 macOS arm64 Desktop `.app` / `.dmg` 与原生 CLI，并核对版本号、`codesign --verify --deep --strict` 与树 SHA
 - [ ] 安装包与 CLI 的绝对路径、启动/安装指引和本轮核心改动自测清单已交付主人亲自实机测试
 - [ ] 主人已明确回复「测试通过」或「批准发布」。若测试发现问题，已修复、重跑对应门禁，并基于新精确树重新构建交付复测，未复用旧包

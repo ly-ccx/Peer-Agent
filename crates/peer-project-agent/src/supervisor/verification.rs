@@ -367,18 +367,11 @@ impl SessionSupervisor {
         Self::finish_verifier_run(updated, status, None);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_routed_verification(
+    pub(super) fn configured_verifier_route(
         &self,
         plan: &Value,
-        evidence: &HashSet<String>,
-        run_id: &str,
-        focus: Option<&str>,
-        legacy: Option<&NativeModel>,
-        resolved_model: &mut Option<String>,
-        cancel: &CancellationToken,
-    ) -> Result<VerifierOutcome, ProjectError> {
-        use peer_runtime::model_catalog::{RoutedRoleTarget, resolve_role_target};
+    ) -> Result<Option<peer_runtime::model_catalog::RoutedRoleTarget>, ProjectError> {
+        use peer_runtime::model_catalog::resolve_role_target;
         let origin = &plan["delegationOrigin"];
         let workspace = origin["workspaceId"]
             .as_str()
@@ -404,8 +397,23 @@ impl SessionSupervisor {
                     .unwrap_or("unknown"),
             });
         }
-        let route = resolve_role_target(&self.data_home, "verifier", policy, Some(&worker))
-            .map_err(|error| ProjectError::new(error.code, error.detail))?;
+        resolve_role_target(&self.data_home, "verifier", policy, Some(&worker))
+            .map_err(|error| ProjectError::new(error.code, error.detail))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_routed_verification(
+        &self,
+        plan: &Value,
+        evidence: &HashSet<String>,
+        run_id: &str,
+        focus: Option<&str>,
+        legacy: Option<&NativeModel>,
+        resolved_model: &mut Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<VerifierOutcome, ProjectError> {
+        use peer_runtime::model_catalog::RoutedRoleTarget;
+        let route = self.configured_verifier_route(plan)?;
         let model = match route {
             Some(RoutedRoleTarget::External {
                 binding,

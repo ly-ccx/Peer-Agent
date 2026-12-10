@@ -436,15 +436,25 @@ wait
         // can associate this detached process with the managed CLI.
         timeout(Duration::from_secs(1), async {
             loop {
-                let output = tokio::process::Command::new("/bin/ps")
-                    .args(["-o", "ppid=", "-p", &detached.as_raw_pid().to_string()])
-                    .output()
-                    .await
-                    .unwrap();
-                let parent = String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .parse::<i32>()
-                    .unwrap();
+                #[cfg(target_os = "macos")]
+                let parent = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(
+                    detached.as_raw_pid(),
+                    1,
+                )
+                .unwrap()
+                .pbi_ppid as i32;
+                #[cfg(target_os = "linux")]
+                let parent = {
+                    let output = tokio::process::Command::new("/bin/ps")
+                        .args(["-o", "ppid=", "-p", &detached.as_raw_pid().to_string()])
+                        .output()
+                        .await
+                        .unwrap();
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse::<i32>()
+                        .unwrap()
+                };
                 if parent != pids["main"].as_raw_pid()
                     && rustix::process::getpgid(rustix::process::Pid::from_raw(parent))
                         .is_ok_and(|group| group.as_raw_pid() != cli.group() as i32)

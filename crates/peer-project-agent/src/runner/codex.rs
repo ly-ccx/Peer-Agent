@@ -464,8 +464,11 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::direct_conversation_owned(&profile, opts.conversation_id, &meta)
-        {
+        if !crate::runtime_binding::external_conversation_owned(
+            &profile,
+            opts.conversation_id,
+            &meta,
+        ) {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
         let workspace = opts
@@ -1028,7 +1031,7 @@ pub(super) fn classify_acp_interruption(
     content: &TurnContent,
     reply_empty: bool,
 ) -> ProjectError {
-    if acp_engine_down(error.code) {
+    if error.code == "CANCELLED" || acp_engine_down(error.code) {
         return error;
     }
     let connected = content.engine_progress || error.code == "empty_model_response";
@@ -1051,6 +1054,18 @@ pub(super) fn classify_acp_interruption(
         "acp_turn_incomplete",
         "这一轮没有完成。已有进展已保留，可以继续尝试。 / This turn did not finish. Progress so far was kept; you can continue.",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn acp_stop_remains_cancelled_after_streaming_text() {
+    let content = TurnContent {
+        engine_progress: true,
+        streamed: "Partial reply".into(),
+        ..TurnContent::default()
+    };
+    let error = classify_acp_interruption(ProjectError::code("CANCELLED"), &content, false);
+    assert_eq!(error.code, "CANCELLED");
 }
 
 fn acp_engine_down(code: &str) -> bool {

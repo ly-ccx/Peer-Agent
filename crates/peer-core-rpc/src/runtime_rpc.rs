@@ -1,5 +1,5 @@
 use crate::protocol::RpcError;
-use peer_protocol::model_routing::sort_reasoning_efforts;
+use peer_protocol::model_routing::{RoutingRuntimeModel, sort_reasoning_efforts};
 use peer_protocol::runtime_harness::RuntimeKind;
 use peer_protocol::runtime_manifest::*;
 use peer_runtime::harness::{HarnessRole, RuntimeCatalog, RuntimePool};
@@ -410,6 +410,31 @@ async fn probe_configured(
             response
         })
         .await
+        .map(|mut response| {
+            if response["kind"] == "peer" && response["admitted"] == true {
+                match peer_runtime::model_catalog::load(Some(home)) {
+                    Ok(entries) => {
+                        let models: Vec<_> = entries
+                            .into_iter()
+                            .filter(|entry| entry.available)
+                            .map(|entry| RoutingRuntimeModel {
+                                id: entry.model_id,
+                                label: entry.display_name,
+                                family: entry.provider_id,
+                                supports_vision: false,
+                                reasoning_effort_levels: sort_reasoning_efforts(
+                                    entry.supported_reasoning_efforts,
+                                ),
+                                default_reasoning_effort: Some(entry.default_reasoning_effort),
+                            })
+                            .collect();
+                        response["routingModels"] = json!(models);
+                    }
+                    Err(error) => response["diagnostic"] = json!(error.code),
+                }
+            }
+            response
+        })
 }
 
 async fn read_store<T: Send + 'static>(

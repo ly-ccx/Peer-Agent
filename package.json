@@ -11,6 +11,7 @@
     "ui:check": "node scripts/check-ui-conventions.mjs && node --test scripts/check-ui-conventions.test.mjs apps/desktop/renderer/src/styles/frostTokenContract.test.ts apps/desktop/renderer/src/styles/segmentMenuContract.test.ts apps/desktop/renderer/src/styles/css-variables.test.ts apps/desktop/renderer/src/styles/visual-contract.test.ts apps/desktop/renderer/src/automations/automationI18n.test.ts apps/desktop/renderer/src/project-agent/shellHeaderAlignment.test.ts",
     "ui:test": "node --test scripts/check-ui-conventions.test.mjs apps/desktop/scripts/shared-ui-convention-checks.test.mjs",
     "test": "pnpm ui:test && pnpm -r --if-present test && pnpm marketplace:test && pnpm changelog:test && pnpm upgrade:test",
+    "test:live-golden-path": "node scripts/live-golden-path-gate.mjs",
     "upgrade:test": "node --test scripts/rc-upgrade-matrix.test.mjs",
     "upgrade:matrix": "node scripts/rc-upgrade-matrix.mjs",
     "typecheck": "pnpm -r typecheck",

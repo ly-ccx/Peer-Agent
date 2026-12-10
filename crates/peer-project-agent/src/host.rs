@@ -2004,6 +2004,15 @@ impl NativeProjectHost {
             )
             .map_err(|error| ProjectError::code(error.code));
         }
+        if meta.as_ref().is_some_and(|meta| {
+            crate::runtime_binding::matter_conversation_owned(&profile, conversation_id, meta)
+        }) && let Some(parent) =
+            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
+                self.conversations.read_metadata(id).ok()?.metadata
+            })
+        {
+            return self.resolve_conversation_runtime_selection(workspace_id, &parent);
+        }
         DirectRuntimeSelection::resolve(
             &self.data_home,
             profile.runtime_binding.as_ref(),
@@ -4425,10 +4434,18 @@ impl NativeProjectHost {
             .accepts_thread_input(req.workspace_id, matter_id)
             .map_err(|error| error.project_error())?;
         self.ensure_matter_thread(req.workspace_id, matter_id)?;
+        let inherited = if binding.is_none() {
+            let selection =
+                self.resolve_conversation_runtime_selection(req.workspace_id, matter_id)?;
+            (selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer)
+                .then_some(selection.binding)
+        } else {
+            None
+        };
         self.inputs.submit_with_runtime(
             req,
             ConversationThreadTarget::Matter(matter_id.to_owned()),
-            binding,
+            binding.or(inherited.as_ref()),
         )
     }
 

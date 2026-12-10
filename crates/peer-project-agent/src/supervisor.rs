@@ -3506,7 +3506,12 @@ impl SessionSupervisor {
         let (outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
         {
-            if verifier_model.is_none() {
+            if verifier_model.is_none()
+                && !matches!(
+                    self.configured_verifier_route(&plan)?,
+                    Some(peer_runtime::model_catalog::RoutedRoleTarget::External { .. })
+                )
+            {
                 return Err(ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"));
             }
             let outcome = Box::pin(self.run_external_worker(

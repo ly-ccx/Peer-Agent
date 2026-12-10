@@ -254,7 +254,10 @@ pub fn derive_matter_lifecycle(
         );
     }
     let latest = runs.first();
-    if latest.and_then(|run| run["hostStatus"].as_str()) == Some("result_ready") {
+    if matches!(
+        latest.and_then(|run| run["hostStatus"].as_str()),
+        Some("result_ready" | "verifying")
+    ) {
         return (MatterLifecycleState::InReview, None);
     }
     // A stopped run is not a live execution. WaitingInput without a role keeps
@@ -355,10 +358,12 @@ mod lifecycle_tests {
             derive_matter_lifecycle(&json!({"status":"in_progress"}), &[], &[]),
             (MatterLifecycleState::Working, None)
         );
-        assert_eq!(
-            derive_matter_lifecycle(&pending, &[json!({"hostStatus":"result_ready"})], &[]),
-            (MatterLifecycleState::InReview, None)
-        );
+        for status in ["result_ready", "verifying"] {
+            assert_eq!(
+                derive_matter_lifecycle(&pending, &[json!({"hostStatus":status})], &[]),
+                (MatterLifecycleState::InReview, None)
+            );
+        }
         assert_eq!(
             derive_matter_lifecycle(&json!({"status":"delivered"}), &[], &[]),
             (MatterLifecycleState::Done, None)

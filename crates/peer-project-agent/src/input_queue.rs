@@ -750,7 +750,9 @@ impl InputQueue {
         if self.is_known_empty(workspace_id, sources.as_ref()) {
             return PendingProbe::Empty;
         }
-        match self.delivery_snapshot(workspace_id) {
+        // A parseable unread row with invalid input is work for the consumer:
+        // it records a quarantine receipt and continues through the queue.
+        match self.consume_snapshot(workspace_id) {
             Ok((inputs, cursor, delivered, executed)) => {
                 let unread = inputs[delivered..]
                     .iter()
@@ -793,7 +795,7 @@ impl InputQueue {
         if self.is_known_empty(workspace_id, sources.as_ref()) {
             return Ok(false);
         }
-        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
+        let (inputs, cursor, delivered, executed) = self.consume_snapshot(workspace_id)?;
         if inputs[delivered..]
             .iter()
             .any(|item| !cursor_skips(&cursor, &item.input_id))
@@ -1687,10 +1689,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             queue.pending_probe(ws),
-            PendingProbe::Blocked {
-                code: "INVALID_QUEUED_INPUT"
+            PendingProbe::Pending {
+                count: 2,
+                unread: 2
             }
         );
+        assert!(queue.has_runnable(ws, |_| false).unwrap());
         let mut rejected = request("ref-only");
         rejected.text = "\u{feff}";
         rejected.attachment_refs = vec![" ".into()];

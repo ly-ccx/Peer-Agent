@@ -915,7 +915,9 @@ pub(super) fn run_fact(
     brief_revision: u64,
 ) -> Value {
     let phase = summary.phase.as_str();
-    let host_status = if summary.status == "result_ready" && plan_verification_failed(plan) {
+    let host_status = if phase == "verifying" {
+        "verifying"
+    } else if summary.status == "result_ready" && plan_verification_failed(plan) {
         "verification_failed"
     } else {
         summary.status.as_str()
