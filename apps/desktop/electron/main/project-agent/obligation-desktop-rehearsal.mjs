@@ -6,7 +6,33 @@ import { installDelegation, liveDelegationSupervisor } from './delegation-port.m
 import { rehearseLegacyObligations } from '../../../../../packages/runtime-node/src/project-agent/obligation-legacy-rehearsal.mjs';
 
 function obligationIpc(raw) {
-  const app = createProjectAgentApplicationService({ enabled: () => true, sessions: raw });
+  const app = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      isProjectBotHostActive: () => true,
+      projectBotListObligationGrants: async (query) => {
+        const listed = await raw.listPendingObligationGrants(query?.workspaceId);
+        return listed?.ok === false ? listed : { ok: true, grants: listed?.grants || [] };
+      },
+      projectBotDecideObligation: async (payload) => {
+        const actor = { ...payload, actor: 'user_panel' };
+        if (payload?.decision === 'revoke') return raw.revokeObligationGrant(actor);
+        const confirmed = await raw.confirmObligationGrant(actor);
+        if (!confirmed?.ok) return confirmed;
+        return raw.resolveExecutionObligation({
+          ...actor,
+          items: confirmed.grant.items.map(item => ({
+            sessionId: item.sessionId,
+            operationId: item.operationId,
+            actions: item.actions,
+          })),
+          evidenceRevision: confirmed.grant.items[0]?.evidenceRevision,
+          idempotencyKey: `panel-${payload.grantId}`,
+        });
+      },
+    },
+  });
   const handlers = new Map();
   for (const registration of createProjectAgentIpcRegistrations({ projectAgent: app })) {
     registration.register({ handle(channel, fn) { handlers.set(channel, fn); } });

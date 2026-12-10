@@ -14,7 +14,7 @@ import * as presentation from './diffPresentationState.ts';
 function hooks() {
   const values: any[] = []; let cursor = 0;
   return { begin() { cursor = 0; }, react: {
-    useMemo: (read: () => unknown) => read(), useCallback: (callback: unknown) => callback, useEffect() {}, useLayoutEffect() {}, useId: () => 'file-panel',
+    memo: (component: unknown) => component, useMemo: (read: () => unknown) => read(), useCallback: (callback: unknown) => callback, useEffect() {}, useLayoutEffect() {}, useId: () => 'file-panel',
     useState(initial: any) { const index = cursor++; if (!(index in values)) values[index] = typeof initial === 'function' ? initial() : initial;
       return [values[index], (next: any) => { values[index] = typeof next === 'function' ? next(values[index]) : next; }]; },
     useRef(initial: any) { const index = cursor++; return values[index] ??= { current: initial }; },

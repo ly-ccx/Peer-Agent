@@ -55,12 +55,6 @@ export {
   SHELL_CONTEXT_PREVIEW_CHARS,
 } from './tool-result-encoder.ts';
 export type { EncodeProviderToolResultInput } from './tool-result-encoder.ts';
-export {
-  createNodeInteractionProvider,
-  INTERACTION_CAPABILITY_ID,
-  NODE_INTERACTION_CAPABILITY_MANIFESTS,
-  REQUEST_USER_INPUT_TOOL_NAME,
-} from './interaction-provider.ts';
 export type {
   ModelReasoningEffort,
   RuntimeModelCatalogEntry,
@@ -112,7 +106,6 @@ export {
 } from './openai-compatible-provider.ts';
 export { createNodeRuntimeHostAdapter } from './host-adapter.ts';
 export { createProviderRuntimeClock, createNodeResultFactory, appendNodeHookEvidence } from './provider-utils.ts';
-export { createNodeProviderBundle } from './provider-bundle.ts';
 export {
   createNodeSearchAggregateProvider,
   NODE_SEARCH_AGGREGATE_CAPABILITY_MANIFESTS,
@@ -123,8 +116,6 @@ export {
   NODE_SHELL_RISK_ORDER,
   normalizeNodeShellCwd,
 } from './shell-classifier.ts';
-export { createNodeShellProvider, NODE_SHELL_CAPABILITY_MANIFESTS } from './shell-provider.ts';
-export type { NodeShellProvider } from './shell-provider.ts';
 export {
   createNodeShellSessionManager,
   resolvePersistentShellPath,
@@ -202,7 +193,6 @@ export {
   loadSharedModelSelection,
   selectDesktopDefaultProvider,
 } from './shared-model-config.ts';
-export { effectiveFastMode, supportsFastMode } from './fast-mode.ts';
 export type { CreateChatGptResponsesProviderOptions } from './chatgpt-responses-provider.ts';
 export { createChatGptResponsesProvider } from './chatgpt-responses-provider.ts';
 export { refreshChatGptOAuthTokens } from './chatgpt-oauth.ts';
@@ -272,11 +262,6 @@ export { createInputQueue, inputMessageId } from './project-agent/input-queue.mj
 export { createBotDirectory } from './project-agent/bot-directory.mjs';
 export { createBotSummaryHistory, projectBotSummaryHistory, summaryMessagesFromPreview } from './project-agent/bot-summary-history.mjs';
 export { createBotSearchHistory, projectBotSearchHistory } from './project-agent/bot-search-history.mjs';
-export { createBotConversationHistory, projectBotConversationHistory } from './project-agent/bot-conversation-history.mjs';
-export {
-  collectConversationSearchDocuments,
-  createConversationSearchIndex,
-} from './project-agent/conversation-search-index.mjs';
 export {
   classicNeedsYouCount,
   projectClassicGoals,
@@ -287,6 +272,7 @@ export {
   createBotProfileStore,
 } from './project-agent/bot-profile-store.mjs';
 export { createBotLifecycle } from './project-agent/bot-lifecycle.mjs';
+export { readInputImageBlob } from './project-agent/input-image-blobs.mjs';
 export {
   USER_TURN_LIMITS,
   WAKE_TURN_LIMITS,
@@ -324,7 +310,6 @@ export {
   validateMemoryInput,
 } from './project-agent/tool-specs.mjs';
 export { createMemoryStore, isMemoryWorkspaceId, isEffectiveMemory } from './memory/memory-store.mjs';
-export { createMemoryFileAnchors } from './memory/file-anchors.mjs';
 export { createMemoryIndex } from './memory/memory-index.mjs';
 export { memorySecretReason } from './memory/memory-redaction.mjs';
 export { createSnapshot, readSnapshots } from './memory/memory-snapshot.mjs';
@@ -344,11 +329,6 @@ export {
   normalizeGoalTiming,
   runnerWaitsOnUser,
 } from './goal-plan-store.mjs';
-export {
-  looksLikeExplicitNewRequest,
-  pickRecentCompletedPlan,
-  resolveDerivedPlanRelation,
-} from './goal-plan-relation.mjs';
 export {
   attachWorkspaceHeadBinding,
   readWorkspaceHead,
@@ -433,7 +413,6 @@ export {
   testMcpConnection,
 } from './mcp-client.mjs';
 export { createLocalMcpProvider } from './local-mcp-provider.mjs';
-export { createLocalSkillProvider } from './local-skill-provider.mjs';
 export { createMcpToolDefinitionsFromRegistry } from './mcp-tool-definitions.mjs';
 export {
   createSkillToolDefinition,
@@ -513,27 +492,10 @@ export { createCircuitBreaker, CIRCUIT_FAILURE_LIMIT, CIRCUIT_COOLDOWN_MS } from
 export { createProjectRecovery, RECOVERY_PHASES } from './project-agent/recovery.mjs';
 
 export { createObjectiveStore, validateObjectiveDefinition } from './project-agent/objective-store.mjs';
-export { createObjectiveService } from './project-agent/objective-service.mjs';
 export { OBJECTIVE_TOOL_SPECS, validateObjectiveToolInput } from './project-agent/objective-tool-specs.mjs';
-
-export { createWatchState } from './project-agent/watch-state.mjs';
-export { createWatchRunner } from './project-agent/watch-runner.mjs';
-export { createWatchProbeRuntime } from './project-agent/watch-probe-provider.mjs';
 export { mapObjectiveObservationEvent } from './project-agent/event-mapper.mjs';
 
-export {createObjectiveActions,objectiveActionCardId} from './project-agent/objective-actions.mjs';
-
 export { createDesktopReplyComposer } from './project-agent/reply-composer-port.mjs';
-
-export { createSessionVerification } from './project-agent/session-verification.mjs';
-
-export { createDesktopProjectFacts } from './project-agent/project-facts.mjs';
-
-export { createProjectLifecycleEffects } from './project-agent/project-lifecycle-effects.mjs';
-
-export { runObjectiveProbeTurn } from './project-agent/objective-probe-turn.mjs';
-
-export { createDesktopObjectiveWatchHost } from './project-agent/objective-watch-host.mjs';
 
 export { createProjectAgentHost } from './project-agent/runtime-host.mjs';
 export { createCollectingSink, createCallbackSink } from './project-agent/turn-sinks.mjs';
@@ -567,16 +529,11 @@ export { runBoundedVerification, isVerificationTurn, verificationExecutionBudget
 export { verifierEvidenceSnapshots } from './project-agent/verifier-evidence.mjs';
 export { createGoalTaskBranchAdapter, slugifyTaskBranchName, planNeedsTaskBranch } from './project-agent/goal-task-branch.mjs';
 export { createProjectGoalRunnerHost, buildGoalRunnerMessage } from './project-agent/goal-runner-host.mjs';
-export { createProjectDiagnostics, diagnosticText } from './project-agent/diagnostics.mjs';
 export { createOneTimeApprovalBook } from './project-agent/one-time-approval.mjs';
 
 export { projectToolDescription } from './project-agent/tool-prompts.generated.mjs';
 export { presentEvidence, evidenceRefAllowed, evidenceBodyFromRecord } from './project-agent/evidence-presenter.mjs';
-export { instructionLinesFromText, readProjectInstructionLines } from './project-agent/project-instruction-lines.mjs';
-
-export { fileEvidencePreview } from './project-agent/file-evidence-preview.mjs';
 export { evidenceBodyFromHistory, evidenceSourceDescription } from './project-agent/evidence-presenter.mjs';
-export { toolResultEvidencePreview } from './project-agent/tool-result-evidence-preview.mjs';
 export { truncatePreview, redactShellOutput, outputRedactions } from './project-agent/output-redaction.mjs';
 export { resolveOpenCodeGoWire, resolveOpenCodeGoBaseUrl } from './model-channel-wire.mjs';
 export { shouldPauseForHostHandoff, isHostHandoffPause } from './project-agent/session-host-handoff.mjs';
@@ -588,7 +545,6 @@ export { createLegacyCriterionRecovery } from './project-agent/criterion-recover
 
 export { agentMessagesForContext, createAgentCommunication } from './project-agent/agent-communication.mjs';
 export { agentDelivery, recordAgentContextAdmission } from './project-agent/agent-delivery.mjs';
-export { createAgentEventPublisher } from './project-agent/agent-activity.mjs';
 
 export { agentCommunicationExcludedPrefixes } from './project-agent/work-session-profile.mjs';
 export { sessionWaitProjected } from './project-agent/wake-wait.mjs';
@@ -622,13 +578,11 @@ export { createLocalGitProvider } from './local-git-provider.mjs';
 export { LOCAL_GIT_TOOL_DEFINITIONS } from './local-git-tools.mjs';
 export { createNodeGitProvider, NODE_GIT_CAPABILITY_MANIFESTS } from './git-provider.ts';
 export { evaluateDelegationCapabilities, delegationCapabilityRequirements } from './project-agent/capability-admission.mjs';
-export { capabilityDenial } from './project-agent/capability-denial.mjs';
 export * from './project-agent/input-draft-store.mjs';
 
 export * from './project-agent/resource-edit-storage.mjs';
 
 export { inspectCoordinationFork, recoverCoordinationForkBackup } from './project-agent/coordination-fork-recovery.mjs';
-export { createCoordinationRecoveryService } from './project-agent/coordination-recovery-service.mjs';
 export { executionOwnershipOf } from './project-agent/session-facts.mjs';
 
 export { createWorkingContextProvider } from './project-agent/working-context-provider.mjs';

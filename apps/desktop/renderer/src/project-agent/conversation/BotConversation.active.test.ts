@@ -39,7 +39,7 @@ test('an engine switch stays on the active conversation across bot remounts', ()
   };
   const dependencies: Record<string, unknown> = {
     react: {
-      useEffect() {}, useLayoutEffect() {}, useMemo: (read: () => unknown) => read(),
+      useEffect() {}, useLayoutEffect() {}, useCallback: (fn: unknown) => fn, useMemo: (read: () => unknown) => read(),
       useSyncExternalStore(_subscribe: () => void, read: () => unknown) { return read(); },
       useRef: (current: unknown) => ({ current }),
       useState(initial: unknown) {

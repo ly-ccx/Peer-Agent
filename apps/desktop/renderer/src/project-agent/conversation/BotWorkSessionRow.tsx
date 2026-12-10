@@ -74,17 +74,21 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {!isMatter && relative ? <time dateTime={row.timestamp} title={new Date(row.timestamp).toLocaleString(i18n.locale)}>{stamp}</time> : null}
   </>;
-  if (quickCancel && row.matterNumber !== undefined) return <div className="bot-work-panel-row bot-work-matter-row"
-    data-matter-row={row.matterId} data-status={row.status} aria-current={selected ? 'true' : undefined}>
-    <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
-      aria-label={[title, matterStatus, matterHint, signal, stamp].filter(Boolean).join(' · ')} title={[title, detail, matterHint].filter(Boolean).join('\n')}
-      onClick={() => onOpen(row)}>{body}</button>
-    <MatterQuickClose number={row.matterNumber} isZh={Boolean(i18n.locale?.startsWith('zh'))} onCancel={() => onQuickCancel(row)} />
-  </div>;
+  if (quickCancel && row.matterNumber !== undefined) {
+    const matterLabel = [title, matterStatus, matterHint, signal, stamp].filter(Boolean).join(' · ');
+    return <div className="bot-work-panel-row bot-work-matter-row"
+      data-matter-row={row.matterId} data-status={row.status} aria-current={selected ? 'true' : undefined}>
+      <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
+        aria-label={matterLabel} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+        onClick={() => onOpen(row)}>{body}</button>
+      <MatterQuickClose number={row.matterNumber} isZh={Boolean(i18n.locale?.startsWith('zh'))} onCancel={() => onQuickCancel(row)} />
+    </div>;
+  }
+  const rowLabel = [title, isMatter ? matterStatus : detail, matterHint, signal, stamp].filter(Boolean).join(' · ');
   return <button type="button" className="bot-work-panel-row"
     data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
     data-status={row.status} aria-current={selected ? 'true' : undefined}
-    aria-label={[title, isMatter ? matterStatus : detail, matterHint, signal, stamp].filter(Boolean).join(' · ')} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+    aria-label={rowLabel} title={[title, detail, matterHint].filter(Boolean).join('\n')}
     onClick={() => onOpen(row)}>{body}</button>;
 }
 

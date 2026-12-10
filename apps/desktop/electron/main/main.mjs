@@ -72,14 +72,6 @@ import {
 import { applyCookiesToSession } from './session-import/apply-cookies.mjs';
 import { createPasswordVaultStore } from './password-vault-store.mjs';
 import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from './app-menu.mjs';
-import { createLocalShellProvider } from './runtime-gateway/local-shell-provider.mjs';
-import { getApplicationShellTasks, disposeApplicationShellTasks } from './runtime-gateway/application-shell-tasks.mjs';
-import {
-  getApplicationShellSessions,
-  disposeApplicationShellConversation,
-  disposeApplicationShellSessions,
-} from './runtime-gateway/application-shell-sessions.mjs';
-import { createLocalSkillProvider } from './runtime-gateway/local-skill-provider.mjs';
 import { createSkillStore } from './skill-store.mjs';
 import { createSkillHubApiClient } from './skillhub-api-client.mjs';
 import { createQoderApiClient, createQoderMarketplaceService } from './qoder-marketplace-service.mjs';
@@ -88,9 +80,6 @@ import { createSkillHubMarketplaceService } from './skillhub-marketplace-service
 import { createShellEnvSnapshot } from './runtime-gateway/shell-env-snapshot.mjs';
 import { createSettingsStore } from './settings-store.mjs';
 import { createShortcutService } from './shortcut-service.mjs';
-import { createAppshotService } from './appshot-service.mjs';
-import { buildAppshotPermissionPreflight, openScreenRecordingSettings } from './appshot-permission-preflight.mjs';
-import { completeAppshotHotkey, deliverAppshot } from './appshot-delivery.mjs';
 import { getOAuthWindowWebContents } from './window-routing.mjs';
 import { createMcpRegistry } from './mcp-registry.mjs';
 import { createMcpCredentialResolver, createMcpCredentialStore } from './mcp-credential-store.mjs';
@@ -133,7 +122,6 @@ import {
   listBotWorkspaceIds
 } from "@peer-agent/runtime-node/storage";
 import {
-  buildGoalRunnerMessage,
   resolveWorkspaceHead,
   decideIntakeConvergence,
   isStalledAcceptedGoalRunner,
@@ -190,7 +178,6 @@ import {
   resolveContinuableGoalPlan,
   routeGoalMessage,
 } from './goal-message-router.mjs';
-import { createLocalGoalProvider } from './runtime-gateway/local-goal-provider.mjs';
 import {
   beginCompaction,
   endCompaction,
@@ -1380,94 +1367,6 @@ function loadRendererWindow(targetWindow) {
   }
 }
 
-// Appshots P0a (ADR 59): user-gesture-only capture; never exposed as a model tool.
-const appshotService = createAppshotService({
-  getScreenPermissionStatus: (type = 'screen') => systemPreferences.getMediaAccessStatus(type),
-  artifactsDir: path.join(app.getPath('userData'), 'appshot-artifacts'),
-  log: (line) => console.log('[appshot]', line),
-});
-
-async function handleAppshotHotkey(source = 'hotkey') {
-  try {
-    // Settings gate (T8): the panel toggle is the single source of truth.
-    const appshotSettings = settingsStore.getAll().appshots;
-    if (appshotSettings && appshotSettings.enabled === false) {
-      console.warn('[appshot] skipped: disabled in settings');
-      return { ok: false, code: 'disabled', detail: 'appshots disabled in settings' };
-    }
-    const preflight = buildAppshotPermissionPreflight({
-      getMediaAccessStatus: (type) => systemPreferences.getMediaAccessStatus(type),
-    });
-    if (!preflight.canCapture) {
-      console.warn('[appshot] preflight blocked:', preflight.status);
-      void openScreenRecordingSettings({ shellOpenExternal: (url) => shell.openExternal(url) });
-      notifyAppshotOutcome(source, { ok: false, code: 'permission_denied' });
-      return { ok: false, code: 'permission_denied', detail: preflight.status };
-    }
-    const result = await appshotService.capture();
-    if (!result.ok) {
-      console.warn('[appshot] capture failed:', result.code);
-      notifyAppshotOutcome(source, result);
-      return result;
-    }
-    // T7: small inline thumbnail for instant card rendering (ADR 59: full image
-    // stays on disk; only a bounded-width thumbnail may inline as dataUrl).
-    let thumbnailDataUrl;
-    try {
-      const image = nativeImage.createFromPath(result.payload.visual.filePath);
-      if (!image.isEmpty()) {
-        const size = image.getSize();
-        const width = Math.min(480, size.width);
-        thumbnailDataUrl = `data:image/jpeg;base64,${image.resize({ width }).toJPEG(60).toString('base64')}`;
-      }
-    } catch {
-      thumbnailDataUrl = undefined; // card falls back to the broken/placeholder state
-    }
-    const delivery = deliverAppshot({
-      payload: result.payload,
-      listBots: () => projectAgentDirectory.listItems?.() || [],
-      submitInput: (input) => projectAgentDirectory.submitInput?.(input),
-      options: { thumbnailDataUrl },
-    });
-    return completeAppshotHotkey(source, result, delivery, notifyAppshotOutcome, console.log);
-  } catch (err) {
-    console.error('[appshot] hotkey handling failed:', err?.message ?? err);
-    notifyAppshotOutcome(source, { ok: false, code: 'window_not_capturable' });
-    return { ok: false, code: 'window_not_capturable', detail: 'unexpected failure' };
-  }
-}
-
-function notifyAppshotOutcome(source, outcome) {
-  if (source !== 'hotkey') return;
-  try {
-    if (outcome.ok) {
-      const notified = showTaskSystemNotification({
-        title: 'Appshot',
-        body: `已捕获「${outcome.appName}」窗口，已添加到会话。`,
-        onClick: () => (outcome.delivery?.workspaceId
-          ? openBotFromSurfacing({ workspaceId: outcome.delivery.workspaceId })
-          : openConversationFromTaskNotification({
-            conversationId: outcome.delivery?.conversationId,
-            messageId: outcome.delivery?.messageId,
-            source: 'appshot-notification',
-          })),
-      });
-      if (!notified) console.log('[appshot] delivered (notification unavailable)');
-      return;
-    }
-    const bodies = {
-      permission_denied: '缺少屏幕录制权限，请在系统设置中授权。',
-      peer_frontmost: 'Peer 自身在前台，请切换到要捕获的应用后重试。',
-      no_window: '未找到可捕获的前台窗口。',
-      window_not_capturable: '该窗口不支持捕获。',
-      NO_BOT: '还没有机器人，这次截图没有送出。',
-    };
-    showTaskSystemNotification({ title: 'Appshot', body: bodies[outcome.code] ?? '捕获失败。' });
-  } catch (err) {
-    console.warn('[appshot] feedback failed:', err?.message ?? err);
-  }
-}
-
 const shortcutService = createShortcutService({ settingsStore });
 
 const settingsApplicationService = createSettingsApplicationService({
@@ -1704,13 +1603,7 @@ const conversationApplicationService = createConversationApplicationService({
   unpinConversation: (id) => conversationStore.unpinConversation(id),
   reorderPinnedConversations: (ids) => conversationStore.reorderPinnedConversations(ids),
   autoArchiveConversations: (params) => conversationStore.autoArchiveConversations(params),
-  deleteConversation: (id) => {
-    const result = conversationStore.deleteConversation(id);
-    void disposeApplicationShellConversation(dataHome, id).catch((error) => {
-      console.warn('[main] conversation shell cleanup failed:', error);
-    });
-    return result;
-  },
+  deleteConversation: (id) => conversationStore.deleteConversation(id),
   addUsage: (id, usage) => conversationStore.addUsage(id, usage),
   listActiveConversationIds: () => chatStreamApplicationService.listActive().conversationIds,
   deletePlanByConversation: (id) => goalPlanStore.deletePlanByConversation(id),
@@ -2274,13 +2167,9 @@ function registerDesktopIpcHost() {
       openLink: (kind) => productLinkService.open(kind),
     },
     appshot: {
-      capture: () => handleAppshotHotkey('settings-test'),
-      getPermissionStatus: () => buildAppshotPermissionPreflight({
-        getMediaAccessStatus: (type) => systemPreferences.getMediaAccessStatus(type),
-      }),
-      openScreenSettings: () => openScreenRecordingSettings({
-        shellOpenExternal: (url) => shell.openExternal(url),
-      }),
+      capture: () => ({ ok: false, code: 'APPSHOT_RETIRED' }),
+      getPermissionStatus: () => ({ status: 'retired', canCapture: false }),
+      openScreenSettings: () => ({ ok: false, code: 'APPSHOT_RETIRED' }),
     },
     shortcuts: { ...shortcutService, setRecording: setShortcutRecording },
     bootstrap: {
@@ -2502,13 +2391,7 @@ function registerDesktopIpcHost() {
           if (!classicCoreBridge.isAvailable()) {
             return conversationApplicationService.remove(payload);
           }
-          const remaining = await classicCoreBridge.deleteConversation(payload);
-          if (payload?.id) {
-            void disposeApplicationShellConversation(dataHome, payload.id).catch((error) => {
-              console.warn('[main] conversation shell cleanup failed:', error);
-            });
-          }
-          return remaining;
+          return classicCoreBridge.deleteConversation(payload);
         },
         addUsage: (payload) => (
           classicCoreBridge.isAvailable()
@@ -3749,17 +3632,8 @@ async function handleChatContextRestored(
   // - Goal Runner tick:瘦口径——裸文本历史 + tick 指令,连续性走 system 摘要。
   // restored 必须按「下一次实际会走哪条路」选口径,否则 goal 会话打开值与 tick 运行值
   // 互相跳变(曾现象:idle 4% → tick 运行 2%,两个数各自都真,但口径不连续)。
-  const conversationPlans = typeof goalPlanStore?.listPlansByConversation === 'function'
-    ? goalPlanStore.listPlansByConversation(conversationId)
-    : [];
-  const runningPlan = conversationPlans.find((plan) => plan?.runner?.status === 'running') ?? null;
   const canonicalHistory = await projectConversationHistoryYielding(conv.messages);
-  const activeMessages = runningPlan
-    ? [
-        ...canonicalHistory.messages,
-        { role: 'user', content: buildGoalRunnerMessage(runningPlan, (runningPlan.runner?.roundCount ?? 0) + 1) },
-      ]
-    : canonicalHistory.messages;
+  const activeMessages = canonicalHistory.messages;
   if (activeMessages.length === 0) return null;
   const continuityContext = desktopContinuityContextFromProjection(canonicalHistory);
 
@@ -3995,26 +3869,12 @@ function startLocalRuntime() {
     targetDirectory: skillInstallTargets,
   });
 
-  const shellProvider = createLocalShellProvider({
-    workspaceRoot: resourcesRoot,
-    userDataPath,
-    taskManager: getApplicationShellTasks(userDataPath),
-    sessionManager: getApplicationShellSessions(userDataPath, resourcesRoot),
-  });
-
   localToolHost = createLocalToolHost({
     workspaceRoot: resourcesRoot,
     userDataPath,
     sessionStore,
-    mcpRegistry,
-    mcpCredentialResolver,
-    shellProvider,
     automationProposalService,
-    // 让 AI 工具路径（goal_create_plan / goal_update_task）与 IPC 路径共享同一个
-    // goalPlanStore 实例，避免出现"两个实例指向同磁盘、需重挂载才同步"的 bug。
-    goalProvider: createLocalGoalProvider({ goalPlanStore }),
     extraProviders: [
-      ...(skillStore ? [createLocalSkillProvider({ skillStore })] : []),
       ...(desktopPreviewProvider ? [desktopPreviewProvider] : []),
     ],
     onRuntimeEvent: forwardRuntimeEvent,
@@ -4060,11 +3920,7 @@ function startLocalRuntime() {
         await hostLeases.closeAfterDraining();
         await remoteAccess?.stop().catch(() => {});
         remoteAccess = null;
-        await Promise.all([
-          desktopPreviewProvider?.dispose(),
-          disposeApplicationShellTasks(userDataPath),
-          disposeApplicationShellSessions(userDataPath),
-        ]);
+        await desktopPreviewProvider?.dispose();
       } finally {
         unregisterDesktopPreviewService(goalPlanStore);
         localToolHost?.unsubscribeRuntimeEvents?.();

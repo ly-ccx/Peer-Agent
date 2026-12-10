@@ -9,7 +9,6 @@
 @import "./styles/card.css";
 @import "./styles/composer.css";
 @import "./appearance/appearance.css";
-@import "./chat/styles/thread.css";
 @import "./chat/styles/message.css";
 @import "./chat/styles/timeline.css";
 @import "./chat/styles/markdown.css";

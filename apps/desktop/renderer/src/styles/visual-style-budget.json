@@ -1,36 +1,110 @@
 {
-  "app/components/dropdown.css": [1, 0],
-  "app/components/overflow-menu.css": [1, 0],
-  "appearance/themePresets.ts": [12, 0],
-  "automations/automations.css": [0, 4],
-  "chat/components/thread/contextUsagePanelModel.ts": [8, 0],
-  "chat/styles/chat-surface.css": [31, 0],
-  "chat/styles/code-highlight.css": [32, 0],
-  "chat/styles/goal-investigation.css": [0, 3],
-  "chat/styles/goal-panel.css": [1, 0],
-  "chat/styles/markdown.css": [13, 0],
-  "chat/styles/message.css": [10, 0],
-  "project-agent/BotAvatar.tsx": [19, 0],
-  "project-agent/CatAccessoryArtwork.tsx": [37, 0],
-  "project-agent/CatWorkshopPortrait.tsx": [83, 0],
-  "project-agent/ExecutorIcon.tsx": [1, 0],
-  "project-agent/runtimeBrandCatalog.ts": [16, 0],
-  "project-agent/botCatParts.ts": [95, 0],
-  "project-agent/drawer/CatAvatarWorkshop.tsx": [8, 0],
-  "project-agent/styles/bot-conversation.css": [3, 1],
-  "project-agent/styles/bot-list.css": [11, 2],
-  "project-agent/styles/bot-touchbar.css": [4, 0],
-  "project-agent/styles/bot-work-panel.css": [0, 1],
-  "project-agent/styles/cat-avatar-workshop.css": [15, 2],
-  "settings/UsageStatsPanel.tsx": [2, 0],
-  "styles/account-usage.css": [0, 3],
-  "styles/llm-settings.css": [30, 0],
-  "styles/overlay.css": [4, 0],
-  "styles/settings-page.css": [2, 0],
-  "styles/task-artifact-preview-overlay.css": [2, 0],
-  "styles/tokens.css": [0, 6],
-  "styles/tooltip.css": [1, 0],
-  "styles/workbench.css": [11, 4],
-  "ui/model-picker/model-selection.css": [6, 0],
-  "workbench/resource-workspace.css": [0, 3]
+  "app/components/dropdown.css": [
+    1,
+    0
+  ],
+  "appearance/themePresets.ts": [
+    12,
+    0
+  ],
+  "automations/automations.css": [
+    0,
+    4
+  ],
+  "chat/styles/chat-surface.css": [
+    27,
+    0
+  ],
+  "chat/styles/code-highlight.css": [
+    32,
+    0
+  ],
+  "chat/styles/markdown.css": [
+    13,
+    0
+  ],
+  "chat/styles/message.css": [
+    3,
+    0
+  ],
+  "project-agent/BotAvatar.tsx": [
+    19,
+    0
+  ],
+  "project-agent/CatAccessoryArtwork.tsx": [
+    37,
+    0
+  ],
+  "project-agent/CatWorkshopPortrait.tsx": [
+    83,
+    0
+  ],
+  "project-agent/runtimeBrandCatalog.ts": [
+    16,
+    0
+  ],
+  "project-agent/botCatParts.ts": [
+    95,
+    0
+  ],
+  "project-agent/drawer/CatAvatarWorkshop.tsx": [
+    8,
+    0
+  ],
+  "project-agent/styles/bot-conversation.css": [
+    3,
+    1
+  ],
+  "project-agent/styles/bot-list.css": [
+    9,
+    2
+  ],
+  "project-agent/styles/bot-touchbar.css": [
+    4,
+    0
+  ],
+  "project-agent/styles/bot-work-panel.css": [
+    0,
+    1
+  ],
+  "project-agent/styles/cat-avatar-workshop.css": [
+    15,
+    2
+  ],
+  "styles/account-usage.css": [
+    0,
+    3
+  ],
+  "styles/llm-settings.css": [
+    6,
+    0
+  ],
+  "styles/overlay.css": [
+    4,
+    0
+  ],
+  "styles/task-artifact-preview-overlay.css": [
+    1,
+    0
+  ],
+  "styles/tokens.css": [
+    0,
+    6
+  ],
+  "styles/tooltip.css": [
+    1,
+    0
+  ],
+  "styles/workbench.css": [
+    9,
+    4
+  ],
+  "ui/model-picker/model-selection.css": [
+    6,
+    0
+  ],
+  "workbench/resource-workspace.css": [
+    0,
+    3
+  ]
 }

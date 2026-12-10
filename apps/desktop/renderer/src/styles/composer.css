@@ -8,30 +8,8 @@
     margin: 0 auto 8px;
   }
 
-  /* Fallback composer — Peer Frost 扁平：1px 边线 + 输入底座，无多余阴影（红线 §7） */
-  .composer-box {
-    @apply grid min-h-[76px] items-center gap-2 p-3;
-    grid-template-columns: 38px minmax(0, 1fr) 38px;
-    width: min(920px, 100%);
-    margin: 0 auto;
-    border: 1px solid var(--chrome-hairline);
-    border-radius: var(--ui-radius-panel);
-    background: var(--control-composer);
-  }
-
-  .composer-box input {
-    @apply h-[42px] border-0 bg-transparent outline-none;
-    color: var(--graphite-base);
-  }
-
-  .composer-box input::placeholder,
-  .cloud-chat-composer input::placeholder {
-    color: var(--graphite-mute);
-  }
-
-  .composer-box button,
   .send-button,
-  .za-primary-button {
+.za-primary-button {
     @apply grid min-h-8 place-items-center px-3 text-[13px] font-semibold transition-colors duration-150;
     border: 1px solid var(--chrome-hairline-strong);
     border-radius: var(--ui-radius-control);
@@ -39,7 +17,6 @@
     background: var(--control-fill);
   }
 
-  .composer-box button,
   .send-button {
     @apply h-[38px] w-[38px] p-0 text-base;
   }
@@ -50,9 +27,8 @@
     background: var(--chrome-keycap-bg);
   }
 
-  .composer-box button:hover,
   .send-button:hover,
-  .za-primary-button:hover {
+.za-primary-button:hover {
     border-color: var(--chrome-hairline-strong);
     background: var(--paper-hover);
     transform: translate3d(0, -1px, 0);
@@ -62,55 +38,5 @@
     border-color: var(--chrome-keycap-border);
     background: var(--chrome-keycap-bg);
     opacity: 0.9;
-  }
-
-  /* Pending task resume banner —— 重启后取回待办的确认条（方案 B）。 */
-  .pending-resume-banner {
-    @apply flex items-center gap-3 px-3 py-2 mb-2 text-[13px];
-    width: min(920px, 100%);
-    margin-left: auto;
-    margin-right: auto;
-    border: 1px solid var(--chrome-hairline);
-    border-radius: var(--ui-radius-control-compact);
-    color: var(--graphite-base);
-    background: var(--paper-raised);
-  }
-
-  .pending-resume-text {
-    @apply flex-1 min-w-0 flex flex-col gap-0.5;
-  }
-
-  .pending-resume-reason {
-    color: var(--graphite-mute);
-    font-size: 12px;
-  }
-
-  .pending-resume-actions {
-    @apply flex items-center gap-2 shrink-0;
-  }
-
-  .pending-resume-continue,
-  .pending-resume-dismiss {
-    @apply px-3 py-1 text-[12px] font-semibold transition-colors duration-150;
-    border: 1px solid var(--chrome-hairline-strong);
-    border-radius: var(--ui-radius-control-compact);
-    color: var(--graphite-base);
-    background: transparent;
-    cursor: pointer;
-  }
-
-  .pending-resume-continue {
-    border-color: var(--chrome-keycap-border);
-    color: var(--chrome-keycap-fg);
-    background: var(--chrome-keycap-bg);
-  }
-
-  .pending-resume-continue:hover {
-    opacity: 0.9;
-  }
-
-  .pending-resume-dismiss:hover {
-    border-color: var(--chrome-hairline-strong);
-    background: var(--paper-hover);
   }
 }

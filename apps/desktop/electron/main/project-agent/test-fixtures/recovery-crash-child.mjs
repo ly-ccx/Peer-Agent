@@ -1,9 +1,13 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createExecutionScheduler, createGoalPlanStore, createSessionSupervisor, createHostLease, createDelegationProvider, createProjectGoalRunnerHost } from '@peer-agent/runtime-node';
+import { createExecutionScheduler, createGoalPlanStore, createSessionSupervisor, createHostLease, createDelegationProvider, createProjectGoalRunnerHost, createProjectAgentHost as createPortableProjectAgentHost } from '@peer-agent/runtime-node';
 import { createScriptedTurnExecutor } from '@peer-agent/runtime-node/testing';
-import { createProjectAgentHost } from '../project-agent-host.mjs';
+
+const createProjectAgentHost = (options = {}) => createPortableProjectAgentHost({
+  ...options,
+  onActivity: activity => options.broadcast?.('project-agent:activity', activity),
+});
 
 const [root, killedPhase = ''] = process.argv.slice(2);
 const setup = JSON.parse(readFileSync(path.join(root, 'fixture.json'), 'utf8'));

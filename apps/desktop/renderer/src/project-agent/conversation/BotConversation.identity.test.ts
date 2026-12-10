@@ -28,7 +28,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
   };
   const dependencies: Record<string, unknown> = {
     react: {
-      useEffect() {}, useMemo: (read: () => unknown) => read(),
+      useEffect() {}, useCallback: (fn: unknown) => fn, useMemo: (read: () => unknown) => read(),
       useSyncExternalStore(_subscribe: () => void, read: () => unknown) { return read(); },
       useRef: (current: unknown) => ({ current }), useState: (value: unknown) => [value, () => {}],
     },

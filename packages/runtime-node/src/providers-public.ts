@@ -45,15 +45,8 @@ export {
   SHELL_CONTEXT_PREVIEW_CHARS,
 } from './tool-result-encoder.ts';
 export type { EncodeProviderToolResultInput } from './tool-result-encoder.ts';
-export {
-  createNodeInteractionProvider,
-  INTERACTION_CAPABILITY_ID,
-  NODE_INTERACTION_CAPABILITY_MANIFESTS,
-  REQUEST_USER_INPUT_TOOL_NAME,
-} from './interaction-provider.ts';
 export { createNodeRuntimeHostAdapter } from './host-adapter.ts';
 export { createProviderRuntimeClock, createNodeResultFactory, appendNodeHookEvidence } from './provider-utils.ts';
-export { createNodeProviderBundle } from './provider-bundle.ts';
 export {
   createNodeSearchAggregateProvider,
   NODE_SEARCH_AGGREGATE_CAPABILITY_MANIFESTS,
@@ -64,8 +57,6 @@ export {
   NODE_SHELL_RISK_ORDER,
   normalizeNodeShellCwd,
 } from './shell-classifier.ts';
-export { createNodeShellProvider, NODE_SHELL_CAPABILITY_MANIFESTS } from './shell-provider.ts';
-export type { NodeShellProvider } from './shell-provider.ts';
 export {
   createNodeShellSessionManager,
   resolvePersistentShellPath,
@@ -127,7 +118,6 @@ export {
   loadNodeHookConfig,
   mergeNodeHookConfigs,
 } from './node-hook-config.ts';
-export { effectiveFastMode, supportsFastMode } from './fast-mode.ts';
 export { openSqlite } from './sqlite/open-sqlite.mjs';
 export { createFtsIndex } from './sqlite/fts-index.mjs';
 export { loadMigratedSettings, runSettingsMigrations, SETTINGS_MIGRATIONS } from './settings-migrations.mjs';
@@ -168,7 +158,6 @@ export {
   testMcpConnection,
 } from './mcp-client.mjs';
 export { createLocalMcpProvider } from './local-mcp-provider.mjs';
-export { createLocalSkillProvider } from './local-skill-provider.mjs';
 export { createMcpToolDefinitionsFromRegistry } from './mcp-tool-definitions.mjs';
 export {
   createSkillToolDefinition,

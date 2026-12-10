@@ -12,12 +12,10 @@ import type { SettingsSection } from './app/components/SettingsPage';
 import { BrandStartupLoader } from './app/components/BrandStartupLoader';
 import { FullDiskAccessStartupGate } from './app/components/FullDiskAccessStartupGate';
 import { navigateToNotificationConversation } from './app/state/notificationConversationNavigation';
-import { CONVERSATION_LIST_PAGE_SIZE, useDesktopBootstrap } from './app/state/useDesktopBootstrap';
+import { useDesktopBootstrap } from './app/state/useDesktopBootstrap';
 import { ResourceFeedback } from './ui/resources/ResourceFeedback';
-import { BackgroundRunsProvider } from './workbench/GlobalBackgroundTasksButton';
 import { useConversationStreamRouter } from './chat/hooks/useConversationStreamRouter';
 import { conversationStore } from './chat/state/conversationStore';
-import { normalizeConversationListPage } from './chat/state/conversationListPagination';
 import { clientApi } from './clientApi';
 import { WorkbenchProvider } from './workbench/WorkbenchContext';
 import { BotResourceLayout, type BotResourceOwner } from './workbench/ResourceWorkspaceContext';
@@ -66,9 +64,8 @@ function MainApp() {
   const settingsTrigger = useRef<HTMLElement | null>(null);
   const restoreSettingsFocus = useRef(false);
 
-  // Resource conversation scenes share the Desktop stream and background-run projections.
+  // Resource conversation scenes share the Desktop stream projection.
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
-  const [conversations, setConversations] = useState<readonly { id: string; title: string; workspacePath?: string | null }[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<string | null>(null);
   // 窗口是否处于原生全屏。全屏时交通灯被系统隐藏,据此收掉顶部为其预留的留白。
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -98,34 +95,8 @@ function MainApp() {
     setProviders((current) => (current.length > 0 ? current : bootstrapProviders));
   }, [bootstrapProviders]);
 
-  const refreshSeqRef = useRef(0);
-  const refreshConversations = useCallback(async () => {
-    const seq = ++refreshSeqRef.current;
-    try {
-      const page = await clientApi.conversationsList({
-        status: 'active',
-        limit: CONVERSATION_LIST_PAGE_SIZE,
-        paginated: true,
-        includeMessageCount: false,
-      });
-      if (seq === refreshSeqRef.current) {
-        const nextItems = normalizeConversationListPage(page).items;
-        setConversations((prev) => {
-          if (prev.length === nextItems.length && prev.every((item, idx) =>
-            item.id === nextItems[idx]?.id
-            && item.title === nextItems[idx]?.title
-            && (item.workspacePath ?? null) === (nextItems[idx]?.workspacePath ?? null)
-          )) {
-            return prev;
-          }
-          return nextItems;
-        });
-      }
-    } catch {
-      // Keep the last successful projection on transient failures.
-    }
-  }, []);
-  useConversationStreamRouter({ activeConversationId, onConversationUpdated: refreshConversations });
+  const noopRefreshConversations = useCallback(async () => {}, []);
+  useConversationStreamRouter({ activeConversationId });
 
   useEffect(() => { void refreshProviders(); }, [refreshProviders]);
 
@@ -135,26 +106,10 @@ function MainApp() {
     void clientApi.workspaceList().then(result => {
       if (current) setActiveWorkspace(result.activeWorkspace);
     }).catch(() => {});
-    void refreshConversations();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refreshSources = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => { void refreshConversations(); }, 120);
-    };
-    const refreshVisibleSources = () => {
-      if (document.visibilityState === 'visible') refreshSources();
-    };
-    const unsubscribe = clientApi.onConversationsChanged(refreshSources);
-    window.addEventListener('focus', refreshVisibleSources);
-    document.addEventListener('visibilitychange', refreshVisibleSources);
     return () => {
       current = false;
-      clearTimeout(timer);
-      unsubscribe();
-      window.removeEventListener('focus', refreshVisibleSources);
-      document.removeEventListener('visibilitychange', refreshVisibleSources);
     };
-  }, [refreshConversations, showMainShell]);
+  }, [showMainShell]);
 
   useEffect(() => {
     const settle = ({ streams }: Awaited<ReturnType<typeof clientApi.chatStreamListActive>>) => {
@@ -195,12 +150,12 @@ function MainApp() {
           await clientApi.workspaceSetActive({ path });
           setActiveWorkspace(path);
         },
-        refreshConversations,
+        refreshConversations: noopRefreshConversations,
         selectConversation: setActiveConversationId,
       });
       if (planId) await clientApi.setActiveConversation({ conversationId, planId });
     })().catch(() => {});
-  }), [refreshConversations, setActivePage]);
+  }), [noopRefreshConversations, setActivePage]);
 
   const openSettings = useCallback((section: SettingsSection = 'general', ruleId?: string, trigger?: HTMLElement) => {
     requestSettingsNavigation(() => {
@@ -261,7 +216,6 @@ function MainApp() {
 
   return (
     <I18nContext.Provider value={i18n}>
-      <BackgroundRunsProvider isZh={isZh} sources={conversations} onSource={handleOpenConversation}>
         <main className={`app-shell${isFullscreen ? ' is-fullscreen' : ''}${!showMainShell ? ' is-starting' : ''}${showMainShell && showStartupLoader ? ' is-revealing' : ''}${showMainShell && startupRevealed ? ' is-revealed' : ''}`}>
           {showMainShell ? (
             <Fragment key="main-shell">
@@ -318,7 +272,7 @@ function MainApp() {
                     void refreshProviders();
                   }}
                   onLocaleChanged={refreshBootstrap}
-                  onArchivedConversationsChanged={refreshConversations}
+                  onArchivedConversationsChanged={noopRefreshConversations}
                 />
               ) : null}
 
@@ -360,7 +314,6 @@ function MainApp() {
               知识库：peer-knowledge/knowledge/experience/full-disk-access-startup-gate-archive.md */}
           {false && <FullDiskAccessStartupGate enabled={showMainShell} isZh={isZh} />}
         </main>
-      </BackgroundRunsProvider>
     </I18nContext.Provider>
   );
 }
