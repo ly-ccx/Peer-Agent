@@ -124,16 +124,16 @@
 .bot-trace-icon { display: inline-flex; color: var(--graphite-soft); }
 .bot-trace-step[data-failed="true"] .bot-trace-icon { color: var(--state-danger); }
 .bot-trace-step[data-kind="thought"] .bot-trace-icon { color: var(--state-success); }
-.bot-trace-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.bot-trace-line { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
 .bot-trace-verb, .bot-trace-target, .bot-trace-thought, .bot-trace-error, .bot-trace-burst-label {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
 .bot-trace-verb, .bot-trace-target { font: 11px var(--font-mono); }
-.bot-trace-verb { flex: 0 0 auto; max-width: 52%; font-weight: 600; }
+.bot-trace-verb { flex: 0 1 auto; max-width: 52%; font-weight: 600; }
 .bot-trace-target { flex: 0 1 auto; color: var(--graphite-soft); }
 .bot-trace-match { flex: none; color: var(--graphite-soft); font-size: 10px; }
 .bot-trace-error {
-  flex: 0 0 auto; max-width: 65%; padding: 1px 6px;
+  flex: 0 1 auto; box-sizing: border-box; max-width: 65%; padding: 1px 6px;
   font: 500 10px var(--font-mono); color: color-mix(in srgb, var(--state-danger) 75%, var(--graphite-base));
   background: var(--state-danger-soft); border: 0;
   border-radius: calc(var(--ui-radius-chip) - 3px);

@@ -287,10 +287,16 @@ fn acp_message(value: &Value) -> String {
 
 pub fn acp_tool_error(update: &Value) -> Option<String> {
     let nested = &update["toolCall"];
+    let failed_update = update["status"]
+        .as_str()
+        .or_else(|| nested["status"].as_str())
+        .and_then(acp_tool_terminal)
+        == Some(false)
+        || update["isError"].as_bool() == Some(true)
+        || nested["isError"].as_bool() == Some(true);
     let mut parts = Vec::new();
     for value in [
         &update["rawOutput"]["error"],
-        &update["rawOutput"]["message"],
         &update["error"],
         &nested["rawOutput"]["error"],
         &nested["error"],
@@ -300,20 +306,31 @@ pub fn acp_tool_error(update: &Value) -> Option<String> {
             parts.push(text);
         }
     }
-    for content in update["content"]
-        .as_array()
-        .into_iter()
-        .chain(nested["content"].as_array())
-        .flatten()
-    {
-        let text = acp_text(&content["text"]);
-        let text = if text.is_empty() {
-            acp_text(&content["content"]["text"])
-        } else {
-            text
-        };
-        if !text.is_empty() {
-            parts.push(text.to_owned());
+    if failed_update {
+        for value in [
+            &update["rawOutput"]["message"],
+            &nested["rawOutput"]["message"],
+        ] {
+            let text = acp_message(value);
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+        for content in update["content"]
+            .as_array()
+            .into_iter()
+            .chain(nested["content"].as_array())
+            .flatten()
+        {
+            let text = acp_text(&content["text"]);
+            let text = if text.is_empty() {
+                acp_text(&content["content"]["text"])
+            } else {
+                text
+            };
+            if !text.is_empty() {
+                parts.push(text.to_owned());
+            }
         }
     }
     if parts.is_empty() {

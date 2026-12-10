@@ -414,9 +414,6 @@ fn fold_acp_tool(
         slot.input = input;
     }
     if let Some(error) = acp_tool_error(update) {
-        if acp_permission_denied_text(&error) {
-            content.permission_denied = true;
-        }
         slot.error = Some(error);
     }
     let mut activity = Vec::new();
@@ -435,11 +432,12 @@ fn fold_acp_tool(
     let started_ms = slot.started_ms;
     let name = slot.name.clone();
     let input = slot.input.clone();
-    let error = slot.error.clone();
+    let error = if success { None } else { slot.error.clone() };
     let ended_ms = now_ms.max(started_ms);
     let duration = ended_ms.saturating_sub(started_ms).max(0) as u64;
-    let denied =
-        error.as_deref().is_some_and(acp_permission_denied_text) || update["status"] == "denied";
+    let denied = !success
+        && (error.as_deref().is_some_and(acp_permission_denied_text)
+            || update["status"] == "denied");
     if denied {
         content.permission_denied = true;
     }
@@ -619,5 +617,74 @@ mod tests {
         );
         assert_eq!(down.code, "runtime_acp_auth_required");
         assert_eq!(down.detail, down.code);
+    }
+
+    #[test]
+    fn successful_read_file_content_with_denied_text_never_triggers_permission_denied() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        // In-progress update with normal content mentioning "user denied permission"
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "read-src",
+            &json!({
+                "toolCallId": "read-src",
+                "title": "read_file",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": {"path": "crates/peer-runtime/src/harness/acp_approval.rs"},
+                "content": [{"type": "text", "text": "const MSG = \"user denied permission / 未获权限\";"}],
+            }),
+            2_000,
+        );
+        assert!(!content.permission_denied);
+
+        // Completed update carrying source text with "user denied permission" and rawOutput.message
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "read-src",
+            &json!({
+                "toolCallId": "read-src",
+                "title": "read_file",
+                "kind": "read",
+                "status": "completed",
+                "rawOutput": {"message": "user denied permission"},
+                "content": [{"type": "text", "text": "if error.contains(\"user denied permission\") { ... }"}],
+            }),
+            2_050,
+        );
+        assert_eq!(content.steps.len(), 1);
+        let step = &content.steps[0];
+        assert_eq!(step["effectStatus"], "success");
+        assert_eq!(step["result"]["status"], "success");
+        assert!(step["trace"]["errorSummary"].is_null());
+        assert!(!content.permission_denied);
+
+        // Contrast: a failed update carrying content text with "user denied permission" still marks denied.
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mcp-denied",
+            &json!({
+                "toolCallId": "mcp-denied",
+                "title": "peer_control/memory_write",
+                "kind": "mcp",
+                "status": "failed",
+                "content": [{"type": "text", "text": "user denied permission for mcp tool"}],
+            }),
+            2_100,
+        );
+        assert_eq!(content.steps.len(), 2);
+        let failed = &content.steps[1];
+        assert_eq!(failed["effectStatus"], "denied");
+        assert!(
+            failed["trace"]["errorSummary"]
+                .as_str()
+                .unwrap()
+                .contains("user denied permission")
+        );
+        assert!(content.permission_denied);
     }
 }

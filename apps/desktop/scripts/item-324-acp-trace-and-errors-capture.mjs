@@ -99,15 +99,37 @@ createRoot(document.getElementById('root')).render(<Drawer />);
 `;
 
 function measureScene() {
+  const round = value => Math.round(value * 100) / 100;
   const root = document.querySelector('.bot-detail-content');
   const stream = root.querySelector('.bot-trace-stream');
   const panel = document.querySelector('.bot-trace-panel');
   const open = root.querySelector('.bot-trace-step[open]');
-  const row = root.querySelector('.bot-trace-row');
+  const rows = Array.from(root.querySelectorAll('.bot-trace-row'));
+  const row = rows[0];
   const icon = row?.querySelector('.bot-trace-icon');
   const rowBox = row?.getBoundingClientRect();
   const iconBox = icon?.getBoundingClientRect();
   const contentOpacity = open ? getComputedStyle(open, '::details-content').opacity : '1';
+  const rowGeometry = rows.map((entry, index) => {
+    const line = entry.querySelector('.bot-trace-line');
+    const error = entry.querySelector('.bot-trace-error');
+    const duration = entry.querySelector('.bot-trace-duration');
+    const lineBox = line?.getBoundingClientRect() ?? null;
+    const errorBox = error?.getBoundingClientRect() ?? null;
+    const durationBox = duration?.getBoundingClientRect() ?? null;
+    return {
+      index,
+      verb: entry.querySelector('.bot-trace-verb')?.textContent?.trim() ?? '',
+      hasError: Boolean(errorBox),
+      hasDuration: Boolean(durationBox && (duration?.textContent?.trim() || durationBox.width > 0)),
+      lineRight: lineBox ? round(lineBox.right) : null,
+      errorRight: errorBox ? round(errorBox.right) : null,
+      durationLeft: durationBox ? round(durationBox.left) : null,
+      lineVsDurationGapPx: lineBox && durationBox ? round(durationBox.left - lineBox.right) : null,
+      errorVsDurationGapPx: errorBox && durationBox ? round(durationBox.left - errorBox.right) : null,
+      errorVsLineGapPx: errorBox && lineBox ? round(lineBox.right - errorBox.right) : null,
+    };
+  });
   return {
     text: root.innerText,
     hasOffsets: stream?.getAttribute('data-has-offsets') ?? '',
@@ -116,6 +138,7 @@ function measureScene() {
     panelOpacity: panel ? getComputedStyle(panel).opacity : '',
     detailsOpacity: contentOpacity,
     failedOpen: Boolean(root.querySelector('.bot-trace-step[data-failed="true"][open]')),
+    rowGeometry,
   };
 }
 
@@ -210,13 +233,26 @@ try {
     const report = { paper, obsidian, legacy, ...windowState, pageErrors, consoleErrors };
     await writeFile(path.join(outputDir, 'report.json'), JSON.stringify(report, null, 2));
     const problems = [];
-    for (const sample of [paper, obsidian]) {
-      if (!sample.text.includes('read_file') || !sample.text.includes('peer_control/memory_read')) problems.push('missing tool names');
-      if (sample.text.includes('acp.tool')) problems.push('bare acp.tool');
-      if (!sample.text.includes('1 处失败') || sample.text.includes('5 处失败')) problems.push('failure count ' + sample.text);
-      if (sample.text.includes('无记录') || sample.text.includes('这次回复没有模型分段计时')) problems.push('missing timing');
-      if (!sample.failedOpen || sample.hasOffsets !== 'true' || sample.offsetCount < 1) problems.push('tools layout ' + JSON.stringify(sample));
-      if (sample.panelOpacity !== '1' || (sample.detailsOpacity !== '1' && sample.detailsOpacity !== '')) problems.push('opacity ' + sample.panelOpacity + '/' + sample.detailsOpacity);
+    for (const [label, sample] of [['paper', paper], ['obsidian', obsidian]]) {
+      if (!sample.text.includes('read_file') || !sample.text.includes('peer_control/memory_read')) problems.push(label + ' missing tool names');
+      if (sample.text.includes('acp.tool')) problems.push(label + ' bare acp.tool');
+      if (!sample.text.includes('1 处失败') || sample.text.includes('5 处失败')) problems.push(label + ' failure count ' + sample.text);
+      if (sample.text.includes('无记录') || sample.text.includes('这次回复没有模型分段计时')) problems.push(label + ' missing timing');
+      if (!sample.failedOpen || sample.hasOffsets !== 'true' || sample.offsetCount < 1) problems.push(label + ' tools layout ' + JSON.stringify(sample));
+      if (sample.panelOpacity !== '1' || (sample.detailsOpacity !== '1' && sample.detailsOpacity !== '')) problems.push(label + ' opacity ' + sample.panelOpacity + '/' + sample.detailsOpacity);
+      const errorRows = sample.rowGeometry.filter(entry => entry.hasError && entry.hasDuration);
+      if (!errorRows.length) problems.push(label + ' missing measured error row');
+      for (const entry of sample.rowGeometry) {
+        if (entry.lineRight !== null && entry.durationLeft !== null && entry.lineRight > entry.durationLeft + 0.5) {
+          problems.push(`${label} row[${entry.index}] line overlaps duration (${entry.lineRight} > ${entry.durationLeft})`);
+        }
+        if (entry.errorRight !== null && entry.durationLeft !== null && entry.errorRight > entry.durationLeft + 0.5) {
+          problems.push(`${label} row[${entry.index}] error overlaps duration (${entry.errorRight} > ${entry.durationLeft})`);
+        }
+        if (entry.errorRight !== null && entry.lineRight !== null && entry.errorRight > entry.lineRight + 0.5) {
+          problems.push(`${label} row[${entry.index}] error overflows line (${entry.errorRight} > ${entry.lineRight})`);
+        }
+      }
     }
     if (legacy.offsetCount !== 0 || legacy.hasOffsets !== 'false') problems.push('legacy offsets ' + JSON.stringify(legacy));
     if (legacy.iconInsetPx === null || legacy.iconInsetPx > 12) problems.push('legacy inset ' + legacy.iconInsetPx);

@@ -102,6 +102,27 @@ pub fn stack_execution_failure_banner(
     ended_in_failure && !engine_reached && !failure_card_in_thread
 }
 
+/// Evaluate whether a foreground tick should stack the top-level
+/// `INPUT_EXECUTION_FAILED` delivery blocker banner.
+pub fn should_stack_execution_failure_banner(report: &crate::ForegroundTickReport) -> bool {
+    if report.delivery_commit_failed {
+        return false;
+    }
+    let Some(turn) = report.last_turn.as_ref() else {
+        return false;
+    };
+    let ended_in_failure = matches!(
+        turn.end,
+        crate::TurnEndKind::Failed { .. } | crate::TurnEndKind::CircuitOpen
+    );
+    !turn.has_thread_failure_hold()
+        && stack_execution_failure_banner(
+            ended_in_failure,
+            report.bot_turns_run > 0,
+            turn.has_in_thread_failure_card(),
+        )
+}
+
 /// Stable public categories for failure before the provider receives an input.
 pub fn account_admission_code(code: &str) -> Option<&'static str> {
     match code {
@@ -187,7 +208,49 @@ impl AccountAdmissionHold {
 
 #[cfg(test)]
 mod tests {
-    use super::stack_execution_failure_banner;
+    use super::{should_stack_execution_failure_banner, stack_execution_failure_banner};
+    use crate::{AgentTurnOutcome, ForegroundTickReport, TurnEndKind, runner::FailureHoldSignal};
+
+    fn sample_turn(
+        end: TurnEndKind,
+        failure_card_in_thread: bool,
+        failure_hold: Option<FailureHoldSignal>,
+    ) -> AgentTurnOutcome {
+        AgentTurnOutcome {
+            turn_id: "turn-1".into(),
+            end,
+            spawned_session_ids: Vec::new(),
+            messaged_session_ids: Vec::new(),
+            coordination_event_ids: Vec::new(),
+            matter_wake_pending: false,
+            matter_changes: Vec::new(),
+            tool_calls: 0,
+            evidenced_results: Vec::new(),
+            question: None,
+            failure_hold,
+            failure_card_in_thread,
+            delivery_commit_failed: false,
+            halt_foreground: false,
+        }
+    }
+
+    fn sample_report(
+        bot_turns_run: usize,
+        delivery_commit_failed: bool,
+        last_turn: Option<AgentTurnOutcome>,
+    ) -> ForegroundTickReport {
+        ForegroundTickReport {
+            workspace_id: "ws-1".into(),
+            held_lease: true,
+            inputs_consumed: 0,
+            delivery_commit_failed,
+            bot_turns_run,
+            promoted_session_ids: Vec::new(),
+            wake_turns_run: 0,
+            last_turn,
+            continue_user_inputs: false,
+        }
+    }
 
     #[test]
     fn failure_card_does_not_stack_the_execution_banner() {
@@ -196,5 +259,86 @@ mod tests {
         assert!(!stack_execution_failure_banner(true, false, true));
         assert!(stack_execution_failure_banner(true, false, false));
         assert!(!stack_execution_failure_banner(false, false, false));
+    }
+
+    #[test]
+    fn tick_report_stacks_banner_only_when_unreached_and_without_failure_card() {
+        // Failed before engine with no failure card in thread -> show top fallback banner.
+        let unreached_no_card = sample_report(
+            0,
+            false,
+            Some(sample_turn(
+                TurnEndKind::Failed {
+                    code: "runtime_spawn_failed".into(),
+                },
+                false,
+                None,
+            )),
+        );
+        assert!(should_stack_execution_failure_banner(&unreached_no_card));
+
+        // Circuit open before engine without failure card and without thread hold -> show fallback banner.
+        let circuit_no_card = sample_report(
+            0,
+            false,
+            Some(sample_turn(TurnEndKind::CircuitOpen, false, None)),
+        );
+        assert!(should_stack_execution_failure_banner(&circuit_no_card));
+
+        // Failure card already persisted in thread -> never stack top execution banner.
+        let with_card = sample_report(
+            0,
+            false,
+            Some(sample_turn(
+                TurnEndKind::Failed {
+                    code: "acp_permission_interrupted".into(),
+                },
+                true,
+                None,
+            )),
+        );
+        assert!(!should_stack_execution_failure_banner(&with_card));
+
+        // Engine already ran a bot turn -> never stack top execution banner.
+        let engine_ran = sample_report(
+            1,
+            false,
+            Some(sample_turn(
+                TurnEndKind::Failed {
+                    code: "empty_model_response".into(),
+                },
+                false,
+                None,
+            )),
+        );
+        assert!(!should_stack_execution_failure_banner(&engine_ran));
+
+        // Thread failure hold owns the banner -> do not stack execution banner.
+        let held = sample_report(
+            0,
+            false,
+            Some(sample_turn(
+                TurnEndKind::CircuitOpen,
+                false,
+                Some(FailureHoldSignal::CircuitOpen {
+                    open_until_ms: None,
+                }),
+            )),
+        );
+        assert!(!should_stack_execution_failure_banner(&held));
+
+        // Commit failure uses the Commit stage banner instead.
+        let commit_failed = sample_report(
+            0,
+            true,
+            Some(sample_turn(
+                TurnEndKind::Failed {
+                    code: "io_error".into(),
+                },
+                false,
+                None,
+            )),
+        );
+        assert!(!should_stack_execution_failure_banner(&commit_failed));
     }
 }

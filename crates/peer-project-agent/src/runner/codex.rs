@@ -528,6 +528,7 @@ impl ProjectAgentRunner {
             "rounds":[{"toolCalls":content.steps}],
         }), &at, None)?;
         self.set_activity_phase(opts.workspace_id, phase, Some(reply), true);
+        let failure_card_in_thread = matches!(end, TurnEndKind::Failed { .. });
         let halt_foreground =
             hold.is_some() || matches!(end, TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen);
         Ok(AgentTurnOutcome {
@@ -542,6 +543,7 @@ impl ProjectAgentRunner {
             evidenced_results: vec![],
             question: None,
             failure_hold: hold,
+            failure_card_in_thread,
             delivery_commit_failed: false,
             halt_foreground,
         })
