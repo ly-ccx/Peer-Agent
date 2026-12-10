@@ -200,9 +200,9 @@ impl MatterFiles {
         }
         use std::io::{Read, Seek, SeekFrom};
         file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![0_u8; usize::try_from(max_bytes).unwrap_or(0)];
-        let read = file.read(&mut bytes)?;
-        bytes.truncate(read);
+        let mut bytes = Vec::new();
+        file.take(max_bytes.min(total_bytes - offset))
+            .read_to_end(&mut bytes)?;
         Ok(ArtifactSlice {
             bytes,
             offset,

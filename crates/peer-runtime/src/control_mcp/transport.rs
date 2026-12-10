@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -67,10 +67,10 @@ fn decode_message(bytes: &[u8]) -> Option<Value> {
     decode_json_bounded(
         bytes,
         JsonLimits {
-            bytes: MAX_MESSAGE,
+            bytes: MAX_REQUEST_BYTES,
             depth: 24,
             nodes: 8192,
-            string_bytes: MAX_MESSAGE,
+            string_bytes: MAX_REQUEST_BYTES,
         },
     )
     .ok()
@@ -146,7 +146,7 @@ impl PeerControlMcpServer {
             }
             let newline = available.iter().position(|&byte| byte == b'\n');
             let count = newline.map_or(available.len(), |end| end + 1);
-            if count > MAX_MESSAGE - message.len() {
+            if count > MAX_REQUEST_BYTES - message.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "overlong MCP message",
@@ -187,7 +187,7 @@ impl PeerControlMcpServer {
             return response;
         }
         let (parts, incoming) = request.into_parts();
-        let bytes = match read_body(incoming, MAX_MESSAGE).await {
+        let bytes = match read_body(incoming, MAX_REQUEST_BYTES).await {
             Ok(bytes) => bytes,
             Err(code) => return status(code),
         };

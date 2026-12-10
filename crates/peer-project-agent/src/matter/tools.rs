@@ -156,8 +156,8 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "matter_read",
-            "Read lifecycle, waiting owner, artifact pointers and incremental matter events. Use includeSpec or includeReport for bounded artifact text.",
-            json!({"matterId":text,"afterSeq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"includeSpec":{"type":"boolean"},"includeReport":{"type":"boolean"}}),
+            "Read lifecycle, waiting owner, artifact pointers and incremental matter events. Use includeSpec or includeReport for artifact text and pass specNextOffset or reportNextOffset as specOffset or reportOffset to continue.",
+            json!({"matterId":text,"afterSeq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"includeSpec":{"type":"boolean"},"includeReport":{"type":"boolean"},"specOffset":{"type":"integer","minimum":0},"reportOffset":{"type":"integer","minimum":0}}),
             &["matterId"],
         ),
         (

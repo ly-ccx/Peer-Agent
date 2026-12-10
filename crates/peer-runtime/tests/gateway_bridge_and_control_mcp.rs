@@ -866,6 +866,17 @@ impl PeerControlHost for ControlHost {
             ControlCall::BrowserUse { .. } | ControlCall::RoutineManage { .. } => {
                 Err(ControlError::ApprovalRequired)
             }
+            ControlCall::MatterRead {
+                matter_id,
+                report_offset,
+                spec_offset,
+                include_report,
+                include_spec,
+                ..
+            } if matter_id == "#5" => Ok(ControlResult::HostResult(json!({"output":{
+                "ok":true,"reportOffset":report_offset,"specOffset":spec_offset,
+                "includeReport":include_report,"includeSpec":include_spec
+            }}))),
             ControlCall::MatterRead { .. } => Ok(ControlResult::HostResult(
                 json!({"output":{"ok":false,"code":"NOT_FOUND"},"evidenceRef":"tool-result://mcp-fixture"}),
             )),
@@ -1079,6 +1090,29 @@ async fn control_mcp_accepts_client_metadata_and_reinitialization() {
         );
     }
     assert_eq!(host.calls.lock().unwrap().len(), 3);
+    let paged = call(
+        &client,
+        &http,
+        "matter_read",
+        json!({"matter_id":"#5","include_report":true,"include_spec":true,
+            "report_offset":16382,"spec_offset":4096}),
+    )
+    .await;
+    assert_eq!(
+        paged["result"]["structuredContent"]["output"],
+        json!({"ok":true,"includeReport":true,"includeSpec":true,"reportOffset":16382,"specOffset":4096})
+    );
+    for name in ["report_offset", "spec_offset"] {
+        for value in [json!(-1), json!(1.5), json!("0"), Value::Null] {
+            let mut args = json!({"matter_id":"#5","include_report":true,"include_spec":true});
+            args[name] = value;
+            assert_eq!(
+                call(&client, &http, "matter_read", args).await["error"]["message"],
+                "INVALID_ARGUMENTS"
+            );
+        }
+    }
+    assert_eq!(host.calls.lock().unwrap().len(), 4);
     let failed = call(&client, &http, "matter_read", json!({"matter_id":"#4"})).await;
     let result = &failed["result"];
     assert_eq!(result["isError"], true);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { until } from './core.mjs';
@@ -128,7 +128,10 @@ export async function matterDelivery({ box, project, fixtures }) {
   const checkout = relative(box.dataHome, report.cwd);
   assert.ok(!checkout.startsWith('..') && !isAbsolute(checkout));
   assert.match(checkout, /(?:^|\/)goal-plans\/worktrees\//);
-  assert.match(await readFile(report.report, 'utf8'), /GATE_WORKER_DELIVERED_8842/);
+  const reportOnDisk = await readFile(report.report);
+  assert.ok(reportOnDisk.length > 20_000 && reportOnDisk.length < 22_000);
+  assert.match(reportOnDisk.toString('utf8'), /GATE_WORKER_DELIVERED_8842/);
+  assert.match(reportOnDisk.toString('utf8'), /GATE_WORKER_REPORT_TAIL_4298/);
   const matterThread = { conversationId: dispatchRow };
   const wake = await until('automatic external wake report', async () =>
     (await transcript(box, matterThread).catch(error => {
@@ -170,7 +173,11 @@ export async function matterDelivery({ box, project, fixtures }) {
   assert.ok(delivered.detail.runs.every(run => run.state !== 'running'));
   assert.ok(delivered.session, 'Delivered Worker missing from listSessions');
   assert.ok(!(await transcript(box, project)).some(row => row.meta?.errorCode === 'MODEL_UNAVAILABLE'));
-  const tools = (await fixtures.observations()).filter(row => row.tool);
+  const observations = await fixtures.observations();
+  const reportPaging = observations.find(row => row.reportPaging)?.reportPaging;
+  assert.deepEqual(reportPaging, { bytes: reportOnDisk.length, nextOffset: 16 * 1024 - 2,
+    sha256: createHash('sha256').update(reportOnDisk).digest('hex') });
+  const tools = observations.filter(row => row.tool);
   assert.equal(tools.filter(row => row.tool === 'matter_cancel' && row.ok && row.evidence).length, 2);
-  return { delivered: dispatchRow, cancelled: cancelId, wakeTurnId: wake.turnId, retiredMount, tools: tools.map(row => row.tool) };
+  return { delivered: dispatchRow, cancelled: cancelId, wakeTurnId: wake.turnId, retiredMount, reportPaging, tools: tools.map(row => row.tool) };
 }

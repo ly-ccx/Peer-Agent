@@ -198,6 +198,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
                 allow_global_memory: false,
                 mail: None,
             },
+            Arc::new(ControlBroker::default()),
         )
         .await
         .unwrap();
@@ -366,6 +367,7 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
                 allow_global_memory: false,
                 mail: None,
             },
+            Arc::new(ControlBroker::default()),
         )
         .await
         .unwrap();

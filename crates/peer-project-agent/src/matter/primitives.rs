@@ -186,6 +186,12 @@ impl MatterService {
 
     pub fn matter_read(&self, scope: &str, args: &Value) -> Result<Value> {
         let id = required_text(args, "matterId")?;
+        let offset = |key| match args.get(key) {
+            None => Ok(0),
+            Some(value) => value.as_u64().ok_or_else(invalid),
+        };
+        let report_offset = offset("reportOffset")?;
+        let spec_offset = offset("specOffset")?;
         let after = args["afterSeq"].as_i64().unwrap_or(0).max(0);
         let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as u32;
         let detail = self.get(scope, id, &DetailPage::default())?;
@@ -206,23 +212,33 @@ impl MatterService {
             "latestReportArtifact": matter.get("latestReportArtifact").cloned().unwrap_or(Value::Null),
             "latestDiffArtifact": matter.get("latestDiffArtifact").cloned().unwrap_or(Value::Null),
             "diffSummary": matter.get("diffSummary").cloned().unwrap_or(Value::Null),
-            "readHint": "Artifact paths are relative to the Matter. Request report or spec text with include_report or include_spec in Peer Control MCP, or includeReport or includeSpec in the native matter_read tool.",
+            "readHint": "Artifact paths are relative to the Matter. Request text with include_report or include_spec in MCP (includeReport or includeSpec in the native tool). When reportTruncated or specTruncated is true, pass reportNextOffset or specNextOffset as report_offset or spec_offset in MCP (reportOffset or specOffset in the native tool).",
         });
         let files = MatterFiles::new(&self.home);
-        for (flag, pointer, content, bytes, truncated) in [
+        for (flag, pointer, offset, fields) in [
             (
                 "includeReport",
                 "latestReportArtifact",
-                "reportContent",
-                "reportBytes",
-                "reportTruncated",
+                report_offset,
+                [
+                    "reportContent",
+                    "reportBytes",
+                    "reportTruncated",
+                    "reportOffset",
+                    "reportNextOffset",
+                ],
             ),
             (
                 "includeSpec",
                 "specArtifact",
-                "specContent",
-                "specBytes",
-                "specTruncated",
+                spec_offset,
+                [
+                    "specContent",
+                    "specBytes",
+                    "specTruncated",
+                    "specOffset",
+                    "specNextOffset",
+                ],
             ),
         ] {
             if args[flag] == true
@@ -232,20 +248,37 @@ impl MatterService {
                     return Err(invalid());
                 }
                 let slice = files
-                    .read_artifact_slice(id, path, 0, MATTER_PREVIEW_BYTES)
+                    .read_artifact_slice(id, path, offset, MATTER_PREVIEW_BYTES)
                     .map_err(file_error)?;
-                let is_truncated = slice.bytes.len() as u64 != slice.total_bytes;
-                let preview = match std::str::from_utf8(&slice.bytes) {
+                let skip = if offset == 0 {
+                    0
+                } else {
+                    slice
+                        .bytes
+                        .iter()
+                        .take(3)
+                        .take_while(|byte| (**byte & 0xc0) == 0x80)
+                        .count()
+                };
+                let start = slice.offset + skip as u64;
+                let page = &slice.bytes[skip..];
+                let more_bytes = start + (page.len() as u64) < slice.total_bytes;
+                let preview = match std::str::from_utf8(page) {
                     Ok(text) => text,
-                    Err(error) if is_truncated && error.error_len().is_none() => {
-                        std::str::from_utf8(&slice.bytes[..error.valid_up_to()])
+                    Err(error) if more_bytes && error.error_len().is_none() => {
+                        std::str::from_utf8(&page[..error.valid_up_to()])
                             .expect("validated UTF-8 prefix")
                     }
                     Err(_) => return Err(MatterError::Rejected("MATTER_ARTIFACT_INVALID_UTF8")),
                 };
+                let end = start + preview.len() as u64;
+                let next = (end < slice.total_bytes).then_some(end);
+                let [content, bytes, truncated, actual_offset, next_offset] = fields;
                 result[content] = json!(preview);
                 result[bytes] = json!(slice.total_bytes);
-                result[truncated] = json!(is_truncated);
+                result[truncated] = json!(next.is_some());
+                result[actual_offset] = json!(start);
+                result[next_offset] = json!(next);
             }
         }
         Ok(result)
@@ -2938,6 +2971,71 @@ mod tests {
             .matter_read(SCOPE, &json!({"matterId":matter,"includeReport":true}))
             .unwrap();
         assert_eq!(after_completion["reportContent"], prefix);
+    }
+
+    #[test]
+    fn report_and_spec_pages_reassemble_at_utf8_boundaries_and_end_at_eof() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let heading = "# Ship the bus\n\nHand the full specification to the worker.\n\n";
+        let boundary = MATTER_PREVIEW_BYTES as usize - 2;
+        let tail = format!("🦀中文{}\n", "后续".repeat(1300));
+        let spec_body = format!("{}{}", "s".repeat(boundary - heading.len()), tail);
+        let spec = format!("{heading}{spec_body}");
+        let report = format!("{}{tail}", "r".repeat(boundary));
+        let opened = dispatch(&service, "op-paged-read", &spec_body);
+        let matter = opened["matterId"].as_str().unwrap();
+        service
+            .matter_submit(
+                SCOPE,
+                &json!({"matterId":matter,"operationId":"op-paged-submit","shortSummary":"Ready.","reportBody":report}),
+                false,
+            )
+            .unwrap();
+        let page = |offset| {
+            service
+                .matter_read(
+                    SCOPE,
+                    &json!({"matterId":matter,"includeReport":true,"includeSpec":true,
+                        "reportOffset":offset,"specOffset":offset}),
+                )
+                .unwrap()
+        };
+        let first = page(0);
+        let next = first["reportNextOffset"].as_u64().unwrap();
+        assert_eq!(next, boundary as u64);
+        assert_eq!(first["specNextOffset"], next);
+        let second = page(next);
+        let mid_scalar = page(next + 1);
+        for (kind, original) in [("report", report), ("spec", spec)] {
+            let content = format!("{kind}Content");
+            let next_offset = format!("{kind}NextOffset");
+            let offset = format!("{kind}Offset");
+            let truncated = format!("{kind}Truncated");
+            assert_eq!(first[&offset], 0);
+            assert_eq!(first[&truncated], true);
+            assert_eq!(second[&offset], next);
+            assert_eq!(second[&truncated], false);
+            assert!(second[&next_offset].is_null());
+            assert_eq!(
+                [
+                    first[&content].as_str().unwrap(),
+                    second[&content].as_str().unwrap()
+                ]
+                .concat()
+                .as_bytes(),
+                original.as_bytes()
+            );
+            assert_eq!(mid_scalar[&offset], next + 4);
+            assert_eq!(mid_scalar[&content], &original[(next + 4) as usize..]);
+            for at in [original.len() as u64, original.len() as u64 + 7, u64::MAX] {
+                let empty = page(at);
+                assert_eq!(empty[&content], "");
+                assert_eq!(empty[&offset], at);
+                assert_eq!(empty[&truncated], false);
+                assert!(empty[&next_offset].is_null());
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
@@ -63,8 +64,13 @@ export function applyTool(request, allowed) {
 }
 
 const liveReportPath = join(dirname(trace), 'live-report.md');
+const reportHead = '# Golden path worker\n\nGATE_WORKER_DELIVERED_8842\n';
+const reportLine = 'The worker verified the delegated checkout and recorded the delivery.\n';
+const reportPrefix = reportHead + reportLine.repeat(Math.ceil((16 * 1024 - Buffer.byteLength(reportHead)) / reportLine.length));
+const pagedReport = reportPrefix.slice(0, 16 * 1024 - 2) + '中文🦀\n'
+  + reportLine.repeat(56) + '\nGATE_WORKER_REPORT_TAIL_4298\n';
 export const reportBody = existsSync(liveReportPath) ? readFileSync(liveReportPath, 'utf8')
-  : '# Golden path worker\n\nGATE_WORKER_DELIVERED_8842\n';
+  : pagedReport;
 
 export async function runMatterControl(url, authorization, text) {
   const scenario = command(text);
@@ -96,6 +102,8 @@ export async function runMatterControl(url, authorization, text) {
   const call = (name, args) => ({ name, arguments: args, _meta: { progressToken: id + 1, 'peer.gate/client': engine } });
   const tool = async (name, toolArgs) => {
     const result = await rpc('tools/call', call(name, toolArgs));
+    const encoded = JSON.stringify(result);
+    assert.ok(!encoded.includes('local_tool_result_ref') && !encoded.includes('read_tool_result'));
     const receipt = JSON.parse(result.content[0].text);
     assert.deepEqual(result.structuredContent, receipt);
     assert.notEqual(result.isError, true);
@@ -172,11 +180,19 @@ export async function runMatterControl(url, authorization, text) {
   assert.match(ready.specContent, /Create report.md/);
   assert.match(ready.reportContent, /GATE_WORKER_DELIVERED_8842/);
   assert.equal(ready.number, 4);
-  for (const address of ['4', '#4']) {
-    const read = await tool('matter_read', { matter_id: address, include_report: true });
-    assert.equal(read.matterId, resolveId);
-    assert.equal(read.reportContent, ready.reportContent);
-  }
+  assert.equal(ready.reportTruncated, true);
+  assert.equal(ready.reportNextOffset, 16 * 1024 - 2);
+  assert.equal(Buffer.byteLength(ready.reportContent), ready.reportNextOffset);
+  const tail = await tool('matter_read', { matter_id: '#4', include_report: true, report_offset: ready.reportNextOffset });
+  assert.equal(tail.matterId, resolveId);
+  assert.match(tail.reportContent, /中文🦀/);
+  assert.match(tail.reportContent, /GATE_WORKER_REPORT_TAIL_4298/);
+  assert.equal(tail.reportTruncated, false);
+  assert.equal(tail.reportNextOffset, null);
+  const assembled = Buffer.from(ready.reportContent + tail.reportContent, 'utf8');
+  assert.deepEqual(assembled, Buffer.from(reportBody, 'utf8'));
+  record({ reportPaging: { bytes: assembled.length, nextOffset: ready.reportNextOffset,
+    sha256: createHash('sha256').update(assembled).digest('hex') } });
   await tool('matter_resolve', { matter_id: resolveId, operation_id: 'gate-resolve', outcome: 'done',
     expected_revision: ready.revision, summary: 'Accept the worktree report' });
   for (let attempt = 0; attempt < 2; attempt++) {

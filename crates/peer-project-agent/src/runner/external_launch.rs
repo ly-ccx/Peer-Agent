@@ -1,4 +1,6 @@
-use super::external_control::{ExternalControlProvider, GlobalSteward, MatterControlHost};
+use super::external_control::{
+    ExternalControlProvider, GlobalSteward, MatterControlHost, project_control_output,
+};
 use crate::{
     BotProfile, BotProfileStore, ProjectError,
     matter::{DetailPage, ListPage, MatterService},
@@ -9,14 +11,14 @@ use peer_protocol::{
 };
 use peer_runtime::{
     CancellationToken,
-    control_mcp::{ControlTool, McpScopeSpec, project_control_capabilities},
+    control_mcp::{ControlBroker, ControlTool, McpScopeSpec, project_control_capabilities},
     harness::{
         ExternalGatewayRequest, ExternalLaunchResources, HarnessRole, RuntimePermissionTranslator,
     },
     manifest::FrozenRuntimeInstance,
     providers::CapabilityProvider,
 };
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 pub(crate) struct ExternalTurn<'a> {
     pub home: &'a Path,
@@ -226,7 +228,11 @@ impl ExternalTurn<'_> {
         }
         let capabilities = project_control_capabilities(&scope);
         launch
-            .mount_control(instance, scope)
+            .mount_control(
+                instance,
+                scope,
+                Arc::new(ControlBroker::new(project_control_output)),
+            )
             .await
             .map_err(ProjectError::code)?;
         let provider = ExternalControlProvider {
