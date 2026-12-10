@@ -25,6 +25,7 @@ pub(super) struct PermissionCall<'a> {
     pub requires_process_approval: bool,
     pub requires_once_approval: bool,
     pub requires_scoped_approval: bool,
+    pub destructive_review: Option<&'static str>,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -540,7 +541,12 @@ impl Host<'_> {
             self.worker.is_some(),
             self.direct_reissue.is_some(),
         );
-        let force_approval = explicit_review_required(&operation, workspace_revision);
+        let destructive = operation.destructive_review.is_some();
+        let force_approval = explicit_review_required(&operation, workspace_revision)
+            || destructive
+                && (level != LocalAccessLevel::FullLocal
+                    || self.direct_remote
+                    || self.direct_background);
         let global_local_read = self.direct_global
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
@@ -579,6 +585,8 @@ impl Host<'_> {
             ) || inside == Some(false))
         {
             (false, "desktop_approval_required", None, false)
+        } else if destructive && level == LocalAccessLevel::RestrictedLocal {
+            (false, "destructive_operation_read_only", None, false)
         } else if permission == ProviderPermission::UserInput {
             if self.interactive_user_input {
                 (
@@ -613,6 +621,7 @@ impl Host<'_> {
             )?;
             (false, "vault_rule_denied", None, false)
         } else if vault_decision == Some(VaultRuleDecision::AllowAlways)
+            && !destructive
             && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
             && !self.direct_remote
             && self.direct_reissue.is_none()
@@ -665,7 +674,10 @@ impl Host<'_> {
                         call,
                     )?;
                 }
-                let (reason_code, reason_hint) = if hook == HookDecision::Ask {
+                let (reason_code, reason_hint) = if let Some(reason) = operation.destructive_review
+                {
+                    ("destructive_operation_review", reason)
+                } else if hook == HookDecision::Ask {
                     (
                         "hook_ask",
                         "The pre-execution hook requires approval before this call.",
@@ -728,12 +740,19 @@ impl Host<'_> {
                         &scope_value,
                         revision,
                         DecisionContext {
-                            risk_level: risk_label(permission, risk),
+                            risk_level: if destructive {
+                                ShellRisk::Destructive.as_str()
+                            } else {
+                                risk_label(permission, risk)
+                            },
                             reason: reason_hint,
                             reason_code,
                             session_key,
-                            suggested_rule_scope: self
-                                .suggested_vault_scope(vault_binding.as_ref()),
+                            suggested_rule_scope: if destructive {
+                                None
+                            } else {
+                                self.suggested_vault_scope(vault_binding.as_ref())
+                            },
                         },
                     )
                     .await?;
@@ -1312,6 +1331,7 @@ impl Host<'_> {
                         requires_process_approval: false,
                         requires_once_approval: false,
                         requires_scoped_approval: false,
+                        destructive_review: None,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: if grant.capability == "local.search.aggregate" {
@@ -1472,6 +1492,7 @@ mod tests {
             requires_process_approval: process,
             requires_once_approval: once,
             requires_scoped_approval: scoped,
+            destructive_review: None,
         }
     }
 

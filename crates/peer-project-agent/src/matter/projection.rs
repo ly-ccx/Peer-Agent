@@ -126,6 +126,33 @@ fn slice(
     Ok((items, next))
 }
 
+pub(crate) fn summarize_run(run: &Value) -> Value {
+    let runtime = &run["runtimeIdentity"];
+    let binding = &run["deliveryBinding"];
+    let mut summary = json!({
+        "runId": run["runId"].as_str().or_else(|| run["sessionId"].as_str()),
+        "sessionId": run["sessionId"].as_str(),
+        "state": run["state"].as_str(),
+        "hostStatus": run["hostStatus"].as_str(),
+        "phase": run["phase"].as_str().or_else(|| binding["phase"].as_str()),
+        "engine": runtime["manifestId"].as_str().or_else(|| runtime["runRuntimeKind"].as_str()).or_else(|| run["engine"].as_str()),
+        "model": runtime["model"].as_str().or_else(|| run["model"].as_str()),
+        "effort": runtime["effort"].as_str().or_else(|| run["effort"].as_str()),
+        "worktreePath": binding["worktreePath"].as_str().or_else(|| run["worktreePath"].as_str()),
+        "branch": binding["branch"].as_str().or_else(|| run["git"]["taskBranch"].as_str()),
+        "startedAt": run["startedAt"].as_str(),
+        "endedAt": run["endedAt"].as_str(),
+        "updatedAt": run["updatedAt"].as_str(),
+        "failureCode": run["failureCode"].as_str(),
+        "stopReason": run["stopReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
+        "verificationStatus": run["verificationStatus"].as_str(),
+    });
+    if let Some(fields) = summary.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    summary
+}
+
 fn row_summary(
     home: &Path,
     scope: &str,
@@ -164,6 +191,7 @@ fn row_summary(
         "status":doc["status"], "needsYou":doc["needsYou"],
         "waitReason":doc["waiting"]["reason"], "cancelReason":doc["cancelReason"],
         "cancelSettling":doc["cancelSettling"], "lastEffectiveChangeAt":doc["lastEffectiveChangeAt"],
+        "updatedAt":doc["updatedAt"], "activeRunId":doc["activeRunId"],
         "deliveredAt":doc["delivery"]["deliveredAt"],
         "pendingDecision": unresolved_decision(doc),
         "runCount": run_count,
@@ -797,7 +825,7 @@ impl MatterService {
 fn safe_row(doc: &Value) -> Value {
     json!({
         "matterId":doc["matterId"], "number":doc["number"], "status":doc["status"],
-        "title":doc["title"],
+        "title":doc["title"], "updatedAt":doc["updatedAt"],
     })
 }
 

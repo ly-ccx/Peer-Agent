@@ -9,7 +9,6 @@ use peer_store::{
     matter::{MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterStoreError},
 };
 use std::{
-    fs,
     path::Path,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -30,6 +29,31 @@ struct CollaborationEvent<'a> {
     artifact_path: Option<String>,
     artifact_sha: Option<String>,
     event_id: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct CleanupAuthority<'a> {
+    supervisor: &'a crate::SessionSupervisor,
+    holds_lease: bool,
+    force: bool,
+}
+
+pub(crate) fn cancel_cleanup_flags(args: &Value) -> Result<(bool, bool)> {
+    let invalid = || MatterError::Rejected("INVALID_ARGUMENTS");
+    let cleanup = match args.get("cleanupWorktree") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid()),
+    };
+    let force = match args.get("force") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid()),
+    };
+    if force && (!cleanup || args["scope"].as_str().unwrap_or("matter") != "matter") {
+        return Err(invalid());
+    }
+    Ok((cleanup, force))
 }
 
 pub(crate) enum ResumeChoice {
@@ -194,7 +218,15 @@ impl MatterService {
         let spec_offset = offset("specOffset")?;
         let after = args["afterSeq"].as_i64().unwrap_or(0).max(0);
         let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as u32;
-        let detail = self.get(scope, id, &DetailPage::default())?;
+        let detail = self.get(
+            scope,
+            id,
+            &DetailPage {
+                run_limit: Some(1),
+                activity_limit: Some(1),
+                ..Default::default()
+            },
+        )?;
         let events = self.collaboration_events(scope, id, after, limit)?;
         let matter = &detail["matter"];
         let mut result = json!({
@@ -205,14 +237,17 @@ impl MatterService {
             "status": matter["status"],
             "revision": matter["revision"],
             "briefRevision": matter["briefRevision"],
-            "activeRun": detail["runs"].get(0).cloned().unwrap_or(Value::Null),
+            "number": matter["number"],
+            "title": matter["title"],
+            "activeRunId": matter["activeRunId"],
+            "activeRun": detail["runs"].get(0).map(summarize_run),
             "events": events["events"],
             "latestSeq": events["latestSeq"],
             "specArtifact": matter.get("specArtifact").cloned().unwrap_or(Value::Null),
             "latestReportArtifact": matter.get("latestReportArtifact").cloned().unwrap_or(Value::Null),
             "latestDiffArtifact": matter.get("latestDiffArtifact").cloned().unwrap_or(Value::Null),
             "diffSummary": matter.get("diffSummary").cloned().unwrap_or(Value::Null),
-            "readHint": "Artifact paths are relative to the Matter. Request text with include_report or include_spec in MCP (includeReport or includeSpec in the native tool). When reportTruncated or specTruncated is true, pass reportNextOffset or specNextOffset as report_offset or spec_offset in MCP (reportOffset or specOffset in the native tool).",
+            "readHint": "Artifact paths are Matter-relative. Use includeReport/includeSpec (MCP: include_report/include_spec) for text. Continue with reportNextOffset/specNextOffset.",
         });
         let files = MatterFiles::new(&self.home);
         for (flag, pointer, offset, fields) in [
@@ -573,7 +608,7 @@ impl MatterService {
         scope: &str,
         args: &Value,
         fingerprint_override: Option<Value>,
-        receipt_scope: Option<&str>,
+        authority: Option<CleanupAuthority<'_>>,
     ) -> Result<Value> {
         let id = required_text(args, "matterId")?;
         let operation = required_text(args, "operationId")?;
@@ -583,6 +618,7 @@ impl MatterService {
         validate_text(summary, MAX_TEXT)?;
         let expected = args["expectedRevision"].as_u64().ok_or_else(invalid)?;
         let cleanup = args["cleanupWorktree"].as_bool().unwrap_or(false);
+        let matter_cancel = fingerprint_override.is_some();
         let fingerprint = fingerprint_override
             .unwrap_or_else(|| json!(["resolve", id, expected, outcome, summary, cleanup]));
         if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
@@ -619,56 +655,125 @@ impl MatterService {
         } else {
             None
         };
-        self.with_doc(scope, id, |tx, doc| {
-            doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
-            doc["needsYou"] = json!(false);
-            doc["cancelSettling"] = json!(false);
-            if outcome == "done" {
-                doc["status"] = json!("delivered");
-                doc["delivery"] = json!({
-                    "summary": summary,
-                    "deliveredAt": now(),
-                    "artifacts": [],
-                });
-            } else {
-                doc["status"] = json!("cancelled");
-                doc["cancelReason"] = json!(summary);
-                doc.as_object_mut()
-                    .ok_or_else(invalid)?
-                    .remove("activeRunId");
-                if let Some((session_id, mode, epoch)) = cancelled_run.as_ref() {
-                    tx.link_run(
-                        id,
-                        session_id,
-                        *epoch,
-                        &run_document(mode, "cancelled", "cancelled", session_id),
-                    )?;
+        let already_cancelled = matter_cancel && doc["status"] == "cancelled";
+        // Retain the original cancellation and its Run identity for a later cleanup.
+        if !already_cancelled {
+            self.with_doc(scope, id, |tx, doc| {
+                if doc["revision"].as_u64() != Some(expected) {
+                    return Err(MatterError::Store(MatterStoreError::RevisionConflict {
+                        revision: doc["revision"].as_u64().unwrap_or_default(),
+                        brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
+                    }));
                 }
+                doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
+                doc["needsYou"] = json!(false);
+                if !matter_cancel || doc["cancelSettling"] != true {
+                    doc["cancelSettling"] = json!(false);
+                }
+                if outcome == "done" {
+                    doc["status"] = json!("delivered");
+                    doc["delivery"] = json!({
+                        "summary": summary,
+                        "deliveredAt": now(),
+                        "artifacts": [],
+                    });
+                } else {
+                    doc["status"] = json!("cancelled");
+                    doc["cancelReason"] = json!(summary);
+                    if let Some(run_id) = &run_id {
+                        doc["cancelledRunId"] = json!(run_id);
+                    }
+                    doc.as_object_mut()
+                        .ok_or_else(invalid)?
+                        .remove("activeRunId");
+                    if let Some((session_id, mode, epoch)) = cancelled_run.as_ref() {
+                        link_cancelled_run(tx, id, session_id, *epoch, mode, summary)?;
+                    }
+                }
+                Ok(())
+            })?;
+            if outcome == "cancelled" {
+                self.release_active_lease(scope, id, run_id.as_deref());
             }
-            Ok(())
-        })?;
-        if outcome == "cancelled" {
-            self.release_active_lease(scope, id, run_id.as_deref());
+            self.append_event(
+                scope,
+                id,
+                CollaborationEvent {
+                    kind: "resolution",
+                    role: "parent_bot",
+                    author: "parent",
+                    run_id: run_id.clone(),
+                    reply_to: None,
+                    blocking: false,
+                    body: summary,
+                    payload: json!({"outcome": outcome}),
+                    artifact_path: None,
+                    artifact_sha: None,
+                    event_id: &event_id(operation, "resolve"),
+                },
+            )?;
         }
-        self.append_event(
-            scope,
-            id,
-            CollaborationEvent {
-                kind: "resolution",
-                role: "parent_bot",
-                author: "parent",
-                run_id: run_id.clone(),
-                reply_to: None,
-                blocking: false,
-                body: summary,
-                payload: json!({"outcome": outcome}),
-                artifact_path: None,
-                artifact_sha: None,
-                event_id: &event_id(operation, "resolve"),
-            },
-        )?;
         let cleanup_receipt = if cleanup {
-            self.cleanup_worktree(id, run_id.as_deref())
+            let target = if already_cancelled {
+                if let Some(run) = doc["cancelledRunId"].as_str() {
+                    Some(run.to_owned())
+                } else {
+                    // Older cancellations cleared activeRunId before issuing their receipt.
+                    self.store.read(scope, |read| {
+                        let runs = read
+                            .ok_or(MatterStoreError::NotFound)?
+                            .runs(id, 0, 1, false)?;
+                        Ok::<_, MatterStoreError>(
+                            runs.first()
+                                .and_then(|run| run["sessionId"].as_str())
+                                .map(str::to_owned),
+                        )
+                    })?
+                }
+            } else {
+                run_id
+            };
+            let unsettled = self.store.read(scope, |read| {
+                let read = read.ok_or(MatterStoreError::NotFound)?;
+                Ok::<_, MatterStoreError>(
+                    read.get(id)?["cancelSettling"] == true || read.has_unsettled_execution(id)?,
+                )
+            })?;
+            let received = if unsettled {
+                json!({"cleaned": false, "reason": "worktree_cleanup_not_admitted",
+                    "message": "Wait for the Run to settle before retrying cleanup."})
+            } else {
+                self.cleanup_worktree(id, scope, target.as_deref(), authority)
+            };
+            if matter_cancel {
+                let cleanup_event = self.append_event(
+                    scope,
+                    id,
+                    CollaborationEvent {
+                        kind: "progress",
+                        role: "host",
+                        author: "host",
+                        run_id: target,
+                        reply_to: None,
+                        blocking: false,
+                        body: if received["cleaned"] == true {
+                            "Managed worktree cleaned."
+                        } else {
+                            "Worktree cleanup did not remove a directory."
+                        },
+                        payload: json!({"action":"worktree_cleanup","worktreeCleanup":received}),
+                        artifact_path: None,
+                        artifact_sha: None,
+                        event_id: &event_id(operation, "worktree_cleanup"),
+                    },
+                )?;
+                self.with_doc(scope, id, |_, doc| {
+                    doc["latestSeq"] = json!(cleanup_event.seq);
+                    doc["worktreeCleanup"] = received.clone();
+                    Ok(())
+                })?;
+            }
+            received
         } else {
             json!({"cleaned": false})
         };
@@ -682,8 +787,11 @@ impl MatterService {
             "revision": detail["matter"]["revision"],
             "worktree": cleanup_receipt,
         });
-        if let Some(scope_tag) = receipt_scope {
-            receipt["scope"] = json!(scope_tag);
+        if matter_cancel {
+            receipt["scope"] = json!("matter");
+            if cleanup {
+                receipt["worktreeCleanup"] = cleanup_receipt;
+            }
         }
         self.remember(scope, operation, &fingerprint, receipt)
     }
@@ -990,58 +1098,55 @@ impl MatterService {
         GoalWorktreeAdapter::new(&self.home, None).collect_structured_diff(Path::new(path), base)
     }
 
-    fn cleanup_worktree(&self, matter_id: &str, run_id: Option<&str>) -> Value {
+    fn cleanup_worktree(
+        &self,
+        matter_id: &str,
+        scope: &str,
+        run_id: Option<&str>,
+        authority: Option<CleanupAuthority<'_>>,
+    ) -> Value {
         let Some(run_id) = run_id else {
             return json!({"cleaned": false, "reason": "no_run"});
         };
-        let Some(path) = self.meta(matter_id, run_id)["worktree"]
+        let Some(authority) = authority else {
+            return json!({"cleaned": false, "reason": "UNSAFE_WORKTREE_PATH",
+                "message": "A verified supervisor worktree binding is required for cleanup."});
+        };
+        let meta = self.meta(matter_id, run_id);
+        let session = meta["sessionId"].as_str().unwrap_or(run_id);
+        let epoch = meta["epoch"].as_u64().unwrap_or(0);
+        let identity = meta["worktreeIdentity"]
             .as_str()
             .map(str::to_owned)
-        else {
-            return json!({"cleaned": false, "reason": "no_worktree"});
-        };
-        let path = Path::new(&path);
-        let (Ok(home), Ok(canonical)) = (self.home.canonicalize(), path.canonicalize()) else {
-            return json!({
-                "cleaned": false,
-                "reason": "unavailable",
-                "message": "The worktree path could not be checked, so it was kept.",
-            });
-        };
-        if !canonical.starts_with(&home) || canonical == home {
-            return json!({
-                "cleaned": false,
-                "reason": "outside_home",
-                "message": "The worktree is outside the data home, so it was kept.",
-            });
-        }
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&canonical)
-            .args(["status", "--porcelain"])
-            .output();
-        match output {
-            Ok(output) if output.status.success() && output.stdout.is_empty() => {
-                if fs::remove_dir_all(&canonical).is_ok() {
-                    json!({"cleaned": true})
-                } else {
-                    json!({
-                        "cleaned": false,
-                        "reason": "remove_failed",
-                        "message": "The clean worktree could not be removed, so it was kept.",
+            .or_else(|| {
+                self.store
+                    .read(scope, |read| {
+                        let run = read
+                            .ok_or(MatterStoreError::NotFound)?
+                            .run(matter_id, session, epoch)?;
+                        Ok::<_, MatterStoreError>(
+                            run["worktreeIdentity"].as_str().map(str::to_owned),
+                        )
                     })
-                }
-            }
-            Ok(output) if output.status.success() => json!({
+                    .ok()
+                    .flatten()
+            });
+        match authority.supervisor.cleanup_matter_worktree(
+            scope,
+            session,
+            matter_id,
+            authority.holds_lease,
+            authority.force,
+            identity.as_deref(),
+        ) {
+            Ok(true) => json!({"cleaned": true, "forced": authority.force}),
+            Ok(false) => json!({"cleaned": false, "reason": "no_worktree"}),
+            Err(error) if error.code == "worktree_cleanup_dirty" => json!({
                 "cleaned": false,
                 "reason": "dirty_worktree",
-                "message": "The worktree has uncommitted changes, so it was kept.",
+                "message": "The worktree has uncommitted changes and was kept. After explicit user confirmation to discard them, retry matter_cancel with a new operation_id, cleanup_worktree: true (cleanupWorktree: true in the native tool), and force: true.",
             }),
-            _ => json!({
-                "cleaned": false,
-                "reason": "not_a_git_worktree",
-                "message": "The path is not a git worktree, so it was kept.",
-            }),
+            Err(error) => json!({"cleaned": false, "reason": error.code}),
         }
     }
 
@@ -1267,7 +1372,7 @@ pub(crate) struct RunDelivery<'a> {
 struct SupervisedRun<'a> {
     scope: &'a str,
     matter_id: &'a str,
-    session_id: &'a str,
+    summary: &'a crate::WorkSessionSummary,
     plan: &'a Value,
     execution_mode: &'a str,
     workspace: &'a Path,
@@ -1461,7 +1566,7 @@ impl MatterService {
         let receipt = self.record_supervised_run(SupervisedRun {
             scope: turn.scope,
             matter_id: &matter_id,
-            session_id: &summary.session_id,
+            summary: &summary,
             plan: &plan,
             execution_mode,
             workspace: turn.workspace,
@@ -1716,7 +1821,7 @@ impl MatterService {
         let mut receipt = self.record_supervised_run(SupervisedRun {
             scope: turn.scope,
             matter_id: id,
-            session_id: &summary.session_id,
+            summary: &summary,
             plan: &next,
             execution_mode: "write",
             workspace: turn.workspace,
@@ -1769,8 +1874,8 @@ impl MatterService {
     ) -> bool {
         let mut stopped_live = false;
         if let Some(plan) = supervisor.find_plan_by_session(scope, run_id) {
-            let status = plan["status"].as_str().unwrap_or("");
-            if !matches!(status, "cancelled" | "accepted" | "superseded")
+            let status = crate::supervisor::derive_session_status(&plan);
+            if !matches!(status.as_str(), "cancelled" | "accepted" | "superseded")
                 && supervisor
                     .cancel_session_by_agent(scope, run_id, reason, holds_lease)
                     .is_ok()
@@ -1792,7 +1897,7 @@ impl MatterService {
         holds_lease: bool,
         args: &Value,
     ) -> Result<Value> {
-        self.resolve_supervised_with_fingerprint(supervisor, scope, holds_lease, args, None, None)
+        self.resolve_supervised_with_fingerprint(supervisor, scope, holds_lease, args, None, false)
     }
 
     fn resolve_supervised_with_fingerprint(
@@ -1802,7 +1907,7 @@ impl MatterService {
         holds_lease: bool,
         args: &Value,
         fingerprint_override: Option<Value>,
-        receipt_scope: Option<&str>,
+        force: bool,
     ) -> Result<Value> {
         let raw_id = required_text(args, "matterId")?;
         let id = self.resolve_matter_id(scope, raw_id)?;
@@ -1834,7 +1939,16 @@ impl MatterService {
                 self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
             }
         }
-        self.matter_resolve_with_fingerprint(scope, &resolved, fingerprint_override, receipt_scope)
+        self.matter_resolve_with_fingerprint(
+            scope,
+            &resolved,
+            fingerprint_override,
+            Some(CleanupAuthority {
+                supervisor,
+                holds_lease,
+                force,
+            }),
+        )
     }
 
     pub fn cancel_supervised(
@@ -1858,7 +1972,10 @@ impl MatterService {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_u64().ok_or_else(invalid)?),
         };
-        let cleanup = args["cleanupWorktree"].as_bool().unwrap_or(false);
+        let (cleanup, force) = cancel_cleanup_flags(args)?;
+        if force && !holds_lease {
+            return Err(MatterError::Rejected("LEASE_REQUIRED"));
+        }
         if cancel_scope == "run_only" {
             let fingerprint = json!(["cancel-run", id, reason]);
             if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
@@ -1900,12 +2017,7 @@ impl MatterService {
                             .ok_or_else(invalid)?
                             .remove("activeRunId");
                     }
-                    tx.link_run(
-                        &id,
-                        &session_id,
-                        epoch,
-                        &run_document(mode, "cancelled", "cancelled", &session_id),
-                    )?;
+                    link_cancelled_run(tx, &id, &session_id, epoch, mode, reason)?;
                     Ok(())
                 })?;
                 self.append_event(
@@ -1949,7 +2061,12 @@ impl MatterService {
                 }),
             );
         }
-        let fingerprint = json!(["cancel-matter", id, expected_opt, reason, cleanup]);
+        let fingerprint = if force {
+            json!(["cancel-matter", id, expected_opt, reason, cleanup, force])
+        } else {
+            // Keep existing operation receipts replayable across upgrades.
+            json!(["cancel-matter", id, expected_opt, reason, cleanup])
+        };
         if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
@@ -1976,7 +2093,7 @@ impl MatterService {
             holds_lease,
             &resolve_args,
             Some(fingerprint),
-            Some("matter"),
+            force,
         )
     }
 
@@ -2011,7 +2128,7 @@ impl MatterService {
         let SupervisedRun {
             scope,
             matter_id,
-            session_id,
+            summary,
             plan,
             execution_mode,
             workspace,
@@ -2019,6 +2136,7 @@ impl MatterService {
             spec,
             previous,
         } = run;
+        let session_id = &summary.session_id;
         let worktree = plan["deliveryBinding"]["worktreePath"]
             .as_str()
             .or_else(|| plan["deliveryBinding"]["executionRoot"].as_str())
@@ -2046,6 +2164,9 @@ impl MatterService {
             "baseSha": base_sha,
             "baseRef": base_ref,
             "worktree": worktree,
+            "worktreeIdentity": plan["deliveryBinding"]["worktreePath"]
+                .as_str()
+                .and_then(|path| peer_store::matter::matter_directory_identity(Path::new(path))),
             "runtimeIdentity": plan["delegationOrigin"]["workerRuntimeSelection"],
             "previousRunId": previous,
         });
@@ -2061,7 +2182,12 @@ impl MatterService {
                 matter_id,
                 session_id,
                 meta["epoch"].as_u64().unwrap_or(0),
-                &run_document(execution_mode, "running", "running", session_id),
+                &super::execution::run_fact(
+                    plan,
+                    summary,
+                    execution_mode,
+                    doc["briefRevision"].as_u64().unwrap_or(1),
+                ),
             )?;
             Ok(())
         })?;
@@ -2348,6 +2474,27 @@ fn render_spec(request: &DispatchRequest<'_>) -> String {
         spec.push_str(instruction);
     }
     spec
+}
+
+fn link_cancelled_run(
+    tx: &peer_store::matter::MatterWrite<'_>,
+    matter_id: &str,
+    session_id: &str,
+    epoch: u64,
+    mode: &str,
+    reason: &str,
+) -> Result<()> {
+    let mut run = match tx.run(matter_id, session_id, epoch) {
+        Ok(run) => run,
+        Err(MatterStoreError::NotFound) => run_document(mode, "cancelled", "cancelled", session_id),
+        Err(error) => return Err(error.into()),
+    };
+    run["state"] = json!("cancelled");
+    run["hostStatus"] = json!("cancelled");
+    run["endedAt"] = json!(now());
+    run["stopReason"] = json!(reason);
+    tx.link_run(matter_id, session_id, epoch, &run)?;
+    Ok(())
 }
 
 fn run_document(mode: &str, state: &str, host_status: &str, session: &str) -> Value {
@@ -2685,44 +2832,277 @@ mod tests {
     }
 
     #[test]
-    fn dirty_worktree_is_kept() {
+    fn matter_read_projects_run_scalars_and_retains_full_ui_detail() {
         let home = tempfile::tempdir().unwrap();
-        let worktree = home.path().join("goal-plans/worktrees/dirty");
-        std::fs::create_dir_all(&worktree).unwrap();
-        assert!(
-            Command::new("git")
-                .arg("-C")
-                .arg(&worktree)
-                .args(["init"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        std::fs::write(worktree.join("note.txt"), b"local edit\n").unwrap();
         let service = MatterService::new(home.path());
-        let mut request = args("op-dirty", "Specification.\n");
-        request["targetRepo"] = json!(worktree);
-        let opened = service.matter_dispatch(SCOPE, &request).unwrap();
+        let opened = dispatch(&service, "op-projection", "Short spec.\n");
         let matter = opened["matterId"].as_str().unwrap();
-        let current = service
-            .matter_read(SCOPE, &json!({"matterId": matter}))
+        let session = format!("s-{}", opened["runId"].as_str().unwrap());
+        let mut run = run_document("write", "running", "running", &session);
+        run["runId"] = opened["runId"].clone();
+        run["deliveryBinding"] = json!({
+            "worktreePath": "goal-plans/worktrees/plan/plan",
+            "branch": "PeerAgent/task/example",
+            "diagnostics": "x".repeat(1800),
+        });
+        run["runtimeIdentity"] = json!({
+            "manifestId": "codex", "model": "test-model", "effort": "high",
+            "launchSpec": {"prompt": "x".repeat(1800)},
+        });
+        run["launchSpec"] = json!({"prompt": "x".repeat(300)});
+        service
+            .with_doc(SCOPE, matter, |tx, _| {
+                tx.link_run(matter, &session, 0, &run)?;
+                Ok(())
+            })
             .unwrap();
-        let resolved = service
-            .matter_resolve(
-                SCOPE,
-                &json!({
-                    "matterId": matter,
-                    "operationId": "op-cancel-dirty",
-                    "expectedRevision": current["revision"],
-                    "outcome": "cancelled",
-                    "summary": "Stop and keep the dirty tree.",
-                    "cleanupWorktree": true,
-                }),
-            )
+
+        let read = service
+            .matter_read(SCOPE, &json!({"matterId":matter}))
             .unwrap();
-        assert_eq!(resolved["worktree"]["reason"], "dirty_worktree");
-        assert!(worktree.join("note.txt").is_file());
-        assert_eq!(resolved["lifecycleState"], "cancelled");
+        let summary = &read["activeRun"];
+        assert_eq!(summary["runId"], opened["runId"]);
+        assert_eq!(summary["sessionId"], session);
+        assert_eq!(summary["state"], "running");
+        assert_eq!(summary["engine"], "codex");
+        assert_eq!(summary["model"], "test-model");
+        assert_eq!(summary["effort"], "high");
+        assert_eq!(
+            summary["worktreePath"],
+            run["deliveryBinding"]["worktreePath"]
+        );
+        for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
+            assert!(summary.get(field).is_none(), "{summary}");
+        }
+        assert!(read.to_string().len() < 1500, "{read}");
+        let detail = service.get(SCOPE, matter, &DetailPage::default()).unwrap();
+        assert_eq!(detail["runs"][0], run);
+    }
+
+    #[test]
+    fn matter_list_uses_the_stored_update_clock_in_every_group() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        for (group, status, needs_you) in [
+            ("active", "in_progress", false),
+            ("needsYou", "in_progress", true),
+            ("cancelled", "cancelled", false),
+            ("delivered", "delivered", false),
+        ] {
+            let opened = dispatch(&service, group, "Spec.\n");
+            let matter = opened["matterId"].as_str().unwrap();
+            service
+                .with_doc(SCOPE, matter, |_, doc| {
+                    doc["status"] = json!(status);
+                    doc["needsYou"] = json!(needs_you);
+                    Ok(())
+                })
+                .unwrap();
+            let listed = service.list(SCOPE, &ListPage::default()).unwrap();
+            let row = listed[group]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["matterId"] == matter)
+                .unwrap();
+            let detail = service.get(SCOPE, matter, &DetailPage::default()).unwrap();
+            assert_eq!(row["updatedAt"], detail["matter"]["updatedAt"]);
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(row["updatedAt"].as_str().unwrap()).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn matter_cancel_validates_force_and_can_revisit_a_cancelled_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo.path().join("tracked"), b"base").unwrap();
+        git(&["add", "tracked"]);
+        git(&[
+            "-c",
+            "user.name=Peer Test",
+            "-c",
+            "user.email=peer@example.com",
+            "commit",
+            "-m",
+            "base",
+        ]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host.bind_workspace(repo.path(), None).unwrap();
+        let scope = &workspace.workspace_id;
+        host.ensure_lease(scope).unwrap();
+        let parent = profile.agent_conversation_id.unwrap();
+        let supervisor = host.supervisor();
+        let service = MatterService::new(home.path());
+        for scenario in ["retry", "direct", "orphan", "main", "external", "symlink"] {
+            let mut request = args(scenario, "Specification.\n");
+            request["isolation"] = json!("worktree");
+            let opened = service
+                .dispatch_supervised(
+                    supervisor,
+                    &LiveDispatch {
+                        scope,
+                        workspace: repo.path(),
+                        conversation_id: &parent,
+                        anchors: &[],
+                        holds_lease: true,
+                    },
+                    &request,
+                )
+                .unwrap();
+            let matter = opened["matterId"].as_str().unwrap();
+            let session = opened["runId"].as_str().unwrap();
+            let mut plan = supervisor.find_plan_by_session(scope, session).unwrap();
+            let tree =
+                Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap()).to_owned();
+            std::fs::write(tree.join("tracked"), b"modified").unwrap();
+            std::fs::write(tree.join("untracked"), b"unsaved").unwrap();
+            let external = tempfile::tempdir().unwrap();
+            std::fs::write(external.path().join("keep"), b"keep").unwrap();
+            let mut cancel = json!({
+                "matterId":matter, "operationId":format!("cancel-{scenario}"),
+                "reason":"Discard the worktree.", "cleanupWorktree":true,
+            });
+            if scenario == "retry" {
+                for value in [json!("true"), json!(1), Value::Null] {
+                    cancel["force"] = value;
+                    assert!(matches!(
+                        service.cancel_supervised(supervisor, scope, true, &cancel),
+                        Err(MatterError::Rejected("INVALID_ARGUMENTS"))
+                    ));
+                }
+                cancel["force"] = json!(true);
+                cancel["cleanupWorktree"] = json!(false);
+                assert!(matches!(
+                    service.cancel_supervised(supervisor, scope, true, &cancel),
+                    Err(MatterError::Rejected("INVALID_ARGUMENTS"))
+                ));
+                cancel.as_object_mut().unwrap().remove("force");
+                cancel["cleanupWorktree"] = json!(true);
+                let kept = service
+                    .cancel_supervised(supervisor, scope, true, &cancel)
+                    .unwrap();
+                assert_eq!(kept["status"], "cancelled");
+                let current_plan = supervisor.find_plan_by_session(scope, session).unwrap();
+                assert_eq!(
+                    kept["worktreeCleanup"]["reason"],
+                    "dirty_worktree",
+                    "{kept} plan status: {} phase: {}; repeat stop: {:?}",
+                    current_plan["status"],
+                    current_plan["delegationOrigin"]["phase"],
+                    supervisor
+                        .cancel_session_by_agent(scope, session, "test failed", true)
+                        .map(|s| s.status),
+                );
+                assert!(
+                    kept["worktreeCleanup"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("force: true")
+                );
+                assert_eq!(std::fs::read(tree.join("untracked")).unwrap(), b"unsaved");
+                cancel["operationId"] = json!("retry-without-force");
+                let kept_again = service
+                    .cancel_supervised(supervisor, scope, true, &cancel)
+                    .unwrap();
+                assert_eq!(kept_again["worktreeCleanup"]["reason"], "dirty_worktree");
+                cancel["operationId"] = json!("retry-with-force");
+            } else if scenario == "orphan" {
+                let gitdir = std::fs::read_to_string(tree.join(".git")).unwrap();
+                std::fs::remove_dir_all(gitdir.trim().strip_prefix("gitdir: ").unwrap()).unwrap();
+            } else if matches!(scenario, "main" | "external") {
+                plan["deliveryBinding"]["worktreePath"] = if scenario == "main" {
+                    json!(repo.path().canonicalize().unwrap())
+                } else {
+                    json!(external.path().canonicalize().unwrap())
+                };
+                supervisor.save_plan_json(&plan).unwrap();
+            } else if scenario == "symlink" {
+                #[cfg(unix)]
+                {
+                    std::fs::rename(&tree, tree.with_extension("saved")).unwrap();
+                    std::os::unix::fs::symlink(external.path(), &tree).unwrap();
+                }
+                #[cfg(not(unix))]
+                continue;
+            }
+            cancel["force"] = json!(true);
+            let result = service
+                .cancel_supervised(supervisor, scope, true, &cancel)
+                .unwrap();
+            assert_eq!(result["status"], "cancelled", "{result}");
+            if matches!(scenario, "main" | "external" | "symlink") {
+                assert_eq!(
+                    result["worktreeCleanup"]["reason"], "UNSAFE_WORKTREE_PATH",
+                    "{result}"
+                );
+                assert!(tree.exists());
+            } else {
+                assert_eq!(
+                    result["worktreeCleanup"],
+                    json!({"cleaned":true,"forced":true}),
+                    "{result}"
+                );
+                assert!(!tree.exists());
+                assert!(
+                    !git(&["worktree", "list", "--porcelain"]).contains(tree.to_str().unwrap())
+                );
+                if scenario == "orphan" {
+                    assert!(
+                        !git(&[
+                            "branch",
+                            "--list",
+                            plan["deliveryBinding"]["branch"].as_str().unwrap()
+                        ])
+                        .contains("PeerAgent/task")
+                    );
+                }
+                if scenario == "retry" {
+                    let replay = service
+                        .cancel_supervised(supervisor, scope, true, &cancel)
+                        .unwrap();
+                    assert_eq!(replay["deduped"], true);
+                    assert_eq!(replay["worktreeCleanup"], result["worktreeCleanup"]);
+                    cancel["force"] = json!(false);
+                    assert!(matches!(
+                        service.cancel_supervised(supervisor, scope, true, &cancel),
+                        Err(MatterError::Store(MatterStoreError::OperationConflict))
+                    ));
+                    let read = service
+                        .matter_read(scope, &json!({"matterId":matter}))
+                        .unwrap();
+                    assert!(
+                        read["events"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|event| event["payload"]["worktreeCleanup"]["forced"] == true)
+                    );
+                }
+            }
+            assert_eq!(git(&["rev-parse", "HEAD"]), base);
+            assert_eq!(std::fs::read(repo.path().join("tracked")).unwrap(), b"base");
+            assert_eq!(
+                std::fs::read(external.path().join("keep")).unwrap(),
+                b"keep"
+            );
+        }
     }
 
     #[test]

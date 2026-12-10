@@ -1,7 +1,7 @@
 //! Core adapter for the capabilities offered to a scoped external turn.
 use crate::{
     ProjectError,
-    matter::{DetailPage, ListPage, LiveDispatch, MatterService},
+    matter::{DetailPage, ListPage, LiveDispatch, MatterService, summarize_run},
     memory,
 };
 use peer_protocol::{ExecutionResourceScope, memory::MemoryScopeKey};
@@ -213,6 +213,8 @@ impl CapabilityProvider for ExternalControlProvider {
             }
             MATTER_CANCEL => {
                 self.require_lead_matter_host()?;
+                crate::matter::cancel_cleanup_flags(&args)
+                    .map_err(|_| CapabilityError("INVALID_ARGUMENTS"))?;
                 Effect::MatterCancel
             }
             MATTER_RESOLVE => {
@@ -402,6 +404,10 @@ impl PreparedEffect for ControlEffect {
         } else {
             ProviderPermission::ProjectControl
         }
+    }
+    fn destructive_review(&self) -> Option<&'static str> {
+        (matches!(self.kind, Effect::MatterCancel) && self.args["force"] == true)
+            .then_some(crate::matter::tools::FORCE_CLEANUP_REVIEW)
     }
     fn requires_scoped_approval(&self) -> bool {
         match self.kind {
@@ -638,24 +644,8 @@ impl ControlEffect {
                     let mut value = service
                         .matter_read(workspace, &args)
                         .map_err(|error| ProjectError::code(error_code(&error)))?;
-                    if let Ok(detail) = service.get(
-                        workspace,
-                        &matter_id,
-                        &DetailPage {
-                            run_limit: Some(3),
-                            activity_limit: Some(1),
-                            ..Default::default()
-                        },
-                    ) {
-                        value["number"] = detail["matter"]["number"].clone();
-                        value["title"] = detail["matter"]["title"].clone();
-                        value["activeRunId"] = detail["matter"]["activeRunId"].clone();
-                        value["latestRun"] = detail["runs"]
-                            .as_array()
-                            .and_then(|runs| runs.first())
-                            .map(summarize_run)
-                            .unwrap_or(Value::Null);
-                    }
+                    // Keep the existing MCP latestRun key without fetching the full detail again.
+                    value["latestRun"] = list_run_summary(value["activeRun"].clone());
                     Ok(value)
                 } else {
                     let matter = self.bound()?;
@@ -821,6 +811,7 @@ pub(super) fn project_control_output(call: &ControlCall, mut output: Value) -> V
                     "lifecycleState",
                     "scope",
                     "deduped",
+                    "worktreeCleanup",
                     "deliveryId",
                     "workspaceId",
                 ],
@@ -962,17 +953,22 @@ fn bounded_json_text(text: &str, budget: usize) -> &str {
     super::clip_utf8_bytes(text, low)
 }
 
-fn summarize_run(run: &Value) -> Value {
-    let runtime = &run["runtimeIdentity"];
-    json!({
-        "sessionId": run["sessionId"],
-        "state": run["state"],
-        "hostStatus": run["hostStatus"],
-        "engine": runtime["manifestId"].as_str().or_else(|| runtime["runRuntimeKind"].as_str()),
-        "model": runtime["model"],
-        "startedAt": run["startedAt"],
-        "endedAt": run["endedAt"],
-    })
+fn list_run_summary(mut summary: Value) -> Value {
+    keep_output_fields(
+        &mut summary,
+        &[
+            "runId",
+            "sessionId",
+            "state",
+            "hostStatus",
+            "engine",
+            "model",
+            "effort",
+            "startedAt",
+            "endedAt",
+        ],
+    );
+    summary
 }
 
 fn summarize_matter_row(service: &MatterService, workspace: &str, row: &Value) -> Value {
@@ -1000,7 +996,7 @@ fn summarize_matter_row(service: &MatterService, workspace: &str, row: &Value) -
         )
     {
         if let Some(run) = detail["runs"].as_array().and_then(|runs| runs.first()) {
-            item["latestRun"] = summarize_run(run);
+            item["latestRun"] = list_run_summary(summarize_run(run));
         }
         if detail["matter"]["latestReportArtifact"].is_object() {
             item["reportReady"] = json!(true);
@@ -1548,6 +1544,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_control_force_cleanup_requires_per_call_approval_below_full_local() {
+        use peer_protocol::LocalAccessLevel;
+
+        let home = tempfile::tempdir().unwrap();
+        let (repo, _) = git_change();
+        let root = repo.path().canonicalize().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host.bind_workspace(&root, Some("Peer")).unwrap();
+        let scope = &workspace.workspace_id;
+        let conversation = profile.agent_conversation_id.as_deref().unwrap();
+        host.ensure_lease(scope).unwrap();
+        let epoch = host.coordination().lease_epoch(scope).unwrap();
+        let supervisor = host.supervisor();
+        let provider = ExternalControlProvider {
+            workspace_id: scope.clone(),
+            conversation_id: conversation.to_owned(),
+            root: root.clone(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            run_id: "force-cleanup-test".into(),
+            is_global: false,
+            steward: None,
+            matter_host: Some(MatterControlHost {
+                supervisor: Arc::clone(host.runner().supervisor()),
+                coordination: Arc::clone(host.coordination()),
+                epoch: epoch.clone(),
+                holds_lease: true,
+                anchors: vec![],
+            }),
+        };
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            crate::verifier::delegated_access(home.path(), scope).unwrap(),
+        );
+        let service = MatterService::new(home.path());
+        let policies = peer_store::PolicyStore::new(home.path());
+        let lease = || host.holds_lease(scope);
+        let cancel = CancellationToken::new();
+        let allowlist = [MATTER_CANCEL.to_owned()];
+
+        for (case, level, force, decision, expected_prompts) in [
+            (
+                "auto-default",
+                LocalAccessLevel::SessionLocal,
+                false,
+                LocalPermissionDecision::Approve,
+                0,
+            ),
+            (
+                "auto-denied",
+                LocalAccessLevel::SessionLocal,
+                true,
+                LocalPermissionDecision::Deny,
+                1,
+            ),
+            (
+                "auto-confirmed",
+                LocalAccessLevel::SessionLocal,
+                true,
+                LocalPermissionDecision::Approve,
+                1,
+            ),
+            (
+                "ask-confirmed",
+                LocalAccessLevel::AskBeforeLocal,
+                true,
+                LocalPermissionDecision::Approve,
+                1,
+            ),
+            (
+                "read-only",
+                LocalAccessLevel::RestrictedLocal,
+                true,
+                LocalPermissionDecision::Approve,
+                0,
+            ),
+            (
+                "full-local",
+                LocalAccessLevel::FullLocal,
+                true,
+                LocalPermissionDecision::Approve,
+                0,
+            ),
+        ] {
+            let policy = policies.read_existing(scope).unwrap();
+            policies
+                .update_existing(scope, policy.revision, level, &crate::now_iso())
+                .unwrap();
+            let opened = service.dispatch_supervised(
+                supervisor,
+                &LiveDispatch {
+                    scope, workspace: &root, conversation_id: conversation, anchors: &[], holds_lease: true,
+                },
+                &json!({"operationId":case,"title":"Managed cleanup","goal":"Test approval.",
+                    "doneMeans":["Approved cleanup recorded."],"specBody":"Cleanup test.","isolation":"worktree"}),
+            ).unwrap();
+            let plan = supervisor
+                .find_plan_by_session(scope, opened["runId"].as_str().unwrap())
+                .unwrap();
+            let worktree = Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
+            std::fs::write(worktree.join("draft"), "uncommitted").unwrap();
+
+            let prompts = Arc::new(Mutex::new(Vec::new()));
+            let mut review = Review {
+                decision,
+                prompts: Arc::clone(&prompts),
+            };
+            let mut executor = runtime
+                .begin_direct_turn_with_providers(
+                    DirectTurnOptions {
+                        workspace_id: scope,
+                        workspace: &root,
+                        conversation_id: conversation,
+                        turn_id: case,
+                        host_epoch: &epoch,
+                        holds_lease: &lease,
+                        allowlist: &allowlist,
+                    },
+                    &mut review,
+                    None,
+                    &cancel,
+                    vec![Box::new(provider.clone())],
+                )
+                .await
+                .unwrap();
+            let result = executor.execute_with_id(case.to_owned(), ModelToolCall {
+                name: "peer_control_matter_cancel".into(),
+                arguments: json!({"matterId":opened["matterId"],"operationId":format!("cancel-{case}"),
+                    "reason":"Discard after review.","cleanupWorktree":true,"force":force}),
+                native_chat: None,
+            }).await.unwrap();
+            executor.finish().await.unwrap();
+            assert_eq!(
+                prompts.lock().unwrap().len(),
+                expected_prompts,
+                "{case}: {}",
+                result.result
+            );
+            if expected_prompts == 1 {
+                let prompt = prompts.lock().unwrap()[0].to_string();
+                assert!(
+                    prompt.contains("discard its uncommitted changes"),
+                    "{prompt}"
+                );
+            }
+            match case {
+                "read-only" | "auto-denied" => {
+                    assert!(result.result["error"].is_object(), "{}", result.result);
+                    assert!(worktree.join("draft").is_file());
+                }
+                "auto-default" => {
+                    assert_eq!(
+                        result.result["output"]["worktreeCleanup"]["reason"], "dirty_worktree",
+                        "{}",
+                        result.result
+                    );
+                    assert!(worktree.join("draft").is_file());
+                }
+                _ => {
+                    assert_eq!(
+                        result.result["output"]["worktreeCleanup"]["cleaned"], true,
+                        "{}",
+                        result.result
+                    );
+                    assert!(
+                        result.result["evidence"]["permissionGrantId"].is_string(),
+                        "{}",
+                        result.result
+                    );
+                    assert!(!worktree.exists());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn external_control_mcp_http_loopback_end_to_end_matter_lifecycle() {
         use peer_protocol::{LocalAccessLevel, runtime_manifest::RuntimePermissionLevel};
         use peer_runtime::control_mcp::{
@@ -1654,6 +1826,22 @@ mod tests {
                 )
                 .unwrap();
         }
+        service.matter_post(
+            &ws_a.workspace_id,
+            &json!({"matterId":long_id,"operationId":"op-list-needs-you","kind":"needs_you","body":"Review the pages."}),
+            "parent_bot",
+        ).unwrap();
+        let closed = service.matter_dispatch(
+            &ws_a.workspace_id,
+            &json!({"operationId":"op-closed-a","title":"Closed","goal":"Check list timestamps.",
+                "doneMeans":["Closed."],"specBody":"Closed spec.\n"}),
+        ).unwrap();
+        let closed_id = closed["matterId"].as_str().unwrap();
+        service.matter_resolve(
+            &ws_a.workspace_id,
+            &json!({"matterId":closed_id,"operationId":"op-list-cancel","expectedRevision":closed["revision"],
+                "outcome":"cancelled","summary":"Close for the list."}),
+        ).unwrap();
         let workspace_file = "Workspace text line.\n".repeat(500);
         std::fs::write(repo_a.path().join("large-read.txt"), &workspace_file).unwrap();
 
@@ -1903,7 +2091,7 @@ mod tests {
                 // 3. matter_list (read-only: 0 prompts under AskBeforeLocal).
                 let list_resp = mcp_rpc(
                     "tools/call",
-                    json!({"name": "matter_list", "arguments": {}}),
+                    json!({"name": "matter_list", "arguments": {"include_closed":true}}),
                 )
                 .await;
                 let list_env = parse_tool_payload(&list_resp);
@@ -1920,6 +2108,20 @@ mod tests {
                         .any(|row| row["matterId"] == ready_id),
                     "matter_list should include seeded matter: {list_env:?}"
                 );
+
+                for group in ["needsYou", "active", "closed"] {
+                    let rows = list_out[group].as_array().unwrap();
+                    assert!(!rows.is_empty(), "{group}: {list_out}");
+                    for row in rows {
+                        let at = row["updatedAt"].as_str().unwrap();
+                        assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok());
+                        let detail = service.get(&ws_a.workspace_id, row["matterId"].as_str().unwrap(), &DetailPage::default()).unwrap();
+                        assert_eq!(row["updatedAt"], detail["matter"]["updatedAt"]);
+                        for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
+                            assert!(row["latestRun"].get(field).is_none(), "{row}");
+                        }
+                    }
+                }
 
                 // 4. matter_read by shorthand "#1" and cross-workspace isolation check (still 0 prompts).
                 for address in ["1", "#1", ready_id.as_str()] {
@@ -2025,6 +2227,36 @@ mod tests {
                 let new_matter_id = dispatch_out["matterId"].as_str().unwrap().to_owned();
                 let new_run_id = dispatch_out["runId"].as_str().unwrap().to_owned();
                 assert!(!new_run_id.is_empty());
+
+                // Install a frozen identity without launching an external process.
+                peer_store::matter::MatterStore::new(home.path()).write(
+                    &ws_a.workspace_id,
+                    |tx| {
+                        let mut run = tx.run(&new_matter_id, &new_run_id, 0)?;
+                        run["runtimeIdentity"] = json!({
+                            "manifestId":"codex", "model":"test-model", "effort":"high",
+                            "launchSpec":{"prompt":"x".repeat(2500)},
+                        });
+                        tx.link_run(&new_matter_id, &new_run_id, 0, &run)
+                    },
+                ).unwrap();
+                let compact = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
+                    "matter_id":new_matter_id,"after_seq":0,"limit":1}})).await;
+                let compact = parse_tool_payload(&compact)["output"].clone();
+                let detail = service.get(&ws_a.workspace_id, &new_matter_id, &DetailPage::default()).unwrap();
+                let run = &detail["runs"][0];
+                let projected = &compact["activeRun"];
+                assert_eq!(projected["runId"], new_run_id);
+                assert_eq!(projected["sessionId"], new_run_id);
+                assert_eq!(projected["state"], run["state"]);
+                assert_eq!(projected["engine"], run["runtimeIdentity"]["manifestId"]);
+                assert_eq!(projected["model"], run["runtimeIdentity"]["model"]);
+                assert_eq!(projected["effort"], run["runtimeIdentity"]["effort"]);
+                assert!(run["runtimeIdentity"].is_object(), "{run}");
+                for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
+                    assert!(projected.get(field).is_none(), "{projected}");
+                }
+                assert!(compact.to_string().len() < 2048, "{compact}");
 
                 // 6. matter_post (revision_request) to the dispatched Matter by shorthand "2" (prompt #2).
                 let post_resp = mcp_rpc(
@@ -2222,6 +2454,10 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .to_owned();
+                let live_run_id = parse_tool_payload(&live_dispatch)["output"]["runId"].as_str().unwrap().to_owned();
+                let plan = host.supervisor().find_plan_by_session(&ws_a.workspace_id, &live_run_id).unwrap();
+                let tree = Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
+                std::fs::write(tree.join("draft"), "discard me").unwrap();
                 let first_cancel = mcp_rpc(
                     "tools/call",
                     json!({
@@ -2230,7 +2466,8 @@ mod tests {
                             "matter_id": live_matter_id,
                             "operation_id": "op-mcp-cancel-direct-active",
                             "reason": "Abort live run and close matter.",
-                            "scope": "matter"
+                            "scope": "matter",
+                            "cleanup_worktree": true
                         }
                     }),
                 )
@@ -2240,6 +2477,9 @@ mod tests {
                 assert_eq!(first_env["output"]["deduped"], false, "{first_env:?}");
                 assert_eq!(first_env["output"]["status"], "cancelled", "{first_env:?}");
                 assert_eq!(first_env["output"]["scope"], "matter", "{first_env:?}");
+
+                assert_eq!(first_env["output"]["worktreeCleanup"]["reason"], "dirty_worktree", "{first_env:?}");
+                assert!(tree.join("draft").is_file());
 
                 let read_cancelled = mcp_rpc(
                     "tools/call",
@@ -2269,7 +2509,8 @@ mod tests {
                             "matter_id": live_matter_id,
                             "operation_id": "op-mcp-cancel-direct-active",
                             "reason": "Abort live run and close matter.",
-                            "scope": "matter"
+                            "scope": "matter",
+                            "cleanup_worktree": true
                         }
                     }),
                 )
@@ -2289,7 +2530,8 @@ mod tests {
                             "matter_id": live_matter_id,
                             "operation_id": "op-mcp-cancel-direct-active",
                             "reason": "Different reason.",
-                            "scope": "matter"
+                            "scope": "matter",
+                            "cleanup_worktree": true
                         }
                     }),
                 )
@@ -2297,6 +2539,16 @@ mod tests {
                 let conflict_env = parse_tool_payload(&conflict_cancel);
                 assert_eq!(conflict_env["ok"], false, "{conflict_env:?}");
                 assert_eq!(conflict_env["error"], "OPERATION_CONFLICT", "{conflict_env:?}");
+                let force = mcp_rpc("tools/call", json!({"name":"matter_cancel","arguments":{
+                    "matter_id":live_matter_id, "operation_id":"op-mcp-force-cleanup", "reason":"Discard approved.",
+                    "cleanup_worktree":true, "force":true,
+                }})).await;
+                let force = parse_tool_payload(&force);
+                assert_eq!(force["output"]["worktreeCleanup"], json!({"cleaned":true,"forced":true}), "{force}");
+                assert!(force["evidenceRef"].is_string(), "{force}");
+                assert!(!tree.exists());
+                assert_eq!(std::fs::read_to_string(repo_a_root.join("note.txt")).unwrap(), "one\ntwo\n");
+
             })
             .await;
         full_executor.finish().await.unwrap();

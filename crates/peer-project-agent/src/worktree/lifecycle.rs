@@ -24,6 +24,15 @@ pub(crate) struct DeliverySnapshot {
 pub(crate) struct CleanupIntent {
     pub task_head: String,
     pub discard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_target: Option<ForceCleanupTarget>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ForceCleanupTarget {
+    plan_id: String,
+    directory_identity: Option<String>,
 }
 
 fn status(path: &Path, include_ignored: bool) -> Result<bool, ProjectError> {
@@ -430,7 +439,88 @@ impl GoalWorktreeAdapter {
         if !clean(&handle.worktree_path, true)? {
             return Ok(None);
         }
-        Ok(branch_tip(handle).map(|task_head| CleanupIntent { task_head, discard }))
+        Ok(branch_tip(handle).map(|task_head| CleanupIntent {
+            task_head,
+            discard,
+            force_target: None,
+        }))
+    }
+
+    pub(crate) fn check_matter_cleanup_path(
+        &self,
+        handle: &WorktreeHandle,
+        plan_id: &str,
+    ) -> Result<(), ProjectError> {
+        let rejected = || ProjectError::code("UNSAFE_WORKTREE_PATH");
+        let home = self.data_home.canonicalize().map_err(|_| rejected())?;
+        let expected = self.worktree_dir(plan_id);
+        let relative = expected
+            .strip_prefix(&self.data_home)
+            .map_err(|_| rejected())?;
+        let tree = home.join(relative);
+        let repository = handle
+            .repository_root
+            .canonicalize()
+            .map_err(|_| rejected())?;
+        let workspace = handle
+            .workspace_path
+            .canonicalize()
+            .map_err(|_| rejected())?;
+        if tree != handle.worktree_path
+            || repository.starts_with(&tree)
+            || workspace.starts_with(&tree)
+            || !handle
+                .branch
+                .starts_with(&format!("{}/task/", self.branch_prefix))
+            || handle.branch == handle.target_branch
+        {
+            return Err(rejected());
+        }
+        let mut path = home;
+        for component in relative.components() {
+            path.push(component);
+            if absent(&path)? {
+                return Ok(());
+            }
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+                || path.canonicalize().ok().as_ref() != Some(&path)
+            {
+                return Err(rejected());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plan_matter_force_cleanup(
+        &self,
+        handle: &WorktreeHandle,
+        plan_id: &str,
+        recorded_identity: Option<&str>,
+    ) -> Result<CleanupIntent, ProjectError> {
+        self.check_matter_cleanup_path(handle, plan_id)?;
+        let task_head =
+            branch_tip(handle).ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+        let common = Self::canonical_common(handle)?;
+        let directory_identity =
+            peer_store::matter::matter_directory_identity(&handle.worktree_path);
+        if registered_tree(handle)? {
+            if !absent(&handle.worktree_path)? && !verify_handle_for_cleanup(handle, &common) {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+        } else if !absent(&handle.worktree_path)? {
+            if recorded_identity.is_none() || directory_identity.as_deref() != recorded_identity {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+            check_orphaned_worktree(handle, &common)?;
+        }
+        Ok(CleanupIntent {
+            task_head,
+            discard: true,
+            force_target: Some(ForceCleanupTarget {
+                plan_id: plan_id.to_owned(),
+                directory_identity,
+            }),
+        })
     }
 
     pub(crate) fn cleanup(
@@ -438,39 +528,92 @@ impl GoalWorktreeAdapter {
         handle: &WorktreeHandle,
         intent: &CleanupIntent,
     ) -> Result<bool, ProjectError> {
-        if branch_tip(handle).as_ref() != Some(&intent.task_head) {
-            return Err(ProjectError::code("worktree_identity_mismatch"));
-        }
         let missing = absent(&handle.worktree_path)?;
+        if let Some(target) = &intent.force_target {
+            self.check_matter_cleanup_path(handle, &target.plan_id)?;
+            if !missing
+                && (target.directory_identity.is_none()
+                    || peer_store::matter::matter_directory_identity(&handle.worktree_path)
+                        != target.directory_identity)
+            {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+        }
         let registered = registered_tree(handle)?;
         if missing && !registered {
             return Ok(true);
         }
-        if !registered {
-            return Err(ProjectError::code(
-                "worktree_cleanup_reconciliation_required",
-            ));
+        if branch_tip(handle).as_ref() != Some(&intent.task_head) {
+            return Err(ProjectError::code("worktree_identity_mismatch"));
         }
-        if !missing {
-            let common = Self::canonical_common(handle)?;
-            if !verify_worktree(
-                &handle.worktree_path,
-                &handle.repository_root,
-                &common,
-                &handle.branch,
-                &handle.baseline_commit,
-            ) || !clean(&handle.worktree_path, true)?
-            {
-                return Ok(false);
+        let force = intent.force_target.is_some();
+        let common = Self::canonical_common(handle)?;
+        if !registered {
+            if !force {
+                return Err(ProjectError::code(
+                    "worktree_cleanup_reconciliation_required",
+                ));
             }
+            check_orphaned_worktree(handle, &common)?;
+            fs::remove_dir_all(&handle.worktree_path)
+                .map_err(|_| ProjectError::code("worktree_remove_failed"))?;
+            // An orphan can still have a useful branch with its own commits.
+            // Git also refuses to delete a branch checked out elsewhere.
+            if intent.task_head == handle.baseline_commit {
+                let _ = safe_git(
+                    &handle.repository_root,
+                    &["branch", "-d", "--", &handle.branch],
+                );
+            }
+            return Ok(absent(&handle.worktree_path)? && !registered_tree(handle)?);
+        }
+        if !missing
+            && (!verify_handle_for_cleanup(handle, &common)
+                || !force && !clean(&handle.worktree_path, true)?)
+        {
+            return Ok(false);
         }
         let path = git_path_arg(&handle.worktree_path)
             .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
         // Targeted remove also handles a missing checkout with intact Git
         // registration. Repository-wide prune could remove unrelated entries.
-        safe_git(&handle.repository_root, &["worktree", "remove", &path])?;
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.extend(["--", &path]);
+        safe_git(&handle.repository_root, &args)?;
         Ok(absent(&handle.worktree_path)? && !registered_tree(handle)?)
     }
+}
+
+fn verify_handle_for_cleanup(handle: &WorktreeHandle, common: &Path) -> bool {
+    verify_worktree(
+        &handle.worktree_path,
+        &handle.repository_root,
+        common,
+        &handle.branch,
+        &handle.baseline_commit,
+    )
+}
+
+fn check_orphaned_worktree(handle: &WorktreeHandle, common: &Path) -> Result<(), ProjectError> {
+    let rejected = || ProjectError::code("UNSAFE_WORKTREE_PATH");
+    let marker = handle.worktree_path.join(".git");
+    if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() <= 8192) {
+        return Err(rejected());
+    }
+    let content = fs::read_to_string(&marker).map_err(|_| rejected())?;
+    let gitdir = content
+        .trim()
+        .strip_prefix("gitdir: ")
+        .map(Path::new)
+        .ok_or_else(rejected)?;
+    let registrations = common.join("worktrees");
+    if gitdir.parent() != Some(registrations.as_path()) || !absent(gitdir)? {
+        return Err(rejected());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

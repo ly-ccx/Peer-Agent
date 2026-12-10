@@ -59,7 +59,7 @@ pub const BROWSER_CAPABILITIES: [&str; 9] = [
 /// Routine tools stay here because a Bot must be able to schedule work on the
 /// first turn, and ADR 152 checks that those six tools are already projected.
 /// Older Matter, unbound session, browser, and cross-bot tools are packs.
-pub const CORE_CAPABILITIES: [&str; 27] = [
+pub const CORE_CAPABILITIES: [&str; 28] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
@@ -86,6 +86,7 @@ pub const CORE_CAPABILITIES: [&str; 27] = [
     "local.matter.matter_read",
     "local.matter.matter_post",
     "local.matter.matter_resolve",
+    crate::matter::tools::CANCEL_CAPABILITY,
     "local.matter.handoff_run",
 ];
 
@@ -529,7 +530,7 @@ mod tests {
         // The previous default was CORE (46) plus the worker ceiling remainder (15) = 61,
         // including nine browser tools. Routines stay resident (ADR 152 first-turn calls).
         let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
-        assert_eq!(CORE_CAPABILITIES.len(), 27);
+        assert_eq!(CORE_CAPABILITIES.len(), 28);
         assert_eq!(allow.len(), 33, "{allow:?}");
         for gone in [
             "local.delegation.spawn_session",

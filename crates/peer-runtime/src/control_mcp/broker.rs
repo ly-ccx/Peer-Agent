@@ -176,6 +176,7 @@ pub(crate) fn control_model_call(
             scope,
             expected_revision,
             cleanup_worktree,
+            force,
         } => {
             let mut arguments = json!({
                 "matterId": matter_id,
@@ -183,6 +184,7 @@ pub(crate) fn control_model_call(
                 "reason": reason,
                 "scope": scope,
                 "cleanupWorktree": cleanup_worktree,
+                "force": force,
             });
             if let Some(expected_revision) = expected_revision {
                 arguments["expectedRevision"] = json!(expected_revision);

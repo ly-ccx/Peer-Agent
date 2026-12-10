@@ -41,6 +41,12 @@ struct WorktreeOperation {
     verified_receipt: Option<Value>,
 }
 
+struct MatterCleanup<'a> {
+    matter_id: &'a str,
+    force: bool,
+    directory_identity: Option<&'a str>,
+}
+
 fn operation_generation(plan: &Value) -> Value {
     json!([
         plan["delegationOrigin"]["executionGeneration"],
@@ -431,6 +437,39 @@ impl SessionSupervisor {
         holds_lease: bool,
         discard: bool,
     ) -> Result<bool, ProjectError> {
+        self.cleanup_bound_worktree(workspace_id, session_id, holds_lease, discard, None)
+    }
+
+    pub(crate) fn cleanup_matter_worktree(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        matter_id: &str,
+        holds_lease: bool,
+        force: bool,
+        directory_identity: Option<&str>,
+    ) -> Result<bool, ProjectError> {
+        self.cleanup_bound_worktree(
+            workspace_id,
+            session_id,
+            holds_lease,
+            true,
+            Some(MatterCleanup {
+                matter_id,
+                force,
+                directory_identity,
+            }),
+        )
+    }
+
+    fn cleanup_bound_worktree(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        holds_lease: bool,
+        discard: bool,
+        matter: Option<MatterCleanup<'_>>,
+    ) -> Result<bool, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -438,7 +477,13 @@ impl SessionSupervisor {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        if discard && worktree_write_reconciliation_pending(&plan) {
+        if let Some(target) = &matter
+            && (plan["delegationOrigin"]["matterId"] != target.matter_id
+                || plan["delegationOrigin"]["workspaceId"] != workspace_id)
+        {
+            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        }
+        if matter.is_none() && discard && worktree_write_reconciliation_pending(&plan) {
             self.reconcile_interrupted_write(&mut plan, true)?;
         }
         if !plan["worktreeOperation"].is_null() || self.paused_or_unknown_write(&plan)? {
@@ -456,18 +501,40 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("worktree_cleanup_not_admitted"));
         }
-        let Some(handle) = self.worktree_handle_from_plan(&plan, true)? else {
+        let Some(handle) = self.worktree_handle_from_plan(&plan, matter.is_none())? else {
             return Ok(false);
         };
+        let binding = &plan["deliveryBinding"];
+        if matter.as_ref().is_some_and(|target| target.force)
+            && (binding["executionRoot"] != binding["worktreePath"]
+                || binding["repoRoot"] != binding["targetWorkspacePath"]
+                || binding["taskBranch"] != binding["branch"]
+                || binding["baseSha"] != binding["baselineCommit"])
+        {
+            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        }
         let common = GoalWorktreeAdapter::canonical_common(&handle)?;
         let _common = self.worktrees.common_lock(&common)?;
         if self.other_pending_operation(&plan, &common) {
             return Err(ProjectError::code("worktree_resource_busy"));
         }
-        let cleanup = self
-            .worktrees
-            .plan_cleanup(&handle, discard)?
-            .ok_or_else(|| ProjectError::code("worktree_cleanup_dirty"))?;
+        let plan_id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        if matter.is_some() {
+            self.worktrees.check_matter_cleanup_path(&handle, plan_id)?;
+        }
+        let cleanup = if let Some(target) = matter.as_ref().filter(|target| target.force) {
+            self.worktrees
+                .plan_matter_force_cleanup(&handle, plan_id, target.directory_identity)?
+        } else {
+            if matter.is_some() && !worktree::verify_binding(&plan["deliveryBinding"]) {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+            self.worktrees
+                .plan_cleanup(&handle, discard)?
+                .ok_or_else(|| ProjectError::code("worktree_cleanup_dirty"))?
+        };
         let changed_files = self.worktrees.changed_files(&handle);
         self.begin_worktree_operation(
             &mut plan,
@@ -515,10 +582,13 @@ impl SessionSupervisor {
                 "worktree_cleanup_reconciliation_required",
             ));
         }
-        let receipt = json!({
+        let mut receipt = json!({
             "status":"cleaned", "discarded":cleanup.discard, "taskHead":cleanup.task_head,
             "changedFiles":changed_files, "updatedAt":now_iso(),
         });
+        if cleanup.force_target.is_some() {
+            receipt["forced"] = json!(true);
+        }
         plan["worktreeCleanup"] = receipt.clone();
         self.finish_worktree_operation(plan, &receipt)?;
         Ok(true)

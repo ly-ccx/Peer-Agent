@@ -322,7 +322,8 @@ impl ControlTool {
                     "reason":{"type":"string","maxLength":2000},
                     "scope":{"type":"string","enum":["matter","run_only"],"description":"'matter' (default) stops active Run and cancels the Matter; 'run_only' stops only the active Run."},
                     "expected_revision":{"type":"integer","minimum":1},
-                    "cleanup_worktree":{"type":"boolean"}
+                    "cleanup_worktree":{"type":"boolean"},
+                    "force":{"type":"boolean","default":false,"description":"When cleanup_worktree is true, force-remove a dirty managed worktree and discard uncommitted changes inside it. Only pass true after explicit user confirmation."}
                 }),
                 json!(["matter_id", "operation_id", "reason"]),
             ),
@@ -468,6 +469,7 @@ pub enum ControlCall {
         scope: String,
         expected_revision: Option<u64>,
         cleanup_worktree: bool,
+        force: bool,
     },
     MatterResolve {
         matter_id: String,
@@ -1107,6 +1109,7 @@ pub(super) fn call(
                     "scope",
                     "expected_revision",
                     "cleanup_worktree",
+                    "force",
                 ],
             )?;
             let matter_id = direct_matter_id(scope, &input)?;
@@ -1133,6 +1136,14 @@ pub(super) fn call(
                 Some(Value::Bool(flag)) => *flag,
                 Some(_) => return Err(ControlError::InvalidArguments),
             };
+            let force = match input.get("force") {
+                None => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            if force && (!cleanup_worktree || cancel_scope != "matter") {
+                return Err(ControlError::InvalidArguments);
+            }
             ControlCall::MatterCancel {
                 matter_id,
                 operation_id,
@@ -1140,6 +1151,7 @@ pub(super) fn call(
                 scope: cancel_scope,
                 expected_revision,
                 cleanup_worktree,
+                force,
             }
         }
         ControlTool::MatterResolve => {
@@ -1579,6 +1591,28 @@ mod host_binding {
             ),
             Ok(ControlCall::MatterCancel { matter_id, scope, .. }) if matter_id == "4" && scope == "run_only"
         ));
+        let mut cancellation = json!({"matter_id":"4","operation_id":"force","reason":"Discard"});
+        cancellation["force"] = json!(true);
+        assert!(matches!(
+            call(ControlTool::MatterCancel, &direct, cancellation.clone()),
+            Err(ControlError::InvalidArguments)
+        ));
+        cancellation["cleanup_worktree"] = json!(true);
+        assert!(matches!(
+            call(ControlTool::MatterCancel, &direct, cancellation.clone()),
+            Ok(ControlCall::MatterCancel {
+                force: true,
+                cleanup_worktree: true,
+                ..
+            })
+        ));
+        for invalid in [json!(null), json!("true"), json!(1)] {
+            cancellation["force"] = invalid;
+            assert!(matches!(
+                call(ControlTool::MatterCancel, &direct, cancellation.clone()),
+                Err(ControlError::InvalidArguments)
+            ));
+        }
         assert!(matches!(
             call(
                 ControlTool::MatterResolve,

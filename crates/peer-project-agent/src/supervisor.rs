@@ -911,7 +911,7 @@ fn plan_approval_required(policy: &str, read_only: bool) -> bool {
     }
 }
 
-fn derive_session_status(plan: &Value) -> String {
+pub(crate) fn derive_session_status(plan: &Value) -> String {
     let origin = &plan["delegationOrigin"];
     let runner = &plan["runner"];
     let superseded = origin["supersededBy"]
