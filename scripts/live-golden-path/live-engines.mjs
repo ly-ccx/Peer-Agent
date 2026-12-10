@@ -15,6 +15,7 @@ const engines = [
   { cli: 'agy', manifestId: 'antigravity_acp', kind: 'acp' },
   { cli: 'claude', manifestId: 'claude_code', kind: 'claude_code' },
   { cli: 'cursor-agent', manifestId: 'cursor_agent', kind: 'acp' },
+  { cli: 'opencode', manifestId: 'opencode', kind: 'acp' },
 ];
 
 const realTurnBudget = 100_000;
@@ -129,17 +130,19 @@ async function score(candidate, id, verify) {
 
 async function exercise(context, spec, probe, report) {
   const { box, project, restart } = context;
-  const model = candidates(probe).find(row => row.id === 'gpt-6.2-sol') ?? candidates(probe)[0];
-  assert.ok(model, 'The real catalog has no vision model with a declared reasoning effort');
+  const visionModels = candidates(probe);
+  const model = visionModels.find(row => row.id === 'gpt-6.2-sol') ?? visionModels[0] ?? probe.routingModels[0];
+  assert.ok(model, 'The admitted CLI has no model for a live turn');
   const choices = model.reasoningEffortLevels;
   const selected = binding({ ...spec, instanceId: probe.instanceId, model: model.id,
-    effort: choices.includes('low') ? 'low' : choices[0] });
-  const alternate = candidates(probe).find(row => row.id !== model.id);
+    effort: choices.includes('low') ? 'low' : choices[0] ?? null });
+  const alternate = visionModels.find(row => row.id !== model.id);
   const first = alternate ? { ...selected, model: alternate.id, effort: alternate.reasoningEffortLevels.at(-1) }
     : { ...selected, effort: choices.find(value => value !== selected.effort) };
   report.model = selected.model;
   report.effort = selected.effort;
   await score(report, 'Live-1', async () => {
+    assert.ok(visionModels.length, 'The real catalog has no vision model with a declared reasoning effort');
     assert.ok(first.effort && first.effort !== selected.effort || first.model !== selected.model);
     await project.select(first);
     const start = await project.run('Reply with exactly PEER_REAL_3187. Use no tools.', {}, realTurnBudget);
