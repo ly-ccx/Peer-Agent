@@ -75,8 +75,14 @@ export interface BotChatCard {
 
 export { agentFailurePresentation } from './recoveryPresentation.ts';
 
+export interface RuntimeContextUsage {
+  readonly used: number;
+  readonly size?: number;
+}
+
 export interface BotChatMeta {
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
+  readonly runtimeContextUsage?: RuntimeContextUsage;
   readonly workId?: string;
   readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number; readonly outcome?: 'yielded' | 'stopped' | 'error' };
   readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
@@ -743,6 +749,15 @@ function readMemoryRefs(value: unknown): MemoryRef[] {
     typeof ref?.id === 'string' && isMemoryScopeKey(ref.scopeKey) && isMemoryRevision(ref.revision)) : [];
 }
 
+function readRuntimeContextUsage(value: unknown): RuntimeContextUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const used = typeof record.used === 'number' && Number.isFinite(record.used) && record.used > 0 ? record.used : undefined;
+  const size = typeof record.size === 'number' && Number.isFinite(record.size) && record.size > 0 ? record.size : undefined;
+  if (used === undefined) return undefined;
+  return size !== undefined ? { used, size } : { used };
+}
+
 function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const hasMeta = raw.meta !== null && typeof raw.meta === 'object' && !Array.isArray(raw.meta);
   const record = hasMeta ? raw.meta as Record<string, unknown> : {};
@@ -757,9 +772,11 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const modelLabel = readString(record.modelLabel) || readString(raw.modelLabel);
   const modelId = readString(record.modelId) || readString(raw.modelId);
   const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity ?? raw.runtimeIdentity);
-  if (!runtimeIdentity && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
+  const runtimeContextUsage = readRuntimeContextUsage(record.runtimeContextUsage);
+  if (!runtimeIdentity && !runtimeContextUsage && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
+    ...(runtimeContextUsage ? { runtimeContextUsage } : {}),
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
     ...(startedAt || durationMs !== undefined || outcome ? { diagnosticTiming: {

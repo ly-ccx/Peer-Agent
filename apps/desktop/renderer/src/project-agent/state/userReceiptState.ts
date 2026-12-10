@@ -17,6 +17,7 @@ export function rejectionLabelKey(code?: string): TranslationKey {
   if (code === 'RESOURCE_FEEDBACK_RECIPIENT_CHANGED'
     || code === 'INVALID_RESOURCE_FEEDBACK'
     || code === 'RESOURCE_FEEDBACK_ATTACHMENT_LIMIT'
+    || code === 'RESOURCE_FEEDBACK_SOURCE_CHANGED'
     || code === 'INTERACTIVE_FEEDBACK_UNAVAILABLE') {
     return 'projectAgent.chat.inputRejectedResourceFeedback';
   }
@@ -26,6 +27,42 @@ export function rejectionLabelKey(code?: string): TranslationKey {
   if (code === 'CONVERSATION_ATTACHMENT_TOO_LARGE') return 'projectAgent.chat.inputRejectedAttachmentTooLarge';
   if (code === 'CONVERSATION_ATTACHMENT_UNSUPPORTED' || code === 'RUNTIME_ATTACHMENT_UNSUPPORTED') {
     return 'projectAgent.chat.inputRejectedAttachmentUnsupported';
+  }
+  if (code === 'RUNTIME_BINDING_REJECTED'
+    || code === 'RUNTIME_ADMISSION_BLOCKED'
+    || code === 'CONVERSATION_RUNTIME_UNAVAILABLE'
+    || code === 'CONVERSATION_RUNTIME_REJECTED'
+    || code === 'invalid_runtime_binding') {
+    return 'projectAgent.chat.inputRejectedRuntimeUnavailable';
+  }
+  if (code === 'CONVERSATION_LEGACY_READONLY' || code === 'CONVERSATION_HANDED_OFF_READONLY') {
+    return 'projectAgent.chat.inputRejectedReadonly';
+  }
+  if (code === 'CONVERSATION_RUNTIME_LOCKED'
+    || code === 'INPUT_THREAD_CONFLICT'
+    || code === 'input_runtime_conflict'
+    || code === 'runtime_scope_mismatch'
+    || code === 'INVALID_INPUT_ID') {
+    return 'projectAgent.chat.inputRejectedConflict';
+  }
+  if (code === 'EMPTY_INPUT') return 'projectAgent.chat.inputRejectedEmpty';
+  if (code === 'INPUT_TOO_LARGE') return 'projectAgent.chat.inputRejectedTooLarge';
+  if (code === 'ATTACHMENT_LIMIT' || code === 'INVALID_ATTACHMENT') {
+    return 'projectAgent.chat.inputRejectedAttachmentInvalid';
+  }
+  if (code === 'MATTER_RUN_UNAVAILABLE'
+    || code === 'MATTER_UNAVAILABLE'
+    || code === 'MATTER_NOT_AVAILABLE'
+    || code === 'MATTER_ERASURE_PENDING'
+    || code === 'MATTER_SCHEMA_UNSUPPORTED'
+    || code === 'MATTER_CLOSING_BLOCKED'
+    || code === 'MATTER_THREAD_CONFLICT') {
+    return 'projectAgent.chat.inputRejectedMatterUnavailable';
+  }
+  if (code === 'BROWSER_SELECTION_REQUIRED'
+    || code === 'BROWSER_ATTACH_SCOPE_CHANGED'
+    || code === 'BROWSER_ATTACH_SELECTION_EXPIRED') {
+    return 'projectAgent.chat.inputRejectedBrowserSelection';
   }
   return 'projectAgent.chat.inputRejected';
 }

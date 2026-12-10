@@ -98,6 +98,7 @@ export function stitchReplyTraces(rows: readonly TraceRow[], now: number, worksp
     cursor = Math.max(shiftedEnd, partEnd, cursor ?? 0);
   });
   const phase = [...parts].reverse().find(part => part.trace.phase)?.trace.phase;
+  const contextUsage = [...parts].reverse().find(part => part.trace.contextUsage)?.trace.contextUsage;
   const summed = parts.reduce((sum, part) => sum + (part.trace.total ?? 0), 0);
   const spanned = origin !== undefined && cursor !== undefined ? Math.max(cursor - origin, 0) : summed;
   return {
@@ -105,6 +106,7 @@ export function stitchReplyTraces(rows: readonly TraceRow[], now: number, worksp
       steps, started: origin, total: Math.max(spanned, summed), phase, failures, toolCount,
       ...(hasToolTime ? { toolTime } : {}),
       ...(hasModelTime ? { modelTime } : {}),
+      ...(contextUsage ? { contextUsage } : {}),
     },
     marks,
   };

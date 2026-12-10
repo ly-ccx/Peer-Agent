@@ -56,8 +56,34 @@ function isAuthFact(facts: ProjectAgentFailureFacts): boolean {
     || facts.providerCode === 'invalid_api_key';
 }
 
+const EXTERNAL_ERROR_CODE_MAP: Readonly<Record<string, ProjectRecoveryFailureKind>> = {
+  codex_unauthorized: 'authentication',
+  claude_unauthorized: 'authentication',
+  runtime_acp_auth_required: 'authentication',
+  codex_usage_limit: 'budget_exhausted',
+  claude_usage_limit: 'budget_exhausted',
+  codex_rate_limit: 'rate_limited',
+  claude_rate_limit: 'rate_limited',
+  runtime_turn_timeout: 'response_headers_timeout',
+  runtime_protocol_timeout: 'response_headers_timeout',
+  runtime_acp_transport_unavailable: 'network',
+  runtime_disconnected: 'network',
+  runtime_model_unavailable: 'configuration',
+  frozen_runtime_unavailable: 'configuration',
+  runtime_attempt_effect_unknown: 'execution_outcome_unknown',
+};
+
+function classifyExternalErrorCode(code: string | undefined): { kind: ProjectRecoveryFailureKind; retryable: boolean } | undefined {
+  if (!code) return undefined;
+  const kind = EXTERNAL_ERROR_CODE_MAP[code];
+  return kind ? { kind, retryable: RECOVERABLE.has(kind) } : undefined;
+}
+
 function classifyFacts(facts: ProjectAgentFailureFacts | undefined): { kind: ProjectRecoveryFailureKind; retryable: boolean } | undefined {
-  if (!facts || isAuthFact(facts) || isUsageFact(facts)) return undefined;
+  if (!facts) return undefined;
+  const external = classifyExternalErrorCode(facts.errorCode);
+  if (external) return external;
+  if (isAuthFact(facts) || isUsageFact(facts)) return undefined;
   if (facts.httpStatus === 400 || facts.httpStatus === 422 || facts.errorCode === 'model_request_invalid') {
     return { kind: 'invalid_request', retryable: false };
   }
@@ -73,6 +99,9 @@ export function classifyProjectAgentFailure(reason: unknown, detail?: unknown, f
   const fromFacts = classifyFacts(facts);
   if (fromFacts) return fromFacts;
   const code = diagnosticCode(reason);
+  const directCode = code.match(/^([a-z][a-z0-9_]+)(?:\s*[:\[]|\s|$)/)?.[1];
+  const externalFromReason = classifyExternalErrorCode(directCode);
+  if (externalFromReason) return externalFromReason;
   let kind: ProjectRecoveryFailureKind = 'fatal';
   if (/^(agent_tool_budget_exhausted|agent_loop_exhausted|work_budget_limited)(?:\s*:|$)/.test(code)) kind = 'budget_exhausted';
   else if (/^(execution_outcome_unknown|checkpoint_persistence_failed)(?:\s*:|$)/.test(code)) kind = 'execution_outcome_unknown';

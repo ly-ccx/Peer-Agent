@@ -11,7 +11,7 @@ import type { ConversationDisplayRow } from '../state/botConversationState';
 import { isActivityRunning } from '../state/botActivityState';
 import { replyActivityLabel } from '../state/replyActivityLabel';
 import { stitchReplyTraces, type ReplyTraceMark } from '../state/continuousReplyTrace';
-import { traceDuration, traceHasOffsets, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
+import { formatContextUsage, traceDuration, traceHasOffsets, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
 import '../styles/bot-process.css';
 import '../styles/bot-reply-trace.css';
 
@@ -49,7 +49,7 @@ export function BotProcess({ row, segments, earlier = false, onLoadEarlier, botN
   const now = useTraceClock(running);
   const stitched = useMemo(() => stitchReplyTraces(source, now, workspacePath), [source, now, workspacePath]);
   const trace = stitched.trace;
-  const hasProcess = running || trace.steps.length > 0 || Boolean(trace.phase);
+  const hasProcess = running || trace.steps.length > 0 || Boolean(trace.phase) || trace.total !== undefined || Boolean(trace.contextUsage);
   const [wide, setWide] = useState(false);
   const [filter, setFilter] = useState<TraceFilter>('all');
   const [query, setQuery] = useState('');
@@ -90,8 +90,14 @@ interface TraceControls {
 }
 
 function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, expandRef, onClose }: TraceControls) {
-  const meta = [trace.toolCount ? i18n.t('projectAgent.trace.steps', { count: trace.toolCount }) : '',
-    trace.total !== undefined ? traceDuration(trace.total) : ''].filter(Boolean).join(' · ');
+  const contextLabel = trace.contextUsage
+    ? i18n.t('projectAgent.trace.contextUsage', { usage: formatContextUsage(trace.contextUsage) })
+    : '';
+  const meta = [
+    trace.toolCount ? i18n.t('projectAgent.trace.steps', { count: trace.toolCount }) : '',
+    trace.total !== undefined ? traceDuration(trace.total) : '',
+    contextLabel,
+  ].filter(Boolean).join(' · ');
   const issue = trace.phase === 'error' || trace.phase === 'stopped' || trace.steps.some(step => step.failed);
   const Tag = wide ? 'header' : 'div';
   return <Tag className={wide ? 'bot-trace-header' : 'bot-trace-card-head'}>

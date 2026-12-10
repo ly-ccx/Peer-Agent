@@ -149,6 +149,46 @@ export function BotRecoveryControl({ workspaceId, status, settled, i18n, onRetry
   </section>;
 }
 
+export function deliveryBlockerMessageKey(code?: string, stage?: string): TranslationKey {
+  const account = accountAdmissionMessage(code);
+  if (account) return account;
+  switch (code) {
+    case 'INPUT_EXECUTION_FAILED':
+      return 'projectAgent.delivery.executionFailed';
+    case 'INPUT_COMMIT_FAILED':
+      return 'projectAgent.delivery.commitFailed';
+    case 'CORRUPT_INPUT_QUEUE':
+    case 'INPUT_QUEUE_LIMIT':
+      return 'projectAgent.delivery.queueCorrupt';
+    case 'STORE_LOCK_BUSY':
+    case 'IO_ERROR':
+      return 'projectAgent.delivery.storeBusy';
+    case 'MODEL_UNAVAILABLE':
+    case 'MODEL_PREPARATION_TIMEOUT':
+    case 'runtime_model_unavailable':
+    case 'frozen_runtime_unavailable':
+      return 'projectAgent.delivery.model';
+    case 'runtime_acp_transport_unavailable':
+    case 'runtime_disconnected':
+      return 'projectAgent.delivery.runtimeDisconnected';
+    case 'codex_unauthorized':
+    case 'claude_unauthorized':
+    case 'runtime_acp_auth_required':
+    case 'model_auth_rejected':
+      return 'projectAgent.delivery.runtimeAuthRequired';
+    case 'codex_usage_limit':
+    case 'claude_usage_limit':
+    case 'model_usage_limit':
+      return 'projectAgent.delivery.runtimeUsageLimit';
+    case 'codex_rate_limit':
+    case 'claude_rate_limit':
+    case 'gemini_rate_limited':
+      return 'projectAgent.delivery.runtimeRateLimited';
+    default:
+      return stage === 'model' ? 'projectAgent.delivery.model' : 'projectAgent.delivery.blocked';
+  }
+}
+
 export function BotInputDeliveryControl({ workspaceId, matterId, blocker, actionsReady = true, i18n, reload, openSettings }: {
   readonly workspaceId: string;
   readonly matterId?: string;
@@ -168,7 +208,7 @@ export function BotInputDeliveryControl({ workspaceId, matterId, blocker, action
   const display = blocker ?? lastBlocker.current;
   const title = display?.heldByOtherHost
     ? display.leaseOwnerSurface === 'tui' ? 'projectAgent.delivery.terminal' : 'projectAgent.delivery.otherHost'
-    : accountAdmissionMessage(display?.errorCode) ?? (display?.stage === 'model' ? 'projectAgent.delivery.model' : 'projectAgent.delivery.blocked');
+    : deliveryBlockerMessageKey(display?.errorCode, display?.stage);
   const actions = display?.suggestedActions ?? [];
   const retry = async () => {
     setBusy(true); setFeedback(null);
@@ -194,7 +234,7 @@ export function BotInputDeliveryControl({ workspaceId, matterId, blocker, action
     <div className="bot-recovery-head">
       <PeerIcon name="pause" size={14} className="bot-recovery-mark" />
       <div className="bot-recovery-heading">
-        <p role="status" className="bot-recovery-title">{i18n.t(title, { code: display?.errorCode ?? '' })}</p>
+        <p role="status" className="bot-recovery-title">{i18n.t(title)}</p>
         {recovery.handoff ? <p role="status" className="bot-recovery-note">{i18n.t('recovery.handoff')}</p> : null}
         {recovery.error || feedback ? <p role="status" className="bot-recovery-note">
           {i18n.t(feedback ?? 'projectAgent.delivery.actionFailed')}

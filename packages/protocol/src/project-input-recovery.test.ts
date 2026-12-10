@@ -41,3 +41,28 @@ test('attachment rejection codes are definite rejections and image capability us
   assert.equal(resolveRuntimeImageInputSupport('acp', { supportsImageInput: false }, [{ supportsVision: true }]), false);
   assert.equal(resolveRuntimeImageInputSupport('codex', { supportsImageInput: false }), false);
 });
+
+test('all definite input rejection codes including empty, limits, matter, runtime, and browser codes are covered', () => {
+  for (const code of [
+    'EMPTY_INPUT',
+    'INPUT_TOO_LARGE',
+    'ATTACHMENT_LIMIT',
+    'INVALID_ATTACHMENT',
+    'MATTER_RUN_UNAVAILABLE',
+    'MATTER_UNAVAILABLE',
+    'MATTER_ERASURE_PENDING',
+    'MATTER_SCHEMA_UNSUPPORTED',
+    'MATTER_CLOSING_BLOCKED',
+    'RESOURCE_FEEDBACK_SOURCE_CHANGED',
+    'input_runtime_conflict',
+    'runtime_scope_mismatch',
+    'invalid_runtime_binding',
+    'BROWSER_SELECTION_REQUIRED',
+    'BROWSER_ATTACH_SCOPE_CHANGED',
+    'BROWSER_ATTACH_SELECTION_EXPIRED',
+  ]) {
+    assert.equal(isDefiniteProjectInputRejectionCode(code), true, code);
+  }
+  assert.equal(isDefiniteProjectInputRejectionCode('INPUT_QUEUE_UNAVAILABLE'), false);
+  assert.equal(isDefiniteProjectInputRejectionCode('INPUT_SUBMISSION_FAILED'), false);
+});

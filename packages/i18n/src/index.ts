@@ -199,6 +199,10 @@ export type TranslationKey =
   | 'projectAgent.history.assistant'
   | 'projectAgent.history.attachmentOnly'
   | 'projectAgent.history.continueFailed'
+  | 'projectAgent.history.continueTargetUnavailable'
+  | 'projectAgent.history.continueHostOffline'
+  | 'projectAgent.history.continueBusy'
+  | 'projectAgent.history.continueReadonly'
   | 'projectAgent.history.submitting'
   | 'projectAgent.onboarding.connectTitle'
   | 'projectAgent.onboarding.connectBody'
@@ -432,6 +436,14 @@ export type TranslationKey =
   | 'projectAgent.delivery.otherHost'
   | 'projectAgent.delivery.model'
   | 'projectAgent.delivery.blocked'
+  | 'projectAgent.delivery.executionFailed'
+  | 'projectAgent.delivery.commitFailed'
+  | 'projectAgent.delivery.queueCorrupt'
+  | 'projectAgent.delivery.storeBusy'
+  | 'projectAgent.delivery.runtimeDisconnected'
+  | 'projectAgent.delivery.runtimeAuthRequired'
+  | 'projectAgent.delivery.runtimeUsageLimit'
+  | 'projectAgent.delivery.runtimeRateLimited'
   | 'projectAgent.delivery.configLockBusy'
   | 'projectAgent.delivery.accountDbBusy'
   | 'projectAgent.delivery.accountVersionChanged'
@@ -478,6 +490,23 @@ export type TranslationKey =
   | 'projectAgent.chat.recoveryEmptyResponse'
   | 'projectAgent.chat.acpPermissionInterrupted'
   | 'projectAgent.chat.acpEmptyReply'
+  | 'projectAgent.chat.acpTurnIncomplete'
+  | 'projectAgent.chat.codexTurnFailed'
+  | 'projectAgent.chat.claudeTurnFailed'
+  | 'projectAgent.chat.runtimeSessionMissing'
+  | 'projectAgent.chat.runtimeAuthorityChanged'
+  | 'projectAgent.chat.runtimeAuthRequired'
+  | 'projectAgent.chat.runtimeUsageLimit'
+  | 'projectAgent.chat.runtimeRateLimited'
+  | 'projectAgent.chat.runtimeTurnTimeout'
+  | 'projectAgent.chat.runtimeTransportUnavailable'
+  | 'projectAgent.chat.runtimeModelUnavailable'
+  | 'projectAgent.chat.cardActionRevisionConflict'
+  | 'projectAgent.chat.cardActionApprovalStale'
+  | 'projectAgent.chat.cardActionApprovalNotLive'
+  | 'projectAgent.chat.cardActionPersistentRuleNotAllowed'
+  | 'projectAgent.chat.cardActionRetryInFlight'
+  | 'projectAgent.chat.cardActionBrowserUploadRequired'
   | 'projectAgent.chat.recoveryModelChanged'
   | 'projectAgent.chat.recoveryEnded'
   | 'projectAgent.chat.recoveryStale'
@@ -539,6 +568,7 @@ export type TranslationKey =
   | 'projectAgent.trace.issues'
   | 'projectAgent.trace.issuesCount'
   | 'projectAgent.trace.steps'
+  | 'projectAgent.trace.contextUsage'
   | 'projectAgent.trace.expand'
   | 'projectAgent.trace.wide'
   | 'projectAgent.trace.wideTitle'
@@ -854,6 +884,14 @@ export type TranslationKey =
   | 'projectAgent.chat.inputRejectedAttachmentMimeUnsupported'
   | 'projectAgent.chat.inputRejectedAttachmentTooLarge'
   | 'projectAgent.chat.inputRejectedAttachmentUnsupported'
+  | 'projectAgent.chat.inputRejectedRuntimeUnavailable'
+  | 'projectAgent.chat.inputRejectedReadonly'
+  | 'projectAgent.chat.inputRejectedConflict'
+  | 'projectAgent.chat.inputRejectedEmpty'
+  | 'projectAgent.chat.inputRejectedTooLarge'
+  | 'projectAgent.chat.inputRejectedAttachmentInvalid'
+  | 'projectAgent.chat.inputRejectedMatterUnavailable'
+  | 'projectAgent.chat.inputRejectedBrowserSelection'
   | 'projectAgent.chat.composerImageUnsupportedHint'
   | 'projectAgent.chat.inputDeliveryIssue'
   | 'projectAgent.chat.planDecisionRecord'
@@ -2499,6 +2537,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.assistant': '机器人',
     'projectAgent.history.attachmentOnly': '附件消息',
     'projectAgent.history.continueFailed': '暂时无法继续这段对话，请重试。',
+    'projectAgent.history.continueTargetUnavailable': '目标机器人或历史会话已不存在，无法继续这段对话。',
+    'projectAgent.history.continueHostOffline': '当前窗口未持有该机器人的执行权，请先接管后再继续。',
+    'projectAgent.history.continueBusy': '机器人正在处理当前回复，请稍后再继续这段历史对话。',
+    'projectAgent.history.continueReadonly': '当前目标会话已为只读状态，请先切换到可写会话后再试。',
     'projectAgent.history.submitting': '正在提交…',
     'projectAgent.onboarding.connectTitle': '先接入模型',
     'projectAgent.onboarding.connectBody': '接入之后才能新建机器人。',
@@ -2731,7 +2773,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.terminal': '当前由终端持有执行权，新消息正等待处理。',
     'projectAgent.delivery.otherHost': '另一端正在处理这个机器人的任务，新消息已排队。',
     'projectAgent.delivery.model': '当前模型不可用，新消息已安全保存等待恢复。',
-    'projectAgent.delivery.blocked': '消息暂时无法送达（{code}）。已经收到的消息仍会保留。',
+    'projectAgent.delivery.blocked': '消息暂时无法送达，已经收到的消息仍会保留，请稍后重试。',
+    'projectAgent.delivery.executionFailed': '上一条消息执行时遇到问题，已收到的消息仍会保留，可点击重试继续。',
+    'projectAgent.delivery.commitFailed': '消息写入会话记录时受阻，已收到的消息仍会保留，请稍后重试。',
+    'projectAgent.delivery.queueCorrupt': '本地消息队列需要修复，已收到的消息仍会保留，可尝试重试或导出诊断。',
+    'projectAgent.delivery.storeBusy': '本机存储暂被占用，已收到的消息仍会保留，请稍后重试。',
+    'projectAgent.delivery.runtimeDisconnected': '与本机引擎的连接已中断，已收到的消息仍会保留，请检查引擎状态后重试。',
+    'projectAgent.delivery.runtimeAuthRequired': '当前引擎或模型尚未完成登录认证，已收到的消息仍会保留，请检查登录后重试。',
+    'projectAgent.delivery.runtimeUsageLimit': '当前引擎或模型额度已用尽，已收到的消息仍会保留，请检查额度或切换引擎后重试。',
+    'projectAgent.delivery.runtimeRateLimited': '当前引擎或模型触发了频率限制，已收到的消息仍会保留，请稍后重试。',
     'projectAgent.delivery.configLockBusy': '本机模型配置暂被占用。消息已保存，尚未发给模型。请稍后重试。若持续占用，请重启应用。',
     'projectAgent.delivery.accountDbBusy': '本机账户数据库暂被占用。消息已保存，尚未发给模型。请稍后重试。',
     'projectAgent.delivery.accountVersionChanged': '本机模型账户配置已变更。消息已保存，尚未发给模型。请核对当前账户后重试。',
@@ -2779,6 +2829,23 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryEmptyResponse': '模型未返回可用内容，已有进展已保留。你可以继续尝试。',
     'projectAgent.chat.acpPermissionInterrupted': '工具未获权限，这一轮被中断。已完成的步骤已保留，可以继续尝试。',
     'projectAgent.chat.acpEmptyReply': '模型本轮未返回正文。已有进展已保留，可以继续尝试。',
+    'projectAgent.chat.acpTurnIncomplete': '外部引擎未能完整结束本轮回复，已有进展已保留，你可以继续尝试。',
+    'projectAgent.chat.codexTurnFailed': '外部引擎本轮执行未能完成，已有进展已保留，请检查本机引擎状态或继续重试。',
+    'projectAgent.chat.claudeTurnFailed': '外部引擎本轮执行未能完成，已有进展已保留，请检查本机引擎登录与状态后重试。',
+    'projectAgent.chat.runtimeSessionMissing': '外部引擎的原生会话已失效，可重新尝试或发送消息以建立新会话继续。',
+    'projectAgent.chat.runtimeAuthorityChanged': '本机引擎执行权限或会话归属已变更，已有进展已保留，请重新尝试。',
+    'projectAgent.chat.runtimeAuthRequired': '外部引擎尚未完成登录或凭据已失效，请重新登录并检查引擎凭据后再试。',
+    'projectAgent.chat.runtimeUsageLimit': '当前引擎的订阅额度或配额已用尽，请检查账户额度或切换引擎后继续。',
+    'projectAgent.chat.runtimeRateLimited': '当前引擎触发了频率限制，已有进展已保留，请稍后继续尝试。',
+    'projectAgent.chat.runtimeTurnTimeout': '外部引擎执行超时，已有进展已保留，你可以继续尝试。',
+    'projectAgent.chat.runtimeTransportUnavailable': '与本机引擎的连接已中断，已有进展已保留，请检查引擎状态后重试。',
+    'projectAgent.chat.runtimeModelUnavailable': '所选引擎或模型当前不可用，你可以在下方切换引擎或模型后继续。',
+    'projectAgent.chat.cardActionRevisionConflict': '状态已更新，请刷新后重试。',
+    'projectAgent.chat.cardActionApprovalStale': '该审批请求已更新，请以最新状态为准。',
+    'projectAgent.chat.cardActionApprovalNotLive': '该审批请求已结束或失效，无需再操作。',
+    'projectAgent.chat.cardActionPersistentRuleNotAllowed': '该操作不支持保存为长期规则，仅可单次或本任务放行。',
+    'projectAgent.chat.cardActionRetryInFlight': '正在重试中，请稍候完成。',
+    'projectAgent.chat.cardActionBrowserUploadRequired': '请先选择要上传的文件，再确认放行。',
     'projectAgent.chat.recoveryModelChanged': '当前模型或连接配置已变化，无法直接续接这次回复。已有进展已保留。',
     'projectAgent.chat.recoveryStale': '这条回复的状态已更新，请查看最新进展。',
     'projectAgent.chat.recoveryMissingCheckpoint': '已有进展缺少完整的恢复记录，需要先核对，无法直接重复执行。',
@@ -2839,6 +2906,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.issues': '有异常',
     'projectAgent.trace.issuesCount': '{count} 处异常',
     'projectAgent.trace.steps': '{count} 步',
+    'projectAgent.trace.contextUsage': '上下文 {usage}',
     'projectAgent.trace.expand': '宽画布展开',
     'projectAgent.trace.wide': '宽画布',
     'projectAgent.trace.wideTitle': '查看完整回复过程',
@@ -3154,6 +3222,14 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.inputRejectedAttachmentMimeUnsupported': '当前引擎仅支持 PNG / JPG / WebP / GIF 图片，请转换格式或切换至 Peer Core 后重发。',
     'projectAgent.chat.inputRejectedAttachmentTooLarge': '图片体积或数量超出当前引擎限制，请压缩图片或减少张数后重发。',
     'projectAgent.chat.inputRejectedAttachmentUnsupported': '当前引擎暂不支持此类附件，请移除后重发或切换至 Peer Core。',
+    'projectAgent.chat.inputRejectedRuntimeUnavailable': '当前所选引擎或模型暂不可用，请切换引擎或检查设置后重发。',
+    'projectAgent.chat.inputRejectedReadonly': '当前会话已变为只读或已交接，无法继续发送，请在新会话中继续。',
+    'projectAgent.chat.inputRejectedConflict': '当前会话的线程或引擎状态已变化，消息未发送，请重新发送。',
+    'projectAgent.chat.inputRejectedEmpty': '消息内容为空，未发送。',
+    'projectAgent.chat.inputRejectedTooLarge': '消息内容超出长度限制，请精简后再发送。',
+    'projectAgent.chat.inputRejectedAttachmentInvalid': '附件数量超出限制或格式无效，请检查附件后重发。',
+    'projectAgent.chat.inputRejectedMatterUnavailable': '该任务书或对应运行实例当前不可用，消息未发送。',
+    'projectAgent.chat.inputRejectedBrowserSelection': '关联的浏览器页面或选区已失效，请重新选择后再发送。',
     'projectAgent.chat.composerImageUnsupportedHint': '当前引擎不支持图片附件，可在底部切换至支持图片的引擎，或移除图片后再发送。',
     'projectAgent.chat.inputDeliveryIssue': '输入已收到，后续交接未完成。请回原任务处理。',
     'projectAgent.chat.planDecisionRecord': '计划决定记录',
@@ -4492,6 +4568,10 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.history.assistant': 'Assistant',
     'projectAgent.history.attachmentOnly': 'Attachment message',
     'projectAgent.history.continueFailed': 'Could not continue this conversation. Please try again.',
+    'projectAgent.history.continueTargetUnavailable': 'The target bot or history conversation is no longer available.',
+    'projectAgent.history.continueHostOffline': 'This window does not currently hold execution for this bot. Take over first and try again.',
+    'projectAgent.history.continueBusy': 'The bot is busy with an active reply. Try continuing this history shortly.',
+    'projectAgent.history.continueReadonly': 'The target conversation is read-only. Switch to an active conversation and try again.',
     'projectAgent.history.submitting': 'Submitting…',
     'projectAgent.onboarding.connectTitle': 'Connect a model first',
     'projectAgent.onboarding.connectBody': 'A bot needs a model before it can start.',
@@ -4724,7 +4804,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.delivery.terminal': 'The terminal holds execution. New messages are waiting.',
     'projectAgent.delivery.otherHost': 'Another host holds execution. New messages are waiting.',
     'projectAgent.delivery.model': 'The model is unavailable. Your messages are saved and waiting.',
-    'projectAgent.delivery.blocked': 'Message delivery is blocked ({code}). Received messages are retained.',
+    'projectAgent.delivery.blocked': 'Message delivery is temporarily blocked. Received messages are retained; try again shortly.',
+    'projectAgent.delivery.executionFailed': 'Processing the previous message ran into a problem. Received messages are retained; retry to continue.',
+    'projectAgent.delivery.commitFailed': 'Saving your message to the conversation stalled. Received messages are retained; try again shortly.',
+    'projectAgent.delivery.queueCorrupt': 'The local message queue needs attention. Received messages are retained; retry or export diagnostics.',
+    'projectAgent.delivery.storeBusy': 'Local storage is temporarily busy. Received messages are retained; try again shortly.',
+    'projectAgent.delivery.runtimeDisconnected': 'Connection to the local engine was interrupted. Received messages are retained; check the engine and retry.',
+    'projectAgent.delivery.runtimeAuthRequired': 'The current engine or model needs sign-in. Received messages are retained; check authentication and retry.',
+    'projectAgent.delivery.runtimeUsageLimit': 'The current engine or model quota is exhausted. Received messages are retained; check your quota or switch engines.',
+    'projectAgent.delivery.runtimeRateLimited': 'The current engine or model is temporarily rate-limited. Received messages are retained; try again shortly.',
     'projectAgent.delivery.configLockBusy': 'The local model configuration is busy. Your message is saved and has not been sent to the model. Try again shortly. If it stays busy, restart the app.',
     'projectAgent.delivery.accountDbBusy': 'The local account database is busy. Your message is saved and has not been sent to the model. Try again shortly.',
     'projectAgent.delivery.accountVersionChanged': 'The local model account configuration changed. Your message is saved and has not been sent to the model. Check the current account and retry.',
@@ -4772,6 +4860,23 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.recoveryEmptyResponse': 'The model returned no usable content. Progress was saved. You can try again.',
     'projectAgent.chat.acpPermissionInterrupted': 'A tool was not permitted, so this turn stopped. Completed steps were kept. You can continue.',
     'projectAgent.chat.acpEmptyReply': 'The model returned no reply text this turn. Progress so far was kept. You can continue.',
+    'projectAgent.chat.acpTurnIncomplete': 'The external engine did not finish this turn. Existing progress was kept; you can try again.',
+    'projectAgent.chat.codexTurnFailed': 'The external engine could not complete this turn. Existing progress was kept; check the local engine or retry.',
+    'projectAgent.chat.claudeTurnFailed': 'The external engine could not complete this turn. Existing progress was kept; check local engine sign-in and status, then retry.',
+    'projectAgent.chat.runtimeSessionMissing': 'The external engine session is no longer available. Retry or send a message to start a fresh session.',
+    'projectAgent.chat.runtimeAuthorityChanged': 'Local engine authority or session ownership changed. Existing progress was kept; try again.',
+    'projectAgent.chat.runtimeAuthRequired': 'The external engine is not signed in or its credentials expired. Sign in again and retry.',
+    'projectAgent.chat.runtimeUsageLimit': 'This engine\'s subscription quota or usage limit has been reached. Check your quota or switch engines to continue.',
+    'projectAgent.chat.runtimeRateLimited': 'This engine is temporarily rate-limited. Existing progress was kept; try again shortly.',
+    'projectAgent.chat.runtimeTurnTimeout': 'The external engine timed out before finishing. Existing progress was kept; you can try again.',
+    'projectAgent.chat.runtimeTransportUnavailable': 'Connection to the local engine was interrupted. Existing progress was kept; check the engine and retry.',
+    'projectAgent.chat.runtimeModelUnavailable': 'The selected engine or model is currently unavailable. Switch engines or models below to continue.',
+    'projectAgent.chat.cardActionRevisionConflict': 'The state has changed. Refresh and try again.',
+    'projectAgent.chat.cardActionApprovalStale': 'This approval request was updated. Check the latest status.',
+    'projectAgent.chat.cardActionApprovalNotLive': 'This approval request is no longer active.',
+    'projectAgent.chat.cardActionPersistentRuleNotAllowed': 'This action cannot be saved as a persistent rule. Allow it once or for this task instead.',
+    'projectAgent.chat.cardActionRetryInFlight': 'A retry is already in progress. Please wait.',
+    'projectAgent.chat.cardActionBrowserUploadRequired': 'Select a file to upload before approving this action.',
     'projectAgent.chat.recoveryModelChanged': 'The model or connection configuration has changed, so this reply cannot resume directly. Progress was saved.',
     'projectAgent.chat.recoveryStale': 'The state of this reply has changed. Please check the latest progress.',
     'projectAgent.chat.recoveryMissingCheckpoint': 'The saved progress has no complete recovery record. It needs to be checked before executing again.',
@@ -4832,6 +4937,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.issues': 'Issues',
     'projectAgent.trace.issuesCount': '{count} issues',
     'projectAgent.trace.steps': '{count} steps',
+    'projectAgent.trace.contextUsage': 'Context {usage}',
     'projectAgent.trace.expand': 'Expand Trace canvas',
     'projectAgent.trace.wide': 'Wide canvas',
     'projectAgent.trace.wideTitle': 'Wide reply Trace',
@@ -5147,6 +5253,14 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.inputRejectedAttachmentMimeUnsupported': 'This engine only supports PNG, JPG, WebP, or GIF images. Convert the image or switch to Peer Core and resend.',
     'projectAgent.chat.inputRejectedAttachmentTooLarge': 'The image size or count exceeds this engine\'s limit. Compress the image or send fewer images.',
     'projectAgent.chat.inputRejectedAttachmentUnsupported': 'This engine does not support this attachment type. Remove it or switch to Peer Core and resend.',
+    'projectAgent.chat.inputRejectedRuntimeUnavailable': 'The selected engine or model is currently unavailable. Switch engines or check settings and try again.',
+    'projectAgent.chat.inputRejectedReadonly': 'This conversation is read-only or has been handed off. Continue in the new conversation.',
+    'projectAgent.chat.inputRejectedConflict': 'The thread or engine state changed before sending. Your message was not sent; try sending again.',
+    'projectAgent.chat.inputRejectedEmpty': 'Message is empty and was not sent.',
+    'projectAgent.chat.inputRejectedTooLarge': 'Message exceeds the maximum length. Shorten it and send again.',
+    'projectAgent.chat.inputRejectedAttachmentInvalid': 'Attachments exceed the limit or are invalid. Check your attachments and try again.',
+    'projectAgent.chat.inputRejectedMatterUnavailable': 'This matter or its run is currently unavailable; message was not sent.',
+    'projectAgent.chat.inputRejectedBrowserSelection': 'The attached browser page or selection has expired. Re-select it and send again.',
     'projectAgent.chat.composerImageUnsupportedHint': 'This engine does not support image attachments. Switch to an engine that supports images below, or remove the image to send.',
     'projectAgent.chat.inputDeliveryIssue': 'Input received; the subsequent handoff needs attention in the original task.',
     'projectAgent.chat.planDecisionRecord': 'Plan decision record',

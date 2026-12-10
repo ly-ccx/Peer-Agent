@@ -333,3 +333,81 @@ test('compatibility feedback enters the Core first-input lock with its original 
   assert.equal((await service().submitInput({ ...request, conversationId: 'another' })).code, 'RESOURCE_FEEDBACK_RECIPIENT_CHANGED');
   assert.equal(calls.length, 3);
 });
+
+test('submitInput awaits bridge rejections and preserves controlled domain error codes', async () => {
+  for (const [thrownCode, expectedCode] of [
+    ['RESOURCE_FEEDBACK_ATTACHMENT_LIMIT', 'RESOURCE_FEEDBACK_ATTACHMENT_LIMIT'],
+    ['INTERACTIVE_FEEDBACK_UNAVAILABLE', 'INTERACTIVE_FEEDBACK_UNAVAILABLE'],
+    ['RESOURCE_FEEDBACK_SOURCE_CHANGED', 'RESOURCE_FEEDBACK_SOURCE_CHANGED'],
+    ['MATTER_RUN_UNAVAILABLE', 'MATTER_RUN_UNAVAILABLE'],
+    ['EMPTY_INPUT', 'EMPTY_INPUT'],
+    ['invalid_runtime_binding', 'invalid_runtime_binding'],
+    ['runtime_attachment_unsupported', 'RUNTIME_ATTACHMENT_UNSUPPORTED'],
+    ['UNEXPECTED_CRASH', 'INPUT_SUBMISSION_FAILED'],
+  ]) {
+    const service = createProjectAgentApplicationService({
+      enabled: () => true,
+      classicCoreBridge: {
+        isAvailable: () => true,
+        isProjectBotHostActive: () => true,
+        projectBotSubmitInput: async () => {
+          throw Object.assign(new Error(`boom:${thrownCode}`), { code: thrownCode });
+        },
+      },
+    });
+    const res = await service.submitInput({ workspaceId: 'w', inputId: 'id-1', text: 'hello' });
+    assert.equal(res.ok, false, thrownCode);
+    assert.equal(res.code, expectedCode, thrownCode);
+    service.dispose();
+  }
+});
+
+test('readConversation preserves matching matter activity and filters cross-thread or unresolved activity', async () => {
+  const matterActivity = {
+    workspaceId: 'ws-1',
+    conversationId: 'matter-42',
+    turnId: 'turn-matter-42',
+    phase: 'thinking',
+    replyText: 'streaming',
+    segments: [],
+  };
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    resolveConversationId: () => 'conv-main',
+    readActivity: () => matterActivity,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      isProjectBotHostActive: () => true,
+      projectBotReadConversation: async payload => (
+        payload.matterId
+          ? { ok: true, messages: [], activity: matterActivity }
+          : { ok: true, messages: [], threadRuntime: { conversationId: 'conv-main', runtimeState: 'locked' } }
+      ),
+    },
+  });
+
+  const matterPage = await service.readConversation({ workspaceId: 'ws-1', matterId: 'matter-42' });
+  assert.equal(matterPage.ok, true);
+  assert.deepEqual(matterPage.activity, matterActivity);
+
+  const mainPage = await service.readConversation({ workspaceId: 'ws-1' });
+  assert.equal(mainPage.ok, true);
+  assert.equal(mainPage.activity, null);
+
+  // Also ensure an unresolved targetConversationId never leaks cross-thread activity.
+  const unresolvedService = createProjectAgentApplicationService({
+    enabled: () => true,
+    readActivity: () => matterActivity,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      isProjectBotHostActive: () => true,
+      projectBotReadConversation: async () => ({ ok: true, messages: [] }),
+    },
+  });
+  const unresolvedPage = await unresolvedService.readConversation({ workspaceId: 'ws-1' });
+  assert.equal(unresolvedPage.ok, true);
+  assert.equal(unresolvedPage.activity, null);
+
+  service.dispose();
+  unresolvedService.dispose();
+});

@@ -10,7 +10,7 @@ import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage'
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatCard, BotChatCardAction } from '../state/botConversationState';
 import { readBotCards } from '../state/botConversationState';
-import { agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
+import { agentFailureDetail, agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
 import { budgetFailureDetail } from '../state/replyRecoveryState';
 import { cardActionErrorKey } from '../state/cardActionError';
 import { CompletionReview } from './CompletionReview';
@@ -118,6 +118,8 @@ function CardItem({
   const submitInput = useContext(BotInputContext);
   const resolved = card.resolvedState === 'resolved';
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
+  const failureTitle = failure ? i18n.t(failure.messageKey) : '';
+  const failureDetail = failure && !failure.recovering ? agentFailureDetail(card, failureTitle) : null;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;
   const planApproval = card.kind === 'plan_approval';
   const projectCreation = card.kind === 'approval' && isProjectCreationCapability(card.refs?.capabilityId)
@@ -284,7 +286,8 @@ function CardItem({
           ? <div className="bot-reply-body"><MarkdownMessage content={card.content} /></div> : null}
         <p className="bot-live-status"><PeerIcon name="stop" size={13} />
           {i18n.t(stoppedReplyMessage(card, actionsReady && !busy && !waitingForFacts))}</p>
-      </> : failure ? <><p className="bot-reply-body" role={failure.recovering ? 'status' : undefined}>{i18n.t(failure.messageKey)}</p>
+      </> : failure ? <><p className="bot-reply-body" role={failure.recovering ? 'status' : undefined}>{failureTitle}</p>
+        {failureDetail ? <p className="bot-live-status">{failureDetail}</p> : null}
         {budgetDetail ? <p className="bot-live-status">{i18n.t(budgetDetail.key, budgetDetail.params)} {i18n.t(budgetDetail.sourceKey)}</p> : null}
         {card.failureStatus?.activeSessionIds.length ? <p className="bot-live-status">{i18n.t('projectAgent.chat.childWorkContinues', { count: card.failureStatus.activeSessionIds.length })}</p> : null}</>
         : card.kind === 'approval' && card.refs?.decisionReason === 'permission_policy_changed' ? <><p role="status">{i18n.t('projectAgent.access.changed')}</p><p>{card.content}</p></>

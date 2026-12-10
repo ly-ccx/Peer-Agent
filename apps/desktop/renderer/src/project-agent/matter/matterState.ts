@@ -97,14 +97,44 @@ export function mergeActivities(current: readonly MatterActivity[], next: readon
 export const matterRunKey = (run: MatterRun) => `${run.sessionId}:${run.followUpEpoch}`;
 export const matterDisplayTitle = (matter: Pick<MatterSummary, 'number' | 'title'>) => `#${matter.number} ${matter.title}`;
 
-type ThreadMessage = { id: string; turnId?: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true; directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[] };
+type ThreadMessageCard = { readonly kind: string; readonly resolvedState?: string };
+type ThreadMessage = { id: string; turnId?: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true; cards?: readonly ThreadMessageCard[]; directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[] };
 type DetailSnapshot = BotInputDeliveryRead & { value: MatterDetail | null; messages: readonly ThreadMessage[]; threadError: string | null; error: string | null };
 
+function readThreadCards(value: unknown): readonly ThreadMessageCard[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const cards: ThreadMessageCard[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.kind !== 'string' || !record.kind) continue;
+    cards.push({
+      kind: record.kind,
+      ...(typeof record.resolvedState === 'string' ? { resolvedState: record.resolvedState } : {}),
+    });
+  }
+  return cards.length ? cards : undefined;
+}
+
 function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage[] {
-  return rows.flatMap(row => typeof row.id === 'string' && typeof row.content === 'string' && typeof row.createdAt === 'string'
-    && (row.kind === 'agent_reply' || row.kind === 'user_input')
-    ? [{ id: row.id, inputId: typeof row.inputId === 'string' ? row.inputId : undefined, kind: row.kind, content: row.content, createdAt: row.createdAt,
-      ...(row.kind === 'agent_reply' && typeof row.turnId === 'string' ? { turnId: row.turnId, directSteps: readDirectSteps(row.directSteps) } : {}) }] : []);
+  return rows.flatMap((row): ThreadMessage[] => {
+    if (typeof row.id !== 'string' || typeof row.createdAt !== 'string') return [];
+    const kind = typeof row.kind === 'string' ? row.kind : '';
+    const cards = readThreadCards(row.cards);
+    if (kind === 'system_card' && cards) {
+      return [{ id: row.id, kind, content: typeof row.content === 'string' ? row.content : '', createdAt: row.createdAt, cards }];
+    }
+    if (typeof row.content !== 'string' || (kind !== 'agent_reply' && kind !== 'user_input')) return [];
+    return [{
+      id: row.id,
+      inputId: typeof row.inputId === 'string' ? row.inputId : undefined,
+      kind,
+      content: row.content,
+      createdAt: row.createdAt,
+      ...(cards ? { cards } : {}),
+      ...(kind === 'agent_reply' && typeof row.turnId === 'string' ? { turnId: row.turnId, directSteps: readDirectSteps(row.directSteps) } : {}),
+    }];
+  });
 }
 
 export function useMatterDetail(workspaceId: string | null, matterId: string | null) {

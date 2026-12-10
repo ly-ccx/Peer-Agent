@@ -550,3 +550,12 @@ test('a cat badge paints the official engine svg and stays blank for Peer Core',
   const peer = botAvatarRuntimeProps(configured);
   assert.equal(resolveBotChannelBadge(peer), null);
 });
+
+test('workerStatus renders interrupted and awaiting_outcome tasks honestly as Interrupted with waiting tone', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  for (const state of ['interrupted', 'awaiting_outcome']) {
+    assert.deepEqual(status.workerStatus({ status: state }, zh), { text: '已中断', tone: 'waiting' });
+    assert.deepEqual(status.workerStatus({ status: state }, en), { text: 'Interrupted', tone: 'waiting' });
+  }
+});

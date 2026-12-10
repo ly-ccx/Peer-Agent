@@ -1,7 +1,7 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { DirectConversationRuntime, ProjectModelPolicy, RuntimeBinding } from '@peer-agent/protocol';
 import type { ProjectInputRecovery } from '@peer-agent/runtime-core';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { isEffortLevel, type EffortLevel } from '../../chat/state/preferences';
 import { engineState, engineStatus, runtimeReason } from '../../settings/runtimeCatalog';
 import {
@@ -65,8 +65,9 @@ export function ComposerRuntimeCapsule({
   readonly zh: boolean;
   readonly onPending: (pending: boolean) => void;
   readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
-  readonly onPersistRuntime?: (binding: RuntimeBinding) => void | Promise<void>;
+  readonly onPersistRuntime?: (binding: RuntimeBinding) => void | Promise<{ readonly ok: boolean; readonly code?: string } | void>;
 }) {
+  const [persistError, setPersistError] = useState<string | null>(null);
   const view = modelControls.views.project_agent;
   const isPeer = !binding || binding.kind === 'peer';
   const groups = useMemo(() => botPanelGroups(
@@ -128,9 +129,11 @@ export function ComposerRuntimeCapsule({
   const pendingRole = Boolean(modelControls.pending
     && botModelPolicyKey({ overrides: { [ROLE]: modelControls.pending.overrides?.[ROLE] } })
       !== botModelPolicyKey({ overrides: { [ROLE]: policy?.overrides?.[ROLE] } }));
-  const feedback = isPeer && (pendingRole || modelControls.readError || !modelControls.loaded || !modelControls.models.length)
-    ? <BotModelFeedback state={modelControls} i18n={i18n} showLoading={false} showSaving={false} />
-    : undefined;
+  const feedback = persistError
+    ? <span role="alert" className="unified-runtime-error">{persistError}</span>
+    : isPeer && (pendingRole || modelControls.readError || !modelControls.loaded || !modelControls.models.length)
+      ? <BotModelFeedback state={modelControls} i18n={i18n} showLoading={false} showSaving={false} />
+      : undefined;
 
   async function ensureConfigured(engineId: string) {
     const entry = directory.entries.find(item => item.instance.instanceId === engineId);
@@ -158,7 +161,26 @@ export function ComposerRuntimeCapsule({
     return undefined;
   }
 
+  async function persistRuntimeSelection(nextBinding: RuntimeBinding): Promise<string | undefined> {
+    setPersistError(null);
+    const previousOverride = session.getSnapshot?.()?.draft?.runtimeOverride ?? null;
+    session.edit({ runtimeOverride: nextBinding });
+    const persisted = await onPersistRuntime?.(nextBinding);
+    if (persisted && !persisted.ok) {
+      const currentOverride = session.getSnapshot?.()?.draft?.runtimeOverride;
+      if (currentOverride === undefined || currentOverride === nextBinding) {
+        session.edit({ runtimeOverride: previousOverride });
+      }
+      const fallback = zh
+        ? '暂时无法切换执行引擎，请检查引擎状态后重试。'
+        : 'Could not switch runtime right now. Check the engine status and try again.';
+      return runtimeReason(persisted.code || 'RUNTIME_BINDING_REJECTED', zh, fallback);
+    }
+    return undefined;
+  }
+
   async function onCommit(action: CapsuleCommit) {
+    setPersistError(null);
     if (action.type === 'model') {
       if (isPeer) {
         await changeModel(action.modelId);
@@ -169,9 +191,7 @@ export function ComposerRuntimeCapsule({
       const effort = isEffortLevel(binding.effort) && binding.effort !== 'default'
         && runtimeModelEfforts(row, model).includes(binding.effort) ? binding.effort : undefined;
       const nextBinding: RuntimeBinding = { ...binding, model, effort };
-      session.edit({ runtimeOverride: nextBinding });
-      void onPersistRuntime?.(nextBinding);
-      return undefined;
+      return persistRuntimeSelection(nextBinding);
     }
     const failure = await ensureConfigured(action.engineId);
     if (failure) return failure;
@@ -179,16 +199,14 @@ export function ComposerRuntimeCapsule({
     if (!entry) return runtimeReason('RUNTIME_INSTANCE_NOT_FOUND', zh);
     const next = bindingForRuntime(entry);
     if (next.kind === 'peer') {
-      session.edit({ runtimeOverride: next });
-      void onPersistRuntime?.(next);
+      const persistFailure = await persistRuntimeSelection(next);
+      if (persistFailure) return persistFailure;
       if (action.modelId) await changeModel(action.modelId);
       return undefined;
     }
     const model = action.modelId && action.modelId !== ':runtime-default' ? action.modelId : undefined;
     const nextBinding: RuntimeBinding = { ...next, ...(model ? { model } : {}) };
-    session.edit({ runtimeOverride: nextBinding });
-    void onPersistRuntime?.(nextBinding);
-    return undefined;
+    return persistRuntimeSelection(nextBinding);
   }
 
   return <UnifiedRuntimeModelCapsule
@@ -207,11 +225,11 @@ export function ComposerRuntimeCapsule({
         if (!peerModel || !view?.eligibleModelIds.includes(peerModel.id)) return undefined;
         return modelControls.save(botFixedModelPolicy(policy, ROLE, peerModel, level, fastMode));
       }
-      : level => {
+      : async level => {
         if (!binding) return undefined;
         const nextBinding: RuntimeBinding = { ...binding, effort: level === 'default' ? undefined : level };
-        session.edit({ runtimeOverride: nextBinding });
-        void onPersistRuntime?.(nextBinding);
+        const persistFailure = await persistRuntimeSelection(nextBinding);
+        if (persistFailure) setPersistError(persistFailure);
         return undefined;
       }) : undefined}
     fastMode={fastMode}

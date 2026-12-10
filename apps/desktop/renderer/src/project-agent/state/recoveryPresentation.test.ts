@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
-import { accountAdmissionMessage, agentFailurePresentation, isRetiredRecovery, stoppedReplyMessage } from './recoveryPresentation.ts';
+import { accountAdmissionMessage, agentFailureDetail, agentFailurePresentation, isRetiredRecovery, stoppedReplyMessage } from './recoveryPresentation.ts';
 
 test('an empty ACP reply or a refused tool is not an unavailable engine', () => {
   const zh = createI18n('zh-CN');
@@ -110,4 +110,58 @@ test('a circuit-wrapped HTTP 400 and structured meta stay an invalid request', (
     meta: { errorCode: 'model_http_rejected', httpStatus: 400, providerCode: 'invalid_request_error', providerParam: 'reasoning_effort', httpDetail: 'chat_tools_reasoning_unsupported' },
   };
   assert.equal(agentFailurePresentation(fromMeta).messageKey, 'projectAgent.chat.recoveryInvalidRequest');
+});
+
+test('external engine failure codes map to clear bilingual copy without generic fallback or raw codes', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  const cases = [
+    ['codex_unauthorized', 'projectAgent.chat.runtimeAuthRequired', true],
+    ['claude_unauthorized', 'projectAgent.chat.runtimeAuthRequired', true],
+    ['runtime_acp_auth_required', 'projectAgent.chat.runtimeAuthRequired', true],
+    ['codex_usage_limit', 'projectAgent.chat.runtimeUsageLimit', false],
+    ['claude_usage_limit', 'projectAgent.chat.runtimeUsageLimit', false],
+    ['codex_rate_limit', 'projectAgent.chat.runtimeRateLimited', true],
+    ['claude_rate_limit', 'projectAgent.chat.runtimeRateLimited', true],
+    ['runtime_turn_timeout', 'projectAgent.chat.runtimeTurnTimeout', true],
+    ['runtime_protocol_timeout', 'projectAgent.chat.runtimeTurnTimeout', true],
+    ['runtime_acp_transport_unavailable', 'projectAgent.chat.runtimeTransportUnavailable', true],
+    ['runtime_disconnected', 'projectAgent.chat.runtimeTransportUnavailable', true],
+    ['runtime_model_unavailable', 'projectAgent.chat.runtimeModelUnavailable', true],
+    ['frozen_runtime_unavailable', 'projectAgent.chat.runtimeModelUnavailable', true],
+    ['runtime_attempt_effect_unknown', 'projectAgent.chat.recoveryUnknownOutcome', false],
+    ['acp_turn_incomplete', 'projectAgent.chat.acpTurnIncomplete', true],
+    ['codex_turn_failed', 'projectAgent.chat.codexTurnFailed', true],
+    ['claude_turn_failed', 'projectAgent.chat.claudeTurnFailed', true],
+    ['runtime_acp_session_missing', 'projectAgent.chat.runtimeSessionMissing', true],
+    ['runtime_authority_changed', 'projectAgent.chat.runtimeAuthorityChanged', true],
+  ] as const;
+  for (const [errorCode, expectedKey, retryAllowed] of cases) {
+    const presentation = agentFailurePresentation({
+      cardId: `card-${errorCode}`,
+      kind: 'agent_unavailable',
+      content: `代理暂时不可用：${errorCode}`,
+      meta: { errorCode },
+    });
+    assert.equal(presentation.messageKey, expectedKey, errorCode);
+    assert.equal(presentation.retryAllowed, retryAllowed, errorCode);
+    assert.notEqual(zh.t(presentation.messageKey), zh.t('projectAgent.chat.unavailable'), errorCode);
+    assert.notEqual(en.t(presentation.messageKey), en.t('projectAgent.chat.unavailable'), errorCode);
+    assert.doesNotMatch(zh.t(presentation.messageKey), /\b[a-z]+_[a-z_]+\b/, errorCode);
+    assert.doesNotMatch(en.t(presentation.messageKey), /\b[a-z]+_[a-z_]+\b/, errorCode);
+  }
+});
+
+test('agentFailureDetail suppresses raw error codes and duplicates while keeping sanitized detail', () => {
+  const title = '外部引擎尚未完成登录或凭据已失效，请重新登录并检查引擎凭据后再试。';
+  assert.equal(agentFailureDetail({ content: '代理暂时不可用：codex_unauthorized' }, title), null);
+  assert.equal(agentFailureDetail({ content: 'INPUT_EXECUTION_FAILED' }, title), null);
+  assert.equal(agentFailureDetail({ content: 'HTTP 401 (model_auth_rejected) [failure_phase=Headers]' }, title), null);
+  assert.equal(agentFailureDetail({ content: title }, title), null);
+  assert.equal(agentFailureDetail({ content: '主机器人本次回复未完成' }, title), null);
+  assert.equal(agentFailureDetail({ content: 'Bearer sk-1234567890abcdef' }, title), null);
+  assert.equal(
+    agentFailureDetail({ content: '请先在终端运行登录命令，再回到这里重试。' }, title),
+    '请先在终端运行登录命令，再回到这里重试。',
+  );
 });

@@ -122,6 +122,15 @@ fn remove_delivered_pending(page: &mut Value) {
     }
 }
 
+fn attach_matter_activity(
+    page: &mut Value,
+    activity: Option<peer_project_agent::ProjectAgentActivity>,
+    matter_id: &str,
+) {
+    let matched = activity.filter(|act| act.conversation_id == matter_id);
+    page["activity"] = json!(matched);
+}
+
 pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
@@ -165,14 +174,21 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             .thread_history(workspace_id, id, before, limit)
             .unwrap_or_else(crate::project_matter::error);
         // A withheld or unauthorized Matter cannot disclose its queued inputs.
-        if page["ok"] == true
-            && let Some(Value::Object(pending)) = pending
-        {
-            page.as_object_mut().unwrap().extend(pending);
-            page["deliveryBlocker"] = json!(
-                ctx.project_host
-                    .input_delivery_blocker_for(workspace_id, &thread_target)
-            );
+        if page["ok"] == true {
+            if let Some(Value::Object(pending)) = pending {
+                page.as_object_mut().unwrap().extend(pending);
+                page["deliveryBlocker"] = json!(
+                    ctx.project_host
+                        .input_delivery_blocker_for(workspace_id, &thread_target)
+                );
+            }
+            if before.is_none() {
+                attach_matter_activity(
+                    &mut page,
+                    ctx.project_host.host().runner().activity_for(workspace_id),
+                    id,
+                );
+            }
         }
         remove_delivered_pending(&mut page);
         return Ok(page);
@@ -394,4 +410,52 @@ pub fn handle_coordination_log(ctx: &ServerContext, params: Value) -> Result<Val
             Err(error) => json!({"ok":false,"code":error.code}),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_project_agent::ProjectAgentActivity;
+
+    fn sample_activity(conversation_id: &str) -> ProjectAgentActivity {
+        ProjectAgentActivity {
+            workspace_id: "ws-1".into(),
+            conversation_id: conversation_id.into(),
+            turn_id: "turn-1".into(),
+            work_id: None,
+            revision: 1,
+            started_at: "2026-12-10T00:00:00.000Z".into(),
+            finished_at: None,
+            reply_to: vec!["input-1".into()],
+            phase: "thinking".into(),
+            reply_text: "streaming".into(),
+            segments: Vec::new(),
+            model_spans: Vec::new(),
+            prior_work_trace: None,
+        }
+    }
+
+    #[test]
+    fn attach_matter_activity_includes_only_matching_matter_conversation() {
+        let mut matching_page = json!({ "ok": true, "messages": [] });
+        attach_matter_activity(
+            &mut matching_page,
+            Some(sample_activity("matter-42")),
+            "matter-42",
+        );
+        assert_eq!(matching_page["activity"]["conversationId"], "matter-42");
+        assert_eq!(matching_page["activity"]["phase"], "thinking");
+
+        let mut other_page = json!({ "ok": true, "messages": [] });
+        attach_matter_activity(
+            &mut other_page,
+            Some(sample_activity("main-conv")),
+            "matter-42",
+        );
+        assert_eq!(other_page["activity"], Value::Null);
+
+        let mut empty_page = json!({ "ok": true, "messages": [] });
+        attach_matter_activity(&mut empty_page, None, "matter-42");
+        assert_eq!(empty_page["activity"], Value::Null);
+    }
 }
