@@ -156,6 +156,11 @@ pub trait PreparedEffect {
     fn requires_scoped_approval(&self) -> bool {
         false
     }
+    /// A destructive operation that requires one-time review unless the
+    /// local caller holds FullLocal access. The reason is shown to the user.
+    fn destructive_review(&self) -> Option<&'static str> {
+        None
+    }
     fn requires_process_approval(&self) -> bool {
         false
     }

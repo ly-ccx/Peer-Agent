@@ -19,6 +19,7 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "list_files",
         "list_pages",
         "list_routines",
+        "matter_cancel",
         "matter_dispatch",
         "matter_handoff_run",
         "matter_post",

@@ -945,6 +945,7 @@ pub(super) fn run_fact(
         "workspaceId":summary.workspace_id,"planId":summary.plan_id,
         "workerConversationId":plan["delegationOrigin"]["workerConversationId"],
         "role":"worker","executionMode":mode,"state":state,"hostStatus":host_status,
+        "phase":phase,"updatedAt":plan["updatedAt"],"failureCode":plan["failure"]["code"],
         "approvalId":summary.approval_id,
         "startedAt":run_started_at(plan, epoch),"endedAt": if matches!(state, "settled" | "unknown" | "blocked") { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
@@ -959,6 +960,16 @@ pub(super) fn run_fact(
     if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
         run["runtimeIdentity"] = identity.clone();
         run["attemptId"] = identity["attemptId"].clone();
+    }
+    let selection = &plan["delegationOrigin"]["workerRuntimeSelection"];
+    for (key, value) in [
+        ("engine", &selection["manifestId"]),
+        ("model", &selection["binding"]["model"]),
+        ("effort", &selection["binding"]["effort"]),
+    ] {
+        if let Some(value) = value.as_str() {
+            run[key] = json!(value);
+        }
     }
     if let Some(mut binding) = crate::session_projection::session_delivery_binding(plan) {
         binding["branch"] = plan["deliveryBinding"]["branch"].clone();

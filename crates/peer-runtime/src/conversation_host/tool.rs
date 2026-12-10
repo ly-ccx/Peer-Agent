@@ -56,7 +56,7 @@ pub(super) struct ToolSettlement {
     args: Value,
     write_scope: Option<Value>,
     scopes: Vec<peer_protocol::ExecutionResourceScope>,
-    approval_flags: (bool, bool, bool),
+    approval_flags: (bool, bool, bool, Option<&'static str>),
     grant: ToolGrant,
     hook: hooks::Hooks,
     evidence: Option<Value>,
@@ -377,6 +377,7 @@ impl Host<'_> {
             requires_process_approval: effect.requires_process_approval(),
             requires_once_approval: effect.requires_once_approval(),
             requires_scoped_approval: effect.requires_scoped_approval(),
+            destructive_review: effect.destructive_review(),
             resource_scopes: &scopes,
         };
         let hook = if self.protected_hook_surface() && !is_user_input {
@@ -451,6 +452,7 @@ impl Host<'_> {
             operation.requires_process_approval,
             operation.requires_once_approval,
             operation.requires_scoped_approval,
+            operation.destructive_review,
         );
         let (outcome, interrupted, background) = if grant.facts["granted"] == true {
             self.dispatch_tool(effect, &mut grant, &dispatch, &scopes)
@@ -590,6 +592,7 @@ impl Host<'_> {
             requires_process_approval: approval_flags.0,
             requires_once_approval: approval_flags.1,
             requires_scoped_approval: approval_flags.2,
+            destructive_review: approval_flags.3,
         };
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_effect");

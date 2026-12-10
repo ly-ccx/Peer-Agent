@@ -2,7 +2,11 @@ use super::*;
 use crate::{SessionSupervisor, provider::TurnExecutionState};
 use peer_protocol::memory::MemoryRef;
 
-pub(crate) const CAPABILITIES: [&str; 13] = [
+pub(crate) const CANCEL_CAPABILITY: &str = "local.matter.matter_cancel";
+pub(crate) const FORCE_CLEANUP_REVIEW: &str =
+    "Force-delete the managed worktree and discard its uncommitted changes.";
+
+pub(crate) const CAPABILITIES: [&str; 14] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
     "local.matter.comment_matter",
@@ -16,6 +20,7 @@ pub(crate) const CAPABILITIES: [&str; 13] = [
     "local.matter.matter_submit",
     "local.matter.matter_resolve",
     "local.matter.handoff_run",
+    CANCEL_CAPABILITY,
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -190,10 +195,16 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
             json!({"matterId":text,"operationId":text,"brief":text,"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
             &["matterId", "operationId", "brief"],
         ),
+        (
+            "matter_cancel",
+            "Stop the active Run or cancel the Matter. Request cleanup to retire its managed worktree.",
+            json!({"matterId":text,"operationId":text,"reason":{"type":"string","maxLength":2000},"scope":{"enum":["matter","run_only"]},"expectedRevision":revision,"cleanupWorktree":{"type":"boolean"},"force":{"type":"boolean","default":false,"description":"When cleanupWorktree is true, force-remove a dirty managed worktree and discard uncommitted changes inside it. Only pass true after explicit user confirmation."}}),
+            &["matterId", "operationId", "reason"],
+        ),
     ];
     definitions.into_iter().zip(CAPABILITIES).map(|((name, description, properties, required), id)| {
         (name.to_owned(), json!({
-            "capabilityId":id, "displayName":name, "description":description, "sideEffectLevel":"L1",
+            "capabilityId":id, "displayName":name, "description":description, "sideEffectLevel":if id == CANCEL_CAPABILITY {"L2"} else {"L1"},
             "modeScopes":["project_agent"],
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties,"required":required},
         }))
@@ -218,6 +229,7 @@ impl MatterService {
                 | "local.matter.matter_submit"
                 | "local.matter.matter_resolve"
                 | "local.matter.handoff_run"
+                | CANCEL_CAPABILITY
         ) {
             return self.execute_live(supervisor, state, capability, args);
         }
@@ -394,6 +406,9 @@ impl MatterService {
                     state.messaged_session_ids.push(session);
                 }
                 value
+            }
+            CANCEL_CAPABILITY => {
+                self.cancel_supervised(supervisor, &state.workspace_id, state.holds_lease, args)?
             }
             "local.matter.matter_resolve" => {
                 self.resolve_supervised(supervisor, &state.workspace_id, state.holds_lease, args)?

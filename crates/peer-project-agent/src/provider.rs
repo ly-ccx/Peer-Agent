@@ -1002,6 +1002,10 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         {
             return Err(HostError("tool_not_projected"));
         }
+        if capability == crate::matter::tools::CANCEL_CAPABILITY {
+            crate::matter::cancel_cleanup_flags(&args)
+                .map_err(|_| HostError("INVALID_ARGUMENTS"))?;
+        }
         Ok(Box::new(PreparedProjectEffect {
             capability: capability.to_owned(),
             args,
@@ -1012,6 +1016,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             state: Arc::clone(&self.state),
             memory_epoch: self.memory_epoch,
             lease_epoch: self.lease_epoch.clone(),
+            admission: None,
         }))
     }
 }
@@ -1026,11 +1031,25 @@ struct PreparedProjectEffect {
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
+    admission: Option<peer_runtime::providers::EffectAdmission>,
 }
 
 impl PreparedEffect for PreparedProjectEffect {
     fn args(&self) -> &Value {
         &self.args
+    }
+
+    fn admission(&mut self, port: peer_runtime::providers::EffectAdmission) {
+        self.admission = Some(port);
+    }
+
+    fn destructive_review(&self) -> Option<&'static str> {
+        (self.capability == crate::matter::tools::CANCEL_CAPABILITY && self.args["force"] == true)
+            .then_some(crate::matter::tools::FORCE_CLEANUP_REVIEW)
+    }
+
+    fn requires_scoped_approval(&self) -> bool {
+        self.capability == crate::matter::tools::CANCEL_CAPABILITY
     }
 
     fn requires_once_approval(&self) -> bool {
@@ -1066,6 +1085,14 @@ impl PreparedEffect for PreparedProjectEffect {
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
+            if self.destructive_review().is_some() {
+                let Some(gate) = &self.admission else {
+                    return EffectOutcome::not_dispatched("runtime_approval_unavailable");
+                };
+                if let Err(error) = gate.check().await {
+                    return EffectOutcome::not_dispatched(error.0);
+                }
+            }
             if cancel.is_cancelled() {
                 return EffectOutcome {
                     status: "cancelled",
@@ -3152,6 +3179,7 @@ fn matter_tool_failure(capability: &str, error: crate::matter::MatterError) -> C
             | "local.matter.matter_submit"
             | "local.matter.matter_resolve"
             | "local.matter.handoff_run"
+            | crate::matter::tools::CANCEL_CAPABILITY
     );
     let code = match error {
         crate::matter::MatterError::RuntimeRejected(error) => {
