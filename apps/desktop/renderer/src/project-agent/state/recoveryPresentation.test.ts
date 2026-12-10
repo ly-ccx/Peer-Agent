@@ -1,6 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createI18n } from '@peer-agent/i18n';
 import { accountAdmissionMessage, agentFailurePresentation, isRetiredRecovery, stoppedReplyMessage } from './recoveryPresentation.ts';
+
+test('an empty ACP reply or a refused tool is not an unavailable engine', () => {
+  const zh = createI18n('zh-CN');
+  const permission = agentFailurePresentation({
+    cardId: 'permission', kind: 'agent_unavailable',
+    content: '工具未获权限，这一轮被中断。已完成的步骤已保留，可以继续尝试。',
+    meta: { errorCode: 'acp_permission_interrupted' },
+  });
+  const empty = agentFailurePresentation({
+    cardId: 'empty', kind: 'agent_unavailable',
+    content: '模型本轮未返回正文。已有进展已保留，可以继续尝试。',
+    meta: { errorCode: 'acp_empty_reply' },
+  });
+  assert.equal(permission.messageKey, 'projectAgent.chat.acpPermissionInterrupted');
+  assert.equal(empty.messageKey, 'projectAgent.chat.acpEmptyReply');
+  assert.equal(permission.retryAllowed, true);
+  assert.equal(empty.retryAllowed, true);
+  for (const key of [permission.messageKey, empty.messageKey]) {
+    assert.doesNotMatch(zh.t(key), /ACP 暂时不可用/);
+    assert.doesNotMatch(zh.t(key), /empty_model_response/);
+  }
+});
 
 test('only explicit host retirement folds interruption records', () => {
   const retired = { cardId: 'old', kind: 'agent_unavailable', content: 'old error', resolvedState: 'resolved' as const };

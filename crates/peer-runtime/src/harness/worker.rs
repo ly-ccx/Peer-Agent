@@ -407,7 +407,7 @@ impl WorkerTransport<'_> {
             AcpEvent::Thought(text) => observe(WorkerObservation::Thinking(text)),
             AcpEvent::Tool { id, update } => observe(WorkerObservation::Tool {
                 id,
-                name: "acp.tool".into(),
+                name: acp_tool_name(&update),
                 state: update["status"].as_str().unwrap_or("running").into(),
             }),
             _ => {}

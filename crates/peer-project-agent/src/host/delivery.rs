@@ -365,6 +365,7 @@ mod tests {
             evidenced_results: Vec::new(),
             question: None,
             failure_hold: None,
+            failure_card_in_thread: false,
             delivery_commit_failed: false,
             halt_foreground: false,
         };

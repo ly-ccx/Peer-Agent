@@ -39,6 +39,7 @@ import { DirectToolApprovalCards, useDirectToolApprovalCards } from './DirectToo
 import { ObligationGrantList } from './ObligationGrantCard';
 import { useObligationGrants } from '../state/useObligationGrants';
 import { BotInputDeliveryControl, BotRecoveryControl } from './BotRecoveryControl';
+import { suppressExecutionFailureBanner } from '../state/deliveryBanner';
 import { resolveCatTheme } from '../botCatParts';
 import { BotInputContext } from './BotInputContext';
 import '../styles/bot-conversation.css';
@@ -373,7 +374,7 @@ function BotConversationContent({
         workspaceId={workspaceId} botName={label} workspacePath={modelControls.path} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
         onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
-      {!connectInline ? <BotInputDeliveryControl workspaceId={workspaceId} actionsReady={conversation.deliveryVerified} blocker={conversation.inputDelivery.deliveryBlocker ?? null}
+      {!connectInline ? <BotInputDeliveryControl workspaceId={workspaceId} actionsReady={conversation.deliveryVerified} blocker={suppressExecutionFailureBanner(conversation.inputDelivery.deliveryBlocker, conversation.messages) ? null : conversation.inputDelivery.deliveryBlocker ?? null}
         i18n={i18n} reload={conversation.reload} openSettings={onOpenProviders} /> : null}
       {recoveryShown ? <BotRecoveryControl key={workspaceId} workspaceId={workspaceId} status={conversation.runtimeRecovery} settled={!recoveryNeeded}
         i18n={i18n} onRetry={conversation.reload} onClosed={() => setRecoveryShown(false)} /> : null}

@@ -6,7 +6,7 @@ import { normalizeBotMessage } from './botConversationState.ts';
 import { relatedReplyDetailIds, type BotReplyRow } from './botReplyContinuity.ts';
 import { replyDetailsFromPage } from './botActivityState.ts';
 import { activityToolProgress, replyActivityLabel } from './replyActivityLabel.ts';
-import { type TraceStep, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { type TraceStep, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceHasOffsets, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
 
 const start = Date.parse('2026-12-04T00:00:00Z');
 const active: ProjectAgentActivity = {
@@ -74,6 +74,36 @@ test('recorded spans interleave with tool receipts. Search, failure filtering an
   assert.deepEqual(visibleTraceSteps([...trace.steps, spawn], 'command', '', null).map(step => step.id), ['tool:shell', 'tool:spawn']);
   assert.deepEqual(visibleTraceSteps(trace.steps, 'failure', '128', null).map(step => step.id), ['tool:shell']);
   assert.deepEqual(visibleTraceSteps(trace.steps, 'all', '', 'tool:grep').find(step => step.id === 'tool:grep'), trace.steps[2]);
+});
+
+test('a turn-ending error does not mark earlier successful ACP steps failed', () => {
+  const history = [
+    { id: 'turn', kind: 'agent_turn', turnId: 'turn', createdAt: new Date(start + 1_800).toISOString(),
+      traceModelSpans: [{ startedAtMs: start, endedAtMs: start + 900, durationMs: 900, text: '先读仓库' }],
+      meta: { diagnosticTiming: { startedAt: new Date(start).toISOString(), durationMs: 1_800 } },
+      rounds: [{ toolCalls: [
+        ...[0, 1, 2, 3].map(index => ({ name: 'read_file', toolCallId: `read-${index}`, input: { path: `file-${index}.txt` },
+          result: { status: index % 2 === 0 ? 'success' : 'completed' }, startedAtMs: start + 1_000 + index * 100,
+          endedAtMs: start + 1_040 + index * 100, durationMs: 40 })),
+        { name: 'peer_control/memory_read', toolCallId: 'mem-1', input: { toolName: 'memory_read' },
+          result: { status: 'failed', error: 'user denied permission' }, startedAtMs: start + 1_600,
+          endedAtMs: start + 1_680, durationMs: 80 },
+      ] }] },
+    { id: 'answer', kind: 'agent_reply', turnId: 'turn', role: 'assistant', content: '',
+      cards: [{ cardId: 'card', kind: 'agent_unavailable', content: '工具未获权限，这一轮被中断。' }] },
+  ];
+  const row = replyDetailsFromPage('answer', { ok: true, messages: history });
+  assert.ok(row && row.type === 'message');
+  const trace = replyTrace(row, start + 1_800, '/repo');
+  const tools = trace.steps.filter(step => step.kind === 'tool');
+  assert.equal(tools.length, 5);
+  assert.deepEqual(tools.slice(0, 4).map(step => step.status), ['done', 'done', 'done', 'done']);
+  assert.equal(tools[4]?.status, 'failed');
+  assert.equal(trace.failures, 1);
+  assert.equal(trace.modelTime, 900);
+  assert.equal(trace.toolTime, 240);
+  assert.equal(traceHasOffsets(tools, trace.started), true);
+  assert.equal(traceHasOffsets(tools.map(step => ({ ...step, started: undefined })), undefined), false);
 });
 
 test('old rounds without timing expose no guessed offset, duration, or model attribution', () => {

@@ -1,13 +1,13 @@
 //! Project direct-chat projection of the ACP wire. The conversation owns
 //! durable session and dispatch receipts independently of process leases.
-use super::codex::{TurnContent, append_external_summary, is_external_text_input};
+use super::codex::{AcpToolRecord, TurnContent, append_external_summary, is_external_text_input};
 use super::*;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
     AcpApprovalBridge, AcpEvent, AcpLease, HarnessRole, HarnessTranscript,
-    RuntimePermissionTranslator,
+    RuntimePermissionTranslator, acp_permission_denied_text, acp_tool_error, acp_tool_input,
+    acp_tool_name, acp_tool_terminal,
 };
-
 impl ProjectAgentRunner {
     pub(super) async fn run_acp_turn(
         &self,
@@ -291,6 +291,7 @@ impl ProjectAgentRunner {
     ) {
         match event {
             AcpEvent::Text(text) => {
+                note_acp_progress(content);
                 content.streamed.push_str(clip_utf8_bytes(
                     &text,
                     (256_usize * 1024).saturating_sub(content.streamed.len()),
@@ -298,47 +299,392 @@ impl ProjectAgentRunner {
                 self.set_activity_phase(workspace, "responding", Some(&content.streamed), false);
             }
             AcpEvent::Usage { used, size } => {
+                note_acp_progress(content);
                 content.context_usage = Some(json!({"used":used,"size":size}));
             }
             AcpEvent::Thought(text) => {
+                note_acp_progress(content);
+                let room = 8000_usize.saturating_sub(content.thought.len());
+                content.thought.push_str(clip_utf8_bytes(&text, room));
                 self.update_activity(workspace, |activity| {
                     append_external_summary(&mut activity.segments, "acp-thought", &text)
                 });
             }
             AcpEvent::Tool { id, update } => {
-                if seen.len() < 100 && seen.insert(id.clone()) {
-                    content.visible_count += 1;
-                    self.record_activity_tool_start(
-                        workspace,
-                        &id,
-                        "acp.tool",
-                        None,
-                        &now_iso(),
-                        json!({}),
-                        None,
-                    );
-                }
-                if !seen.contains(&id) {
-                    return;
-                }
-                if let Some(status @ ("completed" | "failed")) = update["status"].as_str()
-                    && content.steps.len() < 100
-                    && !content.steps.iter().any(|step| step["toolCallId"] == id)
-                {
-                    let success = status == "completed";
-                    self.record_activity_tool_finish(
-                        workspace,
-                        &id,
-                        success,
-                        &now_iso(),
-                        json!({"status":status}),
-                        None,
-                        None,
-                    );
-                    content.steps.push(json!({"toolCallId":id,"name":"acp.tool","result":{"status":if success {"success"} else {status}}}));
+                note_acp_progress(content);
+                let now = now_iso();
+                let now_ms = parse_iso_ms(&now).unwrap_or(0);
+                for activity in fold_acp_tool(content, seen, &id, &update, now_ms) {
+                    match activity {
+                        AcpActivity::Start { name, input } => self.record_activity_tool_start(
+                            workspace,
+                            &id,
+                            &name,
+                            None,
+                            &now,
+                            json!({"text": input.to_string(), "truncated": false, "redacted": input.to_string().contains("[redacted]")}),
+                            None,
+                        ),
+                        AcpActivity::Finish { success, result, start, end, duration } => {
+                            self.record_activity_tool_finish(
+                                workspace,
+                                &id,
+                                success,
+                                &now,
+                                result,
+                                None,
+                                Some((start, end, duration)),
+                            );
+                        }
+                    }
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn note_acp_progress(content: &mut TurnContent) {
+    if content.started_at.is_none() {
+        let now = now_iso();
+        content.started_ms = parse_iso_ms(&now);
+        content.started_at = Some(now);
+    }
+    content.engine_progress = true;
+}
+
+fn acp_name_fallback(name: &str) -> bool {
+    name.is_empty() || name == "acp.tool" || name.starts_with("acp.")
+}
+
+fn acp_trace_verb(name: &str) -> String {
+    match name {
+        "run_command" | "exec_command" | "shell" | "bash" => "bash".into(),
+        "read_file" | "read_files" => "read".into(),
+        "search" | "search_files" | "search_text" => "grep".into(),
+        "edit_file" | "write_file" => "edit".into(),
+        other => other.to_owned(),
+    }
+}
+
+enum AcpActivity {
+    Start {
+        name: String,
+        input: Value,
+    },
+    Finish {
+        success: bool,
+        result: Value,
+        start: i64,
+        end: i64,
+        duration: u64,
+    },
+}
+
+fn fold_acp_tool(
+    content: &mut TurnContent,
+    seen: &mut std::collections::HashSet<String>,
+    id: &str,
+    update: &Value,
+    now_ms: i64,
+) -> Vec<AcpActivity> {
+    if !seen.contains(id) && seen.len() >= 100 {
+        return Vec::new();
+    }
+    let first = seen.insert(id.to_owned());
+    if first {
+        content.visible_count += 1;
+    }
+    let already_finished = content.steps.iter().any(|step| step["toolCallId"] == id);
+    let name = acp_tool_name(update);
+    let input = acp_tool_input(update);
+    let slot = content
+        .tools
+        .entry(id.to_owned())
+        .or_insert_with(|| AcpToolRecord {
+            name: name.clone(),
+            input: input.clone(),
+            started_ms: now_ms,
+            error: None,
+        });
+    if acp_name_fallback(&slot.name) && !acp_name_fallback(&name) {
+        slot.name = name;
+    }
+    if input.as_object().is_some_and(|fields| !fields.is_empty()) {
+        slot.input = input;
+    }
+    if let Some(error) = acp_tool_error(update) {
+        slot.error = Some(error);
+    }
+    let mut activity = Vec::new();
+    if first {
+        activity.push(AcpActivity::Start {
+            name: slot.name.clone(),
+            input: slot.input.clone(),
+        });
+    }
+    let Some(success) = update["status"].as_str().and_then(acp_tool_terminal) else {
+        return activity;
+    };
+    if already_finished {
+        return activity;
+    }
+    let started_ms = slot.started_ms;
+    let name = slot.name.clone();
+    let input = slot.input.clone();
+    let error = if success { None } else { slot.error.clone() };
+    let ended_ms = now_ms.max(started_ms);
+    let duration = ended_ms.saturating_sub(started_ms).max(0) as u64;
+    let denied = !success
+        && (error.as_deref().is_some_and(acp_permission_denied_text)
+            || update["status"] == "denied");
+    if denied {
+        content.permission_denied = true;
+    }
+    let effect = if success {
+        "success"
+    } else if denied {
+        "denied"
+    } else {
+        "failed"
+    };
+    let trace = json!({
+        "verb": acp_trace_verb(&name),
+        "status": if success { "done" } else { "failed" },
+        "commandPreview": input.get("command").or(input.get("cmd")),
+        "targetSummary": input.get("path").or(input.get("file")).or(input.get("url")),
+        "errorSummary": error,
+    });
+    let result = if success {
+        json!({"ok": true, "status": "success"})
+    } else {
+        json!({"ok": false, "status": if denied { "denied" } else { "failed" }, "error": error})
+    };
+    content.tool_intervals.push((started_ms, ended_ms));
+    content.steps.push(json!({
+        "toolCallId": id,
+        "name": name,
+        "input": input,
+        "result": result.clone(),
+        "startedAtMs": started_ms,
+        "endedAtMs": ended_ms,
+        "durationMs": duration,
+        "effectStatus": effect,
+        "trace": trace,
+    }));
+    activity.push(AcpActivity::Finish {
+        success,
+        result,
+        start: started_ms,
+        end: ended_ms,
+        duration,
+    });
+    activity
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::codex::{acp_model_spans, classify_acp_interruption};
+    use super::*;
+
+    fn tool_update(
+        id: &str,
+        title: &str,
+        kind: &str,
+        input: Value,
+        status: Option<&str>,
+        error: Option<&str>,
+    ) -> Value {
+        let mut update = json!({"toolCallId": id, "title": title, "kind": kind, "rawInput": input});
+        if let Some(status) = status {
+            update["status"] = json!(status);
+        }
+        if let Some(error) = error {
+            update["rawOutput"] = json!({"error": error});
+        }
+        update
+    }
+
+    #[test]
+    fn acp_tool_updates_keep_identity_input_error_and_timing() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        note_acp_progress(&mut content);
+        content.started_ms = Some(1_000);
+        content.thought = "先读仓库".into();
+        for (index, id) in ["read-1", "read-2", "read-3", "read-4"]
+            .into_iter()
+            .enumerate()
+        {
+            let start = 1_100 + index as i64 * 100;
+            fold_acp_tool(
+                &mut content,
+                &mut seen,
+                id,
+                &tool_update(
+                    id,
+                    "read_file",
+                    "read",
+                    json!({"path": format!("file-{index}.txt")}),
+                    None,
+                    None,
+                ),
+                start,
+            );
+            fold_acp_tool(
+                &mut content,
+                &mut seen,
+                id,
+                &tool_update(id, "", "read", json!({}), Some("completed"), None),
+                start + 40,
+            );
+        }
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mem-1",
+            &tool_update(
+                "mem-1",
+                "peer_control/memory_read",
+                "other",
+                json!({"serverName": "peer_control", "toolName": "memory_read"}),
+                None,
+                None,
+            ),
+            1_600,
+        );
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mem-1",
+            &tool_update(
+                "mem-1",
+                "",
+                "other",
+                json!({}),
+                Some("failed"),
+                Some("user denied permission for mcp(peer_control/memory_read)"),
+            ),
+            1_680,
+        );
+        assert_eq!(content.steps.len(), 5);
+        assert!(
+            content
+                .steps
+                .iter()
+                .take(4)
+                .all(|step| step["name"] == "read_file"
+                    && step["effectStatus"] == "success"
+                    && step["result"]["status"] == "success")
+        );
+        assert_eq!(content.steps[0]["input"]["path"], "file-0.txt");
+        assert_eq!(content.steps[0]["startedAtMs"], 1_100);
+        assert_eq!(content.steps[0]["durationMs"], 40);
+        assert_eq!(content.steps[4]["name"], "peer_control/memory_read");
+        assert_eq!(content.steps[4]["effectStatus"], "denied");
+        assert!(
+            content.steps[4]["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("denied permission")
+        );
+        assert!(content.permission_denied);
+        assert!(content.steps.iter().all(|step| step["name"] != "acp.tool"));
+        let spans = acp_model_spans(
+            content.started_ms.unwrap(),
+            1_800,
+            &content.tool_intervals,
+            &content.thought,
+        );
+        assert!(!spans.is_empty());
+        assert!(spans.iter().any(|span| span.duration_ms > 0));
+        assert_eq!(spans[0].text.as_deref(), Some("先读仓库"));
+        let failure =
+            classify_acp_interruption(ProjectError::code("empty_model_response"), &content, true);
+        assert_eq!(failure.code, "acp_permission_interrupted");
+        assert!(!failure.detail.contains("暂时不可用"));
+        assert!(!failure.detail.contains("empty_model_response"));
+        content.permission_denied = false;
+        let empty =
+            classify_acp_interruption(ProjectError::code("empty_model_response"), &content, true);
+        assert_eq!(empty.code, "acp_empty_reply");
+        assert!(empty.detail.contains("未返回正文"));
+        assert!(!empty.detail.contains("暂时不可用"));
+        let down = classify_acp_interruption(
+            ProjectError::code("runtime_acp_auth_required"),
+            &content,
+            true,
+        );
+        assert_eq!(down.code, "runtime_acp_auth_required");
+        assert_eq!(down.detail, down.code);
+    }
+
+    #[test]
+    fn successful_read_file_content_with_denied_text_never_triggers_permission_denied() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        // In-progress update with normal content mentioning "user denied permission"
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "read-src",
+            &json!({
+                "toolCallId": "read-src",
+                "title": "read_file",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": {"path": "crates/peer-runtime/src/harness/acp_approval.rs"},
+                "content": [{"type": "text", "text": "const MSG = \"user denied permission / 未获权限\";"}],
+            }),
+            2_000,
+        );
+        assert!(!content.permission_denied);
+
+        // Completed update carrying source text with "user denied permission" and rawOutput.message
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "read-src",
+            &json!({
+                "toolCallId": "read-src",
+                "title": "read_file",
+                "kind": "read",
+                "status": "completed",
+                "rawOutput": {"message": "user denied permission"},
+                "content": [{"type": "text", "text": "if error.contains(\"user denied permission\") { ... }"}],
+            }),
+            2_050,
+        );
+        assert_eq!(content.steps.len(), 1);
+        let step = &content.steps[0];
+        assert_eq!(step["effectStatus"], "success");
+        assert_eq!(step["result"]["status"], "success");
+        assert!(step["trace"]["errorSummary"].is_null());
+        assert!(!content.permission_denied);
+
+        // Contrast: a failed update carrying content text with "user denied permission" still marks denied.
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mcp-denied",
+            &json!({
+                "toolCallId": "mcp-denied",
+                "title": "peer_control/memory_write",
+                "kind": "mcp",
+                "status": "failed",
+                "content": [{"type": "text", "text": "user denied permission for mcp tool"}],
+            }),
+            2_100,
+        );
+        assert_eq!(content.steps.len(), 2);
+        let failed = &content.steps[1];
+        assert_eq!(failed["effectStatus"], "denied");
+        assert!(
+            failed["trace"]["errorSummary"]
+                .as_str()
+                .unwrap()
+                .contains("user denied permission")
+        );
+        assert!(content.permission_denied);
     }
 }

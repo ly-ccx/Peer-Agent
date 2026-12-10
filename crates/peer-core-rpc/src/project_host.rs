@@ -1582,10 +1582,9 @@ impl ProjectHostRuntime {
                         InputDeliveryStage::Commit,
                         "INPUT_COMMIT_FAILED",
                     );
-                } else if ended_in_failure
-                    && !held
-                    && report.bot_turns_run > 0
-                    && self.host.inputs().has_pending(workspace_id)
+                } else if peer_project_agent::input_delivery::should_stack_execution_failure_banner(
+                    &report,
+                ) && self.host.inputs().has_pending(workspace_id)
                 {
                     self.block_delivery(
                         workspace_id,
