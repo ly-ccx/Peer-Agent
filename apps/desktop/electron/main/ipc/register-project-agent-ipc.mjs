@@ -73,6 +73,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:read-avatar', (_event, payload) => ports.readAvatar(payload));
       if (typeof projectAgent.newConversation === 'function') {
         ipc.handle('project-agent:new-conversation', (_event, payload) => projectAgent.newConversation(payload));
+        ipc.handle('project-agent:set-conversation-runtime', (_event, payload) => projectAgent.setConversationRuntime(payload));
         ipc.handle('project-agent:conversation-handoff-preview', (_event, payload) => projectAgent.conversationHandoffPreview(payload));
         ipc.handle('project-agent:conversation-handoff-commit', (_event, payload) => projectAgent.conversationHandoffCommit(payload));
       }

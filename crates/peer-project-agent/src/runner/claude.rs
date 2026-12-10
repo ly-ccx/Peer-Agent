@@ -173,40 +173,23 @@ impl ProjectAgentRunner {
             if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
-            let prompt = external_launch::with_context_note(
-                context_note,
-                crate::runtime_binding::external_direct_prompt(
-                    &store,
-                    opts.conversation_id,
-                    input,
-                )?,
-            );
             if !same_instance(&frozen) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
-            let (resume, _) = store.fold_committed(
+            let prepared = crate::runtime_binding::prepare_external_direct_turn(
+                &store,
+                &workspace,
                 opts.conversation_id,
-                || None,
-                |latest, row, _| {
-                    if matches!(
-                        row["runtimeProtocol"]["phase"].as_str(),
-                        Some("dispatch" | "terminal")
-                    ) && row
-                        .get("runtimeIdentity")
-                        .and_then(|id| serde_json::from_value(id.clone()).ok())
-                        .is_some_and(|id| same_instance(&id))
-                    {
-                        *latest = if row["runtimeProtocol"]["status"] == "completed" {
-                            row["runtimeProtocol"]["sessionId"]
-                                .as_str()
-                                .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                        } else {
-                            None
-                        };
-                    }
-                    Ok(())
-                },
+                input,
+                &selection.instance.manifest().id,
+                same_instance,
+                crate::runtime_binding::ExternalResumeMode::CompletedUuidSession,
             )?;
+            let prompt = external_launch::with_context_note(context_note, prepared.prompt);
+            let resume = prepared
+                .resume_session_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok());
             let admitted = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),

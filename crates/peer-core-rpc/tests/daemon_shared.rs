@@ -592,17 +592,6 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
     ] {
         let mut params = json!({"workspaceId":ws, "inputId":id, "text":prompt});
         if id == "resume" {
-            let mismatch = call(
-                &mut client,
-                "project.bot.submitInput",
-                json!({
-                    "workspaceId":ws, "inputId":"cross-runtime", "text":"Do not switch",
-                    "runtimeOverride":{"kind":"peer"},
-                }),
-            )
-            .await;
-            assert_eq!(mismatch["code"], "CONVERSATION_RUNTIME_LOCKED");
-            assert_eq!(mismatch["lockedInstanceId"], "codex-default");
             params["runtimeOverride"] = json!({
                 "kind":"codex","instanceId":"codex-default","model":"gpt-5.5","effort":"high"
             });
@@ -817,6 +806,21 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
     assert!(
         history.contains("codex_unauthorized") && history.contains("codex login"),
         "{history}"
+    );
+    // Switching in-place to Peer Core succeeds without CONVERSATION_RUNTIME_LOCKED.
+    let switched = call(
+        &mut client,
+        "project.conversation.setRuntime",
+        json!({
+            "workspaceId": ws,
+            "runtimeBinding": {"kind": "peer", "instanceId": "peer-builtin"},
+        }),
+    )
+    .await;
+    assert_eq!(switched["ok"], true, "{switched}");
+    assert_eq!(
+        switched["threadRuntime"]["lockedRuntime"]["instanceId"],
+        "peer-builtin"
     );
     client.shutdown_daemon().await.unwrap();
     assert!(

@@ -1497,6 +1497,10 @@ export function createClassicCoreBridge({
     return res;
   }
 
+  async function projectConversationSetRuntime(params) {
+    return requireClient().request('project.conversation.setRuntime', params, { timeoutMs: 30_000 });
+  }
+
   async function projectConversationHandoffPreview(params) {
     return requireClient().request('project.conversation.handoff.preview', params, { timeoutMs: 60_000 });
   }
@@ -1834,6 +1838,7 @@ export function createClassicCoreBridge({
     projectBotCreate,
     projectBotEnsureGlobal,
     projectBotNewConversation,
+    projectConversationSetRuntime,
     projectConversationHandoffPreview,
     projectConversationHandoffCommit,
     projectBotGlobalPreferencesGet,
